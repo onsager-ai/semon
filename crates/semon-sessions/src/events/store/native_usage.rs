@@ -307,6 +307,9 @@ fn write_observations(tx: &Transaction<'_>, id: i64, index: &FileIndex) -> rusql
         let replay: Option<(String,String)> = tx.query_row("SELECT payload,record FROM native_usage_facts WHERE source_id=?1 AND native_offset=?2",params![id,offset],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
         if let Some(replay) = replay {
             if replay != (payload, evidence) {
+                eprintln!(
+                    "semon: Index replay diagnostic: native usage payload or evidence disagrees with existing offset"
+                );
                 return Err(rusqlite::Error::InvalidQuery);
             }
             continue;

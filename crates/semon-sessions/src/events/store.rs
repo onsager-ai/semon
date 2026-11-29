@@ -2134,6 +2134,14 @@ fn warn_source_read(path: &Path, error: &dyn fmt::Display) {
     }
 }
 
+fn report_invalid_query(stage: &'static str) -> impl FnOnce(&rusqlite::Error) {
+    move |error| {
+        if matches!(error, rusqlite::Error::InvalidQuery) {
+            eprintln!("semon: Index replay diagnostic: {stage} returned InvalidQuery");
+        }
+    }
+}
+
 /// A rusqlite error, as the cache handles it.
 fn failure(error: rusqlite::Error) -> StoreError {
     if is_busy(&error) {
@@ -4594,22 +4602,28 @@ impl SqliteStore {
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if !current(&transaction)? {
+        if !current(&transaction).inspect_err(report_invalid_query("current contract"))? {
             return Ok(Outcome::Stale);
         }
-        require_current_sql(&transaction)?;
-        let found = ledger_row(&transaction, path)?;
+        require_current_sql(&transaction)
+            .inspect_err(report_invalid_query("require current SQL"))?;
+        let found =
+            ledger_row(&transaction, path).inspect_err(report_invalid_query("ledger lookup"))?;
         if found.as_ref().map(|(_, ledger)| ledger) != expected {
             return Ok(Outcome::Conflict);
         }
-        reprice::ensure_enqueue_triggers(&transaction)?;
+        reprice::ensure_enqueue_triggers(&transaction)
+            .inspect_err(report_invalid_query("pricing triggers"))?;
         if changes.is_none()
             && let Some((file_id, _)) = found
         {
-            clear(&transaction, file_id)?;
+            clear(&transaction, file_id).inspect_err(report_invalid_query("clear file"))?;
         }
-        write_index_changes(&transaction, path, ledger, index, changes, expected)?;
-        transaction.commit()?;
+        write_index_changes(&transaction, path, ledger, index, changes, expected)
+            .inspect_err(report_invalid_query("write index changes"))?;
+        transaction
+            .commit()
+            .inspect_err(report_invalid_query("commit transaction"))?;
         crate::pricing::runtime::notify_reprice();
         Ok(Outcome::Written)
     }
@@ -6611,8 +6625,10 @@ fn write_index_changes_measured(
     let semantic_change = expected != Some(ledger)
         || (crate::native_sidecar::agent_path(Path::new(path))
             && previous_sidecar.as_ref() != index.claude_sidecar.as_ref());
-    relocation::advance(transaction, path, expected, ledger, changes.is_some())?;
-    native_usage::begin_source(transaction, path, expected, ledger, changes.is_some())?;
+    relocation::advance(transaction, path, expected, ledger, changes.is_some())
+        .inspect_err(report_invalid_query("advance relocation"))?;
+    native_usage::begin_source(transaction, path, expected, ledger, changes.is_some())
+        .inspect_err(report_invalid_query("begin native usage source"))?;
     measurements.record("relocation", started, 1);
     let started = measurements.start();
     let full = super::DirtyRows {
@@ -6631,11 +6647,13 @@ fn write_index_changes_measured(
         changes.unwrap_or(&full),
         index,
         measurements,
-    )?;
+    )
+    .inspect_err(report_invalid_query("write file projection"))?;
     if changes.is_none() {
         advance_ledger_epoch(transaction, path)?;
     }
-    native_usage::write(transaction, path, ledger, index)?;
+    native_usage::write(transaction, path, ledger, index)
+        .inspect_err(report_invalid_query("write native usage"))?;
     warehouse::write(
         transaction,
         path,
@@ -6644,9 +6662,12 @@ fn write_index_changes_measured(
         changes.is_some(),
         previous_sidecar.as_ref(),
         measurements,
-    )?;
-    warehouse::write_signals(transaction, path, index, changes.unwrap_or(&full))?;
-    bodies::write(transaction, path, &index.bodies, changes.is_some())?;
+    )
+    .inspect_err(report_invalid_query("write warehouse projection"))?;
+    warehouse::write_signals(transaction, path, index, changes.unwrap_or(&full))
+        .inspect_err(report_invalid_query("write warehouse signals"))?;
+    bodies::write(transaction, path, &index.bodies, changes.is_some())
+        .inspect_err(report_invalid_query("write body projection"))?;
     let started = measurements.start();
     transaction.execute("DELETE FROM catalog_native_dependencies WHERE source_path=?1 AND (harness LIKE 'lineage:%' OR harness LIKE 'bridge:%')", [path])?;
     for id in index
@@ -6700,7 +6721,8 @@ fn write_index_changes_measured(
     measurements.record("archive_metadata", started, 1);
     let started = measurements.start();
     if semantic_change {
-        invalidate_catalog_source(transaction, path, "changed")?;
+        invalidate_catalog_source(transaction, path, "changed")
+            .inspect_err(report_invalid_query("invalidate Catalog source"))?;
         measurements.record("invalidation", started, 1);
     } else {
         measurements.record("representation_repair", started, 1);

@@ -510,6 +510,9 @@ pub(crate) fn write(
         if inserted == 0 {
             let agrees: bool = tx.query_row("SELECT session_uid=?2 AND turn_uid=?3 AND step_uid IS ?4 AND part=?5 AND ord=?6 AND ts IS ?7 AND text=?8 FROM body WHERE body_uid=?1", params![body.uid, body.owner.session, body.owner.turn, body.owner.step, body.part, body.ord, body.ts, body.text], |row| row.get(0))?;
             if !agrees {
+                eprintln!(
+                    "semon: Index replay diagnostic: body payload disagrees with existing body identity"
+                );
                 return Err(rusqlite::Error::InvalidQuery);
             }
         }

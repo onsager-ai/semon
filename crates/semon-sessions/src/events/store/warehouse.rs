@@ -343,7 +343,10 @@ pub(super) fn write(
                     Some(call_id.as_str()),
                     Some(tool.as_str()),
                 ),
-                _ => return Err(rusqlite::Error::InvalidQuery),
+                _ => {
+                    eprintln!("semon: Index replay diagnostic: unexpected warehouse EOF fact kind");
+                    return Err(rusqlite::Error::InvalidQuery);
+                }
             };
             fact!(tx,fact_eof_observation,[source=>source,pos=>int(observation.position.offset),
                 block=>observation.position.block,kind=>kind,occurrence=>observation.discriminator as i64,
