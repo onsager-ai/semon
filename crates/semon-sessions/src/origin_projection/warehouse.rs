@@ -2,6 +2,7 @@
 
 use std::{collections::BTreeSet, io, path::PathBuf, sync::Arc};
 
+use semon_asi::historical_prices::HistoricalPrices;
 use sha2::{Digest, Sha256};
 
 use crate::{
@@ -173,6 +174,7 @@ pub struct WarehouseAnalyticsInput {
     table: Arc<crate::pricing::EffectiveTable>,
     options: Options,
     machine: MachineFacts,
+    historical_prices: Option<Arc<HistoricalPrices>>,
 }
 
 impl WarehouseAnalyticsInput {
@@ -218,7 +220,13 @@ impl WarehouseAnalyticsInput {
             table: crate::pricing::snapshot(),
             options: options.clone(),
             machine,
+            historical_prices: None,
         })
+    }
+
+    pub(crate) fn with_historical_prices(mut self, prices: Option<Arc<HistoricalPrices>>) -> Self {
+        self.historical_prices = prices;
+        self
     }
 
     fn inventory(&self, after: i64, limit: i64) -> rusqlite::Result<Vec<Owner>> {
@@ -271,7 +279,13 @@ impl AnalyticsInput for WarehouseAnalyticsInput {
         {
             return Err(rusqlite::Error::InvalidQuery);
         }
-        let through = format!("warehouse-source/{:020}", self.through);
+        let mut through = format!("warehouse-source/{:020}", self.through);
+        if let Some(prices) = &self.historical_prices {
+            // Otherwise a restarted inventory could skip already visited
+            // owners after a different custody bundle is installed.
+            through.push('/');
+            through.push_str(prices.version());
+        }
         let start = match saved {
             Some(Checkpoint {
                 incarnation,
@@ -601,6 +615,11 @@ impl WarehouseAnalyticsInput {
         })?;
         if let Some(session) = &mut result {
             session.derivation.index_incarnation = Some(self.incarnation.clone());
+            if let Some(prices) = &self.historical_prices {
+                prices
+                    .apply(session)
+                    .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+            }
         }
         Ok(result)
     }

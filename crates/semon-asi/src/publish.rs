@@ -521,7 +521,7 @@ fn cells_to_array(data_type: Type, cells: Vec<&Cell>) -> crate::Result<ArrayRef>
     }
 }
 
-fn batch_to_rows(table: &'static Table, batch: &RecordBatch) -> crate::Result<Vec<Row>> {
+pub(crate) fn batch_to_rows(table: &'static Table, batch: &RecordBatch) -> crate::Result<Vec<Row>> {
     let mut rows = Vec::with_capacity(batch.num_rows());
     for index in 0..batch.num_rows() {
         let mut row = Row::new();
@@ -757,6 +757,112 @@ mod tests {
 
     fn open(dir: &std::path::Path) -> Store<Arc<TestClock>> {
         Store::open_with_clock(dir, TestClock::new(100)).unwrap()
+    }
+
+    #[test]
+    fn historical_prices_restore_only_matching_live_v5_costs() {
+        use crate::historical_prices::HistoricalPrices;
+        use sha2::{Digest, Sha256};
+        use std::fs;
+
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path().join("store");
+        let bundle = temporary.path().join("bundle");
+        let identity = temporary.path().join("analytics-namespace");
+        fs::write(
+            &identity,
+            r#"{"format":"semon-producer-1","namespace":"m","origin_incarnation":"producer"}"#,
+        )
+        .unwrap();
+        let mut old = session("historical", Some("priced"), "shell");
+        old.steps[0].billing.input_tokens = 123;
+        old.steps[0].cost.usd_est = Some(0.125);
+        old.steps[0].cost.components.insert("input".into(), 0.125);
+        let mut unpriced = old.steps[0].clone();
+        unpriced.step_uid = format!("{}/s/unpriced", old.session_uid);
+        unpriced.cost.usd_est = None;
+        unpriced.cost.components.clear();
+        old.steps.push(unpriced);
+
+        let mut store = open(&root);
+        store.bind_origin(NAMESPACE, "producer").unwrap();
+        let mut dead = old.clone();
+        dead.steps[0].cost.usd_est = Some(10.0);
+        for (checkpoint, admitted) in [("dead", dead), ("live", old.clone())] {
+            let mut input = QueuedInput::new([batch(
+                checkpoint,
+                Reconciliation::Incremental,
+                vec![SessionChange::Admitted(Box::new(admitted))],
+            )]);
+            publish_cycle(&mut store, &mut input, NAMESPACE, versions()).unwrap();
+        }
+        drop(store);
+        crate::export_snapshot(&root, &identity, NAMESPACE, &bundle).unwrap();
+        let mut receipt = crate::verify_export(&bundle).unwrap();
+        let manifest_path = "analytics/manifest.json";
+        let mut manifest = crate::read_manifest(&bundle).unwrap().unwrap();
+        manifest.schema_version = 5;
+        let manifest = serde_json::to_vec(&manifest).unwrap();
+        fs::write(bundle.join(manifest_path), &manifest).unwrap();
+        let file = receipt
+            .files
+            .iter_mut()
+            .find(|file| file.path == manifest_path)
+            .unwrap();
+        file.bytes = manifest.len() as u64;
+        file.sha256 = format!("{:x}", Sha256::digest(manifest));
+        fs::write(
+            bundle.join("export.json"),
+            serde_json::to_vec(&receipt).unwrap(),
+        )
+        .unwrap();
+
+        assert!(crate::verify_export(&bundle).is_err());
+        assert!(HistoricalPrices::read(&bundle, NAMESPACE, "foreign").is_err());
+        let restored = HistoricalPrices::read(&bundle, NAMESPACE, "producer").unwrap();
+        let mut current = old.clone();
+        current.versions.price = "observed".into();
+        for step in &mut current.steps {
+            step.cost.usd_est = None;
+            step.cost.price_version = "observed".into();
+            step.cost.components.clear();
+        }
+        let mut changed = current.clone();
+        changed.steps[0].billing.input_tokens -= 1;
+        restored.apply(&mut changed).unwrap();
+        assert_eq!(changed.steps[0].cost.usd_est, None);
+        assert_eq!(changed.versions.price, "observed");
+        let mut repriced = current.clone();
+        repriced.steps[0].cost.usd_est = Some(1.0);
+        restored.apply(&mut repriced).unwrap();
+        assert_eq!(repriced.steps[0].cost.usd_est, Some(1.0));
+        let mut replay = current.clone();
+        restored.apply(&mut current).unwrap();
+        HistoricalPrices::read(&bundle, NAMESPACE, "producer")
+            .unwrap()
+            .apply(&mut replay)
+            .unwrap();
+        let rows = project(&current).unwrap().tables;
+        assert_eq!(rows, project(&replay).unwrap().tables);
+        assert_eq!(rows["fact_step"][0]["usd_est"], Cell::Float(Some(0.125)));
+        assert_eq!(rows["fact_step"][0]["input_usd"], Cell::Float(Some(0.125)));
+        assert_eq!(rows["fact_step"][1]["usd_est"], Cell::Float(None));
+        assert!(
+            current.steps[0]
+                .cost
+                .price_version
+                .starts_with("custody-v5:")
+        );
+        assert_eq!(current.prices, old.prices);
+        assert_eq!(current.source_witness, old.source_witness);
+
+        let step_file = receipt
+            .files
+            .iter()
+            .find(|file| file.path.starts_with("analytics/fact_step/"))
+            .unwrap();
+        fs::write(bundle.join(&step_file.path), b"changed").unwrap();
+        assert!(HistoricalPrices::read(&bundle, NAMESPACE, "producer").is_err());
     }
 
     fn remote_session(id: &str, local_path: &str) -> AdmittedSession {

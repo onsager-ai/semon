@@ -51,7 +51,7 @@ pub fn project(session: &AdmittedSession) -> Result<ProjectedSession> {
         add(
             &mut output,
             "fact_step",
-            step_row(session, step, timestamp)?,
+            step_row(&session.session_uid, &session.session.repo.key, step)?,
         )?;
         for call in &step.tool_calls {
             add(
@@ -197,13 +197,14 @@ pub fn project(session: &AdmittedSession) -> Result<ProjectedSession> {
     Ok(output)
 }
 
-fn step_row(session: &AdmittedSession, step: &Step, timestamp: Option<i64>) -> Result<Row> {
+pub(crate) fn step_row(session_uid: &str, repo_key: &str, step: &Step) -> Result<Row> {
+    let timestamp = step.timestamp;
     Ok(row([
         ("step_uid", text(&step.step_uid)),
         ("turn_uid", text(&step.turn_uid)),
-        ("session_uid", text(&session.session_uid)),
+        ("session_uid", text(session_uid)),
         ("model_key", text(&step.model.key)),
-        ("repo_key", text(&session.session.repo.key)),
+        ("repo_key", text(repo_key)),
         ("date_key", int_opt(timestamp.map(date_key))),
         ("ts", time(timestamp)),
         ("input_tokens", int_u64(step.billing.input_tokens)?),

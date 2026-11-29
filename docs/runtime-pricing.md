@@ -117,6 +117,48 @@ cache supplies no interval history. An ASI pricing snapshot records the
 valuation fingerprint and projects the individual intervals into `dim_price`;
 `valid_from` distinguishes separate intervals of the same rate selector.
 
+### Restore recorded ASI v5 step estimates
+
+ASI materialization can restore historical step estimates from a v5 custody
+export produced by the matching v5 binary. Stage an immutable copy of that
+export as the real directory `analytics-v5-price-custody` beside the Event Index.
+Keep its `export.json`, `analytics-namespace` and `analytics/` layout intact.
+The writer verifies the receipt and requires the same analytics namespace and
+origin incarnation. Start each comparison from staged state with that producer
+identity, isolated native inputs and the same local rate history. For example,
+with `materialize_args` a shell array of your isolated native inputs,
+`stage_cache` the isolated cache path, and `stage_state` the directory of the
+active Event Index resolved from that cache:
+
+```bash
+cp -a -- "$v5_export" "$stage_state/analytics-v5-price-custody"
+SEMON_PRICING_REFRESH=off XDG_STATE_HOME="$stage_xdg_state" \
+  "$semon" analytics materialize --cache "$stage_cache" "${materialize_args[@]}"
+"$semon" analytics export "$stage_after_export" --cache "$stage_cache"
+```
+
+The writer loads the bundle once at startup. Keep it beside the Index for
+later materialization and rebuilds, and restart the writer after changing it.
+Only live, priced v5 rows can supply a saved estimate. The native session and
+step IDs, execution timestamp, model, usage owner and billing inputs must match.
+A fully priced current step keeps its current estimate. Restored steps carry
+`custody-v5:<receipt fingerprint>:<v5 price version>` and their four recorded USD
+components retain their v5 values and nulls. At session grain the price version
+identifies both the current valuation and the custody export when used. The
+existing source witness describes the admitted native input. The recovery
+supplies step amounts for analytics and adds no rate intervals to `dim_price`.
+
+Before publishing staged output, compare the v5 custody export with a v6 export
+from the restored stage. In each export, join `analytics/fact_step/*.parquet`
+to `analytics/live/*.parquet` on `(session_uid, _gen)` to select live rows.
+Left join all priced v5 rows to the v6 rows on `(session_uid, step_uid)`. Check
+that there are no missing or duplicate matches and that every USD estimate and
+each of the four component columns match, using null-safe equality. For the
+hp-code-2 recovery this must retain 50,490 priced rows totaling $7,593.67 rounded
+to cents. Compare unmatched v6 steps with an isolated run without the bundle
+to verify that their prices and nulls are identical. Materialize again with
+the same staged inputs to verify that the estimates survive replay.
+
 ## Retained derived costs
 
 Every newly computed cost records its pricing fingerprint, which includes an

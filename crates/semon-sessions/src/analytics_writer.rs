@@ -530,11 +530,35 @@ impl Owner {
             .to_string());
         }
         let (clock, store) = self.bind(&config)?;
+        let custody = config
+            .index_path
+            .with_file_name("analytics-v5-price-custody");
+        let historical_prices = match std::fs::symlink_metadata(&custody) {
+            Ok(_) => {
+                let origin = store
+                    .manifest()
+                    .origin_incarnations
+                    .get(&config.namespace)
+                    .ok_or("step price custody requires a bound analytics producer")?;
+                let prices = semon_asi::historical_prices::HistoricalPrices::read(
+                    &custody,
+                    &config.namespace,
+                    origin,
+                )
+                .map_err(|error| format!("step price custody: {error}"))?;
+                Some(Arc::new(prices))
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(format!("step price custody: {error}")),
+        };
         Ok(start_thread(
             config,
             clock,
             Some(store),
-            move |config| WarehouseAnalyticsInput::open(&options, &config.namespace),
+            move |config| {
+                WarehouseAnalyticsInput::open(&options, &config.namespace)
+                    .map(|input| input.with_historical_prices(historical_prices.clone()))
+            },
             |_| Ok(false),
         ))
     }
