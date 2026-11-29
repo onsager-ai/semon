@@ -253,15 +253,34 @@ fn antigravity_scorecard_scopes_attempt_turns_and_placed_runs_to_the_neon_cohort
         "#,
     )
     .unwrap();
-    let output = materialize_command(local, true)
-        .args(["--t3-provider-instance", "fixture-other-instance"])
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    let store = local.join("state/analytics-store");
+    let publish = || {
+        let output = materialize_command(local, true)
+            .args(["--t3-provider-instance", "fixture-other-instance"])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let manifest = semon_asi::read_manifest(&store).unwrap().unwrap();
+        let generations: BTreeMap<_, _> = semon_asi::provenance::read(&store, &manifest)
+            .unwrap()
+            .into_iter()
+            .map(|(uid, (_, record))| {
+                (
+                    uid,
+                    (
+                        record.source_witness.generation,
+                        record.derivation.activity_generation,
+                    ),
+                )
+            })
+            .collect();
+        (manifest.generation, generations)
+    };
+    let (generation, witnesses) = publish();
     let origin = semon_sessions::read_analytics_namespace(&local.join("state"))
         .unwrap()
         .unwrap();
@@ -338,6 +357,29 @@ fn antigravity_scorecard_scopes_attempt_turns_and_placed_runs_to_the_neon_cohort
             &params(from, until, "fixture-wrong-origin")
         )["rows"],
         json!([])
+    );
+
+    db.execute_batch(
+        "CREATE TEMP TABLE reversed_attempts AS
+             SELECT * FROM orchestration_v2_projection_run_attempts
+             WHERE run_id = 'fixture-run-3' AND status = 'completed'
+             ORDER BY rowid DESC;
+         DELETE FROM orchestration_v2_projection_run_attempts
+             WHERE run_id = 'fixture-run-3' AND status = 'completed';
+         INSERT INTO orchestration_v2_projection_run_attempts
+             SELECT * FROM reversed_attempts ORDER BY rowid;
+         DROP TABLE reversed_attempts;",
+    )
+    .unwrap();
+    let (replay_generation, replay_witnesses) = publish();
+    assert!(replay_generation > generation);
+    assert_eq!(replay_witnesses, witnesses);
+    assert_eq!(
+        keyed(
+            &query(local, SCORECARD, &params(from, until, &origin)),
+            "native_session_id"
+        ),
+        result
     );
 }
 

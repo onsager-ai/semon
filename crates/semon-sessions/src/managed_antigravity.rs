@@ -353,7 +353,7 @@ fn completed_attempts(
     let ids = read(
         db,
         "SELECT DISTINCT attempt_id FROM orchestration_v2_projection_run_attempts
-         WHERE run_id = ?1 AND status = 'completed'",
+         WHERE run_id = ?1 AND status = 'completed' ORDER BY attempt_id",
         [run],
         |row| row.get::<_, String>(0),
     )?;
