@@ -39,8 +39,10 @@ completed-attempt bindings agree on one same-origin cascade. Join each
 completed attempt to the completed provider turn's `run_attempt_id`. Turn
 rows must agree on their T3 thread and provider thread. A non-null forward
 `provider_turn_id` must agree with the turn reached by that back-reference.
-Ambiguous, conflicting or missing links leave turn attribution unknown. Keep
-the completed run if its native binding still qualifies.
+Qualify each completed attempt's link independently and retain each qualified
+turn on the attributed run. An ambiguous, conflicting or missing link leaves
+that attempt's turn unknown. Keep the completed run if its native binding still
+qualifies. The run's `turn_uid` and `executed_model` require one qualified turn.
 
 Identical replay contributes one observation per stable key. When observations
 for that key disagree, keep an agreed identity and completion status and mark
@@ -86,9 +88,13 @@ semon analytics materialize \
   --t3-db "$t3_state_db" \
   --t3-provider-instance antigravity
 
+peirce_params=$(jq -cn --args '$ARGS.positional' \
+  "$from_utc" "$until_utc" "$semon_origin" "$original_t3_thread_id" \
+  "$t3_provider_instance_id" "$neon_selected_model_id")
+
 semon query sql --query "$(cat docs/examples/peirce-antigravity.sql)" \
   --cache "$semon_cache" \
-  --params '["2026-11-28T00:00:00Z","2026-11-29T00:00:00Z"]'
+  --params "$peirce_params"
 ```
 
 Managed materialization is a one-shot snapshot of the named source inventory.
@@ -106,10 +112,18 @@ describe the qualified current binding. Use the run and turn tables' own
 `thread_id` and `provider_instance_id` for historical attribution.
 
 The [Peirce SQL](../examples/peirce-antigravity.sql) returns per-session counts
-and timing coverage within the half-open UTC interval. It reports completions
-with unknown UTC placement separately. A selected-model switch compares
-consecutive attributed turns on the same origin, app thread, and provider
-instance, including across cascade changes. A missing current or prior
+and timing coverage within the half-open UTC interval. Pass RFC 3339 UTC bounds,
+the Semon origin key, the original app thread and provider instance, and the
+exact stored model selection ID for Neon. Repeat for each authorized cohort
+tuple on its origin. The query filters on the historical run and turn identities
+and selected model. For a general local scorecard, bind four JSON nulls after
+the two bounds. Completions with unknown UTC placement have separate counts and
+do not contribute to interval timing or the first run start.
+
+A selected-model switch compares consecutive attributed turns on the same
+origin, app thread, and provider instance, including across cascade changes.
+With the Neon filter, the comparison population is incoming Neon selections
+with a qualified predecessor of any model. A missing current or prior
 selection, tied completion timestamps, or a turn without a completion
 timestamp limits that comparison. The scorecard reports the comparison
 denominator and one coverage count for every usage sum.

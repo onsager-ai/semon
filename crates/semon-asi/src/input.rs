@@ -164,7 +164,7 @@ pub struct ManagedRun {
     pub provider_instance_id: String,
     pub timing: ManagedTiming,
     pub selected_model: Option<String>,
-    pub turn: Option<ManagedTurn>,
+    pub turns: Vec<ManagedTurn>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

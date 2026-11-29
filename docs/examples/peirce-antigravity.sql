@@ -1,6 +1,10 @@
--- Bind [inclusive_utc_start, exclusive_utc_end] as RFC 3339 strings.
+-- Bind [inclusive_utc_start, exclusive_utc_end, origin, thread_id, instance_id, selected_model].
+-- UTC bounds are RFC 3339 strings. Three null identity fields select all local threads.
+-- A null selected_model includes all selections.
 WITH bounds AS (
-    SELECT CAST(? AS TIMESTAMPTZ) AS from_utc, CAST(? AS TIMESTAMPTZ) AS until_utc
+    SELECT CAST(? AS TIMESTAMPTZ) AS from_utc, CAST(? AS TIMESTAMPTZ) AS until_utc,
+           CAST(? AS VARCHAR) AS origin, CAST(? AS VARCHAR) AS thread_id,
+           CAST(? AS VARCHAR) AS instance_id, CAST(? AS VARCHAR) AS selected_model
 ), sessions AS (
     SELECT session_uid, machine_key, native_session_id, trajectory_id,
            thread_id, provider_instance_id, thread_created_at, thread_updated_at,
@@ -11,11 +15,17 @@ WITH bounds AS (
     SELECT r.session_uid, count(r.ended_at) AS completed_runs,
            count(*) FILTER (WHERE r.ended_at IS NULL) AS unplaced_runs,
            count(r.duration_ms) AS timed_runs,
-           min(r.started_at) AS first_run_start, max(r.ended_at) AS last_run_end,
+           min(r.started_at) FILTER (WHERE r.ended_at IS NOT NULL) AS first_run_start,
+           max(r.ended_at) AS last_run_end,
            quantile_cont(r.duration_ms, 0.5) AS run_p50_ms,
            quantile_cont(r.duration_ms, 0.9) AS run_p90_ms
-    FROM fact_antigravity_run r CROSS JOIN bounds b
-    WHERE (r.ended_at >= b.from_utc AND r.ended_at < b.until_utc) OR r.ended_at IS NULL
+    FROM fact_antigravity_run r JOIN sessions s USING (session_uid) CROSS JOIN bounds b
+    WHERE ((r.ended_at >= b.from_utc AND r.ended_at < b.until_utc) OR r.ended_at IS NULL)
+      AND (b.selected_model IS NULL OR r.selected_model = b.selected_model)
+      AND (
+          (b.origin IS NULL AND b.thread_id IS NULL AND b.instance_id IS NULL)
+          OR (s.machine_key = b.origin AND r.thread_id = b.thread_id AND r.provider_instance_id = b.instance_id)
+      )
     GROUP BY r.session_uid
 ), ordered_turns AS (
     SELECT t.*, s.machine_key,
@@ -25,8 +35,12 @@ WITH bounds AS (
            count(*) FILTER (WHERE t.ended_at IS NULL) OVER (
                PARTITION BY s.machine_key, t.thread_id, t.provider_instance_id
            ) AS unordered_turns
-    FROM fact_turn t JOIN sessions s USING (session_uid)
+    FROM fact_turn t JOIN sessions s USING (session_uid) CROSS JOIN bounds b
     WHERE t.provider_turn_id IS NOT NULL
+      AND (
+          (b.origin IS NULL AND b.thread_id IS NULL AND b.instance_id IS NULL)
+          OR (s.machine_key = b.origin AND t.thread_id = b.thread_id AND t.provider_instance_id = b.instance_id)
+      )
 ), previous_selection AS (
     SELECT *,
            lag(selected_model) OVER (
@@ -60,12 +74,14 @@ WITH bounds AS (
         FROM previous_selection
     ) t CROSS JOIN bounds b
     WHERE t.ended_at >= b.from_utc AND t.ended_at < b.until_utc
+      AND (b.selected_model IS NULL OR t.selected_model = b.selected_model)
     GROUP BY t.session_uid
 ), unplaced_turns AS (
-    SELECT session_uid, count(*) AS count_unplaced
-    FROM ordered_turns
-    WHERE ended_at IS NULL
-    GROUP BY session_uid
+    SELECT t.session_uid, count(*) AS count_unplaced
+    FROM ordered_turns t CROSS JOIN bounds b
+    WHERE t.ended_at IS NULL
+      AND (b.selected_model IS NULL OR t.selected_model = b.selected_model)
+    GROUP BY t.session_uid
 )
 SELECT s.*,
        coalesce(r.completed_runs, 0) AS completed_runs,
@@ -91,4 +107,7 @@ FROM sessions s
 LEFT JOIN run_stats r USING (session_uid)
 LEFT JOIN turn_stats t USING (session_uid)
 LEFT JOIN unplaced_turns u USING (session_uid)
+CROSS JOIN bounds b
+WHERE (b.origin IS NULL AND b.thread_id IS NULL AND b.instance_id IS NULL AND b.selected_model IS NULL)
+   OR r.session_uid IS NOT NULL OR t.session_uid IS NOT NULL OR u.session_uid IS NOT NULL
 ORDER BY s.session_uid

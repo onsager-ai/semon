@@ -411,14 +411,14 @@ fn managed_turns(output: &mut ProjectedSession, session: &AdmittedSession) -> Re
     };
     let uid = &session.session_uid;
     for run in &managed.runs {
-        let turn_uid = run
-            .turn
-            .as_ref()
-            .map(|turn| format!("{uid}/t/{}", encode_component(&turn.provider_turn_id)));
-        let model = run
-            .turn
-            .as_ref()
-            .and_then(|turn| turn.executed_model.as_deref());
+        let turn_uid = |id: &str| format!("{uid}/t/{}", encode_component(id));
+        let (unique_turn_uid, unique_model) = match run.turns.as_slice() {
+            [turn] => (
+                Some(turn_uid(&turn.provider_turn_id)),
+                turn.executed_model.as_deref(),
+            ),
+            _ => (None, None),
+        };
         add(
             output,
             "fact_antigravity_run",
@@ -431,17 +431,17 @@ fn managed_turns(output: &mut ProjectedSession, session: &AdmittedSession) -> Re
                 ("ended_at", time(run.timing.ended_at)),
                 ("duration_ms", int_opt(run.timing.duration_ms)),
                 ("selected_model", text_opt(run.selected_model.as_deref())),
-                ("turn_uid", text_opt(turn_uid.as_deref())),
-                ("executed_model", text_opt(model)),
+                ("turn_uid", text_opt(unique_turn_uid.as_deref())),
+                ("executed_model", text_opt(unique_model)),
             ]),
         )?;
-        if let (Some(turn), Some(turn_uid)) = (&run.turn, &turn_uid) {
+        for turn in &run.turns {
             let usage = &turn.usage;
             add(
                 output,
                 "fact_turn",
                 row([
-                    ("turn_uid", text(turn_uid)),
+                    ("turn_uid", text(&turn_uid(&turn.provider_turn_id))),
                     ("session_uid", text(uid)),
                     ("initiator", text("unknown")),
                     ("started_at", time(turn.timing.started_at)),
@@ -453,7 +453,7 @@ fn managed_turns(output: &mut ProjectedSession, session: &AdmittedSession) -> Re
                     ("provider_instance_id", text(&run.provider_instance_id)),
                     ("duration_ms", int_opt(turn.timing.duration_ms)),
                     ("selected_model", text_opt(run.selected_model.as_deref())),
-                    ("executed_model", text_opt(model)),
+                    ("executed_model", text_opt(turn.executed_model.as_deref())),
                     ("usage_scope", text_opt(usage.scope)),
                     ("usage_status", text(usage.status.unwrap_or("unknown"))),
                     ("input_tokens", int_opt(usage.input_tokens)),

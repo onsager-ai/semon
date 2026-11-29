@@ -142,7 +142,7 @@ fn antigravity_wal_sources_reach_peirce_through_materialize_and_sql() {
             let bounded = query(
                 local,
                 SCORECARD,
-                r#"["2026-11-01T00:01:15Z","2026-11-01T00:02:15Z"]"#,
+                r#"["2026-11-01T00:01:15Z","2026-11-01T00:02:15Z",null,null,null,null]"#,
             );
             let bounded = keyed(&bounded, "native_session_id");
             assert_eq!(bounded["fixture-cascade+"]["completed_runs"], 1);
@@ -205,6 +205,139 @@ fn antigravity_wal_sources_reach_peirce_through_materialize_and_sql() {
                 .as_u64()
                 .unwrap() as usize,
         )
+    );
+}
+
+#[test]
+fn antigravity_scorecard_scopes_attempt_turns_and_placed_runs_to_the_neon_cohort() {
+    let home = tempfile::tempdir().unwrap();
+    let local = home.path();
+    let (db, _native) = sources(local, "fixture east");
+    db.execute_batch(
+        r#"
+        INSERT INTO orchestration_v2_projection_provider_threads VALUES
+            ('fixture-unbound', NULL, 'antigravity', 'antigravity',
+             '{"nativeThreadRef":{"driver":"antigravity","strength":"strong","nativeId":"fixture-next"}}'),
+            ('fixture-other-thread-provider', 'fixture-other-thread', 'antigravity', 'antigravity', '{}'),
+            ('fixture-other-instance-provider', 'fixture-thread', 'antigravity', 'fixture-other-instance', '{}');
+        INSERT INTO orchestration_v2_projection_threads VALUES
+            ('fixture-other-thread', '2026-11-01T00:00:00Z', '2026-11-01T00:12:00Z', '{}');
+        INSERT INTO orchestration_v2_projection_runs VALUES
+            ('fixture-unplaced', 'fixture-thread', 'fixture-provider-native', 'antigravity', 'completed',
+             '{"startedAt":"2026-10-31T00:00:00Z","modelSelection":{"instanceId":"antigravity","model":"fixture-neon"}}'),
+            ('fixture-other-thread-run', 'fixture-other-thread', 'fixture-other-thread-provider', 'antigravity', 'completed',
+             '{"startedAt":"2026-11-01T00:06:00Z","completedAt":"2026-11-01T00:06:01Z","modelSelection":{"instanceId":"antigravity","model":"fixture-neon"}}'),
+            ('fixture-other-instance-run', 'fixture-thread', 'fixture-other-instance-provider', 'fixture-other-instance', 'completed',
+             '{"startedAt":"2026-11-01T00:06:00Z","completedAt":"2026-11-01T00:06:01Z","modelSelection":{"instanceId":"fixture-other-instance","model":"fixture-neon"}}');
+        INSERT INTO orchestration_v2_projection_run_attempts VALUES
+            ('fixture-unplaced-attempt', 'fixture-thread', 'fixture-unplaced', 'fixture-provider-native', 'antigravity',
+             1, 'completed', NULL, '{"nativeThreadId":"fixture-cascade+"}'),
+            ('fixture-other-thread-attempt', 'fixture-other-thread', 'fixture-other-thread-run', 'fixture-other-thread-provider', 'antigravity',
+             1, 'completed', NULL, '{"nativeThreadId":"fixture-next"}'),
+            ('fixture-other-instance-attempt', 'fixture-thread', 'fixture-other-instance-run', 'fixture-other-instance-provider', 'fixture-other-instance',
+             1, 'completed', NULL, '{"nativeThreadId":"fixture-next"}'),
+            ('fixture-attempt-3-second', 'fixture-thread', 'fixture-run-3', 'fixture-provider-native', 'antigravity',
+             2, 'completed', 'fixture-turn-3-second', '{"nativeThreadId":"fixture-next"}'),
+            ('fixture-attempt-3-bad', 'fixture-thread', 'fixture-run-3', 'fixture-provider-native', 'antigravity',
+             3, 'completed', 'fixture-wrong-forward-pointer', '{"nativeThreadId":"fixture-next"}');
+        INSERT INTO orchestration_v2_projection_provider_turns VALUES
+            ('fixture-turn-3-second', 'fixture-thread', 'fixture-provider-native', 'fixture-attempt-3-second',
+             'completed', '2026-11-01T00:03:16Z', '2026-11-01T00:03:22Z',
+             '{"model":"fixture-second-executed","turnTokenUsage":{"usageScope":"main_agent","usageStatus":"complete","inputTokens":32,"outputTokens":0}}'),
+            ('fixture-turn-3-bad', 'fixture-thread', 'fixture-provider-native', 'fixture-attempt-3-bad',
+             'completed', '2026-11-01T00:03:23Z', '2026-11-01T00:03:24Z', '{}'),
+            ('fixture-other-thread-turn', 'fixture-other-thread', 'fixture-other-thread-provider', 'fixture-other-thread-attempt',
+             'completed', '2026-11-01T00:06:00Z', '2026-11-01T00:06:01Z', '{}'),
+            ('fixture-other-instance-turn', 'fixture-thread', 'fixture-other-instance-provider', 'fixture-other-instance-attempt',
+             'completed', '2026-11-01T00:06:00Z', '2026-11-01T00:06:01Z', '{}');
+        "#,
+    )
+    .unwrap();
+    let output = materialize_command(local, true)
+        .args(["--t3-provider-instance", "fixture-other-instance"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let origin = semon_sessions::read_analytics_namespace(&local.join("state"))
+        .unwrap()
+        .unwrap();
+
+    let runs = query(local, "SELECT * FROM fact_antigravity_run", "[]");
+    let runs = keyed(&runs, "run_id");
+    assert!(runs["fixture-run-3"]["turn_uid"].is_null());
+    assert!(runs["fixture-run-3"]["executed_model"].is_null());
+    assert!(runs.contains_key("fixture-other-thread-run"));
+    assert!(runs.contains_key("fixture-other-instance-run"));
+    let turns = query(local, "SELECT * FROM fact_turn", "[]");
+    let turns = keyed(&turns, "provider_turn_id");
+    for (id, model) in [
+        ("fixture-turn-3", "fixture-executed"),
+        ("fixture-turn-3-second", "fixture-second-executed"),
+    ] {
+        assert_eq!(turns[id]["run_id"], "fixture-run-3");
+        assert_eq!(turns[id]["selected_model"], "fixture-neon");
+        assert_eq!(turns[id]["executed_model"], model);
+    }
+    assert!(!turns.contains_key("fixture-turn-3-bad"));
+
+    let params = |from: &str, until: &str, origin: &str| {
+        json!([
+            from,
+            until,
+            origin,
+            "fixture-thread",
+            "antigravity",
+            "fixture-neon"
+        ])
+        .to_string()
+    };
+    let from = "2026-11-01T00:00:00Z";
+    let until = "2026-11-02T00:00:00Z";
+    let result = query(local, SCORECARD, &params(from, until, &origin));
+    let result = keyed(&result, "native_session_id");
+    let original = &result["fixture-cascade+"];
+    assert!(original["thread_id"].is_null());
+    assert_eq!(original["completed_runs"], 1);
+    assert_eq!(original["unplaced_runs"], 1);
+    assert_eq!(
+        original["first_run_start"],
+        runs["fixture-run-1"]["started_at"]
+    );
+    assert_eq!(original["completed_turns"], 1);
+    assert_eq!(original["observed_input_tokens"], 12);
+    let next = &result["fixture-next"];
+    assert_eq!(next["completed_runs"], 3);
+    assert_eq!(next["timed_runs"], 1);
+    assert_eq!(next["completed_turns"], 3);
+    assert_eq!(next["timed_turns"], 1);
+    assert_eq!(next["comparable_selection_pairs"], 2);
+    assert_eq!(next["selected_model_switches"], 1);
+    assert_eq!(next["executed_model_turns"], 2);
+    assert_eq!(next["input_observed_turns"], 1);
+    assert_eq!(next["observed_input_tokens"], 32);
+    assert_eq!(next["observed_output_tokens"], 0);
+
+    let empty = query(
+        local,
+        SCORECARD,
+        &params(until, "2026-11-03T00:00:00Z", &origin),
+    );
+    let empty = keyed(&empty, "native_session_id");
+    assert_eq!(empty.len(), 1);
+    assert_eq!(empty["fixture-cascade+"]["completed_runs"], 0);
+    assert_eq!(empty["fixture-cascade+"]["unplaced_runs"], 1);
+    assert!(empty["fixture-cascade+"]["first_run_start"].is_null());
+    assert_eq!(
+        query(
+            local,
+            SCORECARD,
+            &params(from, until, "fixture-wrong-origin")
+        )["rows"],
+        json!([])
     );
 }
 
@@ -359,7 +492,7 @@ fn materialize(root: &Path, qualified: bool) -> String {
 }
 
 fn bounds() -> String {
-    json!(["2026-11-01T00:00:00Z", "2026-11-02T00:00:00Z"]).to_string()
+    r#"["2026-11-01T00:00:00Z","2026-11-02T00:00:00Z",null,null,null,null]"#.to_owned()
 }
 
 fn query(root: &Path, sql: &str, parameters: &str) -> Value {

@@ -91,7 +91,8 @@ impl ManagedAntigravitySources {
                     ))
                 },
             )?;
-            let Some((owner, driver)) = agreed(rows.iter().map(|row| (&row.0, row.1.as_str())))
+            let Some((Some(owner), driver)) =
+                agreed(rows.iter().map(|row| (row.0.as_ref(), row.1.as_str())))
             else {
                 continue;
             };
@@ -173,7 +174,7 @@ impl ManagedAntigravitySources {
             )?;
             if !runs
                 .iter()
-                .all(|run| run.0 == *provider && run.1 == "completed")
+                .all(|run| run.0.as_ref() == Some(provider) && run.1 == "completed")
             {
                 continue;
             }
@@ -185,14 +186,19 @@ impl ManagedAntigravitySources {
             let Some(session) = native.get_mut(cascade) else {
                 continue;
             };
-            let turn = self.link_turn(db, provider, cascade, &attempts)?;
+            let mut turns = Vec::new();
+            for attempt in &attempts {
+                if let Some(turn) = self.link_turn(db, provider, cascade, attempt)? {
+                    turns.push(turn);
+                }
+            }
             session.runs.push(ManagedRun {
                 run_id,
                 thread_id: provider.thread.clone(),
                 provider_instance_id: provider.instance.clone(),
                 timing: timing(runs.iter().map(|run| (run.2, run.3))),
                 selected_model: agreed(runs.into_iter().map(|run| run.4)).flatten(),
-                turn,
+                turns,
             });
         }
         Ok(())
@@ -203,28 +209,21 @@ impl ManagedAntigravitySources {
         db: &Connection,
         provider: &Owner,
         cascade: &str,
-        attempts: &[Attempt],
+        attempt: &Attempt,
     ) -> rusqlite::Result<Option<ManagedTurn>> {
-        let mut linked = None;
-        for attempt in attempts {
-            let ids = read(
-                db,
-                "SELECT DISTINCT provider_turn_id FROM orchestration_v2_projection_provider_turns
-                 WHERE run_attempt_id = ?1 AND status = 'completed'",
-                [&attempt.id],
-                |row| row.get::<_, String>(0),
-            )?;
-            match ids.as_slice() {
-                [] if attempt.forward.is_empty() => continue,
-                [id] if linked.is_none() && attempt.forward.iter().all(|pointer| pointer == id) => {
-                    linked = Some((attempt, id.clone()));
-                }
-                _ => return Ok(None),
-            }
-        }
-        let Some((attempt, id)) = linked else {
+        let ids = read(
+            db,
+            "SELECT DISTINCT provider_turn_id FROM orchestration_v2_projection_provider_turns
+             WHERE run_attempt_id = ?1 AND status = 'completed'",
+            [&attempt.id],
+            |row| row.get::<_, String>(0),
+        )?;
+        let [id] = ids.as_slice() else {
             return Ok(None);
         };
+        if attempt.forward.iter().any(|pointer| pointer != id) {
+            return Ok(None);
+        }
         let rows = read(
             db,
             "SELECT thread_id, provider_thread_id, run_attempt_id, status, started_at, completed_at,
@@ -243,7 +242,7 @@ impl ManagedAntigravitySources {
             rusqlite::params![id, self.executed_model_writer && eligible_model_cascade(cascade)],
             |row| {
                 Ok((
-                    row.get::<_, String>(0)? == provider.thread
+                    row.get::<_, Option<String>>(0)?.as_ref() == Some(&provider.thread)
                         && row.get::<_, Option<String>>(1)?.as_ref() == Some(&provider.provider)
                         && row.get::<_, Option<String>>(2)?.as_ref() == Some(&attempt.id)
                         && row.get::<_, String>(3)? == "completed",
@@ -258,7 +257,7 @@ impl ManagedAntigravitySources {
             return Ok(None);
         }
         Ok(Some(ManagedTurn {
-            provider_turn_id: id,
+            provider_turn_id: id.clone(),
             timing: timing(rows.iter().map(|row| (row.1, row.2))),
             executed_model: agreed(rows.iter().map(|row| row.3.clone())).flatten(),
             usage: agreed(rows.into_iter().map(|row| row.4)).unwrap_or_default(),
@@ -279,9 +278,10 @@ impl ManagedAntigravitySources {
         };
         // This is a witness to the admitted metadata, never a claimed byte
         // prefix of either SQLite file. No source path or payload is published.
-        let generation = hex::encode(Sha256::digest(format!(
-            "{session_uid}\n{managed_antigravity:?}"
-        )));
+        let generation = format!(
+            "{:x}",
+            Sha256::digest(format!("{session_uid}\n{managed_antigravity:?}"))
+        );
         let profile = if self.executed_model_writer {
             EXECUTED_MODEL_WRITER
         } else {
@@ -367,7 +367,7 @@ fn completed_attempts(
             [&id],
             |row| {
                 Ok((
-                    owner(row)? == *provider
+                    owner(row)?.as_ref() == Some(provider)
                         && row.get::<_, String>(3)? == run
                         && row.get::<_, String>(4)? == "completed"
                         && row.get::<_, i64>(5)? > 0,
@@ -473,12 +473,16 @@ fn read<T>(
     db.prepare_cached(sql)?.query_map(args, map)?.collect()
 }
 
-fn owner(row: &rusqlite::Row<'_>) -> rusqlite::Result<Owner> {
-    Ok(Owner {
-        thread: row.get(0)?,
-        provider: row.get::<_, Option<String>>(1)?.unwrap_or_default(),
-        instance: row.get::<_, Option<String>>(2)?.unwrap_or_default(),
-    })
+fn owner(row: &rusqlite::Row<'_>) -> rusqlite::Result<Option<Owner>> {
+    let (Some(thread), Some(provider), Some(instance)) = (row.get(0)?, row.get(1)?, row.get(2)?)
+    else {
+        return Ok(None);
+    };
+    Ok(Some(Owner {
+        thread,
+        provider,
+        instance,
+    }))
 }
 
 fn json(row: &rusqlite::Row<'_>, column: usize) -> rusqlite::Result<Value> {
