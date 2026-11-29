@@ -205,7 +205,10 @@ FTS5 over index bodies, in each namespace's ingest index:
 - `body(body_uid, session_uid, turn_uid, step_uid, part, ord, ts, text)`, where
   `part` is one of `user`, `assistant`, `command`, `tool_output` and `error`,
   and `step_uid` is `null` for parts no step owns. `body_uid` is
-  `{turn_uid or step_uid}/b/{part}/{ord}`.
+  `{turn_uid or step_uid}/b/{part}/{ord}/{digest}`. The lowercase SHA-256
+  digest covers the JSON tuple `[session_uid, turn_uid, step_uid, part, ord,
+  ts, text]` with namespace-relative UIDs. It stays within origin-local
+  body storage and reads.
 - Stored `session_uid`, `turn_uid`, `step_uid` and `body_uid` are namespace-relative:
   they begin with `{harness}/{native_session_id}`, using the same component encoding
   as analytics. Responses prefix the validated namespace from
@@ -221,7 +224,8 @@ FTS5 over index bodies, in each namespace's ingest index:
 - `body_fts`: external-content FTS5 using `unicode61 remove_diacritics 2`.
   The bundled SQLite build already enables FTS5. Insert/delete triggers maintain
   postings in the source transaction. `body_source` tracks source contributions;
-  copied identical bodies share a row and conflicting content refuses ingestion.
+  identical projected bodies share a row. Distinct projected bodies keep
+  separate rows and source contributions even when their native positions agree.
 - Catalog publication reconciles a continuation's body owner to the same native
   lineage owner used by analytics. Only an actual owner change rekeys existing
   bodies; ordinary append and publication do not revisit historical text.
