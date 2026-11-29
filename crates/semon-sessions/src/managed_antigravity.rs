@@ -1,0 +1,578 @@
+//! Origin-local, metadata-only Antigravity ACP 1.5.18 and T3 projection reader.
+//! Read-only SQLite connections retain WAL visibility. The source files never
+//! enter the Event Index, the body channel or a remote receiver.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs, io,
+    path::{Path, PathBuf},
+};
+
+use chrono::{DateTime, FixedOffset};
+use rusqlite::{Connection, OpenFlags, Params};
+use semon_asi::input::{
+    AdmittedSession, Coverage, Derivation, ManagedAntigravity, ManagedRun, ManagedThread,
+    ManagedTiming, ManagedTurn, ManagedUsage, ParentMethod, RecordedVersions, Repo, Role, Session,
+    SourceWitness, Status, UNKNOWN_REPO_KEY, encode_component,
+};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+
+pub const EXECUTED_MODEL_WRITER: &str = "5d94090ed031fd37d27cca847f571ab5ce2da26c";
+
+/// One locally authorized cohort. An execution writer pin is an attestation
+/// about the selected observations, not a claim based on an installed version.
+pub struct ManagedAntigravitySources {
+    pub conversations: PathBuf,
+    pub t3_db: PathBuf,
+    pub provider_instances: BTreeSet<String>,
+    pub executed_model_writer: bool,
+}
+
+#[derive(Default)]
+struct NativeSession {
+    trajectory: String,
+    current: Vec<ManagedThread>,
+    runs: Vec<ManagedRun>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct Owner {
+    thread: String,
+    provider: String,
+    instance: String,
+}
+
+impl ManagedAntigravitySources {
+    pub(crate) fn read(&self, origin: &str) -> io::Result<Vec<AdmittedSession>> {
+        let mut native = read_native(&self.conversations)?;
+        let t3 = read_only(&self.t3_db).map_err(|e| source_error("T3 projections", e))?;
+        self.link(&t3, &mut native)
+            .map_err(|e| source_error("T3 projections", e))?;
+        Ok(native
+            .into_iter()
+            .map(|(cascade, evidence)| self.session(origin, cascade, evidence))
+            .collect())
+    }
+
+    fn link(
+        &self,
+        db: &Connection,
+        native: &mut BTreeMap<String, NativeSession>,
+    ) -> rusqlite::Result<()> {
+        let mut providers = BTreeSet::new();
+        for instance in &self.provider_instances {
+            providers.extend(read(
+                db,
+                "SELECT DISTINCT provider_thread_id FROM orchestration_v2_projection_provider_threads
+                 WHERE provider_instance_id = ?1 AND driver = 'antigravity'",
+                [instance],
+                |row| row.get::<_, String>(0),
+            )?);
+        }
+        for provider in providers {
+            let rows = read(
+                db,
+                "SELECT thread_id, provider_thread_id, provider_instance_id, driver,
+                        payload_json -> '$.nativeThreadRef.driver',
+                        payload_json -> '$.nativeThreadRef.strength',
+                        payload_json -> '$.nativeThreadRef.nativeId'
+                 FROM orchestration_v2_projection_provider_threads WHERE provider_thread_id = ?1",
+                [&provider],
+                |row| {
+                    Ok((
+                        owner(row)?,
+                        row.get::<_, String>(3)?,
+                        (
+                            json_string(row, 4)?,
+                            json_string(row, 5)?,
+                            json_string(row, 6)?,
+                        ),
+                    ))
+                },
+            )?;
+            let Some((owner, driver)) = agreed(rows.iter().map(|row| (&row.0, row.1.as_str())))
+            else {
+                continue;
+            };
+            if driver != "antigravity" || !self.provider_instances.contains(&owner.instance) {
+                continue;
+            }
+            let threads = read(
+                db,
+                "SELECT created_at, updated_at, payload_json -> '$.modelSelection.model',
+                        payload_json -> '$.modelSelection.instanceId'
+                 FROM orchestration_v2_projection_threads WHERE thread_id = ?1",
+                [&owner.thread],
+                |row| {
+                    Ok((
+                        read_time(row, 0)?,
+                        read_time(row, 1)?,
+                        selection(row, 2, &owner.instance)?,
+                    ))
+                },
+            )?;
+            if threads.is_empty() {
+                continue;
+            }
+            // A conflicting current reference cannot veto a separately qualified
+            // historical binding.
+            if let Some((Some(driver), Some(strength), Some(cascade))) =
+                agreed(rows.iter().map(|row| &row.2))
+                && driver == "antigravity"
+                && strength == "strong"
+                && let Some(session) = native.get_mut(cascade)
+            {
+                session.current.push(ManagedThread {
+                    thread_id: owner.thread.clone(),
+                    provider_instance_id: owner.instance.clone(),
+                    created_at: agreed(threads.iter().map(|row| row.0))
+                        .flatten()
+                        .map(utc_ms),
+                    updated_at: agreed(threads.iter().map(|row| row.1))
+                        .flatten()
+                        .map(utc_ms),
+                    selected_model: agreed(threads.iter().map(|row| row.2.clone())).flatten(),
+                });
+            }
+            self.link_runs(db, owner, native)?;
+        }
+        Ok(())
+    }
+
+    fn link_runs(
+        &self,
+        db: &Connection,
+        provider: &Owner,
+        native: &mut BTreeMap<String, NativeSession>,
+    ) -> rusqlite::Result<()> {
+        let run_ids = read(
+            db,
+            "SELECT DISTINCT run_id FROM orchestration_v2_projection_runs
+             WHERE provider_thread_id = ?1 AND status = 'completed' ORDER BY run_id",
+            [&provider.provider],
+            |row| row.get::<_, String>(0),
+        )?;
+        for run_id in run_ids {
+            let runs = read(
+                db,
+                "SELECT thread_id, provider_thread_id, provider_instance_id, status,
+                        payload_json -> '$.startedAt', payload_json -> '$.completedAt',
+                        payload_json -> '$.modelSelection.model', payload_json -> '$.modelSelection.instanceId'
+                 FROM orchestration_v2_projection_runs WHERE run_id = ?1",
+                [&run_id],
+                |row| {
+                    Ok((
+                        owner(row)?,
+                        row.get::<_, String>(3)?,
+                        parse_time(json_string(row, 4)?.as_deref()),
+                        parse_time(json_string(row, 5)?.as_deref()),
+                        selection(row, 6, &provider.instance)?,
+                    ))
+                },
+            )?;
+            if !runs
+                .iter()
+                .all(|run| run.0 == *provider && run.1 == "completed")
+            {
+                continue;
+            }
+            let attempts = completed_attempts(db, provider, &run_id)?;
+            let Some(cascade) = agreed(attempts.iter().map(|attempt| attempt.cascade.as_str()))
+            else {
+                continue;
+            };
+            let Some(session) = native.get_mut(cascade) else {
+                continue;
+            };
+            let turn = self.link_turn(db, provider, cascade, &attempts)?;
+            session.runs.push(ManagedRun {
+                run_id,
+                thread_id: provider.thread.clone(),
+                provider_instance_id: provider.instance.clone(),
+                timing: timing(runs.iter().map(|run| (run.2, run.3))),
+                selected_model: agreed(runs.into_iter().map(|run| run.4)).flatten(),
+                turn,
+            });
+        }
+        Ok(())
+    }
+
+    fn link_turn(
+        &self,
+        db: &Connection,
+        provider: &Owner,
+        cascade: &str,
+        attempts: &[Attempt],
+    ) -> rusqlite::Result<Option<ManagedTurn>> {
+        let mut linked = None;
+        for attempt in attempts {
+            let ids = read(
+                db,
+                "SELECT DISTINCT provider_turn_id FROM orchestration_v2_projection_provider_turns
+                 WHERE run_attempt_id = ?1 AND status = 'completed'",
+                [&attempt.id],
+                |row| row.get::<_, String>(0),
+            )?;
+            match ids.as_slice() {
+                [] if attempt.forward.is_empty() => continue,
+                [id] if linked.is_none() && attempt.forward.iter().all(|pointer| pointer == id) => {
+                    linked = Some((attempt, id.clone()));
+                }
+                _ => return Ok(None),
+            }
+        }
+        let Some((attempt, id)) = linked else {
+            return Ok(None);
+        };
+        let rows = read(
+            db,
+            "SELECT thread_id, provider_thread_id, run_attempt_id, status, started_at, completed_at,
+                    CASE WHEN ?2 THEN payload_json -> '$.model' END,
+                    json_object(
+                        'scope', payload_json -> '$.turnTokenUsage.usageScope',
+                        'status', payload_json -> '$.turnTokenUsage.usageStatus',
+                        'input', payload_json -> '$.turnTokenUsage.inputTokens',
+                        'output', payload_json -> '$.turnTokenUsage.outputTokens',
+                        'cached', payload_json -> '$.turnTokenUsage.cachedInputTokens',
+                        'creation', payload_json -> '$.turnTokenUsage.cacheCreationTokens',
+                        'reasoning', payload_json -> '$.turnTokenUsage.reasoningTokens',
+                        'children', payload_json -> '$.turnTokenUsage.hasSubagents'
+                    )
+             FROM orchestration_v2_projection_provider_turns WHERE provider_turn_id = ?1",
+            rusqlite::params![id, self.executed_model_writer && eligible_model_cascade(cascade)],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)? == provider.thread
+                        && row.get::<_, Option<String>>(1)?.as_ref() == Some(&provider.provider)
+                        && row.get::<_, Option<String>>(2)?.as_ref() == Some(&attempt.id)
+                        && row.get::<_, String>(3)? == "completed",
+                    read_time(row, 4)?,
+                    read_time(row, 5)?,
+                    json_string(row, 6)?,
+                    usage(&json(row, 7)?),
+                ))
+            },
+        )?;
+        if rows.is_empty() || rows.iter().any(|row| !row.0) {
+            return Ok(None);
+        }
+        Ok(Some(ManagedTurn {
+            provider_turn_id: id,
+            timing: timing(rows.iter().map(|row| (row.1, row.2))),
+            executed_model: agreed(rows.iter().map(|row| row.3.clone())).flatten(),
+            usage: agreed(rows.into_iter().map(|row| row.4)).unwrap_or_default(),
+        }))
+    }
+
+    fn session(&self, origin: &str, cascade: String, evidence: NativeSession) -> AdmittedSession {
+        let session_uid = format!(
+            "{}/antigravity/{}",
+            encode_component(origin),
+            encode_component(&cascade)
+        );
+        let current_thread = agreed(evidence.current);
+        let managed_antigravity = ManagedAntigravity {
+            trajectory_id: evidence.trajectory,
+            current_thread,
+            runs: evidence.runs,
+        };
+        // This is a witness to the admitted metadata, never a claimed byte
+        // prefix of either SQLite file. No source path or payload is published.
+        let generation = hex::encode(Sha256::digest(format!(
+            "{session_uid}\n{managed_antigravity:?}"
+        )));
+        let profile = if self.executed_model_writer {
+            EXECUTED_MODEL_WRITER
+        } else {
+            "execution-unqualified"
+        };
+        AdmittedSession {
+            session_uid,
+            source_witness: SourceWitness {
+                generation: generation.clone(),
+                sources: Vec::new(),
+            },
+            derivation: Derivation {
+                activity_generation: generation,
+                producer_version: format!("managed-acp-1.5.18/t3/{profile}"),
+                parser_version: None,
+                index_incarnation: None,
+                computed_at: None,
+            },
+            versions: RecordedVersions {
+                transform: semon_asi::ANALYTICS_TRANSFORM_VERSION,
+                rules: 0,
+                price: "unpriced".into(),
+                taxonomy: None,
+                coverage: Coverage {
+                    session_count: 1,
+                    ..Coverage::default()
+                },
+            },
+            session: Session {
+                machine: origin.to_owned(),
+                harness: "antigravity".into(),
+                native_session_id: cascade,
+                role: Role::Unknown,
+                parent_session_uid: None,
+                parent_method: ParentMethod::None,
+                lane_root_uid: None,
+                repo: Repo {
+                    key: UNKNOWN_REPO_KEY.into(),
+                    repo_id: None,
+                    local_path: None,
+                    display_name: UNKNOWN_REPO_KEY.into(),
+                },
+                branch: None,
+                status: Status::Unknown,
+                started_at: None,
+                ended_at: None,
+                reported_usd: None,
+            },
+            managed_antigravity: Some(managed_antigravity),
+            steps: Vec::new(),
+            compactions: Vec::new(),
+            usage_complete: false,
+            prices: Vec::new(),
+        }
+    }
+}
+
+struct Attempt {
+    id: String,
+    cascade: String,
+    forward: BTreeSet<String>,
+}
+
+fn completed_attempts(
+    db: &Connection,
+    provider: &Owner,
+    run: &str,
+) -> rusqlite::Result<Vec<Attempt>> {
+    let ids = read(
+        db,
+        "SELECT DISTINCT attempt_id FROM orchestration_v2_projection_run_attempts
+         WHERE run_id = ?1 AND status = 'completed'",
+        [run],
+        |row| row.get::<_, String>(0),
+    )?;
+    let mut attempts = Vec::new();
+    for id in ids {
+        let rows = read(
+            db,
+            "SELECT thread_id, provider_thread_id, provider_instance_id, run_id, status,
+                    attempt_ordinal, payload_json -> '$.nativeThreadId', provider_turn_id
+             FROM orchestration_v2_projection_run_attempts WHERE attempt_id = ?1",
+            [&id],
+            |row| {
+                Ok((
+                    owner(row)? == *provider
+                        && row.get::<_, String>(3)? == run
+                        && row.get::<_, String>(4)? == "completed"
+                        && row.get::<_, i64>(5)? > 0,
+                    json_string(row, 6)?,
+                    row.get::<_, Option<String>>(7)?,
+                ))
+            },
+        )?;
+        if rows.iter().any(|row| !row.0) {
+            return Ok(Vec::new());
+        }
+        let Some(cascade) = agreed(rows.iter().map(|row| row.1.clone())).flatten() else {
+            return Ok(Vec::new());
+        };
+        attempts.push(Attempt {
+            id,
+            cascade,
+            forward: rows.into_iter().filter_map(|row| row.2).collect(),
+        });
+    }
+    Ok(attempts)
+}
+
+fn read_native(directory: &Path) -> io::Result<BTreeMap<String, NativeSession>> {
+    let mut sessions = BTreeMap::new();
+    for entry in fs::read_dir(directory)? {
+        let entry = entry?;
+        let path = entry.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("db")
+            || !entry.file_type()?.is_file()
+        {
+            continue;
+        }
+        let cascade = path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid Antigravity cascade filename",
+                )
+            })?;
+        let db = read_only(&path).map_err(|e| source_error("ACP conversation", e))?;
+        let rows = read(
+            &db,
+            "SELECT trajectory_id, cascade_id FROM trajectory_meta LIMIT 2",
+            [],
+            |row| {
+                Ok((
+                    row.get::<_, Option<String>>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                ))
+            },
+        )
+        .map_err(|e| source_error("ACP conversation identity", e))?;
+        match rows.as_slice() {
+            [(Some(trajectory), Some(id))]
+                if id == cascade && trajectory != id && !trajectory.is_empty() =>
+            {
+                sessions.insert(
+                    cascade.to_owned(),
+                    NativeSession {
+                        trajectory: trajectory.clone(),
+                        ..NativeSession::default()
+                    },
+                );
+            }
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "ACP conversation does not have one matching cascade and distinct trajectory",
+                ));
+            }
+        }
+    }
+    Ok(sessions)
+}
+
+fn read_only(path: &Path) -> rusqlite::Result<Connection> {
+    let db = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?;
+    db.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA query_only=ON; BEGIN DEFERRED")?;
+    Ok(db)
+}
+
+fn source_error(source: &str, error: rusqlite::Error) -> io::Error {
+    // SQLite statement errors can quote payload-derived data and source paths.
+    // Expose only the stage and SQLite error code.
+    let code = error.sqlite_error_code();
+    io::Error::other(format!("{source} read refused ({code:?})"))
+}
+
+fn read<T>(
+    db: &Connection,
+    sql: &str,
+    args: impl Params,
+    map: impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+) -> rusqlite::Result<Vec<T>> {
+    db.prepare_cached(sql)?.query_map(args, map)?.collect()
+}
+
+fn owner(row: &rusqlite::Row<'_>) -> rusqlite::Result<Owner> {
+    Ok(Owner {
+        thread: row.get(0)?,
+        provider: row.get::<_, Option<String>>(1)?.unwrap_or_default(),
+        instance: row.get::<_, Option<String>>(2)?.unwrap_or_default(),
+    })
+}
+
+fn json(row: &rusqlite::Row<'_>, column: usize) -> rusqlite::Result<Value> {
+    Ok(row
+        .get::<_, Option<String>>(column)?
+        .as_deref()
+        .and_then(|value| serde_json::from_str(value).ok())
+        .unwrap_or(Value::Null))
+}
+
+fn json_string(row: &rusqlite::Row<'_>, column: usize) -> rusqlite::Result<Option<String>> {
+    Ok(json(row, column)?
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned))
+}
+
+fn selection(
+    row: &rusqlite::Row<'_>,
+    column: usize,
+    instance: &str,
+) -> rusqlite::Result<Option<String>> {
+    if json_string(row, column + 1)?.as_deref() == Some(instance) {
+        json_string(row, column)
+    } else {
+        Ok(None)
+    }
+}
+
+fn eligible_model_cascade(cascade: &str) -> bool {
+    !cascade.is_empty()
+        && cascade.len() <= 64
+        && cascade
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+}
+
+fn usage(value: &Value) -> ManagedUsage {
+    if value["scope"].as_str() != Some("main_agent") {
+        return ManagedUsage::default();
+    }
+    let status = match value["status"].as_str() {
+        Some("complete") => "complete",
+        Some("partial") => "partial",
+        Some("unavailable") => "unavailable",
+        _ => return ManagedUsage::default(),
+    };
+    let counter = |key: &str| {
+        value[key]
+            .as_i64()
+            .filter(|count| status != "unavailable" && *count >= 0)
+    };
+    ManagedUsage {
+        scope: Some("main_agent"),
+        status: Some(status),
+        input_tokens: counter("input"),
+        output_tokens: counter("output"),
+        cached_input_tokens: counter("cached"),
+        cache_creation_tokens: counter("creation"),
+        reasoning_tokens: counter("reasoning"),
+        has_subagents: value["children"].as_bool(),
+    }
+}
+
+fn agreed<T: PartialEq>(observations: impl IntoIterator<Item = T>) -> Option<T> {
+    let mut observations = observations.into_iter();
+    let first = observations.next()?;
+    observations.all(|next| next == first).then_some(first)
+}
+
+type Instant = DateTime<FixedOffset>;
+
+fn parse_time(value: Option<&str>) -> Option<Instant> {
+    DateTime::parse_from_rfc3339(value?).ok()
+}
+
+fn read_time(row: &rusqlite::Row<'_>, column: usize) -> rusqlite::Result<Option<Instant>> {
+    Ok(parse_time(row.get::<_, Option<String>>(column)?.as_deref()))
+}
+
+fn utc_ms(time: Instant) -> i64 {
+    time.timestamp_millis()
+}
+
+fn timing(rows: impl Iterator<Item = (Option<Instant>, Option<Instant>)> + Clone) -> ManagedTiming {
+    let start = agreed(rows.clone().map(|row| row.0)).flatten();
+    let end = agreed(rows.map(|row| row.1)).flatten();
+    let duration_ms = match (start, end) {
+        (Some(start), Some(end)) if end >= start => Some((end - start).num_milliseconds()),
+        _ => None,
+    };
+    ManagedTiming {
+        started_at: start.map(utc_ms),
+        ended_at: end.map(utc_ms),
+        duration_ms,
+    }
+}

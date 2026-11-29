@@ -1,0 +1,419 @@
+#![cfg(feature = "asi-query")]
+
+use std::{collections::BTreeMap, fs, path::Path, process::Command};
+
+use rusqlite::{Connection, params};
+use serde_json::{Value, json};
+
+const MANIFEST: &str =
+    include_str!("../../../tests/fixtures/compatibility/antigravity-acp-1.5.18/manifest.json");
+const PROJECTIONS: &str = include_str!(
+    "../../../tests/fixtures/compatibility/antigravity-acp-1.5.18/t3-projections.jsonl"
+);
+const CASCADE: &str = include_str!(
+    "../../../tests/fixtures/compatibility/antigravity-acp-1.5.18/conversations/fixture-cascade+.db.sql"
+);
+const NEXT: &str = include_str!(
+    "../../../tests/fixtures/compatibility/antigravity-acp-1.5.18/conversations/fixture-next.db.sql"
+);
+const SCORECARD: &str = include_str!("../../../docs/examples/peirce-antigravity.sql");
+const PRIVATE: &str = "synthetic-private-content-must-stay-in-source";
+
+#[test]
+fn antigravity_wal_sources_reach_peirce_through_materialize_and_sql() {
+    let manifest: Value = serde_json::from_str(MANIFEST).unwrap();
+    let east = tempfile::tempdir().unwrap();
+    let west = tempfile::tempdir().unwrap();
+    let mut session_cascades = Vec::new();
+    let mut timing_population = (0, 0);
+    for (fixture_origin, local) in [("fixture east", east.path()), ("fixture/west", west.path())] {
+        let (db, native) = sources(local, fixture_origin);
+        let origin = materialize(local, false);
+        let before = query(local, SCORECARD, &bounds());
+        assert_eq!(before["asi_schema_version"], 6);
+        let scorecard = keyed(&before, "native_session_id");
+        session_cascades.extend(
+            scorecard
+                .values()
+                .map(|row| row["session_uid"].as_str().unwrap().to_owned()),
+        );
+        let cascade = &scorecard["fixture-cascade+"];
+        assert_eq!(
+            cascade["session_uid"],
+            format!("{origin}/antigravity/fixture-cascade%2B")
+        );
+        assert_eq!(cascade["trajectory_id"], "fixture-trajectory");
+        assert_eq!(cascade["observed_input_tokens"], 12);
+        assert!(cascade["observed_estimated_usd"].is_null());
+        let runs = query(
+            local,
+            "SELECT * FROM fact_antigravity_run ORDER BY run_id",
+            "[]",
+        );
+        let turns = query(local, "SELECT * FROM fact_turn ORDER BY turn_uid", "[]");
+        let sessions = query(
+            local,
+            "SELECT * FROM dim_session WHERE harness_key = 'antigravity'",
+            "[]",
+        );
+        let current = sessions["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| !row[index(&sessions, "thread_id")].is_null())
+            .unwrap();
+        let current_expected = &manifest["expected"]["current_thread"][fixture_origin];
+        assert_eq!(
+            current[index(&sessions, "session_uid")],
+            fixture_uid(current_expected[0].as_str().unwrap(), &origin)
+        );
+        assert!(current[index(&sessions, "started_at")].is_null());
+        assert_eq!(
+            current[index(&sessions, "thread_selected_model")],
+            current_expected[3]
+        );
+        assert!(!current[index(&sessions, "thread_created_at")].is_null());
+        assert!(!current[index(&sessions, "thread_updated_at")].is_null());
+
+        let expected_runs = manifest["expected"]["runs"][fixture_origin]
+            .as_object()
+            .unwrap();
+        let run_rows = keyed(&runs, "run_id");
+        assert_eq!(run_rows.len(), expected_runs.len());
+        for (id, expected) in expected_runs {
+            let actual = &run_rows[id.as_str()];
+            assert_eq!(
+                actual["session_uid"],
+                fixture_uid(expected[0].as_str().unwrap(), &origin)
+            );
+            assert_eq!(actual["duration_ms"], expected[1]);
+            assert_eq!(actual["selected_model"], expected[2]);
+            assert_eq!(actual["thread_id"], "fixture-thread");
+            assert_eq!(actual["provider_instance_id"], "antigravity");
+            timing_population.0 += usize::from(!actual["duration_ms"].is_null());
+        }
+        let turn_rows = keyed(&turns, "turn_uid");
+        let expected_turns = manifest["expected"]["turns"].as_object().unwrap();
+        let fixture_prefix = if fixture_origin == "fixture east" {
+            "fixture%20east/"
+        } else {
+            "fixture%2Fwest/"
+        };
+        assert_eq!(
+            turn_rows.len(),
+            expected_turns
+                .keys()
+                .filter(|id| id.starts_with(fixture_prefix))
+                .count()
+        );
+        for (id, expected) in expected_turns
+            .iter()
+            .filter(|(id, _)| id.starts_with(fixture_prefix))
+        {
+            let uid = fixture_uid(id, &origin);
+            let actual = &turn_rows[uid.as_str()];
+            assert_eq!(actual["duration_ms"], expected[0]);
+            assert_eq!(actual["selected_model"], expected[1]);
+            assert_eq!(actual["usage_status"], expected[3]);
+            assert!(actual["executed_model"].is_null());
+            assert!(actual["usd_est"].is_null());
+            timing_population.1 += usize::from(!actual["duration_ms"].is_null());
+        }
+
+        if fixture_origin == "fixture east" {
+            let zero = &turn_rows
+                [format!("{origin}/antigravity/fixture-cascade%2B/t/fixture-turn-2").as_str()];
+            assert_eq!(zero["input_tokens"], 0);
+            assert_eq!(zero["output_tokens"], 0);
+            assert_eq!(zero["has_subagents"], true);
+            assert!(zero["cache_creation_tokens"].is_null());
+            assert!(run_rows["fixture-run-7"]["turn_uid"].is_null());
+            assert_eq!(cascade["timed_runs"], 1);
+            assert_eq!(cascade["timed_turns"], 2);
+            assert_eq!(cascade["selected_model_switches"], 1);
+            assert_eq!(cascade["input_observed_turns"], 2);
+            assert_eq!(cascade["creation_observed_turns"], 1);
+            let next = &scorecard["fixture-next"];
+            assert_eq!(next["completed_runs"], 4);
+            assert_eq!(next["completed_turns"], 3);
+            assert_eq!(next["timed_turns"], 0);
+            assert_eq!(next["comparable_selection_pairs"], 1);
+            assert!(next["observed_input_tokens"].is_null());
+            let bounded = query(
+                local,
+                SCORECARD,
+                r#"["2026-11-01T00:01:15Z","2026-11-01T00:02:15Z"]"#,
+            );
+            let bounded = keyed(&bounded, "native_session_id");
+            assert_eq!(bounded["fixture-cascade+"]["completed_runs"], 1);
+            assert_eq!(bounded["fixture-cascade+"]["completed_turns"], 1);
+
+            // Replay order and duplication do not change published observations.
+            // The reviewed later-writer fixture explicitly qualifies its model path.
+            db.execute_batch("DELETE FROM orchestration_v2_projection_provider_turns")
+                .unwrap();
+            insert_projections(&db, fixture_origin, true, Some("provider_turns"));
+            assert_eq!(materialize(local, true), origin);
+            let turn_result = query(local, "SELECT * FROM fact_turn ORDER BY turn_uid", "[]");
+            let actual_turns = keyed(&turn_result, "turn_uid");
+            for (id, expected) in expected_turns
+                .iter()
+                .filter(|(id, _)| id.starts_with(fixture_prefix))
+            {
+                let uid = fixture_uid(id, &origin);
+                assert_eq!(actual_turns[uid.as_str()]["executed_model"], expected[2]);
+                for key in ["duration_ms", "selected_model", "usage_status"] {
+                    assert_eq!(
+                        actual_turns[uid.as_str()][key],
+                        turn_rows[uid.as_str()][key]
+                    );
+                }
+            }
+            let qualified = &actual_turns
+                [format!("{origin}/antigravity/fixture-next/t/fixture-turn-3").as_str()];
+            assert_eq!(qualified["usage_scope"], "main_agent");
+            assert_eq!(qualified["has_subagents"], false);
+            assert!(qualified["input_tokens"].is_null());
+            assert!(qualified["usd_est"].is_null());
+
+            // A refused native identity supplies no replacement generation.
+            native[0]
+                .execute("UPDATE trajectory_meta SET cascade_id = 'wrong'", [])
+                .unwrap();
+            let output = materialize_command(local, false).output().unwrap();
+            assert!(!output.status.success());
+            assert!(String::from_utf8_lossy(&output.stderr).contains("matching cascade"));
+            assert_eq!(
+                query(local, "SELECT * FROM fact_turn ORDER BY turn_uid", "[]")["rows"],
+                turn_result["rows"]
+            );
+        }
+        assert_eq!(
+            query(local, "SELECT count(*) FROM fact_step", "[]")["rows"],
+            json!([[0]])
+        );
+    }
+    assert_eq!(session_cascades.len(), 3);
+    assert_ne!(session_cascades[0], session_cascades[2]);
+    assert_eq!(
+        timing_population,
+        (
+            manifest["expected"]["timing_populations"]["runs"]
+                .as_u64()
+                .unwrap() as usize,
+            manifest["expected"]["timing_populations"]["turns"]
+                .as_u64()
+                .unwrap() as usize,
+        )
+    );
+}
+
+fn fixture_uid(uid: &str, origin: &str) -> String {
+    format!("{origin}/{}", uid.split_once('/').unwrap().1)
+}
+
+fn sources(root: &Path, origin: &str) -> (Connection, Vec<Connection>) {
+    let conversations = root.join("conversations");
+    fs::create_dir(&conversations).unwrap();
+    let mut native = Vec::new();
+    for (id, sql) in [("fixture-cascade+", CASCADE), ("fixture-next", NEXT)] {
+        if id == "fixture-next" && origin != "fixture east" {
+            continue;
+        }
+        let db = wal_db(&conversations.join(format!("{id}.db")));
+        db.execute_batch(sql).unwrap();
+        db.execute_batch("CREATE TABLE private_source_body (value TEXT)")
+            .unwrap();
+        db.execute("INSERT INTO private_source_body VALUES (?1)", [PRIVATE])
+            .unwrap();
+        native.push(db);
+    }
+    let db = wal_db(&root.join("t3.sqlite3"));
+    db.execute_batch(
+        "CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT, created_at TEXT, updated_at TEXT, payload_json TEXT);
+         CREATE TABLE orchestration_v2_projection_provider_threads (provider_thread_id TEXT, thread_id TEXT, driver TEXT, provider_instance_id TEXT, payload_json TEXT);
+         CREATE TABLE orchestration_v2_projection_runs (run_id TEXT, thread_id TEXT, provider_thread_id TEXT, provider_instance_id TEXT, status TEXT, payload_json TEXT);
+         CREATE TABLE orchestration_v2_projection_run_attempts (attempt_id TEXT, thread_id TEXT, run_id TEXT, provider_thread_id TEXT, provider_instance_id TEXT, attempt_ordinal INTEGER, status TEXT, provider_turn_id TEXT, payload_json TEXT);
+         CREATE TABLE orchestration_v2_projection_provider_turns (provider_turn_id TEXT, thread_id TEXT, provider_thread_id TEXT, run_attempt_id TEXT, status TEXT, started_at TEXT, completed_at TEXT, payload_json TEXT);
+         CREATE INDEX thread_key ON orchestration_v2_projection_threads(thread_id);
+         CREATE INDEX provider_key ON orchestration_v2_projection_provider_threads(provider_thread_id);
+         CREATE INDEX provider_instance ON orchestration_v2_projection_provider_threads(provider_instance_id);
+         CREATE INDEX run_key ON orchestration_v2_projection_runs(run_id);
+         CREATE INDEX run_provider ON orchestration_v2_projection_runs(provider_thread_id);
+         CREATE INDEX attempt_key ON orchestration_v2_projection_run_attempts(attempt_id);
+         CREATE INDEX attempt_run ON orchestration_v2_projection_run_attempts(run_id);
+         CREATE INDEX turn_key ON orchestration_v2_projection_provider_turns(provider_turn_id);
+         CREATE INDEX turn_attempt ON orchestration_v2_projection_provider_turns(run_attempt_id);",
+    )
+    .unwrap();
+    insert_projections(&db, origin, false, None);
+    (db, native)
+}
+
+fn wal_db(path: &Path) -> Connection {
+    let db = Connection::open(path).unwrap();
+    db.execute_batch("PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0")
+        .unwrap();
+    db
+}
+
+fn insert_projections(db: &Connection, origin: &str, reverse: bool, only: Option<&str>) {
+    let mut rows = PROJECTIONS.lines().collect::<Vec<_>>();
+    if reverse {
+        rows.reverse();
+    }
+    for line in rows {
+        let row: Value = serde_json::from_str(line).unwrap();
+        if row["origin"] != origin {
+            continue;
+        }
+        let get = |key: &str| row[key].as_str();
+        let full_table = get("table").unwrap();
+        let table = full_table
+            .strip_prefix("orchestration_v2_projection_")
+            .unwrap();
+        if only.is_some_and(|only| only != table) {
+            continue;
+        }
+        let mut payload = row["payload_json"].clone();
+        payload["private_body"] = json!(PRIVATE);
+        let payload = payload.to_string();
+        let thread = get("thread_id");
+        let provider = get("provider_thread_id");
+        let instance = get("provider_instance_id");
+        let status = get("status");
+        match table {
+            "threads" => db.execute(
+                "INSERT INTO orchestration_v2_projection_threads VALUES (?,?,?,?)",
+                params![thread, get("created_at"), get("updated_at"), payload],
+            ),
+            "provider_threads" => db.execute(
+                "INSERT INTO orchestration_v2_projection_provider_threads VALUES (?,?,?,?,?)",
+                params![provider, thread, get("driver"), instance, payload],
+            ),
+            "runs" => db.execute(
+                "INSERT INTO orchestration_v2_projection_runs VALUES (?,?,?,?,?,?)",
+                params![get("run_id"), thread, provider, instance, status, payload],
+            ),
+            "run_attempts" => db.execute(
+                "INSERT INTO orchestration_v2_projection_run_attempts VALUES (?,?,?,?,?,?,?,?,?)",
+                params![
+                    get("attempt_id"),
+                    thread,
+                    get("run_id"),
+                    provider,
+                    instance,
+                    row["attempt_ordinal"].as_i64(),
+                    status,
+                    get("provider_turn_id"),
+                    payload,
+                ],
+            ),
+            "provider_turns" => db.execute(
+                "INSERT INTO orchestration_v2_projection_provider_turns VALUES (?,?,?,?,?,?,?,?)",
+                params![
+                    get("provider_turn_id"),
+                    thread,
+                    provider,
+                    get("run_attempt_id"),
+                    status,
+                    get("started_at"),
+                    get("completed_at"),
+                    payload,
+                ],
+            ),
+            _ => panic!("unexpected synthetic source table"),
+        }
+        .unwrap();
+    }
+}
+
+fn materialize_command(root: &Path, qualified: bool) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_semon"));
+    command
+        .args(["analytics", "materialize", "--antigravity-conversations"])
+        .arg(root.join("conversations"))
+        .arg("--t3-db")
+        .arg(root.join("t3.sqlite3"))
+        .args(["--t3-provider-instance", "antigravity", "--cache"])
+        .arg(root.join("state/index.json"));
+    if qualified {
+        command.args([
+            "--t3-executed-model-writer",
+            semon_sessions::EXECUTED_MODEL_WRITER,
+        ]);
+    }
+    command
+}
+
+fn materialize(root: &Path, qualified: bool) -> String {
+    let output = materialize_command(root, qualified).output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    semon_sessions::read_analytics_namespace(&root.join("state"))
+        .unwrap()
+        .unwrap()
+}
+
+fn bounds() -> String {
+    json!(["2026-11-01T00:00:00Z", "2026-11-02T00:00:00Z"]).to_string()
+}
+
+fn query(root: &Path, sql: &str, parameters: &str) -> Value {
+    let output = Command::new(env!("CARGO_BIN_EXE_semon"))
+        .args([
+            "query",
+            "sql",
+            "--query",
+            sql,
+            "--params",
+            parameters,
+            "--timeout-ms",
+            "10000",
+            "--cache",
+        ])
+        .arg(root.join("state/index.json"))
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        output.status.success(),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!stdout.contains(PRIVATE));
+    serde_json::from_str(&stdout).unwrap()
+}
+
+fn index(query: &Value, key: &str) -> usize {
+    query["columns"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|column| column["name"] == key)
+        .unwrap()
+}
+
+fn keyed<'a>(query: &'a Value, key: &str) -> BTreeMap<&'a str, BTreeMap<&'a str, Value>> {
+    let columns = query["columns"].as_array().unwrap();
+    let index = index(query, key);
+    query["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| {
+            let values = row.as_array().unwrap();
+            (
+                values[index].as_str().unwrap(),
+                columns
+                    .iter()
+                    .zip(values)
+                    .map(|(column, value)| (column["name"].as_str().unwrap(), value.clone()))
+                    .collect(),
+            )
+        })
+        .collect()
+}

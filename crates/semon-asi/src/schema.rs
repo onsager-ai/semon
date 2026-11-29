@@ -9,7 +9,7 @@ use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
 
 /// Bumped on any change to a table, column, type, class or enum set. A store whose
 /// manifest carries another version is refused (asi-store.md, Version bumps).
-pub const ASI_SCHEMA_VERSION: u32 = 5;
+pub const ASI_SCHEMA_VERSION: u32 = 6;
 
 /// Name of the generation column the writer appends to every file.
 pub const GEN_COLUMN: &str = "_gen";
@@ -455,7 +455,100 @@ pub static FACT_TURN: Table = Table {
         en("initiator", INITIATOR, "Who started the turn."),
         ts_opt("started_at", "Start of the turn, when known."),
         ts_opt("ended_at", "End of the turn; null while it runs."),
-        num("step_count", "steps", "Steps in the turn."),
+        num_opt(
+            "step_count",
+            "steps",
+            "Steps in the turn when the source relates them.",
+        ),
+        key_opt("provider_turn_id", "Origin-local T3 provider-turn ID."),
+        key_opt("run_id", "Origin-local T3 run ID."),
+        key_opt("thread_id", "Origin-local T3 app thread ID."),
+        key_opt(
+            "provider_instance_id",
+            "T3 provider instance of the historical run.",
+        ),
+        num_opt(
+            "duration_ms",
+            "ms",
+            "Elapsed Antigravity provider-turn time for a valid UTC pair.",
+        ),
+        label_opt(
+            "selected_model",
+            "Model selected on the exact linked T3 run.",
+        ),
+        label_opt(
+            "executed_model",
+            "Main-agent execution model reported by a qualified Antigravity writer.",
+        ),
+        en_opt(
+            "usage_scope",
+            &["main_agent"],
+            "Scope of qualified Antigravity turn usage.",
+        ),
+        en_opt(
+            "usage_status",
+            &["complete", "partial", "unavailable", "unknown"],
+            "Availability of turn usage.",
+        ),
+        num_opt(
+            "input_tokens",
+            "tokens",
+            "Reported main-agent input including cache reads and writes.",
+        ),
+        num_opt(
+            "output_tokens",
+            "tokens",
+            "Reported main-agent output including reasoning.",
+        ),
+        num_opt(
+            "cached_input_tokens",
+            "tokens",
+            "Cache read subset of input.",
+        ),
+        num_opt(
+            "cache_creation_tokens",
+            "tokens",
+            "Cache creation subset of input.",
+        ),
+        num_opt("reasoning_tokens", "tokens", "Reasoning subset of output."),
+        flag_opt(
+            "has_subagents",
+            "Reported child presence; supplies no child usage.",
+        ),
+        real_opt(
+            "usd_est",
+            "usd",
+            "Estimated turn cost when execution and exact rates qualify.",
+        ),
+    ],
+};
+
+pub static FACT_ANTIGRAVITY_RUN: Table = Table {
+    name: "fact_antigravity_run",
+    grain: "One attributed completed T3 run.",
+    kind: Kind::Session,
+    sort_time: Some("started_at"),
+    columns: &[
+        key("session_uid", "Historical native session UID."),
+        key("run_id", "Origin-local T3 run ID."),
+        key("thread_id", "Origin-local T3 app thread ID."),
+        key(
+            "provider_instance_id",
+            "T3 provider instance of the historical run.",
+        ),
+        ts_opt("started_at", "Run start from T3."),
+        ts_opt("ended_at", "Run completion from T3."),
+        num_opt(
+            "duration_ms",
+            "ms",
+            "Elapsed run time for a valid UTC pair.",
+        ),
+        label_opt("selected_model", "Model selected on this T3 run."),
+        key_opt("turn_uid", "Unique attributed completed provider turn."),
+        label_opt(
+            "executed_model",
+            "Observed execution model of the unique attributed turn.",
+        ),
     ],
 };
 
@@ -682,6 +775,34 @@ pub static DIM_SESSION: Table = Table {
         en("status", STATUS, "Session status."),
         ts_opt("started_at", "Start of the session, when known."),
         ts_opt("ended_at", "End of the session; null while it runs."),
+        key(
+            "native_session_id",
+            "Origin-local native session identifier.",
+        ),
+        key_opt(
+            "trajectory_id",
+            "Antigravity trajectory identifier, distinct from the cascade.",
+        ),
+        key_opt(
+            "thread_id",
+            "Current strong T3 app thread binding for Antigravity.",
+        ),
+        key_opt(
+            "provider_instance_id",
+            "T3 provider instance of the current binding.",
+        ),
+        ts_opt(
+            "thread_created_at",
+            "Creation of the currently bound T3 app thread.",
+        ),
+        ts_opt(
+            "thread_updated_at",
+            "Last update of the currently bound T3 app thread.",
+        ),
+        label_opt(
+            "thread_selected_model",
+            "Current model selection of the bound T3 app thread.",
+        ),
     ],
 };
 
@@ -753,10 +874,11 @@ pub static DIM_PRICE: Table = Table {
 };
 
 /// Every analytics table, facts first.
-pub static TABLES: [&Table; 14] = [
+pub static TABLES: [&Table; 15] = [
     &FACT_STEP,
     &FACT_TOOL_CALL,
     &FACT_TURN,
+    &FACT_ANTIGRAVITY_RUN,
     &FACT_SESSION,
     &FACT_COMPACTION,
     &FACT_LABEL,
@@ -787,6 +909,7 @@ mod tests {
             "fact_step",
             "fact_tool_call",
             "fact_turn",
+            "fact_antigravity_run",
             "fact_session",
             "fact_compaction",
             "fact_label",

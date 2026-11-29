@@ -539,6 +539,25 @@ impl Owner {
         ))
     }
 
+    /// Read and publish one origin-local managed Antigravity snapshot.
+    pub fn materialize_managed_antigravity(
+        self,
+        config: &AnalyticsWriterConfig,
+        sources: &crate::ManagedAntigravitySources,
+    ) -> Result<u64, String> {
+        let (_, mut store) = self.bind(config)?;
+        let sessions = sources
+            .read(&config.namespace)
+            .map_err(|error| error.to_string())?;
+        semon_asi::publish::publish_managed_antigravity(
+            &mut store,
+            &config.namespace,
+            sessions,
+            target_versions(),
+        )
+        .map_err(|error| error.to_string())
+    }
+
     fn bind(
         self,
         config: &AnalyticsWriterConfig,

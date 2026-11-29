@@ -29,10 +29,9 @@ new body access, archive access or control authority.
 
 ## Pilot fields
 
-ASI v5 already defines the identity and timestamp columns in `dim_session` and
-`fact_turn`. Antigravity population of those columns and the supplemental run,
-thread, model and usage fields below are pilot proposals. The generated
-[v5 schema](../reference/asi-schema.md) describes the current interface.
+ASI v6 exposes the managed snapshot in `dim_session`, `fact_antigravity_run`
+and `fact_turn`. The generated [schema reference](../reference/asi-schema.md)
+lists the exact types, nullability and field meanings.
 
 Use the T3 provider-thread ID to select completed runs and join `run_id` to
 completed attempts. Attribute a run to a native session only when its
@@ -62,7 +61,7 @@ can qualify independently.
 | Executed model | On a qualified writer, provider-turn `payload_json.model` is the reported main-agent execution model. Attribute it to a run only through that run's unique qualified turn. The shared `turnTokenUsage.models` array can identify reported execution only with verified provider provenance for that observation. An unqualified array, multiple models without allocation, or disagreement cannot establish one model for the counters. The deployed sample has neither field. The later ACP writer and shared schema are pinned in the source witness. |
 | Token usage | Observe T3 provider turn `turnTokenUsage` with `usageScope`, `usageStatus`, `inputTokens`, `outputTokens`, `cachedInputTokens`, `cacheCreationTokens`, `reasoningTokens` and `hasSubagents`. Input already includes cache reads and writes. Output already includes reasoning. Keep the subsets separate and never add them back to their parents. `main_agent` with `complete` describes the main agent's reported turn usage. `hasSubagents` supplies no child counters. |
 | Usage availability | Map omitted counters to null and preserve explicit zero and false. An explicit `unavailable` report preserves its scope and status with absent counters. Missing or conflicting usage stays unknown while the qualified completed turn still counts. Preserve status for partial reports and leave unsupported totals unknown. |
-| Reference price and estimated cost | Semon resolves only exact models.dev provider/model rates for the verified executed model and applicable usage categories. Estimates carry models.dev provenance and remain separate from billed amounts. Missing execution evidence, usage or applicable rates leaves cost unknown. Any billed amount, including a gateway charge, is evidence for reconciliation inside Semon only. |
+| Reference price and estimated cost | Semon requires exact models.dev provider/model rates for the verified executed model and applicable usage categories. The pilot sources lack the qualified provider and rate inputs for this calculation. `fact_turn.usd_est` is null. |
 
 Peirce can group qualified turns by selected model if it labels that dimension
 as selected. Unknown values remain unknown in Semon and in consumers. A sum over
@@ -71,6 +70,56 @@ model calls have different grains. The pilot makes no model-call count claim.
 The existing per-response accounting path cannot treat these turn counters as
 response counters. [UID rules](asi-store.md#identity) ·
 [Existing usage model](native-usage-storage.md)
+
+## Materialize and query
+
+Run the following in an authorized origin-local environment with a Semon build
+that enables `asi-query`. Use the ACP `conversations` directory, the T3 SQLite
+projection database on the same origin, and that origin's existing Semon cache
+stem. Pass the complete provider-instance set with one
+`--t3-provider-instance` argument per instance.
+
+```sh
+semon analytics materialize \
+  --cache "$semon_cache" \
+  --antigravity-conversations "$acp_conversations" \
+  --t3-db "$t3_state_db" \
+  --t3-provider-instance antigravity
+
+semon query sql --query "$(cat docs/examples/peirce-antigravity.sql)" \
+  --cache "$semon_cache" \
+  --params '["2026-11-28T00:00:00Z","2026-11-29T00:00:00Z"]'
+```
+
+Managed materialization is a one-shot snapshot of the named source inventory.
+It publishes through the Analytics Store writer lock. Run it again to refresh.
+The regular native-log materializer has its own inventory and checkpoint.
+Native sessions absent from a later managed snapshot retain their published
+facts under the Analytics Store's source-missing rule. A refused read leaves
+the previous publication intact. Native start/end, step grouping, and
+step-based `fact_session` totals are unavailable for these sessions.
+
+`dim_session` exposes the native cascade as `native_session_id`, separately
+from `trajectory_id`. Its `thread_id`, `provider_instance_id`,
+`thread_created_at`, `thread_updated_at`, and `thread_selected_model`
+describe the qualified current binding. Use the run and turn tables' own
+`thread_id` and `provider_instance_id` for historical attribution.
+
+The [Peirce SQL](../examples/peirce-antigravity.sql) returns per-session counts
+and timing coverage within the half-open UTC interval. It reports completions
+with unknown UTC placement separately. A selected-model switch compares
+consecutive attributed turns on the same origin, app thread, and provider
+instance, including across cascade changes. A missing current or prior
+selection, tied completion timestamps, or a turn without a completion
+timestamp limits that comparison. The scorecard reports the comparison
+denominator and one coverage count for every usage sum.
+
+Executed models default to unknown. Supply
+`--t3-executed-model-writer 5d94090ed031fd37d27cca847f571ab5ce2da26c` only
+when the selected projection's model observations have verified provenance
+from that writer. The option records that attestation. An installed version
+alone does not establish the provenance of historical rows. The deployed
+T3 v0.1.13 evidence and unqualified usage model arrays leave execution unknown.
 
 ## Acceptance evidence
 
@@ -84,5 +133,7 @@ reproduce the joins and counts and expose gaps.
 
 The [synthetic fixture](../../tests/fixtures/compatibility/antigravity-acp-1.5.18/manifest.json)
 exercises the source keys, turn join, replay handling and usage gaps with
-fabricated values. The pilot producer and Semon read surface are follow-up work.
+fabricated values. The feature-enabled Rust CI runs the Semon materializer and
+the Peirce SQL against those projections in synthetic WAL databases. The
+seven-session cohort remains the separate live pilot acceptance baseline.
 [Source witness](../../tests/fixtures/compatibility/antigravity-acp-1.5.18/source-witness.md)

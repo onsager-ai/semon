@@ -10,7 +10,7 @@ use crate::{
     error::{Error, Result},
     input::{
         Activity, AdmittedSession, ContextBand, Price, PriceUnit, RateKind, Step, Trigger,
-        UNKNOWN_REPO_KEY, UsageOwner, WasteKind,
+        UNKNOWN_REPO_KEY, UsageOwner, WasteKind, encode_component,
     },
     schema::{self, Type},
 };
@@ -90,8 +90,13 @@ pub fn project(session: &AdmittedSession) -> Result<ProjectedSession> {
         )?;
     }
 
-    for turn in turns(session)? {
-        add(&mut output, "fact_turn", turn)?;
+    if session.managed_antigravity.is_some() {
+        managed_turns(&mut output, session)?;
+    } else {
+        for turn in turns(session)? {
+            add(&mut output, "fact_turn", turn)?;
+        }
+        add(&mut output, "fact_session", session_row(session)?)?;
     }
     for compact in &session.compactions {
         add(
@@ -108,7 +113,6 @@ pub fn project(session: &AdmittedSession) -> Result<ProjectedSession> {
         )?;
     }
 
-    add(&mut output, "fact_session", session_row(session)?)?;
     add(
         &mut output,
         "dim_machine",
@@ -125,6 +129,8 @@ pub fn project(session: &AdmittedSession) -> Result<ProjectedSession> {
             ("display_name", text(&session.session.harness)),
         ]),
     )?;
+    let managed = session.managed_antigravity.as_ref();
+    let thread = managed.and_then(|metadata| metadata.current_thread.as_ref());
     add(
         &mut output,
         "dim_session",
@@ -150,6 +156,25 @@ pub fn project(session: &AdmittedSession) -> Result<ProjectedSession> {
             ("status", text(status(session.session.status))),
             ("started_at", time(session.session.started_at)),
             ("ended_at", time(session.session.ended_at)),
+            (
+                "native_session_id",
+                text(&session.session.native_session_id),
+            ),
+            (
+                "trajectory_id",
+                text_opt(managed.map(|m| m.trajectory_id.as_str())),
+            ),
+            ("thread_id", text_opt(thread.map(|t| t.thread_id.as_str()))),
+            (
+                "provider_instance_id",
+                text_opt(thread.map(|t| t.provider_instance_id.as_str())),
+            ),
+            ("thread_created_at", time(thread.and_then(|t| t.created_at))),
+            ("thread_updated_at", time(thread.and_then(|t| t.updated_at))),
+            (
+                "thread_selected_model",
+                text_opt(thread.and_then(|t| t.selected_model.as_deref())),
+            ),
         ]),
     )?;
     add(
@@ -359,9 +384,93 @@ fn turns(session: &AdmittedSession) -> Result<Vec<Row>> {
                 ("started_at", time(started)),
                 ("ended_at", time(ended)),
                 ("step_count", int_u64(count)?),
+                ("provider_turn_id", text_opt(None)),
+                ("run_id", text_opt(None)),
+                ("thread_id", text_opt(None)),
+                ("provider_instance_id", text_opt(None)),
+                ("duration_ms", int_opt(None)),
+                ("selected_model", text_opt(None)),
+                ("executed_model", text_opt(None)),
+                ("usage_scope", text_opt(None)),
+                ("usage_status", text_opt(None)),
+                ("input_tokens", int_opt(None)),
+                ("output_tokens", int_opt(None)),
+                ("cached_input_tokens", int_opt(None)),
+                ("cache_creation_tokens", int_opt(None)),
+                ("reasoning_tokens", int_opt(None)),
+                ("has_subagents", boolean(None)),
+                ("usd_est", float(None)),
             ]))
         })
         .collect()
+}
+
+fn managed_turns(output: &mut ProjectedSession, session: &AdmittedSession) -> Result<()> {
+    let Some(managed) = &session.managed_antigravity else {
+        return Ok(());
+    };
+    let uid = &session.session_uid;
+    for run in &managed.runs {
+        let turn_uid = run
+            .turn
+            .as_ref()
+            .map(|turn| format!("{uid}/t/{}", encode_component(&turn.provider_turn_id)));
+        let model = run
+            .turn
+            .as_ref()
+            .and_then(|turn| turn.executed_model.as_deref());
+        add(
+            output,
+            "fact_antigravity_run",
+            row([
+                ("session_uid", text(uid)),
+                ("run_id", text(&run.run_id)),
+                ("thread_id", text(&run.thread_id)),
+                ("provider_instance_id", text(&run.provider_instance_id)),
+                ("started_at", time(run.timing.started_at)),
+                ("ended_at", time(run.timing.ended_at)),
+                ("duration_ms", int_opt(run.timing.duration_ms)),
+                ("selected_model", text_opt(run.selected_model.as_deref())),
+                ("turn_uid", text_opt(turn_uid.as_deref())),
+                ("executed_model", text_opt(model)),
+            ]),
+        )?;
+        if let (Some(turn), Some(turn_uid)) = (&run.turn, &turn_uid) {
+            let usage = &turn.usage;
+            add(
+                output,
+                "fact_turn",
+                row([
+                    ("turn_uid", text(turn_uid)),
+                    ("session_uid", text(uid)),
+                    ("initiator", text("unknown")),
+                    ("started_at", time(turn.timing.started_at)),
+                    ("ended_at", time(turn.timing.ended_at)),
+                    ("step_count", int_opt(None)),
+                    ("provider_turn_id", text(&turn.provider_turn_id)),
+                    ("run_id", text(&run.run_id)),
+                    ("thread_id", text(&run.thread_id)),
+                    ("provider_instance_id", text(&run.provider_instance_id)),
+                    ("duration_ms", int_opt(turn.timing.duration_ms)),
+                    ("selected_model", text_opt(run.selected_model.as_deref())),
+                    ("executed_model", text_opt(model)),
+                    ("usage_scope", text_opt(usage.scope)),
+                    ("usage_status", text(usage.status.unwrap_or("unknown"))),
+                    ("input_tokens", int_opt(usage.input_tokens)),
+                    ("output_tokens", int_opt(usage.output_tokens)),
+                    ("cached_input_tokens", int_opt(usage.cached_input_tokens)),
+                    (
+                        "cache_creation_tokens",
+                        int_opt(usage.cache_creation_tokens),
+                    ),
+                    ("reasoning_tokens", int_opt(usage.reasoning_tokens)),
+                    ("has_subagents", boolean(usage.has_subagents)),
+                    ("usd_est", float(None)),
+                ]),
+            )?;
+        }
+    }
+    Ok(())
 }
 
 fn dates(session: &AdmittedSession) -> Vec<Row> {
@@ -740,6 +849,7 @@ mod tests {
                 ended_at: Some(1_700_000_001_000),
                 reported_usd: None,
             },
+            managed_antigravity: None,
             steps,
             compactions: Vec::new(),
             usage_complete: true,

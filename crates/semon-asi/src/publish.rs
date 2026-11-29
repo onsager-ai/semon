@@ -84,7 +84,7 @@ pub fn publish_cycle<C: Clock, I: AnalyticsInput>(
         )));
     }
     let complete = batch.complete;
-    let generation = update_for_batch(store, batch, versions)
+    let generation = update_for_batch(store, batch, versions, false)
         .and_then(|update| store.publish(&update))
         .map_err(PublishError::Store)?;
     Ok(PublishProgress {
@@ -93,10 +93,48 @@ pub fn publish_cycle<C: Clock, I: AnalyticsInput>(
     })
 }
 
+/// Publish the complete origin-local managed Antigravity snapshot under the
+/// same writer lock as the warehouse. Its inventory and journal are separate
+/// from the Index's native log inventory.
+pub fn publish_managed_antigravity<C: Clock>(
+    store: &mut Store<C>,
+    namespace: &str,
+    sessions: Vec<crate::input::AdmittedSession>,
+    mut versions: Versions,
+) -> crate::Result<u64> {
+    let prefix = format!("{}/antigravity/", encode_component(namespace));
+    let mut session_uids = BTreeSet::new();
+    let mut changes = Vec::new();
+    for session in sessions {
+        let uid = &session.session_uid;
+        if !uid.starts_with(&prefix) || session.managed_antigravity.is_none() {
+            return Err(Error::invalid(
+                "not a managed Antigravity session for this origin",
+            ));
+        }
+        session_uids.insert(uid.clone());
+        changes.push(SessionChange::SourceRestored {
+            session_uid: uid.clone(),
+        });
+        changes.push(SessionChange::Admitted(Box::new(session)));
+    }
+    versions.transform = ANALYTICS_TRANSFORM_VERSION;
+    let batch = crate::input::AdmittedBatch {
+        namespace: namespace.to_owned(),
+        checkpoint: String::new(),
+        complete: true,
+        reconciliation: crate::input::Reconciliation::ReplaceNamespace { session_uids },
+        changes,
+    };
+    let update = update_for_batch(store, batch, versions, true)?;
+    store.publish(&update)
+}
+
 fn update_for_batch<C: Clock>(
     store: &Store<C>,
     batch: crate::input::AdmittedBatch,
     versions: Versions,
+    managed_antigravity: bool,
 ) -> crate::Result<Update> {
     let mut facts = BTreeMap::<&'static str, Vec<Row>>::new();
     let mut dimensions = BTreeMap::<&'static str, Vec<Row>>::new();
@@ -170,8 +208,10 @@ fn update_for_batch<C: Clock>(
 
     if let crate::input::Reconciliation::ReplaceNamespace { session_uids } = batch.reconciliation {
         let namespace_prefix = format!("{}/", encode_component(&batch.namespace));
+        let managed_prefix = format!("{namespace_prefix}antigravity/");
         for session_uid in store.live_map().keys() {
             if session_uid.starts_with(&namespace_prefix)
+                && session_uid.starts_with(&managed_prefix) == managed_antigravity
                 && !session_uids.contains(session_uid)
                 && !removed.contains(session_uid)
             {
@@ -198,7 +238,9 @@ fn update_for_batch<C: Clock>(
         }
     }
     let mut checkpoints = BTreeMap::new();
-    checkpoints.insert(batch.namespace, batch.checkpoint);
+    if !managed_antigravity {
+        checkpoints.insert(batch.namespace, batch.checkpoint);
+    }
     let durable_revision = crate::durable::append_export(store, &mut tables)?;
     Ok(Update {
         tables,
@@ -651,6 +693,7 @@ mod tests {
                 ended_at: Some(1_700_000_001_000),
                 reported_usd: None,
             },
+            managed_antigravity: None,
             steps: step
                 .into_iter()
                 .map(|step| Step {

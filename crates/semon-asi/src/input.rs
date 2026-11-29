@@ -129,6 +129,7 @@ pub struct AdmittedSession {
     pub derivation: Derivation,
     pub versions: RecordedVersions,
     pub session: Session,
+    pub managed_antigravity: Option<ManagedAntigravity>,
     pub steps: Vec<Step>,
     pub compactions: Vec<Compaction>,
     /// Every projected step carried a complete StepFacts usage observation.
@@ -136,6 +137,61 @@ pub struct AdmittedSession {
     /// The exact historical price rows referenced by `steps`. It is empty only
     /// when every step is unpriced; callers must not fill it from current rates.
     pub prices: Vec<Price>,
+}
+
+/// Qualified, origin-local ACP/T3 metadata. Run and provider-turn grains do
+/// not enter the per-response step accounting path.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ManagedAntigravity {
+    pub trajectory_id: String,
+    pub current_thread: Option<ManagedThread>,
+    pub runs: Vec<ManagedRun>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ManagedThread {
+    pub thread_id: String,
+    pub provider_instance_id: String,
+    pub created_at: Option<i64>,
+    pub updated_at: Option<i64>,
+    pub selected_model: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ManagedRun {
+    pub run_id: String,
+    pub thread_id: String,
+    pub provider_instance_id: String,
+    pub timing: ManagedTiming,
+    pub selected_model: Option<String>,
+    pub turn: Option<ManagedTurn>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ManagedTiming {
+    pub started_at: Option<i64>,
+    pub ended_at: Option<i64>,
+    pub duration_ms: Option<i64>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ManagedTurn {
+    pub provider_turn_id: String,
+    pub timing: ManagedTiming,
+    pub executed_model: Option<String>,
+    pub usage: ManagedUsage,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ManagedUsage {
+    pub scope: Option<&'static str>,
+    pub status: Option<&'static str>,
+    pub input_tokens: Option<i64>,
+    pub output_tokens: Option<i64>,
+    pub cached_input_tokens: Option<i64>,
+    pub cache_creation_tokens: Option<i64>,
+    pub reasoning_tokens: Option<i64>,
+    pub has_subagents: Option<bool>,
 }
 
 /// Producer evidence recorded in the admitted SQLite snapshot. Unknown derivation
