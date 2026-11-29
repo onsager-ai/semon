@@ -839,6 +839,57 @@ mod tests {
     }
 
     #[test]
+    fn host_rebuild_preserves_divergent_bodies_from_distinct_claude_sources() {
+        let (_stage, options) = fixture();
+        let sources = [
+            ("first", "originalneedle"),
+            ("second", "variantneedle"),
+            ("third", "originalneedle"),
+        ]
+        .map(|(project, text)| {
+            let path = options
+                .claude_home
+                .join(format!("projects/{project}/shared.jsonl"));
+            let bytes = format!(
+                "{}\n",
+                serde_json::json!({
+                    "type": "user", "sessionId": "shared", "uuid": "message",
+                    "message": {"role": "user", "content": text}
+                })
+            )
+            .into_bytes();
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, &bytes).unwrap();
+            (path, bytes, text)
+        });
+        let old = refused(&options, store::SCHEMA_VERSION - 1);
+        let old_bytes = fs::read(&old).unwrap();
+        let namespace = Namespace::new("local").unwrap();
+        let cache = sqlite::open_index(&options, &namespace).unwrap();
+        assert_eq!(active_path(&options.cache), rebuilt_path(&options.cache));
+        assert_eq!(fs::read(old).unwrap(), old_bytes);
+
+        let db = rusqlite::Connection::open(active_path(&options.cache)).unwrap();
+        let body_ids = sources.map(|(path, bytes, text)| {
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+            assert_eq!(
+                cache.committed_rebuild_ledger(&path).unwrap().offset,
+                bytes.len() as u64
+            );
+            db.query_row(
+                "SELECT body.body_uid FROM body_fts
+                 JOIN body ON body.rowid=body_fts.rowid JOIN body_source USING(body_uid)
+                 WHERE body_fts MATCH ?1 AND source_path=?2",
+                [text, path.to_str().unwrap()],
+                |row| row.get::<_, String>(0),
+            )
+            .unwrap()
+        });
+        assert_ne!(body_ids[0], body_ids[1]);
+        assert_eq!(body_ids[0], body_ids[2]);
+    }
+
+    #[test]
     fn host_rebuilds_unsupported_stores_from_native_and_archive_custody() {
         for version in [0, store::SCHEMA_VERSION - 1, store::SCHEMA_VERSION + 1] {
             let (_stage, options) = fixture();
