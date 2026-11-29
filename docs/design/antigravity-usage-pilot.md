@@ -110,6 +110,9 @@ from `trajectory_id`. Its `thread_id`, `provider_instance_id`,
 `thread_created_at`, `thread_updated_at`, and `thread_selected_model`
 describe the qualified current binding. Use the run and turn tables' own
 `thread_id` and `provider_instance_id` for historical attribution.
+Raw cascade, trajectory, app thread, instance, run and provider-turn IDs are
+available through origin-local SQL. Governed exports use qualified UIDs under
+the export policy.
 
 The [Peirce SQL](../examples/peirce-antigravity.sql) returns per-session counts
 and timing coverage within the half-open UTC interval. Pass RFC 3339 UTC bounds,

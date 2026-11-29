@@ -457,14 +457,17 @@ fn project_row(
     let mut projected = Map::new();
     for (name, value) in row {
         let column = table.column(name).ok_or(GovernanceError::InvalidRow)?;
-        if column.class == Class::Body || !fields.contains(name) {
+        if column.class == Class::Body || origin_local_identifier(name) || !fields.contains(name) {
             return Err(GovernanceError::Denied);
         }
         validate_column_value(column, value, authority.witness.scope.destination)?;
         projected.insert(name.clone(), value.clone());
     }
+    // Required storage identifiers can belong exclusively to the origin.
+    // Governed rows use the qualified UIDs allowed by the export policy.
     for column in table.columns {
         if !column.nullable
+            && !origin_local_identifier(column.name)
             && (!fields.contains(column.name) || !projected.contains_key(column.name))
         {
             return Err(GovernanceError::InvalidRow);
@@ -624,12 +627,25 @@ fn valid_source(source: &Source, scope: &Scope) -> bool {
 }
 
 fn known_export_field(name: &str) -> bool {
-    schema::TABLES.iter().any(|table| {
-        table.name != "fact_label"
-            && table
-                .column(name)
-                .is_some_and(|column| column.class != Class::Body)
-    })
+    !origin_local_identifier(name)
+        && schema::TABLES.iter().any(|table| {
+            table.name != "fact_label"
+                && table
+                    .column(name)
+                    .is_some_and(|column| column.class != Class::Body)
+        })
+}
+
+fn origin_local_identifier(name: &str) -> bool {
+    matches!(
+        name,
+        "native_session_id"
+            | "trajectory_id"
+            | "thread_id"
+            | "provider_instance_id"
+            | "run_id"
+            | "provider_turn_id"
+    )
 }
 
 pub(crate) fn validate_column_value(
@@ -1440,21 +1456,49 @@ mod tests {
             "started_at",
             "ended_at",
         ];
-        let session_dimension = object(serde_json::json!({
+        let mut session_dimension = object(serde_json::json!({
             "session_uid": session_uid(), "machine_key": "laptop", "harness_key": "codex",
             "role": "worker", "parent_session_uid": "laptop/codex/parent%2Fsession",
             "parent_method": "native", "lane_root_uid": "laptop/codex/root%2Fsession",
             "repo_key": "example.test:8443/team/app", "branch": "feature/governance",
             "status": "active", "started_at": 0_i64, "ended_at": null,
         }));
-        assert!(
-            project_derived_row(
-                &authority(Destination::Receiver, &session_dimension_fields),
-                "dim_session",
-                &session_dimension,
-            )
-            .is_ok()
-        );
+        let grant = authority(Destination::Receiver, &session_dimension_fields);
+        let projected = project_derived_row(&grant, "dim_session", &session_dimension)
+            .expect("receiver accepts the qualified session dimension");
+        assert_eq!(projected.fields, session_dimension);
+        session_dimension.remove("session_uid");
+        assert!(matches!(
+            project_derived_row(&grant, "dim_session", &session_dimension),
+            Err(GovernanceError::InvalidRow)
+        ));
+    }
+
+    #[test]
+    fn origin_local_identifiers_are_excluded_from_governed_rows() {
+        let dimensions = [
+            ("dim_session", "native_session_id"),
+            ("dim_session", "trajectory_id"),
+            ("dim_session", "thread_id"),
+            ("dim_session", "provider_instance_id"),
+            ("fact_antigravity_run", "run_id"),
+            ("fact_turn", "provider_turn_id"),
+        ];
+        for (table, field) in dimensions {
+            assert_eq!(
+                policy(&[field], false, false).validate(),
+                Err(GovernanceError::InvalidPolicy),
+                "{field} cannot be added to an export policy"
+            );
+            let mut row = object(serde_json::json!({"session_uid": session_uid()}));
+            row.insert(field.into(), Value::String("origin-local-id".into()));
+            for destination in [Destination::Receiver, Destination::Hub] {
+                assert!(matches!(
+                    project_derived_row(&authority(destination, &["session_uid"]), table, &row),
+                    Err(GovernanceError::Denied)
+                ));
+            }
+        }
     }
 
     #[test]
