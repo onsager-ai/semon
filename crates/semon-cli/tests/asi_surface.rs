@@ -426,11 +426,31 @@ impl Viewer {
             .unwrap();
         write!(stream, "{method} {path} HTTP/1.1\r\nHost: {}\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}", self.address, body.len()).unwrap();
         stream.shutdown(std::net::Shutdown::Write).unwrap();
-        let mut response = String::new();
-        stream.read_to_string(&mut response).unwrap();
-        let (head, body) = response.split_once("\r\n\r\n").unwrap();
+        let mut response = BufReader::new(stream);
+        let mut head = String::new();
+        loop {
+            let start = head.len();
+            assert_ne!(response.read_line(&mut head).unwrap(), 0);
+            if &head[start..] == "\r\n" {
+                head.truncate(start);
+                break;
+            }
+        }
         let status = head.split_whitespace().nth(1).unwrap().parse().unwrap();
-        (status, head.into(), serde_json::from_str(body).unwrap())
+        let mut body = Vec::new();
+        if head.lines().any(|line| {
+            line.split_once(':').is_some_and(|(name, value)| {
+                name.eq_ignore_ascii_case("Transfer-Encoding")
+                    && value.trim().eq_ignore_ascii_case("chunked")
+            })
+        }) {
+            chunked_transfer::Decoder::new(response)
+                .read_to_end(&mut body)
+                .unwrap();
+        } else {
+            response.read_to_end(&mut body).unwrap();
+        }
+        (status, head, serde_json::from_slice(&body).unwrap())
     }
 
     fn headers(&self) -> String {
@@ -491,9 +511,18 @@ fn viewer_asi_routes_enforce_admission_and_worker_boundaries() {
     // Same-origin browser GET omits Origin. This HTTP regression covers that
     // admission contract directly; a separate browser regression is unnecessary.
     let cookie_only = format!("Cookie: semon_session={}\r\n", viewer.token);
+    let (status, _, schema) = viewer.request("GET", "/api/asi/schema", "", &cookie_only);
+    assert_eq!(status, 200);
     assert_eq!(
-        viewer.request("GET", "/api/asi/schema", "", &cookie_only).0,
-        200
+        schema["asi_schema_version"],
+        semon_asi::schema::ASI_SCHEMA_VERSION
+    );
+    assert!(
+        schema["tables"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|table| { table["name"] == "fact_antigravity_run" })
     );
     assert_eq!(viewer.request("GET", "/api/asi/schema", "", "").0, 403);
     let foreign = format!("{cookie_only}Origin: http://evil.test\r\n");
