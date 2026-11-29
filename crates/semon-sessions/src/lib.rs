@@ -23,6 +23,8 @@ mod analytics_namespace;
 pub mod analytics_writer;
 pub mod annotations;
 pub mod body_query;
+mod managed_antigravity;
+pub use managed_antigravity::{EXECUTED_MODEL_WRITER, ManagedAntigravitySources};
 pub use semon_asi::InputBudget;
 mod causal_trace;
 pub mod origin_projection;

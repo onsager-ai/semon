@@ -187,6 +187,7 @@ struct MaterializeArgs {
     home: HomeArgs,
     watch: bool,
     input_budget: semon_sessions::InputBudget,
+    managed_antigravity: Option<semon_sessions::ManagedAntigravitySources>,
 }
 
 /// Read-only coverage over the currently published local analytics snapshot.
@@ -416,6 +417,9 @@ fn parse_materialize_args(
     let mut home = HomeArgs::default();
     let mut watch = false;
     let mut input_budget = semon_sessions::InputBudget::default();
+    let (mut conversations, mut t3_db) = (None, None);
+    let mut provider_instances = std::collections::BTreeSet::new();
+    let mut executed_model_writer = false;
     while let Some(argument) = arguments.next() {
         let mut value = || {
             arguments
@@ -427,6 +431,21 @@ fn parse_materialize_args(
         }
         match argument.as_str() {
             "--watch" => watch = true,
+            "--antigravity-conversations" => conversations = Some(value()?.into()),
+            "--t3-db" => t3_db = Some(value()?.into()),
+            "--t3-provider-instance" => {
+                let instance = value()?;
+                if instance.is_empty() {
+                    return Err("--t3-provider-instance requires a non-empty ID".into());
+                }
+                provider_instances.insert(instance);
+            }
+            "--t3-executed-model-writer" => {
+                if value()? != semon_sessions::EXECUTED_MODEL_WRITER {
+                    return Err("--t3-executed-model-writer requires the qualified writer SHA documented for the Antigravity pilot".into());
+                }
+                executed_model_writer = true;
+            }
             "--batch-sessions" | "--batch-steps" => {
                 let limit = value()?
                     .parse::<usize>()
@@ -459,10 +478,27 @@ fn parse_materialize_args(
                 .into(),
         );
     }
+    let managed_antigravity = match (conversations, t3_db) {
+        (Some(conversations), Some(t3_db)) if !provider_instances.is_empty() && !watch => {
+            Some(semon_sessions::ManagedAntigravitySources {
+                conversations,
+                t3_db,
+                provider_instances,
+                executed_model_writer,
+            })
+        }
+        (None, None) if provider_instances.is_empty() && !executed_model_writer => None,
+        _ => {
+            return Err(
+                "managed Antigravity materialization requires --antigravity-conversations DIR, --t3-db PATH and at least one --t3-provider-instance ID, in one-shot mode".into(),
+            );
+        }
+    };
     Ok(MaterializeArgs {
         home,
         watch,
         input_budget,
+        managed_antigravity,
     })
 }
 
@@ -1536,6 +1572,11 @@ fn run_materialize(args: MaterializeArgs) -> Result<(), String> {
         index_path,
         store_root.clone(),
     );
+    if let Some(sources) = args.managed_antigravity {
+        let generation = owner.materialize_managed_antigravity(&config, &sources)?;
+        println!("managed Antigravity materialized: namespace={namespace} generation={generation}");
+        return Ok(());
+    }
     config.input_budget = args.input_budget;
     // One-shot materialization drains bounded chunks immediately. Watch keeps
     // the default spacing so each continuation yields to native discovery.
@@ -2590,6 +2631,9 @@ fn analytics_usage() -> String {
      One-shot drains one committed warehouse snapshot. Later commits belong to the next drain.\n\
      --watch uses a minimum spacing of 2 s between chunk attempts; failures exit visibly. Ctrl-C/SIGTERM stops the wait.\n\
      \n\
+     Usage: semon analytics materialize --antigravity-conversations DIR --t3-db PATH --t3-provider-instance ID [--t3-provider-instance ID ...] [--t3-executed-model-writer SHA] [--cache PATH]\n\
+     Publishes one origin-local managed Antigravity metadata snapshot. Pass the complete set of provider instances for the snapshot.\n\
+     \n\
      Usage: semon analytics coverage [--cache PATH] [--json]\n\
      Reports one PUBLISHED live-row snapshot. Native pending/failed/frozen derivation state is not part of this report.\n\n\
      Usage: semon analytics export DESTINATION [--cache PATH]\n\
@@ -2724,6 +2768,7 @@ mod tests {
                 max_sessions: 16,
                 max_steps: 4096,
             },
+            managed_antigravity: None,
         })
         .unwrap();
         let db = rusqlite::Connection::open(index).unwrap();

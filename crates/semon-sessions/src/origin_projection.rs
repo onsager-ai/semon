@@ -772,6 +772,7 @@ fn project_session(evidence: SessionEvidence<'_>) -> rusqlite::Result<Option<Adm
             },
         },
         session,
+        managed_antigravity: None,
         steps: projected_steps,
         compactions,
         usage_complete,
