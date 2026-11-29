@@ -839,6 +839,123 @@ mod tests {
     }
 
     #[test]
+    fn host_rebuild_preserves_divergent_bodies_from_distinct_claude_sources() {
+        use crate::body_query::{Access, Request, execute};
+        use serde_json::json;
+
+        let rebuild = |texts: [&str; 3]| {
+            let (stage, options) = fixture();
+            let sources = ["first", "second", "third"]
+                .into_iter()
+                .zip(texts)
+                .map(|(project, text)| {
+                    let path = options
+                        .claude_home
+                        .join(format!("projects/{project}/shared.jsonl"));
+                    let bytes = format!(
+                        "{}\n",
+                        json!({
+                            "type": "user", "sessionId": "shared", "uuid": "message",
+                            "message": {"role": "user", "content": text}
+                        })
+                    )
+                    .into_bytes();
+                    fs::create_dir_all(path.parent().unwrap()).unwrap();
+                    fs::write(&path, &bytes).unwrap();
+                    (path, bytes, text)
+                })
+                .collect::<Vec<_>>();
+            let old = refused(&options, store::SCHEMA_VERSION - 1);
+            let old_bytes = fs::read(&old).unwrap();
+            let cache = sqlite::open_index(&options, &Namespace::new("local").unwrap()).unwrap();
+            let index = active_path(&options.cache);
+            assert_eq!(index, rebuilt_path(&options.cache));
+            assert_eq!(fs::read(old).unwrap(), old_bytes);
+
+            let namespace = format!("origin-{}", "a".repeat(64));
+            let incarnation = format!("producer-{}", "a".repeat(64));
+            fs::write(
+                stage.0.join("analytics-namespace"),
+                json!({
+                    "format": "semon-producer-1",
+                    "namespace": namespace,
+                    "origin_incarnation": incarnation
+                })
+                .to_string(),
+            )
+            .unwrap();
+            let mut analytics = semon_asi::Store::open(&stage.0.join("analytics-store")).unwrap();
+            analytics.bind_origin(&namespace, &incarnation).unwrap();
+            analytics.publish(&semon_asi::Update::default()).unwrap();
+            drop(analytics);
+
+            let query = |tool: &str, arguments| {
+                execute(
+                    Request {
+                        indexes: vec![index.clone()],
+                        tool: tool.to_owned(),
+                        arguments,
+                    },
+                    Access::Origin,
+                )
+                .unwrap()
+            };
+            let variants = ["originalneedle", "variantneedle"];
+            let body_ids = variants.map(|text| {
+                let results = query("search", json!({"query": text}));
+                let hits = results["hits"].as_array().unwrap();
+                let [hit] = hits.as_slice() else {
+                    panic!("expected one search hit");
+                };
+                assert_eq!(hit["session_uid"], format!("{namespace}/claude/shared"));
+                assert_eq!(
+                    hit["turn_uid"],
+                    format!("{namespace}/claude/shared/t/message")
+                );
+                let uid = hit["body_uid"].as_str().unwrap();
+                let focused = query("view", json!({"uid": uid}));
+                let bodies = focused["bodies"].as_array().unwrap();
+                let [body] = bodies.as_slice() else {
+                    panic!("expected one focused body");
+                };
+                assert_eq!(body["text"]["untrusted_text"], text);
+                uid.strip_prefix(&format!("{namespace}/"))
+                    .unwrap()
+                    .to_owned()
+            });
+            assert_ne!(body_ids[0], body_ids[1]);
+
+            let db = rusqlite::Connection::open(index).unwrap();
+            let mut contributions = db
+                .prepare("SELECT body_uid FROM body_source WHERE source_path=?1")
+                .unwrap();
+            for (path, bytes, text) in sources {
+                assert_eq!(fs::read(&path).unwrap(), bytes);
+                assert_eq!(
+                    cache.committed_rebuild_ledger(&path).unwrap().offset,
+                    bytes.len() as u64
+                );
+                let actual = contributions
+                    .query_map([path.to_str().unwrap()], |row| row.get::<_, String>(0))
+                    .unwrap()
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .unwrap();
+                let expected = &body_ids[variants
+                    .iter()
+                    .position(|variant| *variant == text)
+                    .unwrap()];
+                assert_eq!(&actual, std::slice::from_ref(expected));
+            }
+            body_ids
+        };
+
+        assert_eq!(
+            rebuild(["originalneedle", "variantneedle", "originalneedle"]),
+            rebuild(["variantneedle", "originalneedle", "originalneedle"])
+        );
+    }
+
+    #[test]
     fn host_rebuilds_unsupported_stores_from_native_and_archive_custody() {
         for version in [0, store::SCHEMA_VERSION - 1, store::SCHEMA_VERSION + 1] {
             let (_stage, options) = fixture();

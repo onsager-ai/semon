@@ -5,6 +5,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use semon_asi::input::encode_component;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 pub(super) const SCHEMA: &str = "
 CREATE TABLE body (
@@ -47,12 +48,39 @@ struct Owner {
 
 #[derive(Clone, Debug)]
 struct Body {
-    uid: String,
     owner: Owner,
     part: String,
     ord: i64,
     ts: Option<i64>,
     text: String,
+}
+
+impl Body {
+    fn uid(&self) -> rusqlite::Result<String> {
+        let mut digest = Sha256::new();
+        // Hash the same projected fields that the writer verifies on a match.
+        // A typed JSON tuple frames every field without copying the full text.
+        serde_json::to_writer(
+            &mut digest,
+            &(
+                &self.owner.session,
+                &self.owner.turn,
+                &self.owner.step,
+                &self.part,
+                self.ord,
+                self.ts,
+                &self.text,
+            ),
+        )
+        .map_err(|_| rusqlite::Error::InvalidQuery)?;
+        let parent = self.owner.step.as_ref().unwrap_or(&self.owner.turn);
+        Ok(format!(
+            "{parent}/b/{}/{}/{:x}",
+            self.part,
+            self.ord,
+            digest.finalize()
+        ))
+    }
 }
 
 /// Only the newly parsed text is resident; normal FileIndex loads read State only.
@@ -369,9 +397,7 @@ impl Batch {
                         "body ordinal exceeds supported range",
                     )
                 })?;
-            let parent = selected.step.as_ref().unwrap_or(&selected.turn);
             self.rows.push(Body {
-                uid: format!("{parent}/b/{part}/{ord}"),
                 owner: selected,
                 part: part.into(),
                 ord,
@@ -448,11 +474,10 @@ pub(super) fn bind_owner(
                 .map(|suffix| format!("{session}/{suffix}"))
                 .unwrap_or_else(|| value.to_owned())
         };
-        let rows = tx.prepare("SELECT b.body_uid,b.turn_uid,b.step_uid,b.part,b.ord,b.ts,b.text FROM body b JOIN body_source s USING(body_uid) WHERE s.source_path=?1")?.query_map([path], |record| {
-            let uid: String = record.get(0)?;
-            let turn: String = record.get(1)?;
-            let step: Option<String> = record.get(2)?;
-            Ok(Body { uid: replace(&uid), owner: Owner { session: session.clone(), turn: replace(&turn), step: step.map(|step| replace(&step)) }, part: record.get(3)?, ord: record.get(4)?, ts: record.get(5)?, text: record.get(6)? })
+        let rows = tx.prepare("SELECT b.turn_uid,b.step_uid,b.part,b.ord,b.ts,b.text FROM body b JOIN body_source s USING(body_uid) WHERE s.source_path=?1")?.query_map([path], |record| {
+            let turn: String = record.get(0)?;
+            let step: Option<String> = record.get(1)?;
+            Ok(Body { owner: Owner { session: session.clone(), turn: replace(&turn), step: step.map(|step| replace(&step)) }, part: record.get(2)?, ord: record.get(3)?, ts: record.get(4)?, text: record.get(5)? })
         })?.collect::<rusqlite::Result<Vec<_>>>()?;
         batch.state.session = Some(session.clone());
         for owner in batch.state.calls.values_mut().flatten() {
@@ -496,7 +521,6 @@ pub(crate) fn write(
             owner.step = owner.step.as_ref().map(|step| replace(step));
         }
         for body in &mut batch.rows {
-            body.uid = replace(&body.uid);
             body.owner.session = session.clone();
             body.owner.turn = replace(&body.owner.turn);
             body.owner.step = body.owner.step.as_ref().map(|step| replace(step));
@@ -506,16 +530,27 @@ pub(crate) fn write(
         clear(tx, path)?;
     }
     for body in &batch.rows {
-        let inserted = tx.execute("INSERT INTO body(body_uid,session_uid,turn_uid,step_uid,part,ord,ts,text) VALUES(?1,?2,?3,?4,?5,?6,?7,?8) ON CONFLICT(body_uid) DO NOTHING", params![body.uid, body.owner.session, body.owner.turn, body.owner.step, body.part, body.ord, body.ts, body.text])?;
+        let uid = body.uid()?;
+        let fields = params![
+            uid,
+            body.owner.session,
+            body.owner.turn,
+            body.owner.step,
+            body.part,
+            body.ord,
+            body.ts,
+            body.text
+        ];
+        let inserted = tx.execute("INSERT INTO body(body_uid,session_uid,turn_uid,step_uid,part,ord,ts,text) VALUES(?1,?2,?3,?4,?5,?6,?7,?8) ON CONFLICT(body_uid) DO NOTHING", fields)?;
         if inserted == 0 {
-            let agrees: bool = tx.query_row("SELECT session_uid=?2 AND turn_uid=?3 AND step_uid IS ?4 AND part=?5 AND ord=?6 AND ts IS ?7 AND text=?8 FROM body WHERE body_uid=?1", params![body.uid, body.owner.session, body.owner.turn, body.owner.step, body.part, body.ord, body.ts, body.text], |row| row.get(0))?;
+            let agrees: bool = tx.query_row("SELECT session_uid=?2 AND turn_uid=?3 AND step_uid IS ?4 AND part=?5 AND ord=?6 AND ts IS ?7 AND text=?8 FROM body WHERE body_uid=?1", fields, |row| row.get(0))?;
             if !agrees {
                 return Err(rusqlite::Error::InvalidQuery);
             }
         }
         tx.execute(
             "INSERT OR IGNORE INTO body_source VALUES(?1,?2)",
-            params![path, body.uid],
+            params![path, uid],
         )?;
     }
     tx.execute("INSERT INTO meta(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value", params![key(path),serde_json::to_string(&batch.state).map_err(|_| rusqlite::Error::InvalidQuery)?])?;
