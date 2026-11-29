@@ -33,6 +33,10 @@ keys accept established remote/local identities such as `github.com/org/repo`,
 and integer keys such as `date_key` remain integers. The library does not apply a
 generic identifier rewrite or infer that arbitrary short prose is safe.
 
+Managed Antigravity's current, selected, and executed model values use the
+same text validation as `model` and each requires an explicit field grant.
+Its raw origin-local identifiers stay outside governed Receiver and Hub rows.
+
 `fact_label` is deliberately refused by this slice. The analytics schema describes
 its intended categorical fields, but it does not yet provide a supported,
 versioned field/value taxonomy registry. Until the L1 contract can evaluate an

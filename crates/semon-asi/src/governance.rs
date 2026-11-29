@@ -738,8 +738,18 @@ fn valid_name(field: &str, value: &str) -> bool {
     match field {
         "display_name" => valid_display_name(value),
         "branch" => valid_branch(value),
-        "model" | "provider" | "tool_key" | "harness_key" | "repo_id" | "tier" | "speed"
-        | "service_tier" | "command_tag" => valid_metadata_text(value, false),
+        "model"
+        | "thread_selected_model"
+        | "selected_model"
+        | "executed_model"
+        | "provider"
+        | "tool_key"
+        | "harness_key"
+        | "repo_id"
+        | "tier"
+        | "speed"
+        | "service_tier"
+        | "command_tag" => valid_metadata_text(value, false),
         // fact_label is refused above. Do not turn its textual categorical fields
         // into a generic "safe metadata" escape hatch.
         _ => false,
@@ -1497,6 +1507,69 @@ mod tests {
                     project_derived_row(&authority(destination, &["session_uid"]), table, &row),
                     Err(GovernanceError::Denied)
                 ));
+            }
+        }
+    }
+
+    #[test]
+    fn antigravity_model_values_use_governed_model_rules() {
+        let session = "laptop/antigravity/cascade%2B";
+        let turn = "laptop/antigravity/cascade%2B/t/turn%2F1";
+        let cases = [
+            (
+                "dim_session",
+                object(serde_json::json!({
+                    "session_uid": session, "machine_key": "laptop", "harness_key": "antigravity",
+                    "role": "unknown", "parent_method": "none", "repo_key": "unknown", "status": "unknown",
+                    "thread_selected_model": "fixture-neon",
+                })),
+                &["thread_selected_model"][..],
+            ),
+            (
+                "fact_antigravity_run",
+                object(serde_json::json!({
+                    "session_uid": session, "turn_uid": turn, "selected_model": "fixture-neon",
+                    "executed_model": "fixture-executed", "duration_ms": 0,
+                })),
+                &["selected_model", "executed_model"][..],
+            ),
+            (
+                "fact_turn",
+                object(serde_json::json!({
+                    "session_uid": session, "turn_uid": turn, "initiator": "unknown",
+                    "selected_model": "fixture-neon", "executed_model": "fixture-executed",
+                    "usage_scope": "main_agent", "usage_status": "complete", "input_tokens": 0,
+                })),
+                &["selected_model", "executed_model"][..],
+            ),
+        ];
+        for (table, row, models) in cases {
+            let fields: Vec<_> = row.keys().map(String::as_str).collect();
+            for destination in [Destination::Receiver, Destination::Hub] {
+                let grant = authority(destination, &fields);
+                assert_eq!(
+                    project_derived_row(&grant, table, &row).unwrap().fields,
+                    row
+                );
+                for &model in models {
+                    let without_model: Vec<_> = fields
+                        .iter()
+                        .copied()
+                        .filter(|field| *field != model)
+                        .collect();
+                    assert!(matches!(
+                        project_derived_row(&authority(destination, &without_model), table, &row),
+                        Err(GovernanceError::Denied)
+                    ));
+                    let mut invalid = row.clone();
+                    for value in ["/tmp/model", "api_key=fixture", "fixture model"] {
+                        invalid.insert(model.into(), Value::String(value.into()));
+                        assert!(matches!(
+                            project_derived_row(&grant, table, &invalid),
+                            Err(GovernanceError::Denied)
+                        ));
+                    }
+                }
             }
         }
     }
