@@ -188,6 +188,7 @@ struct MaterializeArgs {
     watch: bool,
     input_budget: semon_sessions::InputBudget,
     managed_antigravity: Option<semon_sessions::ManagedAntigravitySources>,
+    magpie: Option<semon_sessions::MagpieFeed>,
 }
 
 /// Read-only coverage over the currently published local analytics snapshot.
@@ -421,6 +422,7 @@ fn parse_materialize_args(
     let (mut transcript_account, mut transcript_conversation) = (None, None);
     let mut provider_instances = std::collections::BTreeSet::new();
     let mut executed_model_writer = false;
+    let (mut magpie_map, mut magpie_credential) = (None, None);
     while let Some(argument) = arguments.next() {
         let mut value = || {
             arguments
@@ -432,6 +434,8 @@ fn parse_materialize_args(
         }
         match argument.as_str() {
             "--watch" => watch = true,
+            "--magpie-map" => magpie_map = Some(value()?.into()),
+            "--magpie-credential-file" => magpie_credential = Some(value()?.into()),
             "--antigravity-conversations" => conversations = Some(value()?.into()),
             "--antigravity-transcript-account" => transcript_account = Some(value()?.into()),
             "--antigravity-transcript-conversation" => transcript_conversation = Some(value()?),
@@ -514,11 +518,19 @@ fn parse_materialize_args(
             );
         }
     };
+    let magpie = match (magpie_map, magpie_credential) {
+        (None, None) => None,
+        (Some(map), Some(credential_file)) if managed_antigravity.is_none() => {
+            Some(semon_sessions::MagpieFeed { map, credential_file })
+        }
+        _ => return Err("Magpie requires both --magpie-map FILE and --magpie-credential-file FILE on native materialization".into()),
+    };
     Ok(MaterializeArgs {
         home,
         watch,
         input_budget,
         managed_antigravity,
+        magpie,
     })
 }
 
@@ -1589,7 +1601,7 @@ fn run_materialize(args: MaterializeArgs) -> Result<(), String> {
     let owner = initialized.owner;
     let mut config = semon_sessions::AnalyticsWriterConfig::new(
         namespace.clone(),
-        index_path,
+        index_path.clone(),
         store_root.clone(),
     );
     if let Some(sources) = args.managed_antigravity {
@@ -1610,17 +1622,22 @@ fn run_materialize(args: MaterializeArgs) -> Result<(), String> {
         interrupt::stop_on_signal(&stop);
     }
     let result = (|| {
-        semon_sessions::admit_warehouse(&options, || stop.is_stopped())
-            .map_err(|error| format!("Index admission: {error}"))?;
-        publish_materialization(&writer, &stop)?;
+        let drain = || {
+            if let Some(feed) = &args.magpie {
+                feed.sync(&index_path, || stop.is_stopped())
+                    .map_err(|error| error.to_string())?;
+            }
+            semon_sessions::admit_warehouse(&options, || stop.is_stopped())
+                .map_err(|error| format!("Index admission: {error}"))?;
+            publish_materialization(&writer, &stop)
+        };
+        drain()?;
         println!(
             "analytics materialized: namespace={namespace} store={} status=idle",
             store_root.display()
         );
         while args.watch && !stop.sleep(std::time::Duration::from_secs(2)) {
-            semon_sessions::admit_warehouse(&options, || stop.is_stopped())
-                .map_err(|error| format!("Index admission: {error}"))?;
-            publish_materialization(&writer, &stop)?;
+            drain()?;
         }
         Ok(())
     })();
@@ -2644,7 +2661,7 @@ fn native_home_options() -> String {
 fn analytics_usage() -> String {
     let home_options = native_home_options();
     format!(
-        "Usage: semon analytics materialize [--watch] [--batch-sessions N] [--batch-steps N] [--since DURATION | --all] {home_options} [--claude-json PATH] [--proc-root PATH] [--cache PATH] [--facts FILE]\n\
+        "Usage: semon analytics materialize [--watch] [--magpie-map FILE --magpie-credential-file FILE] [--batch-sessions N] [--batch-steps N] [--since DURATION | --all] {home_options} [--claude-json PATH] [--proc-root PATH] [--cache PATH] [--facts FILE]\n\
      Admits native logs to the local Event Index, then materializes its committed warehouse.\n\
      Native admission scans the configured homes in full. --since/--all do not bound analytics input.\n\
      Batch limits are positive integers up to min(usize::MAX, i64::MAX) for this build; defaults are 64 sessions and 8192 steps. An oversize session stays whole.\n\
@@ -2789,6 +2806,7 @@ mod tests {
                 max_steps: 4096,
             },
             managed_antigravity: None,
+            magpie: None,
         })
         .unwrap();
         let db = rusqlite::Connection::open(index).unwrap();

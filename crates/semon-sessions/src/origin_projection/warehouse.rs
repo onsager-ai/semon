@@ -20,6 +20,8 @@ use super::{
     params, project_compactions, project_session, session_uid,
 };
 
+mod magpie;
+
 /// Admit the configured current native logs. Discovery is bounded by sources
 /// and directory entries per page, and source changes use the normal ledger CAS.
 /// A source lost during discovery remains for the next native reconciliation.
@@ -175,6 +177,7 @@ pub struct WarehouseAnalyticsInput {
     options: Options,
     machine: MachineFacts,
     historical_prices: Option<Arc<HistoricalPrices>>,
+    magpie: Option<magpie::Valuation>,
 }
 
 impl WarehouseAnalyticsInput {
@@ -210,6 +213,7 @@ impl WarehouseAnalyticsInput {
             .map_or(MachineFacts::Local, |facts| {
                 MachineFacts::Recorded(Box::new(facts))
             });
+        let magpie = magpie::Valuation::open(&events::EventCache::path(&options.cache))?;
         Ok(Self {
             connection,
             namespace: namespace.into(),
@@ -221,6 +225,7 @@ impl WarehouseAnalyticsInput {
             options: options.clone(),
             machine,
             historical_prices: None,
+            magpie,
         })
     }
 
@@ -285,6 +290,10 @@ impl AnalyticsInput for WarehouseAnalyticsInput {
             // owners after a different custody bundle is installed.
             through.push('/');
             through.push_str(prices.version());
+        }
+        if let Some(magpie) = &self.magpie {
+            through.push_str("/magpie/");
+            through.push_str(&magpie.evidence.revision);
         }
         let start = match saved {
             Some(Checkpoint {
@@ -602,13 +611,14 @@ impl WarehouseAnalyticsInput {
             ended_at: None,
             reported_usd: None,
         };
+        let steps = &projection.activity.steps;
         let mut result = project_session(SessionEvidence {
             session_uid: uid,
             session,
             sources: &sources,
             price_version,
             generation: &generation,
-            steps: projection.activity.steps,
+            steps,
             facts: projection.facts,
             compactions,
             prices,
@@ -619,6 +629,9 @@ impl WarehouseAnalyticsInput {
                 prices
                     .apply(session)
                     .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+            }
+            if let Some(magpie) = &self.magpie {
+                magpie.apply(self, &members, steps, session)?;
             }
         }
         Ok(result)

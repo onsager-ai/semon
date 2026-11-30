@@ -6266,6 +6266,35 @@ pub(crate) fn warehouse_has_codex_usage(
     native_usage::normalized(connection, path, ledger)
 }
 
+pub(crate) fn warehouse_codex_response_has_complete_tokens(
+    connection: &Connection,
+    path: &str,
+    ledger: &Ledger,
+    offset: u64,
+    identity: &[String; 4],
+) -> rusqlite::Result<bool> {
+    if offset >= ledger.offset || !native_usage::normalized(connection, path, ledger)? {
+        return Ok(false);
+    }
+    let (source, _) =
+        native_usage::source(connection, path)?.ok_or(rusqlite::Error::InvalidQuery)?;
+    let complete = connection
+        .prepare_cached(
+            "SELECT payload FROM native_usage_facts
+             WHERE source_id=?1 AND native_offset=?2 AND identity=?3 AND model_outcome='accepted'
+               AND NOT EXISTS(SELECT 1 FROM native_usage_facts
+                 WHERE source_id=?1 AND identity=?3 AND model_outcome='conflict')",
+        )?
+        .query_row(params![source, int(offset), json(identity)?], |row| {
+            let payload: native_usage::Payload = from_json(0, &row.get::<_, String>(0)?)?;
+            Ok(payload.model_tokens.cache_write == 0
+                && payload.tokens.cached_input <= payload.tokens.input
+                && payload.tokens.reasoning_output <= payload.tokens.output)
+        })
+        .optional()?;
+    Ok(complete.unwrap_or(false))
+}
+
 /// Require the native session.start identity written by qualified Copilot admission.
 pub(crate) fn warehouse_copilot_session(
     connection: &Connection,

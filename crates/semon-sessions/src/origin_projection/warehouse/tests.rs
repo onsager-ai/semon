@@ -19,6 +19,240 @@ const BUDGET: InputBudget = InputBudget {
     max_steps: 1,
 };
 
+#[test]
+fn magpie_feed_values_only_unique_measured_prospective_responses() {
+    use crate::magpie::tests::{fixture_refusal, fixture_row, fixture_sync};
+    use semon_asi::Cell;
+
+    let _prices = crate::pricing::runtime::fixture_prices();
+    let fixture = Fixture::new("magpie");
+    let path = fixture.seed("a");
+    fixture.seed_codex("codex-fixture", None);
+    let append_response = |id: &str, time: &str, native_session: Option<&str>, write_1h| {
+        let mut usage = json!({
+            "input_tokens":10, "output_tokens":5,
+            "cache_read_input_tokens":0, "cache_creation_input_tokens":write_1h,
+            "cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":write_1h}
+        });
+        if id == "missing-counters" {
+            usage.as_object_mut().unwrap().remove("output_tokens");
+        }
+        let model = if id == "historical" {
+            "claude-sonnet-4-5"
+        } else {
+            "auto-default"
+        };
+        let mut record = json!({
+            "type":"assistant", "uuid":id, "timestamp":time,
+            "message":{"id":id,"role":"assistant","model":model,"usage":usage,
+                        "content":[{"type":"text","text":"PRIVATE-P4-FIXTURE"}]}
+        });
+        if let Some(session) = native_session {
+            record["sessionId"] = json!(session);
+        }
+        writeln!(
+            OpenOptions::new().append(true).open(&path).unwrap(),
+            "{record}"
+        )
+        .unwrap();
+    };
+    append_response("historical", "2026-11-24T00:00:25Z", Some("a"), 0);
+    for id in [
+        "reported",
+        "requested-only",
+        "ambiguous",
+        "unknown-cache",
+        "mismatch",
+        "missing-tier",
+    ] {
+        append_response(id, "2026-11-24T00:03:00Z", Some("a"), 0);
+    }
+    append_response("unpaired", "2026-11-24T00:03:00Z", None, 0);
+    append_response("missing-counters", "2026-11-24T00:03:00Z", Some("a"), 0);
+    append_response("bundled-ttl", "2026-11-24T00:03:00Z", Some("a"), 10);
+    fixture.admit();
+    let index = crate::analytics_index_path(&fixture.options.cache);
+
+    let mut pre_cutover = fixture_row(1, "a", "historical");
+    pre_cutover["t"] = json!("2026-11-24T00:00:29.999999999Z");
+    let mut codex = fixture_row(3, "session", "response");
+    codex["provider"] = json!("codex");
+    codex["served"] = json!("gpt-6.1-sol");
+    codex["tier_served"] = json!("priority");
+    codex["in"] = json!(7);
+    codex["out"] = json!(0);
+    let mut intermediate = codex.clone();
+    intermediate["id"] = json!("u_00000000000000000004");
+    intermediate["seq"] = json!(4);
+    intermediate["handed_on"] = json!(true);
+    let mut reported = fixture_row(5, "a", "reported");
+    reported["origin"] = json!("reported");
+    let mut requested_only = fixture_row(6, "a", "requested-only");
+    requested_only.as_object_mut().unwrap().remove("served");
+    let mut unknown_cache = fixture_row(9, "a", "unknown-cache");
+    unknown_cache["cache_unknown"] = json!(true);
+    let mut mismatch = fixture_row(10, "a", "mismatch");
+    mismatch["out"] = json!(6);
+    let mut bundled_ttl = fixture_row(12, "a", "bundled-ttl");
+    bundled_ttl["cache_write"] = json!(10);
+    bundled_ttl["cache_write_1h"] = json!(10);
+    let mut missing_tier = fixture_row(13, "a", "missing-tier");
+    missing_tier.as_object_mut().unwrap().remove("tier_served");
+
+    fixture_sync(&index, "now", "c1.cutover", vec![], vec![]);
+    fixture_sync(
+        &index,
+        "c1.cutover",
+        "c1.ingested",
+        vec![
+            pre_cutover,
+            fixture_row(2, "a", "a-1"),
+            codex.clone(),
+            intermediate,
+            reported,
+            requested_only,
+            fixture_row(7, "a", "ambiguous"),
+            fixture_row(8, "a", "ambiguous"),
+            unknown_cache,
+            mismatch,
+            fixture_row(11, "a", "unpaired"),
+            bundled_ttl,
+            missing_tier,
+            fixture_row(14, "a", "missing-counters"),
+        ],
+        vec![],
+    );
+    let rows = drain(&mut fixture.open());
+    let claude = project(&rows["fixture/claude/a"]).unwrap().tables;
+    let claude_step = |id: &str| {
+        claude["fact_step"]
+            .iter()
+            .find(|row| {
+                row["step_uid"] == Cell::Text(Some(format!("fixture/claude/a/s/claude/{id}")))
+            })
+            .unwrap()
+    };
+    let usd = |value: &Cell, expected| {
+        let Cell::Float(Some(amount)) = value else {
+            panic!("missing estimate: {value:?}")
+        };
+        assert!((amount - expected).abs() < 1e-12, "{amount} != {expected}");
+    };
+    usd(&claude_step("historical")["usd_est"], 105.0e-6);
+    usd(&claude_step("a-1")["usd_est"], 140.0e-6);
+    assert_eq!(
+        claude_step("a-1")["model_key"],
+        Cell::Text(Some("models.dev/anthropic/claude-opus-5-5".into()))
+    );
+    for id in [
+        "reported",
+        "requested-only",
+        "ambiguous",
+        "unknown-cache",
+        "mismatch",
+        "unpaired",
+        "bundled-ttl",
+        "missing-tier",
+        "missing-counters",
+    ] {
+        assert_eq!(claude_step(id)["usd_est"], Cell::Float(None), "{id}");
+    }
+
+    let codex_projected = project(&rows["fixture/codex/codex-fixture"])
+        .unwrap()
+        .tables;
+    let codex_step = &codex_projected["fact_step"][0];
+    usd(&codex_step["usd_est"], 28.0e-6);
+    assert!(matches!(&codex_step["price_version"],
+        Cell::Text(Some(version)) if version.starts_with("magpie-list:models.dev:")));
+    assert_eq!(
+        codex_projected["fact_session"][0]["reported_usd"],
+        Cell::Float(None)
+    );
+    assert!(
+        codex_projected["dim_price"]
+            .iter()
+            .any(|rate| rate["price_version"] == codex_step["price_version"])
+    );
+    let custody = fs::read(
+        index
+            .with_file_name("magpie-execution")
+            .join("requests.sqlite3"),
+    )
+    .unwrap();
+    for excluded in [
+        b"SYNTHETIC-ACCOUNT".as_slice(),
+        b"SYNTHETIC-KEY",
+        b"987654.321",
+    ] {
+        assert!(
+            !custody
+                .windows(excluded.len())
+                .any(|window| window == excluded)
+        );
+    }
+
+    let mut store = Store::open(&fixture.root.join("magpie-analytics")).unwrap();
+    {
+        let mut input = fixture.open();
+        while !publish_cycle(
+            &mut store,
+            &mut input,
+            NAMESPACE,
+            Versions::default(),
+            BUDGET,
+        )
+        .unwrap()
+        .complete
+        {}
+    }
+    assert_eq!(store.live_map().len(), 2);
+
+    fixture_sync(
+        &index,
+        "c1.ingested",
+        "c1.deleted",
+        vec![],
+        vec![json!({"id": codex["id"], "seq": 15})],
+    );
+    fixture_sync(&index, "c1.deleted", "c1.replayed", vec![codex], vec![]);
+    let replayed = drain(&mut fixture.open());
+    assert_eq!(
+        replayed["fixture/codex/codex-fixture"].steps[0]
+            .cost
+            .usd_est,
+        None
+    );
+    assert_eq!(replayed["fixture/claude/a"], rows["fixture/claude/a"]);
+    fixture_refusal(&index, "c1.replayed");
+}
+
+#[test]
+fn magpie_does_not_value_a_codex_pair_shared_by_native_tuples() {
+    use crate::magpie::tests::{fixture_row, fixture_sync};
+
+    let _prices = crate::pricing::runtime::fixture_prices();
+    let fixture = Fixture::new("magpie-codex-ambiguous");
+    fixture.seed_codex("first", None);
+    fixture.seed_codex("second", None);
+    fixture.admit();
+    let index = crate::analytics_index_path(&fixture.options.cache);
+    let mut row = fixture_row(1, "session", "response");
+    row["provider"] = json!("codex");
+    row["served"] = json!("gpt-6.1-sol");
+    row["tier_served"] = json!("default");
+    row["in"] = json!(7);
+    row["out"] = json!(0);
+    fixture_sync(&index, "now", "c1.cutover", vec![], vec![]);
+    fixture_sync(&index, "c1.cutover", "c1.ingested", vec![row], vec![]);
+    let sessions = drain(&mut fixture.open());
+    assert_eq!(sessions.len(), 2);
+    for session in sessions.values() {
+        assert_eq!(session.steps.len(), 1);
+        assert_eq!(session.steps[0].cost.usd_est, None);
+    }
+}
+
 struct Fixture {
     root: PathBuf,
     options: Options,

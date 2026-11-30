@@ -52,7 +52,7 @@ pub(crate) struct Payload {
     // Option preserves the existing model consumer's unavailable-model rule.
     pub(super) model: Option<String>,
     pub(super) timestamp: Option<i64>,
-    tokens: Tokens,
+    pub(super) tokens: Tokens,
     pub(super) model_tokens: ModelTokens,
 }
 

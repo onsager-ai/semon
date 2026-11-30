@@ -687,7 +687,7 @@ fn admitted(
         sources: &row.sources,
         price_version,
         generation,
-        steps,
+        steps: &steps,
         facts: facts.into_iter().map(|(_, id, fact)| (id, fact)).collect(),
         compactions,
         prices,
@@ -704,7 +704,7 @@ struct SessionEvidence<'a> {
     sources: &'a [CatalogSource],
     price_version: String,
     generation: &'a str,
-    steps: Vec<native_activity::ActivityStep>,
+    steps: &'a [native_activity::ActivityStep],
     facts: BTreeMap<native_activity::ActivityStepId, native_activity::StepFacts>,
     compactions: Vec<Compaction>,
     prices: Vec<Price>,
@@ -726,7 +726,7 @@ fn project_session(evidence: SessionEvidence<'_>) -> rusqlite::Result<Option<Adm
         return Err(rusqlite::Error::InvalidQuery);
     }
     let mut projected_steps = Vec::with_capacity(steps.len());
-    for step in &steps {
+    for step in steps {
         let fact = facts.get(&step.id).ok_or(rusqlite::Error::InvalidQuery)?;
         let Some(projected) = step_input(&session_uid, sources, step, fact, &price_version)? else {
             return Ok(None);

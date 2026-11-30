@@ -268,6 +268,20 @@ pub(crate) struct StepCost {
     pub(crate) output: Option<f64>,
 }
 
+pub(crate) fn verified_execution_cost(
+    table: &EffectiveTable,
+    provider: &str,
+    model: &str,
+    billing: &BillingUsage,
+) -> Option<StepCost> {
+    let at = billing.timestamp?;
+    let price = table.exact_execution_price(provider, model, at)?;
+    let mut cost = CostBuild::default();
+    cost.add(model, billing, Some(at), false, Some(price));
+    let cost = cost.finish_step();
+    cost.list.map(|_| cost)
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub(crate) struct CostBuild {
     #[serde(default)]

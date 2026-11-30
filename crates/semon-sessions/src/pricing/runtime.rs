@@ -177,6 +177,11 @@ pub(crate) fn gateway_billing_only(id: &str) -> bool {
 }
 
 impl EffectiveTable {
+    /// Exact observed models.dev intervals, with no native alias resolution.
+    pub(super) fn exact_execution_price(&self, provider: &str, id: &str, at: i64) -> Option<Price> {
+        history::price_at(self.history.get(provider)?.get(id)?, at)
+    }
+
     pub(super) fn execution_price(&self, provider: &str, id: &str, at: i64) -> Option<Price> {
         if gateway_billing_only(id) {
             return None;

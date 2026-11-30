@@ -23,6 +23,8 @@ mod analytics_namespace;
 pub mod analytics_writer;
 pub mod annotations;
 pub mod body_query;
+mod magpie;
+pub use magpie::MagpieFeed;
 mod managed_antigravity;
 pub use managed_antigravity::{
     AntigravityTranscriptSource, EXECUTED_MODEL_WRITER, ManagedAntigravitySources,
