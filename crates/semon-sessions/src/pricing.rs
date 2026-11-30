@@ -315,7 +315,12 @@ impl CostBuild {
 
     pub(crate) fn observe(&mut self, provider: &str, model: Option<&str>, billing: &BillingUsage) {
         let model = model.unwrap_or("unknown");
-        let price = self.lookup(provider, model, billing.timestamp);
+        let price = self.lookup(provider, model, billing.timestamp).filter(|_| {
+            provider != runtime::GOOGLE
+                || (billing.service_tier.as_deref() == Some("standard")
+                    && billing.speed.is_none()
+                    && !billing.split_unknown)
+        });
         self.add(
             model,
             billing,

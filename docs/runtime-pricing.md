@@ -22,16 +22,26 @@ persistence failures retain the previous effective table. Fetches have a
 16 MiB streaming response limit. A normalized cache is fsynced and atomically
 renamed in its directory before it becomes active.
 
-Only native `anthropic` and `openai` identities enter the table. For plain IDs,
-Claude usage selects Anthropic and Codex selects OpenAI. For a routed ID with
-slash-separated segments, lookup uses the final segment in the provider tables;
-exact IDs and the existing dated/bracketed native aliases are accepted. The
-match must belong to exactly one provider. Lookup never substitutes another
-model or family. Newly listed IDs do not require a release. Both providers and at least two explicitly priced
-models per provider must be present in an update. Nonnumeric, negative or
+Native `anthropic` and `openai` catalogs are required, with at least two
+explicitly priced models per provider. For plain IDs, Claude usage selects
+Anthropic and Codex selects OpenAI. Their routed IDs use the final segment and
+accept exact IDs and the existing dated/bracketed aliases. The match must
+belong to exactly one provider. Newly listed IDs do not require a release.
+Nonnumeric, negative or
 nonfinite values in mapped fields and invalid context boundaries reject the
 entire v1 update with provider/model/field context. Unknown cost keys and
 non-context tiers are ignored; they do not freeze otherwise valid updates.
+
+The optional native `google` catalog contributes standard-tier input, cache
+read and output rates through the same v1 importer. A Google valuation requires
+the source to qualify the Google provider, exact executed model ID and standard
+service tier. The exact catalog ID can also be written as `google/<id>`.
+Google lookup has no aliases or cross-provider routing. Use fresh input for the
+input category, and count reasoning in output only when the source establishes
+that its output counter includes it. Missing billing evidence leaves the total
+unknown. Gemini 4 Neon’s public standard rates are $3 input, $0.15 cache read
+and $15 output per million tokens. Observed rates enter the interval history at
+refresh time. [models.dev source](https://github.com/anomalyco/models.dev/blob/eac1d4ff8250e894f107cdb27c057f639c288d16/providers/google/models/gemini-4-neon.toml)
 
 For each category, precedence is valid explicit v1, valid exact-ID Anthropic v2
 TTL supplement, same-model bundled value, then unknown. Explicit v1 categories
@@ -67,14 +77,14 @@ with `context_over_200k` used only without an explicit tier. The observed contex
 calculator supports one context boundary; updates with multiple context tiers
 are rejected rather than flattened. Non-context tiers are ignored. Tier categories fall back to an
 authored tier only at the same boundary. Fast mode uses explicit
-`experimental.modes.fast.cost` categories, preserving nonuniform rates. Missing
+`experimental.modes.fast.cost` categories for Anthropic and OpenAI, preserving nonuniform rates. Missing
 fast categories use only the same model's authored fast fallback. A bundled
 multiplier is retained when no explicit fast table is supplied. Missing fast
 long-context categories remain unknown unless a same-boundary fallback exists.
 
 The sampled API's generic `cache_write` has no TTL in its API contract. It is
-therefore **not** mapped to native five-minute or one-hour writes, for either
-provider. Anthropic's explicit `cache_write_5m`/`cache_write5m` and
+therefore **not** mapped to native five-minute or one-hour writes. Anthropic's
+explicit `cache_write_5m`/`cache_write5m` and
 `cache_write_1h` fields can map to those categories. OpenAI's generic and 30m/12h
 writes never map to them. Bundled Anthropic five-minute/one-hour and web-search
 rates remain distinct, with their recorded provenance. Actual usage of an

@@ -209,6 +209,39 @@ fn antigravity_wal_sources_reach_peirce_through_materialize_and_sql() {
 }
 
 #[test]
+fn antigravity_neon_selection_and_latest_model_do_not_price_aggregate_turns() {
+    let home = tempfile::tempdir().unwrap();
+    let local = home.path();
+    let (db, _native) = sources(local, "fixture east");
+    db.execute_batch(
+        "UPDATE orchestration_v2_projection_runs
+         SET payload_json = json_set(payload_json, '$.modelSelection.model', 'google/gemini-4-neon')
+         WHERE run_id = 'fixture-run-1';
+         UPDATE orchestration_v2_projection_provider_turns
+         SET started_at = '2026-11-01T00:03:05Z',
+             payload_json = json_set(payload_json, '$.model', 'google/gemini-4-neon',
+             '$.turnTokenUsage', json('{\"usageScope\":\"main_agent\",\"usageStatus\":\"complete\",\"inputTokens\":12,\"outputTokens\":4,\"cachedInputTokens\":3}'))
+         WHERE provider_turn_id = 'fixture-turn-3';",
+    )
+    .unwrap();
+
+    materialize(local, true);
+    let turns = query(local, "SELECT * FROM fact_turn", "[]");
+    let turns = keyed(&turns, "provider_turn_id");
+    let selected = &turns["fixture-turn/1"];
+    assert_eq!(selected["selected_model"], "google/gemini-4-neon");
+    assert!(selected["executed_model"].is_null());
+    let latest = &turns["fixture-turn-3"];
+    assert_eq!(latest["executed_model"], "google/gemini-4-neon");
+    for turn in [selected, latest] {
+        assert_eq!(turn["duration_ms"], 10_000);
+        assert_eq!(turn["usage_status"], "complete");
+        assert_eq!(turn["input_tokens"], 12);
+        assert!(turn["usd_est"].is_null());
+    }
+}
+
+#[test]
 fn antigravity_scorecard_scopes_attempt_turns_and_placed_runs_to_the_neon_cohort() {
     let home = tempfile::tempdir().unwrap();
     let local = home.path();

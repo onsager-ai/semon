@@ -17,7 +17,8 @@ const MAX_BODY: u64 = 16 * 1024 * 1024;
 const INTERVAL: u64 = 6 * 60 * 60;
 const RETRY: u64 = 30 * 60;
 const CACHE_VERSION: u32 = 2;
-const PROVIDERS: [&str; 2] = ["anthropic", "openai"];
+const REQUIRED_PROVIDERS: [&str; 2] = ["anthropic", "openai"];
+pub(super) const GOOGLE: &str = "google";
 const MAX_INDEXES: usize = 64;
 const INDEX_RETIRE_AFTER: Duration = Duration::from_secs(30 * 60);
 const WORKER_FALLBACK_WAKE: Duration = Duration::from_secs(5 * 60);
@@ -49,6 +50,7 @@ pub(crate) struct RecordedRate {
     pub(crate) kind: &'static str,
     pub(crate) tier: Option<String>,
     pub(crate) speed: Option<String>,
+    pub(crate) service_tier: Option<String>,
     pub(crate) threshold_tokens: Option<u64>,
     pub(crate) unit: &'static str,
     pub(crate) usd_per_unit: f64,
@@ -99,6 +101,7 @@ pub(crate) fn recorded_rates(
                         },
                         tier: selector.threshold.map(|_| "long_context".into()),
                         speed: selector.fast.then(|| "fast".into()),
+                        service_tier: (provider == GOOGLE).then(|| "standard".into()),
                         threshold_tokens: selector.threshold,
                         unit: if web { "request" } else { "mtok" },
                         usd_per_unit: if web { i.amount / 1000.0 } else { i.amount },
@@ -165,7 +168,8 @@ fn observed_rates(row: &Row) -> io::Result<Rates> {
     Ok(result)
 }
 
-// Bump when model alias or provider resolution rules change.
+// Bump when lookup rules for recorded catalogs change. Google is a separate
+// exact namespace and first appears in newly observed catalog fingerprints.
 const LOOKUP_RULES_VERSION: u32 = 6;
 
 pub(crate) fn gateway_billing_only(id: &str) -> bool {
@@ -177,11 +181,22 @@ impl EffectiveTable {
         if gateway_billing_only(id) {
             return None;
         }
+        if provider == GOOGLE || id.starts_with("google/") {
+            if provider != GOOGLE {
+                return None;
+            }
+            let id = id.strip_prefix("google/").unwrap_or(id);
+            return self
+                .history
+                .get(GOOGLE)?
+                .get(id)
+                .and_then(|series| history::price_at(series, at));
+        }
         let routed = id.rsplit_once('/');
         let id = routed.map_or(id, |(_, native)| native);
         let alias = normalize_model_id(id);
         let mut matched = None;
-        for (name, models) in &self.history {
+        for (name, models) in self.history.iter().filter(|(name, _)| *name != GOOGLE) {
             if routed.is_none() && name != provider {
                 continue;
             }
@@ -270,7 +285,15 @@ impl EffectiveTable {
     }
 
     fn validate(&self) -> io::Result<()> {
-        if self.version != CACHE_VERSION || self.providers.len() != PROVIDERS.len() {
+        if self.version != CACHE_VERSION
+            || self
+                .providers
+                .keys()
+                .chain(self.history.keys())
+                .any(|provider| {
+                    provider != GOOGLE && !REQUIRED_PROVIDERS.contains(&provider.as_str())
+                })
+        {
             return Err(invalid("unsupported pricing cache"));
         }
         for models in self.history.values() {
@@ -296,15 +319,14 @@ impl EffectiveTable {
                 }
             }
         }
-        for provider in PROVIDERS {
-            let rows = self
-                .providers
-                .get(provider)
-                .ok_or_else(|| invalid("missing provider"))?;
+        for provider in REQUIRED_PROVIDERS {
             // A complete API currently contains 17/51 rows. Two priced models
             // per provider allows small deterministic offline fixtures while
             // rejecting empty or severely malformed responses.
-            if rows
+            if self
+                .providers
+                .get(provider)
+                .ok_or_else(|| invalid("missing provider"))?
                 .values()
                 .filter(|r| r.price.input.is_some() && r.price.output.is_some())
                 .count()
@@ -312,6 +334,8 @@ impl EffectiveTable {
             {
                 return Err(invalid("insufficient priced models"));
             }
+        }
+        for (provider, rows) in &self.providers {
             for (id, row) in rows {
                 if id.is_empty() || id.len() > 512 {
                     return Err(invalid("invalid model identity"));
@@ -341,7 +365,7 @@ fn model_error(provider: &str, model: &str, error: io::Error) -> io::Error {
 }
 
 fn bundled() -> EffectiveTable {
-    let mut providers: BTreeMap<String, BTreeMap<String, Row>> = PROVIDERS
+    let mut providers: BTreeMap<String, BTreeMap<String, Row>> = REQUIRED_PROVIDERS
         .into_iter()
         .map(|p| (p.into(), BTreeMap::new()))
         .collect();
@@ -683,7 +707,13 @@ pub(crate) fn adapt(body: &[u8], fetched_at: u64) -> io::Result<EffectiveTable> 
     // Absent upstream models keep their authored, same-provider bootstrap rows.
     let mut table = bootstrap.clone();
     table.fetched_at = fetched_at;
-    for provider in PROVIDERS {
+    // An absent optional catalog closes any previous Google intervals without
+    // changing validation of the required catalogs or the offline bootstrap.
+    table.providers.entry(GOOGLE.into()).or_default();
+    for provider in REQUIRED_PROVIDERS.into_iter().chain([GOOGLE]) {
+        if provider == GOOGLE && api.get(provider).is_none() {
+            continue;
+        }
         let entry = api
             .get(provider)
             .ok_or_else(|| invalid(format!("provider {provider} field provider: missing")))?;
@@ -744,7 +774,9 @@ pub(crate) fn adapt(body: &[u8], fetched_at: u64) -> io::Result<EffectiveTable> 
                 "models_dev",
                 &mut provenance,
             );
-            if let Some(fast) = model.pointer("/experimental/modes/fast/cost") {
+            if provider != GOOGLE
+                && let Some(fast) = model.pointer("/experimental/modes/fast/cost")
+            {
                 let mut r = rates(fast, provider).map_err(|error| {
                     invalid(format!(
                         "provider {provider} model {id} field experimental.fast: {error}"
@@ -806,7 +838,7 @@ pub(crate) fn adapt(body: &[u8], fetched_at: u64) -> io::Result<EffectiveTable> 
                     },
                 );
         }
-        if priced < 2 {
+        if provider != GOOGLE && priced < 2 {
             return Err(invalid(format!(
                 "provider {provider} field cost: insufficient upstream priced models"
             )));
@@ -1921,6 +1953,112 @@ mod tests {
                 expected.is_some()
             );
         }
+    }
+
+    #[test]
+    fn google_neon_uses_exact_observed_standard_rates_for_allocated_usage() {
+        // models.dev v1 projection of providers/google/models/gemini-4-neon.toml.
+        let mut catalog = fixture();
+        catalog[GOOGLE] = serde_json::json!({
+            "id": GOOGLE,
+            "models": {"gemini-4-neon": {
+                "id": "gemini-4-neon",
+                "cost": {"input": 3, "cache_read": 0.15, "output": 15, "input_audio": 3}
+            }}
+        });
+        let body = serde_json::to_vec(&catalog).unwrap();
+        let first = adapt(&body, 100).unwrap();
+        let mut repeated = adapt(&body, 200).unwrap();
+        repeated.observe_rates(Some(&first)).unwrap();
+        assert_eq!(repeated.fingerprint, first.fingerprint);
+
+        let path = path();
+        persist(&path, &repeated).unwrap();
+        let table = Arc::new(read_cache(&path).unwrap());
+        let rates: Vec<_> = recorded_rates(&recorded_snapshot(&table), &table.fingerprint)
+            .unwrap()
+            .into_iter()
+            .filter(|rate| rate.provider == GOOGLE)
+            .collect();
+        assert_eq!(rates.len(), 3);
+        assert!(rates.iter().all(|rate| rate.model == "gemini-4-neon"
+            && rate.service_tier.as_deref() == Some("standard")
+            && rate.learned_at == 100
+            && rate.valid_from == 100
+            && rate.valid_to.is_none()));
+
+        // Synthetic, same-response witness: 12 inclusive input, 3 cache
+        // reads, and 4 output including 2 reasoning. The normalized input
+        // category is fresh input, and reasoning is already billed in output.
+        let usage = BillingUsage {
+            input: 9,
+            cache_read: 3,
+            output: 4,
+            prompt_size: 12,
+            service_tier: Some("standard".into()),
+            timestamp: Some(100),
+            ..Default::default()
+        };
+        let price = |provider, model, usage: &BillingUsage| {
+            let mut cost = CostBuild::with_table(table.clone());
+            cost.observe(provider, model, usage);
+            cost.finish_step()
+        };
+        let model = "google/gemini-4-neon";
+        let neon = Some(model);
+        let priced = price(GOOGLE, neon, &usage);
+        assert_eq!(priced.fresh_input, Some(27.0 / 1_000_000.0));
+        assert_eq!(priced.output, Some(60.0 / 1_000_000.0));
+        assert!((priced.list.unwrap() - 87.45 / 1_000_000.0).abs() < 1e-15);
+        assert_eq!(price(GOOGLE, None, &usage).list, None);
+        assert_eq!(price("openai", neon, &usage).list, None);
+        for id in ["google/gemini-4-neon-20261118", "gateway/gemini-4-neon"] {
+            assert_eq!(price(GOOGLE, Some(id), &usage).list, None);
+        }
+        assert_eq!(
+            price(
+                GOOGLE,
+                neon,
+                &BillingUsage {
+                    timestamp: Some(99),
+                    ..usage.clone()
+                }
+            )
+            .list,
+            None
+        );
+        for tier in [None, Some("flex"), Some("priority")] {
+            assert_eq!(
+                price(
+                    GOOGLE,
+                    neon,
+                    &BillingUsage {
+                        service_tier: tier.map(str::to_owned),
+                        ..usage.clone()
+                    }
+                )
+                .list,
+                None
+            );
+        }
+        for unsupported in [
+            BillingUsage {
+                cache_write_5m: 1,
+                ..usage.clone()
+            },
+            BillingUsage {
+                split_unknown: true,
+                ..usage.clone()
+            },
+        ] {
+            assert_eq!(price(GOOGLE, neon, &unsupported).list, None);
+        }
+
+        catalog.as_object_mut().unwrap().remove(GOOGLE);
+        let mut removed = adapt(&serde_json::to_vec(&catalog).unwrap(), 300).unwrap();
+        removed.observe_rates(Some(&table)).unwrap();
+        assert!(removed.execution_price(GOOGLE, model, 299).is_some());
+        assert!(removed.execution_price(GOOGLE, model, 300).is_none());
     }
 
     #[test]
