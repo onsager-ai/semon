@@ -22,6 +22,7 @@ const BUDGET: InputBudget = InputBudget {
 #[test]
 fn magpie_feed_values_only_unique_measured_prospective_responses() {
     use crate::magpie::tests::{fixture_refusal, fixture_row, fixture_sync};
+    use crate::magpie::{Evidence, Match};
     use semon_asi::Cell;
 
     let millis = |timestamp: &str| {
@@ -355,7 +356,124 @@ fn magpie_feed_values_only_unique_measured_prospective_responses() {
     );
     assert!(store.manifest().source_missing.contains_key(codex_uid));
     assert_eq!(store.live_map()[codex_uid], after[codex_uid].0);
-    fixture_refusal(&index, "c1.replayed");
+    drop(input);
+
+    let original = fixture_row(2, "a", "standard");
+    let mut canceled = original.clone();
+    canceled["seq"] = json!(21);
+    canceled["canceled"] = json!(true);
+    fixture_sync(&index, "c1.replayed", "c1.canceled", vec![canceled], vec![]);
+    fixture_sync(
+        &index,
+        "c1.canceled",
+        "c1.canceled-replay",
+        vec![original],
+        vec![],
+    );
+
+    assert!(store.manifest().source_missing.contains_key(claude_uid));
+    assert!(
+        !publish_cycle(
+            &mut store,
+            &mut fixture.open(),
+            NAMESPACE,
+            Versions::default(),
+            BUDGET
+        )
+        .unwrap()
+        .complete
+    );
+    let corrected = semon_asi::provenance::read(&analytics, store.manifest()).unwrap();
+    let mut retained = after[claude_uid].1.clone();
+    assert!(
+        retained
+            .price_evidence
+            .remove("fixture/claude/a/s/claude/standard")
+            .is_some()
+    );
+    assert_eq!(corrected[claude_uid].1, retained);
+    assert!(corrected[claude_uid].0 > after[claude_uid].0);
+    assert_eq!(corrected[codex_uid], after[codex_uid]);
+    assert!(store.manifest().source_missing.contains_key(claude_uid));
+
+    // A distinct request shares fast-at's response pair and fast-before's route.
+    let mut collision = fixture_row(22, "a", "fast-at");
+    collision["route_id"] = json!(16);
+    let collision_id = collision["id"].clone();
+    fixture_sync(
+        &index,
+        "c1.canceled-replay",
+        "c1.collision",
+        vec![collision],
+        vec![],
+    );
+    {
+        let mut input = fixture.open();
+        for _ in 0..2 {
+            assert!(
+                !publish_cycle(
+                    &mut store,
+                    &mut input,
+                    NAMESPACE,
+                    Versions::default(),
+                    BUDGET
+                )
+                .unwrap()
+                .complete
+            );
+        }
+        assert!(
+            publish_cycle(
+                &mut store,
+                &mut input,
+                NAMESPACE,
+                Versions::default(),
+                BUDGET
+            )
+            .unwrap()
+            .complete
+        );
+    }
+    let ambiguous = semon_asi::provenance::read(&analytics, store.manifest()).unwrap();
+    assert!(
+        retained
+            .price_evidence
+            .remove("fixture/claude/a/s/claude/fast-before")
+            .is_some()
+    );
+    assert!(
+        retained
+            .price_evidence
+            .remove("fixture/claude/a/s/claude/fast-at")
+            .is_some()
+    );
+    assert_eq!(ambiguous[claude_uid].1, retained);
+    assert_eq!(ambiguous[codex_uid], corrected[codex_uid]);
+
+    fixture_sync(
+        &index,
+        "c1.collision",
+        "c1.requalified",
+        vec![],
+        vec![json!({"id": collision_id, "seq": 23})],
+    );
+    {
+        let evidence = Evidence::open(&index).unwrap().unwrap();
+        assert!(matches!(
+            evidence.lookup("a", "standard").unwrap(),
+            Match::Unqualified
+        ));
+        for response in ["fast-at", "fast-before"] {
+            let Match::Executed(_, binding) = evidence.lookup("a", response).unwrap() else {
+                panic!("the remaining request should qualify");
+            };
+            let previously_priced = &corrected[claude_uid].1.price_evidence
+                [&format!("fixture/claude/a/s/claude/{response}")];
+            assert_eq!(binding.id, previously_priced.id);
+            assert!(binding.withdrawal_ordinal > previously_priced.withdrawal_ordinal);
+        }
+    }
+    fixture_refusal(&index, "c1.requalified");
 }
 
 #[test]

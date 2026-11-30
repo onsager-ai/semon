@@ -59,6 +59,7 @@ magpie-list:models.dev:<rate-table-fingerprint>:<deployment-map-digest>:v1:<exec
 ```
 
 The prefix up to `:v1:` is the shared rate version in `dim_price`.
+`cost_by_day` also groups prices under that shared version.
 `execution-ms` is the gateway's UTC Unix time in milliseconds used for the
 rate lookup. The last two fields are the served service tier and the selected
 rate mode (`standard` or `fast`). `fact_step.ts`, `service_tier` and `speed`
@@ -108,9 +109,11 @@ For a long-context rate, select the applicable `threshold_tokens` strictly
 below `fact_step.prompt_size_tokens`. Apply each rate to its corresponding
 token count. Rates begin at `valid_from` and stop just before `valid_to`.
 
-A feed tombstone withdraws its published estimate and token-cost components,
-including when the admitted source is unavailable. The session's total list
-estimate becomes unknown when one of its exclusive steps loses its estimate.
+A feed tombstone, a correction that supersedes execution evidence, or a newly
+ambiguous response pair or route withdraws its published estimate and token-cost
+components, including when the admitted source is unavailable. The session's
+total list estimate becomes unknown when one of its exclusive steps loses its
+estimate.
 ASI commits the fact replacement and withdrawal checkpoint together, preserving
 other steps and the original native source witness. The feed request ID remains
 in origin-local gateway custody.

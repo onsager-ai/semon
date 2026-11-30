@@ -302,7 +302,7 @@ fn withdraw_prices<C: Clock>(
             record.price_evidence.retain(|step_uid, binding| {
                 let remove = withdrawals
                     .get(&binding.id)
-                    .is_some_and(|seq| *seq > binding.sequence);
+                    .is_some_and(|ordinal| *ordinal > binding.withdrawal_ordinal);
                 if remove {
                     steps.insert(step_uid.clone());
                 }

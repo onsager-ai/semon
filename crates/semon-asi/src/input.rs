@@ -85,7 +85,7 @@ pub struct AdmittedBatch {
     /// Changes in journal sequence order. An admitted session with no steps is
     /// still `Admitted`; no session is admitted twice in a chunk.
     pub changes: Vec<SessionChange>,
-    /// Origin-local evidence revisions withdrawn by the source in this chunk.
+    /// Origin-local evidence identifiers and the ordinals of their withdrawals.
     pub price_withdrawals: BTreeMap<String, i64>,
 }
 
@@ -381,7 +381,8 @@ pub struct RecordedCost {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PriceEvidence {
     pub id: String,
-    pub sequence: i64,
+    /// Highest withdrawal ordinal for this ID in the evidence snapshot.
+    pub withdrawal_ordinal: i64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

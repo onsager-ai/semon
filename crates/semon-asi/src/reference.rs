@@ -315,7 +315,14 @@ pub const SEMANTIC_VIEWS: &[SemanticView] = &[
     SemanticView {
         name: "cost_by_day",
         shape: ViewShape::Explicit(COST_BY_DAY),
-        sql: "SELECT date_key, repo_key, model_key, price_version, sum(usd_est) FILTER (WHERE price_status = 'priced') AS usd_est, count(*) FILTER (WHERE price_status = 'unpriced') AS unpriced_steps FROM fact_step WHERE usage_owner = 'exclusive' GROUP BY ALL",
+        sql: "SELECT date_key, repo_key, model_key,
+                     CASE WHEN starts_with(price_version, 'magpie-list:models.dev:')
+                               AND split_part(price_version, ':', 5) = 'v1'
+                          THEN split_part(price_version, ':v1:', 1)
+                          ELSE price_version END AS price_version,
+                     sum(usd_est) FILTER (WHERE price_status = 'priced') AS usd_est,
+                     count(*) FILTER (WHERE price_status = 'unpriced') AS unpriced_steps
+              FROM fact_step WHERE usage_owner = 'exclusive' GROUP BY ALL",
     },
     SemanticView {
         name: "step_failure",

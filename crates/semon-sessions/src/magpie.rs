@@ -31,12 +31,37 @@ CREATE TABLE IF NOT EXISTS observation (
 CREATE INDEX IF NOT EXISTS response_pair ON observation(native_session,response,deleted);
 CREATE INDEX IF NOT EXISTS active_route ON observation(route) WHERE NOT deleted;
 CREATE TABLE IF NOT EXISTS withdrawal (
-  ordinal INTEGER PRIMARY KEY, id TEXT NOT NULL, seq INTEGER NOT NULL
+  ordinal INTEGER PRIMARY KEY, id TEXT NOT NULL
 ) STRICT;
-CREATE TRIGGER IF NOT EXISTS withdraw_insert AFTER INSERT ON observation WHEN new.deleted
-BEGIN INSERT INTO withdrawal VALUES (NULL,new.id,new.seq); END;
-CREATE TRIGGER IF NOT EXISTS withdraw_update AFTER UPDATE ON observation WHEN new.deleted
-BEGIN INSERT INTO withdrawal VALUES (NULL,new.id,new.seq); END;
+CREATE INDEX IF NOT EXISTS withdrawal_by_id ON withdrawal(id,ordinal);
+CREATE VIEW IF NOT EXISTS qualified_observation AS
+  SELECT o.* FROM observation o
+  WHERE NOT o.deleted AND o.evidence <> 'null'
+    AND NOT EXISTS (SELECT 1 FROM observation p WHERE NOT p.deleted AND p.id<>o.id
+                    AND p.native_session=o.native_session AND p.response=o.response)
+    AND NOT EXISTS (SELECT 1 FROM observation r WHERE NOT r.deleted AND r.id<>o.id
+                    AND r.route=o.route);
+-- Capture priced candidates before they lose qualification. Existing IDs
+-- reach the update trigger only if the upsert accepts their revision.
+CREATE TRIGGER IF NOT EXISTS withdraw_insert BEFORE INSERT ON observation
+WHEN NOT new.deleted AND NOT EXISTS (SELECT 1 FROM observation WHERE id=new.id)
+BEGIN
+  INSERT INTO withdrawal(id)
+    SELECT id FROM qualified_observation WHERE route=new.route
+    UNION
+    SELECT id FROM qualified_observation
+      WHERE native_session=new.native_session AND response=new.response;
+END;
+CREATE TRIGGER IF NOT EXISTS withdraw_update BEFORE UPDATE ON observation
+WHEN new.deleted OR old.deleted OR new.route<>old.route OR new.evidence<>old.evidence
+BEGIN
+  INSERT INTO withdrawal(id) SELECT id FROM qualified_observation WHERE id=old.id
+    UNION
+    SELECT id FROM qualified_observation WHERE NOT new.deleted AND id<>old.id AND route=new.route
+    UNION
+    SELECT id FROM qualified_observation WHERE NOT new.deleted AND id<>old.id
+      AND native_session=new.native_session AND response=new.response;
+END;
 ";
 
 /// Operator-supplied references. The credential is read only by the feed client.
@@ -640,54 +665,48 @@ impl Evidence {
         limit: i64,
     ) -> rusqlite::Result<(i64, BTreeMap<String, i64>)> {
         let mut stmt = self.db.prepare_cached(
-            "SELECT ordinal,id,seq FROM withdrawal WHERE ordinal>?1 ORDER BY ordinal LIMIT ?2",
+            "SELECT ordinal,id FROM withdrawal WHERE ordinal>?1 ORDER BY ordinal LIMIT ?2",
         )?;
         let mut rows = stmt.query(params![after, limit])?;
         let mut through = after;
         let mut withdrawn = BTreeMap::new();
         while let Some(row) = rows.next()? {
             through = row.get(0)?;
-            withdrawn.insert(price_evidence_id(&row.get::<_, String>(1)?), row.get(2)?);
+            withdrawn.insert(price_evidence_id(&row.get::<_, String>(1)?), through);
         }
         Ok((through, withdrawn))
     }
 
     pub(crate) fn lookup(&self, session: &str, response: &str) -> rusqlite::Result<Match> {
-        let mut stmt = self.db.prepare_cached(
-            "SELECT route,evidence,deleted,id,seq FROM observation
-             WHERE native_session=?1 AND response=?2 ORDER BY deleted LIMIT 2",
-        )?;
-        let mut rows = stmt.query(params![session, response])?;
-        let Some(first) = rows.next()? else {
+        let matched = self
+            .db
+            .prepare_cached(
+                "SELECT o.id, q.evidence,
+                        (SELECT coalesce(max(w.ordinal),0) FROM withdrawal w WHERE w.id=q.id)
+                 FROM observation o
+                 LEFT JOIN qualified_observation q ON q.id=o.id
+                 WHERE o.native_session=?1 AND o.response=?2 ORDER BY o.deleted LIMIT 1",
+            )?
+            .query_row(params![session, response], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get(2)?,
+                ))
+            })
+            .optional()?;
+        let Some((id, evidence, withdrawal_ordinal)) = matched else {
             return Ok(Match::Unseen);
         };
-        let (route, evidence, deleted): (i64, String, bool) =
-            (first.get(0)?, first.get(1)?, first.get(2)?);
-        if deleted {
+        let Some(evidence) = evidence else {
             return Ok(Match::Unqualified);
-        }
+        };
+        let execution =
+            serde_json::from_str(&evidence).map_err(|_| rusqlite::Error::InvalidQuery)?;
         let binding = semon_asi::input::PriceEvidence {
-            id: price_evidence_id(&first.get::<_, String>(3)?),
-            sequence: first.get(4)?,
+            id: price_evidence_id(&id),
+            withdrawal_ordinal,
         };
-        if let Some(second) = rows.next()?
-            && !second.get::<_, bool>(2)?
-        {
-            return Ok(Match::Unqualified);
-        }
-        let Some(execution) =
-            serde_json::from_str(&evidence).map_err(|_| rusqlite::Error::InvalidQuery)?
-        else {
-            return Ok(Match::Unqualified);
-        };
-        let same_route: bool = self.db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM observation WHERE route=?1 AND NOT deleted LIMIT 1 OFFSET 1)",
-            [route],
-            |row| row.get(0),
-        )?;
-        if same_route {
-            return Ok(Match::Unqualified);
-        }
         Ok(Match::Executed(Box::new(execution), binding))
     }
 }

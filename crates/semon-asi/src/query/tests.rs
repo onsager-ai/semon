@@ -55,7 +55,10 @@ fn retained_price_withdrawal_is_atomic_in_live_sql() {
     let mut initial = update(&[(frozen, 2), (native, 1)], "old", 2_000);
     let version = "magpie-list:models.dev:table:map";
     let mut steps = batch_to_rows(&FACT_STEP, &initial.tables[0].batch).unwrap();
-    for (step, (price_ms, id)) in steps.iter_mut().zip([(999, "first"), (1000, "second")]) {
+    for (step, (price_ms, id, withdrawal_ordinal)) in steps
+        .iter_mut()
+        .zip([(999, "first", 1), (1000, "second", 2)])
+    {
         let Cell::Text(Some(step_uid)) = &step["step_uid"] else {
             panic!("fixture step UID")
         };
@@ -68,7 +71,7 @@ fn retained_price_withdrawal_is_atomic_in_live_sql() {
                 step_uid.clone(),
                 PriceEvidence {
                     id: id.into(),
-                    sequence: 1,
+                    withdrawal_ordinal,
                 },
             );
         step.insert(
@@ -80,7 +83,11 @@ fn retained_price_withdrawal_is_atomic_in_live_sql() {
             Cell::Text(Some(format!("{version}:v1:{price_ms}:priority:fast"))),
         );
         step.insert("input_tokens", Cell::Integer(Some(250_000)));
+        step.insert("date_key", Cell::Integer(Some(20261124)));
+        step.insert("repo_key", Cell::Text(Some("unknown".into())));
     }
+    let historical_version = "custody-v5:example:v1:777:standard:standard";
+    steps[2].insert("price_version", Cell::Text(Some(historical_version.into())));
     initial.tables[0].batch = rows_to_batch(&FACT_STEP, &steps).unwrap();
     let rates = [(0, Some(1000), 4.0), (1000, None, 8.0)].map(|(from, to, rate)| {
         BTreeMap::from([
@@ -128,6 +135,15 @@ fn retained_price_withdrawal_is_atomic_in_live_sql() {
             vec![json!("priority"), json!(8.0), json!(2.0)]
         ]
     );
+    let by_day = "SELECT price_version, usd_est, unpriced_steps
+                  FROM cost_by_day ORDER BY price_version";
+    assert_eq!(
+        query(&store, by_day),
+        vec![
+            vec![json!(historical_version), json!(1.5), json!(0)],
+            vec![json!(version), json!(3.0), json!(0)]
+        ]
+    );
 
     let mut input = Input(AdmittedBatch {
         namespace: namespace.into(),
@@ -143,7 +159,8 @@ fn retained_price_withdrawal_is_atomic_in_live_sql() {
                 session_uid: frozen.into(),
             },
         ],
-        price_withdrawals: BTreeMap::from([("first".into(), 2)]),
+        // The second estimate was already requalified at the journal revision.
+        price_withdrawals: BTreeMap::from([("first".into(), 2), ("second".into(), 2)]),
     });
     let versions = Versions::default();
     store.fault = Some(Fault::BeforeRename);
@@ -173,6 +190,13 @@ fn retained_price_withdrawal_is_atomic_in_live_sql() {
     assert_eq!(
         query(&store, lookup),
         vec![vec![json!("priority"), json!(8.0), json!(2.0)]]
+    );
+    assert_eq!(
+        query(&store, by_day),
+        vec![
+            vec![json!(historical_version), json!(1.5), json!(0)],
+            vec![json!(version), json!(1.5), json!(1)]
+        ]
     );
     assert_eq!(
         query(
