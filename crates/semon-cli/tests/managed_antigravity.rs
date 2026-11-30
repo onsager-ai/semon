@@ -1,5 +1,8 @@
 #![cfg(feature = "asi-query")]
 
+#[path = "../../../tests/support/native_home_cli.rs"]
+mod fixture;
+
 use std::{collections::BTreeMap, fs, path::Path, process::Command};
 
 use rusqlite::{Connection, params};
@@ -17,7 +20,278 @@ const NEXT: &str = include_str!(
     "../../../tests/fixtures/compatibility/antigravity-acp-1.5.18/conversations/fixture-next.db.sql"
 );
 const SCORECARD: &str = include_str!("../../../docs/examples/peirce-antigravity.sql");
+const TRANSCRIPT: &str = include_str!(
+    "../../../tests/fixtures/compatibility/antigravity-acp-1.5.18/native-transcript.jsonl"
+);
+const TRANSCRIPT_USAGE: &str =
+    include_str!("../../../docs/examples/antigravity-transcript-usage.sql");
 const PRIVATE: &str = "synthetic-private-content-must-stay-in-source";
+
+#[test]
+fn native_transcript_adds_scoped_usage_to_a_populated_v6_store() {
+    let home = fixture::Fixture::new();
+    let local = &home.root;
+    let default_materialize = || {
+        let output = home
+            .command(env!("CARGO_BIN_EXE_semon"))
+            .env("SEMON_PRICING_REFRESH", "off")
+            .args(["analytics", "materialize", "--all", "--proc-root"])
+            .arg(local.join("empty-proc"))
+            .arg("--cache")
+            .arg(local.join("state/index.json"))
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    default_materialize();
+    let (db, _native) = sources(local, "fixture east");
+    db.execute_batch(
+        "UPDATE orchestration_v2_projection_provider_turns
+         SET completed_at = '2026-11-29T00:11:11Z', started_at = '2026-11-29T00:11:10Z',
+             payload_json = json_set(payload_json, '$.turnTokenUsage',
+                 json('{\"usageScope\":\"main_agent\",\"usageStatus\":\"complete\",\"inputTokens\":38789,\"outputTokens\":469,\"cachedInputTokens\":0}'))
+         WHERE provider_turn_id = 'fixture-turn-3';
+         INSERT INTO orchestration_v2_projection_threads VALUES
+            ('unrelated-thread', NULL, NULL, '{}');
+         INSERT INTO orchestration_v2_projection_provider_threads VALUES
+            ('unrelated-provider', 'unrelated-thread', 'antigravity', 'unrelated-instance',
+             '{\"nativeThreadRef\":{\"driver\":\"antigravity\",\"strength\":\"strong\",\"nativeId\":\"fixture-cascade+\"}}');",
+    ).unwrap();
+    let managed_command = || {
+        let mut command = materialize_command(local, false);
+        command.args(["--t3-provider-instance", "unrelated-instance"]);
+        command
+    };
+    let output = managed_command().output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let origin = semon_sessions::read_analytics_namespace(&local.join("state"))
+        .unwrap()
+        .unwrap();
+    let public_rows = |table: &semon_asi::schema::Table, order| {
+        let columns = table
+            .columns
+            .iter()
+            .map(|column| column.name)
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!("SELECT {columns} FROM {} ORDER BY {order}", table.name);
+        query(local, &sql, "[]")["rows"].clone()
+    };
+    let baseline = || {
+        use semon_asi::schema::{DIM_SESSION, FACT_ANTIGRAVITY_RUN, FACT_TURN};
+        [
+            public_rows(&FACT_TURN, "turn_uid"),
+            public_rows(&FACT_ANTIGRAVITY_RUN, "run_id"),
+            public_rows(&DIM_SESSION, "session_uid"),
+            query(
+                local,
+                "SELECT * FROM cost_by_day ORDER BY model_key, date_key, repo_key, price_version",
+                "[]",
+            )["rows"]
+                .clone(),
+        ]
+    };
+    let before = baseline();
+    assert!(before[2].as_array().unwrap().len() > 2);
+    assert_eq!(
+        query(
+            local,
+            "SELECT thread_id FROM dim_session WHERE provider_instance_id = 'unrelated-instance'",
+            "[]"
+        )["rows"],
+        json!([["unrelated-thread"]])
+    );
+    assert_eq!(
+        query(
+            local,
+            "SELECT input_tokens FROM fact_turn WHERE provider_turn_id = 'fixture-turn-3'",
+            "[]"
+        )["rows"],
+        json!([[38789]])
+    );
+    let empty = query(
+        local,
+        "SELECT step_index, observed_at FROM fact_antigravity_transcript_step",
+        "[]",
+    );
+    assert_eq!(empty["asi_schema_version"], 6);
+    assert_eq!(empty["rows"], json!([]));
+    assert_eq!(empty["columns"][0]["type"], "BIGINT");
+    assert_eq!(empty["columns"][1]["type"], "TIMESTAMP WITH TIME ZONE");
+
+    let account = "userdata/providers/antigravity/fixture-account";
+    let log_dir = format!("{account}/antigravity-acp/brain/fixture-next/.system_generated/logs");
+    let transcript = format!("{log_dir}/transcript.jsonl");
+    home.write(&transcript, TRANSCRIPT.as_bytes());
+    home.write(
+        &format!("{log_dir}/transcript_full.jsonl"),
+        b"unsupported alternative",
+    );
+    let publish = || {
+        managed_command()
+            .arg("--antigravity-transcript-account")
+            .arg(local.join(account))
+            .args(["--antigravity-transcript-conversation", "fixture-next"])
+            .output()
+            .unwrap()
+    };
+    let result = publish();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let uid = format!("{origin}/antigravity/fixture-next");
+    let sql = "SELECT session_uid, step_index, step_kind, executed_model, input_tokens, cache_read_tokens, output_tokens, cache_write_tokens, reasoning_tokens, usd_est FROM fact_antigravity_transcript_step ORDER BY step_index";
+    let expected = json!([
+        [
+            uid,
+            1,
+            "planner_response",
+            "gemini-4-neon-high",
+            38789,
+            0,
+            469,
+            null,
+            null,
+            null
+        ],
+        [
+            uid,
+            2,
+            "planner_response",
+            "gemini-4-neon-high",
+            0,
+            null,
+            30,
+            null,
+            null,
+            null
+        ],
+        [
+            uid,
+            327,
+            "checkpoint",
+            null,
+            7423,
+            506435,
+            5458,
+            null,
+            null,
+            null
+        ]
+    ]);
+    assert_eq!(query(local, sql, "[]")["rows"], expected);
+    let params = json!([uid, "2026-11-29T00:11:11Z", "2026-11-29T02:30:18Z"]);
+    assert_eq!(
+        query(local, TRANSCRIPT_USAGE, &params.to_string())["rows"],
+        json!([["gemini-4-neon-high", 2, 2, 38789, 1, 0, 2, 499, 0, null]])
+    );
+    for conversation in [
+        format!("{origin}/antigravity/fixture-cascade%2B"),
+        "different-origin/antigravity/fixture-next".into(),
+    ] {
+        let mut params = params.clone();
+        params[0] = json!(conversation);
+        assert_eq!(
+            query(local, TRANSCRIPT_USAGE, &params.to_string())["rows"],
+            json!([])
+        );
+    }
+
+    let result = publish();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    default_materialize();
+    assert_eq!(baseline(), before);
+    assert_eq!(query(local, sql, "[]")["rows"], expected);
+    assert_eq!(
+        semon_sessions::read_analytics_namespace(&local.join("state"))
+            .unwrap()
+            .unwrap(),
+        origin
+    );
+
+    let export = local.join("custody-export");
+    let result = Command::new(env!("CARGO_BIN_EXE_semon"))
+        .args(["analytics", "export"])
+        .arg(&export)
+        .arg("--cache")
+        .arg(local.join("state/index.json"))
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let receipt = semon_asi::export::verify_export(&export).unwrap();
+    assert!(receipt.files.iter().any(|file| {
+        file.path
+            .starts_with("analytics/fact_antigravity_transcript_step/")
+    }));
+    assert!(
+        receipt
+            .files
+            .iter()
+            .all(|file| !file.path.contains("transcript.jsonl")
+                && !file.path.contains("fixture-account"))
+    );
+
+    db.execute_batch(
+        "INSERT INTO orchestration_v2_projection_provider_threads VALUES
+            ('competing-provider', 'other-thread', 'antigravity', 'other-instance',
+             '{\"nativeThreadRef\":{\"driver\":\"antigravity\",\"strength\":\"strong\",\"nativeId\":\"fixture-next\"}}');",
+    ).unwrap();
+    let result = publish();
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("one strong binding"));
+    db.execute_batch("DELETE FROM orchestration_v2_projection_provider_threads WHERE provider_thread_id = 'competing-provider'").unwrap();
+    db.execute_batch(
+        "UPDATE orchestration_v2_projection_provider_threads
+         SET payload_json = json_set(payload_json, '$.nativeThreadRef.nativeId', 'fixture-cascade+')
+         WHERE provider_thread_id = 'fixture-provider-native';",
+    )
+    .unwrap();
+    let result = publish();
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("one strong binding"));
+    db.execute_batch(
+        "UPDATE orchestration_v2_projection_provider_threads
+         SET payload_json = json_set(payload_json, '$.nativeThreadRef.nativeId', 'fixture-next')
+         WHERE provider_thread_id = 'fixture-provider-native';",
+    )
+    .unwrap();
+    home.write(
+        &transcript,
+        format!("{TRANSCRIPT}{}", TRANSCRIPT.lines().last().unwrap()).as_bytes(),
+    );
+    let result = publish();
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("incomplete or oversized record"));
+    home.write(
+        &transcript,
+        format!("{TRANSCRIPT}{}\n", TRANSCRIPT.lines().last().unwrap()).as_bytes(),
+    );
+    let result = publish();
+    assert!(!result.status.success());
+    assert!(
+        String::from_utf8_lossy(&result.stderr).contains("step indices must strictly increase")
+    );
+    assert_eq!(query(local, sql, "[]")["rows"], expected);
+    assert_eq!(baseline(), before);
+}
 
 #[test]
 fn antigravity_wal_sources_reach_peirce_through_materialize_and_sql() {

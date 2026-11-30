@@ -443,6 +443,9 @@ fn project_row(
         return Err(GovernanceError::Denied);
     }
     let table = schema::table(table_name).ok_or(GovernanceError::InvalidRow)?;
+    if table.name == "fact_antigravity_transcript_step" {
+        return Err(GovernanceError::Denied);
+    }
     // The schema describes fact_label's categorical intent, but #592 does not
     // yet own a versioned taxonomy registry. Refuse this export until that L1
     // contract can prove field/value/labeller membership.

@@ -418,6 +418,7 @@ fn parse_materialize_args(
     let mut watch = false;
     let mut input_budget = semon_sessions::InputBudget::default();
     let (mut conversations, mut t3_db) = (None, None);
+    let (mut transcript_account, mut transcript_conversation) = (None, None);
     let mut provider_instances = std::collections::BTreeSet::new();
     let mut executed_model_writer = false;
     while let Some(argument) = arguments.next() {
@@ -432,6 +433,8 @@ fn parse_materialize_args(
         match argument.as_str() {
             "--watch" => watch = true,
             "--antigravity-conversations" => conversations = Some(value()?.into()),
+            "--antigravity-transcript-account" => transcript_account = Some(value()?.into()),
+            "--antigravity-transcript-conversation" => transcript_conversation = Some(value()?),
             "--t3-db" => t3_db = Some(value()?.into()),
             "--t3-provider-instance" => {
                 let instance = value()?;
@@ -478,6 +481,18 @@ fn parse_materialize_args(
                 .into(),
         );
     }
+    let transcript = match (transcript_account, transcript_conversation) {
+        (None, None) => None,
+        (Some(account_root), Some(conversation_id)) => {
+            Some(semon_sessions::AntigravityTranscriptSource {
+                account_root,
+                conversation_id,
+            })
+        }
+        _ => {
+            return Err("Antigravity transcript requires both --antigravity-transcript-account DIR and --antigravity-transcript-conversation ID".into());
+        }
+    };
     let managed_antigravity = match (conversations, t3_db) {
         (Some(conversations), Some(t3_db)) if !provider_instances.is_empty() && !watch => {
             Some(semon_sessions::ManagedAntigravitySources {
@@ -485,9 +500,14 @@ fn parse_materialize_args(
                 t3_db,
                 provider_instances,
                 executed_model_writer,
+                transcript,
             })
         }
-        (None, None) if provider_instances.is_empty() && !executed_model_writer => None,
+        (None, None)
+            if provider_instances.is_empty() && !executed_model_writer && transcript.is_none() =>
+        {
+            None
+        }
         _ => {
             return Err(
                 "managed Antigravity materialization requires --antigravity-conversations DIR, --t3-db PATH and at least one --t3-provider-instance ID, in one-shot mode".into(),
@@ -2631,7 +2651,7 @@ fn analytics_usage() -> String {
      One-shot drains one committed warehouse snapshot. Later commits belong to the next drain.\n\
      --watch uses a minimum spacing of 2 s between chunk attempts; failures exit visibly. Ctrl-C/SIGTERM stops the wait.\n\
      \n\
-     Usage: semon analytics materialize --antigravity-conversations DIR --t3-db PATH --t3-provider-instance ID [--t3-provider-instance ID ...] [--t3-executed-model-writer SHA] [--cache PATH]\n\
+     Usage: semon analytics materialize --antigravity-conversations DIR --t3-db PATH --t3-provider-instance ID [--t3-provider-instance ID ...] [--t3-executed-model-writer SHA] [--antigravity-transcript-account DIR --antigravity-transcript-conversation ID] [--cache PATH]\n\
      Publishes one origin-local managed Antigravity metadata snapshot. Pass the complete set of provider instances for the snapshot.\n\
      \n\
      Usage: semon analytics coverage [--cache PATH] [--json]\n\

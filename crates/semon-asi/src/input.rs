@@ -139,13 +139,31 @@ pub struct AdmittedSession {
     pub prices: Vec<Price>,
 }
 
-/// Qualified, origin-local ACP/T3 metadata. Run and provider-turn grains do
-/// not enter the per-response step accounting path.
+/// Qualified, origin-local ACP/T3 and transcript metadata. Each source keeps
+/// its own observation grain.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ManagedAntigravity {
     pub trajectory_id: String,
     pub current_thread: Option<ManagedThread>,
     pub runs: Vec<ManagedRun>,
+    pub transcript_steps: Vec<AntigravityTranscriptStep>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct AntigravityTranscriptStep {
+    pub step_index: i64,
+    pub observed_at: i64,
+    pub kind: AntigravityTranscriptKind,
+    pub executed_model: Option<String>,
+    pub input_tokens: Option<i64>,
+    pub cache_read_tokens: Option<i64>,
+    pub output_tokens: Option<i64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AntigravityTranscriptKind {
+    PlannerResponse,
+    Checkpoint,
 }
 
 #[derive(Clone, Debug, PartialEq)]

@@ -9,8 +9,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::{
     error::{Error, Result},
     input::{
-        Activity, AdmittedSession, ContextBand, Price, PriceUnit, RateKind, Step, Trigger,
-        UNKNOWN_REPO_KEY, UsageOwner, WasteKind, encode_component,
+        Activity, AdmittedSession, AntigravityTranscriptKind, ContextBand, Price, PriceUnit,
+        RateKind, Step, Trigger, UNKNOWN_REPO_KEY, UsageOwner, WasteKind, encode_component,
     },
     schema::{self, Type},
 };
@@ -90,8 +90,31 @@ pub fn project(session: &AdmittedSession) -> Result<ProjectedSession> {
         )?;
     }
 
-    if session.managed_antigravity.is_some() {
+    if let Some(managed) = &session.managed_antigravity {
         managed_turns(&mut output, session)?;
+        for step in &managed.transcript_steps {
+            let kind = match step.kind {
+                AntigravityTranscriptKind::PlannerResponse => "planner_response",
+                AntigravityTranscriptKind::Checkpoint => "checkpoint",
+            };
+            add(
+                &mut output,
+                "fact_antigravity_transcript_step",
+                row([
+                    ("session_uid", text(&session.session_uid)),
+                    ("step_index", int(Some(step.step_index))),
+                    ("observed_at", time(Some(step.observed_at))),
+                    ("step_kind", text(kind)),
+                    ("executed_model", text_opt(step.executed_model.as_deref())),
+                    ("input_tokens", int_opt(step.input_tokens)),
+                    ("cache_read_tokens", int_opt(step.cache_read_tokens)),
+                    ("output_tokens", int_opt(step.output_tokens)),
+                    ("cache_write_tokens", int_opt(None)),
+                    ("reasoning_tokens", int_opt(None)),
+                    ("usd_est", float(None)),
+                ]),
+            )?;
+        }
     } else {
         for turn in turns(session)? {
             add(&mut output, "fact_turn", turn)?;
