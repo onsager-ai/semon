@@ -132,7 +132,7 @@ fn magpie_feed_values_only_unique_measured_prospective_responses() {
             })
             .unwrap()
     };
-    let usd = |value: &Cell, expected| {
+    let usd = |value: &Cell, expected: f64| {
         let Cell::Float(Some(amount)) = value else {
             panic!("missing estimate: {value:?}")
         };
