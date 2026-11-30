@@ -34,6 +34,7 @@ fn native_transcript_adds_scoped_usage_to_a_populated_v6_store() {
     let default_materialize = || {
         let output = home
             .command(env!("CARGO_BIN_EXE_semon"))
+            .env("SEMON_PRICING_REFRESH", "off")
             .args(["analytics", "materialize", "--all", "--proc-root"])
             .arg(local.join("empty-proc"))
             .arg("--cache")
@@ -74,13 +75,30 @@ fn native_transcript_adds_scoped_usage_to_a_populated_v6_store() {
     let origin = semon_sessions::read_analytics_namespace(&local.join("state"))
         .unwrap()
         .unwrap();
-    let baseline_queries = [
-        "SELECT * FROM fact_turn ORDER BY turn_uid",
-        "SELECT * FROM fact_antigravity_run ORDER BY run_id",
-        "SELECT * FROM dim_session ORDER BY session_uid",
-        "SELECT * FROM cost_by_day ORDER BY model_key, date_key, repo_key, price_version",
-    ];
-    let baseline = || baseline_queries.map(|sql| query(local, sql, "[]")["rows"].clone());
+    let public_rows = |table: &semon_asi::schema::Table, order| {
+        let columns = table
+            .columns
+            .iter()
+            .map(|column| column.name)
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!("SELECT {columns} FROM {} ORDER BY {order}", table.name);
+        query(local, &sql, "[]")["rows"].clone()
+    };
+    let baseline = || {
+        use semon_asi::schema::{DIM_SESSION, FACT_ANTIGRAVITY_RUN, FACT_TURN};
+        [
+            public_rows(&FACT_TURN, "turn_uid"),
+            public_rows(&FACT_ANTIGRAVITY_RUN, "run_id"),
+            public_rows(&DIM_SESSION, "session_uid"),
+            query(
+                local,
+                "SELECT * FROM cost_by_day ORDER BY model_key, date_key, repo_key, price_version",
+                "[]",
+            )["rows"]
+                .clone(),
+        ]
+    };
     let before = baseline();
     assert!(before[2].as_array().unwrap().len() > 2);
     assert_eq!(
