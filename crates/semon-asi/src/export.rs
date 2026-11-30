@@ -122,6 +122,12 @@ pub fn export_snapshot(
 /// Load and verify a completed export bundle. The receipt is trusted only after every
 /// named file's size and digest, manifest, and live map agree.
 pub fn verify_export(bundle: &Path) -> Result<ExportReceipt> {
+    let receipt = read_receipt(bundle)?;
+    verify_receipt(bundle, &receipt)?;
+    Ok(receipt)
+}
+
+fn read_receipt(bundle: &Path) -> Result<ExportReceipt> {
     require_directory(bundle, "export bundle")?;
     let receipt_path = bundle.join(RECEIPT_FILE);
     require_regular_file(&receipt_path, "export receipt")?;
@@ -132,8 +138,35 @@ pub fn verify_export(bundle: &Path) -> Result<ExportReceipt> {
             receipt.format_version
         )));
     }
-    verify_receipt(bundle, &receipt)?;
     Ok(receipt)
+}
+
+/// Admit only the preserved v5 bundle used as evidence for recorded step costs.
+/// Store opening, reset and the ordinary export reader still require the current schema.
+pub(crate) fn verify_v5_price_export(
+    bundle: &Path,
+    namespace: &str,
+    origin_incarnation: &str,
+) -> Result<(Manifest, String)> {
+    let receipt = read_receipt(bundle)?;
+    let path = checked_bundle_path(bundle, "analytics/manifest.json")?;
+    let manifest: Manifest = serde_json::from_slice(&fs::read(path)?)?;
+    if manifest.schema_version != 5
+        || receipt.source_namespace != namespace
+        || manifest
+            .origin_incarnations
+            .get(namespace)
+            .map(String::as_str)
+            != Some(origin_incarnation)
+    {
+        return Err(Error::invalid(
+            "step price custody must be an ASI v5 export of this producer",
+        ));
+    }
+    verify_receipt_files(bundle, &receipt, &manifest)?;
+    require_namespace_ownership(bundle, &manifest, namespace)?;
+    let digest = format!("{:x}", Sha256::digest(serde_json::to_vec(&receipt)?));
+    Ok((manifest, digest))
 }
 
 /// Remove the local store after its caller has validated ownership and confirmation.
@@ -458,8 +491,12 @@ fn analytics_relative_path(
 
 fn verify_receipt(bundle: &Path, receipt: &ExportReceipt) -> Result<()> {
     let manifest = validate_snapshot(bundle)?;
+    verify_receipt_files(bundle, receipt, &manifest)
+}
+
+fn verify_receipt_files(bundle: &Path, receipt: &ExportReceipt, manifest: &Manifest) -> Result<()> {
     let expected: BTreeSet<String> = std::iter::once(PathBuf::from("analytics-namespace"))
-        .chain(snapshot_files(bundle, &manifest)?)
+        .chain(snapshot_files(bundle, manifest)?)
         .map(|path| path.to_string_lossy().into_owned())
         .collect();
     let recorded: BTreeSet<&str> = receipt
@@ -482,7 +519,7 @@ fn verify_receipt(bundle: &Path, receipt: &ExportReceipt) -> Result<()> {
         ));
     }
     let namespace = fs::read_to_string(bundle.join("analytics-namespace"))?;
-    require_identity(&namespace, &receipt.source_namespace, &manifest)?;
+    require_identity(&namespace, &receipt.source_namespace, manifest)?;
     for file in &receipt.files {
         let path = checked_bundle_path(bundle, &file.path)?;
         let (bytes, sha256) = hash_file(&path)?;

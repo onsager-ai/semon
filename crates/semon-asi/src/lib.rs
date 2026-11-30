@@ -10,6 +10,7 @@ pub mod durable;
 pub mod error;
 pub mod export;
 pub mod governance;
+pub mod historical_prices;
 pub mod input;
 pub mod projection;
 pub mod provenance;
