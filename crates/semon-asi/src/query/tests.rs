@@ -22,6 +22,181 @@ fn fixture() -> (
 }
 
 #[test]
+fn retained_price_withdrawal_is_atomic_in_live_sql() {
+    use crate::{
+        AdmittedBatch, AnalyticsInput, Cell, InputBudget, Reconciliation, SessionChange,
+        TableBatch, Versions,
+        input::PriceEvidence,
+        publish::{batch_to_rows, rows_to_batch},
+        schema::{DIM_PRICE, FACT_STEP},
+        store::Fault,
+    };
+    use std::collections::BTreeMap;
+
+    struct Input(AdmittedBatch);
+    impl AnalyticsInput for Input {
+        type Error = std::convert::Infallible;
+
+        fn read_admitted(
+            &mut self,
+            _: Option<&str>,
+            _: InputBudget,
+        ) -> Result<AdmittedBatch, Self::Error> {
+            Ok(self.0.clone())
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let mut store = Store::open_with_clock(dir.path(), TestClock::new(1_000)).unwrap();
+    let namespace = "m";
+    let frozen = "m/codex/frozen";
+    let native = "m/codex/native";
+    let mut initial = update(&[(frozen, 2), (native, 1)], "old", 2_000);
+    let version = "magpie-list:models.dev:table:map";
+    let mut steps = batch_to_rows(&FACT_STEP, &initial.tables[0].batch).unwrap();
+    for (step, (price_ms, id)) in steps.iter_mut().zip([(999, "first"), (1000, "second")]) {
+        let Cell::Text(Some(step_uid)) = &step["step_uid"] else {
+            panic!("fixture step UID")
+        };
+        initial
+            .provenance
+            .get_mut(frozen)
+            .unwrap()
+            .price_evidence
+            .insert(
+                step_uid.clone(),
+                PriceEvidence {
+                    id: id.into(),
+                    sequence: 1,
+                },
+            );
+        step.insert(
+            "model_key",
+            Cell::Text(Some("models.dev/openai/synthetic".into())),
+        );
+        step.insert(
+            "price_version",
+            Cell::Text(Some(format!("{version}:v1:{price_ms}:priority:fast"))),
+        );
+        step.insert("input_tokens", Cell::Integer(Some(250_000)));
+    }
+    initial.tables[0].batch = rows_to_batch(&FACT_STEP, &steps).unwrap();
+    let rates = [(0, Some(1000), 4.0), (1000, None, 8.0)].map(|(from, to, rate)| {
+        BTreeMap::from([
+            ("price_version", Cell::Text(Some(version.into()))),
+            ("provider", Cell::Text(Some("openai".into()))),
+            ("model", Cell::Text(Some("synthetic".into()))),
+            ("rate_kind", Cell::Text(Some("input".into()))),
+            ("tier", Cell::Text(None)),
+            ("speed", Cell::Text(Some("fast".into()))),
+            ("service_tier", Cell::Text(None)),
+            ("threshold_tokens", Cell::Integer(None)),
+            ("unit", Cell::Text(Some("mtok".into()))),
+            ("usd_per_unit", Cell::Float(Some(rate))),
+            ("valid_from", Cell::Timestamp(Some(from))),
+            ("valid_to", Cell::Timestamp(to)),
+            ("learned_at", Cell::Timestamp(Some(from))),
+        ])
+    });
+    initial.tables.push(TableBatch {
+        table: &DIM_PRICE,
+        batch: rows_to_batch(&DIM_PRICE, &rates).unwrap(),
+    });
+    store.publish(&initial).unwrap();
+
+    let query = |store: &Store<std::sync::Arc<TestClock>>, sql: &str| {
+        let manifest = store.manifest();
+        let db = engine::setup(dir.path(), manifest, scratch.path(), "1GiB").unwrap();
+        engine::execute_snapshot(&db, manifest, &Request::new(sql), Instant::now())
+            .unwrap()
+            .rows
+    };
+    let lookup = "
+        SELECT split_part(f.price_version, ':', 7), p.usd_per_unit,
+               f.input_tokens * p.usd_per_unit / 1000000
+        FROM fact_step f
+        JOIN dim_price p ON p.price_version = split_part(f.price_version, ':v1:', 1)
+        WHERE f.usd_est IS NOT NULL AND p.speed = split_part(f.price_version, ':', 8)
+          AND epoch_ms(p.valid_from) <= TRY_CAST(split_part(f.price_version, ':', 6) AS BIGINT)
+          AND (p.valid_to IS NULL OR TRY_CAST(split_part(f.price_version, ':', 6) AS BIGINT) < epoch_ms(p.valid_to))
+        ORDER BY p.usd_per_unit";
+    assert_eq!(
+        query(&store, lookup),
+        vec![
+            vec![json!("priority"), json!(4.0), json!(1.0)],
+            vec![json!("priority"), json!(8.0), json!(2.0)]
+        ]
+    );
+
+    let mut input = Input(AdmittedBatch {
+        namespace: namespace.into(),
+        checkpoint: "withdrawal:1".into(),
+        complete: true,
+        reconciliation: Reconciliation::Incremental,
+        changes: vec![
+            SessionChange::SourceMissing {
+                session_uid: frozen.into(),
+                retained_at_origin: false,
+            },
+            SessionChange::Pending {
+                session_uid: frozen.into(),
+            },
+        ],
+        price_withdrawals: BTreeMap::from([("first".into(), 2)]),
+    });
+    let versions = Versions::default();
+    store.fault = Some(Fault::BeforeRename);
+    let before = store.manifest().clone();
+    assert!(
+        crate::publish_cycle(
+            &mut store,
+            &mut input,
+            namespace,
+            versions.clone(),
+            InputBudget::default()
+        )
+        .is_err()
+    );
+    assert_eq!(store.manifest(), &before);
+
+    crate::publish_cycle(
+        &mut store,
+        &mut input,
+        namespace,
+        versions,
+        InputBudget::default(),
+    )
+    .unwrap();
+    assert_eq!(store.manifest().checkpoints[namespace], "withdrawal:1");
+    assert!(store.manifest().source_missing.contains_key(frozen));
+    assert_eq!(
+        query(&store, lookup),
+        vec![vec![json!("priority"), json!(8.0), json!(2.0)]]
+    );
+    assert_eq!(
+        query(
+            &store,
+            "SELECT session_uid, count(usd_est), count(input_usd) FROM fact_step GROUP BY session_uid ORDER BY session_uid"
+        ),
+        vec![
+            vec![json!(frozen), json!(1), json!(1)],
+            vec![json!(native), json!(1), json!(1)]
+        ]
+    );
+    assert_eq!(
+        query(
+            &store,
+            "SELECT session_uid, usd_est, reported_usd FROM fact_session ORDER BY session_uid"
+        ),
+        vec![
+            vec![json!(frozen), json!(null), json!(1.5)],
+            vec![json!(native), json!(1.5), json!(1.5)]
+        ]
+    );
+}
+
+#[test]
 fn refusal_classes_are_checked_recursively_before_binding() {
     let (_dir, _store, _scratch, db, _) = fixture();
     let raw = ast::serialize_sql(&db, "SELECT count(*) FROM fact_step").unwrap();

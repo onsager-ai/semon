@@ -2,7 +2,7 @@
 use std::{cell::OnceCell, collections::BTreeSet, path::Path};
 
 use rusqlite::{OptionalExtension, params};
-use semon_asi::input::{AdmittedSession, Model, RecordedCost, UsageOwner};
+use semon_asi::input::{AdmittedSession, Model, PriceEvidence, RecordedCost, UsageOwner};
 
 use super::{Member, WarehouseAnalyticsInput};
 use crate::{
@@ -50,6 +50,11 @@ impl Valuation {
                 .iter()
                 .find(|member| member.path == native.position.source)
                 .ok_or(rusqlite::Error::InvalidQuery)?;
+            // Gateway-only requested routes have no native list valuation,
+            // even if the response carries no join identity or feed match.
+            if native.model.as_deref().is_some_and(magpie_only_route) {
+                clear_cost(&mut step.cost);
+            }
             let offset = native.position.offset;
             let (native_session, response) = match &native.id {
                 ActivityStepId::Claude(response) => {
@@ -68,9 +73,8 @@ impl Valuation {
             // A gateway match with insufficient evidence cannot inherit the
             // requested alias's reference price. This also withdraws a
             // previously evidenced estimate on a feed tombstone.
-            step.cost.usd_est = None;
-            step.cost.components.clear();
-            let Match::Executed(execution) = matched else {
+            clear_cost(&mut step.cost);
+            let Match::Executed(execution, evidence) = matched else {
                 continue;
             };
             let Some(billing) = scope(&execution, &step.billing) else {
@@ -86,7 +90,7 @@ impl Valuation {
             else {
                 continue;
             };
-            let price_version = format!(
+            let catalog_version = format!(
                 "magpie-list:models.dev:{}:{}",
                 input.table.fingerprint, execution.catalog.mapping
             );
@@ -95,8 +99,11 @@ impl Valuation {
                 name: model.clone(),
                 provider: Some(provider.clone()),
             };
-            step.cost = recorded_cost(price_version.clone(), cost);
-            used_catalog.insert((provider, model, price_version));
+            let at = execution.at_ns.div_euclid(1_000_000);
+            let speed = billing.speed.as_deref().unwrap_or("standard");
+            let version = format!("{catalog_version}:v1:{at}:{}:{speed}", execution.tier);
+            step.cost = recorded_cost(version, cost, evidence);
+            used_catalog.insert((provider, model, catalog_version));
         }
         if !used_catalog.is_empty() {
             let catalog = &session.prices;
@@ -234,21 +241,35 @@ fn scope(execution: &Execution, native: &semon_asi::input::BillingUsage) -> Opti
     {
         return None;
     }
-    let speed = match (execution.catalog.provider.as_str(), execution.tier.as_str()) {
-        ("anthropic", "fast") | ("openai", "priority") => Some("fast"),
-        ("anthropic", "standard") | ("openai", "default" | "standard") => None,
-        _ => return None,
-    };
-    if native
-        .speed
-        .as_deref()
-        .is_some_and(|native| Some(native) != speed && !(native == "standard" && speed.is_none()))
-        || native.service_tier.as_deref().is_some_and(|native| {
-            !matches!(native, "standard" | "default") && native != execution.tier
-        })
-    {
-        return None;
-    }
+    let speed =
+        match (execution.catalog.provider.as_str(), execution.tier.as_str()) {
+            ("anthropic", "standard") => {
+                if native
+                    .service_tier
+                    .as_deref()
+                    .is_some_and(|tier| tier != "standard")
+                {
+                    return None;
+                }
+                match native.speed.as_deref()? {
+                    "standard" => None,
+                    "fast" => Some("fast"),
+                    _ => return None,
+                }
+            }
+            ("openai", tier @ ("priority" | "default" | "standard")) => {
+                let speed = (tier == "priority").then_some("fast");
+                if native.speed.as_deref().is_some_and(|native| {
+                    Some(native) != speed && !(native == "standard" && speed.is_none())
+                }) || native.service_tier.as_deref().is_some_and(|native| {
+                    !matches!(native, "standard" | "default") && native != tier
+                }) {
+                    return None;
+                }
+                speed
+            }
+            _ => return None,
+        };
     Some(BillingUsage {
         input: execution.input,
         output: execution.output,
@@ -267,10 +288,24 @@ fn scope(execution: &Execution, native: &semon_asi::input::BillingUsage) -> Opti
     })
 }
 
-fn recorded_cost(price_version: String, cost: StepCost) -> RecordedCost {
+fn magpie_only_route(model: &str) -> bool {
+    ["onsager/auto/", "group/auto-", "auto/"]
+        .iter()
+        .any(|prefix| model.starts_with(prefix))
+        || pricing::gateway_billing_only(model)
+}
+
+fn clear_cost(cost: &mut RecordedCost) {
+    cost.usd_est = None;
+    cost.components.clear();
+    cost.evidence = None;
+}
+
+fn recorded_cost(price_version: String, cost: StepCost, evidence: PriceEvidence) -> RecordedCost {
     RecordedCost {
         usd_est: cost.list,
         price_version,
+        evidence: Some(evidence),
         components: [
             ("input", cost.fresh_input),
             ("cache_read", cost.cache_read),

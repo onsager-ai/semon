@@ -284,6 +284,37 @@ impl AnalyticsInput for WarehouseAnalyticsInput {
         {
             return Err(rusqlite::Error::InvalidQuery);
         }
+        let price_withdrawn_through = saved.as_ref().map_or(0, |cp| cp.price_withdrawn_through);
+        if let Some(magpie) = &self.magpie {
+            let limit =
+                i64::try_from(budget.max_steps).map_err(|_| rusqlite::Error::InvalidQuery)?;
+            let (through, price_withdrawals) = magpie
+                .evidence
+                .withdrawals(price_withdrawn_through, limit)?;
+            if !price_withdrawals.is_empty() {
+                let cursor = saved
+                    .filter(|cp| cp.incarnation == self.incarnation)
+                    .map_or(
+                        Cursor::Incremental {
+                            after: self.revision,
+                        },
+                        |cp| cp.cursor,
+                    );
+                return Ok(AdmittedBatch {
+                    namespace: self.namespace.clone(),
+                    checkpoint: encode_checkpoint(&Checkpoint {
+                        namespace: self.namespace.clone(),
+                        incarnation: self.incarnation.clone(),
+                        cursor,
+                        price_withdrawn_through: through,
+                    })?,
+                    complete: false,
+                    reconciliation: Reconciliation::Incremental,
+                    changes: Vec::new(),
+                    price_withdrawals,
+                });
+            }
+        }
         let mut through = format!("warehouse-source/{:020}", self.through);
         if let Some(prices) = &self.historical_prices {
             // Otherwise a restarted inventory could skip already visited
@@ -377,6 +408,7 @@ impl AnalyticsInput for WarehouseAnalyticsInput {
             namespace: self.namespace.clone(),
             incarnation: self.incarnation.clone(),
             cursor,
+            price_withdrawn_through,
         })?;
         Ok(AdmittedBatch {
             namespace: self.namespace.clone(),
@@ -384,6 +416,7 @@ impl AnalyticsInput for WarehouseAnalyticsInput {
             complete,
             reconciliation,
             changes,
+            price_withdrawals: Default::default(),
         })
     }
 }

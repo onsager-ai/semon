@@ -446,6 +446,11 @@ thread_local! {
 /// Install synthetic observations for a consumer test on its own thread.
 #[cfg(test)]
 pub(crate) fn fixture_prices() -> impl Drop {
+    fixture_price_history(None)
+}
+
+#[cfg(test)]
+pub(crate) fn fixture_price_history(fast_update_at: Option<u64>) -> impl Drop {
     struct Scope(Option<Arc<EffectiveTable>>);
     impl Drop for Scope {
         fn drop(&mut self) {
@@ -466,7 +471,16 @@ pub(crate) fn fixture_prices() -> impl Drop {
     ] {
         api["anthropic"]["models"][id] = serde_json::json!({"id":id,"cost":cost});
     }
-    let table = adapt(&serde_json::to_vec(&api).unwrap(), 1).unwrap();
+    let mut table = adapt(&serde_json::to_vec(&api).unwrap(), 1).unwrap();
+    if let Some(at) = fast_update_at {
+        let cost = &mut api["anthropic"]["models"]["claude-opus-5-5"]["experimental"]["modes"]["fast"]
+            ["cost"];
+        cost["input"] = serde_json::json!(16);
+        cost["output"] = serde_json::json!(80);
+        let mut updated = adapt(&serde_json::to_vec(&api).unwrap(), at).unwrap();
+        updated.observe_rates(Some(&table)).unwrap();
+        table = updated;
+    }
     Scope(FIXTURE_TABLE.replace(Some(Arc::new(table))))
 }
 

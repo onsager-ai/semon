@@ -12,8 +12,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     Result,
-    input::{Derivation, RecordedVersions, SourceWitness},
-    parquet_io::{int_column, read_batches, string_column},
+    input::{Derivation, PriceEvidence, RecordedVersions, SourceWitness},
+    parquet_io::{int_column, string_column, visit_batches},
     schema::{Class, Column, Kind, Table, Type},
     store::{Manifest, read_live_map},
 };
@@ -50,6 +50,9 @@ pub struct Provenance {
     pub versions: RecordedVersions,
     /// Time the analytics producer projected this admitted generation (UTC milliseconds).
     pub projected_at: i64,
+    /// Withdrawable prices keyed by step UID. Older generations had none.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub price_evidence: BTreeMap<String, PriceEvidence>,
 }
 
 pub(crate) fn batch(records: &BTreeMap<String, Provenance>) -> Result<RecordBatch> {
@@ -166,26 +169,20 @@ pub fn read(root: &Path, manifest: &Manifest) -> Result<BTreeMap<String, (i64, P
     let live = read_live_map(root, manifest)?;
     validate(&root.join("analytics"), manifest, &live)?;
     let mut records = BTreeMap::new();
-    for file in manifest.files_of(TABLE.name) {
-        for batch in read_batches(&root.join("analytics").join(&file.path), None)? {
-            let sessions = string_column(&batch, "session_uid")?;
-            let generations = int_column(&batch, "_gen")?;
-            let values = string_column(&batch, "record")?;
-            for row in 0..batch.num_rows() {
-                let uid = sessions.value(row);
-                let generation = generations.value(row);
-                if live.get(uid) == Some(&generation) {
-                    let record = serde_json::from_str(values.value(row))?;
-                    if records
-                        .insert(uid.to_owned(), (generation, record))
-                        .is_some()
-                    {
-                        return Err(crate::Error::invalid("duplicate live session provenance"));
-                    }
-                }
+    visit_current(
+        &root.join("analytics"),
+        manifest,
+        &live,
+        |uid, generation, record| {
+            if records
+                .insert(uid.to_owned(), (generation, record))
+                .is_some()
+            {
+                return Err(crate::Error::invalid("duplicate live session provenance"));
             }
-        }
-    }
+            Ok(())
+        },
+    )?;
     if records.len() != live.len() {
         return Err(crate::Error::invalid(
             "live session lacks generation-bound provenance",
@@ -194,9 +191,35 @@ pub fn read(root: &Path, manifest: &Manifest) -> Result<BTreeMap<String, (i64, P
     Ok(records)
 }
 
+/// Visit only the current records in a previously validated store snapshot.
+pub(crate) fn visit_current(
+    analytics: &Path,
+    manifest: &Manifest,
+    live: &HashMap<String, i64>,
+    mut visit: impl FnMut(&str, i64, Provenance) -> Result<()>,
+) -> Result<()> {
+    for file in manifest.files_of(TABLE.name) {
+        visit_batches(&analytics.join(&file.path), None, |batch| {
+            let sessions = string_column(&batch, "session_uid")?;
+            let generations = int_column(&batch, "_gen")?;
+            let values = string_column(&batch, "record")?;
+            for row in 0..batch.num_rows() {
+                let uid = sessions.value(row);
+                let generation = generations.value(row);
+                if live.get(uid) == Some(&generation) {
+                    visit(uid, generation, serde_json::from_str(values.value(row))?)?;
+                }
+            }
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::parquet_io::read_batches;
     use crate::{
         CompactionPolicy, Store, Update,
         store::{Fault, RETIREMENT_DELAY_MS},

@@ -90,6 +90,7 @@ impl HistoricalPrices {
                         return Err(Error::invalid("v5 priced step lacks a price version"));
                     };
                     let mut cost = RecordedCost {
+                        evidence: None,
                         usd_est: estimate,
                         price_version: format!("{version}:{old_version}"),
                         components: Default::default(),

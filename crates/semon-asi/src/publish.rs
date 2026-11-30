@@ -10,16 +10,19 @@ use std::sync::Arc;
 use arrow::array::{
     Array, ArrayRef, BooleanArray, Float64Array, Int64Array, StringArray, TimestampMillisecondArray,
 };
-use arrow::record_batch::RecordBatch;
+use arrow::{compute::filter_record_batch, record_batch::RecordBatch};
 
 use crate::error::Error;
 use crate::input::{
     ANALYTICS_TRANSFORM_VERSION, AnalyticsInput, InputBudget, SessionChange, encode_component,
 };
-use crate::parquet_io::read_batches;
+use crate::parquet_io::{int_column, read_batches, string_column, visit_batches};
 use crate::projection::{Cell, Row, project};
-use crate::schema::{Kind, TABLES, Table, Type};
+use crate::provenance::Provenance;
+use crate::schema::{FACT_SESSION, FACT_STEP, Kind, TABLES, Table, Type};
 use crate::store::{Clock, SourceMissing, Store, TableBatch, Update, Versions};
+
+type FactRows = BTreeMap<&'static str, Vec<Row>>;
 
 /// The error from reading an input or writing its projected generation.
 #[derive(Debug)]
@@ -125,6 +128,7 @@ pub fn publish_managed_antigravity<C: Clock>(
         complete: true,
         reconciliation: crate::input::Reconciliation::ReplaceNamespace { session_uids },
         changes,
+        price_withdrawals: BTreeMap::new(),
     };
     let update = update_for_batch(store, batch, versions, true)?;
     store.publish(&update)
@@ -136,7 +140,7 @@ fn update_for_batch<C: Clock>(
     versions: Versions,
     managed_antigravity: bool,
 ) -> crate::Result<Update> {
-    let mut facts = BTreeMap::<&'static str, Vec<Row>>::new();
+    let mut facts = FactRows::new();
     let mut dimensions = BTreeMap::<&'static str, Vec<Row>>::new();
     let mut provenance = BTreeMap::new();
     let mut touched = BTreeSet::new();
@@ -161,6 +165,16 @@ fn update_for_batch<C: Clock>(
                         derivation: session.derivation.clone(),
                         versions: session.versions.clone(),
                         projected_at: store.now_ms(),
+                        price_evidence: session
+                            .steps
+                            .iter()
+                            .filter_map(|step| {
+                                step.cost
+                                    .evidence
+                                    .clone()
+                                    .map(|binding| (step.step_uid.clone(), binding))
+                            })
+                            .collect(),
                     },
                 );
                 for (name, rows) in projected.tables {
@@ -227,6 +241,16 @@ fn update_for_batch<C: Clock>(
     }
 
     let mut tables = dimension_updates(store, &dimensions, &touched, &removed)?;
+    if !batch.price_withdrawals.is_empty() {
+        let prefix = format!("{}/", encode_component(&batch.namespace));
+        let (retained_records, retained_facts) =
+            withdraw_prices(store, &prefix, &batch.price_withdrawals, &touched, &removed)?;
+        touched.extend(retained_records.keys().cloned());
+        provenance.extend(retained_records);
+        for (name, rows) in retained_facts {
+            facts.entry(name).or_default().extend(rows);
+        }
+    }
     for table in TABLES {
         if table.kind == Kind::Session
             && let Some(rows) = facts.remove(table.name)
@@ -253,6 +277,112 @@ fn update_for_batch<C: Clock>(
         durable_revision,
         versions,
     })
+}
+
+/// Replace only affected frozen generations using their already published facts.
+fn withdraw_prices<C: Clock>(
+    store: &Store<C>,
+    namespace_prefix: &str,
+    withdrawals: &BTreeMap<String, i64>,
+    admitted: &BTreeSet<String>,
+    removed: &BTreeSet<String>,
+) -> crate::Result<(BTreeMap<String, Provenance>, FactRows)> {
+    let mut affected = BTreeMap::new();
+    let mut records = BTreeMap::new();
+    crate::provenance::visit_current(
+        store.analytics_dir(),
+        store.manifest(),
+        store.live_map(),
+        |uid, generation, mut record| {
+            if !uid.starts_with(namespace_prefix) || admitted.contains(uid) || removed.contains(uid)
+            {
+                return Ok(());
+            }
+            let mut steps = BTreeSet::new();
+            record.price_evidence.retain(|step_uid, binding| {
+                let remove = withdrawals
+                    .get(&binding.id)
+                    .is_some_and(|seq| *seq > binding.sequence);
+                if remove {
+                    steps.insert(step_uid.clone());
+                }
+                !remove
+            });
+            if !steps.is_empty() {
+                affected.insert(uid.to_owned(), (generation, steps));
+                records.insert(uid.to_owned(), record);
+            }
+            Ok(())
+        },
+    )?;
+    let mut facts = BTreeMap::<_, Vec<_>>::new();
+    let generations: BTreeSet<_> = affected
+        .values()
+        .map(|(generation, _)| *generation)
+        .collect();
+    if generations.is_empty() {
+        return Ok((records, facts));
+    }
+
+    for table in TABLES
+        .into_iter()
+        .filter(|table| table.kind == Kind::Session)
+    {
+        for file in store.manifest().files_of(table.name) {
+            let range = file.min_row_gen as i64..=file.max_row_gen as i64;
+            if generations.range(range).next().is_none() {
+                continue;
+            }
+            visit_batches(&store.analytics_dir().join(&file.path), None, |batch| {
+                let uids = string_column(&batch, "session_uid")?;
+                let row_generations = int_column(&batch, "_gen")?;
+                let mask = BooleanArray::from(
+                    (0..batch.num_rows())
+                        .map(|index| {
+                            affected
+                                .get(uids.value(index))
+                                .is_some_and(|(generation, _)| {
+                                    *generation == row_generations.value(index)
+                                })
+                        })
+                        .collect::<Vec<_>>(),
+                );
+                let selected = filter_record_batch(&batch, &mask)?;
+                for mut row in batch_to_rows(table, &selected)? {
+                    if table.name == FACT_STEP.name {
+                        let (Cell::Text(Some(uid)), Cell::Text(Some(step_uid))) =
+                            (&row["session_uid"], &row["step_uid"])
+                        else {
+                            return Err(Error::invalid("published step lacks identity"));
+                        };
+                        if affected
+                            .get_mut(uid)
+                            .is_some_and(|(_, steps)| steps.remove(step_uid))
+                        {
+                            for column in [
+                                "usd_est",
+                                "input_usd",
+                                "cache_read_usd",
+                                "cache_write_usd",
+                                "output_usd",
+                            ] {
+                                row.insert(column, Cell::Float(None));
+                            }
+                            row.insert("price_status", Cell::Text(Some("unpriced".into())));
+                        }
+                    } else if table.name == FACT_SESSION.name {
+                        row.insert("usd_est", Cell::Float(None));
+                    }
+                    facts.entry(table.name).or_default().push(row);
+                }
+                Ok(())
+            })?;
+        }
+    }
+    if affected.values().any(|(_, steps)| !steps.is_empty()) {
+        return Err(Error::invalid("withdrawn price lacks its published step"));
+    }
+    Ok((records, facts))
 }
 
 fn mark_source_missing<C: Clock>(
@@ -656,6 +786,7 @@ mod tests {
             complete: true,
             reconciliation,
             changes,
+            price_withdrawals: BTreeMap::new(),
         }
     }
 
@@ -712,6 +843,7 @@ mod tests {
                     model_ms: None,
                     tool_ms: None,
                     cost: RecordedCost {
+                        evidence: None,
                         usd_est: None,
                         price_version: price_version.clone(),
                         components: BTreeMap::new(),
@@ -1371,6 +1503,7 @@ mod tests {
                 changes: vec![SessionChange::Pending {
                     session_uid: format!("{prefix}/codex/present"),
                 }],
+                price_withdrawals: BTreeMap::new(),
             }]);
 
             publish_cycle(&mut store, &mut input, namespace, versions()).unwrap();

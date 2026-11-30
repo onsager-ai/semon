@@ -104,6 +104,7 @@ pub(crate) fn provenance<'a>(
                     taxonomy: None,
                     coverage: crate::input::Coverage::default(),
                 },
+                price_evidence: BTreeMap::new(),
                 projected_at: 0,
             },
         )

@@ -24,7 +24,13 @@ fn magpie_feed_values_only_unique_measured_prospective_responses() {
     use crate::magpie::tests::{fixture_refusal, fixture_row, fixture_sync};
     use semon_asi::Cell;
 
-    let _prices = crate::pricing::runtime::fixture_prices();
+    let millis = |timestamp: &str| {
+        chrono::DateTime::parse_from_rfc3339(timestamp)
+            .unwrap()
+            .timestamp_millis()
+    };
+    let boundary = "2026-11-24T00:00:55.124Z";
+    let _prices = crate::pricing::runtime::fixture_price_history(Some(millis(boundary) as u64));
     let fixture = Fixture::new("magpie");
     let path = fixture.seed("a");
     fixture.seed_codex("codex-fixture", None);
@@ -32,15 +38,25 @@ fn magpie_feed_values_only_unique_measured_prospective_responses() {
         let mut usage = json!({
             "input_tokens":10, "output_tokens":5,
             "cache_read_input_tokens":0, "cache_creation_input_tokens":write_1h,
-            "cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":write_1h}
+            "cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":write_1h},
+            "service_tier":"standard"
         });
         if id == "missing-counters" {
             usage.as_object_mut().unwrap().remove("output_tokens");
         }
-        let model = if id == "historical" {
-            "claude-sonnet-4-5"
-        } else {
-            "auto-default"
+        match id {
+            "fast-before" | "fast-at" => usage["speed"] = json!("fast"),
+            "missing-speed" => {}
+            _ => usage["speed"] = json!("standard"),
+        }
+        let model = match id {
+            "historical" => "onsager/auto/claude-sonnet-4-5",
+            "route-without-session"
+            | "route-without-feed"
+            | "route-without-gateway-ids"
+            | "missing-speed" => "onsager/auto/claude-opus-5-5",
+            "direct" => "claude-sonnet-4-5[1m]",
+            _ => "auto-default",
         };
         let mut record = json!({
             "type":"assistant", "uuid":id, "timestamp":time,
@@ -64,10 +80,17 @@ fn magpie_feed_values_only_unique_measured_prospective_responses() {
         "unknown-cache",
         "mismatch",
         "missing-tier",
+        "standard",
+        "fast-before",
+        "fast-at",
+        "missing-speed",
+        "route-without-feed",
+        "route-without-gateway-ids",
+        "direct",
     ] {
         append_response(id, "2026-11-24T00:03:00Z", Some("a"), 0);
     }
-    append_response("unpaired", "2026-11-24T00:03:00Z", None, 0);
+    append_response("route-without-session", "2026-11-24T00:03:00Z", None, 0);
     append_response("missing-counters", "2026-11-24T00:03:00Z", Some("a"), 0);
     append_response("bundled-ttl", "2026-11-24T00:03:00Z", Some("a"), 10);
     fixture.admit();
@@ -99,6 +122,14 @@ fn magpie_feed_values_only_unique_measured_prospective_responses() {
     let mut missing_tier = fixture_row(13, "a", "missing-tier");
     missing_tier.as_object_mut().unwrap().remove("tier_served");
 
+    let fast_before = fixture_row(16, "a", "fast-before");
+    let mut fast_at = fixture_row(17, "a", "fast-at");
+    fast_at["t"] = json!(boundary);
+    let mut missing_gateway_ids = fixture_row(19, "a", "route-without-gateway-ids");
+    missing_gateway_ids
+        .as_object_mut()
+        .unwrap()
+        .remove("original_ids");
     fixture_sync(&index, "now", "c1.cutover", vec![], vec![]);
     fixture_sync(
         &index,
@@ -106,7 +137,7 @@ fn magpie_feed_values_only_unique_measured_prospective_responses() {
         "c1.ingested",
         vec![
             pre_cutover,
-            fixture_row(2, "a", "a-1"),
+            fixture_row(2, "a", "standard"),
             codex.clone(),
             intermediate,
             reported,
@@ -115,10 +146,14 @@ fn magpie_feed_values_only_unique_measured_prospective_responses() {
             fixture_row(8, "a", "ambiguous"),
             unknown_cache,
             mismatch,
-            fixture_row(11, "a", "unpaired"),
+            fixture_row(11, "a", "route-without-session"),
             bundled_ttl,
             missing_tier,
             fixture_row(14, "a", "missing-counters"),
+            fast_before,
+            fast_at,
+            fixture_row(18, "a", "missing-speed"),
+            missing_gateway_ids,
         ],
         vec![],
     );
@@ -139,9 +174,36 @@ fn magpie_feed_values_only_unique_measured_prospective_responses() {
         assert!((amount - expected).abs() < 1e-12, "{amount} != {expected}");
     };
     usd(&claude_step("historical")["usd_est"], 105.0e-6);
-    usd(&claude_step("a-1")["usd_est"], 140.0e-6);
+    usd(&claude_step("a-1")["usd_est"], 105.0e-6);
+    usd(&claude_step("direct")["usd_est"], 105.0e-6);
+    usd(&claude_step("standard")["usd_est"], 140.0e-6);
+    usd(&claude_step("fast-before")["usd_est"], 280.0e-6);
+    usd(&claude_step("fast-at")["usd_est"], 560.0e-6);
+    let applied = |step: &str, executed_at: &str, service_tier: &str, speed: &str| {
+        assert!(
+            matches!(&claude_step(step)["price_version"], Cell::Text(Some(version))
+            if version.ends_with(&format!(":v1:{}:{service_tier}:{speed}", millis(executed_at))))
+        );
+    };
+    applied(
+        "standard",
+        crate::magpie::tests::EXECUTED,
+        "standard",
+        "standard",
+    );
+    applied(
+        "fast-before",
+        crate::magpie::tests::EXECUTED,
+        "standard",
+        "fast",
+    );
+    applied("fast-at", boundary, "standard", "fast");
     assert_eq!(
-        claude_step("a-1")["model_key"],
+        claude_step("fast-before")["ts"],
+        Cell::Timestamp(Some(millis("2026-11-24T00:03:00Z")))
+    );
+    assert_eq!(
+        claude_step("standard")["model_key"],
         Cell::Text(Some("models.dev/anthropic/claude-opus-5-5".into()))
     );
     for id in [
@@ -150,7 +212,10 @@ fn magpie_feed_values_only_unique_measured_prospective_responses() {
         "ambiguous",
         "unknown-cache",
         "mismatch",
-        "unpaired",
+        "route-without-session",
+        "route-without-feed",
+        "route-without-gateway-ids",
+        "missing-speed",
         "bundled-ttl",
         "missing-tier",
         "missing-counters",
@@ -163,8 +228,17 @@ fn magpie_feed_values_only_unique_measured_prospective_responses() {
         .tables;
     let codex_step = &codex_projected["fact_step"][0];
     usd(&codex_step["usd_est"], 28.0e-6);
-    assert!(matches!(&codex_step["price_version"],
-        Cell::Text(Some(version)) if version.starts_with("magpie-list:models.dev:")));
+    let Cell::Text(Some(version)) = &codex_step["price_version"] else {
+        panic!("missing Codex price version");
+    };
+    let (catalog_version, inputs) = version.split_once(":v1:").unwrap();
+    assert!(catalog_version.starts_with("magpie-list:models.dev:"));
+    assert_eq!(
+        inputs,
+        format!("{}:priority:fast", millis(crate::magpie::tests::EXECUTED))
+    );
+    assert_eq!(codex_step["service_tier"], Cell::Text(None));
+    assert_eq!(codex_step["speed"], Cell::Text(None));
     assert_eq!(
         codex_projected["fact_session"][0]["reported_usd"],
         Cell::Float(None)
@@ -172,7 +246,7 @@ fn magpie_feed_values_only_unique_measured_prospective_responses() {
     assert!(
         codex_projected["dim_price"]
             .iter()
-            .any(|rate| rate["price_version"] == codex_step["price_version"])
+            .any(|rate| rate["price_version"] == Cell::Text(Some(catalog_version.into())))
     );
     let custody = fs::read(
         index
@@ -192,7 +266,8 @@ fn magpie_feed_values_only_unique_measured_prospective_responses() {
         );
     }
 
-    let mut store = Store::open(&fixture.root.join("magpie-analytics")).unwrap();
+    let analytics = fixture.root.join("magpie-analytics");
+    let mut store = Store::open(&analytics).unwrap();
     {
         let mut input = fixture.open();
         while !publish_cycle(
@@ -213,7 +288,7 @@ fn magpie_feed_values_only_unique_measured_prospective_responses() {
         "c1.ingested",
         "c1.deleted",
         vec![],
-        vec![json!({"id": codex["id"], "seq": 15})],
+        vec![json!({"id": codex["id"], "seq": 20})],
     );
     fixture_sync(&index, "c1.deleted", "c1.replayed", vec![codex], vec![]);
     let replayed = drain(&mut fixture.open());
@@ -224,6 +299,62 @@ fn magpie_feed_values_only_unique_measured_prospective_responses() {
         None
     );
     assert_eq!(replayed["fixture/claude/a"], rows["fixture/claude/a"]);
+
+    // Native retention has already withdrawn the source from the inventory.
+    // The ASI store still has its own committed facts and source witness.
+    let namespace = Namespace::new("local").unwrap();
+    let mut producer = sqlite::open_index(&fixture.options, &namespace).unwrap();
+    producer.begin_full_scan().unwrap();
+    fs::remove_file(&path).unwrap();
+    fs::remove_file(
+        fixture
+            .options
+            .codex_home
+            .join("sessions/rollout-codex-fixture.jsonl"),
+    )
+    .unwrap();
+    producer.retain(&BTreeSet::new(), &mut false);
+    let codex_uid = "fixture/codex/codex-fixture";
+    let claude_uid = "fixture/claude/a";
+    let before = semon_asi::provenance::read(&analytics, store.manifest()).unwrap();
+    assert_eq!(before[codex_uid].1.price_evidence.len(), 1);
+    // Reopen to show that the custody journal, not an in-memory notification,
+    // carries the already-consumed gateway tombstone to publication.
+    drop(store);
+    let mut store = Store::open(&analytics).unwrap();
+    let mut input = fixture.open();
+    assert!(
+        !publish_cycle(
+            &mut store,
+            &mut input,
+            NAMESPACE,
+            Versions::default(),
+            BUDGET
+        )
+        .unwrap()
+        .complete
+    );
+    let after = semon_asi::provenance::read(&analytics, store.manifest()).unwrap();
+    assert_eq!(after[claude_uid], before[claude_uid]);
+    assert!(after[codex_uid].0 > before[codex_uid].0);
+    assert_eq!(
+        after[codex_uid].1.source_witness,
+        before[codex_uid].1.source_witness
+    );
+    assert!(after[codex_uid].1.price_evidence.is_empty());
+    assert!(
+        publish_cycle(
+            &mut store,
+            &mut input,
+            NAMESPACE,
+            Versions::default(),
+            BUDGET
+        )
+        .unwrap()
+        .complete
+    );
+    assert!(store.manifest().source_missing.contains_key(codex_uid));
+    assert_eq!(store.live_map()[codex_uid], after[codex_uid].0);
     fixture_refusal(&index, "c1.replayed");
 }
 

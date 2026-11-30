@@ -195,11 +195,13 @@ impl AnalyticsInput for SqliteAnalyticsInput {
                         namespace: namespace.clone(),
                         incarnation: incarnation.into(),
                         cursor: phase,
+                        price_withdrawn_through: 0,
                     })?,
                     namespace,
                     complete,
                     reconciliation,
                     changes,
+                    price_withdrawals: Default::default(),
                 })
             },
         )
@@ -452,6 +454,8 @@ struct Checkpoint {
     namespace: String,
     incarnation: String,
     cursor: Cursor,
+    #[serde(default)]
+    price_withdrawn_through: i64,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -482,7 +486,8 @@ fn replay_cursor(after: i64, through: i64) -> Cursor {
 fn decode_checkpoint(value: &str) -> rusqlite::Result<Checkpoint> {
     let checkpoint: Checkpoint =
         serde_json::from_str(value).map_err(|_| rusqlite::Error::InvalidQuery)?;
-    if checkpoint.incarnation.len() != 32
+    if checkpoint.price_withdrawn_through < 0
+        || checkpoint.incarnation.len() != 32
         || !checkpoint
             .incarnation
             .bytes()
@@ -1035,6 +1040,7 @@ fn step_input(
         model_ms: fact.model_ms,
         tool_ms: fact.tool_ms,
         cost: RecordedCost {
+            evidence: None,
             usd_est: step.list_cost_usd,
             price_version: price_version.into(),
             components: [

@@ -85,6 +85,8 @@ pub struct AdmittedBatch {
     /// Changes in journal sequence order. An admitted session with no steps is
     /// still `Admitted`; no session is admitted twice in a chunk.
     pub changes: Vec<SessionChange>,
+    /// Origin-local evidence revisions withdrawn by the source in this chunk.
+    pub price_withdrawals: BTreeMap<String, i64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -368,10 +370,18 @@ pub enum ContextBand {
 pub struct RecordedCost {
     pub usd_est: Option<f64>,
     pub price_version: String,
+    pub evidence: Option<PriceEvidence>,
     /// Components are recorded independently by the source producer.  The
     /// schema currently exposes their total, but retaining them here prevents
     /// a later projection from recalculating or losing their provenance.
     pub components: BTreeMap<String, f64>,
+}
+
+/// Private source binding for an estimate that can be withdrawn.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PriceEvidence {
+    pub id: String,
+    pub sequence: i64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

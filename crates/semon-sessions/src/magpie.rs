@@ -1,5 +1,6 @@
 //! Origin-local custody for the authorized Magpie request feed.
 use std::{
+    collections::BTreeMap,
     fs::{self, File, OpenOptions},
     io::{self, Read},
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
@@ -29,6 +30,13 @@ CREATE TABLE IF NOT EXISTS observation (
 ) STRICT;
 CREATE INDEX IF NOT EXISTS response_pair ON observation(native_session,response,deleted);
 CREATE INDEX IF NOT EXISTS active_route ON observation(route) WHERE NOT deleted;
+CREATE TABLE IF NOT EXISTS withdrawal (
+  ordinal INTEGER PRIMARY KEY, id TEXT NOT NULL, seq INTEGER NOT NULL
+) STRICT;
+CREATE TRIGGER IF NOT EXISTS withdraw_insert AFTER INSERT ON observation WHEN new.deleted
+BEGIN INSERT INTO withdrawal VALUES (NULL,new.id,new.seq); END;
+CREATE TRIGGER IF NOT EXISTS withdraw_update AFTER UPDATE ON observation WHEN new.deleted
+BEGIN INSERT INTO withdrawal VALUES (NULL,new.id,new.seq); END;
 ";
 
 /// Operator-supplied references. The credential is read only by the feed client.
@@ -587,7 +595,7 @@ pub(crate) struct Evidence {
 pub(crate) enum Match {
     Unseen,
     Unqualified,
-    Executed(Execution),
+    Executed(Box<Execution>, semon_asi::input::PriceEvidence),
 }
 
 impl Evidence {
@@ -626,9 +634,27 @@ impl Evidence {
         }))
     }
 
+    pub(crate) fn withdrawals(
+        &self,
+        after: i64,
+        limit: i64,
+    ) -> rusqlite::Result<(i64, BTreeMap<String, i64>)> {
+        let mut stmt = self.db.prepare_cached(
+            "SELECT ordinal,id,seq FROM withdrawal WHERE ordinal>?1 ORDER BY ordinal LIMIT ?2",
+        )?;
+        let mut rows = stmt.query(params![after, limit])?;
+        let mut through = after;
+        let mut withdrawn = BTreeMap::new();
+        while let Some(row) = rows.next()? {
+            through = row.get(0)?;
+            withdrawn.insert(price_evidence_id(&row.get::<_, String>(1)?), row.get(2)?);
+        }
+        Ok((through, withdrawn))
+    }
+
     pub(crate) fn lookup(&self, session: &str, response: &str) -> rusqlite::Result<Match> {
         let mut stmt = self.db.prepare_cached(
-            "SELECT route,evidence,deleted FROM observation
+            "SELECT route,evidence,deleted,id,seq FROM observation
              WHERE native_session=?1 AND response=?2 ORDER BY deleted LIMIT 2",
         )?;
         let mut rows = stmt.query(params![session, response])?;
@@ -640,6 +666,10 @@ impl Evidence {
         if deleted {
             return Ok(Match::Unqualified);
         }
+        let binding = semon_asi::input::PriceEvidence {
+            id: price_evidence_id(&first.get::<_, String>(3)?),
+            sequence: first.get(4)?,
+        };
         if let Some(second) = rows.next()?
             && !second.get::<_, bool>(2)?
         {
@@ -658,8 +688,12 @@ impl Evidence {
         if same_route {
             return Ok(Match::Unqualified);
         }
-        Ok(Match::Executed(execution))
+        Ok(Match::Executed(Box::new(execution), binding))
     }
+}
+
+fn price_evidence_id(id: &str) -> String {
+    format!("{:x}", Sha256::digest(format!("{SOURCE}/{id}")))
 }
 
 #[cfg(test)]

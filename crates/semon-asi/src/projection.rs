@@ -915,6 +915,7 @@ mod tests {
             model_ms: Some(10),
             tool_ms: None,
             cost: RecordedCost {
+                evidence: None,
                 usd_est: Some(input as f64),
                 price_version: "historical-price".into(),
                 components: BTreeMap::new(),
