@@ -552,6 +552,42 @@ pub static FACT_ANTIGRAVITY_RUN: Table = Table {
     ],
 };
 
+pub static FACT_ANTIGRAVITY_TRANSCRIPT_STEP: Table = Table {
+    name: "fact_antigravity_transcript_step",
+    grain: "One completed native Antigravity planner response or checkpoint.",
+    kind: Kind::Session,
+    sort_time: Some("observed_at"),
+    columns: &[
+        key("session_uid", "Qualified native session UID."),
+        int_key("step_index", "Native step index within the session."),
+        ts("observed_at", "Native transcript creation time."),
+        en(
+            "step_kind",
+            &["planner_response", "checkpoint"],
+            "Planner usage and checkpoint observations have separate scopes.",
+        ),
+        label_opt("executed_model", "Model observed on this planner response."),
+        num_opt("input_tokens", "tokens", "Input excluding cache reads."),
+        num_opt("cache_read_tokens", "tokens", "Reported cache reads."),
+        num_opt(
+            "output_tokens",
+            "tokens",
+            "Reported output. Inclusion of reasoning is unknown.",
+        ),
+        num_opt("cache_write_tokens", "tokens", "Cache writes when known."),
+        num_opt(
+            "reasoning_tokens",
+            "tokens",
+            "Reasoning when separately reported.",
+        ),
+        real_opt(
+            "usd_est",
+            "usd",
+            "Estimate when billing evidence qualifies.",
+        ),
+    ],
+};
+
 pub static FACT_SESSION: Table = Table {
     name: "fact_session",
     grain: "One session (aggregate grain).",
@@ -874,11 +910,12 @@ pub static DIM_PRICE: Table = Table {
 };
 
 /// Every analytics table, facts first.
-pub static TABLES: [&Table; 15] = [
+pub static TABLES: [&Table; 16] = [
     &FACT_STEP,
     &FACT_TOOL_CALL,
     &FACT_TURN,
     &FACT_ANTIGRAVITY_RUN,
+    &FACT_ANTIGRAVITY_TRANSCRIPT_STEP,
     &FACT_SESSION,
     &FACT_COMPACTION,
     &FACT_LABEL,
@@ -910,6 +947,7 @@ mod tests {
             "fact_tool_call",
             "fact_turn",
             "fact_antigravity_run",
+            "fact_antigravity_transcript_step",
             "fact_session",
             "fact_compaction",
             "fact_label",

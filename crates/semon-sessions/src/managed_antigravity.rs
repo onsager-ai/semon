@@ -1,4 +1,4 @@
-//! Origin-local, metadata-only Antigravity ACP 1.5.18 and T3 projection reader.
+//! Origin-local metadata from Antigravity ACP 1.5.18, T3 and native transcripts.
 //! Read-only SQLite connections retain WAL visibility. The source files never
 //! enter the Event Index, the body channel or a remote receiver.
 
@@ -11,14 +11,18 @@ use std::{
 use chrono::{DateTime, FixedOffset};
 use rusqlite::{Connection, OpenFlags, Params};
 use semon_asi::input::{
-    AdmittedSession, Coverage, Derivation, ManagedAntigravity, ManagedRun, ManagedThread,
-    ManagedTiming, ManagedTurn, ManagedUsage, ParentMethod, RecordedVersions, Repo, Role, Session,
-    SourceWitness, Status, UNKNOWN_REPO_KEY, encode_component,
+    AdmittedSession, AntigravityTranscriptStep, Coverage, Derivation, ManagedAntigravity,
+    ManagedRun, ManagedThread, ManagedTiming, ManagedTurn, ManagedUsage, ParentMethod,
+    RecordedVersions, Repo, Role, Session, SourceWitness, Status, UNKNOWN_REPO_KEY,
+    encode_component,
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 pub const EXECUTED_MODEL_WRITER: &str = "5d94090ed031fd37d27cca847f571ab5ce2da26c";
+
+mod transcript;
+pub use transcript::AntigravityTranscriptSource;
 
 /// One locally authorized cohort. An execution writer pin is an attestation
 /// about the selected observations, not a claim based on an installed version.
@@ -27,6 +31,7 @@ pub struct ManagedAntigravitySources {
     pub t3_db: PathBuf,
     pub provider_instances: BTreeSet<String>,
     pub executed_model_writer: bool,
+    pub transcript: Option<AntigravityTranscriptSource>,
 }
 
 #[derive(Default)]
@@ -34,6 +39,7 @@ struct NativeSession {
     trajectory: String,
     current: Vec<ManagedThread>,
     runs: Vec<ManagedRun>,
+    transcript_steps: Vec<AntigravityTranscriptStep>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -49,6 +55,32 @@ impl ManagedAntigravitySources {
         let t3 = read_only(&self.t3_db).map_err(|e| source_error("T3 projections", e))?;
         self.link(&t3, &mut native)
             .map_err(|e| source_error("T3 projections", e))?;
+        if let Some(source) = &self.transcript {
+            let session = native.get_mut(&source.conversation_id).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "transcript lacks a matching ACP conversation",
+                )
+            })?;
+            // Check for competing references even outside the selected instance.
+            // Neither current nor historical T3 IDs are attributed to the steps.
+            let references = t3.query_row(
+                "SELECT count(*) FROM (
+                    SELECT DISTINCT provider_thread_id FROM orchestration_v2_projection_provider_threads
+                    WHERE driver = 'antigravity' AND payload_json ->> '$.nativeThreadRef.nativeId' = ?1
+                    LIMIT 2
+                )",
+                [&source.conversation_id],
+                |row| row.get::<_, u32>(0),
+            ).map_err(|error| source_error("T3 transcript binding", error))?;
+            if session.current.len() != 1 || references != 1 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "transcript requires one strong binding to the authorized Antigravity provider instance",
+                ));
+            }
+            session.transcript_steps = source.read()?;
+        }
         Ok(native
             .into_iter()
             .map(|(cascade, evidence)| self.session(origin, cascade, evidence))
@@ -275,6 +307,7 @@ impl ManagedAntigravitySources {
             trajectory_id: evidence.trajectory,
             current_thread,
             runs: evidence.runs,
+            transcript_steps: evidence.transcript_steps,
         };
         // This is a witness to the admitted metadata, never a claimed byte
         // prefix of either SQLite file. No source path or payload is published.

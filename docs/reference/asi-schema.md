@@ -139,6 +139,24 @@ Grain: One attributed completed T3 run. Kind: `session`. Sort time: `started_at`
 | `turn_uid` | `text` | true | `key` |  |  | Unique attributed completed provider turn. |
 | `executed_model` | `text` | true | `name` |  |  | Observed execution model of the unique attributed turn. |
 
+### `fact_antigravity_transcript_step`
+
+Grain: One completed native Antigravity planner response or checkpoint. Kind: `session`. Sort time: `observed_at`.
+
+| Column | Type | Nullable | Class | Unit | Values | Description |
+| --- | --- | --- | --- | --- | --- | --- |
+| `session_uid` | `text` | false | `key` |  |  | Qualified native session UID. |
+| `step_index` | `integer` | false | `key` |  |  | Native step index within the session. |
+| `observed_at` | `timestamp_ms_utc` | false | `time` |  |  | Native transcript creation time. |
+| `step_kind` | `text` | false | `enum` |  | `planner_response`, `checkpoint` | Planner usage and checkpoint observations have separate scopes. |
+| `executed_model` | `text` | true | `name` |  |  | Model observed on this planner response. |
+| `input_tokens` | `integer` | true | `number` | `tokens` |  | Input excluding cache reads. |
+| `cache_read_tokens` | `integer` | true | `number` | `tokens` |  | Reported cache reads. |
+| `output_tokens` | `integer` | true | `number` | `tokens` |  | Reported output. Inclusion of reasoning is unknown. |
+| `cache_write_tokens` | `integer` | true | `number` | `tokens` |  | Cache writes when known. |
+| `reasoning_tokens` | `integer` | true | `number` | `tokens` |  | Reasoning when separately reported. |
+| `usd_est` | `float` | true | `number` | `usd` |  | Estimate when billing evidence qualifies. |
+
 ### `fact_session`
 
 Grain: One session (aggregate grain). Kind: `session`. Sort time: `started_at`.

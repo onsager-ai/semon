@@ -154,3 +154,66 @@ fabricated values. The feature-enabled Rust CI runs the Semon materializer and
 the Peirce SQL against those projections in synthetic WAL databases. The
 seven-session cohort remains the separate live pilot acceptance baseline.
 [Source witness](../../tests/fixtures/compatibility/antigravity-acp-1.5.18/source-witness.md)
+
+## Native transcript observations
+
+To include one selected native conversation, pass the local Antigravity account
+root and conversation ID when materializing the managed ACP/T3 snapshot.
+The root names the account associated with the conversation's uniquely bound T3
+provider instance. Pass the full set of authorized provider instances for the
+managed snapshot. The T3 projection identifies the provider instance and
+conversation. The operator supplies the account association.
+
+```sh
+semon analytics materialize \
+  --antigravity-conversations "$conversations_dir" \
+  --t3-db "$t3_projection_db" --t3-provider-instance "$instance_id" \
+  --antigravity-transcript-account "$t3_base/userdata/providers/antigravity/$account_hash" \
+  --antigravity-transcript-conversation "$conversation_id" --cache "$cache_path"
+```
+
+The reader derives `antigravity-acp/brain/<conversation_id>/.system_generated/logs/transcript.jsonl`
+under that account. It checks the ACP cascade and a unique strong T3 reference
+before opening the regular file. It reads one bounded file prefix ending at
+the observed length. An incomplete record, repeated step index, or ambiguous
+binding refuses the refresh and preserves the previous generation. Use the same
+selector when refreshing the managed snapshot. That command still replaces
+the whole managed evidence cohort, so omitting the selector publishes ACP/T3
+evidence alone. The ordinary Index materializer has its own inventory and can
+refresh the same store independently.
+
+`fact_antigravity_transcript_step` identifies observations by qualified native
+session UID and native step index. The November 30 transcript audit establishes
+same-row model evidence for completed planner responses and separate checkpoint
+observations. The file records creation time at one-second precision and
+contains no native turn or request ID. The current T3 binding qualifies source
+discovery. Historical Manager, run and turn attribution require their own
+evidence.
+
+Use the [planner-usage SQL](../examples/antigravity-transcript-usage.sql) with
+the selected conversation's exact `session_uid` from `dim_session` and a
+half-open UTC interval. Use `step_kind = 'checkpoint'` to inspect checkpoint
+observations separately. ACP/T3 remains the authority for completed turns.
+Its turn counts and counters have their own grain and can cover the same
+executions. Transcript totals use planner observations only. Summing them
+together with ACP turn usage or T3 context usage would double count.
+
+Input and cache-read counters are disjoint. Missing counters remain SQL
+`NULL`, and recorded zero contributes to coverage. The transcript records
+neither cache writes nor a separate reasoning count. Whether reported output
+includes reasoning is unknown. The model value preserves the observed thought
+level, such as `gemini-4-neon-high`. Billing tier and billable output semantics
+are unqualified, so `usd_est` is `NULL`.
+
+The new relation is additive to ASI v6. Existing v6 manifests and table layouts
+open without a rebuild, and the SQL reader exposes a typed empty relation
+before transcript admission. A local custody export includes the published
+metadata table and its receipt digest. Source paths, content, thinking and
+tool arguments stay out of analytics, and the transcript table is excluded from
+governed export. A reader from before this change ignores the unrecognized
+table. An older managed writer can replace the selected session generation
+with ACP/T3 evidence alone.
+
+The [synthetic transcript](../../tests/fixtures/compatibility/antigravity-acp-1.5.18/native-transcript.jsonl)
+uses the audited field names and counters, with fabricated content and extra
+records for zero, missing usage and an unfinished response.
