@@ -1800,12 +1800,15 @@ mod tests {
             Self { root, options }
         }
         fn source(&self, id: &str) -> PathBuf {
+            self.source_at(id, "2026-10-01T00:00:00Z")
+        }
+        fn source_at(&self, id: &str, timestamp: &str) -> PathBuf {
             let path = self
                 .options
                 .claude_home
                 .join(format!("projects/project/{id}.jsonl"));
             fs::create_dir_all(path.parent().unwrap()).unwrap();
-            fs::write(&path,format!("{}\n",json!({"type":"user","sessionId":id,"uuid":id,"parentUuid":null,"cwd":"/synthetic/project","timestamp":"2026-10-01T00:00:00Z","message":{"role":"user","content":"synthetic prompt"}}))).unwrap();
+            fs::write(&path,format!("{}\n",json!({"type":"user","sessionId":id,"uuid":id,"parentUuid":null,"cwd":"/synthetic/project","timestamp":timestamp,"message":{"role":"user","content":"synthetic prompt"}}))).unwrap();
             path
         }
         fn codex_source(&self, id: &str, parent: Option<&str>, modified: u64) -> String {
@@ -3514,11 +3517,20 @@ mod tests {
     fn home_native_previews_preserve_question_answers_and_archive_generation_without_caching_text()
     {
         let fixture = Fixture::new();
-        let path = fixture.source("home");
+        // Publication and archive repair both apply Home's retention window.
+        let now = crate::model::now_ms().div_euclid(1_000) * 1_000;
+        let asked_at = now - 2_000;
+        let answered_at = now - 1_000;
+        let timestamp = |ms| {
+            chrono::DateTime::from_timestamp_millis(ms)
+                .unwrap()
+                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+        };
+        let path = fixture.source_at("home", &timestamp(now - 3_000));
         use std::io::Write;
         let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
-        writeln!(file,"{}",json!({"type":"assistant","sessionId":"home","uuid":"question","parentUuid":"home","timestamp":"2026-10-01T00:00:01Z","message":{"role":"assistant","content":[{"type":"tool_use","id":"ask-native","name":"AskUserQuestion","input":{"questions":[{"question":"NATIVE_PRIVATE_QUESTION","options":[{"label":"Proceed"}]}]}}]}})).unwrap();
-        writeln!(file,"{}",json!({"type":"user","sessionId":"home","uuid":"answer","parentUuid":"question","timestamp":"2026-10-01T00:00:02Z","toolUseResult":{"answers":{"NATIVE_PRIVATE_QUESTION":"NATIVE_PRIVATE_ANSWER"}},"message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"ask-native","content":"User has answered your questions"}]}})).unwrap();
+        writeln!(file,"{}",json!({"type":"assistant","sessionId":"home","uuid":"question","parentUuid":"home","timestamp":timestamp(asked_at),"message":{"role":"assistant","content":[{"type":"tool_use","id":"ask-native","name":"AskUserQuestion","input":{"questions":[{"question":"NATIVE_PRIVATE_QUESTION","options":[{"label":"Proceed"}]}]}}]}})).unwrap();
+        writeln!(file,"{}",json!({"type":"user","sessionId":"home","uuid":"answer","parentUuid":"question","timestamp":timestamp(answered_at),"toolUseResult":{"answers":{"NATIVE_PRIVATE_QUESTION":"NATIVE_PRIVATE_ANSWER"}},"message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"ask-native","content":"User has answered your questions"}]}})).unwrap();
         drop(file);
         fixture.publish(1);
         let source = crate::OverviewSource {
@@ -3528,7 +3540,7 @@ mod tests {
             up: true,
         };
         let output: Value = serde_json::from_slice(
-            &crate::overview::slot_overview_reply(&[source], "home", "", 1790812810000)
+            &crate::overview::slot_overview_reply(&[source], "home", "", now)
                 .unwrap()
                 .body,
         )
@@ -3541,8 +3553,8 @@ mod tests {
             .unwrap();
         let question_id = row["event"]["id"].as_str().unwrap();
         assert_eq!(row["event"]["status"], "done");
-        assert_eq!(row["event"]["at"], 1790812801000_i64);
-        assert_eq!(row["event"]["done"], 1790812802000_i64);
+        assert_eq!(row["event"]["at"], asked_at);
+        assert_eq!(row["event"]["done"], answered_at);
         assert_eq!(row["event"]["brief"], "");
         let trace_query = format!(
             "sid=home&scope=retained_history&turn={}",
