@@ -434,7 +434,7 @@ fn decode_prices(snapshot: &str, fingerprint: &str) -> rusqlite::Result<Vec<Pric
                 rate_kind,
                 tier: rate.tier,
                 speed: rate.speed,
-                service_tier: None,
+                service_tier: rate.service_tier,
                 threshold_tokens: rate.threshold_tokens,
                 unit,
                 usd_per_unit: rate.usd_per_unit,
