@@ -1,8 +1,11 @@
+from contextlib import redirect_stdout
 import hashlib
+import io
 import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import requested_route_pilot as pilot
 
@@ -161,6 +164,40 @@ class RequestedRoutePilotTests(unittest.TestCase):
                          ("recorded_native_estimate_mismatch", None))
         self.assertEqual(pilot.classify_step(step(OPUS, usd_est=0.000505, price_version="custody-v5:x"), HISTORY),
                          ("missing_recorded_native_estimate", None))
+
+    def test_unknown_cache_breakdown_is_unsupported_without_changing_report_fields(self):
+        flagged = step(OPUS, cache_unknown=True, usd_est=0.000505)
+        self.assertEqual(pilot.classify_step(flagged, HISTORY), ("cache_unknown", None))
+        response = {"rows": [[json.dumps(flagged)]], "snapshot": "1"}
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "recorded.json"
+            write_rate_history(path)
+            stdout = io.StringIO()
+            with (
+                patch("sys.argv", ["pilot", "--rates", str(path), "--until", "2026-12-01T02:00:00Z"]),
+                patch.object(pilot, "read_query", return_value=response),
+                redirect_stdout(stdout),
+            ):
+                pilot.main()
+        report = json.loads(stdout.getvalue())
+        self.assertEqual(set(report), {
+            "cohort", "scenario", "since_utc", "until_utc", "asi_snapshot", "eligible_steps",
+            "eligible_tokens", "supported_tokens", "unsupported_tokens", "unsupported_token_share_pct",
+            "supported_unpriced_tokens", "verified_tokens", "verified_native_list_usd",
+            "verified_token_coverage_pct", "raw_verified_token_coverage_pct",
+            "requested_route_standard_list_scenario_usd", "incremental_scenario_steps",
+            "incremental_scenario_tokens", "plain_codex_estimate_label", "plain_codex_estimate_usd",
+            "plain_codex_estimate_steps", "plain_codex_estimate_tokens", "verified_or_scenario_tokens",
+            "verified_or_scenario_token_coverage_pct", "verified_or_scenario_95_pct_gate_met",
+            "raw_verified_or_scenario_token_coverage_pct", "unvalued_tokens_by_cause",
+            "rate_history_fingerprint", "billing_mode", "reported_usd",
+        })
+        self.assertEqual(report["unsupported_tokens"], 180)
+        self.assertEqual(report["verified_tokens"], 0)
+        self.assertIsNone(report["verified_native_list_usd"])
+        self.assertEqual(report["unvalued_tokens_by_cause"], {
+            "cache_unknown": {"tokens": 180, "steps": 1, "supported": False},
+        })
 
     def test_claude_codex_request_alias_uses_existing_routed_estimate(self):
         alias = step("codex/gpt-6.2-sol", usd_est=999)

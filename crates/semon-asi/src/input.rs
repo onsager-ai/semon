@@ -349,6 +349,7 @@ pub struct BillingUsage {
     pub service_tier: Option<String>,
     pub prompt_size_tokens: u64,
     pub split_unknown: bool,
+    pub cache_unknown: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

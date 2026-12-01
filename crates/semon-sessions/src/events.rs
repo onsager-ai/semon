@@ -6522,6 +6522,10 @@ fn claude_events(summary: &mut FileIndex, record: &Value, offset: u64) {
                     .saturating_add(cache_write_1h),
                 timestamp,
                 split_unknown,
+                cache_unknown: usage
+                    .get("cache_unknown")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
             },
         };
         summary.warehouse_fact(offset, 0, || {
@@ -8945,6 +8949,22 @@ mod tests {
         assert_eq!(fact.billing.cache_write_5m, 9);
         assert_eq!(fact.billing.cache_write_1h, 0);
         assert!(fact.billing.split_unknown);
+    }
+
+    #[test]
+    fn claude_reads_unknown_cache_breakdown_from_native_usage() {
+        let mut index = FileIndex::default();
+        let mut record = serde_json::json!({
+            "type": "assistant",
+            "message": {"id": "response", "usage": {"input_tokens": 10, "cache_unknown": true}}
+        });
+        claude(&mut index, &record, 0);
+        assert!(index.usage()["response"].billing.cache_unknown);
+        assert_eq!(index.usage()["response"].billing.input, 10);
+
+        record["message"]["usage"]["cache_unknown"] = serde_json::json!("true");
+        claude(&mut index, &record, 1);
+        assert!(!index.usage()["response"].billing.cache_unknown);
     }
 
     #[test]

@@ -4,6 +4,7 @@
 //! rather than their backing rows.  Those readers are where current-format,
 //! source cohort, rules, and pricing admission is enforced.
 
+mod magpie;
 mod warehouse;
 mod worker_outcome;
 pub(crate) use warehouse::admit_namespace;
@@ -56,6 +57,7 @@ fn indexed_source_witness(sources: &[CatalogSource]) -> rusqlite::Result<SourceW
 pub struct SqliteAnalyticsInput {
     namespace: String,
     connection: Connection,
+    cache_unknown: magpie::CacheUnknown,
 }
 
 impl SqliteAnalyticsInput {
@@ -84,6 +86,7 @@ impl SqliteAnalyticsInput {
         Ok(Self {
             namespace: namespace.into(),
             connection,
+            cache_unknown: magpie::CacheUnknown::open(),
         })
     }
 }
@@ -101,6 +104,7 @@ impl AnalyticsInput for SqliteAnalyticsInput {
         }
         let previous = checkpoint.map(decode_checkpoint).transpose()?;
         let namespace = self.namespace.clone();
+        let cache_unknown = &self.cache_unknown;
         if previous
             .as_ref()
             .is_some_and(|previous| previous.namespace != namespace)
@@ -111,7 +115,10 @@ impl AnalyticsInput for SqliteAnalyticsInput {
             &mut self.connection,
             |tx, incarnation, current| {
                 let previous = match previous {
-                    Some(previous) if previous.incarnation == incarnation => {
+                    Some(previous)
+                        if previous.incarnation == incarnation
+                            && previous.cache_receipts == cache_unknown.fingerprint() =>
+                    {
                         Some(validate_cursor(tx, previous.cursor, current)?)
                     }
                     _ => None,
@@ -145,7 +152,7 @@ impl AnalyticsInput for SqliteAnalyticsInput {
                 let mut cursor_sequence = after_sequence;
                 let mut steps = 0usize;
                 for (key, sequence, kind) in selected {
-                    let mut next = read_session(tx, &namespace, &key, &kind)?;
+                    let mut next = read_session(tx, &namespace, &key, &kind, cache_unknown)?;
                     for change in &mut next {
                         if let SessionChange::Admitted(session) = change {
                             session.derivation.index_incarnation = Some(incarnation.to_owned());
@@ -194,6 +201,7 @@ impl AnalyticsInput for SqliteAnalyticsInput {
                     checkpoint: encode_checkpoint(&Checkpoint {
                         namespace: namespace.clone(),
                         incarnation: incarnation.into(),
+                        cache_receipts: cache_unknown.fingerprint().into(),
                         cursor: phase,
                     })?,
                     namespace,
@@ -295,6 +303,7 @@ fn read_session(
     namespace: &str,
     key: &str,
     kind: &str,
+    cache_unknown: &magpie::CacheUnknown,
 ) -> rusqlite::Result<Vec<SessionChange>> {
     let mut result = Vec::new();
     let identity = session_identity(tx, key)?;
@@ -346,7 +355,7 @@ fn read_session(
         result.push(SessionChange::Pending { session_uid: uid });
         return Ok(result);
     };
-    let Some(facts) =
+    let Some(mut facts) =
         crate::events::store::session_activity::step_facts(tx, &row, &header.generation)?
     else {
         result.push(SessionChange::Pending { session_uid: uid });
@@ -361,6 +370,15 @@ fn read_session(
     )?;
     if steps.len() != facts.len() {
         return Err(rusqlite::Error::InvalidQuery);
+    }
+    if identity.0 == "claude" {
+        for (_, id, fact) in &mut facts {
+            if let native_activity::ActivityStepId::Claude(message) = id
+                && cache_unknown.contains(&identity.1, message)
+            {
+                fact.billing.cache_unknown = true;
+            }
+        }
     }
     let witness = source_witness(tx, key)?;
     let prices = prices(tx, key, &header.generation, &price.fingerprint)?;
@@ -451,6 +469,7 @@ fn decode_prices(snapshot: &str, fingerprint: &str) -> rusqlite::Result<Vec<Pric
 struct Checkpoint {
     namespace: String,
     incarnation: String,
+    cache_receipts: String,
     cursor: Cursor,
 }
 
@@ -739,7 +758,9 @@ fn project_session(evidence: SessionEvidence<'_>) -> rusqlite::Result<Option<Adm
         .count() as u64;
     let unknown = projected_steps
         .iter()
-        .filter(|step| step.timestamp.is_none() || step.billing.split_unknown)
+        .filter(|step| {
+            step.timestamp.is_none() || step.billing.split_unknown || step.billing.cache_unknown
+        })
         .count() as u64;
     let unclassified = projected_steps
         .iter()
@@ -747,7 +768,7 @@ fn project_session(evidence: SessionEvidence<'_>) -> rusqlite::Result<Option<Adm
         .count() as u64;
     let usage_complete = projected_steps
         .iter()
-        .all(|step| !step.billing.split_unknown);
+        .all(|step| !step.billing.split_unknown && !step.billing.cache_unknown);
     Ok(Some(AdmittedSession {
         session_uid,
         source_witness: indexed_source_witness(sources)?,
@@ -1021,6 +1042,7 @@ fn step_input(
             service_tier: fact.billing.service_tier.clone(),
             prompt_size_tokens: fact.billing.prompt_size,
             split_unknown: fact.billing.split_unknown,
+            cache_unknown: fact.billing.cache_unknown,
         },
         usage_owner: match fact.usage_owner {
             native_activity::UsageOwner::Exclusive => UsageOwner::Exclusive,
@@ -1035,7 +1057,8 @@ fn step_input(
         model_ms: fact.model_ms,
         tool_ms: fact.tool_ms,
         cost: RecordedCost {
-            usd_est: step.list_cost_usd,
+            // The SQLite adapter can enrich already-derived steps with receipts.
+            usd_est: step.list_cost_usd.filter(|_| !fact.billing.cache_unknown),
             price_version: price_version.into(),
             components: [
                 ("input", step.fresh_input_usd),
@@ -1044,6 +1067,7 @@ fn step_input(
                 ("output", step.output_usd),
             ]
             .into_iter()
+            .filter(|_| !fact.billing.cache_unknown)
             .filter_map(|(kind, value)| value.map(|value| (kind.into(), value)))
             .collect(),
         },

@@ -190,7 +190,7 @@ fn requested_route_pilot_reads_measured_post_cutover_rows() {
                 input_tokens, cache_read_tokens, cache_write_5m_tokens,
                 0 AS cache_write_1h_tokens, output_tokens, 0 AS web_search_requests,
                 input_tokens + cache_read_tokens + cache_write_5m_tokens AS prompt_size_tokens,
-                false AS split_unknown, CAST(NULL AS VARCHAR) AS speed,
+                false AS split_unknown, false AS cache_unknown, CAST(NULL AS VARCHAR) AS speed,
                 CAST(NULL AS VARCHAR) AS service_tier, CAST(usd_est AS DOUBLE) AS usd_est,
                 'test-price-version' AS price_version
          FROM (VALUES

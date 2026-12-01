@@ -231,6 +231,78 @@ fn cold_start_warehouse_matches_semantic_origin() {
 }
 
 #[test]
+fn magpie_receipts_clear_list_prices_and_change_warehouse_evidence() {
+    let fixture = Fixture::new("magpie-cache-unknown");
+    fixture.seed("routed");
+    fixture.seed("direct");
+    fixture.admit();
+    let mut baseline = fixture.open();
+    baseline.cache_unknown = CacheUnknown::default();
+    let before = drain(&mut baseline);
+    drop(baseline);
+    let uid = "fixture/claude/routed";
+    assert_eq!(before[uid].steps[0].cost.components["cache_read"], 0.0);
+
+    let routing = fixture.root.join("routing");
+    fs::create_dir(&routing).unwrap();
+    fs::write(
+        routing.join("2026-12-01.jsonl"),
+        r#"{"session":"routed","responseId":"routed-1","usage":[{"cache_unknown":true}]}"#,
+    )
+    .unwrap();
+    let mut input = fixture.open();
+    input.cache_unknown = CacheUnknown::load(&routing);
+    let flagged = drain(&mut input);
+    drop(input);
+    let step = &flagged[uid].steps[0];
+    assert!(step.billing.cache_unknown);
+    assert_eq!(step.cost.usd_est, None);
+    assert!(step.cost.components.is_empty());
+    assert!(!flagged[uid].usage_complete);
+    assert_ne!(
+        flagged[uid].derivation.activity_generation,
+        before[uid].derivation.activity_generation
+    );
+    let direct = "fixture/claude/direct";
+    assert_eq!(
+        flagged[direct].derivation.activity_generation,
+        before[direct].derivation.activity_generation
+    );
+
+    crate::refresh_analytics_catalog(&fixture.options, || false).unwrap();
+    let path = crate::analytics_index_path(&fixture.options.cache);
+    let mut legacy = SqliteAnalyticsInput::open(&path, NAMESPACE).unwrap();
+    legacy.cache_unknown = CacheUnknown::default();
+    let budget = InputBudget {
+        max_sessions: 4,
+        max_steps: 4,
+    };
+    let initial = legacy.read_admitted(None, budget).unwrap();
+    assert!(initial.complete);
+    let unchanged = legacy
+        .read_admitted(Some(&initial.checkpoint), budget)
+        .unwrap();
+    assert!(unchanged.changes.is_empty());
+
+    drop(legacy);
+    let mut legacy = SqliteAnalyticsInput::open(&path, NAMESPACE).unwrap();
+    legacy.cache_unknown = CacheUnknown::load(&routing);
+    let updated = legacy
+        .read_admitted(Some(&initial.checkpoint), budget)
+        .unwrap();
+    assert!(updated.complete);
+    let expected: BTreeMap<_, _> = updated
+        .changes
+        .into_iter()
+        .filter_map(|change| match change {
+            SessionChange::Admitted(session) => Some((session.session_uid.clone(), *session)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(logical_rows(&flagged), logical_rows(&expected));
+}
+
+#[test]
 fn copilot_session_fact_requires_committed_start_evidence() {
     use semon_asi::Cell;
 

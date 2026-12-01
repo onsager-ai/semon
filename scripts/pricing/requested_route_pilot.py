@@ -35,6 +35,7 @@ TOKEN_COUNTERS = {
     "cache_write1h": "cache_write_1h_tokens",
 }
 UNSUPPORTED_CAUSES = {
+    "cache_unknown",
     "codex_cache_write_counter_unavailable",
     "incompatible_cache_write_ttl",
     "unknown_cache_write_ttl",
@@ -158,6 +159,8 @@ def list_value(step, series, *, scenario):
 
 
 def classify_step(step, history):
+    if step.get("cache_unknown", False):
+        return "cache_unknown", None
     label = step["model_key"]
     codex = step["harness_key"] == "codex"
     plain_codex = codex and PLAIN_CODEX_MODEL.fullmatch(label) is not None

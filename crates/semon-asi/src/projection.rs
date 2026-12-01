@@ -262,6 +262,7 @@ pub(crate) fn step_row(session_uid: &str, repo_key: &str, step: &Step) -> Result
             int_u64(step.billing.prompt_size_tokens)?,
         ),
         ("split_unknown", boolean(Some(step.billing.split_unknown))),
+        ("cache_unknown", boolean(Some(step.billing.cache_unknown))),
         ("usage_owner", text(usage_owner(step.usage_owner))),
         ("context_tokens", int_u64(step.context_tokens)?),
         ("context_band", text(context_band(step.context_band))),
@@ -945,6 +946,21 @@ mod tests {
             projection.tables["dim_price"][0]["price_version"],
             Cell::Text(Some("historical-price".into()))
         );
+    }
+
+    #[test]
+    fn projection_exposes_unknown_cache_breakdown_on_unpriced_steps() {
+        let mut step = step(UsageOwner::Exclusive, 10, Some(1_700_000_000_000));
+        step.billing.cache_unknown = true;
+        step.cost.usd_est = None;
+        let projection = project(&session(vec![step])).unwrap();
+        let row = &projection.tables["fact_step"][0];
+        assert_eq!(row["cache_unknown"], Cell::Boolean(Some(true)));
+        assert_eq!(row["split_unknown"], Cell::Boolean(Some(false)));
+        assert_eq!(row["input_tokens"], Cell::Integer(Some(10)));
+        assert_eq!(row["input_usd"], Cell::Float(None));
+        assert_eq!(row["usd_est"], Cell::Float(None));
+        assert_eq!(row["price_status"], Cell::Text(Some("unpriced".into())));
     }
 
     #[test]

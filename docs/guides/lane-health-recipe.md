@@ -217,7 +217,11 @@ all supplied sessions. USD sums the recorded estimates for priced steps and
 stays null if there are none. Report both coverage counts alongside it. Token
 sums include the recorded counters from both priced and unpriced exclusive
 steps. Cache-write buckets can be incomplete when `unknown_cache_split_steps`
-is nonzero. For reasoning, use the subtotal alongside `steps_with_reasoning`.
+is nonzero. `cache_unknown_steps` counts steps whose reported input has an
+unknown cache breakdown. `cache_hit_rate` divides cache reads by total prompt
+tokens on steps with a known breakdown. The rate stays null if those steps
+have no prompt tokens. For reasoning, use the subtotal alongside
+`steps_with_reasoning`.
 
 ```sh
 semon query sql "
@@ -231,6 +235,9 @@ SELECT count(*) AS exclusive_steps,
        sum(cache_write_5m_tokens) AS cache_write_5m_tokens,
        sum(cache_write_1h_tokens) AS cache_write_1h_tokens,
        count(*) FILTER (WHERE split_unknown) AS unknown_cache_split_steps,
+       count(*) FILTER (WHERE cache_unknown) AS cache_unknown_steps,
+       sum(cache_read_tokens) FILTER (WHERE NOT cache_unknown)
+           / nullif(sum(context_tokens) FILTER (WHERE NOT cache_unknown), 0) AS cache_hit_rate,
        sum(reasoning_tokens) AS known_reasoning_tokens,
        count(reasoning_tokens) AS steps_with_reasoning
 FROM fact_step

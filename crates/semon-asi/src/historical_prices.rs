@@ -11,7 +11,7 @@ use crate::{
     input::{AdmittedSession, RecordedCost},
     parquet_io::{int_column, visit_batches},
     projection::step_row,
-    publish::batch_to_rows,
+    publish::batch_columns_to_rows,
     schema::FACT_STEP,
     store::read_live_map,
 };
@@ -59,13 +59,16 @@ impl HistoricalPrices {
         let live = read_live_map(bundle, &manifest)?;
         let mut seen = HashSet::new();
         let mut steps = HashMap::new();
+        // The explicit v5 custody format predates the input-cache evidence flag.
+        let columns = FACT_STEP
+            .columns
+            .iter()
+            .filter(|column| column.name != "cache_unknown");
         for file in manifest.files_of(FACT_STEP.name) {
             visit_batches(&bundle.join("analytics").join(&file.path), None, |batch| {
                 let generations = int_column(&batch, "_gen")?;
-                for (mut row, generation) in batch_to_rows(&FACT_STEP, &batch)?
-                    .into_iter()
-                    .zip(generations.iter())
-                {
+                let rows = batch_columns_to_rows(FACT_STEP.name, columns.clone(), &batch)?;
+                for (mut row, generation) in rows.into_iter().zip(generations.iter()) {
                     let Cell::Text(Some(session_uid)) = &row["session_uid"] else {
                         return Err(Error::invalid("v5 step lacks a session UID"));
                     };
@@ -122,7 +125,7 @@ impl HistoricalPrices {
     pub fn apply(&self, session: &mut AdmittedSession) -> Result<()> {
         let mut restored = false;
         for step in &mut session.steps {
-            if step.cost.usd_est.is_some() {
+            if step.billing.cache_unknown || step.cost.usd_est.is_some() {
                 continue;
             }
             let Some(old) = self.steps.get(&step.step_uid) else {

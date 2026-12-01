@@ -54,6 +54,8 @@ pub(crate) struct BillingUsage {
     pub(crate) prompt_size: u64,
     pub(crate) timestamp: Option<i64>,
     pub(crate) split_unknown: bool,
+    #[serde(default)]
+    pub(crate) cache_unknown: bool,
 }
 
 /// One Codex cumulative `token_count` event converted to the delta since the

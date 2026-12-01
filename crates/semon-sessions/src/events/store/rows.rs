@@ -136,6 +136,7 @@ pub(super) fn read_usage(row: &Row<'_>) -> rusqlite::Result<(String, MessageUsag
             prompt_size: uint(row.get(19)?),
             timestamp: row.get(20)?,
             split_unknown: row.get(21)?,
+            cache_unknown: row.get(25)?,
         },
     };
     Ok((row.get(0)?, usage))
@@ -285,6 +286,7 @@ pub(super) fn put_usage(
                 prompt_size,
                 timestamp,
                 split_unknown,
+                ..
             },
     } = usage;
     statement.execute(params![
