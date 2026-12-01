@@ -13,15 +13,23 @@
                   "1h": 6.0,
                   "future": 99.0
                 }
-              },
-              "overrides": [
-                {
-                  "when": { "context": { "gt": 272000 } },
-                  "cache": { "write": { "5m": 5.5, "1h": 8.0 } }
-                }
-              ]
+              }
             }
-          }
+          },
+          "tiers": [
+            {
+              "tier": { "type": "context", "size": 272000 },
+              "cost": {
+                "text": {
+                  "input": {
+                    "cache": {
+                      "write": { "5m": 5.5, "1h": 8.0 }
+                    }
+                  }
+                }
+              }
+            }
+          ]
         }
       },
       "claude-haiku-5-5": {

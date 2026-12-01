@@ -51,7 +51,9 @@ the HTML synchronizer by `sync: false`. The v2 supplement only maps
 `cost.text.input.overrides[].cache.write.{5m,1h}` for exact Anthropic IDs
 already present in the merged v1/bootstrap table. A mapped value must be finite
 and nonnegative. A long-context override must use only `when.context.gt` and
-match the model's v1 context threshold exactly. Claude Haiku 5.5 lists
+match the model's v1 context threshold exactly. Without a matching override,
+an explicit v2 `cost.tiers` entry can supply TTLs at the same v1 threshold.
+Claude Haiku 5.5 lists
 $0.625 per million five-minute cache writes and $1 per million one-hour writes
 for prompts over 100,000 tokens. These amounts enter the sealed history at
 their first successful observation.

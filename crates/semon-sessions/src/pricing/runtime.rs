@@ -882,6 +882,32 @@ fn v2_ttl_rates(value: &Value, field: &str, input_path: &[&str]) -> io::Result<T
 }
 
 fn v2_context_ttls(cost: &Value, threshold: u64) -> io::Result<Option<TtlRates>> {
+    if let Some(rates) = v2_override_ttls(cost, threshold)? {
+        return Ok(Some(rates));
+    }
+    let Some(tiers) = cost.get("tiers").filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let entries = tiers
+        .as_array()
+        .ok_or_else(|| invalid("field cost.tiers: invalid array"))?;
+    let mut rates = None;
+    for entry in entries {
+        if context_boundary(entry)? == Some(threshold) {
+            if rates.is_some() {
+                return Err(invalid("field cost.tiers: duplicate context boundary"));
+            }
+            rates = Some(v2_ttl_rates(
+                entry.get("cost").unwrap_or(entry),
+                "cost.tiers[].cost.text.input",
+                &["text", "input"],
+            )?);
+        }
+    }
+    Ok(rates)
+}
+
+fn v2_override_ttls(cost: &Value, threshold: u64) -> io::Result<Option<TtlRates>> {
     const FIELD: &str = "cost.text.input.overrides";
     let Some(overrides) = cost
         .pointer("/text/input/overrides")
@@ -894,24 +920,25 @@ fn v2_context_ttls(cost: &Value, threshold: u64) -> io::Result<Option<TtlRates>>
         .ok_or_else(|| invalid(format!("field {FIELD}: invalid array")))?;
     let mut rates = None;
     for entry in entries {
-        let Some(when) = entry.get("when").and_then(Value::as_object) else {
+        let when = entry
+            .get("when")
+            .and_then(Value::as_object)
+            .ok_or_else(|| invalid(format!("field {FIELD}: invalid when object")))?;
+        let Some(context) = when.get("context") else {
             continue;
         };
-        let Some(context) = when.get("context").and_then(Value::as_object) else {
-            continue;
-        };
-        // Regional conditions and bounded ranges do not describe the v1 tier.
-        let Some(gt) = context
-            .get("gt")
-            .filter(|_| when.len() == 1 && context.len() == 1)
-        else {
+        let context = context
+            .as_object()
+            .ok_or_else(|| invalid(format!("field {FIELD}: invalid context object")))?;
+        let Some(gt) = context.get("gt") else {
             continue;
         };
         let size = gt
             .as_u64()
             .filter(|size| *size > 0)
             .ok_or_else(|| invalid(format!("field {FIELD}: invalid context boundary")))?;
-        if size == threshold {
+        // Regional conditions and bounded ranges do not describe the v1 tier.
+        if size == threshold && when.len() == 1 && context.len() == 1 {
             if rates.is_some() {
                 return Err(invalid(format!(
                     "field {FIELD}: duplicate context boundary"
@@ -2141,15 +2168,16 @@ mod tests {
     }
 
     #[test]
-    fn malformed_v2_context_size_preserves_only_the_matching_ttl_history() {
+    fn v2_context_history_survives_shape_changes_and_malformed_overrides() {
         let mut previous = None;
-        for (at, v1_size, v2_size) in [
-            (100, 200000, Value::from(200000)),
-            (200, 200000, Value::from("200000")),
-            (300, 200000, Value::from(200000)),
-            (400, 200000, Value::from(300000)), // valid, no matching tier
-            (500, 300000, Value::from(300000)),
-            (600, 300000, Value::Null), // tier removed
+        for (at, v1_size, context) in [
+            (100, 272000, None), // original cost.tiers input
+            (150, 272000, Some(serde_json::json!("invalid"))),
+            (200, 272000, Some(serde_json::json!({"gt":"272000"}))),
+            (300, 272000, Some(serde_json::json!({"gt":272000}))),
+            (400, 272000, Some(serde_json::json!({"gt":300000}))), // no matching tier
+            (500, 300000, Some(serde_json::json!({"gt":300000}))),
+            (600, 300000, None), // tier removed
         ] {
             let mut v1 = fixture();
             v1["anthropic"]["models"]["claude-new"] = serde_json::json!({
@@ -2160,11 +2188,13 @@ mod tests {
             let mut v2: Value = serde_json::from_slice(V2_FIXTURE).unwrap();
             let cost = &mut v2["anthropic"]["models"]["claude-new"]["cost"];
             cost["text"]["input"]["cache"]["write"]["1h"] = Value::from(at);
-            let input = &mut cost["text"]["input"];
-            if v2_size.is_null() {
-                input.as_object_mut().unwrap().remove("overrides");
-            } else {
-                input["overrides"][0]["when"]["context"]["gt"] = v2_size;
+            if at != 100 {
+                cost.as_object_mut().unwrap().remove("tiers");
+            }
+            if let Some(context) = context {
+                cost["text"]["input"]["overrides"] = serde_json::json!([{
+                    "when":{"context":context},"cache":{"write":{"5m":5.5,"1h":8.0}}
+                }]);
             }
             let mut next = adapt(&v1, at).unwrap();
             supplement_v2(
@@ -2204,7 +2234,7 @@ mod tests {
         assert_eq!(
             intervals,
             [
-                (200000, 100, 100, Some(400), 8.0),
+                (272000, 100, 100, Some(400), 8.0),
                 (300000, 500, 500, Some(600), 8.0)
             ]
         );
