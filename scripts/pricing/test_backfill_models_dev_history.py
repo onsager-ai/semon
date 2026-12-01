@@ -107,8 +107,13 @@ class BackfillTest(unittest.TestCase):
             [(FIRST, FIRST + day, 2), (FIRST + day, FIRST + day * 2, 4),
              (FIRST + day * 3, FIRST + day * 4, 2)],
         )
-        self.assertEqual(base_input[0]["effective_date_source"],
-                         f"https://github.com/anomalyco/models.dev/blob/{first}/{MODEL}@2026-10-23T00:00:00Z")
+        self.assertEqual(base_input[0], {
+            "provider": "anthropic", "model": "claude-fixture",
+            "selector": {"fast": False, "threshold": None, "kind": "input"},
+            "valid_from": FIRST, "valid_to": FIRST + day, "amount": 2, "source": "models_dev",
+            "effective_date_source":
+                f"https://github.com/anomalyco/models.dev/blob/{first}/{MODEL}@2026-10-23T00:00:00Z",
+        })
         self.assertIn(f"/{last}/", base_input[2]["effective_date_source"])
         standard_output = [r for r in history if r["selector"] ==
                            {"fast": False, "threshold": None, "kind": "output"}]
@@ -125,13 +130,19 @@ class BackfillTest(unittest.TestCase):
         self.assertEqual(subprocess.check_output(command), stdout)
 
     def test_v2_context_fast_and_explicit_ttls(self):
-        self.commit(23, V1)
+        self.commit(23, V1.replace("cache_write = 1.25", """cache_write = 1.25
+cache_write_5m = 2
+cache_write5m = 99
+cache_write_1h = 3"""))
         second = self.commit(24, V2)
         history = self.history(models=("anthropic/claude-fixture",))
+        prior_ttls = {r["selector"]["kind"]: r["amount"] for r in history
+                      if r["source"] == "models_dev" and r["selector"]["kind"].startswith("cache_write")}
+        self.assertEqual(prior_ttls, {"cache_write5m": 2, "cache_write1h": 3})
         active = {(r["selector"]["fast"], r["selector"]["threshold"], r["selector"]["kind"]): r
                   for r in history if r["valid_to"] == FIRST + 96 * 3_600_000}
         for size, five, hour in [(None, 2.5, 4), (272_000, 3.75, 6)]:
-            for kind, amount in [("cache_write_5m", five), ("cache_write_1h", hour)]:
+            for kind, amount in [("cache_write5m", five), ("cache_write1h", hour)]:
                 row = active[(False, size, kind)]
                 self.assertEqual((row["amount"], row["source"]), (amount, "models_dev_v2"))
                 self.assertIn(f"/{second}/", row["effective_date_source"])
@@ -144,8 +155,8 @@ class BackfillTest(unittest.TestCase):
                              for fast, size, kind in active))
 
         self.commit(25, V2.replace('write = { "5m" = 2.5, "1h" = 4, "30m" = 9 }', "write = 2.5"))
-        closed = next(r for r in self.history() if r["selector"] ==
-                      {"fast": False, "threshold": None, "kind": "cache_write_5m"})
+        closed = next(r for r in self.history() if r["source"] == "models_dev_v2" and
+                      r["selector"] == {"fast": False, "threshold": None, "kind": "cache_write5m"})
         self.assertEqual(closed["valid_to"], FIRST + 2 * 86_400_000)
 
     def test_missing_rates_are_absent_and_invalid_numbers_refuse_output(self):

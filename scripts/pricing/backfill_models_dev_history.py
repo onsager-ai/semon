@@ -50,13 +50,15 @@ def threshold(value):
 
 
 def v1_rates(cost, provider):
-    keys = ["input", "output", "cache_read"]
+    rates = {key: (number(cost[key], key), V1)
+             for key in ("input", "output", "cache_read") if key in cost}
     if provider == "anthropic":
-        keys.extend(["cache_write_5m", "cache_write5m", "cache_write_1h"])
-    rates = {key: (number(cost[key], key), V1) for key in keys if key in cost}
-    alias = rates.pop("cache_write5m", None)
-    if alias is not None:
-        rates.setdefault("cache_write_5m", alias)
+        # The source field names differ from the serialized Rust Kind variants.
+        for field, kind in (("cache_write_5m", "cache_write5m"),
+                            ("cache_write5m", "cache_write5m"),
+                            ("cache_write_1h", "cache_write1h")):
+            if field in cost:
+                rates.setdefault(kind, (number(cost[field], field), V1))
     return rates
 
 
@@ -83,7 +85,7 @@ def v2_cache(input_cost, ttl):
     if ttl and isinstance(write, dict):
         for key in ("5m", "1h"):
             if key in write:
-                rates[f"cache_write_{key}"] = (number(write[key], f"cache.write.{key}"), V2)
+                rates[f"cache_write{key}"] = (number(write[key], f"cache.write.{key}"), V2)
     return rates
 
 

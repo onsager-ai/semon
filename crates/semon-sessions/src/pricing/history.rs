@@ -19,6 +19,8 @@ pub(super) enum Kind {
 }
 
 impl Kind {
+    // Field path segment for pricing provenance, distinct from the serialized
+    // selector kind (for example, cache_write_5m versus cache_write5m).
     pub(super) fn key(self) -> &'static str {
         match self {
             Self::Input => "input",

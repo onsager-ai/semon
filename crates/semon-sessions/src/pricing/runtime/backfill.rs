@@ -385,27 +385,22 @@ mod tests {
     #[test]
     fn backfill_admits_explicit_anthropic_ttls_before_cache_cutoff() {
         let mut table = live_table();
-        let mut ttl = seed();
-        ttl["selector"]["kind"] = json!("cache_write_1h");
-        ttl["source"] = json!("models_dev_v2");
-        ttl["amount"] = json!(4);
-        ttl["valid_to"] = json!(FETCHED + 2);
-        let stats = merge(&mut table, typed(json!([ttl])), FETCHED + 1).unwrap();
-        assert_eq!(stats.intervals_added, 1);
-        assert_eq!(
-            table
-                .execution_price("anthropic", MODEL, START)
-                .unwrap()
-                .cache_write_1h,
-            Some(4.0)
-        );
-        assert_eq!(
-            table
-                .execution_price("anthropic", MODEL, FETCHED)
-                .unwrap()
-                .cache_write_1h,
-            None
-        );
+        let rows = [("cache_write5m", 2.5), ("cache_write1h", 4.0)].map(|(kind, amount)| {
+            let mut ttl = seed();
+            ttl["selector"]["kind"] = json!(kind);
+            ttl["source"] = json!("models_dev_v2");
+            ttl["amount"] = json!(amount);
+            ttl["valid_to"] = json!(FETCHED + 2);
+            ttl
+        });
+        let stats = merge(&mut table, typed(json!(rows)), FETCHED + 1).unwrap();
+        assert_eq!(stats.intervals_added, 2);
+        let backfilled = table.execution_price("anthropic", MODEL, START).unwrap();
+        assert_eq!(backfilled.cache_write_5m, Some(2.5));
+        assert_eq!(backfilled.cache_write_1h, Some(4.0));
+        let observed = table.execution_price("anthropic", MODEL, FETCHED).unwrap();
+        assert_eq!(observed.cache_write_5m, None);
+        assert_eq!(observed.cache_write_1h, None);
     }
 
     #[test]
