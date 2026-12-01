@@ -533,7 +533,18 @@ impl WarehouseAnalyticsInput {
         let mut inputs = ActivityInputs::default();
         for (index, (member, file)) in members.iter().zip(&files).enumerate() {
             let copied = copied_events(index, &members, &files);
+            let first_step = inputs.usage.len();
             inputs.add(&member.path, file, |i| copied.contains(&i));
+            for step in &mut inputs.usage[first_step..] {
+                if let (ActivityStepId::Claude(message), Usage::Claude(usage)) =
+                    (&step.id, &mut step.usage)
+                    && (self.cache_unknown.contains(&member.native_id, message)
+                        || (member.native_id != owner.native_id
+                            && self.cache_unknown.contains(&owner.native_id, message)))
+                {
+                    usage.billing.cache_unknown = true;
+                }
+            }
             let usage = self.accepted_responses(member)?;
             // Native Codex can have a qualified response cohort without any
             // accepted response. Retain the existing source admission fence.
@@ -548,16 +559,6 @@ impl WarehouseAnalyticsInput {
                 return Ok(None);
             }
             inputs.usage.extend(usage);
-        }
-        if owner.harness == "claude" {
-            for step in &mut inputs.usage {
-                if let (ActivityStepId::Claude(message), Usage::Claude(usage)) =
-                    (&step.id, &mut step.usage)
-                    && self.cache_unknown.contains(&owner.native_id, message)
-                {
-                    usage.billing.cache_unknown = true;
-                }
-            }
         }
         let shared = self.shared(owner.source)?;
         let projection = inputs.derive(owner.native_id.clone(), &shared, self.table.clone());

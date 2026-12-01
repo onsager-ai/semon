@@ -372,9 +372,19 @@ fn read_session(
         return Err(rusqlite::Error::InvalidQuery);
     }
     if identity.0 == "claude" {
-        for (_, id, fact) in &mut facts {
+        let native_ids: BTreeMap<_, _> = row
+            .sources
+            .iter()
+            .map(|source| (source.path.as_path(), source.native_id.as_str()))
+            .collect();
+        for (step, (_, id, fact)) in steps.iter().zip(&mut facts) {
             if let native_activity::ActivityStepId::Claude(message) = id
-                && cache_unknown.contains(&identity.1, message)
+                && (cache_unknown.contains(&identity.1, message)
+                    || native_ids
+                        .get(Path::new(&step.position.source))
+                        .is_some_and(|&native_id| {
+                            native_id != identity.1 && cache_unknown.contains(native_id, message)
+                        }))
             {
                 fact.billing.cache_unknown = true;
             }

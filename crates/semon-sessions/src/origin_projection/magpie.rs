@@ -4,10 +4,11 @@ use std::{
     collections::HashSet,
     env,
     fs::{self, File},
-    io::{BufRead, BufReader},
+    io::{self, BufRead, BufReader, Read},
     path::{Path, PathBuf},
 };
 
+use flate2::read::GzDecoder;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -38,25 +39,25 @@ impl CacheUnknown {
         };
         let mut pairs = HashSet::new();
         for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension().is_none_or(|ext| ext != "jsonl")
-                || !entry.file_type().is_ok_and(|kind| kind.is_file())
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            if !entry.file_type().is_ok_and(|kind| kind.is_file())
+                || !(name.ends_with(".jsonl") || name.ends_with(".jsonl.gz"))
             {
                 continue;
             }
-            let Ok(file) = File::open(path) else {
+            let Ok(file) = File::open(entry.path()) else {
                 continue;
             };
-            for bytes in BufReader::new(file).split(b'\n').map_while(Result::ok) {
-                let Ok(line) = std::str::from_utf8(&bytes) else {
-                    continue;
-                };
-                if line.contains("\"cache_unknown\"")
-                    && let Ok(value) = serde_json::from_str::<Value>(line)
-                    && let Some((session, response)) = flagged_pair(&value)
-                {
-                    pairs.insert((session.to_owned(), response.to_owned()));
-                }
+            let receipts = if name.ends_with(".jsonl.gz") {
+                read_pairs(GzDecoder::new(file))
+            } else {
+                read_pairs(file)
+            };
+            if let Ok(receipts) = receipts {
+                pairs.extend(receipts);
             }
         }
         let mut ordered: Vec<_> = pairs.iter().collect();
@@ -88,6 +89,23 @@ impl CacheUnknown {
     }
 }
 
+fn read_pairs(reader: impl Read) -> io::Result<HashSet<(String, String)>> {
+    let mut pairs = HashSet::new();
+    for bytes in BufReader::new(reader).split(b'\n') {
+        let bytes = bytes?;
+        let Ok(line) = std::str::from_utf8(&bytes) else {
+            continue;
+        };
+        if line.contains("\"cache_unknown\"")
+            && let Ok(value) = serde_json::from_str::<Value>(line)
+            && let Some((session, response)) = flagged_pair(&value)
+        {
+            pairs.insert((session.to_owned(), response.to_owned()));
+        }
+    }
+    Ok(pairs)
+}
+
 fn flagged_pair(receipt: &Value) -> Option<(&str, &str)> {
     let field = |name: &str| receipt.get(name)?.as_str().filter(|id| !id.is_empty());
     if receipt
@@ -100,7 +118,7 @@ fn flagged_pair(receipt: &Value) -> Option<(&str, &str)> {
     } else if cache_unknown(receipt) {
         Some((
             field("session").or_else(|| field("native_session"))?,
-            field("response_id")?,
+            field("response_id").or_else(|| field("responseId"))?,
         ))
     } else {
         None
@@ -113,13 +131,33 @@ fn cache_unknown(value: &Value) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        io::Write,
+        time::{SystemTime, UNIX_EPOCH},
+    };
+
+    use flate2::{Compression, write::GzEncoder};
+
     use super::*;
+
+    fn scratch(name: &str) -> PathBuf {
+        let path = env::temp_dir().join(format!(
+            "semon-magpie-{name}-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+        ));
+        fs::create_dir(&path).unwrap();
+        path
+    }
 
     #[test]
     fn reads_flagged_receipts_by_exact_session_and_message() {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = scratch("routing");
         fs::write(
-            directory.path().join("2026-12-01.jsonl"),
+            directory.join("2026-12-01.jsonl"),
             br#"{"session":"a","responseId":"one","usage":[{},{"cache_unknown":true}]}
 {"session":"b","responseId":"one","usage":[{"cache_unknown":false}]}
 {"session":"a","responseId":"two","usage":[{"cache_unknown":false}]}
@@ -131,20 +169,20 @@ mod tests {
         )
         .unwrap();
         fs::write(
-            directory.path().join("usage.jsonl"),
+            directory.join("usage.jsonl"),
             br#"{"session":"b","response_id":"two","cache_unknown":true}
-{"native_session":"c","response_id":"three","cache_unknown":true}
+{"native_session":"c","responseId":"three","cache_unknown":true}
 {"session":"b","response_id":"unflagged","cache_unknown":"true"}
 {"session":"b","response_id":"","cache_unknown":true}
 "#,
         )
         .unwrap();
         fs::write(
-            directory.path().join("ignored.json"),
+            directory.join("ignored.json"),
             r#"{"session":"a","response_id":"ignored","cache_unknown":true}"#,
         )
         .unwrap();
-        let receipts = CacheUnknown::load(directory.path());
+        let receipts = CacheUnknown::load(&directory);
         assert_eq!(receipts.pairs.len(), 3);
         for (session, response) in [("a", "one"), ("b", "two"), ("c", "three")] {
             assert!(receipts.contains(session, response));
@@ -152,9 +190,33 @@ mod tests {
         assert!(!receipts.contains("a", "two"));
         assert!(!receipts.contains("b", "one"));
         assert!(
-            CacheUnknown::load(&directory.path().join("missing"))
+            CacheUnknown::load(&directory.join("missing"))
                 .pairs
                 .is_empty()
         );
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn gzip_rotation_preserves_receipts_and_rejects_truncated_streams() {
+        let directory = scratch("rotation");
+        let receipt = b"{\"session\":\"a\",\"response_id\":\"one\",\"cache_unknown\":true}\n";
+        let plain = directory.join("2026-11-30.jsonl");
+        let gzip = directory.join("2026-11-30.jsonl.gz");
+        fs::write(&plain, receipt).unwrap();
+        let before = CacheUnknown::load(&directory);
+
+        let mut writer = GzEncoder::new(Vec::new(), Compression::default());
+        writer.write_all(receipt).unwrap();
+        let compressed = writer.finish().unwrap();
+        fs::write(&gzip, &compressed).unwrap();
+        fs::remove_file(&plain).unwrap();
+        let rotated = CacheUnknown::load(&directory);
+        assert!(rotated.contains("a", "one"));
+        assert_eq!(rotated.fingerprint(), before.fingerprint());
+
+        fs::write(&gzip, &compressed[..compressed.len() - 4]).unwrap();
+        assert!(!CacheUnknown::load(&directory).contains("a", "one"));
+        fs::remove_dir_all(directory).unwrap();
     }
 }

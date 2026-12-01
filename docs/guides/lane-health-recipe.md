@@ -236,8 +236,11 @@ SELECT count(*) AS exclusive_steps,
        sum(cache_write_1h_tokens) AS cache_write_1h_tokens,
        count(*) FILTER (WHERE split_unknown) AS unknown_cache_split_steps,
        count(*) FILTER (WHERE cache_unknown) AS cache_unknown_steps,
-       sum(cache_read_tokens) FILTER (WHERE NOT cache_unknown)
-           / nullif(sum(context_tokens) FILTER (WHERE NOT cache_unknown), 0) AS cache_hit_rate,
+       CASE
+           WHEN sum(context_tokens) FILTER (WHERE NOT cache_unknown) > 0
+           THEN sum(cache_read_tokens) FILTER (WHERE NOT cache_unknown)
+               / sum(context_tokens) FILTER (WHERE NOT cache_unknown)
+       END AS cache_hit_rate,
        sum(reasoning_tokens) AS known_reasoning_tokens,
        count(reasoning_tokens) AS steps_with_reasoning
 FROM fact_step
