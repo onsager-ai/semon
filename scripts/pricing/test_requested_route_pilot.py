@@ -150,7 +150,7 @@ class RequestedRoutePilotTests(unittest.TestCase):
                          ("missing_response_model_evidence", None))
         self.assertEqual(pilot.classify_step(step("onsager/auto/gemini-4-neon"), HISTORY),
                          ("model_or_route_outside_pilot", None))
-        self.assertEqual(pilot.classify_step(step("codex/gpt-6.2-sol"), HISTORY),
+        self.assertEqual(pilot.classify_step(step("codex/gpt-6.2-astra"), HISTORY),
                          ("unsupported_route_namespace", None))
         self.assertEqual(pilot.classify_step(step(CODEX + "-20261130"), HISTORY),
                          ("missing_exact_catalog_model", None))
@@ -161,6 +161,28 @@ class RequestedRoutePilotTests(unittest.TestCase):
                          ("recorded_native_estimate_mismatch", None))
         self.assertEqual(pilot.classify_step(step(OPUS, usd_est=0.000505, price_version="custody-v5:x"), HISTORY),
                          ("missing_recorded_native_estimate", None))
+
+    def test_claude_codex_request_alias_uses_existing_routed_estimate(self):
+        alias = step("codex/gpt-6.2-sol", usd_est=999)
+        self.assert_value(alias, HISTORY, "scenario", 0.000505)
+        self.assertEqual(pilot.classify_step(dict(alias, cache_write_5m_tokens=1), HISTORY),
+                         ("incompatible_cache_write_ttl", None))
+        self.assertEqual(pilot.classify_step(dict(alias, execution_ms=99), HISTORY),
+                         ("missing_observed_rate", None))
+        self.assertEqual(pilot.classify_step(dict(alias, harness_key="codex"), HISTORY),
+                         ("model_or_route_outside_pilot", None))
+        rows = [[json.dumps(measured)] for measured in (alias, step(OPUS, usd_est=0.000505))]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "recorded.json"
+            write_rate_history(path)
+            report = pilot.summarize({"rows": rows, "snapshot": "1"}, path)
+        self.assertEqual(report["incremental_scenario_steps"], 1)
+        self.assertEqual(report["incremental_scenario_tokens"], 180)
+        self.assertAlmostEqual(report["requested_route_standard_list_scenario_usd"], 0.000505)
+        self.assertEqual(report["verified_tokens"], 180)
+        self.assertEqual(report["verified_or_scenario_tokens"], 360)
+        self.assertEqual(report["verified_native_list_usd"], 0.000505)
+        self.assertIsNone(report["reported_usd"])
 
     def test_plain_codex_catalog_estimates_use_measured_counters(self):
         models = ["gpt-6.1-sol", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6-luna"]
@@ -185,7 +207,7 @@ class RequestedRoutePilotTests(unittest.TestCase):
         plain = [json.dumps(step("gpt-6.2-sol", "codex", usd_est=999))]
         verified = [json.dumps(step(OPUS, usd_est=0.000505))]
         unvalued = [json.dumps(step("gpt-6.1-terra", "codex"))]
-        unsupported = [json.dumps(step("codex/gpt-6.2-sol"))]
+        unsupported = [json.dumps(step("codex/gpt-6.2-astra"))]
         rows = [verified, *([plain] * 18), unvalued, unsupported]
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "recorded.json"
@@ -210,7 +232,7 @@ class RequestedRoutePilotTests(unittest.TestCase):
             step(CODEX),
             step(CODEX, "codex"),
             step("gpt-6.1-terra", "codex"),
-            step("codex/gpt-6.2-sol"),
+            step("codex/gpt-6.2-astra"),
         ]]
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "recorded.json"

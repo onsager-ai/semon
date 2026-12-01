@@ -47,10 +47,16 @@ For each category, precedence is valid explicit v1, valid exact-ID Anthropic v2
 TTL supplement, same-model bundled value, then unknown. Explicit v1 categories
 override bundled categories for the same model, including rows protected from
 the HTML synchronizer by `sync: false`. The v2 supplement only maps
-`anthropic.models[id].cost.text.input.cache.write.{5m,1h}` and only for exact
-Anthropic IDs already present in the merged v1/bootstrap table. A mapped value
-must be finite and nonnegative. Long-context TTL values are used only when a v2
-context tier has the same explicit threshold as the model's v1 context tier.
+`anthropic.models[id].cost.text.input.cache.write.{5m,1h}` and
+`cost.text.input.overrides[].cache.write.{5m,1h}` for exact Anthropic IDs
+already present in the merged v1/bootstrap table. A mapped value must be finite
+and nonnegative. A long-context override must use only `when.context.gt` and
+match the model's v1 context threshold exactly. Claude Haiku 5.5 lists
+$0.625 per million five-minute cache writes and $1 per million one-hour writes
+for prompts over 100,000 tokens. These amounts enter the sealed history at
+their first successful observation.
+[models.dev source dated 2026-10-19](https://github.com/anomalyco/models.dev/blob/3011461e8a2e3e9cfe94d1a0e021987a60959c35/providers/anthropic/models/claude-haiku-5-5.toml#L15-L22)
+
 Unknown v2 fields, aliases and non-Anthropic rows are ignored. OpenAI generic,
 30m and 12h writes remain unmapped to Anthropic TTL categories.
 

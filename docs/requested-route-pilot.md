@@ -39,9 +39,15 @@ even for plain GPT labels.
 
 The requested-route estimate maps `onsager/codex/<model>` to the exact OpenAI
 catalog ID and `group/auto-claude-<id>` to the exact Anthropic ID after removing
-`group/auto-`. Either harness can publish either label. It identifies a
-configured request, and the executed backend can differ. The scenario uses
-standard list rates, including when speed and service tier are absent. A known
+`group/auto-`. Either harness can publish either label. The Claude Code label
+`codex/gpt-6.2-sol` selects the same OpenAI catalog ID through Magpie's
+provider/model request syntax and contributes to the existing requested-route
+estimate. These labels identify configured requests. The executed backend can
+differ. [Magpie resolver](https://github.com/yetone/magpie/blob/9c68fed9588e6a00f765c4b4433a99a5ead7e018/internal/provider/models.go#L4151-L4204)
+· [Reviewed deployment map](https://github.com/tikazyq/infra/blob/a9db216f5e908ebff810c4b6f3f26eded82c9bbc/inventory/magpie-catalog-map.json#L15-L26)
+
+The scenario uses standard list rates, including when speed and service tier
+are absent. A known
 fast step stays outside that scenario. Both calculations require observed rates
 that were already learned at execution, including the rates for every nonzero
 billing category. An observed context boundary still selects the relevant tier
@@ -76,7 +82,7 @@ its own counter requirements and remains a separate USD field.
   Model or route eligibility comes first, then cache-counter compatibility,
   then rates and recorded USD. Unsupported rows include known routes with no
   independent Codex cache-write counter, incompatible or unknown write TTLs,
-  Claude Code labels starting with `codex/`, unsupported speed or
+  unmapped Claude Code `codex/` labels, unsupported speed or
   service tier, an observed tier with missing required rates, and a confirmed
   fast native step with measured writes and no matching fast write rate. The Codex
   projection fills the Anthropic TTL columns with zeros even if the source

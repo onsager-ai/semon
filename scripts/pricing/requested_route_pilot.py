@@ -165,6 +165,9 @@ def classify_step(step, history):
     if label.startswith("onsager/codex/"):
         provider, model = "openai", label.removeprefix("onsager/codex/")
         scenario = True
+    elif step["harness_key"] == "claude" and label == "codex/gpt-6.2-sol":
+        provider, model = "openai", label.removeprefix("codex/")
+        scenario = True
     elif auto_route:
         provider, model = "anthropic", label.removeprefix("group/auto-")
         scenario = True
