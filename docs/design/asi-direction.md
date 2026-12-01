@@ -1,4 +1,4 @@
-# Agent Session Intelligence direction
+# Agent System Intelligence direction
 
 Status: accepted direction (2026-11-08; Viewer scope clarified 2026-11-12;
 centralized default selected by the owner **2026-11-14**).
@@ -9,7 +9,7 @@ it does not claim receiver ASI integration has shipped.
 
 ## Decision
 
-Semon's product focus is **Agent Session Intelligence (ASI)**: durable storage,
+Semon's product focus is **Agent System Intelligence (ASI)**: durable storage,
 query and analytics over harness-native agent sessions. Two-way harness control
 is not a product goal; T3 Code covers it. Semon is a backend that T3 Code and
 other agents query, not a competing control front end. Analytics is the core,

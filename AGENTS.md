@@ -1,6 +1,6 @@
 # Semon
 
-Agent Session Intelligence (ASI): durable storage, query and analytics over
+Agent System Intelligence (ASI): durable storage, query and analytics over
 harness-native agent sessions, built on native collection, synchronization and the
 Session Event Index. Analytics is the core; read-only viewing of raw session logs
 is its foundation: analytics evidence links into it, so it is not optional polish.
