@@ -52,6 +52,10 @@ enum Command {
     #[cfg(feature = "asi-query")]
     AsiInputError(serde_json::Value),
     Materialize(MaterializeArgs),
+    BackfillPricing {
+        input: PathBuf,
+        dry_run: bool,
+    },
     Coverage(CoverageArgs),
     Export(ExportArgs),
     DurableAdd {
@@ -254,6 +258,7 @@ fn parse_args() -> Result<Command, String> {
         Some("receive") => parse_receive_args(arguments).map(Command::Receive),
         Some("query") => parse_query_command(arguments),
         Some("analytics") => parse_analytics_args(arguments),
+        Some("pricing") => parse_pricing_args(arguments),
         Some("asi") => parse_asi_args(arguments),
         Some("mcp") => parse_mcp_args(arguments).map(Command::Mcp),
         Some("archive") => parse_archive_args(arguments),
@@ -261,6 +266,38 @@ fn parse_args() -> Result<Command, String> {
         Some(command) => Err(format!("unknown command: {command}\n{}", usage())),
         None => Err(usage()),
     }
+}
+
+const PRICING_USAGE: &str = "Usage: semon pricing backfill-history --input FILE [--dry-run]";
+
+fn parse_pricing_args(mut arguments: impl Iterator<Item = String>) -> Result<Command, String> {
+    if arguments.next().as_deref() != Some("backfill-history") {
+        return Err(PRICING_USAGE.into());
+    }
+    let mut input = None;
+    let mut dry_run = false;
+    while let Some(argument) = arguments.next() {
+        match argument.as_str() {
+            "--input" if input.is_none() => {
+                let path = arguments
+                    .next()
+                    .filter(|value| !value.starts_with("--"))
+                    .ok_or("--input requires a file")?;
+                input = Some(PathBuf::from(path));
+            }
+            "--dry-run" => dry_run = true,
+            "-h" | "--help" => return Err(PRICING_USAGE.into()),
+            _ => {
+                return Err(format!(
+                    "unknown pricing backfill-history argument: {argument}"
+                ));
+            }
+        }
+    }
+    Ok(Command::BackfillPricing {
+        input: input.ok_or("--input requires a file")?,
+        dry_run,
+    })
 }
 
 fn parse_archive_args(mut arguments: impl Iterator<Item = String>) -> Result<Command, String> {
@@ -1246,6 +1283,15 @@ fn run(command: Command) -> Result<(), String> {
         Command::Coverage(args) => return run_coverage(args),
         Command::Export(args) => return run_export(args),
         Command::Reset(args) => return run_reset(args),
+        Command::BackfillPricing { input, dry_run } => {
+            let stats = semon_sessions::pricing::backfill_history(&input, dry_run)
+                .map_err(|error| format!("pricing backfill-history: {error}"))?;
+            println!(
+                "{}",
+                serde_json::to_string(&stats).map_err(|error| error.to_string())?
+            );
+            return Ok(());
+        }
         Command::DurableAdd {
             table,
             id,
@@ -1323,6 +1369,7 @@ fn run(command: Command) -> Result<(), String> {
         Command::Coverage(_)
         | Command::Export(_)
         | Command::Reset(_)
+        | Command::BackfillPricing { .. }
         | Command::DurableAdd { .. }
         | Command::DurableBackup { .. } => {
             unreachable!("analytics command returns before pricing initialization")
@@ -2703,6 +2750,9 @@ fn usage() -> String {
          Copies one verified local analytics snapshot into an empty destination.\n\n\
          Usage: semon analytics reset --confirm NAMESPACE (--verified-export DIR | --without-export) [--new-namespace] [--cache PATH]\n\
          Removes only the local analytics store after confirmation. --without-export discards non-rebuildable imported or frozen facts.\n\n\
+         {PRICING_USAGE}\n\
+         Validate or import dated models.dev rates into the existing local pricing history.\n\
+         \n\
          Usage: semon asi backup PATH [--cache PATH]\n\
          Copies author-owned durable state; refuses an existing destination.\n\
          Usage: semon asi add TABLE --id ID --values FILE|- [--cache PATH]\n\

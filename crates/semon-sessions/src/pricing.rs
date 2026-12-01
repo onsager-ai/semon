@@ -9,8 +9,11 @@ use std::sync::OnceLock;
 
 mod history;
 pub(crate) mod runtime;
+pub use runtime::{
+    BackfillStats, backfill_history, initialize, initialize_default, start_default_refresh,
+    start_refresh,
+};
 pub(crate) use runtime::{EffectiveTable, gateway_billing_only, snapshot};
-pub use runtime::{initialize, initialize_default, start_default_refresh, start_refresh};
 
 use serde::{Deserialize, Serialize};
 

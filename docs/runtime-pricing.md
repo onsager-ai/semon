@@ -113,7 +113,7 @@ Only amounts attributed to models.dev enter valuation history. Bundled
 fallbacks, model release dates, log ingestion times and the latest fetch date
 cannot establish a price for an earlier execution. An earlier effective start
 requires evidence for that exact rate and a recorded source for the date. The
-HTTP importer currently uses first observations exclusively. Without execution
+HTTP refresher uses first observations exclusively. Without execution
 time or a covering interval the list cost is unknown, including for a zero-token
 step. Its unused components still cost zero. Known component amounts
 and token coverage remain available for partially priced steps. Gateway-only
@@ -126,6 +126,59 @@ same durable history without adding observations. A previous current-price
 cache supplies no interval history. An ASI pricing snapshot records the
 valuation fingerprint and projects the individual intervals into `dim_price`;
 `valid_from` distinguishes separate intervals of the same rate selector.
+
+### Backfill rates with dated models.dev evidence
+
+Build a seed with Python 3.11+ from a complete local checkout of the
+models.dev catalog branch. Use the commit that put the exact rate on that
+branch. Each seed row records a pinned GitHub blob URL, the model TOML path and
+the UTC committer timestamp, which also determines the interval start. A change
+or removal ends the interval. Unchanged rates keep their original citation.
+The cutoff is exclusive. Use `--model provider/model` repeatedly to target the
+IDs being verified.
+
+```bash
+python3 scripts/pricing/backfill_models_dev_history.py \
+  --models-dev-repo "$models_dev_repo" \
+  --until "$observation_cutoff_utc" \
+  --model openai/gpt-6.2-sol \
+  > "$seed"
+```
+
+The source builder follows the catalog's v1 projection for text token rates,
+context thresholds and fast-mode prices. It also reads explicit Anthropic v2
+5-minute and 1-hour cache-write rates. A generic cache-write price supplies
+neither TTL. When dated evidence for a category starts later than the execution,
+that category remains unpriced.
+
+Copy a verified `models-dev-rate-history.json` into the `semon` subdirectory of
+an isolated XDG state directory. Review the seed against the pinned commits
+before importing it. The importer checks the citation's shape, path and date
+offline. Under the refresh lock, it caps each interval at that selector's first
+live observation, or at the cache's last refresh for a selector with no live
+observations. It rejects intervals starting at or after the cap and conflicting
+overlaps. Existing observations keep their original values and dates.
+
+```bash
+XDG_STATE_HOME="$stage_xdg_state" "$semon" pricing backfill-history --input "$seed" --dry-run
+XDG_STATE_HOME="$stage_xdg_state" "$semon" pricing backfill-history --input "$seed"
+```
+
+Both commands print JSON with counts of intervals added, selectors touched and
+preserved live observations, plus the old and proposed or applied valuation
+fingerprints. Dry run leaves the history bytes intact. The fingerprint includes
+when Semon learns the intervals, so applying later can produce a different
+fingerprint from dry run. Applying the same seed again adds zero intervals.
+
+Before promoting the staged history, run materialization with an isolated
+Index and native inputs, with `XDG_STATE_HOME` pointing at the staged state and
+`SEMON_PRICING_REFRESH=off`. Compare `dim_price` and `usd_est` against a
+baseline built from the same inputs. Check that execution dates outside the
+admitted intervals retain their previous estimates and that `reported_usd`
+matches the baseline, including nulls. Reported USD still requires native or
+receipt evidence of actual usage. Backfilled rates affect list estimates and
+their price dimension only. Existing unverified-route and `group/auto-*`
+provenance rules still apply.
 
 ### Restore recorded ASI v5 step estimates
 
