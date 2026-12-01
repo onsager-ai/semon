@@ -47,11 +47,28 @@ that were already learned at execution, including the rates for every nonzero
 billing category. An observed context boundary still selects the relevant tier
 if it has published no monetary rates.
 
+The plain Codex estimate covers exact OpenAI catalog IDs in the GPT‑6 Sol,
+Astra and Luna families, including `gpt-6-luna`. Published ASI rows lack the
+gateway provider. The pilot applies the same requested-model estimate to the
+matching Codex labels on hp-code-2, regardless of routing. Its label is
+`estimate: requested-model list rate, served model unverified`.
+
+This estimate uses standard-global list rates at execution and prices the
+published fresh input, cache reads and output. It leaves independent cache
+writes out of the amount because ASI does not measure them for Codex. A
+measured category still needs a compatible rate. Explicitly incompatible
+speed or tier is excluded from the estimate. No actual provider, served
+model, tier or billed amount is inferred. The existing routed scenario has
+its own counter requirements and remains a separate USD field.
+
 - `verified_token_coverage_pct` uses supported tokens as its denominator.
-  `verified_90_pct_gate_met` compares verified coverage to 90% before rounding.
-  It is unavailable when there are no supported tokens.
-- `verified_or_scenario_token_coverage_pct` adds only incremental scenario
-  tokens to the verified numerator. The gate uses the verified numerator.
+  The plain Codex estimate remains outside the verified numerator because
+  turn configuration does not establish the served model.
+- `verified_or_scenario_token_coverage_pct` adds the separate routed and plain
+  Codex estimates to the verified numerator without counting a step twice.
+  `verified_or_scenario_95_pct_gate_met` checks this combined supported-token
+  coverage against 95% before rounding. It is unavailable when there are no
+  supported tokens.
 - The two `raw_*_coverage_pct` fields use all measured tokens. The report also
   shows the count and share of unsupported tokens.
 - `unvalued_tokens_by_cause` partitions the tokens outside the verified or
@@ -75,6 +92,6 @@ if it has published no monetary rates.
 
 An empty cohort yields `null` for coverage percentages and USD. API versus
 subscription billing mode, billing region and provider-reported USD are
-unavailable in this step snapshot. The two USD fields are list values. The
-scenario stays outside gateway reconciliation, production cost rollups and
-verified coverage.
+unavailable in this step snapshot. Verified and scenario USD are list values.
+The scenarios stay outside gateway reconciliation, production cost rollups
+and verified coverage.

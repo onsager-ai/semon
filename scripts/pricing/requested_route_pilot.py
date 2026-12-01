@@ -25,6 +25,8 @@ RATE_CACHE_HEADER = re.compile(
     r'\{"version":2,"fetched_at":[0-9]+,"fingerprint":"([0-9a-f]{64})","history":'
 )
 V2_FETCH_METADATA = re.compile(r',"v2_fetched_at":[0-9]+(?=\})')
+PLAIN_CODEX_MODEL = re.compile(r"gpt-6(?:\.[0-9]+)?-(?:sol|astra|luna)")
+PLAIN_CODEX_ESTIMATE_LABEL = "estimate: requested-model list rate, served model unverified"
 TOKEN_COUNTERS = {
     "input": "input_tokens",
     "output": "output_tokens",
@@ -157,6 +159,8 @@ def list_value(step, series, *, scenario):
 
 def classify_step(step, history):
     label = step["model_key"]
+    codex = step["harness_key"] == "codex"
+    plain_codex = codex and PLAIN_CODEX_MODEL.fullmatch(label) is not None
     auto_route = label.startswith("group/auto-claude-")
     if label.startswith("onsager/codex/"):
         provider, model = "openai", label.removeprefix("onsager/codex/")
@@ -164,12 +168,15 @@ def classify_step(step, history):
     elif auto_route:
         provider, model = "anthropic", label.removeprefix("group/auto-")
         scenario = True
+    elif plain_codex:
+        provider, model = "openai", label
+        scenario = True
     elif step["harness_key"] == "claude" and label.startswith("claude-") and "/" not in label:
         provider, model = "anthropic", label
         scenario = False
     elif step["harness_key"] == "claude" and label.startswith("codex/"):
         return "unsupported_route_namespace", None
-    elif step["harness_key"] == "codex" and "/" not in label:
+    elif codex and "/" not in label:
         return "missing_response_model_evidence", None
     else:
         return "model_or_route_outside_pilot", None
@@ -181,7 +188,8 @@ def classify_step(step, history):
     # the two Anthropic TTL columns does not establish zero native writes.
     # The normalized rate history does not preserve OpenAI's write TTL prices,
     # so an absent write selector does not establish that a model charges none.
-    if step["harness_key"] == "codex":
+    # The plain-label scenario separately values only measured categories.
+    if codex and not plain_codex:
         return "codex_cache_write_counter_unavailable", None
     cache_writes = step["cache_write_5m_tokens"] + step["cache_write_1h_tokens"]
     if cache_writes and provider == "openai":
@@ -191,10 +199,12 @@ def classify_step(step, history):
     reason, amount = list_value(step, series, scenario=scenario)
     if auto_route and reason in ("observed_tier_missing_required_rate", "missing_observed_rate"):
         return "missing_auto_route_scenario_rate", None
+    if plain_codex and reason == "observed_tier_missing_required_rate":
+        return "missing_observed_rate", None
     if reason:
         return reason, None
     if scenario:
-        return "scenario", amount
+        return ("plain_codex_estimate" if plain_codex else "scenario"), amount
     recorded = step["usd_est"]
     if recorded is None or re.fullmatch(r"[0-9a-f]{64}", step["price_version"]) is None:
         return "missing_recorded_native_estimate", None
@@ -206,7 +216,7 @@ def classify_step(step, history):
 def summarize(response, rate_path):
     rows = response["rows"]
     rate_cache = read_history(rate_path) if rows else None
-    amounts = {"verified": [], "scenario": []}
+    amounts = {"verified": [], "scenario": [], "plain_codex_estimate": []}
     tokens = Counter()
     counts = Counter()
     for (payload,) in rows:
@@ -221,7 +231,7 @@ def summarize(response, rate_path):
     unsupported = sum(tokens[cause] for cause in UNSUPPORTED_CAUSES)
     supported = total - unsupported
     verified = tokens["verified"]
-    union = verified + tokens["scenario"]
+    union = verified + tokens["scenario"] + tokens["plain_codex_estimate"]
     residual = {
         cause: {"tokens": tokens[cause], "steps": counts[cause], "supported": cause not in UNSUPPORTED_CAUSES}
         for cause in sorted(counts) if cause not in amounts
@@ -237,13 +247,18 @@ def summarize(response, rate_path):
         "verified_tokens": verified,
         "verified_native_list_usd": math.fsum(amounts["verified"]) if amounts["verified"] else None,
         "verified_token_coverage_pct": 100 * verified / supported if supported else None,
-        "verified_90_pct_gate_met": verified * 10 >= supported * 9 if supported else None,
         "raw_verified_token_coverage_pct": 100 * verified / total if total else None,
         "requested_route_standard_list_scenario_usd": math.fsum(amounts["scenario"]) if amounts["scenario"] else None,
         "incremental_scenario_steps": counts["scenario"],
         "incremental_scenario_tokens": tokens["scenario"],
+        "plain_codex_estimate_label": PLAIN_CODEX_ESTIMATE_LABEL,
+        "plain_codex_estimate_usd": (math.fsum(amounts["plain_codex_estimate"])
+                                     if amounts["plain_codex_estimate"] else None),
+        "plain_codex_estimate_steps": counts["plain_codex_estimate"],
+        "plain_codex_estimate_tokens": tokens["plain_codex_estimate"],
         "verified_or_scenario_tokens": union,
         "verified_or_scenario_token_coverage_pct": 100 * union / supported if supported else None,
+        "verified_or_scenario_95_pct_gate_met": union * 100 >= supported * 95 if supported else None,
         "raw_verified_or_scenario_token_coverage_pct": 100 * union / total if total else None,
         "unvalued_tokens_by_cause": residual,
         "rate_history_fingerprint": rate_cache["fingerprint"] if rate_cache else None,
