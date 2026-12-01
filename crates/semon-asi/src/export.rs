@@ -245,7 +245,12 @@ pub(crate) fn reset_snapshot_with<F: FnMut(ResetStage) -> Result<()>>(
         let entry = entry?;
         let name = entry.file_name();
         let relative = PathBuf::from(ANALYTICS_DIR).join(&name);
-        fs::remove_dir_all(entry.path())?;
+        let path = entry.path();
+        if entry.file_type()?.is_dir() {
+            fs::remove_dir_all(path)?;
+        } else {
+            fs::remove_file(path)?;
+        }
         removed.push(relative.to_string_lossy().into_owned());
     }
     fs::remove_dir(&analytics)?;
@@ -815,5 +820,53 @@ mod tests {
         );
         assert!(root.join(LOCK_FILE).is_file());
         assert!(!root.join(ANALYTICS_DIR).exists());
+    }
+
+    #[test]
+    fn reset_removes_regular_files_inside_analytics() {
+        let temporary = tempfile::tempdir().unwrap();
+        let state = temporary.path();
+        let root = state.join("analytics-store");
+        let namespace_file = state.join("analytics-namespace");
+        let namespace = "origin-test";
+        fs::write(&namespace_file, serde_json::json!({"format":"semon-producer-1", "namespace":namespace, "origin_incarnation":"producer-test"}).to_string()).unwrap();
+        let clock = TestClock::new(0);
+        let mut store = Store::open_with_clock(&root, clock).unwrap();
+        store.bind_origin(namespace, "producer-test").unwrap();
+        store
+            .publish(&update(&[("origin-test/claude/session", 1)], "test", 0))
+            .unwrap();
+        drop(store);
+
+        let analytics = root.join(ANALYTICS_DIR);
+        for name in ["query-0.lock", "query-1.lock"] {
+            fs::write(analytics.join(name), "").unwrap();
+        }
+        let analytics_lock = root.join(LOCK_FILE);
+        let analytics_lock_contents = fs::read(&analytics_lock).unwrap();
+        let namespace_contents = fs::read(&namespace_file).unwrap();
+
+        let summary = reset_snapshot_with(
+            &root,
+            &namespace_file,
+            namespace,
+            None,
+            1,
+            false,
+            |_| Ok(()),
+        )
+        .unwrap();
+
+        assert!(!analytics.exists());
+        for name in ["query-0.lock", "query-1.lock"] {
+            assert!(
+                summary
+                    .removed
+                    .iter()
+                    .any(|path| path == &format!("{ANALYTICS_DIR}/{name}"))
+            );
+        }
+        assert_eq!(fs::read(&analytics_lock).unwrap(), analytics_lock_contents);
+        assert_eq!(fs::read(&namespace_file).unwrap(), namespace_contents);
     }
 }
