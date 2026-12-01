@@ -1,4 +1,10 @@
 //! Public reference data only: no provider credentials or native source access.
+mod backfill;
+
+#[cfg(test)]
+pub(crate) use backfill::backfill_at;
+pub use backfill::{BackfillStats, backfill_history};
+
 use super::history::{self, History, Kind, Rates, Selector};
 use super::{FastPrice, FastRates, LongContextPrice, Price, normalize_model_id, price_data};
 use serde::{Deserialize, Serialize};
@@ -17,6 +23,7 @@ const MAX_BODY: u64 = 16 * 1024 * 1024;
 const INTERVAL: u64 = 6 * 60 * 60;
 const RETRY: u64 = 30 * 60;
 const CACHE_VERSION: u32 = 2;
+const CACHE_FILE: &str = "models-dev-rate-history.json";
 const REQUIRED_PROVIDERS: [&str; 2] = ["anthropic", "openai"];
 pub(super) const GOOGLE: &str = "google";
 const MAX_INDEXES: usize = 64;
@@ -1173,14 +1180,18 @@ fn supplement_v2(
     Ok(())
 }
 
-fn read_cache(path: &Path) -> io::Result<EffectiveTable> {
+fn read_pricing_file<T: serde::de::DeserializeOwned>(path: &Path) -> io::Result<T> {
     let file = fs::File::open(path)?;
     let mut body = Vec::new();
     file.take(MAX_BODY + 1).read_to_end(&mut body)?;
     if body.len() as u64 > MAX_BODY {
-        return Err(invalid("pricing cache too large"));
+        return Err(invalid("pricing JSON file too large"));
     }
-    let table: EffectiveTable = serde_json::from_slice(&body)?;
+    Ok(serde_json::from_slice(&body)?)
+}
+
+fn read_cache(path: &Path) -> io::Result<EffectiveTable> {
+    let table: EffectiveTable = read_pricing_file(path)?;
     table.validate()?;
     let mut verified = table.clone();
     verified.seal()?;
@@ -1188,6 +1199,14 @@ fn read_cache(path: &Path) -> io::Result<EffectiveTable> {
         return Err(invalid("pricing fingerprint mismatch"));
     }
     Ok(table)
+}
+
+fn encode_cache(table: &EffectiveTable) -> io::Result<Vec<u8>> {
+    let bytes = serde_json::to_vec(table)?;
+    if bytes.len() as u64 > MAX_BODY {
+        return Err(invalid("normalized pricing cache too large"));
+    }
+    Ok(bytes)
 }
 
 fn persist(path: &Path, table: &EffectiveTable) -> io::Result<()> {
@@ -1205,10 +1224,7 @@ fn persist(path: &Path, table: &EffectiveTable) -> io::Result<()> {
             options.mode(0o600);
         }
         let mut file = options.open(&temp)?;
-        let bytes = serde_json::to_vec(table)?;
-        if bytes.len() as u64 > MAX_BODY {
-            return Err(invalid("normalized pricing cache too large"));
-        }
+        let bytes = encode_cache(table)?;
         file.write_all(&bytes)?;
         file.sync_all()?;
         fs::rename(&temp, path)?;
@@ -1258,7 +1274,7 @@ impl Fetcher for HttpFetcher {
     }
 }
 
-fn refresh(path: &Path, fetcher: &impl Fetcher) -> io::Result<EffectiveTable> {
+fn lock_cache(path: &Path) -> io::Result<fs::File> {
     let parent = path
         .parent()
         .ok_or_else(|| invalid("missing cache directory"))?;
@@ -1270,6 +1286,11 @@ fn refresh(path: &Path, fetcher: &impl Fetcher) -> io::Result<EffectiveTable> {
         .truncate(false)
         .open(path.with_extension("lock"))?;
     lock.lock()?;
+    Ok(lock)
+}
+
+fn refresh(path: &Path, fetcher: &impl Fetcher) -> io::Result<EffectiveTable> {
+    let _lock = lock_cache(path)?;
     let previous = match read_cache(path) {
         Ok(table) => Some(table),
         Err(err) if err.kind() == io::ErrorKind::NotFound => None,
@@ -1327,7 +1348,7 @@ static INITIALIZED: OnceLock<PathBuf> = OnceLock::new();
 /// admitting consumers. One-shot commands may use this without starting threads.
 pub fn initialize(data_dir: &Path) {
     INITIALIZED.get_or_init(|| {
-        let path = data_dir.join("models-dev-rate-history.json");
+        let path = data_dir.join(CACHE_FILE);
         match read_cache(&path) {
             Ok(table) => install(table),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}

@@ -303,6 +303,64 @@ fn magpie_receipts_clear_list_prices_and_change_warehouse_evidence() {
 }
 
 #[test]
+fn rate_backfill_changes_list_estimates_without_reporting_a_charge() {
+    use crate::pricing::runtime::{adapt, backfill_at, recorded_snapshot};
+    use semon_asi::Cell;
+
+    let fixture = Fixture::new("rate-backfill");
+    fixture.seed("dated");
+    fixture.admit();
+    let from = chrono::DateTime::parse_from_rfc3339("2026-11-23T00:00:00Z")
+        .unwrap()
+        .timestamp_millis();
+    let observed = chrono::DateTime::parse_from_rfc3339("2026-11-25T00:00:00Z")
+        .unwrap()
+        .timestamp_millis();
+    let table = adapt(
+        include_bytes!("../../pricing/fixtures/models-dev.json"),
+        observed as u64,
+    )
+    .unwrap();
+    let path = fixture.root.join("models-dev-rate-history.json");
+    fs::write(&path, recorded_snapshot(&table)).unwrap();
+    let mut baseline = fixture.open();
+    baseline.cache_unknown = CacheUnknown::default();
+    baseline.table = Arc::new(table);
+    let uid = "fixture/claude/dated";
+    let before = drain(&mut baseline);
+    assert_eq!(before[uid].steps[0].cost.usd_est, None);
+
+    let seed: Vec<_> = [("input", 3), ("output", 15)].map(|(kind, amount)| json!({
+        "provider": "anthropic",
+        "model": "claude-sonnet-4-5",
+        "selector": {"fast": false, "threshold": null, "kind": kind},
+        "valid_from": from,
+        "valid_to": observed,
+        "effective_date_source": "https://github.com/anomalyco/models.dev/blob/0123456789abcdef0123456789abcdef01234567/providers/anthropic/models/claude-sonnet-4-5.toml@2026-11-23T00:00:00Z",
+        "source": "models_dev",
+        "amount": amount,
+    })).to_vec();
+    let input = fixture.root.join("seed.json");
+    fs::write(&input, serde_json::to_vec(&seed).unwrap()).unwrap();
+    backfill_at(&path, &input, false).unwrap();
+
+    let mut reader = fixture.open();
+    reader.cache_unknown = CacheUnknown::default();
+    reader.table = Arc::new(serde_json::from_slice(&fs::read(&path).unwrap()).unwrap());
+    let after = drain(&mut reader);
+    assert!(
+        after[uid].steps[0]
+            .cost
+            .usd_est
+            .is_some_and(|usd| (usd - 0.000105).abs() < 1e-12)
+    );
+    for session in [&before[uid], &after[uid]] {
+        let rows = project(session).unwrap().tables;
+        assert_eq!(rows["fact_session"][0]["reported_usd"], Cell::Float(None));
+    }
+}
+
+#[test]
 fn magpie_matches_continuation_receipts_to_their_native_member() {
     let fixture = Fixture::new("magpie-continuation");
     let root = fixture.seed("a-original");
