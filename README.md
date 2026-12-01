@@ -2,7 +2,7 @@
 
 # Semon
 
-Semon is Agent Session Intelligence (ASI): durable storage, query and analytics
+Semon is Agent System Intelligence (ASI): durable storage, query and analytics
 over harness-native agent sessions collected from your machines. Native source
 logs remain the source of truth; the incremental Session Event Index and Session
 Catalog are the foundation for the ASI store, CLI/MCP query and analytics. Session

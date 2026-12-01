@@ -1,4 +1,4 @@
-//! Storage contracts for Agent Session Intelligence analytics.
+//! Storage contracts for Agent System Intelligence analytics.
 //!
 //! The crate holds the analytics schema ([`schema`]), the single-writer
 //! generation store with its manifest ([`store`]) and tiered compaction

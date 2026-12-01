@@ -1,4 +1,4 @@
-# Agent Session Intelligence (ASI): a generic methodology
+# Agent System Intelligence (ASI): a generic methodology
 
 Version 2.1, 2026-11-06. This method doesn't depend on any one harness, model, repo or product. A worked example (2026-11-04 baseline) and join and cost coverage (2026-11-05) are kept as private research records; the aggregate figures quoted below come from them.
 
