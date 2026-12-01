@@ -12,6 +12,9 @@ The report leaves the published facts and rate history untouched.
 python3 scripts/pricing/requested_route_pilot.py
 ```
 
+To add verified execution evidence for fixed gateway routes, use the
+[origin-local Magpie flags](fixed-gateway-pricing.md).
+
 Run on hp-code-2 for the hp-code-2 pilot. The command defaults to the local
 `semon` on `PATH`, its default ASI cache, and
 `$XDG_STATE_HOME/semon/models-dev-rate-history.json` (or the standard

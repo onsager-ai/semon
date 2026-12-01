@@ -308,7 +308,8 @@ fn codex_responses(
         let pair = (row.get(0)?, row.get(1)?);
         let native = NativeResponse {
             path: row.get(2)?,
-            offset: row.get(3)?,
+            offset: u64::try_from(row.get::<_, i64>(3)?)
+                .map_err(|_| rusqlite::Error::InvalidQuery)?,
             identity: row.get(4)?,
             model: row.get(5)?,
             timestamp: row.get(6)?,
