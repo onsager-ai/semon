@@ -3,10 +3,12 @@
 
 import argparse
 from datetime import datetime, timezone
+import hashlib
 import json
 import math
 import os
 from pathlib import Path
+import re
 import subprocess
 
 
@@ -16,6 +18,12 @@ RATE_CACHE = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/stat
     "semon/models-dev-rate-history.json"
 )
 RATE_CACHE_LIMIT = 8 * 1024 * 1024
+# Keep the sealed payload in sync with pricing::runtime::EffectiveTable::seal.
+RATE_LOOKUP_RULES = 6
+RATE_CACHE_HEADER = re.compile(
+    r'\{"version":2,"fetched_at":[0-9]+,"fingerprint":"([0-9a-f]{64})","history":'
+)
+V2_FETCH_METADATA = re.compile(r',"v2_fetched_at":[0-9]+(?=\})')
 TOKEN_COUNTERS = {
     "input": "input_tokens",
     "output": "output_tokens",
@@ -54,10 +62,28 @@ def read_history(path):
         raw = handle.read(RATE_CACHE_LIMIT + 1)
     if len(raw) > RATE_CACHE_LIMIT:
         raise ValueError("local models.dev rate history exceeds the pilot read limit")
-    cache = json.loads(raw)
-    if cache["version"] != 2:
-        raise ValueError("unsupported local models.dev rate history version")
-    return cache
+    document = raw.decode("utf-8")
+    header = RATE_CACHE_HEADER.match(document)
+    if header is None:
+        raise ValueError("expected the compact Semon v2 rate history")
+    decoder = json.JSONDecoder()
+    history, history_end = decoder.raw_decode(document, header.end())
+    separator = ',"providers":'
+    if not document.startswith(separator, history_end):
+        raise ValueError("expected providers in the Semon rate history")
+    providers_start = history_end + len(separator)
+    _, providers_end = decoder.raw_decode(document, providers_start)
+    if document[providers_end:] != "}":
+        raise ValueError("unexpected fields after providers in the Semon rate history")
+
+    # Preserve serde's original field order and numeric spelling when rebuilding
+    # the sealed tuple. The last v2 fetch timestamp is outside the fingerprint.
+    providers = V2_FETCH_METADATA.sub("", document[providers_start:providers_end])
+    sealed = f"[{RATE_LOOKUP_RULES},{providers},{document[header.end():history_end]}]"
+    fingerprint = hashlib.sha256(sealed.encode("utf-8")).hexdigest()
+    if fingerprint != header[1]:
+        raise ValueError("local models.dev rate history fingerprint mismatch")
+    return {"history": history, "fingerprint": fingerprint}
 
 
 def standard_rates(series, execution_ms, prompt_tokens):

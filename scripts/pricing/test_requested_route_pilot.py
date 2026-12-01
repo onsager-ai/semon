@@ -1,3 +1,4 @@
+import hashlib
 import json
 from pathlib import Path
 import tempfile
@@ -28,6 +29,19 @@ def step(label, **overrides):
 CODEX = "onsager/codex/gpt-6.2-sol"
 AUTO = "group/auto-claude-opus-5-5"
 STANDARD = [rate("input", 2), rate("cache_read", 0.1), rate("output", 10)]
+
+
+def write_rate_history(path):
+    # Preserve this exponent spelling to exercise the writer's serialized bytes.
+    providers = '{"anthropic":{"example":{"price":{"input":1e-7},"provenance":{}}}}'
+    published_providers = providers.replace('"provenance":{}', '"provenance":{},"v2_fetched_at":100')
+    history = json.dumps({"openai": {"gpt-6.2-sol": STANDARD}}, separators=(",", ":"))
+    fingerprint = hashlib.sha256(f"[6,{providers},{history}]".encode()).hexdigest()
+    path.write_text(
+        f'{{"version":2,"fetched_at":110,"fingerprint":"{fingerprint}",'
+        f'"history":{history},"providers":{published_providers}}}'
+    )
+    return fingerprint
 
 
 class RequestedRoutePilotTests(unittest.TestCase):
@@ -66,15 +80,13 @@ class RequestedRoutePilotTests(unittest.TestCase):
                 ["candidate", json.dumps(step(AUTO))]]
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "recorded.json"
-            path.write_text(json.dumps({
-                "version": 2, "fingerprint": "test-spend-catalog",
-                "history": {"openai": {"gpt-6.2-sol": STANDARD}},
-            }))
+            fingerprint = write_rate_history(path)
             report = pilot.summarize({"rows": rows, "snapshot": "1"}, path)
             self.assertEqual(report["verified_token_coverage_pct"], 40)
             self.assertEqual(report["verified_or_scenario_token_coverage_pct"], 76)
             self.assertEqual(report["incremental_scenario_steps"], 1)
             self.assertAlmostEqual(report["requested_route_standard_list_scenario_usd"], 0.000505)
+            self.assertEqual(report["scenario_rate_history_fingerprint"], fingerprint)
             self.assertEqual(report["verified_native_list_usd"], 0.001)
             self.assertIsNone(report["reported_usd"])
 
@@ -83,6 +95,18 @@ class RequestedRoutePilotTests(unittest.TestCase):
         self.assertIsNone(report["verified_token_coverage_pct"])
         self.assertIsNone(report["verified_or_scenario_token_coverage_pct"])
         self.assertIsNone(report["requested_route_standard_list_scenario_usd"])
+
+    def test_fingerprint_rejects_rate_edits_with_the_old_seal(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "recorded.json"
+            fingerprint = write_rate_history(path)
+            self.assertEqual(pilot.read_history(path)["fingerprint"], fingerprint)
+            content = path.read_text()
+            for old, new in [('"amount":2', '"amount":3'), ('"input":1e-7', '"input":2e-7')]:
+                with self.subTest(edited=old):
+                    path.write_text(content.replace(old, new))
+                    with self.assertRaisesRegex(ValueError, "fingerprint mismatch"):
+                        pilot.read_history(path)
 
 
 if __name__ == "__main__":

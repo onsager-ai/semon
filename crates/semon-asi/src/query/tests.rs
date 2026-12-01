@@ -194,18 +194,20 @@ fn requested_route_pilot_reads_only_incremental_post_cutover_usage() {
                 'observed' AS price_version, 3 AS input_tokens, 5 AS cache_read_tokens,
                 cache_write_5m_tokens, 0 AS cache_write_1h_tokens, 4 AS output_tokens,
                 8 + cache_write_5m_tokens AS prompt_size_tokens, 0 AS web_search_requests,
-                cache_write_5m_tokens > 0 AS split_unknown, NULL AS speed, NULL AS service_tier
+                cache_write_5m_tokens > 0 AS split_unknown, speed, service_tier
          FROM (VALUES
-             ('cx', 'gpt-6.2-sol', '2026-12-01T01:25:00Z', 'exclusive', 0.01, 0),
-             ('cl', 'claude-opus-5-5', '2026-12-01T01:25:00Z', 'exclusive', 0.02, 5),
-             ('cx', 'onsager/codex/gpt-6.2-sol', '2026-12-01T01:25:00Z', 'exclusive', 0.03, 0),
-             ('cl', 'group/auto-claude-opus-5-5', '2026-12-01T01:25:00Z', 'exclusive', NULL, 0),
-             ('cx', 'group/auto-claude-opus-5-5', '2026-12-01T01:25:00Z', 'exclusive', NULL, 0),
-             ('cx', 'onsager/codex/gpt-6.2-sol', '2026-12-01T01:24:59Z', 'exclusive', NULL, 0),
-             ('cx', 'onsager/codex/gpt-6.2-sol', '2026-12-01T01:26:00Z', 'exclusive', NULL, 0),
-             ('cx', 'onsager/codex/gpt-6.2-sol', '2026-12-01T01:25:00Z', 'copied', NULL, 0),
-             ('ag', 'onsager/codex/gpt-6.2-sol', '2026-12-01T01:25:00Z', 'exclusive', NULL, 0)
-         ) v(session_uid, model_key, ts, usage_owner, usd_est, cache_write_5m_tokens)",
+             ('cx', 'gpt-6.2-sol', '2026-12-01T01:25:00Z', 'exclusive', 0.01, 0, NULL, NULL),
+             ('cl', 'claude-opus-5-5', '2026-12-01T01:25:00Z', 'exclusive', 0.02, 5, NULL, NULL),
+             ('cl', 'claude-opus-5-5', '2026-12-01T01:25:00Z', 'exclusive', 0.04, 0, 'fast', NULL),
+             ('cl', 'claude-opus-5-5', '2026-12-01T01:25:00Z', 'exclusive', 0.06, 0, NULL, 'priority'),
+             ('cx', 'onsager/codex/gpt-6.2-sol', '2026-12-01T01:25:00Z', 'exclusive', 0.03, 0, NULL, NULL),
+             ('cl', 'group/auto-claude-opus-5-5', '2026-12-01T01:25:00Z', 'exclusive', NULL, 0, NULL, NULL),
+             ('cx', 'group/auto-claude-opus-5-5', '2026-12-01T01:25:00Z', 'exclusive', NULL, 0, NULL, NULL),
+             ('cx', 'onsager/codex/gpt-6.2-sol', '2026-12-01T01:24:59Z', 'exclusive', NULL, 0, NULL, NULL),
+             ('cx', 'onsager/codex/gpt-6.2-sol', '2026-12-01T01:26:00Z', 'exclusive', NULL, 0, NULL, NULL),
+             ('cx', 'onsager/codex/gpt-6.2-sol', '2026-12-01T01:25:00Z', 'copied', NULL, 0, NULL, NULL),
+             ('ag', 'onsager/codex/gpt-6.2-sol', '2026-12-01T01:25:00Z', 'exclusive', NULL, 0, NULL, NULL)
+         ) v(session_uid, model_key, ts, usage_owner, usd_est, cache_write_5m_tokens, speed, service_tier)",
     )
     .unwrap();
     let mut request = Request::new(include_str!(
@@ -219,8 +221,8 @@ fn requested_route_pilot_reads_only_incremental_post_cutover_usage() {
         if row[0] == "summary" {
             assert_eq!(
                 data,
-                json!({"eligible_steps": 5, "eligible_tokens": 65, "verified_tokens": 12,
-                       "verified_native_list_usd": 0.01})
+                json!({"eligible_steps": 7, "eligible_tokens": 89, "verified_tokens": 24,
+                       "verified_native_list_usd": 0.05})
             );
         } else {
             assert_eq!(row[0], "candidate");

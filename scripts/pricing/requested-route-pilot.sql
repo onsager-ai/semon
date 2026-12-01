@@ -5,6 +5,8 @@ WITH eligible AS (
            f.price_status = 'priced' AND f.usd_est IS NOT NULL
                AND NOT contains(f.model_key, '/')
                AND (NOT f.split_unknown OR f.cache_write_5m_tokens + f.cache_write_1h_tokens = 0)
+               AND (f.speed IS NULL OR f.speed IN ('standard', 'fast'))
+               AND (f.service_tier IS NULL OR f.service_tier = 'standard')
                AND f.price_version IN (SELECT price_version FROM dim_price) AS verified
     FROM fact_step f JOIN dim_session s USING (session_uid)
     WHERE f.usage_owner = 'exclusive' AND s.harness_key IN ('claude', 'codex')

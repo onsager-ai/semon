@@ -3,8 +3,10 @@
 Run the report on the origin using an ASI-query-capable `semon` and its
 published analytics snapshot. The pilot starts at **2026-12-01 01:25:00 UTC**.
 The window uses the execution timestamp, with an inclusive start and exclusive
-end. The report calls the bounded ASI read surface and reads the origin's
-existing models.dev rate history.
+end. The report calls the bounded ASI read surface and checks the fingerprint
+of the origin's compact, writer-produced models.dev rate history. `semon query
+sql` acquires its usual query admission lock and uses temporary scratch space.
+The report leaves the published facts and rate history untouched.
 
 ```sh
 python3 scripts/pricing/requested_route_pilot.py
@@ -29,8 +31,9 @@ zero-token rows, and Antigravity are outside this cohort.
 - `verified_token_coverage_pct` counts tokens from steps with a complete
   Semon-recorded native list estimate backed by an observed pricing snapshot.
   The report requires an unqualified native model label and a known cache
-  write split if the step wrote cache tokens. `verified_native_list_usd` sums
-  those recorded estimates.
+  write split if the step wrote cache tokens. Explicit service tiers must be
+  standard, and explicit speed must be standard or fast.
+  `verified_native_list_usd` sums those recorded estimates.
 - `requested_route_standard_list_scenario_usd` values only the incremental
   steps that qualify for the scenario. A Codex `onsager/codex/<model>` route
   selects the exact OpenAI catalog ID. A Claude Code `group/auto-claude-<id>`
