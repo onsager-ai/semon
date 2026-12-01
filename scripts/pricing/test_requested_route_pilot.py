@@ -38,15 +38,15 @@ STANDARD = [rate("input", 2), rate("cache_read", 0.1), rate("output", 10)]
 HISTORY = {"openai": {"gpt-6.2-sol": STANDARD}, "anthropic": {OPUS: STANDARD}}
 
 
-def write_rate_history(path):
+def write_rate_history(path, history=HISTORY):
     # Preserve this exponent spelling to exercise the writer's serialized bytes.
     providers = '{"anthropic":{"example":{"price":{"input":1e-7},"provenance":{}}}}'
     published_providers = providers.replace('"provenance":{}', '"provenance":{},"v2_fetched_at":100')
-    history = json.dumps(HISTORY, separators=(",", ":"))
-    fingerprint = hashlib.sha256(f"[6,{providers},{history}]".encode()).hexdigest()
+    serialized = json.dumps(history, separators=(",", ":"))
+    fingerprint = hashlib.sha256(f"[6,{providers},{serialized}]".encode()).hexdigest()
     path.write_text(
         f'{{"version":2,"fetched_at":110,"fingerprint":"{fingerprint}",'
-        f'"history":{history},"providers":{published_providers}}}'
+        f'"history":{serialized},"providers":{published_providers}}}'
     )
     return fingerprint
 
@@ -89,6 +89,39 @@ class RequestedRoutePilotTests(unittest.TestCase):
         self.assertEqual(pilot.classify_step(step(AUTO, speed="fast"), history),
                          ("speed_outside_standard_scenario", None))
 
+    def test_auto_route_rate_gap_stays_in_verified_denominator(self):
+        history = {"anthropic": {OPUS: [*STANDARD, rate("boundary", 150, threshold=150)]}}
+        verified = step(OPUS, usd_est=0.000505)
+        auto = step(AUTO, cache_write_5m_tokens=20)
+        rows = [[json.dumps(measured)] for measured in (verified, auto)]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "recorded.json"
+            write_rate_history(path, history)
+            report = pilot.summarize({"rows": rows, "snapshot": "1"}, path)
+        self.assertEqual(report["supported_tokens"], 380)
+        self.assertEqual(report["unsupported_tokens"], 0)
+        self.assertEqual(report["supported_unpriced_tokens"], 200)
+        self.assertEqual(report["unvalued_tokens_by_cause"], {
+            "missing_auto_route_scenario_rate": {"tokens": 200, "steps": 1, "supported": True},
+        })
+        self.assertFalse(report["verified_90_pct_gate_met"])
+
+    def test_native_fast_cache_writes_require_applicable_rates_without_boundary(self):
+        for kind, counter in [("cache_write5m", "cache_write_5m_tokens"),
+                              ("cache_write1h", "cache_write_1h_tokens")]:
+            with self.subTest(kind=kind):
+                series = [*STANDARD, rate(kind, 8), rate("input", 4, fast=True)]
+                measured = step(OPUS, speed="fast", **{counter: 20})
+                history = {"anthropic": {OPUS: series}}
+                self.assertEqual(pilot.classify_step(measured, history),
+                                 ("missing_fast_cache_write_rate", None))
+                series.extend([rate(kind, 0, fast=True), rate("cache_read", 0.2, fast=True),
+                               rate("output", 20, fast=True)])
+                self.assert_value(dict(measured, usd_est=0.00101), history, "verified", 0.00101)
+                series.append(rate("boundary", 150, threshold=150, fast=True))
+                self.assertEqual(pilot.classify_step(measured, history),
+                                 ("missing_fast_cache_write_rate", None))
+
     def test_measured_cache_writes_and_exact_rate_sources(self):
         history = {"anthropic": {OPUS: [
             *STANDARD, rate("cache_write5m", 4), rate("cache_write1h", 8, source="models_dev_v2"),
@@ -98,7 +131,7 @@ class RequestedRoutePilotTests(unittest.TestCase):
         self.assertEqual(pilot.classify_step(dict(billed, split_unknown=True), history),
                          ("unknown_cache_write_ttl", None))
         self.assertEqual(pilot.classify_step(dict(billed, web_search_requests=1), history),
-                         ("missing_observed_rate", None))
+                         ("missing_auto_route_scenario_rate", None))
         history["anthropic"][OPUS][-1]["intervals"][0]["source"] = "bundled"
         self.assertEqual(pilot.classify_step(billed, history), ("invalid_observed_rate", None))
 

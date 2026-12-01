@@ -60,13 +60,16 @@ if it has published no monetary rates.
   then rates and recorded USD. Unsupported rows include known routes with no
   independent Codex cache-write counter, incompatible or unknown write TTLs,
   Claude Code labels starting with `codex/`, unsupported speed or
-  service tier, and an observed tier with missing required rates. The Codex
+  service tier, an observed tier with missing required rates, and a confirmed
+  fast native step with measured writes and no matching fast write rate. The Codex
   projection fills the Anthropic TTL columns with zeros even if the source
   counted independent cache writes. OpenAI's write TTL prices are outside
   the normalized rate history.
 - Missing response-model proof, exact catalog matches, ordinary dated rates,
   and native USD evidence remain in the supported denominator. Rows whose
-  recorded value disagrees with the sealed history also stay there. The
+  recorded value disagrees with the sealed history also stay there. A rate
+  gap for an auto route's requested model also keeps the row supported because
+  the served model is unknown. The
   `supported_unpriced_tokens` count is the supported remainder after the
   verified and scenario union.
 

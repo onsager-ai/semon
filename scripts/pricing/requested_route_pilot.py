@@ -39,6 +39,7 @@ UNSUPPORTED_CAUSES = {
     "unsupported_route_namespace",
     "unsupported_speed_or_service_tier",
     "observed_tier_missing_required_rate",
+    "missing_fast_cache_write_rate",
 }
 
 
@@ -130,6 +131,11 @@ def list_value(step, series, *, scenario):
         return "invalid_observed_rate", None
     boundary = next(iter(possible_thresholds), None)
     tier = boundary if boundary is not None and step["prompt_size_tokens"] > boundary else None
+    if not scenario and fast and any(
+        step[TOKEN_COUNTERS[kind]] and (fast, tier, kind) not in values
+        for kind in ("cache_write5m", "cache_write1h")
+    ):
+        return "missing_fast_cache_write_rate", None
     terms = []
     for kind, counter in TOKEN_COUNTERS.items():
         if step[counter]:
@@ -151,10 +157,11 @@ def list_value(step, series, *, scenario):
 
 def classify_step(step, history):
     label = step["model_key"]
+    auto_route = label.startswith("group/auto-claude-")
     if label.startswith("onsager/codex/"):
         provider, model = "openai", label.removeprefix("onsager/codex/")
         scenario = True
-    elif label.startswith("group/auto-claude-"):
+    elif auto_route:
         provider, model = "anthropic", label.removeprefix("group/auto-")
         scenario = True
     elif step["harness_key"] == "claude" and label.startswith("claude-") and "/" not in label:
@@ -182,6 +189,8 @@ def classify_step(step, history):
     if cache_writes and step["split_unknown"]:
         return "unknown_cache_write_ttl", None
     reason, amount = list_value(step, series, scenario=scenario)
+    if auto_route and reason in ("observed_tier_missing_required_rate", "missing_observed_rate"):
+        return "missing_auto_route_scenario_rate", None
     if reason:
         return reason, None
     if scenario:
