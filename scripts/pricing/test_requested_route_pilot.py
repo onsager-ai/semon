@@ -1,0 +1,89 @@
+import json
+from pathlib import Path
+import tempfile
+import unittest
+
+import requested_route_pilot as pilot
+
+
+def rate(kind, amount, *, start=100, end=None, threshold=None, fast=False, source="models_dev"):
+    return {
+        "selector": {"kind": kind, "threshold": threshold, "fast": fast},
+        "intervals": [{
+            "amount": amount, "source": source, "valid_from": start, "valid_to": end,
+            "learned_at": start,
+        }],
+    }
+
+
+def step(label, **overrides):
+    return {
+        "model_key": label, "execution_ms": 100, "tokens": 180, "prompt_size_tokens": 150,
+        "input_tokens": 100, "cache_read_tokens": 50, "output_tokens": 30,
+        "cache_write_5m_tokens": 0, "cache_write_1h_tokens": 0, "web_search_requests": 0,
+        "split_unknown": False, "speed": None, "service_tier": None, **overrides,
+    }
+
+
+CODEX = "onsager/codex/gpt-6.2-sol"
+AUTO = "group/auto-claude-opus-5-5"
+STANDARD = [rate("input", 2), rate("cache_read", 0.1), rate("output", 10)]
+
+
+class RequestedRoutePilotTests(unittest.TestCase):
+    def test_exact_interval_speed_and_context_tier(self):
+        history = {"openai": {"gpt-6.2-sol": [
+            rate("input", 9, start=50, end=100), *STANDARD, rate("input", 80, fast=True),
+            rate("boundary", 150, threshold=150), rate("input", 4, threshold=150),
+            rate("cache_read", 0.2, threshold=150),
+        ]}}
+        self.assertAlmostEqual(pilot.estimate_step(step(CODEX), history), 0.000505)
+        self.assertIsNone(pilot.estimate_step(step(CODEX, prompt_size_tokens=151), history))
+        self.assertAlmostEqual(pilot.estimate_step(
+            step(CODEX, prompt_size_tokens=151, input_tokens=101, output_tokens=0), history
+        ), 0.000414)
+        self.assertIsNone(pilot.estimate_step(step(CODEX, execution_ms=99), history))
+        self.assertIsNone(pilot.estimate_step(step(CODEX, speed="fast"), history))
+        self.assertIsNone(pilot.estimate_step(step(CODEX, service_tier="priority"), history))
+        self.assertIsNone(pilot.estimate_step(step("onsager/codex/gpt-6.2-sol-20261130"), history))
+
+    def test_auto_cache_writes_and_missing_categories(self):
+        history = {"anthropic": {"claude-opus-5-5": [
+            *STANDARD, rate("cache_write5m", 4), rate("cache_write1h", 8, source="models_dev_v2"),
+        ]}}
+        billed = step(AUTO, cache_write_5m_tokens=20, cache_write_1h_tokens=10, prompt_size_tokens=180)
+        self.assertAlmostEqual(pilot.estimate_step(billed, history), 0.000665)
+        self.assertIsNone(pilot.estimate_step(dict(billed, split_unknown=True), history))
+        self.assertIsNone(pilot.estimate_step(dict(billed, web_search_requests=1), history))
+        self.assertAlmostEqual(pilot.estimate_step(step(AUTO, split_unknown=True), history), 0.000505)
+        history["anthropic"]["claude-opus-5-5"][-1]["intervals"][0]["source"] = "bundled"
+        self.assertIsNone(pilot.estimate_step(billed, history))
+
+    def test_incremental_coverage_and_empty_denominator(self):
+        summary = {"eligible_steps": 3, "eligible_tokens": 500, "verified_tokens": 200,
+                   "verified_native_list_usd": 0.001}
+        rows = [["summary", json.dumps(summary)], ["candidate", json.dumps(step(CODEX))],
+                ["candidate", json.dumps(step(AUTO))]]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "recorded.json"
+            path.write_text(json.dumps({
+                "version": 2, "fingerprint": "test-spend-catalog",
+                "history": {"openai": {"gpt-6.2-sol": STANDARD}},
+            }))
+            report = pilot.summarize({"rows": rows, "snapshot": "1"}, path)
+            self.assertEqual(report["verified_token_coverage_pct"], 40)
+            self.assertEqual(report["verified_or_scenario_token_coverage_pct"], 76)
+            self.assertEqual(report["incremental_scenario_steps"], 1)
+            self.assertAlmostEqual(report["requested_route_standard_list_scenario_usd"], 0.000505)
+            self.assertEqual(report["verified_native_list_usd"], 0.001)
+            self.assertIsNone(report["reported_usd"])
+
+        empty = {"eligible_steps": 0, "eligible_tokens": 0, "verified_tokens": 0}
+        report = pilot.summarize({"rows": [["summary", json.dumps(empty)]], "snapshot": "2"}, path)
+        self.assertIsNone(report["verified_token_coverage_pct"])
+        self.assertIsNone(report["verified_or_scenario_token_coverage_pct"])
+        self.assertIsNone(report["requested_route_standard_list_scenario_usd"])
+
+
+if __name__ == "__main__":
+    unittest.main()

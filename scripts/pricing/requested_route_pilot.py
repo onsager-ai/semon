@@ -1,0 +1,192 @@
+#!/usr/bin/env python3
+"""Evaluate a standard-list requested-model scenario over published ASI metadata."""
+
+import argparse
+from datetime import datetime, timezone
+import json
+import math
+import os
+from pathlib import Path
+import subprocess
+
+
+CUTOVER = datetime(2026, 12, 1, 1, 25, tzinfo=timezone.utc)
+QUERY = Path(__file__).with_name("requested-route-pilot.sql")
+RATE_CACHE = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / (
+    "semon/models-dev-rate-history.json"
+)
+RATE_CACHE_LIMIT = 8 * 1024 * 1024
+TOKEN_COUNTERS = {
+    "input": "input_tokens",
+    "output": "output_tokens",
+    "cache_read": "cache_read_tokens",
+    "cache_write5m": "cache_write_5m_tokens",
+    "cache_write1h": "cache_write_1h_tokens",
+}
+
+
+def utc_timestamp(value):
+    timestamp = datetime.fromisoformat(value)
+    if timestamp.utcoffset() is None:
+        raise argparse.ArgumentTypeError("use an ISO 8601 timestamp with a timezone")
+    return timestamp.astimezone(timezone.utc)
+
+
+def read_query(semon, cache, since, until):
+    command = [
+        semon, "query", "sql", QUERY.read_text(),
+        "--timeout-ms", "2000", "--limit", "10000",
+        "--params", json.dumps([since.isoformat(), until.isoformat()]),
+    ]
+    if cache is not None:
+        command.extend(["--cache", cache])
+    result = subprocess.run(command, capture_output=True, text=True, timeout=5)
+    response = json.loads(result.stdout)
+    if result.returncode or "error" in response:
+        raise ValueError(response.get("error", "ASI query failed"))
+    if response["truncated"]:
+        raise ValueError("ASI query truncated the cohort; report a shorter time window")
+    return response
+
+
+def read_history(path):
+    with path.open("rb") as handle:
+        raw = handle.read(RATE_CACHE_LIMIT + 1)
+    if len(raw) > RATE_CACHE_LIMIT:
+        raise ValueError("local models.dev rate history exceeds the pilot read limit")
+    cache = json.loads(raw)
+    if cache["version"] != 2:
+        raise ValueError("unsupported local models.dev rate history version")
+    return cache
+
+
+def standard_rates(series, execution_ms, prompt_tokens):
+    values = {}
+    thresholds = set()
+    for entry in series:
+        selector = entry["selector"]
+        if selector["fast"]:
+            continue
+        kind, threshold = selector["kind"], selector["threshold"]
+        for interval in entry["intervals"]:
+            end = interval["valid_to"]
+            if not (interval["valid_from"] <= execution_ms and (end is None or execution_ms < end)):
+                continue
+            if (interval["source"] not in ("models_dev", "models_dev_v2")
+                    or interval["learned_at"] > execution_ms):
+                return None
+            rate = interval["amount"]
+            if (kind, threshold) in values or not math.isfinite(rate) or rate < 0:
+                return None
+            values[kind, threshold] = rate
+            if threshold is not None:
+                thresholds.add(threshold)
+    if len(thresholds) > 1:
+        return None
+    threshold = next(iter(thresholds), None)
+    chosen = threshold if threshold is not None and prompt_tokens > threshold else None
+    rates = {kind: values.get((kind, chosen)) for kind in TOKEN_COUNTERS}
+    rates["web_search"] = values.get(("web_search", None))
+    return rates
+
+
+def estimate_step(step, history):
+    label = step["model_key"]
+    if label.startswith("onsager/codex/"):
+        provider, model = "openai", label.removeprefix("onsager/codex/")
+    elif label.startswith("group/auto-claude-"):
+        provider, model = "anthropic", label.removeprefix("group/auto-")
+    else:
+        return None
+    if "/" in model or step["speed"] not in (None, "standard") or step["service_tier"] not in (
+        None, "standard"
+    ):
+        return None
+    if step["split_unknown"] and (step["cache_write_5m_tokens"] or step["cache_write_1h_tokens"]):
+        return None
+    series = history.get(provider, {}).get(model, [])
+    rates = standard_rates(series, step["execution_ms"], step["prompt_size_tokens"])
+    if rates is None:
+        return None
+    terms = []
+    for kind, counter in TOKEN_COUNTERS.items():
+        if step[counter]:
+            rate = rates[kind]
+            if rate is None:
+                return None
+            terms.append(step[counter] * rate / 1_000_000)
+    if step["web_search_requests"]:
+        rate = rates["web_search"]
+        if rate is None:
+            return None
+        terms.append(step["web_search_requests"] * rate / 1_000)
+    return math.fsum(terms)
+
+
+def summarize(response, rate_path):
+    summary = None
+    candidates = []
+    for kind, payload in response["rows"]:
+        if kind == "summary":
+            summary = json.loads(payload)
+        elif kind == "candidate":
+            candidates.append(json.loads(payload))
+    if summary is None:
+        raise ValueError("ASI result did not include the cohort summary")
+    incremental = []
+    rate_cache = None
+    if candidates:
+        rate_cache = read_history(rate_path)
+        for candidate in candidates:
+            amount = estimate_step(candidate, rate_cache["history"])
+            if amount is not None:
+                incremental.append((candidate["tokens"], amount))
+    total = summary["eligible_tokens"]
+    scenario_tokens = sum(tokens for tokens, _ in incremental)
+    union_tokens = summary["verified_tokens"] + scenario_tokens
+    return {
+        "asi_snapshot": response["snapshot"],
+        **summary,
+        "verified_token_coverage_pct": 100 * summary["verified_tokens"] / total if total else None,
+        "requested_route_standard_list_scenario_usd": (
+            math.fsum(amount for _, amount in incremental) if incremental else None
+        ),
+        "requested_route_scenario_candidate_steps": len(candidates),
+        "incremental_scenario_steps": len(incremental),
+        "incremental_scenario_tokens": scenario_tokens,
+        "verified_or_scenario_tokens": union_tokens,
+        "verified_or_scenario_token_coverage_pct": 100 * union_tokens / total if total else None,
+        "scenario_rate_history_fingerprint": rate_cache["fingerprint"] if rate_cache else None,
+        "billing_mode": "unknown_at_step_grain",
+        "reported_usd": None,
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--semon", default="semon", help="ASI-query-capable executable")
+    parser.add_argument("--cache", help="origin-local ASI cache passed to semon query sql")
+    parser.add_argument("--rates", type=Path, default=RATE_CACHE, help="local models.dev rate history")
+    parser.add_argument("--since", type=utc_timestamp, default=CUTOVER, help="inclusive UTC start")
+    parser.add_argument("--until", type=utc_timestamp, help="exclusive UTC end; default is now")
+    args = parser.parse_args()
+    now = datetime.now(timezone.utc)
+    until = args.until if args.until is not None else now
+    if not CUTOVER <= args.since < until <= now:
+        parser.error("use a nonempty window starting at or after 2026-12-01 01:25:00 UTC and ending by now")
+    try:
+        response = read_query(args.semon, args.cache, args.since, until)
+        report = summarize(response, args.rates)
+    except (KeyError, OSError, TypeError, ValueError, subprocess.TimeoutExpired) as error:
+        parser.exit(1, f"Requested-route pilot unavailable: {error}\n")
+    print(json.dumps({
+        "cohort": "exclusive measured Codex and Claude Code steps in the local ASI snapshot",
+        "scenario": "requested model at observed standard-list rates",
+        "since_utc": args.since.isoformat(),
+        "until_utc": until.isoformat(),
+        **report,
+    }, indent=2))
+
+
+if __name__ == "__main__":
+    main()
