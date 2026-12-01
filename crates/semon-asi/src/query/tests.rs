@@ -185,9 +185,17 @@ fn requested_route_pilot_reads_only_incremental_post_cutover_usage() {
         "CREATE OR REPLACE VIEW dim_session AS SELECT * FROM (VALUES
              ('cx', 'codex'), ('cl', 'claude'), ('ag', 'antigravity')
          ) v(session_uid, harness_key);
-         CREATE OR REPLACE VIEW dim_price AS SELECT * FROM (VALUES
-             ('observed'), ('observed')
-         ) v(price_version);
+         CREATE OR REPLACE VIEW dim_price AS
+         SELECT *, '2026-11-30T00:00:00Z'::TIMESTAMPTZ AS valid_from,
+                '2026-11-30T00:00:00Z'::TIMESTAMPTZ AS learned_at, NULL::TIMESTAMPTZ AS valid_to
+         FROM (VALUES
+             ('observed', 'openai', 'gpt-6.2-sol', NULL),
+             ('observed', 'anthropic', 'claude-opus-5-5', NULL),
+             ('observed', 'anthropic', 'claude-opus-5-5', 'fast'),
+             ('observed', 'anthropic', 'claude-sonnet-5-5', NULL),
+             ('observed', 'anthropic', 'claude-sonnet-5-5', NULL),
+             ('observed', 'anthropic', 'gpt-6.2-sol', NULL)
+         ) v(price_version, provider, model, speed);
          CREATE OR REPLACE VIEW fact_step AS
          SELECT session_uid, model_key, CAST(ts AS TIMESTAMPTZ) AS ts, usage_owner,
                 usd_est, CASE WHEN usd_est IS NULL THEN 'unpriced' ELSE 'priced' END AS price_status,
@@ -200,6 +208,10 @@ fn requested_route_pilot_reads_only_incremental_post_cutover_usage() {
              ('cl', 'claude-opus-5-5', '2026-12-01T01:25:00Z', 'exclusive', 0.02, 5, NULL, NULL),
              ('cl', 'claude-opus-5-5', '2026-12-01T01:25:00Z', 'exclusive', 0.04, 0, 'fast', NULL),
              ('cl', 'claude-opus-5-5', '2026-12-01T01:25:00Z', 'exclusive', 0.06, 0, NULL, 'priority'),
+             ('cl', 'claude-opus-5-5', '2026-12-01T01:25:00Z', 'exclusive', 0.07, 0, NULL, NULL),
+             ('cl', 'claude-sonnet-5-5', '2026-12-01T01:25:00Z', 'exclusive', 0.01, 0, NULL, 'standard'),
+             ('cl', 'claude-sonnet-5-5-alias', '2026-12-01T01:25:00Z', 'exclusive', 0.08, 0, NULL, NULL),
+             ('cl', 'gpt-6.2-sol', '2026-12-01T01:25:00Z', 'exclusive', 0.09, 0, NULL, NULL),
              ('cx', 'onsager/codex/gpt-6.2-sol', '2026-12-01T01:25:00Z', 'exclusive', 0.03, 0, NULL, NULL),
              ('cl', 'group/auto-claude-opus-5-5', '2026-12-01T01:25:00Z', 'exclusive', NULL, 0, NULL, NULL),
              ('cx', 'group/auto-claude-opus-5-5', '2026-12-01T01:25:00Z', 'exclusive', NULL, 0, NULL, NULL),
@@ -221,7 +233,7 @@ fn requested_route_pilot_reads_only_incremental_post_cutover_usage() {
         if row[0] == "summary" {
             assert_eq!(
                 data,
-                json!({"eligible_steps": 7, "eligible_tokens": 89, "verified_tokens": 24,
+                json!({"eligible_steps": 11, "eligible_tokens": 137, "verified_tokens": 24,
                        "verified_native_list_usd": 0.05})
             );
         } else {

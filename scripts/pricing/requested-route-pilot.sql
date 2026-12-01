@@ -2,12 +2,21 @@ WITH eligible AS (
     SELECT f.*, s.harness_key,
            CAST(f.input_tokens AS HUGEINT) + f.cache_read_tokens + f.cache_write_5m_tokens
                + f.cache_write_1h_tokens + f.output_tokens AS tokens,
-           f.price_status = 'priced' AND f.usd_est IS NOT NULL
+           s.harness_key = 'claude' AND starts_with(f.model_key, 'claude-')
+               AND f.price_status = 'priced' AND f.usd_est IS NOT NULL
                AND NOT contains(f.model_key, '/')
                AND (NOT f.split_unknown OR f.cache_write_5m_tokens + f.cache_write_1h_tokens = 0)
                AND (f.speed IS NULL OR f.speed IN ('standard', 'fast'))
                AND (f.service_tier IS NULL OR f.service_tier = 'standard')
-               AND f.price_version IN (SELECT price_version FROM dim_price) AS verified
+               AND EXISTS (
+                   SELECT 1 FROM dim_price p
+                   WHERE p.price_version = f.price_version AND p.provider = 'anthropic'
+                     AND p.model = f.model_key AND p.valid_from <= f.ts AND p.learned_at <= f.ts
+                     AND (p.valid_to IS NULL OR f.ts < p.valid_to)
+                   HAVING count(*) FILTER (WHERE CASE WHEN f.speed = 'fast' THEN p.speed = 'fast'
+                                                       ELSE p.speed IS NULL END) > 0
+                      AND (f.speed IS NOT NULL OR count(*) FILTER (WHERE p.speed = 'fast') = 0)
+               ) AS verified
     FROM fact_step f JOIN dim_session s USING (session_uid)
     WHERE f.usage_owner = 'exclusive' AND s.harness_key IN ('claude', 'codex')
       AND f.ts >= CAST('2026-12-01T01:25:00Z' AS TIMESTAMPTZ)

@@ -28,12 +28,15 @@ fresh input, cache reads and cache writes are recorded separately. The report
 sums each once with output, which already includes reasoning. Copy-owned rows,
 zero-token rows, and Antigravity are outside this cohort.
 
-- `verified_token_coverage_pct` counts tokens from steps with a complete
-  Semon-recorded native list estimate backed by an observed pricing snapshot.
-  The report requires an unqualified native model label and a known cache
-  write split if the step wrote cache tokens. Explicit service tiers must be
-  standard, and explicit speed must be standard or fast.
-  `verified_native_list_usd` sums those recorded estimates.
+- `verified_token_coverage_pct` counts tokens from Claude Code steps with a
+  native, unqualified Claude response model, a complete recorded list estimate
+  and a rate for that exact model in its observed pricing snapshot. Cache
+  writes require a known split. Explicit service tiers must be standard. When
+  the snapshot has a fast rate for the model at execution, speed must be
+  recorded. `verified_native_list_usd` sums those recorded estimates. The
+  Codex model label comes from turn configuration. Plain model IDs can also
+  belong to gateway sessions, so Codex contributes measured tokens to the
+  denominator and needs additional response evidence for verified coverage.
 - `requested_route_standard_list_scenario_usd` values only the incremental
   steps that qualify for the scenario. A Codex `onsager/codex/<model>` route
   selects the exact OpenAI catalog ID. A Claude Code `group/auto-claude-<id>`
@@ -53,9 +56,9 @@ the context tier, even if that tier has yet to publish monetary rates. A
 missing required rate or an unknown nonzero cache-write split leaves the whole
 step unpriced.
 
-The step snapshot has no reliable API versus subscription billing mode or
-provider-reported USD. The report labels billing mode unknown and reported USD
-unavailable at this grain. Session charges and Antigravity personal OAuth
-usage are outside the USD calculations. Use the scenario as a list-price
-comparison for this pilot. Keep it out of gateway reconciliation, production
-cost rollups and verified coverage.
+API versus subscription billing mode, billing region and provider-reported
+USD are unavailable in this step snapshot. The report labels billing mode
+unknown and reported USD unavailable. Session charges and Antigravity
+personal OAuth usage are outside the USD calculations. Use the scenario as a
+list-price comparison for this pilot. Keep it out of gateway reconciliation,
+production cost rollups and verified coverage.
