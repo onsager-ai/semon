@@ -7,36 +7,42 @@ import unittest
 import requested_route_pilot as pilot
 
 
-def rate(kind, amount, *, start=100, end=None, threshold=None, fast=False, source="models_dev"):
+def rate(kind, amount, *, start=100, end=None, learned=None, threshold=None, fast=False,
+         source="models_dev"):
     return {
         "selector": {"kind": kind, "threshold": threshold, "fast": fast},
         "intervals": [{
             "amount": amount, "source": source, "valid_from": start, "valid_to": end,
-            "learned_at": start,
+            "learned_at": start if learned is None else learned,
         }],
     }
 
 
-def step(label, harness_key="codex", **overrides):
-    return {
+def step(label, harness_key="claude", **overrides):
+    data = {
         "harness_key": harness_key, "model_key": label, "execution_ms": 100,
-        "tokens": 180, "prompt_size_tokens": 150,
         "input_tokens": 100, "cache_read_tokens": 50, "output_tokens": 30,
         "cache_write_5m_tokens": 0, "cache_write_1h_tokens": 0, "web_search_requests": 0,
-        "split_unknown": False, "speed": None, "service_tier": None, **overrides,
+        "split_unknown": False, "speed": None, "service_tier": None,
+        "usd_est": None, "price_version": "1" * 64, **overrides,
     }
+    data["tokens"] = sum(data[counter] for counter in pilot.TOKEN_COUNTERS.values())
+    data["prompt_size_tokens"] = data["tokens"] - data["output_tokens"]
+    return data
 
 
 CODEX = "onsager/codex/gpt-6.2-sol"
-AUTO = "group/auto-claude-opus-5-5"
+OPUS = "claude-opus-5-5"
+AUTO = "group/auto-" + OPUS
 STANDARD = [rate("input", 2), rate("cache_read", 0.1), rate("output", 10)]
+HISTORY = {"openai": {"gpt-6.2-sol": STANDARD}, "anthropic": {OPUS: STANDARD}}
 
 
 def write_rate_history(path):
     # Preserve this exponent spelling to exercise the writer's serialized bytes.
     providers = '{"anthropic":{"example":{"price":{"input":1e-7},"provenance":{}}}}'
     published_providers = providers.replace('"provenance":{}', '"provenance":{},"v2_fetched_at":100')
-    history = json.dumps({"openai": {"gpt-6.2-sol": STANDARD}}, separators=(",", ":"))
+    history = json.dumps(HISTORY, separators=(",", ":"))
     fingerprint = hashlib.sha256(f"[6,{providers},{history}]".encode()).hexdigest()
     path.write_text(
         f'{{"version":2,"fetched_at":110,"fingerprint":"{fingerprint}",'
@@ -46,66 +52,122 @@ def write_rate_history(path):
 
 
 class RequestedRoutePilotTests(unittest.TestCase):
-    def test_exact_interval_speed_and_context_tier(self):
-        history = {"openai": {"gpt-6.2-sol": [
-            rate("input", 9, start=50, end=100), *STANDARD, rate("input", 80, fast=True),
-            rate("boundary", 150, threshold=150), rate("input", 4, threshold=150),
-            rate("cache_read", 0.2, threshold=150),
-        ]}}
-        self.assertAlmostEqual(pilot.estimate_step(step(CODEX), history), 0.000505)
-        self.assertIsNone(pilot.estimate_step(step(CODEX, prompt_size_tokens=151), history))
-        self.assertAlmostEqual(pilot.estimate_step(
-            step(CODEX, prompt_size_tokens=151, input_tokens=101, output_tokens=0), history
-        ), 0.000414)
-        self.assertIsNone(pilot.estimate_step(step(CODEX, execution_ms=99), history))
-        self.assertIsNone(pilot.estimate_step(step(CODEX, speed="fast"), history))
-        self.assertIsNone(pilot.estimate_step(step(CODEX, service_tier="priority"), history))
-        self.assertIsNone(pilot.estimate_step(step("onsager/codex/gpt-6.2-sol-20261130"), history))
+    def assert_value(self, measured, history, kind, amount):
+        result, usd = pilot.classify_step(measured, history)
+        self.assertEqual(result, kind)
+        self.assertAlmostEqual(usd, amount)
 
-    def test_auto_cache_writes_and_missing_categories(self):
-        history = {"anthropic": {"claude-opus-5-5": [
+    def test_one_selector_applies_interval_and_context_to_both_paths(self):
+        series = [
+            rate("input", 9, start=50, end=100), *STANDARD,
+            rate("boundary", 150, threshold=150), rate("input", 4, threshold=150),
+            rate("cache_read", 0.2, threshold=150), rate("output", 11, learned=101, threshold=150),
+        ]
+        history = {"openai": {"gpt-6.2-sol": series}, "anthropic": {OPUS: series}}
+        for label, kind in [(CODEX, "scenario"), (OPUS, "verified")]:
+            with self.subTest(label=label):
+                self.assert_value(step(label, usd_est=0.000505), history, kind, 0.000505)
+                self.assert_value(step(label, input_tokens=101, output_tokens=0, usd_est=0.000414),
+                                  history, kind, 0.000414)
+                self.assertEqual(pilot.classify_step(step(label, input_tokens=101), history),
+                                 ("observed_tier_missing_required_rate", None))
+                self.assertEqual(pilot.classify_step(step(label, execution_ms=99), history),
+                                 ("missing_observed_rate", None))
+                self.assertEqual(pilot.classify_step(step(label, service_tier="priority"), history),
+                                 ("unsupported_speed_or_service_tier", None))
+
+    def test_speed_evidence_and_boundary_only_fast_rates(self):
+        boundary_only = {"anthropic": {OPUS: [*STANDARD, rate("boundary", 100, threshold=100, fast=True)]}}
+        self.assertEqual(pilot.classify_step(step(OPUS, speed="fast"), boundary_only),
+                         ("observed_tier_missing_required_rate", None))
+        self.assertEqual(pilot.classify_step(step(OPUS), boundary_only), ("missing_speed_evidence", None))
+        self.assert_value(step(AUTO), boundary_only, "scenario", 0.000505)
+        fast_rates = [rate(kind, amount, fast=True) for kind, amount in
+                      [("input", 4), ("cache_read", 0.2), ("output", 20)]]
+        history = {"anthropic": {OPUS: [*STANDARD, *fast_rates]}}
+        self.assert_value(step(OPUS, speed="fast", usd_est=0.00101), history, "verified", 0.00101)
+        self.assertEqual(pilot.classify_step(step(AUTO, speed="fast"), history),
+                         ("speed_outside_standard_scenario", None))
+
+    def test_measured_cache_writes_and_exact_rate_sources(self):
+        history = {"anthropic": {OPUS: [
             *STANDARD, rate("cache_write5m", 4), rate("cache_write1h", 8, source="models_dev_v2"),
         ]}}
-        billed = step(AUTO, "claude", cache_write_5m_tokens=20, cache_write_1h_tokens=10,
-                      prompt_size_tokens=180)
-        self.assertAlmostEqual(pilot.estimate_step(billed, history), 0.000665)
-        self.assertIsNone(pilot.estimate_step(dict(billed, split_unknown=True), history))
-        self.assertIsNone(pilot.estimate_step(dict(billed, web_search_requests=1), history))
-        self.assertAlmostEqual(pilot.estimate_step(step(AUTO, "claude", split_unknown=True), history),
-                               0.000505)
-        history["anthropic"]["claude-opus-5-5"][-1]["intervals"][0]["source"] = "bundled"
-        self.assertIsNone(pilot.estimate_step(billed, history))
+        billed = step(AUTO, cache_write_5m_tokens=20, cache_write_1h_tokens=10)
+        self.assert_value(billed, history, "scenario", 0.000665)
+        self.assertEqual(pilot.classify_step(dict(billed, split_unknown=True), history),
+                         ("unknown_cache_write_ttl", None))
+        self.assertEqual(pilot.classify_step(dict(billed, web_search_requests=1), history),
+                         ("missing_observed_rate", None))
+        history["anthropic"][OPUS][-1]["intervals"][0]["source"] = "bundled"
+        self.assertEqual(pilot.classify_step(billed, history), ("invalid_observed_rate", None))
 
-    def test_cross_harness_routes_require_compatible_counters(self):
-        history = {"openai": {"gpt-6.2-sol": STANDARD}, "anthropic": {"claude-opus-5-5": STANDARD}}
-        self.assertAlmostEqual(pilot.estimate_step(step(CODEX, "claude", split_unknown=True), history),
-                               0.000505)
-        self.assertIsNone(pilot.estimate_step(step(CODEX, "claude", cache_write_5m_tokens=1), history))
-        self.assertIsNone(pilot.estimate_step(step(AUTO, "codex"), history))
-        cached = step(AUTO, "codex", input_tokens=0, prompt_size_tokens=50, tokens=80)
-        self.assertAlmostEqual(pilot.estimate_step(cached, history), 0.000305)
+    def test_namespace_and_projection_missing_independent_cache_writes(self):
+        self.assert_value(step(CODEX, split_unknown=True), HISTORY, "scenario", 0.000505)
+        self.assert_value(step(AUTO), HISTORY, "scenario", 0.000505)
+        self.assertEqual(pilot.classify_step(step(CODEX, cache_write_5m_tokens=1), HISTORY),
+                         ("incompatible_cache_write_ttl", None))
+        for route in (CODEX, AUTO):
+            # Zero uncached input and zero projected TTL buckets do not make an
+            # independently counted Codex cache write observable.
+            projected = step(route, "codex", input_tokens=0)
+            self.assertEqual(pilot.classify_step(projected, HISTORY),
+                             ("codex_cache_write_counter_unavailable", None))
+        self.assertEqual(pilot.classify_step(step("gpt-6.2-sol", "codex", usd_est=0.000505), HISTORY),
+                         ("missing_response_model_evidence", None))
+        self.assertEqual(pilot.classify_step(step("onsager/auto/gemini-4-neon"), HISTORY),
+                         ("model_or_route_outside_pilot", None))
+        self.assertEqual(pilot.classify_step(step("codex/gpt-6.2-sol"), HISTORY),
+                         ("unsupported_route_namespace", None))
+        self.assertEqual(pilot.classify_step(step(CODEX + "-20261130"), HISTORY),
+                         ("missing_exact_catalog_model", None))
 
-    def test_incremental_coverage_and_empty_denominator(self):
-        summary = {"eligible_steps": 3, "eligible_tokens": 500, "verified_tokens": 200,
-                   "verified_native_list_usd": 0.001}
-        rows = [["summary", json.dumps(summary)], ["candidate", json.dumps(step(CODEX))],
-                ["candidate", json.dumps(step(AUTO, "claude"))]]
+    def test_verified_requires_a_matching_recorded_list_amount(self):
+        self.assert_value(step(OPUS, usd_est=0.000505), HISTORY, "verified", 0.000505)
+        self.assertEqual(pilot.classify_step(step(OPUS, usd_est=0.0004), HISTORY),
+                         ("recorded_native_estimate_mismatch", None))
+        self.assertEqual(pilot.classify_step(step(OPUS, usd_est=0.000505, price_version="custody-v5:x"), HISTORY),
+                         ("missing_recorded_native_estimate", None))
+
+    def test_reconciled_gate_and_empty_denominators(self):
+        rows = [[json.dumps(measured)] for measured in [
+            step(OPUS, usd_est=0.000505),
+            step(CODEX),
+            step(CODEX, "codex"),
+            step("gpt-6.2-sol", "codex"),
+            step("codex/gpt-6.2-sol"),
+        ]]
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "recorded.json"
             fingerprint = write_rate_history(path)
             report = pilot.summarize({"rows": rows, "snapshot": "1"}, path)
-            self.assertEqual(report["verified_token_coverage_pct"], 40)
-            self.assertEqual(report["verified_or_scenario_token_coverage_pct"], 76)
+            self.assertEqual(report["eligible_tokens"], 900)
+            self.assertEqual(report["supported_tokens"], 540)
+            self.assertEqual(report["unsupported_token_share_pct"], 40)
+            self.assertEqual(report["supported_unpriced_tokens"], 180)
+            self.assertAlmostEqual(report["verified_token_coverage_pct"], 100 / 3)
+            self.assertFalse(report["verified_90_pct_gate_met"])
+            self.assertEqual(report["raw_verified_token_coverage_pct"], 20)
+            self.assertAlmostEqual(report["verified_or_scenario_token_coverage_pct"], 200 / 3)
+            self.assertEqual(report["raw_verified_or_scenario_token_coverage_pct"], 40)
             self.assertEqual(report["incremental_scenario_steps"], 1)
             self.assertAlmostEqual(report["requested_route_standard_list_scenario_usd"], 0.000505)
-            self.assertEqual(report["scenario_rate_history_fingerprint"], fingerprint)
-            self.assertEqual(report["verified_native_list_usd"], 0.001)
+            self.assertEqual(report["rate_history_fingerprint"], fingerprint)
+            self.assertEqual(report["verified_native_list_usd"], 0.000505)
             self.assertIsNone(report["reported_usd"])
+            self.assertEqual(sum(reason["tokens"] for reason in report["unvalued_tokens_by_cause"].values()),
+                             report["eligible_tokens"] - report["verified_or_scenario_tokens"])
+            met = pilot.summarize({"rows": rows[:1] + rows[2:3], "snapshot": "1"}, path)
+            self.assertTrue(met["verified_90_pct_gate_met"])
+            self.assertEqual(met["raw_verified_token_coverage_pct"], 50)
+            unsupported_only = pilot.summarize({"rows": rows[2:3], "snapshot": "1"}, path)
+            self.assertIsNone(unsupported_only["verified_90_pct_gate_met"])
+            self.assertEqual(unsupported_only["raw_verified_token_coverage_pct"], 0)
 
-        empty = {"eligible_steps": 0, "eligible_tokens": 0, "verified_tokens": 0}
-        report = pilot.summarize({"rows": [["summary", json.dumps(empty)]], "snapshot": "2"}, path)
+        report = pilot.summarize({"rows": [], "snapshot": "2"}, path)
         self.assertIsNone(report["verified_token_coverage_pct"])
         self.assertIsNone(report["verified_or_scenario_token_coverage_pct"])
+        self.assertIsNone(report["raw_verified_token_coverage_pct"])
         self.assertIsNone(report["requested_route_standard_list_scenario_usd"])
 
     def test_fingerprint_rejects_rate_edits_with_the_old_seal(self):

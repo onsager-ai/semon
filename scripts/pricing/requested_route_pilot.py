@@ -2,6 +2,7 @@
 """Evaluate a standard-list requested-model scenario over published ASI metadata."""
 
 import argparse
+from collections import Counter
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -30,6 +31,14 @@ TOKEN_COUNTERS = {
     "cache_read": "cache_read_tokens",
     "cache_write5m": "cache_write_5m_tokens",
     "cache_write1h": "cache_write_1h_tokens",
+}
+UNSUPPORTED_CAUSES = {
+    "codex_cache_write_counter_unavailable",
+    "incompatible_cache_write_ttl",
+    "unknown_cache_write_ttl",
+    "unsupported_route_namespace",
+    "unsupported_speed_or_service_tier",
+    "observed_tier_missing_required_rate",
 }
 
 
@@ -86,110 +95,149 @@ def read_history(path):
     return {"history": history, "fingerprint": fingerprint}
 
 
-def standard_rates(series, execution_ms, prompt_tokens):
+def list_value(step, series, *, scenario):
+    """Select one observed rate per used category and value a whole step."""
+    speed = step["speed"]
+    if speed not in (None, "standard", "fast") or step["service_tier"] not in (None, "standard"):
+        return "unsupported_speed_or_service_tier", None
+
+    execution_ms = step["execution_ms"]
     values = {}
-    thresholds = set()
+    thresholds = {False: set(), True: set()}
     for entry in series:
         selector = entry["selector"]
-        if selector["fast"]:
-            continue
+        fast = selector["fast"]
         kind, threshold = selector["kind"], selector["threshold"]
         for interval in entry["intervals"]:
             end = interval["valid_to"]
-            if not (interval["valid_from"] <= execution_ms and (end is None or execution_ms < end)):
+            if not (interval["valid_from"] <= execution_ms and interval["learned_at"] <= execution_ms
+                    and (end is None or execution_ms < end)):
                 continue
-            if (interval["source"] not in ("models_dev", "models_dev_v2")
-                    or interval["learned_at"] > execution_ms):
-                return None
+            key = fast, threshold, kind
             rate = interval["amount"]
-            if (kind, threshold) in values or not math.isfinite(rate) or rate < 0:
-                return None
-            values[kind, threshold] = rate
+            if (interval["source"] not in ("models_dev", "models_dev_v2") or key in values
+                    or not math.isfinite(rate) or rate < 0):
+                return "invalid_observed_rate", None
+            values[key] = rate
             if threshold is not None:
-                thresholds.add(threshold)
-    if len(thresholds) > 1:
-        return None
-    threshold = next(iter(thresholds), None)
-    chosen = threshold if threshold is not None and prompt_tokens > threshold else None
-    rates = {kind: values.get((kind, chosen)) for kind in TOKEN_COUNTERS}
-    rates["web_search"] = values.get(("web_search", None))
-    return rates
+                thresholds[fast].add(threshold)
+    if not scenario and speed is None and any(fast for fast, _, _ in values):
+        return "missing_speed_evidence", None
 
-
-def estimate_step(step, history):
-    label = step["model_key"]
-    if label.startswith("onsager/codex/"):
-        provider, model = "openai", label.removeprefix("onsager/codex/")
-    elif label.startswith("group/auto-claude-"):
-        provider, model = "anthropic", label.removeprefix("group/auto-")
-    else:
-        return None
-    if "/" in model or step["speed"] not in (None, "standard") or step["service_tier"] not in (
-        None, "standard"
-    ):
-        return None
-    cache_writes = step["cache_write_5m_tokens"] + step["cache_write_1h_tokens"]
-    if cache_writes and (step["split_unknown"] or provider == "openai"):
-        return None
-    # The Codex step projection does not retain write TTLs. Only its measured
-    # cache reads and output can be carried to Anthropic without a TTL split.
-    if step["harness_key"] == "codex" and provider == "anthropic" and (
-        step["input_tokens"] or cache_writes
-    ):
-        return None
-    series = history.get(provider, {}).get(model, [])
-    rates = standard_rates(series, step["execution_ms"], step["prompt_size_tokens"])
-    if rates is None:
-        return None
+    fast = speed == "fast"
+    possible_thresholds = thresholds[fast] or thresholds[False]
+    if len(possible_thresholds) > 1:
+        return "invalid_observed_rate", None
+    boundary = next(iter(possible_thresholds), None)
+    tier = boundary if boundary is not None and step["prompt_size_tokens"] > boundary else None
     terms = []
     for kind, counter in TOKEN_COUNTERS.items():
         if step[counter]:
-            rate = rates[kind]
+            rate = values.get((fast, tier, kind))
             if rate is None:
-                return None
+                if tier is not None or (fast and thresholds[True]):
+                    return "observed_tier_missing_required_rate", None
+                return "missing_observed_rate", None
             terms.append(step[counter] * rate / 1_000_000)
     if step["web_search_requests"]:
-        rate = rates["web_search"]
+        rate = values.get((False, None, "web_search"))
         if rate is None:
-            return None
+            return "missing_observed_rate", None
         terms.append(step["web_search_requests"] * rate / 1_000)
-    return math.fsum(terms)
+    if scenario and fast:
+        return "speed_outside_standard_scenario", None
+    return None, math.fsum(terms)
+
+
+def classify_step(step, history):
+    label = step["model_key"]
+    if label.startswith("onsager/codex/"):
+        provider, model = "openai", label.removeprefix("onsager/codex/")
+        scenario = True
+    elif label.startswith("group/auto-claude-"):
+        provider, model = "anthropic", label.removeprefix("group/auto-")
+        scenario = True
+    elif step["harness_key"] == "claude" and label.startswith("claude-") and "/" not in label:
+        provider, model = "anthropic", label
+        scenario = False
+    elif step["harness_key"] == "claude" and label.startswith("codex/"):
+        return "unsupported_route_namespace", None
+    elif step["harness_key"] == "codex" and "/" not in label:
+        return "missing_response_model_evidence", None
+    else:
+        return "model_or_route_outside_pilot", None
+
+    series = history.get(provider, {}).get(model)
+    if not model or "/" in model or not series:
+        return "missing_exact_catalog_model", None
+    # Codex's published step has no independent cache-write counter. A zero in
+    # the two Anthropic TTL columns does not establish zero native writes.
+    # The normalized rate history does not preserve OpenAI's write TTL prices,
+    # so an absent write selector does not establish that a model charges none.
+    if step["harness_key"] == "codex":
+        return "codex_cache_write_counter_unavailable", None
+    cache_writes = step["cache_write_5m_tokens"] + step["cache_write_1h_tokens"]
+    if cache_writes and provider == "openai":
+        return "incompatible_cache_write_ttl", None
+    if cache_writes and step["split_unknown"]:
+        return "unknown_cache_write_ttl", None
+    reason, amount = list_value(step, series, scenario=scenario)
+    if reason:
+        return reason, None
+    if scenario:
+        return "scenario", amount
+    recorded = step["usd_est"]
+    if recorded is None or re.fullmatch(r"[0-9a-f]{64}", step["price_version"]) is None:
+        return "missing_recorded_native_estimate", None
+    if not math.isclose(recorded, amount, rel_tol=1e-12, abs_tol=1e-12):
+        return "recorded_native_estimate_mismatch", None
+    return "verified", recorded
 
 
 def summarize(response, rate_path):
-    summary = None
-    candidates = []
-    for kind, payload in response["rows"]:
-        if kind == "summary":
-            summary = json.loads(payload)
-        elif kind == "candidate":
-            candidates.append(json.loads(payload))
-    if summary is None:
-        raise ValueError("ASI result did not include the cohort summary")
-    incremental = []
-    rate_cache = None
-    if candidates:
-        rate_cache = read_history(rate_path)
-        for candidate in candidates:
-            amount = estimate_step(candidate, rate_cache["history"])
-            if amount is not None:
-                incremental.append((candidate["tokens"], amount))
-    total = summary["eligible_tokens"]
-    scenario_tokens = sum(tokens for tokens, _ in incremental)
-    union_tokens = summary["verified_tokens"] + scenario_tokens
+    rows = response["rows"]
+    rate_cache = read_history(rate_path) if rows else None
+    amounts = {"verified": [], "scenario": []}
+    tokens = Counter()
+    counts = Counter()
+    for (payload,) in rows:
+        step = json.loads(payload)
+        category, amount = classify_step(step, rate_cache["history"])
+        tokens[category] += step["tokens"]
+        counts[category] += 1
+        if amount is not None:
+            amounts[category].append(amount)
+
+    total = sum(tokens.values())
+    unsupported = sum(tokens[cause] for cause in UNSUPPORTED_CAUSES)
+    supported = total - unsupported
+    verified = tokens["verified"]
+    union = verified + tokens["scenario"]
+    residual = {
+        cause: {"tokens": tokens[cause], "steps": counts[cause], "supported": cause not in UNSUPPORTED_CAUSES}
+        for cause in sorted(counts) if cause not in amounts
+    }
     return {
         "asi_snapshot": response["snapshot"],
-        **summary,
-        "verified_token_coverage_pct": 100 * summary["verified_tokens"] / total if total else None,
-        "requested_route_standard_list_scenario_usd": (
-            math.fsum(amount for _, amount in incremental) if incremental else None
-        ),
-        "requested_route_scenario_candidate_steps": len(candidates),
-        "incremental_scenario_steps": len(incremental),
-        "incremental_scenario_tokens": scenario_tokens,
-        "verified_or_scenario_tokens": union_tokens,
-        "verified_or_scenario_token_coverage_pct": 100 * union_tokens / total if total else None,
-        "scenario_rate_history_fingerprint": rate_cache["fingerprint"] if rate_cache else None,
+        "eligible_steps": len(rows),
+        "eligible_tokens": total,
+        "supported_tokens": supported,
+        "unsupported_tokens": unsupported,
+        "unsupported_token_share_pct": 100 * unsupported / total if total else None,
+        "supported_unpriced_tokens": supported - union,
+        "verified_tokens": verified,
+        "verified_native_list_usd": math.fsum(amounts["verified"]) if amounts["verified"] else None,
+        "verified_token_coverage_pct": 100 * verified / supported if supported else None,
+        "verified_90_pct_gate_met": verified * 10 >= supported * 9 if supported else None,
+        "raw_verified_token_coverage_pct": 100 * verified / total if total else None,
+        "requested_route_standard_list_scenario_usd": math.fsum(amounts["scenario"]) if amounts["scenario"] else None,
+        "incremental_scenario_steps": counts["scenario"],
+        "incremental_scenario_tokens": tokens["scenario"],
+        "verified_or_scenario_tokens": union,
+        "verified_or_scenario_token_coverage_pct": 100 * union / supported if supported else None,
+        "raw_verified_or_scenario_token_coverage_pct": 100 * union / total if total else None,
+        "unvalued_tokens_by_cause": residual,
+        "rate_history_fingerprint": rate_cache["fingerprint"] if rate_cache else None,
         "billing_mode": "unknown_at_step_grain",
         "reported_usd": None,
     }

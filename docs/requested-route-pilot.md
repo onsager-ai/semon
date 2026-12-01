@@ -17,56 +17,61 @@ Run on hp-code-2 for the hp-code-2 pilot. The command defaults to the local
 `$XDG_STATE_HOME/semon/models-dev-rate-history.json` (or the standard
 `~/.local/state` location). For another origin-local cache, pass `--cache` and
 the matching writer-produced `--rates` path. Use `--since` and `--until` with
-ISO 8601 UTC timestamps to narrow the report. If the bounded ASI reader
-times out or truncates its result, shorten the window and rerun. Keep each
-result with its timestamps, ASI snapshot ID and scenario rate fingerprint.
+ISO 8601 UTC timestamps to narrow the report. If the bounded query times out
+or truncates the measured rows, shorten the window. Keep each result with its
+timestamps, ASI snapshot ID and rate-history fingerprint.
 
-Both coverage percentages use the same denominator. It includes positive
-measured tokens from the live, exclusively owned Codex and Claude Code steps
-in the window. Codex input is already net of cache reads in ASI. Claude Code
-fresh input, cache reads and cache writes are recorded separately. The report
-sums each once with output, which already includes reasoning. Copy-owned rows,
-zero-token rows, and Antigravity are outside this cohort.
+The cohort includes positive measured tokens from live, exclusively owned Codex
+and Claude Code steps. ASI Codex input is already net of cache reads. Claude
+Code captures fresh input, cache reads and cache writes separately. Output
+already includes reasoning. Each counter contributes once. Copied usage,
+zero-token steps, and Antigravity are outside this cohort.
 
-- `verified_token_coverage_pct` counts tokens from Claude Code steps with a
-  native, unqualified Claude response model, a complete recorded list estimate
-  and a matching observed rate for every used category at execution. The
-  rates must match the step's exact model, speed, service tier and context
-  tier, and reproduce the recorded amount. Cache writes require a known
-  split. When a fast rate applies to the model and service tier at execution,
-  speed must be recorded. `verified_native_list_usd` sums those estimates. The
-  Codex model label comes from turn configuration. Plain model IDs can also
-  belong to gateway sessions, so Codex contributes measured tokens to the
-  denominator and needs additional response evidence for verified coverage.
-- `requested_route_standard_list_scenario_usd` values only the incremental
-  steps that qualify for the scenario. The `onsager/codex/<model>` route
-  selects the exact OpenAI catalog ID. The `group/auto-claude-<id>`
-  route gives the exact Anthropic catalog ID after removing `group/auto-`, for
-  example `claude-opus-5-5` or `claude-sonnet-5-5`. These labels identify the
-  requested model. The executed model and gateway response remain unverified.
-- `verified_or_scenario_token_coverage_pct` adds the scenario-only tokens to
-  the verified numerator. Unknown, unpriced and incomplete rows keep their
-  measured tokens in the denominator. A zero denominator yields `null` for
-  both percentages. A scenario with no fully valued steps yields `null` USD.
+## Valuation and coverage
 
-The scenario assumes standard list rates when the source omits speed or
-service tier. Explicitly incompatible speed or tier leaves the step unpriced.
-Each used billing category needs an observed models.dev interval effective
-and already learned at execution time. The observed prompt threshold selects
-the context tier, even if that tier has yet to publish monetary rates. A
-missing required rate or an unknown nonzero cache-write split leaves the whole
-step unpriced.
+The verified list value requires an unqualified Claude Code response model and a
+recorded native list estimate. One rate selector checks the exact model, provider,
+speed, and applicable context tier against the sealed rate history and reproduces
+the recorded USD. Explicit service tiers must be standard. A model with an active
+fast selector requires recorded speed for verification. The current Codex
+publication carries turn configuration, which leaves the served model unknown
+even for plain GPT labels.
 
-Either harness can contribute to either route family when the published
-counters support the target prices. The OpenAI scenario excludes Claude Code
-steps with separate cache writes. The Codex projection omits cache-write TTLs,
-so a Codex step can contribute to the Anthropic scenario only when its measured
-uncached input is zero. These exclusions leave measured tokens in the shared
-coverage denominator.
+The requested-route estimate maps `onsager/codex/<model>` to the exact OpenAI
+catalog ID and `group/auto-claude-<id>` to the exact Anthropic ID after removing
+`group/auto-`. Either harness can publish either label. It identifies a
+configured request, and the executed backend can differ. The scenario uses
+standard list rates, including when speed and service tier are absent. A known
+fast step stays outside that scenario. Both calculations require observed rates
+that were already learned at execution, including the rates for every nonzero
+billing category. An observed context boundary still selects the relevant tier
+if it has published no monetary rates.
 
-API versus subscription billing mode, billing region and provider-reported
-USD are unavailable in this step snapshot. The report labels billing mode
-unknown and reported USD unavailable. Session charges and Antigravity
-personal OAuth usage are outside the USD calculations. Use the scenario as a
-list-price comparison for this pilot. Keep it out of gateway reconciliation,
-production cost rollups and verified coverage.
+- `verified_token_coverage_pct` uses supported tokens as its denominator.
+  `verified_90_pct_gate_met` compares verified coverage to 90% before rounding.
+  It is unavailable when there are no supported tokens.
+- `verified_or_scenario_token_coverage_pct` adds only incremental scenario
+  tokens to the verified numerator. The gate uses the verified numerator.
+- The two `raw_*_coverage_pct` fields use all measured tokens. The report also
+  shows the count and share of unsupported tokens.
+- `unvalued_tokens_by_cause` partitions the tokens outside the verified or
+  scenario union. Each row assigns all its measured tokens to one reason.
+  Model or route eligibility comes first, then cache-counter compatibility,
+  then rates and recorded USD. Unsupported rows include known routes with no
+  independent Codex cache-write counter, incompatible or unknown write TTLs,
+  Claude Code labels starting with `codex/`, unsupported speed or
+  service tier, and an observed tier with missing required rates. The Codex
+  projection fills the Anthropic TTL columns with zeros even if the source
+  counted independent cache writes. OpenAI's write TTL prices are outside
+  the normalized rate history.
+- Missing response-model proof, exact catalog matches, ordinary dated rates,
+  and native USD evidence remain in the supported denominator. Rows whose
+  recorded value disagrees with the sealed history also stay there. The
+  `supported_unpriced_tokens` count is the supported remainder after the
+  verified and scenario union.
+
+An empty cohort yields `null` for coverage percentages and USD. API versus
+subscription billing mode, billing region and provider-reported USD are
+unavailable in this step snapshot. The two USD fields are list values. The
+scenario stays outside gateway reconciliation, production cost rollups and
+verified coverage.

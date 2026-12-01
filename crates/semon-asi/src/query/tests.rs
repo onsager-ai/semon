@@ -179,70 +179,32 @@ fn accepted_forms_and_configuration_lock() {
 }
 
 #[test]
-fn requested_route_pilot_reads_only_incremental_post_cutover_usage() {
+fn requested_route_pilot_reads_measured_post_cutover_rows() {
     let (_dir, _store, _scratch, db, manifest) = fixture();
     db.execute_batch(
         "CREATE OR REPLACE VIEW dim_session AS SELECT * FROM (VALUES
              ('cx', 'codex'), ('cl', 'claude'), ('ag', 'antigravity')
          ) v(session_uid, harness_key);
-         CREATE OR REPLACE VIEW dim_price AS
-         SELECT 'observed' AS price_version, 'anthropic' AS provider, model, speed, service_tier,
-                rate_kind, threshold_tokens, CASE WHEN threshold_tokens IS NOT NULL THEN 'long_context' END AS tier,
-                'mtok' AS unit, CAST(usd_per_unit AS DOUBLE) AS usd_per_unit,
-                '2026-11-30T00:00:00Z'::TIMESTAMPTZ AS valid_from,
-                CAST(CASE WHEN model = 'claude-learned-late' THEN '2026-12-01T01:25:01Z'
-                     ELSE '2026-11-30T00:00:00Z' END AS TIMESTAMPTZ) AS learned_at,
-                CAST(CASE WHEN model = 'claude-expired' THEN '2026-12-01T01:25:00Z' END AS TIMESTAMPTZ) AS valid_to
-         FROM (VALUES
-             ('claude-opus-5-5', NULL, NULL, NULL, 2, 10, 0.1),
-             ('claude-opus-5-5', 'fast', NULL, NULL, 4, 20, 0.2),
-             ('claude-sonnet-5-5', NULL, 'standard', NULL, 2, 10, 0.1),
-             ('claude-priority-only', NULL, 'priority', NULL, 2, 10, 0.1),
-             ('claude-missing-output', NULL, NULL, NULL, 2, NULL, 0.1),
-             ('claude-learned-late', NULL, NULL, NULL, 2, 10, 0.1),
-             ('claude-expired', NULL, NULL, NULL, 2, 10, 0.1),
-             ('claude-long-context', NULL, NULL, NULL, 2, 10, 0.1),
-             ('claude-long-context', NULL, NULL, 100, 4, 20, 0.2),
-             ('gpt-6.2-sol', NULL, NULL, NULL, 2, 10, 0.1)
-         ) v(model, speed, service_tier, threshold_tokens, fresh_price, output_price, cache_price)
-         CROSS JOIN LATERAL (VALUES
-             ('input', fresh_price), ('output', output_price), ('cache_read', cache_price)
-         ) r(rate_kind, usd_per_unit) WHERE usd_per_unit IS NOT NULL;
          CREATE OR REPLACE VIEW fact_step AS
-         SELECT session_uid, CAST(row_number() OVER () AS VARCHAR) AS step_uid,
-                model_key, CAST(ts AS TIMESTAMPTZ) AS ts, usage_owner,
-                CAST(usd_est AS DOUBLE) AS usd_est,
-                CASE WHEN usd_est IS NULL THEN 'unpriced' ELSE 'priced' END AS price_status,
-                'observed' AS price_version, input_tokens, 5 AS cache_read_tokens,
-                cache_write_5m_tokens, 0 AS cache_write_1h_tokens, 4 AS output_tokens,
-                input_tokens + 5 + cache_write_5m_tokens AS prompt_size_tokens, 0 AS web_search_requests,
-                split_unknown, speed, service_tier
+         SELECT session_uid, model_key, CAST(ts AS TIMESTAMPTZ) AS ts, usage_owner,
+                input_tokens, cache_read_tokens, cache_write_5m_tokens,
+                0 AS cache_write_1h_tokens, output_tokens, 0 AS web_search_requests,
+                input_tokens + cache_read_tokens + cache_write_5m_tokens AS prompt_size_tokens,
+                false AS split_unknown, CAST(NULL AS VARCHAR) AS speed,
+                CAST(NULL AS VARCHAR) AS service_tier, CAST(usd_est AS DOUBLE) AS usd_est,
+                'test-price-version' AS price_version
          FROM (VALUES
-             ('cx', 'gpt-6.2-sol', '2026-12-01T01:25:00Z', 'exclusive', 0.0000465, 3, 0, false, NULL, NULL),
-             ('cl', 'claude-opus-5-5', '2026-12-01T01:25:00Z', 'exclusive', 0.0000465, 3, 5, true, NULL, NULL),
-             ('cl', 'claude-opus-5-5', '2026-12-01T01:25:00Z', 'exclusive', 0.000093, 3, 0, false, 'fast', NULL),
-             ('cl', 'claude-opus-5-5', '2026-12-01T01:25:00Z', 'exclusive', 0.0000465, 3, 0, false, NULL, 'priority'),
-             ('cl', 'claude-opus-5-5', '2026-12-01T01:25:00Z', 'exclusive', 0.0000465, 3, 0, false, NULL, NULL),
-             ('cl', 'claude-sonnet-5-5', '2026-12-01T01:25:00Z', 'exclusive', 0.0000465, 3, 0, false, NULL, 'standard'),
-             ('cl', 'claude-priority-only', '2026-12-01T01:25:00Z', 'exclusive', 0.0000465, 3, 0, false, NULL, 'standard'),
-             ('cl', 'claude-missing-output', '2026-12-01T01:25:00Z', 'exclusive', 0.0000065, 3, 0, false, NULL, NULL),
-             ('cl', 'claude-learned-late', '2026-12-01T01:25:00Z', 'exclusive', 0.0000465, 3, 0, false, NULL, NULL),
-             ('cl', 'claude-expired', '2026-12-01T01:25:00Z', 'exclusive', 0.0000465, 3, 0, false, NULL, NULL),
-             ('cl', 'claude-long-context', '2026-12-01T01:25:00Z', 'exclusive', 0.000465, 96, 0, false, NULL, NULL),
-             ('cl', 'claude-long-context', '2026-12-01T01:25:00Z', 'exclusive', 0.0002325, 96, 0, false, NULL, NULL),
-             ('cl', 'claude-long-context', '2026-12-01T01:25:00Z', 'exclusive', 0.0002305, 95, 0, false, NULL, NULL),
-             ('cl', 'claude-sonnet-5-5-alias', '2026-12-01T01:25:00Z', 'exclusive', 0.0000465, 3, 0, false, NULL, 'standard'),
-             ('cl', 'gpt-6.2-sol', '2026-12-01T01:25:00Z', 'exclusive', 0.0000465, 3, 0, false, NULL, NULL),
-             ('cx', 'onsager/codex/gpt-6.2-sol', '2026-12-01T01:25:00Z', 'exclusive', NULL, 3, 0, false, NULL, NULL),
-             ('cl', 'onsager/codex/gpt-6.2-sol', '2026-12-01T01:25:00Z', 'exclusive', NULL, 3, 0, true, NULL, NULL),
-             ('cl', 'group/auto-claude-opus-5-5', '2026-12-01T01:25:00Z', 'exclusive', NULL, 3, 2, false, NULL, NULL),
-             ('cx', 'group/auto-claude-opus-5-5', '2026-12-01T01:25:00Z', 'exclusive', NULL, 0, 0, false, NULL, NULL),
-             ('cx', 'onsager/codex/gpt-6.2-sol', '2026-12-01T01:24:59Z', 'exclusive', NULL, 3, 0, false, NULL, NULL),
-             ('cx', 'onsager/codex/gpt-6.2-sol', '2026-12-01T01:26:00Z', 'exclusive', NULL, 3, 0, false, NULL, NULL),
-             ('cx', 'onsager/codex/gpt-6.2-sol', '2026-12-01T01:25:00Z', 'copied', NULL, 3, 0, false, NULL, NULL),
-             ('ag', 'onsager/codex/gpt-6.2-sol', '2026-12-01T01:25:00Z', 'exclusive', NULL, 3, 0, false, NULL, NULL)
-         ) v(session_uid, model_key, ts, usage_owner, usd_est, input_tokens, cache_write_5m_tokens,
-             split_unknown, speed, service_tier)",
+             ('cx', 'gpt-6.2-sol', '2026-12-01T01:25:00Z', 'exclusive', 50, 100, 0, 30, 0.001),
+             ('cl', 'onsager/codex/gpt-6.2-sol', '2026-12-01T01:25:00Z', 'exclusive', 3, 5, 0, 4, NULL),
+             ('cx', 'group/auto-claude-opus-5-5', '2026-12-01T01:25:00Z', 'exclusive', 0, 7, 0, 5, NULL),
+             ('cl', 'group/auto-claude-opus-5-5', '2026-12-01T01:25:00Z', 'exclusive', 3, 5, 2, 4, NULL),
+             ('cx', 'onsager/codex/gpt-6.2-sol', '2026-12-01T01:24:59Z', 'exclusive', 3, 5, 0, 4, NULL),
+             ('cx', 'onsager/codex/gpt-6.2-sol', '2026-12-01T01:26:00Z', 'exclusive', 3, 5, 0, 4, NULL),
+             ('cx', 'onsager/codex/gpt-6.2-sol', '2026-12-01T01:25:00Z', 'copied', 3, 5, 0, 4, NULL),
+             ('cx', 'onsager/codex/gpt-6.2-sol', '2026-12-01T01:25:00Z', 'exclusive', 0, 0, 0, 0, NULL),
+             ('ag', 'onsager/codex/gpt-6.2-sol', '2026-12-01T01:25:00Z', 'exclusive', 3, 5, 0, 4, NULL)
+         ) v(session_uid, model_key, ts, usage_owner, input_tokens, cache_read_tokens, cache_write_5m_tokens,
+             output_tokens, usd_est)",
     )
     .unwrap();
     let mut request = Request::new(include_str!(
@@ -250,31 +212,23 @@ fn requested_route_pilot_reads_only_incremental_post_cutover_usage() {
     ));
     request.params = vec![json!("2026-12-01T01:24:00Z"), json!("2026-12-01T01:26:00Z")];
     let result = engine::execute_snapshot(&db, &manifest, &request, Instant::now()).unwrap();
-    let mut routes = Vec::new();
+    let mut measured = Vec::new();
     for row in result.rows {
-        let data: serde_json::Value = serde_json::from_str(row[1].as_str().unwrap()).unwrap();
-        if row[0] == "summary" {
-            assert_eq!(data["eligible_steps"], json!(19));
-            assert_eq!(data["eligible_tokens"], json!(510));
-            assert_eq!(data["verified_tokens"], json!(233));
-            assert!((data["verified_native_list_usd"].as_f64().unwrap() - 0.000835).abs() < 1e-12);
-        } else {
-            assert_eq!(row[0], "candidate");
-            routes.push(format!(
-                "{}:{}",
-                data["harness_key"].as_str().unwrap(),
-                data["model_key"].as_str().unwrap()
-            ));
-        }
+        let data: serde_json::Value = serde_json::from_str(row[0].as_str().unwrap()).unwrap();
+        measured.push((
+            data["harness_key"].as_str().unwrap().to_owned(),
+            data["model_key"].as_str().unwrap().to_owned(),
+            data["tokens"].as_u64().unwrap(),
+        ));
     }
-    routes.sort();
+    measured.sort();
     assert_eq!(
-        routes,
+        measured,
         [
-            "claude:group/auto-claude-opus-5-5",
-            "claude:onsager/codex/gpt-6.2-sol",
-            "codex:group/auto-claude-opus-5-5",
-            "codex:onsager/codex/gpt-6.2-sol",
+            ("claude".into(), "group/auto-claude-opus-5-5".into(), 14),
+            ("claude".into(), "onsager/codex/gpt-6.2-sol".into(), 12),
+            ("codex".into(), "gpt-6.2-sol".into(), 180),
+            ("codex".into(), "group/auto-claude-opus-5-5".into(), 12),
         ]
     );
 }
