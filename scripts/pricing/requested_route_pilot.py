@@ -128,7 +128,14 @@ def estimate_step(step, history):
         None, "standard"
     ):
         return None
-    if step["split_unknown"] and (step["cache_write_5m_tokens"] or step["cache_write_1h_tokens"]):
+    cache_writes = step["cache_write_5m_tokens"] + step["cache_write_1h_tokens"]
+    if cache_writes and (step["split_unknown"] or provider == "openai"):
+        return None
+    # The Codex step projection does not retain write TTLs. Only its measured
+    # cache reads and output can be carried to Anthropic without a TTL split.
+    if step["harness_key"] == "codex" and provider == "anthropic" and (
+        step["input_tokens"] or cache_writes
+    ):
         return None
     series = history.get(provider, {}).get(model, [])
     rates = standard_rates(series, step["execution_ms"], step["prompt_size_tokens"])

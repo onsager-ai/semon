@@ -30,16 +30,17 @@ zero-token rows, and Antigravity are outside this cohort.
 
 - `verified_token_coverage_pct` counts tokens from Claude Code steps with a
   native, unqualified Claude response model, a complete recorded list estimate
-  and a rate for that exact model in its observed pricing snapshot. Cache
-  writes require a known split. Explicit service tiers must be standard. When
-  the snapshot has a fast rate for the model at execution, speed must be
-  recorded. `verified_native_list_usd` sums those recorded estimates. The
+  and a matching observed rate for every used category at execution. The
+  rates must match the step's exact model, speed, service tier and context
+  tier, and reproduce the recorded amount. Cache writes require a known
+  split. When a fast rate applies to the model and service tier at execution,
+  speed must be recorded. `verified_native_list_usd` sums those estimates. The
   Codex model label comes from turn configuration. Plain model IDs can also
   belong to gateway sessions, so Codex contributes measured tokens to the
   denominator and needs additional response evidence for verified coverage.
 - `requested_route_standard_list_scenario_usd` values only the incremental
-  steps that qualify for the scenario. A Codex `onsager/codex/<model>` route
-  selects the exact OpenAI catalog ID. A Claude Code `group/auto-claude-<id>`
+  steps that qualify for the scenario. The `onsager/codex/<model>` route
+  selects the exact OpenAI catalog ID. The `group/auto-claude-<id>`
   route gives the exact Anthropic catalog ID after removing `group/auto-`, for
   example `claude-opus-5-5` or `claude-sonnet-5-5`. These labels identify the
   requested model. The executed model and gateway response remain unverified.
@@ -55,6 +56,13 @@ and already learned at execution time. The observed prompt threshold selects
 the context tier, even if that tier has yet to publish monetary rates. A
 missing required rate or an unknown nonzero cache-write split leaves the whole
 step unpriced.
+
+Either harness can contribute to either route family when the published
+counters support the target prices. The OpenAI scenario excludes Claude Code
+steps with separate cache writes. The Codex projection omits cache-write TTLs,
+so a Codex step can contribute to the Anthropic scenario only when its measured
+uncached input is zero. These exclusions leave measured tokens in the shared
+coverage denominator.
 
 API versus subscription billing mode, billing region and provider-reported
 USD are unavailable in this step snapshot. The report labels billing mode

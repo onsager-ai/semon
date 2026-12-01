@@ -17,9 +17,10 @@ def rate(kind, amount, *, start=100, end=None, threshold=None, fast=False, sourc
     }
 
 
-def step(label, **overrides):
+def step(label, harness_key="codex", **overrides):
     return {
-        "model_key": label, "execution_ms": 100, "tokens": 180, "prompt_size_tokens": 150,
+        "harness_key": harness_key, "model_key": label, "execution_ms": 100,
+        "tokens": 180, "prompt_size_tokens": 150,
         "input_tokens": 100, "cache_read_tokens": 50, "output_tokens": 30,
         "cache_write_5m_tokens": 0, "cache_write_1h_tokens": 0, "web_search_requests": 0,
         "split_unknown": False, "speed": None, "service_tier": None, **overrides,
@@ -65,19 +66,30 @@ class RequestedRoutePilotTests(unittest.TestCase):
         history = {"anthropic": {"claude-opus-5-5": [
             *STANDARD, rate("cache_write5m", 4), rate("cache_write1h", 8, source="models_dev_v2"),
         ]}}
-        billed = step(AUTO, cache_write_5m_tokens=20, cache_write_1h_tokens=10, prompt_size_tokens=180)
+        billed = step(AUTO, "claude", cache_write_5m_tokens=20, cache_write_1h_tokens=10,
+                      prompt_size_tokens=180)
         self.assertAlmostEqual(pilot.estimate_step(billed, history), 0.000665)
         self.assertIsNone(pilot.estimate_step(dict(billed, split_unknown=True), history))
         self.assertIsNone(pilot.estimate_step(dict(billed, web_search_requests=1), history))
-        self.assertAlmostEqual(pilot.estimate_step(step(AUTO, split_unknown=True), history), 0.000505)
+        self.assertAlmostEqual(pilot.estimate_step(step(AUTO, "claude", split_unknown=True), history),
+                               0.000505)
         history["anthropic"]["claude-opus-5-5"][-1]["intervals"][0]["source"] = "bundled"
         self.assertIsNone(pilot.estimate_step(billed, history))
+
+    def test_cross_harness_routes_require_compatible_counters(self):
+        history = {"openai": {"gpt-6.2-sol": STANDARD}, "anthropic": {"claude-opus-5-5": STANDARD}}
+        self.assertAlmostEqual(pilot.estimate_step(step(CODEX, "claude", split_unknown=True), history),
+                               0.000505)
+        self.assertIsNone(pilot.estimate_step(step(CODEX, "claude", cache_write_5m_tokens=1), history))
+        self.assertIsNone(pilot.estimate_step(step(AUTO, "codex"), history))
+        cached = step(AUTO, "codex", input_tokens=0, prompt_size_tokens=50, tokens=80)
+        self.assertAlmostEqual(pilot.estimate_step(cached, history), 0.000305)
 
     def test_incremental_coverage_and_empty_denominator(self):
         summary = {"eligible_steps": 3, "eligible_tokens": 500, "verified_tokens": 200,
                    "verified_native_list_usd": 0.001}
         rows = [["summary", json.dumps(summary)], ["candidate", json.dumps(step(CODEX))],
-                ["candidate", json.dumps(step(AUTO))]]
+                ["candidate", json.dumps(step(AUTO, "claude"))]]
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "recorded.json"
             fingerprint = write_rate_history(path)
