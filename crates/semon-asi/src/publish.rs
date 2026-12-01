@@ -130,6 +130,34 @@ pub fn publish_managed_antigravity<C: Clock>(
     store.publish(&update)
 }
 
+/// Replace one machine's T3 observations in a single generation. An empty
+/// snapshot still records source coverage and clears that machine's old facts.
+pub fn publish_t3_snapshot<C: Clock>(
+    store: &mut Store<C>,
+    machine: &str,
+    snapshot: crate::projection::t3::Snapshot,
+    mut versions: Versions,
+) -> crate::Result<u64> {
+    versions.transform = ANALYTICS_TRANSFORM_VERSION;
+    let machine_key = Cell::Text(Some(machine.to_owned()));
+    let mut tables = Vec::new();
+    for (table, observations) in crate::projection::t3::project(machine, snapshot, store.now_ms()) {
+        let mut rows = stored_rows(store, table)?;
+        rows.retain(|row| row.get("machine_key") != Some(&machine_key));
+        rows.extend(observations);
+        tables.push(TableBatch {
+            table,
+            batch: rows_to_batch(table, &rows)?,
+        });
+    }
+    store.publish(&Update {
+        tables,
+        durable_revision: store.manifest().durable_revision,
+        versions,
+        ..Update::default()
+    })
+}
+
 fn update_for_batch<C: Clock>(
     store: &Store<C>,
     batch: crate::input::AdmittedBatch,
@@ -170,7 +198,7 @@ fn update_for_batch<C: Clock>(
                     match table.kind {
                         Kind::Session => facts.entry(name).or_default().extend(rows),
                         Kind::Dimension => dimensions.entry(name).or_default().extend(rows),
-                        Kind::Append => {}
+                        Kind::Append | Kind::OriginSnapshot => {}
                     }
                 }
             }
@@ -286,7 +314,7 @@ fn dimension_updates<C: Clock>(
         if table.kind != Kind::Dimension {
             continue;
         }
-        let current = dimension_rows(store, table)?;
+        let current = stored_rows(store, table)?;
         let retained = if table.name == "dim_session" {
             without_sessions(current.clone(), touched, removed)?
         } else {
@@ -307,7 +335,7 @@ fn dimension_updates<C: Clock>(
     Ok(updates)
 }
 
-fn dimension_rows<C: Clock>(store: &Store<C>, table: &'static Table) -> crate::Result<Vec<Row>> {
+fn stored_rows<C: Clock>(store: &Store<C>, table: &'static Table) -> crate::Result<Vec<Row>> {
     let mut rows = Vec::new();
     for file in store.manifest().files_of(table.name) {
         for batch in read_batches(&store.analytics_dir().join(&file.path), None)? {
@@ -958,10 +986,10 @@ mod tests {
             },
         ));
         while !input.batches.is_empty() {
-            let before_rows = dimension_rows(&store, &DIM_PRICE).unwrap();
+            let before_rows = stored_rows(&store, &DIM_PRICE).unwrap();
             let before_files: Vec<_> = store.manifest().files_of("dim_price").cloned().collect();
             publish_cycle(&mut store, &mut input, NAMESPACE, versions()).unwrap();
-            if dimension_rows(&store, &DIM_PRICE).unwrap() == before_rows {
+            if stored_rows(&store, &DIM_PRICE).unwrap() == before_rows {
                 assert_eq!(
                     store
                         .manifest()
@@ -974,7 +1002,7 @@ mod tests {
             }
         }
         assert_eq!(store.live_map().len(), observations.len());
-        dimension_rows(&store, &DIM_PRICE).unwrap()
+        stored_rows(&store, &DIM_PRICE).unwrap()
     }
 
     #[test]
@@ -1422,7 +1450,7 @@ mod tests {
             if separate_cycles {
                 publish_cycle(&mut store, &mut input, NAMESPACE, versions()).unwrap();
             }
-            let repos = dimension_rows(&store, &DIM_REPO).unwrap();
+            let repos = stored_rows(&store, &DIM_REPO).unwrap();
             assert_eq!(repos.len(), 1);
             assert_eq!(
                 repos[0]["repo_key"],
@@ -1478,7 +1506,7 @@ mod tests {
             if separate_cycles {
                 publish_cycle(&mut store, &mut input, NAMESPACE, versions()).unwrap();
             }
-            let repos = dimension_rows(&store, &DIM_REPO).unwrap();
+            let repos = stored_rows(&store, &DIM_REPO).unwrap();
             assert_eq!(repos.len(), 1);
             assert_eq!(repos[0]["repo_key"], Cell::Text(Some("local-base".into())));
             assert_eq!(
@@ -1549,7 +1577,7 @@ mod tests {
                         );
                     }
                 }
-                assert_eq!(dimension_rows(&store, &DIM_PRICE).unwrap(), expected);
+                assert_eq!(stored_rows(&store, &DIM_PRICE).unwrap(), expected);
             }
         }
     }
@@ -1855,7 +1883,7 @@ mod tests {
         )]);
 
         publish_cycle(&mut store, &mut input, NAMESPACE, versions()).unwrap();
-        let repos = dimension_rows(&store, &DIM_REPO).unwrap();
+        let repos = stored_rows(&store, &DIM_REPO).unwrap();
         assert_eq!(repos.len(), 1);
         assert_eq!(repos[0]["repo_path"], Cell::Text(None));
     }
@@ -1885,7 +1913,7 @@ mod tests {
 
         publish_cycle(&mut store, &mut input, NAMESPACE, versions()).unwrap();
         publish_cycle(&mut store, &mut input, NAMESPACE, versions()).unwrap();
-        assert_eq!(dimension_rows(&store, &DIM_REPO).unwrap().len(), 1);
+        assert_eq!(stored_rows(&store, &DIM_REPO).unwrap().len(), 1);
     }
 
     #[test]
@@ -1914,7 +1942,7 @@ mod tests {
 
         publish_cycle(&mut store, &mut input, NAMESPACE, versions()).unwrap();
         publish_cycle(&mut store, &mut input, NAMESPACE, versions()).unwrap();
-        let tools = dimension_rows(&store, &DIM_TOOL).unwrap();
+        let tools = stored_rows(&store, &DIM_TOOL).unwrap();
         assert!(
             tools
                 .iter()
@@ -2082,7 +2110,7 @@ mod tests {
     fn referenced_dimension_rows(
         store: &Store<Arc<TestClock>>,
     ) -> BTreeMap<&'static str, Vec<Row>> {
-        let sessions: Vec<Row> = dimension_rows(
+        let sessions: Vec<Row> = stored_rows(
             store,
             crate::schema::table("dim_session").unwrap(),
         )
@@ -2144,7 +2172,7 @@ mod tests {
             .filter_map(|row| row.get(key))
             .filter(|cell| !matches!(cell, Cell::Integer(None)))
             .collect();
-        dimension_rows(store, crate::schema::table(dimension).unwrap())
+        stored_rows(store, crate::schema::table(dimension).unwrap())
             .unwrap()
             .into_iter()
             .filter(|row| row.get(key).is_some_and(|value| keys.contains(&value)))

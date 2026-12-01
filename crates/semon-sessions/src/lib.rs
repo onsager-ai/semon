@@ -24,6 +24,7 @@ pub mod analytics_writer;
 pub mod annotations;
 pub mod body_query;
 mod managed_antigravity;
+mod t3_telemetry;
 pub use managed_antigravity::{
     AntigravityTranscriptSource, EXECUTED_MODEL_WRITER, ManagedAntigravitySources,
 };

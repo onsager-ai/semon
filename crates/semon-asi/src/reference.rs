@@ -8,8 +8,9 @@ use std::fmt::Write;
 use crate::schema::{
     ACTIVITY, ASI_SCHEMA_VERSION, COMPACTION_TRIGGER, COMPUTATION_STATUS, CONTEXT_BAND, Class,
     Column, DIM_SESSION, FACT_LABEL, FACT_STEP, INITIATOR, Kind, PARENT_METHOD, PRICE_STATUS,
-    PRICE_UNIT, RATE_KIND, ROLE, SOURCE_STATUS, STATUS, TARGET_TYPE, TRIGGER, Table, Type,
-    USAGE_OWNER, WASTE_KIND, table as schema_table,
+    PRICE_UNIT, RATE_KIND, ROLE, SOURCE_STATUS, STATUS, T3_RUN_STATUS, T3_WAIT_KIND,
+    T3_WAIT_STATUS, TARGET_TYPE, TRIGGER, Table, Type, USAGE_OWNER, WASTE_KIND,
+    table as schema_table,
 };
 
 /// A named closed enum set in the analytics schema.
@@ -163,6 +164,18 @@ pub const ENUMS: &[EnumDefinition] = &[
     EnumDefinition {
         name: "price_unit",
         values: PRICE_UNIT,
+    },
+    EnumDefinition {
+        name: "t3_wait_kind",
+        values: T3_WAIT_KIND,
+    },
+    EnumDefinition {
+        name: "t3_wait_status",
+        values: T3_WAIT_STATUS,
+    },
+    EnumDefinition {
+        name: "t3_run_status",
+        values: T3_RUN_STATUS,
     },
 ];
 
@@ -492,6 +505,7 @@ fn kind_name(kind: Kind) -> &'static str {
         Kind::Session => "session",
         Kind::Append => "append",
         Kind::Dimension => "dimension",
+        Kind::OriginSnapshot => "origin_snapshot",
     }
 }
 fn type_name(data_type: Type) -> &'static str {
