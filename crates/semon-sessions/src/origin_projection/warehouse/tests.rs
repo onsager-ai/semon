@@ -68,7 +68,7 @@ impl Fixture {
         path
     }
 
-    fn seed_codex(&self, id: &str, parent: Option<&str>) {
+    fn seed_codex(&self, id: &str, parent: Option<&str>, cache_write: u64) {
         let path = self
             .options
             .codex_home
@@ -84,7 +84,7 @@ impl Fixture {
             json!({"type":"token_usage_record", "timestamp":"2026-11-24T00:01:00Z", "payload":{
                 "thread_id":id, "session_id":"session", "turn_id":"turn", "response_id":"response",
                 "usage":{"input_tokens":7,"output_tokens":0,"total_tokens":7,"cached_input_tokens":0,
-                         "cache_write_input_tokens":0,"reasoning_output_tokens":0}
+                         "cache_write_input_tokens":cache_write,"reasoning_output_tokens":0}
             }}),
         ];
         let mut file = fs::File::create(path).unwrap();
@@ -171,7 +171,7 @@ fn logical_rows(
 fn cold_start_warehouse_matches_semantic_origin() {
     let fixture = Fixture::new("cold");
     fixture.seed("a");
-    fixture.seed_codex("codex-fixture", None);
+    fixture.seed_codex("codex-fixture", None, 0);
     let capture = crate::test_hooks::register(&fixture.options.cache, |point| {
         assert_ne!(
             point, "runtime_captured",
@@ -328,8 +328,8 @@ fn both_harnesses_preserve_evidence_turns_and_usage() {
         )
         .unwrap();
     }
-    fixture.seed_codex("codex-root", None);
-    fixture.seed_codex("codex-child", Some("codex-root"));
+    fixture.seed_codex("codex-root", None, 0);
+    fixture.seed_codex("codex-child", Some("codex-root"), 0);
     fixture.admit();
     let actual = drain(&mut fixture.open());
     crate::refresh_analytics_catalog(&fixture.options, || false).unwrap();
@@ -387,6 +387,18 @@ fn both_harnesses_preserve_evidence_turns_and_usage() {
     assert_eq!(root.steps[0].cost.usd_est, None);
     assert_eq!(child.steps[0].cost.usd_est, None);
     assert_eq!(totals[&root.session_uid], None);
+}
+
+#[test]
+fn codex_asi_billing_does_not_project_independent_cache_writes() {
+    let fixture = Fixture::new("codex-independent-cache-writes");
+    fixture.seed_codex("written", None, 11);
+    fixture.admit();
+    let actual = drain(&mut fixture.open());
+    let billing = &actual["fixture/codex/written"].steps[0].billing;
+    assert_eq!(billing.input_tokens, 7);
+    assert_eq!(billing.cache_write_5m_tokens, 0);
+    assert_eq!(billing.cache_write_1h_tokens, 0);
 }
 
 #[test]

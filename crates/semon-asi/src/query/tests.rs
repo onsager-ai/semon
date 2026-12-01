@@ -179,6 +179,61 @@ fn accepted_forms_and_configuration_lock() {
 }
 
 #[test]
+fn requested_route_pilot_reads_measured_post_cutover_rows() {
+    let (_dir, _store, _scratch, db, manifest) = fixture();
+    db.execute_batch(
+        "CREATE OR REPLACE VIEW dim_session AS SELECT * FROM (VALUES
+             ('cx', 'codex'), ('cl', 'claude'), ('ag', 'antigravity')
+         ) v(session_uid, harness_key);
+         CREATE OR REPLACE VIEW fact_step AS
+         SELECT session_uid, model_key, CAST(ts AS TIMESTAMPTZ) AS ts, usage_owner,
+                input_tokens, cache_read_tokens, cache_write_5m_tokens,
+                0 AS cache_write_1h_tokens, output_tokens, 0 AS web_search_requests,
+                input_tokens + cache_read_tokens + cache_write_5m_tokens AS prompt_size_tokens,
+                false AS split_unknown, CAST(NULL AS VARCHAR) AS speed,
+                CAST(NULL AS VARCHAR) AS service_tier, CAST(usd_est AS DOUBLE) AS usd_est,
+                'test-price-version' AS price_version
+         FROM (VALUES
+             ('cx', 'gpt-6.2-sol', '2026-12-01T01:25:00Z', 'exclusive', 50, 100, 0, 30, 0.001),
+             ('cl', 'onsager/codex/gpt-6.2-sol', '2026-12-01T01:25:00Z', 'exclusive', 3, 5, 0, 4, NULL),
+             ('cx', 'group/auto-claude-opus-5-5', '2026-12-01T01:25:00Z', 'exclusive', 0, 7, 0, 5, NULL),
+             ('cl', 'group/auto-claude-opus-5-5', '2026-12-01T01:25:00Z', 'exclusive', 3, 5, 2, 4, NULL),
+             ('cx', 'onsager/codex/gpt-6.2-sol', '2026-12-01T01:24:59Z', 'exclusive', 3, 5, 0, 4, NULL),
+             ('cx', 'onsager/codex/gpt-6.2-sol', '2026-12-01T01:26:00Z', 'exclusive', 3, 5, 0, 4, NULL),
+             ('cx', 'onsager/codex/gpt-6.2-sol', '2026-12-01T01:25:00Z', 'copied', 3, 5, 0, 4, NULL),
+             ('cx', 'onsager/codex/gpt-6.2-sol', '2026-12-01T01:25:00Z', 'exclusive', 0, 0, 0, 0, NULL),
+             ('ag', 'onsager/codex/gpt-6.2-sol', '2026-12-01T01:25:00Z', 'exclusive', 3, 5, 0, 4, NULL)
+         ) v(session_uid, model_key, ts, usage_owner, input_tokens, cache_read_tokens, cache_write_5m_tokens,
+             output_tokens, usd_est)",
+    )
+    .unwrap();
+    let mut request = Request::new(include_str!(
+        "../../../../scripts/pricing/requested-route-pilot.sql"
+    ));
+    request.params = vec![json!("2026-12-01T01:24:00Z"), json!("2026-12-01T01:26:00Z")];
+    let result = engine::execute_snapshot(&db, &manifest, &request, Instant::now()).unwrap();
+    let mut measured = Vec::new();
+    for row in result.rows {
+        let data: serde_json::Value = serde_json::from_str(row[0].as_str().unwrap()).unwrap();
+        measured.push((
+            data["harness_key"].as_str().unwrap().to_owned(),
+            data["model_key"].as_str().unwrap().to_owned(),
+            data["tokens"].as_u64().unwrap(),
+        ));
+    }
+    measured.sort();
+    assert_eq!(
+        measured,
+        [
+            ("claude".into(), "group/auto-claude-opus-5-5".into(), 14),
+            ("claude".into(), "onsager/codex/gpt-6.2-sol".into(), 12),
+            ("codex".into(), "gpt-6.2-sol".into(), 180),
+            ("codex".into(), "group/auto-claude-opus-5-5".into(), 12),
+        ]
+    );
+}
+
+#[test]
 fn rows_bytes_params_and_lossless_values() {
     let (_dir, _store, _scratch, db, manifest) = fixture();
     let mut request = Request::new("SELECT * FROM range(100)");
