@@ -470,12 +470,19 @@ The writer's pure transition table is the authority for chain ownership:
   ASI schema version 6 adds [managed Antigravity](antigravity-usage-pilot.md)
   session, run and provider-turn metadata. Its provenance witnesses the admitted
   metadata snapshot rather than a byte prefix of the source databases.
+  ASI schema version 8 adds [T3 telemetry](../reference/asi-schema.md#dim_t3_source).
+  Run `semon analytics materialize --t3-db PATH` on the machine that owns
+  the T3 SQLite database. Each read-only snapshot replaces the four T3 tables'
+  rows for that hostname. The source dimension records materialized origins,
+  including those with no observations. Hourly facts contain observed hours and
+  roll up by `machine_key` and `date_key`. The managed Antigravity flags select
+  the separate Antigravity materialization mode.
   Older stores are refused with the
   existing export/reset guidance, without migration or dual readers. Export and
   reset also require the current schema: preserve an unsupported store intact and
   use its matching older binary for explicit custody export/reset before rebuilding
   from available admitted sources. Never silently discard frozen data.
-- **Reading.** Each fact view keeps only live rows:
+- **Reading.** Session fact views keep only live rows:
   `… semi join live on (session_uid, _gen)`.
 - **Compaction** is tiered. Cycle files are level 0. When a table has more
   than 32 level-0 files, the writer merges them into level-1 files of at most

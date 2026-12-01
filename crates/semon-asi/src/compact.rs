@@ -75,7 +75,7 @@ impl<C: Clock> Store<C> {
         let mut dropped: HashSet<String> = HashSet::new();
         let mut added: Vec<FileEntry> = Vec::new();
         for table in TABLES.iter().copied().chain([&crate::provenance::TABLE]) {
-            if table.kind == Kind::Dimension {
+            if matches!(table.kind, Kind::Dimension | Kind::OriginSnapshot) {
                 continue;
             }
             let inputs = self.compaction_inputs(table, policy);

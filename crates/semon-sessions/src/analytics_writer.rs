@@ -582,6 +582,20 @@ impl Owner {
         .map_err(|error| error.to_string())
     }
 
+    /// Read and publish one metadata-only snapshot of this machine's T3 database.
+    pub fn materialize_t3(
+        self,
+        config: &AnalyticsWriterConfig,
+        options: &Options,
+        path: &Path,
+    ) -> Result<u64, String> {
+        let (_, mut store) = self.bind(config)?;
+        let machine = crate::model::local_hostname(options);
+        let snapshot = crate::t3_telemetry::read(path).map_err(|error| error.to_string())?;
+        semon_asi::publish::publish_t3_snapshot(&mut store, &machine, snapshot, target_versions())
+            .map_err(|error| error.to_string())
+    }
+
     fn bind(
         self,
         config: &AnalyticsWriterConfig,

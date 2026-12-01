@@ -192,6 +192,7 @@ struct MaterializeArgs {
     watch: bool,
     input_budget: semon_sessions::InputBudget,
     managed_antigravity: Option<semon_sessions::ManagedAntigravitySources>,
+    t3_db: Option<PathBuf>,
 }
 
 /// Read-only coverage over the currently published local analytics snapshot.
@@ -530,20 +531,24 @@ fn parse_materialize_args(
             return Err("Antigravity transcript requires both --antigravity-transcript-account DIR and --antigravity-transcript-conversation ID".into());
         }
     };
-    let managed_antigravity = match (conversations, t3_db) {
-        (Some(conversations), Some(t3_db)) if !provider_instances.is_empty() && !watch => {
+    let (managed_antigravity, t3_db) = match (conversations, t3_db) {
+        (Some(conversations), Some(t3_db)) if !provider_instances.is_empty() && !watch => (
             Some(semon_sessions::ManagedAntigravitySources {
                 conversations,
                 t3_db,
                 provider_instances,
                 executed_model_writer,
                 transcript,
-            })
-        }
-        (None, None)
+            }),
+            None,
+        ),
+        (None, t3_db)
             if provider_instances.is_empty() && !executed_model_writer && transcript.is_none() =>
         {
-            None
+            if watch && t3_db.is_some() {
+                return Err("--t3-db requires one-shot materialization".into());
+            }
+            (None, t3_db)
         }
         _ => {
             return Err(
@@ -556,6 +561,7 @@ fn parse_materialize_args(
         watch,
         input_budget,
         managed_antigravity,
+        t3_db,
     })
 }
 
@@ -1644,6 +1650,11 @@ fn run_materialize(args: MaterializeArgs) -> Result<(), String> {
         println!("managed Antigravity materialized: namespace={namespace} generation={generation}");
         return Ok(());
     }
+    if let Some(path) = args.t3_db {
+        let generation = owner.materialize_t3(&config, &options, &path)?;
+        println!("T3 telemetry materialized: namespace={namespace} generation={generation}");
+        return Ok(());
+    }
     config.input_budget = args.input_budget;
     // One-shot materialization drains bounded chunks immediately. Watch keeps
     // the default spacing so each continuation yields to native discovery.
@@ -2698,6 +2709,9 @@ fn analytics_usage() -> String {
      One-shot drains one committed warehouse snapshot. Later commits belong to the next drain.\n\
      --watch uses a minimum spacing of 2 s between chunk attempts; failures exit visibly. Ctrl-C/SIGTERM stops the wait.\n\
      \n\
+     Usage: semon analytics materialize --t3-db PATH [--cache PATH]\n\
+     Publishes one local T3 snapshot of hourly owner interactions, historical waits and historical runs.\n\
+     \n\
      Usage: semon analytics materialize --antigravity-conversations DIR --t3-db PATH --t3-provider-instance ID [--t3-provider-instance ID ...] [--t3-executed-model-writer SHA] [--antigravity-transcript-account DIR --antigravity-transcript-conversation ID] [--cache PATH]\n\
      Publishes one origin-local managed Antigravity metadata snapshot. Pass the complete set of provider instances for the snapshot.\n\
      \n\
@@ -2839,6 +2853,7 @@ mod tests {
                 max_steps: 4096,
             },
             managed_antigravity: None,
+            t3_db: None,
         })
         .unwrap();
         let db = rusqlite::Connection::open(index).unwrap();

@@ -646,6 +646,7 @@ fn origin_local_identifier(name: &str) -> bool {
             | "trajectory_id"
             | "thread_id"
             | "provider_instance_id"
+            | "request_id"
             | "run_id"
             | "provider_turn_id"
     )
@@ -1497,6 +1498,12 @@ mod tests {
             ("dim_session", "provider_instance_id"),
             ("fact_antigravity_run", "run_id"),
             ("fact_turn", "provider_turn_id"),
+            ("fact_t3_wait", "request_id"),
+            ("fact_t3_wait", "thread_id"),
+            ("fact_t3_wait", "run_id"),
+            ("fact_t3_run", "run_id"),
+            ("fact_t3_run", "thread_id"),
+            ("fact_t3_run", "provider_instance_id"),
         ];
         for (table, field) in dimensions {
             assert_eq!(
@@ -1504,13 +1511,43 @@ mod tests {
                 Err(GovernanceError::InvalidPolicy),
                 "{field} cannot be added to an export policy"
             );
-            let mut row = object(serde_json::json!({"session_uid": session_uid()}));
-            row.insert(field.into(), Value::String("origin-local-id".into()));
+            let row = Map::from_iter([(field.into(), Value::String("origin-local-id".into()))]);
             for destination in [Destination::Receiver, Destination::Hub] {
                 assert!(matches!(
                     project_derived_row(&authority(destination, &["session_uid"]), table, &row),
                     Err(GovernanceError::Denied)
                 ));
+            }
+        }
+    }
+
+    #[test]
+    fn t3_run_and_wait_metadata_can_pass_governance_without_local_ids() {
+        for (table, row) in [
+            (
+                "fact_t3_wait",
+                object(serde_json::json!({
+                    "machine_key": "hp-code-2", "kind": "approval", "status": "resolved",
+                    "has_answers": false, "issued_at": 1000, "resolved_at": 2000, "duration_ms": 1000,
+                })),
+            ),
+            (
+                "fact_t3_run",
+                object(serde_json::json!({
+                    "machine_key": "hp-code-2", "ordinal": 1, "provider": "codex", "status": "failed",
+                    "requested_at": 1000, "failed": true, "selected_model": "example/model",
+                })),
+            ),
+        ] {
+            let fields: Vec<_> = row.keys().map(String::as_str).collect();
+            for destination in [Destination::Receiver, Destination::Hub] {
+                let grant = authority(destination, &fields);
+                let projected = project_derived_row(&grant, table, &row).unwrap();
+                assert_eq!(projected.fields, row);
+                let wire = serialize_governed_row(&projected).unwrap();
+                for id in ["request_id", "thread_id", "run_id", "provider_instance_id"] {
+                    assert!(!wire.contains(id));
+                }
             }
         }
     }

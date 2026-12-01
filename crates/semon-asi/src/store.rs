@@ -154,7 +154,7 @@ pub struct TableBatch {
 #[derive(Clone, Debug, Default)]
 pub struct Update {
     /// The full current rows of the touched sessions (facts), the new rows (labels) or
-    /// the whole table (dimensions). A table without rows may be left out.
+    /// the whole table (dimensions and origin snapshots).
     pub tables: Vec<TableBatch>,
     /// Exactly one local custody record per touched session.
     pub provenance: BTreeMap<String, crate::provenance::Provenance>,
@@ -444,8 +444,11 @@ impl<C: Clock> Store<C> {
         let mut written = Vec::new();
         for item in &tables {
             let table = item.table;
-            if table.kind == Kind::Dimension {
+            if matches!(table.kind, Kind::Dimension | Kind::OriginSnapshot) {
                 files.retain(|file| file.table != table.name);
+                if table.kind == Kind::OriginSnapshot && item.batch.num_rows() == 0 {
+                    continue;
+                }
             } else if item.batch.num_rows() == 0 {
                 continue;
             }
@@ -518,18 +521,25 @@ impl<C: Clock> Store<C> {
             )));
         }
 
-        let live_map = format!("{LIVE_DIR}/g{generation}.parquet");
-        create_durable_dir(&self.analytics.join(LIVE_DIR))?;
-        write_live_map(&self.analytics.join(&live_map), &live)?;
+        let live_map = if touched.is_empty()
+            && update.removed_sessions.is_empty()
+            && self.manifest.live_map.is_some()
+        {
+            self.manifest.live_map.clone()
+        } else {
+            let path = format!("{LIVE_DIR}/g{generation}.parquet");
+            create_durable_dir(&self.analytics.join(LIVE_DIR))?;
+            write_live_map(&self.analytics.join(&path), &live)?;
+            sync_dir(&self.analytics.join(LIVE_DIR))?;
+            Some(path)
+        };
         sync_parents(
             &self.analytics,
             written.iter().map(|file| file.path.as_str()),
         )?;
-        sync_dir(&self.analytics.join(LIVE_DIR))?;
 
         let mut checkpoints = self.manifest.checkpoints.clone();
         checkpoints.extend(update.checkpoints.clone());
-        let live_map = Some(live_map);
         let dropped = self.dropped_paths(&files, live_map.as_deref());
         let manifest = Manifest {
             generation,

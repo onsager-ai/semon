@@ -1,0 +1,362 @@
+#![cfg(feature = "asi-query")]
+
+#[path = "../../../tests/support/native_home_cli.rs"]
+mod fixture;
+
+use std::path::Path;
+
+use rusqlite::Connection;
+use serde_json::{Value, json};
+
+const SCHEMA: &str = include_str!("../../../tests/fixtures/compatibility/t3-telemetry.sql");
+const PRIVATE: &str = "PRIVATE_FIXTURE_BODY";
+
+fn materialize(home: &fixture::Fixture, t3_db: Option<&Path>) {
+    let mut command = home.command(env!("CARGO_BIN_EXE_semon"));
+    command
+        .env("SEMON_PRICING_REFRESH", "off")
+        .args(["analytics", "materialize", "--all", "--proc-root"])
+        .arg(home.root.join("empty-proc"))
+        .arg("--cache")
+        .arg(home.root.join("state/index.json"));
+    if let Some(path) = t3_db {
+        command.arg("--t3-db").arg(path);
+    }
+    let output = command.output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{stdout}\n{stderr}");
+    assert!(!stdout.contains(PRIVATE) && !stderr.contains(PRIVATE));
+}
+
+fn query(home: &fixture::Fixture, sql: &str) -> Value {
+    let output = home
+        .command(env!("CARGO_BIN_EXE_semon"))
+        .args([
+            "query",
+            "sql",
+            "--query",
+            sql,
+            "--timeout-ms",
+            "10000",
+            "--cache",
+        ])
+        .arg(home.root.join("state/index.json"))
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        output.status.success(),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!stdout.contains(PRIVATE));
+    let report: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(report["asi_schema_version"], 8);
+    report["rows"].clone()
+}
+
+#[test]
+fn standalone_t3_materialization_publishes_and_replaces_only_its_machine() {
+    let home = fixture::Fixture::new();
+    let hostname = "empty-proc/sys/kernel/hostname";
+    home.write(hostname, b"hp-code-2\n");
+    let store = home.root.join("state/analytics-store");
+    let path = home.root.join("native-t3.sqlite");
+    let sqlite = Connection::open(&path).unwrap();
+    sqlite.execute_batch(SCHEMA).unwrap();
+
+    materialize(&home, None);
+    let normal = semon_asi::read_manifest(&store).unwrap().unwrap();
+    let normal_live = semon_asi::read_live_map(&store, &normal).unwrap();
+    assert!(!normal_live.is_empty());
+    assert_eq!(
+        query(
+            &home,
+            "SELECT
+        (SELECT count(*) FROM dim_t3_source),
+        (SELECT count(*) FROM fact_t3_owner_interaction_hour),
+        (SELECT count(*) FROM fact_t3_wait),
+        (SELECT count(*) FROM fact_t3_run)"
+        ),
+        json!([[0, 0, 0, 0]])
+    );
+
+    materialize(&home, Some(&path));
+    let first = semon_asi::read_manifest(&store).unwrap().unwrap();
+    assert_eq!(first.live_map, normal.live_map);
+    assert_eq!(
+        semon_asi::read_live_map(&store, &first).unwrap(),
+        normal_live
+    );
+    for table in [
+        "fact_session",
+        "fact_antigravity_run",
+        "fact_antigravity_transcript_step",
+    ] {
+        assert_eq!(
+            first
+                .files_of(table)
+                .map(|file| &file.path)
+                .collect::<Vec<_>>(),
+            normal
+                .files_of(table)
+                .map(|file| &file.path)
+                .collect::<Vec<_>>()
+        );
+    }
+    assert_eq!(
+        query(
+            &home,
+            "SELECT machine_key, epoch_ms(coverage_start_at),
+        epoch_ms(latest_interaction_at), epoch_ms(latest_run_at), materialized_at IS NOT NULL
+        FROM dim_t3_source"
+        ),
+        json!([[
+            "hp-code-2",
+            1796078700000_i64,
+            1796091600789_i64,
+            1796092200789_i64,
+            true
+        ]])
+    );
+
+    let hours = "SELECT hour_start IS NOT NULL, epoch_ms(hour_start), date_key, typed_messages,
+        user_input_issued, user_input_answered, secret_prompts, secret_saved
+        FROM fact_t3_owner_interaction_hour ORDER BY hour_start";
+    let expected_hours = json!([
+        [true, 1796079600000_i64, 20261130, 0, 1, 0, 0, 0],
+        [true, 1796083200000_i64, 20261201, 2, 3, 0, 1, 0],
+        [true, 1796086800000_i64, 20261201, 1, 1, 1, 1, 0],
+        [true, 1796090400000_i64, 20261201, 0, 0, 1, 1, 1]
+    ]);
+    assert_eq!(query(&home, hours), expected_hours);
+    assert_eq!(
+        query(
+            &home,
+            "SELECT machine_key, date_key, sum(typed_messages),
+        sum(user_input_issued), sum(user_input_answered), sum(secret_prompts), sum(secret_saved)
+        FROM fact_t3_owner_interaction_hour GROUP BY machine_key, date_key ORDER BY date_key"
+        ),
+        json!([
+            ["hp-code-2", 20261130, 0, 1, 0, 0, 0],
+            ["hp-code-2", 20261201, 3, 4, 2, 3, 1]
+        ])
+    );
+
+    assert_eq!(
+        query(
+            &home,
+            "SELECT request_id, thread_id, run_id, kind, status, has_answers,
+        issued_at IS NOT NULL, resolved_at IS NOT NULL, duration_ms
+        FROM fact_t3_wait ORDER BY request_id"
+        ),
+        json!([
+            [
+                "approval",
+                "thread-claude",
+                "run-claude",
+                "approval",
+                "resolved",
+                false,
+                true,
+                true,
+                60250
+            ],
+            [
+                "input-answered",
+                "thread-codex",
+                "run-codex",
+                "user_input",
+                "resolved",
+                true,
+                true,
+                true,
+                5100000
+            ],
+            [
+                "input-array",
+                "thread-codex",
+                null,
+                "user_input",
+                "resolved",
+                false,
+                true,
+                true,
+                6120000
+            ],
+            [
+                "input-empty-object",
+                "thread-codex",
+                null,
+                "user_input",
+                "resolved",
+                true,
+                true,
+                true,
+                5400000
+            ],
+            [
+                "input-expired",
+                "thread-codex",
+                null,
+                "user_input",
+                "expired",
+                true,
+                true,
+                true,
+                600000
+            ],
+            [
+                "input-pending",
+                "thread-codex",
+                null,
+                "user_input",
+                "pending",
+                false,
+                true,
+                false,
+                null
+            ],
+            [
+                "other",
+                "thread-ag",
+                null,
+                "unknown",
+                "unknown",
+                false,
+                true,
+                false,
+                null
+            ],
+            [
+                "permission",
+                "thread-ag",
+                null,
+                "approval",
+                "cancelled",
+                false,
+                true,
+                true,
+                null
+            ]
+        ])
+    );
+    assert_eq!(
+        query(
+            &home,
+            "SELECT run_id, thread_id, ordinal, provider, provider_instance_id,
+        status, selected_model, executed_model, requested_at IS NOT NULL,
+        started_at IS NOT NULL, completed_at IS NOT NULL, duration_ms, failed
+        FROM fact_t3_run ORDER BY run_id"
+        ),
+        json!([
+            [
+                "run-ag",
+                "thread-ag",
+                1,
+                "antigravity",
+                "local-ag-instance",
+                "waiting",
+                null,
+                null,
+                true,
+                false,
+                false,
+                null,
+                false
+            ],
+            [
+                "run-claude",
+                "thread-claude",
+                3,
+                "claude",
+                "local-claude-instance",
+                "failed",
+                null,
+                null,
+                true,
+                true,
+                true,
+                840000,
+                true
+            ],
+            [
+                "run-codex",
+                "thread-codex",
+                1,
+                "codex",
+                "local-codex-instance",
+                "completed",
+                "fixture-codex-selected",
+                "fixture-codex-executed",
+                true,
+                true,
+                true,
+                3333,
+                false
+            ],
+            [
+                "run-custom",
+                "thread-custom",
+                1,
+                "unknown",
+                "local-custom-instance",
+                "cancelled",
+                null,
+                null,
+                true,
+                false,
+                false,
+                null,
+                false
+            ],
+            [
+                "run-queued",
+                "thread-codex",
+                2,
+                "codex",
+                null,
+                "queued",
+                null,
+                null,
+                true,
+                false,
+                false,
+                null,
+                false
+            ]
+        ])
+    );
+
+    materialize(&home, Some(&path));
+    assert_eq!(query(&home, hours), expected_hours);
+    home.write(hostname, b"t3-sg\n");
+    materialize(&home, Some(&path));
+    home.write(hostname, b"hp-code-2\n");
+    sqlite
+        .execute_batch(
+            "DELETE FROM orchestration_v2_projection_messages;
+        DELETE FROM orchestration_v2_projection_runtime_requests;
+        DELETE FROM orchestration_v2_projection_turn_items;
+        DELETE FROM orchestration_v2_projection_runs",
+        )
+        .unwrap();
+    materialize(&home, Some(&path));
+    materialize(&home, None);
+    assert_eq!(
+        query(
+            &home,
+            "SELECT s.machine_key, s.coverage_start_at IS NOT NULL,
+        s.latest_interaction_at IS NOT NULL, s.latest_run_at IS NOT NULL,
+        (SELECT count(*) FROM fact_t3_owner_interaction_hour h WHERE h.machine_key = s.machine_key),
+        (SELECT count(*) FROM fact_t3_wait w WHERE w.machine_key = s.machine_key),
+        (SELECT count(*) FROM fact_t3_run r WHERE r.machine_key = s.machine_key)
+        FROM dim_t3_source s ORDER BY s.machine_key"
+        ),
+        json!([
+            ["hp-code-2", false, false, false, 0, 0, 0],
+            ["t3-sg", true, true, true, 4, 8, 5]
+        ])
+    );
+}

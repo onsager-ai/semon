@@ -9,7 +9,7 @@ use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
 
 /// Bumped on any change to a table, column, type, class or enum set. A store whose
 /// manifest carries another version is refused (asi-store.md, Version bumps).
-pub const ASI_SCHEMA_VERSION: u32 = 7;
+pub const ASI_SCHEMA_VERSION: u32 = 8;
 
 /// Name of the generation column the writer appends to every file.
 pub const GEN_COLUMN: &str = "_gen";
@@ -102,6 +102,8 @@ pub enum Kind {
     Append,
     /// Rewritten whole by every publish that touches it.
     Dimension,
+    /// A complete snapshot replaced by machine key, independent of sessions.
+    OriginSnapshot,
 }
 
 #[derive(Debug)]
@@ -279,6 +281,22 @@ pub(crate) const TARGET_TYPE: &[&str] =
 pub(crate) const ROLE: &[&str] = &["manager", "worker", "reviewer", "solo", "unknown"];
 pub(crate) const PARENT_METHOD: &[&str] = &["native", "workspace", "none"];
 pub(crate) const STATUS: &[&str] = &["active", "ended", "unknown"];
+pub(crate) const T3_WAIT_KIND: &[&str] = &["user_input", "approval", "unknown"];
+pub(crate) const T3_WAIT_STATUS: &[&str] =
+    &["pending", "resolved", "expired", "cancelled", "unknown"];
+pub(crate) const T3_RUN_STATUS: &[&str] = &[
+    "preparing",
+    "queued",
+    "starting",
+    "running",
+    "waiting",
+    "completed",
+    "interrupted",
+    "failed",
+    "cancelled",
+    "rolled_back",
+    "unknown",
+];
 pub(crate) const SOURCE_STATUS: &[&str] = &["complete", "missing"];
 pub(crate) const COMPUTATION_STATUS: &[&str] = &["current", "pending", "failed", "frozen"];
 pub(crate) const RATE_KIND: &[&str] = &[
@@ -914,7 +932,129 @@ pub static DIM_PRICE: Table = Table {
 };
 
 /// Every analytics table, facts first.
-pub static TABLES: [&Table; 16] = [
+pub static DIM_T3_SOURCE: Table = Table {
+    name: "dim_t3_source",
+    grain: "One materialized T3 SQLite origin per machine key.",
+    kind: Kind::OriginSnapshot,
+    sort_time: None,
+    columns: &[
+        key("machine_key", "Hostname of the T3 SQLite origin."),
+        ts_opt(
+            "coverage_start_at",
+            "Earliest observed interaction, wait issue, or run request.",
+        ),
+        ts_opt(
+            "latest_interaction_at",
+            "Latest observed owner interaction.",
+        ),
+        ts_opt("latest_run_at", "Latest observed run request."),
+        ts(
+            "materialized_at",
+            "Time this origin snapshot was materialized.",
+        ),
+    ],
+};
+
+pub static FACT_T3_OWNER_INTERACTION_HOUR: Table = Table {
+    name: "fact_t3_owner_interaction_hour",
+    grain: "One machine and UTC hour with observed owner interactions.",
+    kind: Kind::OriginSnapshot,
+    sort_time: None,
+    columns: &[
+        key("machine_key", "Hostname of the T3 SQLite origin."),
+        ts("hour_start", "Start of the UTC hour."),
+        int_key("date_key", "UTC date key in YYYYMMDD form."),
+        num(
+            "typed_messages",
+            "count",
+            "Owner-typed web, mobile, and desktop messages without notifications.",
+        ),
+        num(
+            "user_input_issued",
+            "count",
+            "User-input requests issued in the hour.",
+        ),
+        num(
+            "user_input_answered",
+            "count",
+            "User-input requests resolved with an answers object in the hour.",
+        ),
+        num(
+            "secret_prompts",
+            "count",
+            "Secret requests started in the hour.",
+        ),
+        num(
+            "secret_saved",
+            "count",
+            "Secret requests completed as saved in the hour.",
+        ),
+    ],
+};
+
+pub static FACT_T3_WAIT: Table = Table {
+    name: "fact_t3_wait",
+    grain: "One runtime request per machine key and request ID.",
+    kind: Kind::OriginSnapshot,
+    sort_time: None,
+    columns: &[
+        key("machine_key", "Hostname of the T3 SQLite origin."),
+        key("request_id", "Origin-local T3 runtime request ID."),
+        key("thread_id", "Origin-local T3 app thread ID."),
+        key_opt(
+            "run_id",
+            "Origin-local T3 run ID from the request's provider turn and attempt.",
+        ),
+        en("kind", T3_WAIT_KIND, "Runtime request category."),
+        en("status", T3_WAIT_STATUS, "Recorded runtime request state."),
+        flag("has_answers", "Whether T3 recorded an answers object."),
+        ts("issued_at", "Time T3 created the runtime request."),
+        ts_opt("resolved_at", "Time T3 resolved the runtime request."),
+        num_opt(
+            "duration_ms",
+            "ms",
+            "Elapsed time from issue to resolution for a valid pair.",
+        ),
+    ],
+};
+
+pub static FACT_T3_RUN: Table = Table {
+    name: "fact_t3_run",
+    grain: "One historical T3 run per machine key and run ID.",
+    kind: Kind::OriginSnapshot,
+    sort_time: None,
+    columns: &[
+        key("machine_key", "Hostname of the T3 SQLite origin."),
+        key("run_id", "Origin-local T3 run ID."),
+        key("thread_id", "Origin-local T3 app thread ID."),
+        int_key("ordinal", "Run ordinal within the T3 app thread."),
+        label(
+            "provider",
+            "T3 provider driver, or unknown when unqualified.",
+        ),
+        key_opt(
+            "provider_instance_id",
+            "Origin-local T3 provider instance ID.",
+        ),
+        en("status", T3_RUN_STATUS, "Recorded T3 run state."),
+        label_opt("selected_model", "Model selected on this T3 run."),
+        label_opt(
+            "executed_model",
+            "Reported execution model of the run's unique attributed provider turn.",
+        ),
+        ts("requested_at", "Time T3 accepted the run request."),
+        ts_opt("started_at", "Recorded run start."),
+        ts_opt("completed_at", "Recorded run completion."),
+        num_opt(
+            "duration_ms",
+            "ms",
+            "Elapsed time from start to completion for a valid pair.",
+        ),
+        flag("failed", "Whether T3 marked the run failed."),
+    ],
+};
+
+pub static TABLES: [&Table; 20] = [
     &FACT_STEP,
     &FACT_TOOL_CALL,
     &FACT_TURN,
@@ -931,6 +1071,10 @@ pub static TABLES: [&Table; 16] = [
     &DIM_REPO,
     &DIM_MODEL,
     &DIM_PRICE,
+    &DIM_T3_SOURCE,
+    &FACT_T3_OWNER_INTERACTION_HOUR,
+    &FACT_T3_WAIT,
+    &FACT_T3_RUN,
 ];
 
 pub fn table(name: &str) -> Option<&'static Table> {
@@ -963,6 +1107,10 @@ mod tests {
             "dim_repo",
             "dim_model",
             "dim_price",
+            "dim_t3_source",
+            "fact_t3_owner_interaction_hour",
+            "fact_t3_wait",
+            "fact_t3_run",
         ] {
             assert!(names.contains(expected), "missing {expected}");
         }
@@ -1043,7 +1191,11 @@ mod tests {
                     let column = table.column(name).expect("sort column exists");
                     assert_eq!(column.class, Class::Time, "{}", table.name);
                 }
-                None => assert_eq!(table.kind, Kind::Dimension, "{}", table.name),
+                None => assert!(
+                    matches!(table.kind, Kind::Dimension | Kind::OriginSnapshot),
+                    "{}",
+                    table.name
+                ),
             }
         }
     }

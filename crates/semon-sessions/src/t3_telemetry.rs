@@ -1,0 +1,304 @@
+//! Metadata-only reads from one T3 orchestration projection snapshot.
+
+use std::{io, path::Path};
+
+use rusqlite::{Connection, OpenFlags, Row};
+use semon_asi::projection::t3::{InteractionHour, Run, Snapshot, Wait};
+
+// Keep the owner predicates aligned with Ostrom. JSON is only inspected inside
+// SQLite and neither payload objects nor any message, question, or answer
+// contents cross this boundary.
+const INTERACTIONS: &str = "
+    WITH events(metric, observed_at) AS (
+        SELECT 'typed', created_at FROM orchestration_v2_projection_messages
+         WHERE role = 'user'
+           AND json_extract(payload_json, '$.createdBy') = 'user'
+           AND json_extract(payload_json, '$.creationSource') IN ('web', 'mobile', 'desktop')
+           AND json_type(payload_json, '$.notification') IS NULL
+        UNION ALL
+        SELECT 'issued', created_at FROM orchestration_v2_projection_runtime_requests
+         WHERE kind = 'user_input'
+        UNION ALL
+        SELECT 'answered', resolved_at FROM orchestration_v2_projection_runtime_requests
+         WHERE kind = 'user_input' AND status = 'resolved'
+           AND json_type(payload_json, '$.answers') = 'object'
+        UNION ALL
+        SELECT 'prompted', json_extract(payload_json, '$.startedAt')
+          FROM orchestration_v2_projection_turn_items WHERE type = 'secret_request'
+        UNION ALL
+        SELECT 'saved', json_extract(payload_json, '$.completedAt')
+          FROM orchestration_v2_projection_turn_items
+         WHERE type = 'secret_request' AND json_extract(payload_json, '$.secretStatus') = 'saved'
+    ), timed AS (
+        SELECT metric, unixepoch(strftime('%Y-%m-%dT%H:00:00Z', observed_at)) * 1000 AS hour_start,
+               CAST(round(unixepoch(observed_at, 'subsec') * 1000) AS INTEGER) AS at_ms
+          FROM events
+    )
+    SELECT hour_start, min(at_ms), max(at_ms),
+           count(*) FILTER (WHERE metric = 'typed'),
+           count(*) FILTER (WHERE metric = 'issued'),
+           count(*) FILTER (WHERE metric = 'answered'),
+           count(*) FILTER (WHERE metric = 'prompted'),
+           count(*) FILTER (WHERE metric = 'saved')
+      FROM timed WHERE hour_start IS NOT NULL GROUP BY hour_start ORDER BY hour_start";
+
+const WAITS: &str = "
+    SELECT q.runtime_request_id, q.thread_id, r.run_id,
+           CASE WHEN q.kind = 'user_input' THEN 'user_input'
+                WHEN q.kind IN ('approval', 'command', 'file-read', 'file-change',
+                                'mcp-elicitation', 'permission') THEN 'approval'
+                ELSE 'unknown' END,
+           q.status, json_type(q.payload_json, '$.answers') IS 'object', q.created_at, q.resolved_at
+      FROM orchestration_v2_projection_runtime_requests q
+      LEFT JOIN orchestration_v2_projection_provider_turns t
+        ON t.provider_turn_id = q.provider_turn_id AND t.thread_id = q.thread_id
+      LEFT JOIN orchestration_v2_projection_run_attempts a
+        ON a.attempt_id = t.run_attempt_id AND a.thread_id = t.thread_id
+       AND a.provider_thread_id = t.provider_thread_id
+      LEFT JOIN orchestration_v2_projection_runs r
+        ON r.run_id = a.run_id AND r.thread_id = a.thread_id
+     ORDER BY q.runtime_request_id";
+
+// T3 also writes the instance ID to runs.provider. Use the driver's own
+// projection when linked, and only retain well-known default driver names from
+// runs.provider when there is no provider thread (for example, a queued run).
+const RUNS: &str = "
+    WITH execution_models AS (
+        SELECT a.run_id,
+               CASE WHEN count(*) = 1 THEN max(
+                    CASE WHEN (a.provider_turn_id IS NULL OR a.provider_turn_id = t.provider_turn_id)
+                           AND json_type(t.payload_json, '$.model') = 'text'
+                         THEN nullif(t.payload_json ->> '$.model', '') END) END AS model
+          FROM orchestration_v2_projection_run_attempts a
+          JOIN orchestration_v2_projection_provider_turns t
+            ON t.run_attempt_id = a.attempt_id AND t.thread_id = a.thread_id
+           AND t.provider_thread_id = a.provider_thread_id
+          JOIN orchestration_v2_projection_runs r
+            ON r.run_id = a.run_id AND r.thread_id = a.thread_id
+           AND (r.provider_instance_id IS NULL OR r.provider_instance_id = a.provider_instance_id)
+         WHERE json_type(t.payload_json, '$.promptDropped') IS NOT 'true'
+         GROUP BY a.run_id
+    )
+    SELECT r.run_id, r.thread_id, r.ordinal,
+           coalesce(p.driver, CASE WHEN r.provider IN (
+               'antigravity', 'claude', 'codex', 'cursor', 'fx', 'kiro', 'muse',
+               'opencode', 'opencode2', 'pi', 'acp') THEN r.provider ELSE 'unknown' END),
+           r.provider_instance_id, r.status,
+           CASE WHEN json_type(r.payload_json, '$.modelSelection.model') = 'text'
+                THEN nullif(r.payload_json ->> '$.modelSelection.model', '') END,
+           e.model, r.requested_at,
+           CASE WHEN json_type(r.payload_json, '$.startedAt') = 'text'
+                THEN r.payload_json ->> '$.startedAt' END,
+           r.completed_at
+      FROM orchestration_v2_projection_runs r
+      LEFT JOIN orchestration_v2_projection_provider_threads p
+        ON p.provider_thread_id = r.provider_thread_id AND p.thread_id = r.thread_id
+       AND (r.provider_instance_id IS NULL OR p.provider_instance_id = r.provider_instance_id)
+      LEFT JOIN execution_models e ON e.run_id = r.run_id
+     ORDER BY r.run_id";
+
+pub(crate) fn read(path: &Path) -> io::Result<Snapshot> {
+    read_snapshot(path).map_err(|error| source_error("T3 telemetry", error))
+}
+
+fn read_snapshot(path: &Path) -> rusqlite::Result<Snapshot> {
+    let db = open_source(path)?;
+    let interactions = rows(&db, INTERACTIONS, |row| {
+        Ok(InteractionHour {
+            hour_start: row.get(0)?,
+            first_at: row.get(1)?,
+            latest_at: row.get(2)?,
+            typed_messages: row.get(3)?,
+            user_input_issued: row.get(4)?,
+            user_input_answered: row.get(5)?,
+            secret_prompts: row.get(6)?,
+            secret_saved: row.get(7)?,
+        })
+    })?;
+    let waits = rows(&db, WAITS, |row| {
+        Ok(Wait {
+            request_id: row.get(0)?,
+            thread_id: row.get(1)?,
+            run_id: row.get(2)?,
+            kind: row.get(3)?,
+            status: row.get(4)?,
+            has_answers: row.get(5)?,
+            issued_at: required_time(row, 6)?,
+            resolved_at: optional_time(row, 7)?,
+        })
+    })?;
+    let runs = rows(&db, RUNS, |row| {
+        Ok(Run {
+            run_id: row.get(0)?,
+            thread_id: row.get(1)?,
+            ordinal: row.get(2)?,
+            provider: row.get(3)?,
+            provider_instance_id: row.get(4)?,
+            status: row.get(5)?,
+            selected_model: row.get(6)?,
+            executed_model: row.get(7)?,
+            requested_at: required_time(row, 8)?,
+            started_at: optional_time(row, 9)?,
+            completed_at: optional_time(row, 10)?,
+        })
+    })?;
+    Ok(Snapshot {
+        interactions,
+        waits,
+        runs,
+    })
+}
+
+pub(crate) fn open_source(path: &Path) -> rusqlite::Result<Connection> {
+    let db = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?;
+    db.execute_batch(
+        "PRAGMA trusted_schema=OFF; PRAGMA query_only=ON; PRAGMA busy_timeout=3000; BEGIN DEFERRED",
+    )?;
+    Ok(db)
+}
+
+pub(crate) fn source_error(source: &str, error: rusqlite::Error) -> io::Error {
+    // SQLite errors can include source paths or payload-derived values.
+    let code = error.sqlite_error_code();
+    io::Error::other(format!("{source} read refused ({code:?})"))
+}
+
+fn rows<T>(
+    db: &Connection,
+    sql: &str,
+    map: impl FnMut(&Row<'_>) -> rusqlite::Result<T>,
+) -> rusqlite::Result<Vec<T>> {
+    db.prepare(sql)?.query_map([], map)?.collect()
+}
+
+fn optional_time(row: &Row<'_>, column: usize) -> rusqlite::Result<Option<i64>> {
+    Ok(row
+        .get::<_, Option<String>>(column)?
+        .as_deref()
+        .and_then(|value| {
+            chrono::DateTime::parse_from_rfc3339(value)
+                .ok()
+                .map(|time| time.timestamp_millis())
+        }))
+}
+
+fn required_time(row: &Row<'_>, column: usize) -> rusqlite::Result<i64> {
+    optional_time(row, column)?.ok_or(rusqlite::Error::InvalidQuery)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{fs, path::PathBuf, time::SystemTime};
+
+    use super::*;
+
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new() -> Self {
+            let nonce = SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let path =
+                std::env::temp_dir().join(format!("semon-t3-{}-{nonce}", std::process::id()));
+            fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+
+    #[test]
+    fn reads_only_metadata_from_a_consistent_wal_snapshot() {
+        let scratch = Scratch::new();
+        let path = scratch.0.join("t3.sqlite");
+        let writer = Connection::open(&path).unwrap();
+        writer
+            .execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0")
+            .unwrap();
+        writer
+            .execute_batch(include_str!(
+                "../../../tests/fixtures/compatibility/t3-telemetry.sql"
+            ))
+            .unwrap();
+
+        let source = open_source(&path).unwrap();
+        for (pragma, expected) in [
+            ("trusted_schema", 0),
+            ("query_only", 1),
+            ("busy_timeout", 3000),
+        ] {
+            let value = source
+                .pragma_query_value(None, pragma, |row| row.get::<_, i64>(0))
+                .unwrap();
+            assert_eq!(value, expected, "{pragma}");
+        }
+        let count = |db: &Connection| {
+            db.query_row(
+                "SELECT count(*) FROM orchestration_v2_projection_runs",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(count(&source), 5);
+        let delete = "DELETE FROM orchestration_v2_projection_runs WHERE run_id = 'run-queued'";
+        assert!(source.execute(delete, []).is_err());
+        writer.execute(delete, []).unwrap();
+        assert_eq!(count(&source), 5);
+
+        let snapshot = read(&path).unwrap();
+        assert_eq!(snapshot.runs.len(), 4);
+        assert_eq!(snapshot.waits.len(), 8);
+        assert_eq!(snapshot.interactions.len(), 4);
+        assert!(!format!("{snapshot:?}").contains("PRIVATE_FIXTURE_BODY"));
+        let hour = &snapshot.interactions[1];
+        assert_eq!(hour.hour_start, 1_796_083_200_000);
+        assert_eq!(hour.first_at, 1_796_083_500_125);
+        assert_eq!(
+            (
+                hour.typed_messages,
+                hour.user_input_issued,
+                hour.user_input_answered
+            ),
+            (2, 3, 0)
+        );
+        assert_eq!(snapshot.waits[0].run_id.as_deref(), Some("run-claude"));
+        assert_eq!(snapshot.waits[0].kind, "approval");
+        assert_eq!(
+            snapshot.runs[2].executed_model.as_deref(),
+            Some("fixture-codex-executed")
+        );
+        assert!(snapshot.runs[1].executed_model.is_none());
+        assert!(snapshot.runs[0].executed_model.is_none());
+    }
+
+    #[test]
+    fn refuses_missing_or_symlinked_sources() {
+        let scratch = Scratch::new();
+        let missing = scratch.0.join("missing.sqlite");
+        assert!(read(&missing).is_err());
+        assert!(!missing.exists());
+        #[cfg(unix)]
+        {
+            let target = scratch.0.join("target.sqlite");
+            Connection::open(&target)
+                .unwrap()
+                .execute_batch("CREATE TABLE example (id INTEGER)")
+                .unwrap();
+            let link = scratch.0.join("linked.sqlite");
+            std::os::unix::fs::symlink(target, &link).unwrap();
+            assert!(open_source(&link).is_err());
+        }
+    }
+}

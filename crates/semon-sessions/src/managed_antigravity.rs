@@ -9,7 +9,7 @@ use std::{
 };
 
 use chrono::{DateTime, FixedOffset};
-use rusqlite::{Connection, OpenFlags, Params};
+use rusqlite::{Connection, Params};
 use semon_asi::input::{
     AdmittedSession, AntigravityTranscriptStep, Coverage, Derivation, ManagedAntigravity,
     ManagedRun, ManagedThread, ManagedTiming, ManagedTurn, ManagedUsage, ParentMethod,
@@ -18,6 +18,8 @@ use semon_asi::input::{
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+
+use crate::t3_telemetry::{open_source, source_error};
 
 pub const EXECUTED_MODEL_WRITER: &str = "5d94090ed031fd37d27cca847f571ab5ce2da26c";
 
@@ -52,7 +54,7 @@ struct Owner {
 impl ManagedAntigravitySources {
     pub(crate) fn read(&self, origin: &str) -> io::Result<Vec<AdmittedSession>> {
         let mut native = read_native(&self.conversations)?;
-        let t3 = read_only(&self.t3_db).map_err(|e| source_error("T3 projections", e))?;
+        let t3 = open_source(&self.t3_db).map_err(|e| source_error("T3 projections", e))?;
         self.link(&t3, &mut native)
             .map_err(|e| source_error("T3 projections", e))?;
         if let Some(source) = &self.transcript {
@@ -443,7 +445,7 @@ fn read_native(directory: &Path) -> io::Result<BTreeMap<String, NativeSession>> 
                     "invalid Antigravity cascade filename",
                 )
             })?;
-        let db = read_only(&path).map_err(|e| source_error("ACP conversation", e))?;
+        let db = open_source(&path).map_err(|e| source_error("ACP conversation", e))?;
         let rows = read(
             &db,
             "SELECT trajectory_id, cascade_id FROM trajectory_meta LIMIT 2",
@@ -477,24 +479,6 @@ fn read_native(directory: &Path) -> io::Result<BTreeMap<String, NativeSession>> 
         }
     }
     Ok(sessions)
-}
-
-fn read_only(path: &Path) -> rusqlite::Result<Connection> {
-    let db = Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY
-            | OpenFlags::SQLITE_OPEN_NO_MUTEX
-            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    )?;
-    db.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA query_only=ON; BEGIN DEFERRED")?;
-    Ok(db)
-}
-
-fn source_error(source: &str, error: rusqlite::Error) -> io::Error {
-    // SQLite statement errors can quote payload-derived data and source paths.
-    // Expose only the stage and SQLite error code.
-    let code = error.sqlite_error_code();
-    io::Error::other(format!("{source} read refused ({code:?})"))
 }
 
 fn read<T>(
