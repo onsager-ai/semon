@@ -120,6 +120,48 @@ class RequestedRoutePilotTests(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "fingerprint mismatch"):
                         pilot.read_history(path)
 
+    def test_fixed_responses_use_gateway_execution_rate_and_count_once(self):
+        summary = {"eligible_steps": 5, "eligible_tokens": 920, "verified_tokens": 200,
+                   "verified_native_list_usd": 0.001}
+        rows = [["summary", json.dumps(summary)], *[
+            ["candidate", json.dumps(step(label))] for label in (CODEX, CODEX, AUTO, CODEX)
+        ]]
+        response = {"rows": rows, "snapshot": "1"}
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "recorded.json"
+            write_rate_history(path)
+            report = pilot.summarize(response, path, lambda *_: {
+                "revision": 2, "matched": {"0": {"execution_ms": 100, "tier": "default"},
+                                             "1": {"execution_ms": 100, "tier": "priority"}},
+            })
+            self.assertEqual(report["verified_tokens"], 380)
+            self.assertEqual(report["verified_fixed_gateway_steps"], 1)
+            self.assertAlmostEqual(report["verified_fixed_gateway_list_usd"], 0.000505)
+            self.assertEqual(report["incremental_scenario_tokens"], 180)
+            self.assertEqual(report["verified_or_scenario_tokens"], 560)
+            self.assertEqual(report["fixed_gateway_feed"], {"revision": 2})
+            self.assertIsNone(report["reported_usd"])
+
+    def test_priority_requires_exact_mode_and_context(self):
+        series = [*STANDARD, rate("boundary", 150, threshold=150),
+                  rate("input", 4, fast=True), rate("output", 20, fast=True),
+                  rate("cache_read", 0.2, fast=True)]
+        history = {"openai": {"gpt-6.2-sol": series}}
+        self.assertAlmostEqual(
+            pilot.value_step(step(CODEX), history, "openai", "gpt-6.2-sol", 100, fast=True),
+            0.00101,
+        )
+        self.assertIsNone(pilot.value_step(
+            step(CODEX, prompt_size_tokens=151), history, "openai", "gpt-6.2-sol", 100, fast=True,
+        ))
+
+    def test_decode_published_native_step_uid(self):
+        sess = "origin/claude/session"
+        self.assertEqual(pilot.fixed_response_candidate(step(
+            CODEX, session_uid=sess, step_uid=f"{sess}/s/claude/msg%2Fwith%25",
+        ))["identity"], ["msg/with%"])
+        self.assertIsNone(pilot.fixed_response_candidate(step(AUTO)))
+
 
 if __name__ == "__main__":
     unittest.main()

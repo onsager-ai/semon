@@ -454,6 +454,18 @@ struct Checkpoint {
     cursor: Cursor,
 }
 
+pub(crate) fn completed_warehouse_incarnation(
+    value: &str,
+    namespace: &str,
+) -> rusqlite::Result<String> {
+    let checkpoint = decode_checkpoint(value)?;
+    if checkpoint.namespace != namespace || !matches!(checkpoint.cursor, Cursor::Incremental { .. })
+    {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    Ok(checkpoint.incarnation)
+}
+
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(tag = "phase", rename_all = "snake_case", deny_unknown_fields)]
 enum Cursor {

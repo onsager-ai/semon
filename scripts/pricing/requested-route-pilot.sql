@@ -62,7 +62,7 @@ WITH eligible AS (
     FROM eligible f LEFT JOIN verified v USING (session_uid, step_uid)
     WHERE f.tokens > 0
 ), candidates AS (
-    SELECT harness_key, model_key, epoch_ms(ts) AS execution_ms, tokens, input_tokens,
+    SELECT session_uid, step_uid, harness_key, model_key, epoch_ms(ts) AS execution_ms, tokens, input_tokens,
            output_tokens, cache_read_tokens, cache_write_5m_tokens, cache_write_1h_tokens,
            web_search_requests, prompt_size_tokens, split_unknown, speed, service_tier
     FROM eligible

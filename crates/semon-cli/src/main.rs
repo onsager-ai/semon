@@ -6,6 +6,8 @@ use std::{
 };
 
 #[cfg(feature = "asi-query")]
+mod fixed_route_evidence;
+#[cfg(feature = "asi-query")]
 mod lane_health;
 mod push_service;
 
@@ -52,6 +54,8 @@ enum Command {
     #[cfg(feature = "asi-query")]
     AsiInputError(serde_json::Value),
     Materialize(MaterializeArgs),
+    #[cfg(feature = "asi-query")]
+    FixedRouteEvidence(fixed_route_evidence::Args),
     Coverage(CoverageArgs),
     Export(ExportArgs),
     DurableAdd {
@@ -404,6 +408,10 @@ fn durable_add(
 fn parse_analytics_args(mut arguments: impl Iterator<Item = String>) -> Result<Command, String> {
     match arguments.next().as_deref() {
         Some("materialize") => parse_materialize_args(arguments).map(Command::Materialize),
+        #[cfg(feature = "asi-query")]
+        Some("fixed-route-evidence") => {
+            fixed_route_evidence::parse(arguments).map(Command::FixedRouteEvidence)
+        }
         Some("coverage") => parse_coverage_args(arguments).map(Command::Coverage),
         Some("export") => parse_export_args(arguments).map(Command::Export),
         Some("reset") => parse_reset_args(arguments).map(Command::Reset),
@@ -1243,6 +1251,8 @@ fn run(command: Command) -> Result<(), String> {
     // Coverage deliberately bypasses process-wide pricing initialization: it is a
     // read-only report over an already published ASI snapshot.
     let command = match command {
+        #[cfg(feature = "asi-query")]
+        Command::FixedRouteEvidence(args) => return fixed_route_evidence::run(args),
         Command::Coverage(args) => return run_coverage(args),
         Command::Export(args) => return run_export(args),
         Command::Reset(args) => return run_reset(args),
@@ -1320,6 +1330,10 @@ fn run(command: Command) -> Result<(), String> {
             Err("query arguments are invalid".into())
         }
         Command::Materialize(args) => run_materialize(args),
+        #[cfg(feature = "asi-query")]
+        Command::FixedRouteEvidence(_) => {
+            unreachable!("analytics command returns before pricing initialization")
+        }
         Command::Coverage(_)
         | Command::Export(_)
         | Command::Reset(_)
