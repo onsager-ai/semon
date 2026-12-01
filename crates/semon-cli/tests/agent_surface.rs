@@ -1120,6 +1120,7 @@ fn lane_health_reports_published_agent_lineage_in_cli_and_mcp() {
     child_copy["sessionId"] = json!("lane-child");
     let mut child_reply = reply("lane-child", 4, spawn("grandchild-call"));
     child_reply["message"]["usage"]["input_tokens"] = json!(20000);
+    child_reply["message"]["usage"]["cache_unknown"] = json!(true);
     child_reply["message"]["model"] = json!("unknown-fixture-model");
     let agents = "claude/projects/-work-proj/manager/subagents";
     home.lines(
@@ -1208,6 +1209,8 @@ fn lane_health_reports_published_agent_lineage_in_cli_and_mcp() {
     assert_eq!(bucket("exclusive")["steps"], 4);
     assert_eq!(bucket("exclusive")["priced_steps"], 0);
     assert_eq!(bucket("exclusive")["unpriced_steps"], 4);
+    assert_eq!(bucket("exclusive")["cache_unknown_steps"], 1);
+    assert_eq!(bucket("exclusive")["cache_hit_rate"], json!(2.0 / 3.0));
     assert_eq!(bucket("copied")["steps"], 2);
     assert!(report["runtime"]["observed_at"].is_number(), "{report}");
     assert!(

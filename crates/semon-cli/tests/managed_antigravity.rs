@@ -122,7 +122,10 @@ fn native_transcript_adds_scoped_usage_to_a_populated_v6_store() {
         "SELECT step_index, observed_at FROM fact_antigravity_transcript_step",
         "[]",
     );
-    assert_eq!(empty["asi_schema_version"], 6);
+    assert_eq!(
+        empty["asi_schema_version"],
+        semon_asi::schema::ASI_SCHEMA_VERSION
+    );
     assert_eq!(empty["rows"], json!([]));
     assert_eq!(empty["columns"][0]["type"], "BIGINT");
     assert_eq!(empty["columns"][1]["type"], "TIMESTAMP WITH TIME ZONE");
@@ -304,7 +307,10 @@ fn antigravity_wal_sources_reach_peirce_through_materialize_and_sql() {
         let (db, native) = sources(local, fixture_origin);
         let origin = materialize(local, false);
         let before = query(local, SCORECARD, &bounds());
-        assert_eq!(before["asi_schema_version"], 6);
+        assert_eq!(
+            before["asi_schema_version"],
+            semon_asi::schema::ASI_SCHEMA_VERSION
+        );
         let scorecard = keyed(&before, "native_session_id");
         session_cascades.extend(
             scorecard

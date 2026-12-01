@@ -6173,8 +6173,15 @@ impl<'c> Readers<'c> {
             signals: connection.prepare(&format!(
                 "SELECT {SIGNAL_COLUMNS} FROM signals WHERE file_id = ?1 ORDER BY seq"
             ))?,
+            // The warehouse billing payload owns native cache-unknown evidence.
             usage: connection.prepare(&format!(
-                "SELECT {USAGE_COLUMNS} FROM usage WHERE file_id = ?1"
+                "SELECT {USAGE_COLUMNS}, EXISTS (
+                    SELECT 1 FROM files f
+                    JOIN warehouse_current c ON c.path=f.path
+                    JOIN fact_usage_observation u ON u.source=c.source AND u.pos=usage.native_offset
+                    WHERE f.file_id=usage.file_id AND u.kind='per_response'
+                        AND u.message_id=usage.message_id AND json_extract(u.billing,'$.cache_unknown')=1
+                ) FROM usage WHERE file_id = ?1"
             ))?,
             codex_usage: connection.prepare(&format!(
                 "SELECT {CODEX_USAGE_COLUMNS} FROM codex_usage WHERE file_id = ?1 ORDER BY seq"
@@ -10560,6 +10567,7 @@ mod tests {
                             prompt_size: 15,
                             timestamp: Some(16),
                             split_unknown: true,
+                            cache_unknown: false,
                         },
                     },
                 ),

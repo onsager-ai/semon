@@ -18,7 +18,7 @@ use crate::input::{
 };
 use crate::parquet_io::read_batches;
 use crate::projection::{Cell, Row, project};
-use crate::schema::{Kind, TABLES, Table, Type};
+use crate::schema::{Column, Kind, TABLES, Table, Type};
 use crate::store::{Clock, SourceMissing, Store, TableBatch, Update, Versions};
 
 /// The error from reading an input or writing its projected generation.
@@ -521,14 +521,22 @@ fn cells_to_array(data_type: Type, cells: Vec<&Cell>) -> crate::Result<ArrayRef>
     }
 }
 
-pub(crate) fn batch_to_rows(table: &'static Table, batch: &RecordBatch) -> crate::Result<Vec<Row>> {
+fn batch_to_rows(table: &'static Table, batch: &RecordBatch) -> crate::Result<Vec<Row>> {
+    batch_columns_to_rows(table.name, table.columns.iter(), batch)
+}
+
+pub(crate) fn batch_columns_to_rows<'a>(
+    table_name: &str,
+    columns: impl Iterator<Item = &'a Column> + Clone,
+    batch: &RecordBatch,
+) -> crate::Result<Vec<Row>> {
     let mut rows = Vec::with_capacity(batch.num_rows());
     for index in 0..batch.num_rows() {
         let mut row = Row::new();
-        for column in table.columns {
+        for column in columns.clone() {
             let array = batch
                 .column_by_name(column.name)
-                .ok_or_else(|| Error::invalid(format!("missing {}.{}", table.name, column.name)))?;
+                .ok_or_else(|| Error::invalid(format!("missing {table_name}.{}", column.name)))?;
             let value = match column.data_type {
                 Type::Text => array.as_any().downcast_ref::<StringArray>().map(|array| {
                     Cell::Text((!array.is_null(index)).then(|| array.value(index).to_owned()))
@@ -550,9 +558,7 @@ pub(crate) fn batch_to_rows(table: &'static Table, batch: &RecordBatch) -> crate
                         Cell::Timestamp((!array.is_null(index)).then(|| array.value(index)))
                     }),
             }
-            .ok_or_else(|| {
-                Error::invalid(format!("invalid {}.{} type", table.name, column.name))
-            })?;
+            .ok_or_else(|| Error::invalid(format!("invalid {table_name}.{} type", column.name)))?;
             row.insert(column.name, value);
         }
         rows.push(row);
@@ -842,6 +848,11 @@ mod tests {
         restored.apply(&mut changed).unwrap();
         assert_eq!(changed.steps[0].cost.usd_est, None);
         assert_eq!(changed.versions.price, "observed");
+        let mut cache_unknown = current.clone();
+        cache_unknown.steps[0].billing.cache_unknown = true;
+        restored.apply(&mut cache_unknown).unwrap();
+        assert_eq!(cache_unknown.steps[0].cost.usd_est, None);
+        assert!(cache_unknown.steps[0].cost.components.is_empty());
         let mut repriced = current.clone();
         repriced.steps[0].cost.usd_est = Some(1.0);
         restored.apply(&mut repriced).unwrap();

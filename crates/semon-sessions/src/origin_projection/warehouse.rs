@@ -7,6 +7,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     IndexRecovery, Options,
+    events::session_activity::{ActivityStepId, Usage},
     events::{self, FileIndex, Ledger, store},
     facts::{MachineFacts, RepoId},
     model::{ActivityInputs, native_copy_identity},
@@ -17,7 +18,7 @@ use super::{
     AdmittedBatch, AnalyticsInput, Checkpoint, Connection, Cursor, InputBudget, OpenFlags,
     OptionalExtension, ParentMethod, Reconciliation, Repo, Role, Session, SessionChange,
     SessionEvidence, Status, UNKNOWN_REPO_KEY, decode_checkpoint, decode_prices, encode_checkpoint,
-    params, project_compactions, project_session, session_uid,
+    magpie::CacheUnknown, params, project_compactions, project_session, session_uid,
 };
 
 /// Admit the configured current native logs. Discovery is bounded by sources
@@ -175,6 +176,7 @@ pub struct WarehouseAnalyticsInput {
     options: Options,
     machine: MachineFacts,
     historical_prices: Option<Arc<HistoricalPrices>>,
+    cache_unknown: CacheUnknown,
 }
 
 impl WarehouseAnalyticsInput {
@@ -221,6 +223,7 @@ impl WarehouseAnalyticsInput {
             options: options.clone(),
             machine,
             historical_prices: None,
+            cache_unknown: CacheUnknown::open(),
         })
     }
 
@@ -289,6 +292,7 @@ impl AnalyticsInput for WarehouseAnalyticsInput {
         let start = match saved {
             Some(Checkpoint {
                 incarnation,
+                cache_receipts,
                 cursor:
                     Cursor::Inventory {
                         snapshot,
@@ -297,6 +301,7 @@ impl AnalyticsInput for WarehouseAnalyticsInput {
                     },
                 ..
             }) if incarnation == self.incarnation
+                && cache_receipts == self.cache_unknown.fingerprint()
                 && snapshot == self.revision
                 && end == through =>
             {
@@ -367,6 +372,7 @@ impl AnalyticsInput for WarehouseAnalyticsInput {
         let checkpoint = encode_checkpoint(&Checkpoint {
             namespace: self.namespace.clone(),
             incarnation: self.incarnation.clone(),
+            cache_receipts: self.cache_unknown.fingerprint().into(),
             cursor,
         })?;
         Ok(AdmittedBatch {
@@ -527,7 +533,18 @@ impl WarehouseAnalyticsInput {
         let mut inputs = ActivityInputs::default();
         for (index, (member, file)) in members.iter().zip(&files).enumerate() {
             let copied = copied_events(index, &members, &files);
+            let first_step = inputs.usage.len();
             inputs.add(&member.path, file, |i| copied.contains(&i));
+            for step in &mut inputs.usage[first_step..] {
+                if let (ActivityStepId::Claude(message), Usage::Claude(usage)) =
+                    (&step.id, &mut step.usage)
+                    && (self.cache_unknown.contains(&member.native_id, message)
+                        || (member.native_id != owner.native_id
+                            && self.cache_unknown.contains(&owner.native_id, message)))
+                {
+                    usage.billing.cache_unknown = true;
+                }
+            }
             let usage = self.accepted_responses(member)?;
             // Native Codex can have a qualified response cohort without any
             // accepted response. Retain the existing source admission fence.
@@ -552,6 +569,7 @@ impl WarehouseAnalyticsInput {
         let evidence = serde_json::to_vec(&(
             &source_generation,
             &projection.activity,
+            // StepFacts billing includes receipt-derived cache_unknown.
             projection.facts.iter().collect::<Vec<_>>(),
         ))
         .map_err(|_| rusqlite::Error::InvalidQuery)?;

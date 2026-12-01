@@ -276,6 +276,8 @@ pub(crate) struct CostBuild {
     table: Option<std::sync::Arc<EffectiveTable>>,
     usd: f64,
     has_unpriced: bool,
+    #[serde(skip)]
+    cache_unknown: bool,
     #[serde(default)]
     priced_tokens: u64,
     #[serde(default)]
@@ -402,6 +404,8 @@ impl CostBuild {
         split_unknown: bool,
         price: Option<Price>,
     ) {
+        self.cache_unknown |= usage.cache_unknown;
+        let price = price.filter(|_| !usage.cache_unknown);
         let prompt_long = price
             .and_then(|price| {
                 if usage.speed.as_deref() == Some("fast")
@@ -556,8 +560,12 @@ impl CostBuild {
     /// independently, before `finish` fills absent categories with zero for
     /// presentation: a missing output rate makes list cost unknown while a
     /// priced input or cache-read component stays known. A component with no
-    /// tokens is a known zero.
+    /// tokens is a known zero. An unknown cache breakdown invalidates the
+    /// whole list-price estimate, including the component amounts.
     pub(crate) fn finish_step(self) -> StepCost {
+        if self.cache_unknown {
+            return StepCost::default();
+        }
         let empty = ModelCostBuild::default();
         let model = self.models.values().next().unwrap_or(&empty);
         let tokens = &model.tokens;
@@ -701,6 +709,7 @@ fn calculate_cost_with(
             prompt_size: event.tokens.input + event.tokens.cache_read,
             timestamp: event.timestamp,
             split_unknown: false,
+            cache_unknown: false,
         };
         cost.add(
             &event.model,
@@ -753,8 +762,29 @@ mod tests {
                 prompt_size: input + cache_read + write_5m + write_1h,
                 timestamp: Some(0),
                 split_unknown: false,
+                cache_unknown: false,
             },
         }
+    }
+
+    #[test]
+    fn unknown_cache_breakdown_leaves_every_list_price_component_unknown() {
+        let rates = std::sync::Arc::new(
+            runtime::adapt(include_bytes!("pricing/fixtures/models-dev.json"), 0).unwrap(),
+        );
+        let mut message = usage("claude-opus-5-5", 100, 20, 0, 0, 0);
+        let mut known = CostBuild::with_table(rates.clone());
+        known.message(&message);
+        assert!(known.finish_step().list.is_some());
+
+        message.billing.cache_unknown = true;
+        let mut unknown = CostBuild::with_table(rates);
+        unknown.message(&message);
+        assert_eq!(unknown.clone().finish_step(), super::StepCost::default());
+        let summary = unknown.finish();
+        assert_eq!(summary.usd, None);
+        assert_eq!(summary.priced_tokens, 0);
+        assert_eq!(summary.unpriced_tokens, 120);
     }
 
     #[test]

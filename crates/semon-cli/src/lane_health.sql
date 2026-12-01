@@ -30,6 +30,12 @@ compactions_by_session AS (
         sum(cache_write_5m_tokens) AS cache_write_5m_tokens,
         sum(cache_write_1h_tokens) AS cache_write_1h_tokens,
         count(*) FILTER (WHERE split_unknown) AS unknown_cache_split_steps,
+        count(*) FILTER (WHERE cache_unknown) AS cache_unknown_steps,
+        CASE
+            WHEN sum(context_tokens) FILTER (WHERE NOT cache_unknown) > 0
+            THEN sum(cache_read_tokens) FILTER (WHERE NOT cache_unknown)
+                / sum(context_tokens) FILTER (WHERE NOT cache_unknown)
+        END AS cache_hit_rate,
         sum(reasoning_tokens) AS known_reasoning_tokens,
         count(reasoning_tokens) AS steps_with_reasoning
     FROM owners o LEFT JOIN steps s USING (usage_owner) GROUP BY o.usage_owner
@@ -47,7 +53,8 @@ SELECT r.session_uid AS root_session_uid,
         'unpriced_steps': unpriced_steps, 'priced_usd_est': priced_usd_est,
         'input_tokens': input_tokens, 'output_tokens': output_tokens, 'cache_read_tokens': cache_read_tokens,
         'cache_write_5m_tokens': cache_write_5m_tokens, 'cache_write_1h_tokens': cache_write_1h_tokens,
-        'unknown_cache_split_steps': unknown_cache_split_steps, 'known_reasoning_tokens': known_reasoning_tokens,
+        'unknown_cache_split_steps': unknown_cache_split_steps, 'cache_unknown_steps': cache_unknown_steps,
+        'cache_hit_rate': cache_hit_rate, 'known_reasoning_tokens': known_reasoning_tokens,
         'steps_with_reasoning': steps_with_reasoning
     } ORDER BY usage_owner) FROM usage_totals) AS usage
 FROM root_session r

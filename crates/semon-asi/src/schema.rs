@@ -9,7 +9,7 @@ use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
 
 /// Bumped on any change to a table, column, type, class or enum set. A store whose
 /// manifest carries another version is refused (asi-store.md, Version bumps).
-pub const ASI_SCHEMA_VERSION: u32 = 6;
+pub const ASI_SCHEMA_VERSION: u32 = 7;
 
 /// Name of the generation column the writer appends to every file.
 pub const GEN_COLUMN: &str = "_gen";
@@ -354,6 +354,10 @@ pub static FACT_STEP: Table = Table {
         flag(
             "split_unknown",
             "True when the cache-write TTL split was not reported.",
+        ),
+        flag(
+            "cache_unknown",
+            "True when the split between cached and uncached input was not reported.",
         ),
         en(
             "usage_owner",
@@ -1071,6 +1075,7 @@ mod tests {
             "service_tier",
             "prompt_size_tokens",
             "split_unknown",
+            "cache_unknown",
         ] {
             assert!(step.column(name).is_some(), "fact_step lacks {name}");
         }

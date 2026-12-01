@@ -231,6 +231,164 @@ fn cold_start_warehouse_matches_semantic_origin() {
 }
 
 #[test]
+fn magpie_receipts_clear_list_prices_and_change_warehouse_evidence() {
+    let fixture = Fixture::new("magpie-cache-unknown");
+    fixture.seed("routed");
+    fixture.seed("direct");
+    fixture.admit();
+    let mut baseline = fixture.open();
+    baseline.cache_unknown = CacheUnknown::default();
+    let before = drain(&mut baseline);
+    drop(baseline);
+    let uid = "fixture/claude/routed";
+    assert_eq!(before[uid].steps[0].cost.components["cache_read"], 0.0);
+
+    let routing = fixture.root.join("routing");
+    fs::create_dir(&routing).unwrap();
+    fs::write(
+        routing.join("2026-12-01.jsonl"),
+        r#"{"session":"routed","responseId":"routed-1","usage":[{"cache_unknown":true}]}"#,
+    )
+    .unwrap();
+    let mut input = fixture.open();
+    input.cache_unknown = CacheUnknown::load(&routing);
+    let flagged = drain(&mut input);
+    drop(input);
+    let step = &flagged[uid].steps[0];
+    assert!(step.billing.cache_unknown);
+    assert_eq!(step.cost.usd_est, None);
+    assert!(step.cost.components.is_empty());
+    assert!(!flagged[uid].usage_complete);
+    assert_ne!(
+        flagged[uid].derivation.activity_generation,
+        before[uid].derivation.activity_generation
+    );
+    let direct = "fixture/claude/direct";
+    assert_eq!(
+        flagged[direct].derivation.activity_generation,
+        before[direct].derivation.activity_generation
+    );
+
+    crate::refresh_analytics_catalog(&fixture.options, || false).unwrap();
+    let path = crate::analytics_index_path(&fixture.options.cache);
+    let mut legacy = SqliteAnalyticsInput::open(&path, NAMESPACE).unwrap();
+    legacy.cache_unknown = CacheUnknown::default();
+    let budget = InputBudget {
+        max_sessions: 4,
+        max_steps: 4,
+    };
+    let initial = legacy.read_admitted(None, budget).unwrap();
+    assert!(initial.complete);
+    let unchanged = legacy
+        .read_admitted(Some(&initial.checkpoint), budget)
+        .unwrap();
+    assert!(unchanged.changes.is_empty());
+
+    drop(legacy);
+    let mut legacy = SqliteAnalyticsInput::open(&path, NAMESPACE).unwrap();
+    legacy.cache_unknown = CacheUnknown::load(&routing);
+    let updated = legacy
+        .read_admitted(Some(&initial.checkpoint), budget)
+        .unwrap();
+    assert!(updated.complete);
+    let expected: BTreeMap<_, _> = updated
+        .changes
+        .into_iter()
+        .filter_map(|change| match change {
+            SessionChange::Admitted(session) => Some((session.session_uid.clone(), *session)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(logical_rows(&flagged), logical_rows(&expected));
+}
+
+#[test]
+fn magpie_matches_continuation_receipts_to_their_native_member() {
+    let fixture = Fixture::new("magpie-continuation");
+    let root = fixture.seed("a-original");
+    fixture.seed("z-resumed");
+    let mut root_log = OpenOptions::new().append(true).open(root).unwrap();
+    writeln!(
+        root_log,
+        "{}",
+        json!({
+            "type":"continued-in", "sessionId":"a-original", "continuedInSessionId":"z-resumed",
+            "timestamp":"2026-11-24T00:02:00Z"
+        })
+    )
+    .unwrap();
+    drop(root_log);
+    fixture.admit();
+
+    let budget = InputBudget {
+        max_sessions: 2,
+        max_steps: 8,
+    };
+    let read = |input: &mut dyn AnalyticsInput<Error = rusqlite::Error>,
+                checkpoint: Option<&str>| {
+        let batch = input.read_admitted(checkpoint, budget).unwrap();
+        assert!(batch.complete);
+        let mut sessions = batch.changes.into_iter().filter_map(|change| match change {
+            SessionChange::Admitted(session) => Some(session),
+            _ => None,
+        });
+        let lineage = sessions.next().unwrap();
+        assert!(sessions.next().is_none());
+        assert_eq!(lineage.session.native_session_id, "a-original");
+        assert_eq!(lineage.source_witness.sources.len(), 2);
+        assert_eq!(lineage.steps.len(), 2);
+        (lineage, batch.checkpoint)
+    };
+
+    let path = crate::analytics_index_path(&fixture.options.cache);
+    let mut warehouse = fixture.open();
+    warehouse.cache_unknown = CacheUnknown::default();
+    let (before, warehouse_checkpoint) = read(&mut warehouse, None);
+    assert!(before.steps.iter().all(|step| !step.billing.cache_unknown));
+    drop(warehouse);
+    crate::refresh_analytics_catalog(&fixture.options, || false).unwrap();
+    let mut sqlite = SqliteAnalyticsInput::open(&path, NAMESPACE).unwrap();
+    sqlite.cache_unknown = CacheUnknown::default();
+    let (_, sqlite_checkpoint) = read(&mut sqlite, None);
+    drop(sqlite);
+
+    let routing = fixture.root.join("routing");
+    fs::create_dir(&routing).unwrap();
+    fs::write(
+        routing.join("2026-12-01.jsonl"),
+        r#"{"session":"z-resumed","responseId":"z-resumed-1","usage":[{"cache_unknown":true}]}"#,
+    )
+    .unwrap();
+
+    let mut warehouse = fixture.open();
+    warehouse.cache_unknown = CacheUnknown::load(&routing);
+    let (after, _) = read(&mut warehouse, Some(&warehouse_checkpoint));
+    assert_ne!(
+        before.derivation.activity_generation,
+        after.derivation.activity_generation
+    );
+    let flags: BTreeMap<_, _> = after
+        .steps
+        .iter()
+        .map(|step| {
+            (
+                step.step_uid.rsplit('/').next().unwrap(),
+                step.billing.cache_unknown,
+            )
+        })
+        .collect();
+    assert_eq!(
+        flags,
+        BTreeMap::from([("a-original-1", false), ("z-resumed-1", true)])
+    );
+
+    let mut sqlite = SqliteAnalyticsInput::open(&path, NAMESPACE).unwrap();
+    sqlite.cache_unknown = CacheUnknown::load(&routing);
+    let (legacy, _) = read(&mut sqlite, Some(&sqlite_checkpoint));
+    assert_eq!(after.steps, legacy.steps);
+}
+
+#[test]
 fn copilot_session_fact_requires_committed_start_evidence() {
     use semon_asi::Cell;
 
