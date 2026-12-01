@@ -855,11 +855,11 @@ struct TtlRates {
     one_hour: Option<f64>,
 }
 
-fn v2_ttl_rates(value: &Value, field: &str, input_path: &[&str]) -> io::Result<TtlRates> {
+fn v2_ttl_rates(value: &Value, field: &str) -> io::Result<TtlRates> {
     let mut object = value
         .as_object()
         .ok_or_else(|| invalid(format!("field {field}: invalid cost object")))?;
-    for key in input_path.iter().copied().chain(["cache", "write"]) {
+    for key in ["text", "input", "cache", "write"] {
         let Some(child) = object.get(key) else {
             return Ok(TtlRates::default());
         };
@@ -871,10 +871,15 @@ fn v2_ttl_rates(value: &Value, field: &str, input_path: &[&str]) -> io::Result<T
     for (key, target) in [("5m", &mut rates.five_minutes), ("1h", &mut rates.one_hour)] {
         if let Some(value) = object.get(key).filter(|value| !value.is_null()) {
             let rate = value.as_f64().ok_or_else(|| {
-                invalid(format!("field {field}.cache.write.{key}: nonnumeric rate"))
+                invalid(format!(
+                    "field {field}.text.input.cache.write.{key}: nonnumeric rate"
+                ))
             })?;
-            validate_rate(rate)
-                .map_err(|_| invalid(format!("field {field}.cache.write.{key}: invalid rate")))?;
+            validate_rate(rate).map_err(|_| {
+                invalid(format!(
+                    "field {field}.text.input.cache.write.{key}: invalid rate"
+                ))
+            })?;
             *target = Some(rate);
         }
     }
@@ -882,9 +887,6 @@ fn v2_ttl_rates(value: &Value, field: &str, input_path: &[&str]) -> io::Result<T
 }
 
 fn v2_context_ttls(cost: &Value, threshold: u64) -> io::Result<Option<TtlRates>> {
-    if let Some(rates) = v2_override_ttls(cost, threshold)? {
-        return Ok(Some(rates));
-    }
     let Some(tiers) = cost.get("tiers").filter(|v| !v.is_null()) else {
         return Ok(None);
     };
@@ -899,52 +901,8 @@ fn v2_context_ttls(cost: &Value, threshold: u64) -> io::Result<Option<TtlRates>>
             }
             rates = Some(v2_ttl_rates(
                 entry.get("cost").unwrap_or(entry),
-                "cost.tiers[].cost.text.input",
-                &["text", "input"],
+                "cost.tiers[].cost",
             )?);
-        }
-    }
-    Ok(rates)
-}
-
-fn v2_override_ttls(cost: &Value, threshold: u64) -> io::Result<Option<TtlRates>> {
-    const FIELD: &str = "cost.text.input.overrides";
-    let Some(overrides) = cost
-        .pointer("/text/input/overrides")
-        .filter(|v| !v.is_null())
-    else {
-        return Ok(None);
-    };
-    let entries = overrides
-        .as_array()
-        .ok_or_else(|| invalid(format!("field {FIELD}: invalid array")))?;
-    let mut rates = None;
-    for entry in entries {
-        let when = entry
-            .get("when")
-            .and_then(Value::as_object)
-            .ok_or_else(|| invalid(format!("field {FIELD}: invalid when object")))?;
-        let Some(context) = when.get("context") else {
-            continue;
-        };
-        let context = context
-            .as_object()
-            .ok_or_else(|| invalid(format!("field {FIELD}: invalid context object")))?;
-        let Some(gt) = context.get("gt") else {
-            continue;
-        };
-        let size = gt
-            .as_u64()
-            .filter(|size| *size > 0)
-            .ok_or_else(|| invalid(format!("field {FIELD}: invalid context boundary")))?;
-        // Regional conditions and bounded ranges do not describe the v1 tier.
-        if size == threshold && when.len() == 1 && context.len() == 1 {
-            if rates.is_some() {
-                return Err(invalid(format!(
-                    "field {FIELD}: duplicate context boundary"
-                )));
-            }
-            rates = Some(v2_ttl_rates(entry, FIELD, &[])?);
         }
     }
     Ok(rates)
@@ -1119,7 +1077,7 @@ fn supplement_v2(
             }
             continue;
         };
-        let base = match v2_ttl_rates(cost, "cost.text.input", &["text", "input"]) {
+        let base = match v2_ttl_rates(cost, "cost") {
             Ok(rates) => rates,
             Err(error) => {
                 eprintln!("semon: ignored models.dev v2 provider anthropic model {id} {error}");
@@ -1653,36 +1611,6 @@ mod tests {
     }
 
     #[test]
-    fn haiku_context_write_rates_start_on_first_v2_observation() {
-        // The v2 fixture's Haiku input costs come from models.dev 3011461e.
-        let model = "claude-haiku-5-5";
-        let mut v1 = fixture();
-        v1["anthropic"]["models"][model] = serde_json::json!({
-            "id":model,
-            "cost":{"input":0.1,"output":0.5,"cache_read":0.01,
-                "tiers":[{"tier":{"type":"context","size":100000},"input":0.5,
-                    "output":2.5,"cache_read":0.05}]}
-        });
-        let v1 = serde_json::to_vec(&v1).unwrap();
-        let prior = adapt(&v1, 100).unwrap();
-        let mut observed = adapt(&v1, 200).unwrap();
-        supplement_v2(&mut observed, &v1, V2_FIXTURE, 200, Some(&prior)).unwrap();
-        observed.observe_rates(Some(&prior)).unwrap();
-
-        let before = observed.execution_price("anthropic", model, 199).unwrap();
-        assert_eq!(before.long_context.unwrap().cache_write_5m, None);
-        let current = observed.execution_price("anthropic", model, 200).unwrap();
-        let long = current.long_context.unwrap();
-        assert_eq!(long.threshold_tokens, 100_000);
-        assert_eq!(long.cache_write_5m, Some(0.625));
-        assert_eq!(long.cache_write_1h, Some(1.0));
-        assert_eq!(
-            observed.providers["anthropic"][model].provenance["long_context.cache_write_5m"],
-            "models_dev_v2"
-        );
-    }
-
-    #[test]
     fn optional_v2_failure_and_invalid_entries_keep_prior_ttl_while_v1_advances() {
         let mut v1 = fixture();
         v1["anthropic"]["models"]["claude-new"] = serde_json::json!({
@@ -2168,16 +2096,15 @@ mod tests {
     }
 
     #[test]
-    fn v2_context_history_survives_shape_changes_and_malformed_overrides() {
+    fn malformed_v2_context_size_preserves_only_the_matching_ttl_history() {
         let mut previous = None;
-        for (at, v1_size, context) in [
-            (100, 272000, None), // original cost.tiers input
-            (150, 272000, Some(serde_json::json!("invalid"))),
-            (200, 272000, Some(serde_json::json!({"gt":"272000"}))),
-            (300, 272000, Some(serde_json::json!({"gt":272000}))),
-            (400, 272000, Some(serde_json::json!({"gt":300000}))), // no matching tier
-            (500, 300000, Some(serde_json::json!({"gt":300000}))),
-            (600, 300000, None), // tier removed
+        for (at, v1_size, v2_size) in [
+            (100, 200000, Value::from(200000)),
+            (200, 200000, Value::from("200000")),
+            (300, 200000, Value::from(200000)),
+            (400, 200000, Value::from(300000)), // valid, no matching tier
+            (500, 300000, Value::from(300000)),
+            (600, 300000, Value::Null), // tier removed
         ] {
             let mut v1 = fixture();
             v1["anthropic"]["models"]["claude-new"] = serde_json::json!({
@@ -2188,13 +2115,10 @@ mod tests {
             let mut v2: Value = serde_json::from_slice(V2_FIXTURE).unwrap();
             let cost = &mut v2["anthropic"]["models"]["claude-new"]["cost"];
             cost["text"]["input"]["cache"]["write"]["1h"] = Value::from(at);
-            if at != 100 {
+            if v2_size.is_null() {
                 cost.as_object_mut().unwrap().remove("tiers");
-            }
-            if let Some(context) = context {
-                cost["text"]["input"]["overrides"] = serde_json::json!([{
-                    "when":{"context":context},"cache":{"write":{"5m":5.5,"1h":8.0}}
-                }]);
+            } else {
+                cost["tiers"][0]["tier"]["size"] = v2_size;
             }
             let mut next = adapt(&v1, at).unwrap();
             supplement_v2(
@@ -2234,7 +2158,7 @@ mod tests {
         assert_eq!(
             intervals,
             [
-                (272000, 100, 100, Some(400), 8.0),
+                (200000, 100, 100, Some(400), 8.0),
                 (300000, 500, 500, Some(600), 8.0)
             ]
         );

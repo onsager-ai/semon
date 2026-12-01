@@ -32,24 +32,6 @@
           ]
         }
       },
-      "claude-haiku-5-5": {
-        "id": "claude-haiku-5-5",
-        "cost": {
-          "text": {
-            "input": {
-              "price": 0.1,
-              "cache": { "read": 0.01, "write": { "5m": 0.125, "1h": 0.2 } },
-              "overrides": [
-                {
-                  "when": { "context": { "gt": 100000 } },
-                  "price": 0.5,
-                  "cache": { "read": 0.05, "write": { "5m": 0.625, "1h": 1 } }
-                }
-              ]
-            }
-          }
-        }
-      },
       "claude-new-alias": {
         "id": "claude-new-alias",
         "cost": {

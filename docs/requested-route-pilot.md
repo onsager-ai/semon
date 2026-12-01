@@ -47,9 +47,8 @@ differ. [Magpie resolver](https://github.com/yetone/magpie/blob/9c68fed9588e6a00
 · [Reviewed deployment map](https://github.com/tikazyq/infra/blob/a9db216f5e908ebff810c4b6f3f26eded82c9bbc/inventory/magpie-catalog-map.json#L15-L26)
 
 The scenario uses standard list rates, including when speed and service tier
-are absent. A known
-fast step stays outside that scenario. Both calculations require observed rates
-that were already learned at execution, including the rates for every nonzero
+are absent. A known fast step stays outside that scenario. Both calculations
+require observed rates already learned at execution for every nonzero
 billing category. An observed context boundary still selects the relevant tier
 if it has published no monetary rates.
 
