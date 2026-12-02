@@ -154,6 +154,13 @@ fn native_reply_content(mut body: Value, id: &str) -> Value {
             assert_eq!(entry["address"]["entry_id"], entry["entry_id"]);
             let entry_binding = entry["address"].as_object_mut().unwrap().remove("binding");
             assert_eq!(entry_binding.as_ref(), Some(&binding));
+            if let Some(call) = entry
+                .pointer_mut("/tool_outcome/call")
+                .and_then(Value::as_object_mut)
+            {
+                assert_eq!(call.get("binding"), Some(&binding));
+                call.remove("binding");
+            }
         }
         for preview in body["relationship_context"]["previews"]
             .as_object_mut()

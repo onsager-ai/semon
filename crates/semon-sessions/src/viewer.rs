@@ -5425,8 +5425,18 @@ mod tests {
                         assert_eq!(id.len(), 64);
                         assert!(id.bytes().all(|byte| byte.is_ascii_hexdigit()));
                         entry.as_object_mut().unwrap().remove("entry_id");
-                        entry["address"].as_object_mut().unwrap().remove("entry_id");
-                        entry["address"].as_object_mut().unwrap().remove("binding");
+                        let address = entry["address"].as_object_mut().unwrap();
+                        let entry_id = address.remove("entry_id");
+                        let binding = address.remove("binding");
+                        if let Some(call) = entry
+                            .pointer_mut("/tool_outcome/call")
+                            .and_then(Value::as_object_mut)
+                        {
+                            assert_eq!(call.get("binding"), binding.as_ref());
+                            assert_eq!(call.get("entry_id"), entry_id.as_ref());
+                            call.remove("binding");
+                            call.remove("entry_id");
+                        }
                         entry
                     })
                     .collect::<Vec<_>>()

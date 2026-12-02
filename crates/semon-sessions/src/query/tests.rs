@@ -156,7 +156,14 @@ fn selected_codex_pages_survive_multi_segment_sealing() {
             for entry in &mut entries {
                 // The carrier changed, so addresses carry a new binding. The
                 // native entry, provenance and record address stay the same.
-                entry["address"].as_object_mut().unwrap().remove("binding");
+                let binding = entry["address"].as_object_mut().unwrap().remove("binding");
+                if let Some(call) = entry
+                    .pointer_mut("/tool_outcome/call")
+                    .and_then(Value::as_object_mut)
+                {
+                    assert_eq!(call.get("binding"), binding.as_ref());
+                    call.remove("binding");
+                }
             }
             entries
         };
