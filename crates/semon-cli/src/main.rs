@@ -1311,7 +1311,7 @@ fn run_receive(args: ReceiveArgs) -> Result<(), String> {
 fn should_start_pricing_refresh(command: &Command) -> bool {
     matches!(
         command,
-        Command::Receive(_)
+        Command::Receive(ReceiveArgs::Serve(..))
             | Command::Mcp(_)
             | Command::Materialize(MaterializeArgs { watch: true, .. })
             | Command::Sessions(SessionsArgs { serve: true, .. })
@@ -2875,16 +2875,29 @@ mod tests {
             })
         };
 
-        let receive = Command::Receive(ReceiveArgs::Machines {
+        let receive = Command::Receive(ReceiveArgs::Serve(
+            semon_push::serve::ServeOptions::new(PathBuf::new()),
+            None,
+        ));
+        let machines = Command::Receive(ReceiveArgs::Machines {
             dir: PathBuf::new(),
         });
         assert!(should_start_pricing_refresh(&receive));
+        assert!(!should_start_pricing_refresh(&machines));
+        assert!(!should_start_pricing_refresh(&Command::Receive(
+            ReceiveArgs::Name {
+                dir: PathBuf::new(),
+                id: String::new(),
+                name: None,
+            }
+        )));
         assert!(should_start_pricing_refresh(&Command::Mcp(
             HomeArgs::default()
         )));
         assert!(should_start_pricing_refresh(&materialize(true)));
         assert!(should_start_pricing_refresh(&sessions(false, true)));
         assert!(should_start_pricing_refresh(&sessions(true, false)));
+        assert!(!should_start_pricing_refresh(&sessions(false, false)));
         assert!(!should_start_pricing_refresh(&materialize(false)));
         assert!(!should_start_pricing_refresh(&Command::Version));
     }
