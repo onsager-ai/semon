@@ -297,34 +297,35 @@ fn native_transcript_adds_scoped_usage_to_a_populated_v6_store() {
 }
 
 #[test]
-fn batch_transcripts_ingest_linked_conversations_and_skip_missing_files() {
+fn batch_transcripts_skip_missing_files_and_ambiguous_bindings() {
     let home = fixture::Fixture::new();
     let local = &home.root;
     let (db, native) = sources(local, "fixture east");
     drop(native);
 
-    // Give fixture-missing an ACP conversation without a transcript file.
-    fs::copy(
-        local.join("conversations/fixture-next.db"),
-        local.join("conversations/fixture-missing.db"),
-    )
-    .unwrap();
-    Connection::open(local.join("conversations/fixture-missing.db"))
-        .unwrap()
-        .execute(
-            "UPDATE trajectory_meta SET cascade_id = 'fixture-missing'",
-            [],
-        )
-        .unwrap();
+    for conversation in ["fixture-missing", "fixture-ambiguous"] {
+        let path = local.join(format!("conversations/{conversation}.db"));
+        fs::copy(local.join("conversations/fixture-next.db"), &path).unwrap();
+        Connection::open(path)
+            .unwrap()
+            .execute("UPDATE trajectory_meta SET cascade_id = ?1", [conversation])
+            .unwrap();
+    }
     db.execute_batch(
         r#"INSERT INTO orchestration_v2_projection_threads VALUES
             ('cascade-thread', NULL, NULL, '{}'),
-            ('missing-thread', NULL, NULL, '{}');
+            ('missing-thread', NULL, NULL, '{}'),
+            ('ambiguous-thread', NULL, NULL, '{}'),
+            ('competing-thread', NULL, NULL, '{}');
          INSERT INTO orchestration_v2_projection_provider_threads VALUES
             ('cascade-provider', 'cascade-thread', 'antigravity', 'antigravity',
              '{"nativeThreadRef":{"driver":"antigravity","strength":"strong","nativeId":"fixture-cascade+"}}'),
             ('missing-provider', 'missing-thread', 'antigravity', 'antigravity',
-             '{"nativeThreadRef":{"driver":"antigravity","strength":"strong","nativeId":"fixture-missing"}}');
+             '{"nativeThreadRef":{"driver":"antigravity","strength":"strong","nativeId":"fixture-missing"}}'),
+            ('ambiguous-provider', 'ambiguous-thread', 'antigravity', 'antigravity',
+             '{"nativeThreadRef":{"driver":"antigravity","strength":"strong","nativeId":"fixture-ambiguous"}}'),
+            ('competing-provider', 'competing-thread', 'antigravity', 'antigravity',
+             '{"nativeThreadRef":{"driver":"antigravity","strength":"strong","nativeId":"fixture-ambiguous"}}');
          WITH missing_runs(run_id) AS (
             VALUES ('missing-run-1'), ('missing-run-2'), ('missing-run-3'), ('missing-run-4')
          )
@@ -336,12 +337,17 @@ fn batch_transcripts_ingest_linked_conversations_and_skip_missing_files() {
          SELECT run_id || '-attempt-1', thread_id, run_id, provider_thread_id,
                 provider_instance_id, 1, 'completed', NULL, '{"nativeThreadId":"fixture-missing"}'
          FROM orchestration_v2_projection_runs
-         WHERE provider_thread_id = 'missing-provider';"#,
+         WHERE provider_thread_id = 'missing-provider';
+         INSERT INTO orchestration_v2_projection_runs VALUES
+            ('ambiguous-run', 'ambiguous-thread', 'ambiguous-provider', 'antigravity', 'completed', '{}');
+         INSERT INTO orchestration_v2_projection_run_attempts VALUES
+            ('ambiguous-attempt', 'ambiguous-thread', 'ambiguous-run', 'ambiguous-provider',
+             'antigravity', 1, 'completed', NULL, '{"nativeThreadId":"fixture-ambiguous"}');"#,
     )
     .unwrap();
 
     let account = local.join("userdata/providers/antigravity/fixture-account");
-    for conversation in ["fixture-next", "fixture-cascade+"] {
+    for conversation in ["fixture-ambiguous", "fixture-next", "fixture-cascade+"] {
         home.write(
             account
                 .join(format!(
@@ -390,6 +396,25 @@ fn batch_transcripts_ingest_linked_conversations_and_skip_missing_files() {
         )["rows"],
         json!([[4]])
     );
+    assert_eq!(
+        query(
+            local,
+            "SELECT run_id FROM fact_antigravity_run WHERE session_uid = ?",
+            &json!([format!("{origin}/antigravity/fixture-ambiguous")]).to_string(),
+        )["rows"],
+        json!([["ambiguous-run"]])
+    );
+
+    let result = materialize_command(local, false)
+        .arg("--antigravity-transcript-account")
+        .arg(&account)
+        .args(["--antigravity-transcript-conversation", "fixture-ambiguous"])
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains(
+        "transcript requires one strong binding to the authorized Antigravity provider instance"
+    ));
 }
 
 #[test]

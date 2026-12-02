@@ -85,6 +85,9 @@ impl ManagedAntigravitySources {
                     |row| row.get::<_, u32>(0),
                 ).map_err(|error| source_error("T3 transcript binding", error))?;
                 if session.current.len() != 1 || references != 1 {
+                    if source.conversation_id.is_none() {
+                        continue;
+                    }
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         "transcript requires one strong binding to the authorized Antigravity provider instance",
