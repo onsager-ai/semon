@@ -1,9 +1,23 @@
 //! Metadata-only reads from one T3 orchestration projection snapshot.
 
-use std::{io, path::Path};
+use std::{collections::HashMap, io, path::Path};
 
 use rusqlite::{Connection, OpenFlags, Row};
-use semon_asi::projection::t3::{InteractionHour, Run, Snapshot, Wait};
+use semon_asi::input::UNKNOWN_REPO_KEY;
+use semon_asi::projection::t3::{InteractionHour, Run, Snapshot, Thread, Wait};
+
+// T3 persists projects separately from the v2 thread projection. The project
+// table contains the title and workspace root, but no repository identity.
+const THREADS: &str = "
+    SELECT t.thread_id, t.project_id,
+           CASE WHEN json_type(t.payload_json, '$.lineage.parentThreadId') = 'text'
+                THEN nullif(t.payload_json ->> '$.lineage.parentThreadId', '') END,
+           CASE WHEN json_type(t.payload_json, '$.lineage.relationshipToParent') = 'text'
+                THEN nullif(t.payload_json ->> '$.lineage.relationshipToParent', '') END,
+           p.title, p.workspace_root, t.created_at, t.updated_at
+      FROM orchestration_v2_projection_threads t
+      LEFT JOIN projection_projects p ON p.project_id = t.project_id
+     ORDER BY t.thread_id";
 
 // Keep the owner predicates aligned with Ostrom. JSON is only inspected inside
 // SQLite and neither payload objects nor any message, question, or answer
@@ -103,6 +117,21 @@ pub(crate) fn read(path: &Path) -> io::Result<Snapshot> {
 
 fn read_snapshot(path: &Path) -> rusqlite::Result<Snapshot> {
     let db = open_source(path)?;
+    let mut threads = rows(&db, THREADS, |row| {
+        Ok(Thread {
+            thread_id: row.get(0)?,
+            project_id: row.get(1)?,
+            parent_thread_id: row.get(2)?,
+            root_thread_id: None,
+            relationship_to_parent: row.get(3)?,
+            repo_key: UNKNOWN_REPO_KEY.into(),
+            project_title: row.get(4)?,
+            workspace_root: row.get(5)?,
+            created_at: required_time(row, 6)?,
+            updated_at: required_time(row, 7)?,
+        })
+    })?;
+    resolve_roots(&mut threads);
     let interactions = rows(&db, INTERACTIONS, |row| {
         Ok(InteractionHour {
             hour_start: row.get(0)?,
@@ -143,10 +172,49 @@ fn read_snapshot(path: &Path) -> rusqlite::Result<Snapshot> {
         })
     })?;
     Ok(Snapshot {
+        threads,
         interactions,
         waits,
         runs,
     })
+}
+
+fn resolve_roots(threads: &mut [Thread]) {
+    let by_id: HashMap<_, _> = threads
+        .iter()
+        .map(|thread| (thread.thread_id.as_str(), thread))
+        .collect();
+    let mut roots = HashMap::with_capacity(threads.len());
+    let mut path = Vec::new();
+    for &thread_id in by_id.keys() {
+        let mut current = thread_id;
+        let root = loop {
+            if let Some(&root) = roots.get(current) {
+                break root;
+            }
+            let Some(thread) = by_id.get(current) else {
+                break None;
+            };
+            let Some(parent) = thread.parent_thread_id.as_deref() else {
+                break (!thread.is_subagent()).then_some(current);
+            };
+            // A second visit before this walk completes is a cycle.
+            roots.insert(current, None);
+            path.push(current);
+            current = parent;
+        };
+        roots.insert(thread_id, root);
+        for id in path.drain(..) {
+            roots.insert(id, root);
+        }
+    }
+    let resolved: Vec<_> = threads
+        .iter()
+        .map(|thread| roots[thread.thread_id.as_str()].map(str::to_owned))
+        .collect();
+    for (thread, root) in threads.iter_mut().zip(resolved) {
+        thread.root_thread_id = root;
+    }
 }
 
 pub(crate) fn open_source(path: &Path) -> rusqlite::Result<Connection> {

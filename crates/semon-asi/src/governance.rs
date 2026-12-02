@@ -645,6 +645,9 @@ fn origin_local_identifier(name: &str) -> bool {
         "native_session_id"
             | "trajectory_id"
             | "thread_id"
+            | "project_id"
+            | "parent_thread_id"
+            | "root_thread_id"
             | "provider_instance_id"
             | "request_id"
             | "run_id"
@@ -1504,6 +1507,10 @@ mod tests {
             ("fact_t3_run", "run_id"),
             ("fact_t3_run", "thread_id"),
             ("fact_t3_run", "provider_instance_id"),
+            ("dim_t3_thread", "thread_id"),
+            ("dim_t3_thread", "project_id"),
+            ("dim_t3_thread", "parent_thread_id"),
+            ("dim_t3_thread", "root_thread_id"),
         ];
         for (table, field) in dimensions {
             assert_eq!(
@@ -1522,7 +1529,7 @@ mod tests {
     }
 
     #[test]
-    fn t3_run_and_wait_metadata_can_pass_governance_without_local_ids() {
+    fn t3_metadata_can_pass_governance_without_local_ids() {
         for (table, row) in [
             (
                 "fact_t3_wait",
@@ -1538,6 +1545,13 @@ mod tests {
                     "requested_at": 1000, "failed": true, "selected_model": "example/model",
                 })),
             ),
+            (
+                "dim_t3_thread",
+                object(serde_json::json!({
+                    "machine_key": "hp-code-2", "repo_key": "unknown", "thread_role": "subagent",
+                    "created_at": 1000, "updated_at": 2000,
+                })),
+            ),
         ] {
             let fields: Vec<_> = row.keys().map(String::as_str).collect();
             for destination in [Destination::Receiver, Destination::Hub] {
@@ -1545,7 +1559,13 @@ mod tests {
                 let projected = project_derived_row(&grant, table, &row).unwrap();
                 assert_eq!(projected.fields, row);
                 let wire = serialize_governed_row(&projected).unwrap();
-                for id in ["request_id", "thread_id", "run_id", "provider_instance_id"] {
+                for id in [
+                    "request_id",
+                    "thread_id",
+                    "run_id",
+                    "provider_instance_id",
+                    "project_id",
+                ] {
                     assert!(!wire.contains(id));
                 }
             }

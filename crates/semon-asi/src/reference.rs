@@ -8,8 +8,8 @@ use std::fmt::Write;
 use crate::schema::{
     ACTIVITY, ASI_SCHEMA_VERSION, COMPACTION_TRIGGER, COMPUTATION_STATUS, CONTEXT_BAND, Class,
     Column, DIM_SESSION, FACT_LABEL, FACT_STEP, INITIATOR, Kind, PARENT_METHOD, PRICE_STATUS,
-    PRICE_UNIT, RATE_KIND, ROLE, SOURCE_STATUS, STATUS, T3_RUN_STATUS, T3_WAIT_KIND,
-    T3_WAIT_STATUS, TARGET_TYPE, TRIGGER, Table, Type, USAGE_OWNER, WASTE_KIND,
+    PRICE_UNIT, RATE_KIND, ROLE, SOURCE_STATUS, STATUS, T3_RUN_STATUS, T3_THREAD_ROLE,
+    T3_WAIT_KIND, T3_WAIT_STATUS, TARGET_TYPE, TRIGGER, Table, Type, USAGE_OWNER, WASTE_KIND,
     table as schema_table,
 };
 
@@ -164,6 +164,10 @@ pub const ENUMS: &[EnumDefinition] = &[
     EnumDefinition {
         name: "price_unit",
         values: PRICE_UNIT,
+    },
+    EnumDefinition {
+        name: "t3_thread_role",
+        values: T3_THREAD_ROLE,
     },
     EnumDefinition {
         name: "t3_wait_kind",

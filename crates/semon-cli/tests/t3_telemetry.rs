@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 
 const SCHEMA: &str = include_str!("../../../tests/fixtures/compatibility/t3-telemetry.sql");
 const PRIVATE: &str = "PRIVATE_FIXTURE_BODY";
+const FACTORY_SQL: &str = include_str!("../../../docs/reference/factory-metrics-sql.md");
 
 fn materialize(home: &fixture::Fixture, t3_db: Option<&Path>) {
     let mut command = home.command(env!("CARGO_BIN_EXE_semon"));
@@ -52,8 +53,43 @@ fn query(home: &fixture::Fixture, sql: &str) -> Value {
     );
     assert!(!stdout.contains(PRIVATE));
     let report: Value = serde_json::from_str(&stdout).unwrap();
-    assert_eq!(report["asi_schema_version"], 8);
+    assert_eq!(report["asi_schema_version"], 9);
     report["rows"].clone()
+}
+
+fn verify_factory_queries(home: &fixture::Fixture) {
+    let results: Vec<_> = FACTORY_SQL
+        .split("```sql\n")
+        .skip(1)
+        .map(|block| query(home, block.split_once("\n```").unwrap().0))
+        .collect();
+    let [touches, lane_touches, _, waits, worker_runs] = results.as_slice() else {
+        panic!("expected five factory digest queries");
+    };
+    assert_eq!(
+        *touches,
+        json!([[20261201, 6, 3, 2, 1, 4, 3], [20261130, 0, 0, 0, 0, 1, 0]])
+    );
+    assert_eq!(
+        *lane_touches,
+        json!([[20261201, "hp-code-2", "thread-codex", "unknown", 2]])
+    );
+    assert!(waits.as_array().unwrap().iter().any(|row| {
+        row[1] == "thread-codex" && row[3] == "user_input" && row[4] == "resolved" && row[5] == 3
+    }));
+    assert_eq!(
+        *worker_runs,
+        json!([[
+            "hp-code-2",
+            "thread-codex",
+            "unknown",
+            "subagent",
+            null,
+            1,
+            14.0,
+            14.0
+        ]])
+    );
 }
 
 #[test]
@@ -75,11 +111,12 @@ fn standalone_t3_materialization_publishes_and_replaces_only_its_machine() {
             &home,
             "SELECT
         (SELECT count(*) FROM dim_t3_source),
+        (SELECT count(*) FROM dim_t3_thread),
         (SELECT count(*) FROM fact_t3_owner_interaction_hour),
         (SELECT count(*) FROM fact_t3_wait),
         (SELECT count(*) FROM fact_t3_run)"
         ),
-        json!([[0, 0, 0, 0]])
+        json!([[0, 0, 0, 0, 0]])
     );
 
     materialize(&home, Some(&path));
@@ -105,6 +142,32 @@ fn standalone_t3_materialization_publishes_and_replaces_only_its_machine() {
                 .collect::<Vec<_>>()
         );
     }
+    assert_eq!(
+        query(
+            &home,
+            "SELECT thread_id, project_id, parent_thread_id, root_thread_id, relationship_to_parent,
+        thread_role, repo_key, project_title, workspace_root, updated_at > created_at
+        FROM dim_t3_thread ORDER BY thread_id"
+        ),
+        json!([
+            ["thread-ag", "project-fixture", "thread-claude", "thread-codex", null,
+             "subagent", "unknown", "Fixture project", "/fixture/workspace", true],
+            ["thread-claude", "project-fixture", "thread-codex", "thread-codex", "subagent",
+             "subagent", "unknown", "Fixture project", "/fixture/workspace", true],
+            ["thread-codex", "project-fixture", null, "thread-codex", null,
+             "top_level", "unknown", "Fixture project", "/fixture/workspace", true],
+            ["thread-custom", "removed-project", null, "thread-custom", null,
+             "top_level", "unknown", null, null, true],
+            ["thread-cycle-a", "project-fixture", "thread-cycle-b", null, null,
+             "subagent", "unknown", "Fixture project", "/fixture/workspace", true],
+            ["thread-cycle-b", "project-fixture", "thread-cycle-a", null, null,
+             "subagent", "unknown", "Fixture project", "/fixture/workspace", true],
+            ["thread-missing-parent", "project-fixture", "removed-thread", null, null,
+             "subagent", "unknown", "Fixture project", "/fixture/workspace", true],
+            ["thread-role-only", "project-fixture", null, null, "subagent",
+             "subagent", "unknown", "Fixture project", "/fixture/workspace", true]
+        ])
+    );
     assert_eq!(
         query(
             &home,
@@ -331,6 +394,7 @@ fn standalone_t3_materialization_publishes_and_replaces_only_its_machine() {
 
     materialize(&home, Some(&path));
     assert_eq!(query(&home, hours), expected_hours);
+    verify_factory_queries(&home);
     home.write(hostname, b"t3-sg\n");
     materialize(&home, Some(&path));
     home.write(hostname, b"hp-code-2\n");
@@ -339,7 +403,8 @@ fn standalone_t3_materialization_publishes_and_replaces_only_its_machine() {
             "DELETE FROM orchestration_v2_projection_messages;
         DELETE FROM orchestration_v2_projection_runtime_requests;
         DELETE FROM orchestration_v2_projection_turn_items;
-        DELETE FROM orchestration_v2_projection_runs",
+        DELETE FROM orchestration_v2_projection_runs;
+        DELETE FROM orchestration_v2_projection_threads",
         )
         .unwrap();
     materialize(&home, Some(&path));
@@ -351,12 +416,13 @@ fn standalone_t3_materialization_publishes_and_replaces_only_its_machine() {
         s.latest_interaction_at IS NOT NULL, s.latest_run_at IS NOT NULL,
         (SELECT count(*) FROM fact_t3_owner_interaction_hour h WHERE h.machine_key = s.machine_key),
         (SELECT count(*) FROM fact_t3_wait w WHERE w.machine_key = s.machine_key),
-        (SELECT count(*) FROM fact_t3_run r WHERE r.machine_key = s.machine_key)
+        (SELECT count(*) FROM fact_t3_run r WHERE r.machine_key = s.machine_key),
+        (SELECT count(*) FROM dim_t3_thread t WHERE t.machine_key = s.machine_key)
         FROM dim_t3_source s ORDER BY s.machine_key"
         ),
         json!([
-            ["hp-code-2", false, false, false, 0, 0, 0],
-            ["t3-sg", true, true, true, 4, 8, 5]
+            ["hp-code-2", false, false, false, 0, 0, 0, 0],
+            ["t3-sg", true, true, true, 4, 8, 5, 8]
         ])
     );
 }
