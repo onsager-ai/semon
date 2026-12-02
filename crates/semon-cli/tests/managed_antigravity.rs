@@ -157,7 +157,7 @@ fn native_transcript_adds_scoped_usage_to_a_populated_v6_store() {
     let expected = json!([
         [
             uid,
-            1,
+            4,
             "planner_response",
             "gemini-4-neon-high",
             38789,
@@ -169,7 +169,7 @@ fn native_transcript_adds_scoped_usage_to_a_populated_v6_store() {
         ],
         [
             uid,
-            2,
+            8,
             "planner_response",
             "gemini-4-neon-high",
             0,
@@ -181,7 +181,7 @@ fn native_transcript_adds_scoped_usage_to_a_populated_v6_store() {
         ],
         [
             uid,
-            327,
+            9,
             "checkpoint",
             null,
             7423,
@@ -283,16 +283,33 @@ fn native_transcript_adds_scoped_usage_to_a_populated_v6_store() {
     let result = publish();
     assert!(!result.status.success());
     assert!(String::from_utf8_lossy(&result.stderr).contains("incomplete or oversized record"));
-    home.write(
-        &transcript,
-        format!("{TRANSCRIPT}{}\n", TRANSCRIPT.lines().last().unwrap()).as_bytes(),
-    );
-    let result = publish();
-    assert!(!result.status.success());
-    assert!(
-        String::from_utf8_lossy(&result.stderr).contains("step indices must strictly increase")
-    );
-    assert_eq!(query(local, sql, "[]")["rows"], expected);
+    for (case, step_index) in [
+        ("adjacent duplicate", 9),
+        ("non-adjacent duplicate", 4),
+        ("negative index", -1),
+    ] {
+        // Even records excluded from analytics must have valid indices.
+        let invalid_step = json!({
+            "step_index": step_index,
+            "source": "MODEL",
+            "type": "GENERIC",
+            "status": "ERROR",
+            "created_at": "2026-11-29T02:30:18Z",
+            "error": PRIVATE,
+        });
+        home.write(
+            &transcript,
+            format!("{TRANSCRIPT}{invalid_step}\n").as_bytes(),
+        );
+        let result = publish();
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(!result.status.success(), "accepted {case}");
+        assert!(
+            stderr.contains("step indices must be non-negative and unique"),
+            "{case}: {stderr}"
+        );
+        assert_eq!(query(local, sql, "[]")["rows"], expected);
+    }
     assert_eq!(baseline(), before);
 }
 
