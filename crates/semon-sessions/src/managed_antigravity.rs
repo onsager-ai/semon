@@ -58,6 +58,7 @@ impl ManagedAntigravitySources {
         self.link(&t3, &mut native)
             .map_err(|e| source_error("T3 projections", e))?;
         if let Some(source) = &self.transcript {
+            source.validate_account_root()?;
             let selected: Vec<String> = match &source.conversation_id {
                 Some(id) => vec![id.clone()],
                 None => native
@@ -72,9 +73,6 @@ impl ManagedAntigravitySources {
                         "transcript lacks a matching ACP conversation",
                     ));
                 };
-                if session.current.is_empty() && source.conversation_id.is_none() {
-                    continue;
-                }
                 // Check for competing references even outside the selected instance.
                 // Neither current nor historical T3 IDs are attributed to the steps.
                 let references = t3.query_row(

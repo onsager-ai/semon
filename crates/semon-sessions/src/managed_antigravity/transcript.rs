@@ -28,6 +28,22 @@ struct NativeStep {
 }
 
 impl AntigravityTranscriptSource {
+    pub(super) fn validate_account_root(&self) -> io::Result<()> {
+        let metadata = std::fs::metadata(&self.account_root).map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                "could not open Antigravity transcript account",
+            )
+        })?;
+        if !metadata.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotADirectory,
+                "Antigravity transcript account is not a directory",
+            ));
+        }
+        Ok(())
+    }
+
     pub(super) fn read(&self, conversation_id: &str) -> io::Result<Vec<AntigravityTranscriptStep>> {
         let conversation = Path::new(conversation_id);
         if conversation.file_name() != Some(conversation.as_os_str()) {
@@ -38,7 +54,12 @@ impl AntigravityTranscriptSource {
             .join("antigravity-acp/brain")
             .join(conversation)
             .join(".system_generated/logs/transcript.jsonl");
-        let file = crate::read_path::open_input(&path)?;
+        let file = crate::read_path::open_input(&path).map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                "could not open canonical Antigravity transcript",
+            )
+        })?;
         let mut remaining = file.metadata()?.len();
         let mut reader = BufReader::new(file.take(remaining));
         let mut previous = None;
