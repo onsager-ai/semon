@@ -1,8 +1,9 @@
 # Runtime model pricing
 
 Long-running `semon sessions --serve`, `semon sessions --watch`, `semon mcp`,
-and the Hub server refresh public model reference prices in a background thread
-at startup and every **six hours**. A failed fetch retries after 30 minutes.
+`semon receive` (server mode), `semon analytics materialize --watch`, and the
+Hub server refresh public model reference prices in a background thread at
+startup and every **six hours**. A failed fetch retries after 30 minutes.
 Foreground reads use an immutable in-memory snapshot and never wait for HTTP.
 One-shot commands load local reference data without starting network requests.
 
