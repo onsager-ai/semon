@@ -1,8 +1,10 @@
 use std::{
     env,
     io::{self, Write},
+    num::{NonZeroU64, NonZeroUsize},
     path::{Path, PathBuf},
     process::ExitCode,
+    time::Duration,
 };
 
 #[cfg(feature = "asi-query")]
@@ -191,6 +193,8 @@ struct MaterializeArgs {
     home: HomeArgs,
     watch: bool,
     input_budget: semon_sessions::InputBudget,
+    max_batches: Option<NonZeroUsize>,
+    max_wall_time: Option<Duration>,
     managed_antigravity: Option<semon_sessions::ManagedAntigravitySources>,
     t3_db: Option<PathBuf>,
 }
@@ -455,6 +459,7 @@ fn parse_materialize_args(
     let mut home = HomeArgs::default();
     let mut watch = false;
     let mut input_budget = semon_sessions::InputBudget::default();
+    let (mut max_batches, mut max_wall_time) = (None, None);
     let (mut conversations, mut t3_db) = (None, None);
     let (mut transcript_account, mut transcript_conversation) = (None, None);
     let mut provider_instances = std::collections::BTreeSet::new();
@@ -504,6 +509,19 @@ fn parse_materialize_args(
                     input_budget.max_steps = limit;
                 }
             }
+            "--max-batches" => {
+                max_batches = Some(
+                    value()?
+                        .parse()
+                        .map_err(|_| "--max-batches requires a positive integer")?,
+                );
+            }
+            "--max-wall-secs" => {
+                let secs: NonZeroU64 = value()?
+                    .parse()
+                    .map_err(|_| "--max-wall-secs requires a positive integer")?;
+                max_wall_time = Some(Duration::from_secs(secs.get()));
+            }
             "-h" | "--help" => return Err(analytics_usage()),
             _ => {
                 return Err(format!(
@@ -513,6 +531,11 @@ fn parse_materialize_args(
         }
     }
     home.check()?;
+    if (max_batches.is_some() || max_wall_time.is_some())
+        && (watch || conversations.is_some() || t3_db.is_some())
+    {
+        return Err("drain limits require one-shot native warehouse materialization".into());
+    }
     if !home.machines.is_empty() {
         return Err(
             "analytics materialize requires one local Event Index; --machine is not supported"
@@ -560,6 +583,8 @@ fn parse_materialize_args(
         home,
         watch,
         input_budget,
+        max_batches,
+        max_wall_time,
         managed_antigravity,
         t3_db,
     })
@@ -1608,9 +1633,10 @@ fn print_coverage(report: &semon_asi::CoverageReport) {
 fn publish_materialization(
     writer: &semon_sessions::Handle,
     stop: &semon_push::Stop,
-) -> Result<(), String> {
+) -> Result<Option<usize>, String> {
     match writer.publish_and_wait_until(|| stop.is_stopped()) {
-        semon_sessions::AnalyticsWriterStatus::Idle => Ok(()),
+        semon_sessions::AnalyticsWriterStatus::Idle => Ok(None),
+        semon_sessions::AnalyticsWriterStatus::Partial { batches } => Ok(Some(batches)),
         semon_sessions::AnalyticsWriterStatus::NoWriter => Err("analytics writer busy".into()),
         semon_sessions::AnalyticsWriterStatus::Refused { reason } => {
             Err(format!("analytics writer refused: {reason}"))
@@ -1656,6 +1682,9 @@ fn run_materialize(args: MaterializeArgs) -> Result<(), String> {
         return Ok(());
     }
     config.input_budget = args.input_budget;
+    config.max_batches = args.max_batches;
+    config.max_wall_time = args.max_wall_time;
+    let bounded = config.max_batches.is_some() || config.max_wall_time.is_some();
     // One-shot materialization drains bounded chunks immediately. Watch keeps
     // the default spacing so each continuation yields to native discovery.
     if !args.watch {
@@ -1668,17 +1697,23 @@ fn run_materialize(args: MaterializeArgs) -> Result<(), String> {
         interrupt::stop_on_signal(&stop);
     }
     let result = (|| {
-        semon_sessions::admit_warehouse(&options, || stop.is_stopped())
-            .map_err(|error| format!("Index admission: {error}"))?;
-        publish_materialization(&writer, &stop)?;
+        if !writer.resumes_inventory() {
+            semon_sessions::admit_warehouse(&options, || stop.is_stopped())
+                .map_err(|error| format!("Index admission: {error}"))?;
+        }
+        let progress = match publish_materialization(&writer, &stop)? {
+            Some(batches) => format!("partial batches={batches} more_work=true"),
+            None if bounded => "idle more_work=false".into(),
+            None => "idle".into(),
+        };
         println!(
-            "analytics materialized: namespace={namespace} store={} status=idle",
+            "analytics materialized: namespace={namespace} store={} status={progress}",
             store_root.display()
         );
         while args.watch && !stop.sleep(std::time::Duration::from_secs(2)) {
             semon_sessions::admit_warehouse(&options, || stop.is_stopped())
                 .map_err(|error| format!("Index admission: {error}"))?;
-            publish_materialization(&writer, &stop)?;
+            let _ = publish_materialization(&writer, &stop)?;
         }
         Ok(())
     })();
@@ -2702,11 +2737,15 @@ fn native_home_options() -> String {
 fn analytics_usage() -> String {
     let home_options = native_home_options();
     format!(
-        "Usage: semon analytics materialize [--watch] [--batch-sessions N] [--batch-steps N] [--since DURATION | --all] {home_options} [--claude-json PATH] [--proc-root PATH] [--cache PATH] [--facts FILE]\n\
+        "Usage: semon analytics materialize [--watch | [--max-batches N] [--max-wall-secs SECS]] [--batch-sessions N] [--batch-steps N] [--since DURATION | --all] {home_options} [--claude-json PATH] [--proc-root PATH] [--cache PATH] [--facts FILE]\n\
      Admits native logs to the local Event Index, then materializes its committed warehouse.\n\
      Native admission scans the configured homes in full. --since/--all do not bound analytics input.\n\
      Batch limits are positive integers up to min(usize::MAX, i64::MAX) for this build; defaults are 64 sessions and 8192 steps. An oversize session stays whole.\n\
-     One-shot drains one committed warehouse snapshot. Later commits belong to the next drain.\n\
+     By default, one-shot drains one committed warehouse snapshot. Later commits belong to the next drain.\n\
+     --max-batches N caps the number of committed batches in a one-shot run.\n\
+     --max-wall-secs SECS is a soft budget, including native admission. Admission and the first batch always finish.\n\
+     Both limits accept positive integers. The writer checks them after each batch and compaction and prints more_work=true if the sweep is unfinished.\n\
+     Bounded continuations skip native admission, keep the original source ceiling, and read remaining owners from the current Index. The next sweep picks up later sources and changes behind the cursor.\n\
      --watch uses a minimum spacing of 2 s between chunk attempts; failures exit visibly. Ctrl-C/SIGTERM stops the wait.\n\
      \n\
      Usage: semon analytics materialize --t3-db PATH [--cache PATH]\n\
@@ -2753,7 +2792,7 @@ fn usage() -> String {
          Usage: semon query TOOL [ARGUMENTS] [--json] [--since DURATION | --all] [home options as for sessions, and --machine DIR]\n\
          The agent read surface over native session evidence. `semon query` alone lists each tool's arguments.\n\
          \n\
-         Usage: semon analytics materialize [--watch] [--batch-sessions N] [--batch-steps N] [--since DURATION | --all] [home options as for sessions]\n\
+         Usage: semon analytics materialize [--watch | [--max-batches N] [--max-wall-secs SECS]] [--batch-sessions N] [--batch-steps N] [--since DURATION | --all] [home options as for sessions]\n\
          Explicitly admits native logs and materializes local-only analytics from the Event Index warehouse. Nothing starts this writer by default.\n\
          Batch limits default to 64 sessions and 8192 steps; an oversize session stays whole. Limits are positive and at most min(usize::MAX, i64::MAX).\n\
          \n\
@@ -2852,6 +2891,8 @@ mod tests {
                 max_sessions: 16,
                 max_steps: 4096,
             },
+            max_batches: None,
+            max_wall_time: None,
             managed_antigravity: None,
             t3_db: None,
         })

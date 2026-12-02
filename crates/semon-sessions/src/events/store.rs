@@ -5125,8 +5125,19 @@ pub(crate) fn current_or_fresh(connection: &Connection) -> io::Result<bool> {
 /// before changing durable rows or proof metadata. Writers that touch archive
 /// custody validate only the selected marker at that call site.
 pub(crate) fn require_current_sql(connection: &Connection) -> rusqlite::Result<()> {
+    if current_or_fresh_sql(connection)? {
+        Ok(())
+    } else {
+        Err(rusqlite::Error::InvalidParameterName(
+            "session index is not initialized".to_owned(),
+        ))
+    }
+}
+
+pub(crate) fn current_or_fresh_sql(connection: &Connection) -> rusqlite::Result<bool> {
     match qualify_contract(connection)? {
-        Init::Ready => Ok(()),
+        Init::Ready => Ok(true),
+        Init::Fresh => Ok(false),
         Init::Unsupported(reason) => Err(rusqlite::Error::InvalidParameterName(
             unsupported_message(connection, reason),
         )),

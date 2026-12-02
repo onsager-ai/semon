@@ -137,6 +137,101 @@ fn append(path: &Path, id: &str, index: u32) {
     .unwrap();
 }
 
+#[test]
+fn bounded_inventory_keeps_its_cursor_and_ceiling_when_the_index_advances() {
+    let fixture = Fixture::new("bounded-index-advances");
+    let first = fixture.seed("first");
+    fixture.admit();
+    fixture.seed("second");
+    fixture.admit();
+    let mut input = fixture.open().with_bounded_drain(true);
+    let opening_revision = input.revision;
+    let opening_ceiling = input.through;
+    let partial = input.read_admitted(None, BUDGET).unwrap();
+    assert!(!partial.complete);
+    assert!(matches!(&partial.changes[..], [
+        SessionChange::SourceRestored { .. }, SessionChange::Admitted(session)
+    ] if session.session.native_session_id == "first"));
+    drop(input);
+
+    append(&first, "first", 2);
+    fixture.seed("third");
+    fixture.admit();
+    let mut resumed = fixture.open().with_bounded_drain(true);
+    assert!(resumed.revision > opening_revision);
+    assert!(resumed.through > opening_ceiling);
+    let final_batch = resumed
+        .read_admitted(Some(&partial.checkpoint), BUDGET)
+        .unwrap();
+    assert!(final_batch.complete);
+    assert!(matches!(&final_batch.changes[..], [
+        SessionChange::SourceRestored { .. }, SessionChange::Admitted(session)
+    ] if session.session.native_session_id == "second"));
+    assert!(matches!(
+        &final_batch.reconciliation,
+        Reconciliation::ReplaceNamespace { session_uids }
+            if session_uids.contains(&session_uid(NAMESPACE, &("claude".into(), "third".into())))
+    ));
+    assert!(matches!(
+        decode_checkpoint(&final_batch.checkpoint).unwrap().cursor,
+        Cursor::Incremental { after } if after == opening_revision
+    ));
+    let next = drain(&mut resumed);
+    assert_eq!(next.len(), 3);
+    assert_eq!(
+        next[&session_uid(NAMESPACE, &("claude".into(), "first".into()))]
+            .steps
+            .len(),
+        2
+    );
+}
+
+#[test]
+fn missing_and_uninitialized_indexes_cannot_resume_a_saved_inventory() {
+    let fixture = Fixture::new("bounded-cold-index");
+    fixture.seed("first");
+    fixture.seed("second");
+    fixture.admit();
+    let partial = fixture.open().read_admitted(None, BUDGET).unwrap();
+    assert!(!partial.complete);
+
+    let mut options = fixture.options.clone();
+    options.cache = fixture.root.join("state/blank.json");
+    let resume = || {
+        WarehouseAnalyticsInput::open_resume(&options, NAMESPACE, None, Some(&partial.checkpoint))
+            .unwrap()
+    };
+    assert!(resume().is_none());
+    drop(Connection::open(crate::analytics_index_path(&options.cache)).unwrap());
+    assert!(resume().is_none());
+}
+
+#[test]
+fn expired_wall_budget_still_commits_one_batch() {
+    let fixture = Fixture::new("bounded-wall");
+    fixture.seed("first");
+    fixture.seed("second");
+    let index = crate::analytics_index_path(&fixture.options.cache);
+    let root = crate::analytics_store_root(&index).unwrap();
+    let initialized = crate::analytics::initialize(&index, None, || false).unwrap();
+    let mut config =
+        crate::AnalyticsWriterConfig::new(initialized.binding.namespace, index, root.clone());
+    config.input_budget = BUDGET;
+    config.max_wall_time = Some(Duration::ZERO);
+    fixture.admit();
+    let handle = initialized
+        .owner
+        .start_warehouse(config, fixture.options.clone())
+        .unwrap();
+    assert_eq!(
+        handle.publish_and_wait(),
+        crate::AnalyticsWriterStatus::Partial { batches: 1 }
+    );
+    handle.stop_and_join();
+    let manifest = semon_asi::read_manifest(&root).unwrap().unwrap();
+    assert_eq!(semon_asi::read_live_map(&root, &manifest).unwrap().len(), 1);
+}
+
 fn drain(
     input: &mut impl AnalyticsInput<Error = rusqlite::Error>,
 ) -> BTreeMap<String, semon_asi::AdmittedSession> {

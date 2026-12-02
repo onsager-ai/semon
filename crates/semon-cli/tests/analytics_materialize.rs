@@ -490,7 +490,7 @@ fn late_claude_continuation_counts_usage_once() {
 }
 
 #[test]
-fn materialize_tiny_budget_drains_several_chunks_and_matches_one_shot_rows() {
+fn bounded_materialization_resumes_without_republishing_and_matches_one_shot_rows() {
     let home = fixture::Fixture::new();
     for index in 3..=5 {
         let id = format!("00000000-0000-4000-8000-{index:012}");
@@ -522,34 +522,169 @@ fn materialize_tiny_budget_drains_several_chunks_and_matches_one_shot_rows() {
         .unwrap()
         .unwrap();
     let expected = live_rows(&store);
+    let one_shot = semon_asi::read_manifest(&store).unwrap().unwrap();
     assert_eq!(live_session_rows(&store).len(), 5);
-    assert_eq!(
-        semon_asi::read_manifest(&store)
-            .unwrap()
-            .unwrap()
-            .generation,
-        1
-    );
+    assert_eq!(one_shot.generation, 1);
     // Keep the same native index, namespace and source paths for both cold reads.
     fs::rename(&store, state.join("one-shot-store")).unwrap();
-    let bounded = materialize_with(&home, &["--batch-sessions", "1", "--batch-steps", "1"]);
-    assert!(
-        bounded.status.success(),
-        "{}",
-        String::from_utf8_lossy(&bounded.stderr)
-    );
+    let mut published = std::collections::HashMap::new();
+    for (batches, expected_sessions) in [("2", 2), ("2", 4), ("1", 5)] {
+        let output = materialize_with(
+            &home,
+            &[
+                "--batch-sessions",
+                "1",
+                "--batch-steps",
+                "1",
+                "--max-batches",
+                batches,
+                "--max-wall-secs",
+                "600",
+            ],
+        );
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let manifest = semon_asi::read_manifest(&store).unwrap().unwrap();
+        let next = semon_asi::read_live_map(&store, &manifest).unwrap();
+        assert_eq!(next.len(), expected_sessions);
+        for (uid, generation) in &published {
+            assert_eq!(next.get(uid), Some(generation), "republished {uid}");
+        }
+        published = next;
+        if expected_sessions < 5 {
+            assert!(
+                stdout.contains("status=partial batches=2 more_work=true"),
+                "{stdout}"
+            );
+            let checkpoint: serde_json::Value =
+                serde_json::from_str(&manifest.checkpoints[&namespace]).unwrap();
+            assert_eq!(checkpoint["cursor"]["phase"], "inventory");
+            if expected_sessions == 2 {
+                // This new native log belongs to the next admission, even
+                // across process restarts during the current sweep.
+                home.write(
+                    "configured-claude/projects/fixture/00000000-0000-4000-8000-000000000006.jsonl",
+                    include_str!(
+                        "../../../tests/fixtures/compatibility/claude-2.1.288/initial-transcript.jsonl"
+                    )
+                    .replace("native-claude-compat", "00000000-0000-4000-8000-000000000006")
+                    .as_bytes(),
+                );
+            }
+        } else {
+            assert!(stdout.contains("status=idle more_work=false"), "{stdout}");
+            assert_eq!(manifest.checkpoints, one_shot.checkpoints);
+            assert_eq!(manifest.source_missing, one_shot.source_missing);
+        }
+    }
     assert_eq!(
         semon_sessions::read_analytics_namespace(&state)
             .unwrap()
             .unwrap(),
         namespace
     );
-    let manifest = semon_asi::read_manifest(&store).unwrap().unwrap();
-    assert!(
-        manifest.generation >= 5,
-        "one generation per bounded whole-session chunk"
-    );
     assert_eq!(live_rows(&store), expected);
+    let next = materialize_with(&home, &["--max-batches", "1"]);
+    assert!(
+        next.status.success(),
+        "{}",
+        String::from_utf8_lossy(&next.stderr)
+    );
+    assert!(String::from_utf8_lossy(&next.stdout).contains("status=idle more_work=false"));
+    assert_eq!(live_session_rows(&store).len(), 6);
+}
+
+fn pause_warehouse_inventory(home: &fixture::Fixture) {
+    let output = materialize_with(home, &["--batch-sessions", "1", "--max-batches", "1"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("status=partial batches=1 more_work=true")
+    );
+}
+
+fn finish_warehouse_inventory(home: &fixture::Fixture, expected_sessions: usize) {
+    let output = materialize_with(home, &["--max-batches", "1"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("status=idle more_work=false"));
+    let store = home.root.join("state/analytics-store");
+    let manifest = semon_asi::read_manifest(&store).unwrap().unwrap();
+    assert!(manifest.source_missing.is_empty());
+    assert_eq!(live_session_rows(&store).len(), expected_sessions);
+}
+
+#[test]
+fn bounded_materialization_admits_sources_after_index_rebuild() {
+    let home = fixture::Fixture::new();
+    pause_warehouse_inventory(&home);
+    let index = home.root.join("state/index.sqlite3");
+    let before = semon_sessions::analytics::read_binding(&index)
+        .unwrap()
+        .unwrap();
+    let replacement = home.root.join("fresh-state/index.sqlite3");
+    let initialized = semon_sessions::analytics::initialize(&replacement, None, || false).unwrap();
+    assert_ne!(
+        initialized.binding.index_incarnation,
+        before.index_incarnation
+    );
+    drop(initialized);
+    fs::rename(replacement, index).unwrap();
+
+    finish_warehouse_inventory(&home, 2);
+}
+
+#[test]
+fn bounded_materialization_admits_sources_when_checkpoint_evidence_changes() {
+    for change in ["cache receipts", "historical price custody"] {
+        let home = fixture::Fixture::new();
+        pause_warehouse_inventory(&home);
+        if change == "cache receipts" {
+            home.write(
+                "empty-home/.config/magpie/routing/usage.jsonl",
+                b"{\"session\":\"fixture\",\"response_id\":\"one\",\"cache_unknown\":true}\n",
+            );
+        } else {
+            let store = home.root.join("state/analytics-store");
+            let mut manifest = semon_asi::read_manifest(&store).unwrap().unwrap();
+            let checkpoint = manifest.checkpoints.values_mut().next().unwrap();
+            let mut saved: serde_json::Value = serde_json::from_str(checkpoint).unwrap();
+            let through = saved["cursor"]["through"].as_str().unwrap();
+            // Model a checkpoint written with a historical custody export that
+            // has since been removed. Only the checkpoint needs the old version.
+            saved["cursor"]["through"] =
+                serde_json::Value::String(format!("{through}/custody-v5:previous"));
+            *checkpoint = serde_json::to_string(&saved).unwrap();
+            fs::write(
+                store.join("analytics/manifest.json"),
+                serde_json::to_vec(&manifest).unwrap(),
+            )
+            .unwrap();
+        }
+        home.write(
+            "configured-claude/projects/fixture/00000000-0000-4000-8000-000000000003.jsonl",
+            include_str!(
+                "../../../tests/fixtures/compatibility/claude-2.1.288/initial-transcript.jsonl"
+            )
+            .replace(
+                "native-claude-compat",
+                "00000000-0000-4000-8000-000000000003",
+            )
+            .as_bytes(),
+        );
+
+        finish_warehouse_inventory(&home, 3);
+    }
 }
 
 #[test]
@@ -559,10 +694,37 @@ fn materialize_refuses_zero_or_invalid_batch_budgets_before_creating_state() {
         ["--batch-sessions", "0"],
         ["--batch-steps", "no"],
         ["--batch-steps", "0"],
+        ["--max-batches", "0"],
+        ["--max-batches", "18446744073709551616"],
+        ["--max-wall-secs", "no"],
+        ["--max-wall-secs", "0"],
     ] {
         let result = materialize_with(&home, &arguments);
         assert!(!result.status.success());
         assert!(String::from_utf8_lossy(&result.stderr).contains("requires a positive integer"));
+        assert!(!home.root.join("state").exists());
+    }
+}
+
+#[test]
+fn materialize_refuses_drain_limits_for_other_modes_before_creating_state() {
+    let home = fixture::Fixture::new();
+    for args in [
+        vec!["--watch", "--max-batches", "1"],
+        vec!["--t3-db", "unused", "--max-wall-secs", "1"],
+        vec![
+            "--antigravity-conversations",
+            "unused",
+            "--max-batches",
+            "1",
+        ],
+    ] {
+        let result = materialize_with(&home, &args);
+        assert!(!result.status.success());
+        assert!(
+            String::from_utf8_lossy(&result.stderr)
+                .contains("drain limits require one-shot native warehouse materialization")
+        );
         assert!(!home.root.join("state").exists());
     }
 }
@@ -669,6 +831,8 @@ fn usage_lists_materialize() {
         "analytics materialize",
         "--batch-sessions N",
         "--batch-steps N",
+        "--max-batches N",
+        "--max-wall-secs SECS",
         "64 sessions and 8192 steps",
         "min(usize::MAX, i64::MAX)",
     ] {
