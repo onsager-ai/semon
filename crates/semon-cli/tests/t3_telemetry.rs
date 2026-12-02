@@ -204,7 +204,7 @@ fn standalone_t3_materialization_publishes_and_replaces_only_its_machine() {
             "hp-code-2",
             1796078700000_i64,
             1796091600789_i64,
-            1796092200789_i64,
+            1796092680000_i64,
             true
         ]])
     );
@@ -483,7 +483,7 @@ fn standalone_t3_materialization_publishes_and_replaces_only_its_machine() {
         ),
         json!([
             ["hp-code-2", false, false, false, 0, 0, 0, 0],
-            ["t3-sg", true, true, true, 4, 8, 5, 8]
+            ["t3-sg", true, true, true, 4, 8, 13, 8]
         ])
     );
 }

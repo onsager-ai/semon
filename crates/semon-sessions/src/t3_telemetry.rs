@@ -105,7 +105,7 @@ const RUNS: &str = "
                       AND json_extract(p.payload_json, '$.nativeThreadRef.driver') = 'codex'
                       AND json_extract(p.payload_json, '$.nativeThreadRef.strength') = 'strong'
                       AND json_type(p.payload_json, '$.nativeThreadRef.nativeId') = 'text'
-                      AND length(trim(json_extract(p.payload_json, '$.nativeThreadRef.nativeId'))) > 0
+                      AND length(trim(json_extract(p.payload_json, '$.nativeThreadRef.nativeId'), ' ' || char(9, 10, 13))) > 0
                     THEN json_extract(p.payload_json, '$.nativeThreadRef.nativeId') END
            END,
            r.status,
