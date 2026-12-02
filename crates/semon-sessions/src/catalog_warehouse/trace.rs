@@ -462,7 +462,8 @@ fn observed_end(
                 turn.start_offset == start_offset
                     && turn.turn_id.as_deref() == Some(native_turn.as_str())
                     && turn.phase == crate::TurnPhase::Active
-            }) && super::selected_runtime_status(&tx, source, source_id, view)? == Some("work")
+            }) && super::selected_runtime_status(&tx, source, source_id, view)?.state
+                == Some("work")
             {
                 json!({"st":"work","why":"working"})
             } else {

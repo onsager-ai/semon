@@ -7722,8 +7722,8 @@ pub(crate) fn copilot(summary: &mut FileIndex, record: &Value, offset: u64) {
             let Some(id) = field(data, "toolCallId") else {
                 return;
             };
-            let call_index = summary.warehouse_call_index(id);
-            let call = call_index.and_then(|index| summary.events.get(index));
+            let matched_call_index = summary.warehouse_call_index(id);
+            let call = matched_call_index.and_then(|index| summary.events.get(index));
             let success = data.get("success").and_then(Value::as_bool);
             let exit = data
                 .get("shellExecution")
@@ -7745,8 +7745,15 @@ pub(crate) fn copilot(summary: &mut FileIndex, record: &Value, offset: u64) {
                 f: flags,
                 ..Default::default()
             };
-            summary.tool_result_fact(id, call_index, &reply, "execution_end", success, exit);
-            if call_index.is_none() {
+            summary.tool_result_fact(
+                id,
+                matched_call_index,
+                &reply,
+                "execution_end",
+                success,
+                exit,
+            );
+            if matched_call_index.is_none() {
                 return;
             }
             if denied {

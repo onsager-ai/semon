@@ -40,7 +40,7 @@ members AS MATERIALIZED (
     JOIN visible v ON v.source=c.source AND v.pos=c.pos
     LEFT JOIN tool_states r ON r.source=c.source AND r.pos=c.pos
       AND r.block=c.block AND r.occurrence=c.occurrence
-    WHERE r.failed IS NULL OR r.failed=1 OR NOT EXISTS (
+    WHERE (r.source IS NOT NULL AND r.failed IS NULL) OR r.failed=1 OR NOT EXISTS (
         SELECT 1 FROM fact_operation o INDEXED BY operation_parent
         WHERE o.source=c.source AND o.call_pos=c.pos AND o.call_block=c.block AND o.pos<c.end
     )
