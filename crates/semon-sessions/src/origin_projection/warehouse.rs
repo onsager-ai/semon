@@ -185,6 +185,48 @@ impl WarehouseAnalyticsInput {
     /// producer's namespace, distinct from the local Index storage binding.
     pub fn open(options: &Options, namespace: impl Into<String>) -> rusqlite::Result<Self> {
         let index = events::EventCache::path(&options.cache);
+        Self::open_snapshot(&index, options, namespace)?.ok_or_else(|| {
+            rusqlite::Error::InvalidParameterName("session index is not initialized".to_owned())
+        })
+    }
+
+    pub(crate) fn open_resume(
+        options: &Options,
+        namespace: &str,
+        prices: Option<Arc<HistoricalPrices>>,
+        checkpoint: Option<&str>,
+    ) -> rusqlite::Result<Option<Self>> {
+        let Some(saved) = checkpoint.map(decode_checkpoint).transpose()? else {
+            return Ok(None);
+        };
+        if !matches!(saved.cursor, Cursor::Inventory { .. }) {
+            return Ok(None);
+        }
+        let index = events::EventCache::path(&options.cache);
+        let input = match Self::open_snapshot(&index, options, namespace) {
+            Err(error)
+                if error.sqlite_error_code() == Some(rusqlite::ErrorCode::CannotOpen)
+                    && std::fs::symlink_metadata(&index)
+                        .is_err_and(|error| error.kind() == io::ErrorKind::NotFound) =>
+            {
+                return Ok(None);
+            }
+            result => result?,
+        };
+        let Some(input) = input else {
+            return Ok(None);
+        };
+        let input = input
+            .with_historical_prices(prices)
+            .with_bounded_drain(true);
+        Ok(input.resume_bounds(&saved)?.map(|_| input))
+    }
+
+    fn open_snapshot(
+        index: &std::path::Path,
+        options: &Options,
+        namespace: impl Into<String>,
+    ) -> rusqlite::Result<Option<Self>> {
         let connection = Connection::open_with_flags(
             index,
             OpenFlags::SQLITE_OPEN_READ_ONLY
@@ -194,7 +236,9 @@ impl WarehouseAnalyticsInput {
         let storage_namespace =
             Namespace::new("local").map_err(|_| rusqlite::Error::InvalidQuery)?;
         connection.execute_batch("BEGIN DEFERRED")?;
-        store::require_current_sql(&connection)?;
+        if !store::current_or_fresh_sql(&connection)? {
+            return Ok(None);
+        }
         sqlite::qualify(&connection, &storage_namespace)
             .map_err(|_| rusqlite::Error::InvalidQuery)?;
         let (incarnation, revision, through) = connection.query_row(
@@ -213,7 +257,7 @@ impl WarehouseAnalyticsInput {
             .map_or(MachineFacts::Local, |facts| {
                 MachineFacts::Recorded(Box::new(facts))
             });
-        Ok(Self {
+        Ok(Some(Self {
             connection,
             namespace: namespace.into(),
             storage_namespace,
@@ -226,7 +270,7 @@ impl WarehouseAnalyticsInput {
             historical_prices: None,
             cache_unknown: CacheUnknown::open(),
             bounded_drain: false,
-        })
+        }))
     }
 
     pub(crate) fn with_historical_prices(mut self, prices: Option<Arc<HistoricalPrices>>) -> Self {
@@ -239,14 +283,42 @@ impl WarehouseAnalyticsInput {
         self
     }
 
-    pub(crate) fn has_inventory_checkpoint(checkpoint: Option<&str>) -> rusqlite::Result<bool> {
-        Ok(checkpoint
-            .map(decode_checkpoint)
-            .transpose()?
-            .is_some_and(|checkpoint| {
-                matches!(checkpoint.cursor, Cursor::Inventory { through, .. }
-                    if through.starts_with("warehouse-source/"))
-            }))
+    fn resume_bounds(&self, saved: &Checkpoint) -> rusqlite::Result<Option<(i64, i64, i64)>> {
+        if saved.namespace != self.namespace {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        let Cursor::Inventory {
+            snapshot,
+            through: end,
+            after,
+        } = &saved.cursor
+        else {
+            return Ok(None);
+        };
+        if saved.incarnation != self.incarnation
+            || saved.cache_receipts != self.cache_unknown.fingerprint()
+            || *snapshot > self.revision
+            || (!self.bounded_drain && *snapshot != self.revision)
+        {
+            return Ok(None);
+        }
+        let Some(through) = end
+            .strip_prefix("warehouse-source/")
+            .and_then(|key| key.split('/').next())
+            .and_then(|key| key.parse::<i64>().ok())
+            .filter(|&through| {
+                *end == self.inventory_end(through)
+                    && (self.bounded_drain || through == self.through)
+            })
+        else {
+            return Ok(None);
+        };
+        let start = after
+            .strip_prefix("warehouse-source/")
+            .and_then(|key| key.parse::<i64>().ok())
+            .filter(|&offset| offset > 0 && offset < through)
+            .ok_or(rusqlite::Error::InvalidQuery)?;
+        Ok(Some((*snapshot, through, start)))
     }
 
     fn inventory_end(&self, source: i64) -> String {
@@ -302,50 +374,11 @@ impl AnalyticsInput for WarehouseAnalyticsInput {
         if budget.max_sessions == 0 || budget.max_steps == 0 {
             return Err(rusqlite::Error::InvalidQuery);
         }
-        let saved = checkpoint.map(decode_checkpoint).transpose()?;
-        if saved
-            .as_ref()
-            .is_some_and(|saved| saved.namespace != self.namespace)
-        {
-            return Err(rusqlite::Error::InvalidQuery);
-        }
-        let (snapshot, through, start) = match saved {
-            Some(Checkpoint {
-                incarnation,
-                cache_receipts,
-                cursor:
-                    Cursor::Inventory {
-                        snapshot,
-                        through: end,
-                        after,
-                    },
-                ..
-            }) if incarnation == self.incarnation
-                && cache_receipts == self.cache_unknown.fingerprint()
-                && (snapshot == self.revision
-                    || (self.bounded_drain && snapshot < self.revision)) =>
-            {
-                let end_source = end
-                    .strip_prefix("warehouse-source/")
-                    .and_then(|key| key.split('/').next())
-                    .and_then(|key| key.parse::<i64>().ok());
-                match end_source {
-                    Some(through)
-                        if end == self.inventory_end(through)
-                            && (self.bounded_drain || through == self.through) =>
-                    {
-                        let start = after
-                            .strip_prefix("warehouse-source/")
-                            .and_then(|key| key.parse::<i64>().ok())
-                            .filter(|&offset| offset > 0 && offset < through)
-                            .ok_or(rusqlite::Error::InvalidQuery)?;
-                        (snapshot, through, start)
-                    }
-                    _ => (self.revision, self.through, 0),
-                }
-            }
-            _ => (self.revision, self.through, 0),
+        let bounds = match checkpoint {
+            Some(saved) => self.resume_bounds(&decode_checkpoint(saved)?)?,
+            None => None,
         };
+        let (snapshot, through, start) = bounds.unwrap_or((self.revision, self.through, 0));
         let limit =
             i64::try_from(budget.max_sessions).map_err(|_| rusqlite::Error::InvalidQuery)?;
         let mut changes = Vec::new();

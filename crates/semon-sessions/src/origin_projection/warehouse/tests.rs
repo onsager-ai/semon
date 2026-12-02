@@ -175,6 +175,26 @@ fn bounded_inventory_keeps_its_cursor_and_ceiling_when_the_index_advances() {
 }
 
 #[test]
+fn missing_and_uninitialized_indexes_cannot_resume_a_saved_inventory() {
+    let fixture = Fixture::new("bounded-cold-index");
+    fixture.seed("first");
+    fixture.seed("second");
+    fixture.admit();
+    let partial = fixture.open().read_admitted(None, BUDGET).unwrap();
+    assert!(!partial.complete);
+
+    let mut options = fixture.options.clone();
+    options.cache = fixture.root.join("state/blank.json");
+    let resume = || {
+        WarehouseAnalyticsInput::open_resume(&options, NAMESPACE, None, Some(&partial.checkpoint))
+            .unwrap()
+    };
+    assert!(resume().is_none());
+    drop(Connection::open(crate::analytics_index_path(&options.cache)).unwrap());
+    assert!(resume().is_none());
+}
+
+#[test]
 fn expired_wall_budget_still_commits_one_batch() {
     let fixture = Fixture::new("bounded-wall");
     fixture.seed("first");

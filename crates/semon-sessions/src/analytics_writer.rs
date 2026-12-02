@@ -199,8 +199,8 @@ impl Drop for PublishHold {
 }
 
 impl Handle {
-    /// A bounded writer with an unfinished inventory can defer native
-    /// admission until the next sweep.
+    /// The writer has a snapshot that can continue its saved inventory.
+    /// Native admission can wait until the next sweep.
     pub fn resumes_inventory(&self) -> bool {
         self.resume_inventory
     }
@@ -479,6 +479,7 @@ where
         config,
         clock,
         None,
+        None,
         open_semantic_input,
         SqliteAnalyticsInput::resumes_replay,
     )
@@ -525,6 +526,7 @@ impl Owner {
             config,
             clock,
             Some(store),
+            None,
             open_semantic_input,
             SqliteAnalyticsInput::resumes_replay,
         ))
@@ -567,19 +569,29 @@ impl Owner {
             Err(error) => return Err(format!("step price custody: {error}")),
         };
         let bounded = config.max_batches.is_some() || config.max_wall_time.is_some();
-        let resume_inventory = bounded
-            && WarehouseAnalyticsInput::has_inventory_checkpoint(
+        let resume_input = if bounded {
+            WarehouseAnalyticsInput::open_resume(
+                &options,
+                &config.namespace,
+                historical_prices.clone(),
                 store
                     .manifest()
                     .checkpoints
                     .get(&config.namespace)
                     .map(String::as_str),
             )
-            .map_err(|error| format!("analytics checkpoint: {error}"))?;
+            .map_err(|error| format!("analytics inventory resume: {error}"))?
+        } else {
+            None
+        };
+        let resume_inventory = resume_input.is_some();
+        // The first publication uses the same snapshot that decided admission
+        // could wait, even if the Index or cache receipts change meanwhile.
         let mut handle = start_thread(
             config,
             clock,
             Some(store),
+            resume_input,
             move |config| {
                 WarehouseAnalyticsInput::open(&options, &config.namespace).map(|input| {
                     input
@@ -667,12 +679,13 @@ fn start_thread<C, I>(
     config: AnalyticsWriterConfig,
     clock: Arc<C>,
     store: Option<Store<Arc<C>>>,
+    input: Option<I>,
     open_input: impl Fn(&AnalyticsWriterConfig) -> rusqlite::Result<I> + Send + 'static,
     resumes_replay: ReplayCheck,
 ) -> Handle
 where
     C: Clock + Send + Sync + 'static,
-    I: AnalyticsInput<Error = SqliteError>,
+    I: AnalyticsInput<Error = SqliteError> + Send + 'static,
 {
     let shared = Arc::new(Shared::new());
     let worker_shared = Arc::clone(&shared);
@@ -685,6 +698,7 @@ where
                 clock,
                 worker_shared,
                 store,
+                input,
                 open_input,
                 resumes_replay,
             )
@@ -1074,6 +1088,7 @@ fn run<C, I>(
     clock: Arc<C>,
     shared: Arc<Shared>,
     mut store: Option<Store<Arc<C>>>,
+    mut input: Option<I>,
     open_input: impl Fn(&AnalyticsWriterConfig) -> rusqlite::Result<I>,
     resumes_replay: ReplayCheck,
 ) where
@@ -1081,12 +1096,16 @@ fn run<C, I>(
     I: AnalyticsInput<Error = SqliteError>,
 {
     let mut scheduler = Scheduler::new(clock.now_ms());
-    let mut input = None;
     // The one-shot request includes time spent waiting for native admission.
     let mut drain_started = Instant::now();
-    while let Some(operation) =
-        next_operation(&shared, &clock, &mut scheduler, store.is_some(), &mut input)
-    {
+    while let Some(operation) = next_operation(
+        &shared,
+        &clock,
+        &mut scheduler,
+        store.is_some(),
+        &mut input,
+        &mut drain_started,
+    ) {
         let (event, reason) = match operation {
             Operation::Open => match Store::open_with_clock(&config.store_root, Arc::clone(&clock))
             {
@@ -1226,7 +1245,10 @@ fn run<C, I>(
             },
         };
         let effect = scheduler.transition(event, clock.now_ms());
-        if matches!(effect, ChainEffect::Success(_) | ChainEffect::Partial(..)) {
+        if matches!(
+            effect,
+            ChainEffect::Success(_) | ChainEffect::Partial(..) | ChainEffect::Refused { .. }
+        ) {
             drain_started = Instant::now();
         }
         if matches!(effect, ChainEffect::Refused { .. }) {
@@ -1252,6 +1274,7 @@ fn next_operation<C: Clock, I>(
     scheduler: &mut Scheduler,
     has_store: bool,
     input: &mut Option<I>,
+    drain_started: &mut Instant,
 ) -> Option<Operation> {
     let mut state = lock(&shared.state);
     loop {
@@ -1264,6 +1287,7 @@ fn next_operation<C: Clock, I>(
             let effect = scheduler.transition(ChainEvent::Cancel { generation }, clock.now_ms());
             if matches!(effect, ChainEffect::Cancelled(_)) {
                 *input = None;
+                *drain_started = Instant::now();
             }
             apply_effect(&mut state, effect, None);
         }
@@ -2082,6 +2106,7 @@ mod tests {
                 config,
                 clock,
                 worker_shared,
+                None,
                 None,
                 open_semantic_input,
                 SqliteAnalyticsInput::resumes_replay,
