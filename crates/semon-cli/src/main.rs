@@ -1308,6 +1308,17 @@ fn run_receive(args: ReceiveArgs) -> Result<(), String> {
     }
 }
 
+fn should_start_pricing_refresh(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::Receive(_)
+            | Command::Mcp(_)
+            | Command::Materialize(MaterializeArgs { watch: true, .. })
+            | Command::Sessions(SessionsArgs { serve: true, .. })
+            | Command::Sessions(SessionsArgs { watch: true, .. })
+    )
+}
+
 fn run(command: Command) -> Result<(), String> {
     // Coverage deliberately bypasses process-wide pricing initialization: it is a
     // read-only report over an already published ASI snapshot.
@@ -1369,13 +1380,7 @@ fn run(command: Command) -> Result<(), String> {
         command => command,
     };
     semon_sessions::pricing::initialize_default();
-    if matches!(
-        &command,
-        Command::Mcp(_)
-            | Command::Materialize(MaterializeArgs { watch: true, .. })
-            | Command::Sessions(SessionsArgs { serve: true, .. })
-            | Command::Sessions(SessionsArgs { watch: true, .. })
-    ) {
+    if should_start_pricing_refresh(&command) {
         semon_sessions::pricing::start_default_refresh();
     }
     match command {
@@ -2840,6 +2845,49 @@ fn usage() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pricing_refresh_starts_only_for_long_running_commands() {
+        let sessions = |watch, serve| {
+            Command::Sessions(SessionsArgs {
+                options: Default::default(),
+                machines: Vec::new(),
+                received: None,
+                local: true,
+                json: false,
+                watch,
+                serve,
+                listen: String::new(),
+            })
+        };
+        let materialize = |watch| {
+            Command::Materialize(MaterializeArgs {
+                home: HomeArgs::default(),
+                watch,
+                input_budget: semon_sessions::InputBudget {
+                    max_sessions: 1,
+                    max_steps: 1,
+                },
+                max_batches: None,
+                max_wall_time: None,
+                managed_antigravity: None,
+                t3_db: None,
+            })
+        };
+
+        let receive = Command::Receive(ReceiveArgs::Machines {
+            dir: PathBuf::new(),
+        });
+        assert!(should_start_pricing_refresh(&receive));
+        assert!(should_start_pricing_refresh(&Command::Mcp(
+            HomeArgs::default()
+        )));
+        assert!(should_start_pricing_refresh(&materialize(true)));
+        assert!(should_start_pricing_refresh(&sessions(false, true)));
+        assert!(should_start_pricing_refresh(&sessions(true, false)));
+        assert!(!should_start_pricing_refresh(&materialize(false)));
+        assert!(!should_start_pricing_refresh(&Command::Version));
+    }
 
     #[test]
     fn materialize_publishes_without_observing_runtime() {
