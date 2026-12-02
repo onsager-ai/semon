@@ -151,23 +151,29 @@ fn selected_codex_pages_survive_multi_segment_sealing() {
         assert_eq!(before["identity"], after["identity"]);
         assert_eq!(before["projection"], after["projection"]);
         assert_eq!(before["position"], after["position"]);
-        let entries = |page: &Value| {
+        let entries = |page: &Value, expected_liveness: &str| {
             let mut entries = page["entries"].as_array().unwrap().clone();
             for entry in &mut entries {
                 // The carrier changed, so addresses carry a new binding. The
                 // native entry, provenance and record address stay the same.
                 let binding = entry["address"].as_object_mut().unwrap().remove("binding");
-                if let Some(call) = entry
-                    .pointer_mut("/tool_outcome/call")
-                    .and_then(Value::as_object_mut)
+                if let Some(outcome) = entry.get_mut("tool_outcome").and_then(Value::as_object_mut)
                 {
-                    assert_eq!(call.get("binding"), binding.as_ref());
-                    call.remove("binding");
+                    if let Some(call) = outcome.get_mut("call").and_then(Value::as_object_mut) {
+                        assert_eq!(call.get("binding"), binding.as_ref());
+                        call.remove("binding");
+                    }
+                    assert_eq!(
+                        outcome.remove("liveness"),
+                        Some(json!({"kind": expected_liveness}))
+                    );
                 }
             }
             entries
         };
-        assert_eq!(entries(before), entries(after));
+        // Hole-punching advances ctime, so runtime custody fails closed until
+        // re-observation (#824).
+        assert_eq!(entries(before, "stopped"), entries(after, "unavailable"));
     }
 }
 
