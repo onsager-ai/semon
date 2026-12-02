@@ -69,6 +69,17 @@ impl Fixture {
     }
 
     fn seed_codex(&self, id: &str, parent: Option<&str>, cache_write: u64) {
+        self.seed_codex_with_context(id, parent, cache_write, "/work/synthetic", None);
+    }
+
+    fn seed_codex_with_context(
+        &self,
+        id: &str,
+        parent: Option<&str>,
+        cache_write: u64,
+        cwd: &str,
+        branch: Option<&str>,
+    ) {
         let path = self
             .options
             .codex_home
@@ -76,7 +87,8 @@ impl Fixture {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         let records = [
             json!({"type":"session_meta", "timestamp":"2026-11-24T00:00:00Z", "payload":{
-                "id":id, "cwd":"/work/synthetic", "originator":"codex_exec",
+                "id":id, "cwd":cwd, "originator":"codex_exec",
+                "git":branch.map(|branch| json!({"branch":branch})),
                 "thread_source":if parent.is_some() { "subagent" } else { "user" },
                 "parent_thread_id":parent, "agent_path":parent.map(|_| "root/worker")
             }}),
@@ -260,6 +272,113 @@ fn logical_rows(
     rows.values()
         .map(|session| project(session).unwrap())
         .collect()
+}
+
+#[test]
+fn warehouse_repo_uses_local_git_metadata_and_caches_by_cwd() {
+    let fixture = Fixture::new("repo-origin");
+    fixture.admit();
+    let repo_dir = fixture.root.join("work/repo");
+    fs::create_dir_all(repo_dir.join(".git")).unwrap();
+    fs::write(
+        repo_dir.join(".git/config"),
+        "[remote \"origin\"]\n\turl = https://github.com/example/project.git\n",
+    )
+    .unwrap();
+    let cwd = repo_dir.to_string_lossy().into_owned();
+    let input = fixture.open();
+
+    let first = input.repo(Some(&cwd)).unwrap();
+    assert_eq!(first.key, "github.com/example/project");
+    assert_eq!(first.repo_id.as_deref(), Some("github.com/example/project"));
+    fs::remove_file(repo_dir.join(".git/config")).unwrap();
+    assert_eq!(input.repo(Some(&cwd)).unwrap(), first);
+}
+
+#[test]
+fn warehouse_admission_projects_repo_and_branch_only_for_git_cwds() {
+    use semon_asi::Cell;
+
+    let fixture = Fixture::new("repo-branch-projection");
+    let repo_dir = fixture.root.join("work/repo");
+    fs::create_dir_all(repo_dir.join(".git/refs/heads")).unwrap();
+    fs::write(
+        repo_dir.join(".git/config"),
+        "[remote \"origin\"]\n\turl = https://github.com/example/project.git\n",
+    )
+    .unwrap();
+    fs::write(repo_dir.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    fs::write(repo_dir.join(".git/refs/heads/main"), "0123456789abcdef\n").unwrap();
+    let repo_cwd = repo_dir.to_string_lossy().into_owned();
+    let non_git_cwd = fixture.root.join("scratch");
+    fs::create_dir_all(&non_git_cwd).unwrap();
+    let non_git_cwd = non_git_cwd.to_string_lossy().into_owned();
+
+    fixture.seed_codex_with_context("git-session", None, 0, &repo_cwd, Some("main"));
+    fixture.seed_codex_with_context("non-git-session", None, 0, &non_git_cwd, Some("topic"));
+    fixture.admit();
+
+    let rows = drain(&mut fixture.open());
+    let git_session = &rows["fixture/codex/git-session"];
+    assert_eq!(git_session.session.repo.key, "github.com/example/project");
+    assert_eq!(git_session.session.branch.as_deref(), Some("main"));
+    let git_projection = project(git_session).unwrap();
+    assert_eq!(
+        git_projection.tables["dim_repo"][0]["repo_key"],
+        Cell::Text(Some("github.com/example/project".into()))
+    );
+    assert!(
+        git_projection.tables["fact_step"].iter().all(|row| {
+            row["repo_key"] == Cell::Text(Some("github.com/example/project".into()))
+        })
+    );
+
+    let non_git_session = &rows["fixture/codex/non-git-session"];
+    assert_eq!(non_git_session.session.repo.key, UNKNOWN_REPO_KEY);
+    assert_eq!(non_git_session.session.branch, None);
+    let non_git_projection = project(non_git_session).unwrap();
+    assert_eq!(
+        non_git_projection.tables["dim_repo"][0]["repo_key"],
+        Cell::Text(Some(UNKNOWN_REPO_KEY.into()))
+    );
+    assert!(
+        non_git_projection.tables["fact_step"]
+            .iter()
+            .all(|row| { row["repo_key"] == Cell::Text(Some(UNKNOWN_REPO_KEY.into())) })
+    );
+}
+
+#[test]
+fn warehouse_repo_keeps_non_git_and_missing_cwd_unknown() {
+    let fixture = Fixture::new("repo-unknown");
+    fixture.admit();
+    let cwd = fixture.root.join("scratch");
+    fs::create_dir_all(&cwd).unwrap();
+    let input = fixture.open();
+
+    assert_eq!(
+        input.repo(Some(cwd.to_str().unwrap())).unwrap().key,
+        UNKNOWN_REPO_KEY
+    );
+    assert_eq!(input.repo(None).unwrap().key, UNKNOWN_REPO_KEY);
+}
+
+#[test]
+fn warehouse_repo_recorded_facts_do_not_inspect_local_git() {
+    let fixture = Fixture::new("repo-recorded");
+    fixture.admit();
+    let repo_dir = fixture.root.join("work/repo");
+    fs::create_dir_all(repo_dir.join(".git")).unwrap();
+    fs::write(
+        repo_dir.join(".git/config"),
+        "[remote \"origin\"]\n\turl = https://github.com/example/project.git\n",
+    )
+    .unwrap();
+    let cwd = repo_dir.to_string_lossy().into_owned();
+    let mut input = fixture.open();
+    input.machine = MachineFacts::Recorded(Box::default());
+
+    assert_eq!(input.repo(Some(&cwd)).unwrap().key, UNKNOWN_REPO_KEY);
 }
 
 #[test]
