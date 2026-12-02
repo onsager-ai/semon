@@ -93,7 +93,8 @@ WITH period_steps AS (
  SELECT started_at, date_key, input_tokens + output_tokens + cache_read_tokens + cache_write_tokens AS tokens
  FROM anti_window WHERE started_at <= CAST(? AS TIMESTAMPTZ)
 ), anti_totals AS (
- SELECT coalesce(sum(tokens) FILTER (WHERE date_key >= CAST(? AS INTEGER)), 0) AS mtd_tokens,
+ SELECT max(started_at) AS burn_proxy_as_of_utc,
+        coalesce(sum(tokens) FILTER (WHERE date_key >= CAST(? AS INTEGER)), 0) AS mtd_tokens,
         coalesce(sum(tokens) FILTER (WHERE started_at > CAST(? AS TIMESTAMPTZ)), 0) AS burn_5h,
         coalesce(sum(tokens) FILTER (WHERE started_at > CAST(? AS TIMESTAMPTZ)), 0) AS burn_7d
  FROM anti_usage
@@ -192,7 +193,7 @@ def apply_price(row):
         return
 
     cache_unknown = row.get("cache_unknown", False)
-    rates = rates_for(model, row["date_key"], 0 if cache_unknown else row.get("context_threshold", 0))
+    rates = rates_for(model, row["date_key"], row.get("context_threshold", 0))
     if rates is None or not row["total_tokens"]:
         row["method"] = "unpriced"
         return
@@ -391,7 +392,6 @@ def quota_events(today, generated, log_glob):
     cap_kind = "none"
     hits = 0
     local_tz = datetime.now().astimezone().tzinfo
-    recent_start = today - timedelta(days=1)
     window_start = today - timedelta(days=7)
     window_end = today + timedelta(days=1)
     for name in iglob(log_glob or AG_LOG_GLOB):
@@ -433,7 +433,7 @@ def quota_events(today, generated, log_glob):
             weekly = duration > WEEKLY_THRESHOLD
             if weekly and reset > generated and (weekly_reset is None or reset < weekly_reset):
                 weekly_reset = reset
-            if file_date >= recent_start and event.date() == today:
+            if event.date() == today:
                 hits += 1
                 if last_hit is None or event > last_hit:
                     last_hit, last_reset = event, reset
@@ -529,7 +529,8 @@ def cost_readout(groups, meta_row, today, *, snapshot, generated=None,
     fact_ts, anti_ts, repo_known_pct, today_fact_ts, _ = meta_row
     fact_observed = parse_utc(fact_ts)
     lag = max(0.0, (generated - fact_observed).total_seconds() / 60) if fact_observed else None
-    fraction = elapsed_fraction(today_fact_ts, today) if today_steps else None
+    fraction_ts = today_fact_ts if today_steps else anti_ts if today_anti else None
+    fraction = elapsed_fraction(fraction_ts, today) if fraction_ts else None
     prior_coverage = pricing_coverage(all_week)
     return {
         "schema": "semon-digest-cost/v1", "generated_at_utc": utc_string(generated),
@@ -547,10 +548,11 @@ def cost_readout(groups, meta_row, today, *, snapshot, generated=None,
         "top_drivers_today": top[:3],
         "antigravity_views": antigravity_views(today, fraction, monthly_plan_usd, anti_totals["mtd_tokens"],
                                              today_anti, week_anti, cost_fields(today_steps), cost_fields(all_today)),
-        "eod_projection": project_eod(today_fact_ts, fraction, today_steps, all_today, week_steps, all_week),
+        "eod_projection": project_eod(fraction_ts, fraction, today_steps, all_today, week_steps, all_week),
         "antigravity_quota": {**quota_events(today, generated, ag_log_glob),
                               "burn_proxy_5h_tokens": anti_totals["burn_5h"],
-                              "burn_proxy_7d_tokens": anti_totals["burn_7d"]},
+                              "burn_proxy_7d_tokens": anti_totals["burn_7d"],
+                              "burn_proxy_as_of_utc": anti_totals.get("burn_proxy_as_of_utc")},
     }
 
 
@@ -581,7 +583,8 @@ def render_markdown(report):
     if quota["ag_last_limit_hit_utc"]:
         print(f"Last hit {quota['ag_last_limit_hit_utc']} · reset {quota['ag_reported_reset_at_utc']}")
     print(f"Next known weekly reset {quota['next_known_weekly_reset_utc'] or 'unavailable'}")
-    print(f"Token burn proxy · {quota['burn_proxy_5h_tokens']:,} in 5h · {quota['burn_proxy_7d_tokens']:,} in 7d")
+    print(f"Token burn proxy · {quota['burn_proxy_5h_tokens']:,} in 5h · {quota['burn_proxy_7d_tokens']:,} in 7d "
+          f"(as of {quota['burn_proxy_as_of_utc'] or 'unavailable'})")
     print(f"Quota percentage {quota['ag_quota_pct']}")
 
     drivers = []
@@ -589,7 +592,8 @@ def render_markdown(report):
         estimate = usd_estimate(row) if row["usd_est"] is not None else "unpriced"
         if row["cause"] == "partially_priced":
             estimate += f" ({row['priced_tokens']:,}/{row['tokens']:,} tokens priced)"
-        drivers.append(f"{row['label']} · {estimate}")
+        qualifier = " (list-equivalent)" if row["harness"] == "antigravity" else ""
+        drivers.append(f"{row['label']}{qualifier} · {estimate}")
     print("\nTop drivers: " + ("; ".join(drivers) or "none"))
     average_tokens = sum(row["prev_7d_daily_avg"]["tokens"] for row in report["by_lane"])
     print(f"Previous 7-day daily average: {average_tokens:,.0f} tokens")

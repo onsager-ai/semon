@@ -99,6 +99,14 @@ class DigestCostReadoutTests(unittest.TestCase):
         self.assertEqual(len(report["top_drivers_today"]), 3)
         self.assertEqual(report["freshness"]["dim_repo_known_pct"], 75)
 
+    def test_cache_unknown_haiku_uses_long_context_rates(self):
+        row = step(harness_key="claude", model_key="claude-haiku-5-5", cache_unknown=True,
+                   context_threshold=100000)
+        priced = json.loads(row[1])
+        priced["kind"] = "step"
+        digest.apply_price(priced)
+        self.assertEqual(priced["usd_range"], [55 / 1_000_000, 100 / 1_000_000])
+
     def test_unknown_rates_are_reported_without_overstating_fact_step_coverage(self):
         report = readout([anti(), step(model_key="onsager/codex/gpt-unknown"),
                           step(model_key="other", usd_est=0.25)])
@@ -108,7 +116,8 @@ class DigestCostReadoutTests(unittest.TestCase):
         self.assertEqual(coverage["fact_step_priced_pct"], 50)
 
     def test_antigravity_side_by_side_month_math_and_argon_cutover(self):
-        totals = record("antigravity_totals", mtd_tokens=1_000_000, burn_5h=160, burn_7d=320)
+        totals = record("antigravity_totals", mtd_tokens=1_000_000, burn_5h=160, burn_7d=320,
+                        burn_proxy_as_of_utc=ANTI_TS)
         metas = ["2026-12-02T12:00:00Z", ANTI_TS, 75.0, "2026-12-02T12:00:00Z", ANTI_TS]
         report = readout([step(usd_est=7), anti(model_key="gemini-4-argon"),
                           anti(model_key="gemini-4-argon", date_key=20261130), totals], metas)
@@ -129,6 +138,7 @@ class DigestCostReadoutTests(unittest.TestCase):
         self.assertAlmostEqual(headline["today_combined_list_equivalent"]["usd_est"], 7 + 806 / 1e6)
         self.assertEqual(report["antigravity_quota"]["burn_proxy_5h_tokens"], 160)
         self.assertEqual(report["antigravity_quota"]["burn_proxy_7d_tokens"], 320)
+        self.assertEqual(report["antigravity_quota"]["burn_proxy_as_of_utc"], ANTI_TS)
 
     def test_eod_projection_uses_target_day_duckdb_timestamp_and_matching_cohorts(self):
         report = readout([step(usd_est=100), step(date_key=20261201, usd_est=700),
@@ -158,6 +168,10 @@ class DigestCostReadoutTests(unittest.TestCase):
                 self.assertIsNone(report["eod_projection"]["elapsed_day_fraction"])
                 self.assertIsNone(report["eod_projection"]["fact_step_projected_eod_usd_est"])
         self.assertAlmostEqual(digest.elapsed_fraction("2026-12-02T00:10:00Z", TODAY), 600 / 86400)
+
+    def test_eod_projection_uses_antigravity_timestamp_without_steps(self):
+        report = readout([anti()], [FACT_TS, "2026-12-02T12:00:00Z", 0.0, None, None])
+        self.assertEqual(report["eod_projection"]["elapsed_day_fraction"], 0.5)
 
     def test_antigravity_sql_subtracts_cache_writes_and_separates_catalog_estimates(self):
         # Adapt production CTEs to SQLite's date and grouping syntax.
@@ -231,15 +245,16 @@ class DigestCostReadoutTests(unittest.TestCase):
             rolling = quota_line("1202 11:00:00", "4h30m")
             today_log = directory / "acp-server-20261202_today.log"
             today_log.write_text(rolling + rolling + quota_line("1201 23:59:59", "25m"))
-            (directory / "acp-server-20261130_account-private-hash.log").write_text(prior_weekly)
+            (directory / "acp-server-20261130_account-private-hash.log").write_text(
+                prior_weekly + quota_line("1202 12:00:00", "4h30m"))
             (directory / "acp-server-20261124_expired.log").write_text(quota_line("1124 10:00:00", "200h"))
             with (directory / "acp-server-20261202_large.log").open("wb") as large:
                 large.write(quota_line("1202 14:00:00", "24h").encode())
                 large.truncate(digest.MAX_LOG_BYTES + 1)
             quota = readout([], log_glob=glob)["antigravity_quota"]
-            self.assertEqual(quota["ag_limit_hits_24h"], 1)
-            self.assertEqual(quota["ag_last_limit_hit_utc"], "2026-12-02T11:00:00Z")
-            self.assertEqual(quota["ag_reported_reset_at_utc"], "2026-12-02T15:30:00Z")
+            self.assertEqual(quota["ag_limit_hits_24h"], 2)
+            self.assertEqual(quota["ag_last_limit_hit_utc"], "2026-12-02T12:00:00Z")
+            self.assertEqual(quota["ag_reported_reset_at_utc"], "2026-12-02T16:30:00Z")
             self.assertEqual(quota["ag_cap_kind"], "5h_rolling")
             self.assertEqual(quota["next_known_weekly_reset_utc"], "2026-12-04T05:20:28Z")
             today_log.write_text(quota_line("1202 12:00:00", "96h14m8s"))
