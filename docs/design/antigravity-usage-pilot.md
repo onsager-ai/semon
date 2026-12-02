@@ -175,9 +175,11 @@ semon analytics materialize \
 The reader derives `antigravity-acp/brain/<conversation_id>/.system_generated/logs/transcript.jsonl`
 under that account. It checks the ACP cascade and a unique strong T3 reference
 before opening the regular file. It reads one bounded file prefix ending at
-the observed length. An incomplete record, repeated step index, or ambiguous
-binding refuses the refresh and preserves the previous generation. Use the same
-selector when refreshing a single conversation. With only
+the observed length. Parallel steps can be appended in completion order. Every
+step index must be non-negative and unique across the file, and the reader
+returns retained observations sorted by index. An incomplete record, invalid
+step index, or ambiguous binding refuses the refresh and preserves the previous
+generation. Use the same selector when refreshing a single conversation. With only
 `--antigravity-transcript-account`, batch mode skips transcripts with missing
 files or ambiguous bindings and publishes qualified ACP/T3 evidence for the
 whole cohort. Omitting both transcript flags publishes ACP/T3 evidence alone.
@@ -217,5 +219,5 @@ table. An older managed writer can replace the selected session generation
 with ACP/T3 evidence alone.
 
 The [synthetic transcript](../../tests/fixtures/compatibility/antigravity-acp-1.5.18/native-transcript.jsonl)
-uses the audited field names and counters, with fabricated content and extra
-records for zero, missing usage and an unfinished response.
+uses the audited field names and counters, with fabricated content and records
+for zero, missing usage, an unfinished response and parallel tool completions.
