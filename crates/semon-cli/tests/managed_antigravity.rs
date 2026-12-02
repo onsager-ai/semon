@@ -303,7 +303,7 @@ fn batch_transcripts_ingest_linked_conversations_and_skip_missing_files() {
     let (db, native) = sources(local, "fixture east");
     drop(native);
 
-    // Give the third linked conversation its own native source and binding.
+    // Give fixture-missing an ACP conversation without a transcript file.
     fs::copy(
         local.join("conversations/fixture-next.db"),
         local.join("conversations/fixture-missing.db"),
@@ -317,11 +317,26 @@ fn batch_transcripts_ingest_linked_conversations_and_skip_missing_files() {
         )
         .unwrap();
     db.execute_batch(
-        "INSERT INTO orchestration_v2_projection_threads VALUES
+        r#"INSERT INTO orchestration_v2_projection_threads VALUES
+            ('cascade-thread', NULL, NULL, '{}'),
             ('missing-thread', NULL, NULL, '{}');
          INSERT INTO orchestration_v2_projection_provider_threads VALUES
+            ('cascade-provider', 'cascade-thread', 'antigravity', 'antigravity',
+             '{"nativeThreadRef":{"driver":"antigravity","strength":"strong","nativeId":"fixture-cascade+"}}'),
             ('missing-provider', 'missing-thread', 'antigravity', 'antigravity',
-             '{\"nativeThreadRef\":{\"driver\":\"antigravity\",\"strength\":\"strong\",\"nativeId\":\"fixture-missing\"}}');",
+             '{"nativeThreadRef":{"driver":"antigravity","strength":"strong","nativeId":"fixture-missing"}}');
+         WITH missing_runs(run_id) AS (
+            VALUES ('missing-run-1'), ('missing-run-2'), ('missing-run-3'), ('missing-run-4')
+         )
+         INSERT INTO orchestration_v2_projection_runs
+         SELECT run_id, 'missing-thread', 'missing-provider', 'antigravity', 'completed',
+                '{"startedAt":"2026-11-01T00:10:00Z","completedAt":"2026-11-01T00:10:20Z"}'
+         FROM missing_runs;
+         INSERT INTO orchestration_v2_projection_run_attempts
+         SELECT run_id || '-attempt-1', thread_id, run_id, provider_thread_id,
+                provider_instance_id, 1, 'completed', NULL, '{"nativeThreadId":"fixture-missing"}'
+         FROM orchestration_v2_projection_runs
+         WHERE provider_thread_id = 'missing-provider';"#,
     )
     .unwrap();
 
