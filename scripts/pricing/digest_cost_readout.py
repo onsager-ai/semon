@@ -323,7 +323,7 @@ def project_eod(ts, fraction, today_steps, today_all, week_steps, week_all):
     seven_day = cost_fields(week_steps, 7)
     step_ratio = divide(steps["usd_est"], seven_day["usd_est"])
     combined_ratio = divide(combined["usd_est"], cost_fields(week_all, 7)["usd_est"])
-    note = "End-of-day projection needs a step at or after 00:10 UTC on the target date."
+    note = "End-of-day projection needs activity (step or Antigravity turn) at or after 00:10 UTC on the target date."
     if fraction is not None:
         note = (f"At {parse_utc(ts):%H:%M}Z ({fraction:.1%} of day), the linear estimate is "
                 f"{usd_estimate(steps)} for metered steps and {usd_estimate(combined)} combined at list rates")
@@ -394,7 +394,7 @@ def quota_events(today, generated, log_glob):
     local_tz = datetime.now().astimezone().tzinfo
     window_start = today - timedelta(days=7)
     window_end = today + timedelta(days=1)
-    for name in iglob(log_glob or AG_LOG_GLOB):
+    for name in sorted(iglob(log_glob or AG_LOG_GLOB)):
         path = Path(name)
         match = AG_LOG_NAME.fullmatch(path.name)
         if not match:
@@ -435,7 +435,7 @@ def quota_events(today, generated, log_glob):
                 weekly_reset = reset
             if event.date() == today:
                 hits += 1
-                if last_hit is None or event > last_hit:
+                if last_hit is None or (event, reset) > (last_hit, last_reset):
                     last_hit, last_reset = event, reset
                     cap_kind = "weekly" if weekly else "5h_rolling"
     return {
@@ -526,10 +526,10 @@ def cost_readout(groups, meta_row, today, *, snapshot, generated=None,
                     "unpriced_by_cause": unpriced, "cause": driver_cause})
     top.sort(key=lambda row: (row["usd_est"] is not None, row["usd_est"] or 0, row["tokens"]), reverse=True)
 
-    fact_ts, anti_ts, repo_known_pct, today_fact_ts, _ = meta_row
+    fact_ts, anti_ts, repo_known_pct, today_fact_ts, anti_report_ts = meta_row
     fact_observed = parse_utc(fact_ts)
     lag = max(0.0, (generated - fact_observed).total_seconds() / 60) if fact_observed else None
-    fraction_ts = today_fact_ts if today_steps else anti_ts if today_anti else None
+    fraction_ts = today_fact_ts if today_steps else anti_report_ts if today_anti else None
     fraction = elapsed_fraction(fraction_ts, today) if fraction_ts else None
     prior_coverage = pricing_coverage(all_week)
     return {
@@ -552,7 +552,7 @@ def cost_readout(groups, meta_row, today, *, snapshot, generated=None,
         "antigravity_quota": {**quota_events(today, generated, ag_log_glob),
                               "burn_proxy_5h_tokens": anti_totals["burn_5h"],
                               "burn_proxy_7d_tokens": anti_totals["burn_7d"],
-                              "burn_proxy_as_of_utc": anti_totals.get("burn_proxy_as_of_utc")},
+                              "burn_proxy_as_of_utc": utc_string(parse_utc(anti_totals.get("burn_proxy_as_of_utc")))},
     }
 
 

@@ -117,7 +117,7 @@ class DigestCostReadoutTests(unittest.TestCase):
 
     def test_antigravity_side_by_side_month_math_and_argon_cutover(self):
         totals = record("antigravity_totals", mtd_tokens=1_000_000, burn_5h=160, burn_7d=320,
-                        burn_proxy_as_of_utc=ANTI_TS)
+                        burn_proxy_as_of_utc="2026-12-02 11:00:00+00")
         metas = ["2026-12-02T12:00:00Z", ANTI_TS, 75.0, "2026-12-02T12:00:00Z", ANTI_TS]
         report = readout([step(usd_est=7), anti(model_key="gemini-4-argon"),
                           anti(model_key="gemini-4-argon", date_key=20261130), totals], metas)
@@ -170,7 +170,7 @@ class DigestCostReadoutTests(unittest.TestCase):
         self.assertAlmostEqual(digest.elapsed_fraction("2026-12-02T00:10:00Z", TODAY), 600 / 86400)
 
     def test_eod_projection_uses_antigravity_timestamp_without_steps(self):
-        report = readout([anti()], [FACT_TS, "2026-12-02T12:00:00Z", 0.0, None, None])
+        report = readout([anti()], [FACT_TS, "2026-12-03T10:00:00Z", 0.0, None, "2026-12-02T12:00:00Z"])
         self.assertEqual(report["eod_projection"]["elapsed_day_fraction"], 0.5)
 
     def test_antigravity_sql_subtracts_cache_writes_and_separates_catalog_estimates(self):
@@ -245,8 +245,8 @@ class DigestCostReadoutTests(unittest.TestCase):
             rolling = quota_line("1202 11:00:00", "4h30m")
             today_log = directory / "acp-server-20261202_today.log"
             today_log.write_text(rolling + rolling + quota_line("1201 23:59:59", "25m"))
-            (directory / "acp-server-20261130_account-private-hash.log").write_text(
-                prior_weekly + quota_line("1202 12:00:00", "4h30m"))
+            prior_log = directory / "acp-server-20261130_account-private-hash.log"
+            prior_log.write_text(prior_weekly + quota_line("1202 12:00:00", "4h30m"))
             (directory / "acp-server-20261124_expired.log").write_text(quota_line("1124 10:00:00", "200h"))
             with (directory / "acp-server-20261202_large.log").open("wb") as large:
                 large.write(quota_line("1202 14:00:00", "24h").encode())
@@ -257,10 +257,15 @@ class DigestCostReadoutTests(unittest.TestCase):
             self.assertEqual(quota["ag_reported_reset_at_utc"], "2026-12-02T16:30:00Z")
             self.assertEqual(quota["ag_cap_kind"], "5h_rolling")
             self.assertEqual(quota["next_known_weekly_reset_utc"], "2026-12-04T05:20:28Z")
-            today_log.write_text(quota_line("1202 12:00:00", "96h14m8s"))
-            quota = readout([], log_glob=glob)["antigravity_quota"]
-            self.assertEqual(quota["ag_cap_kind"], "weekly")
-            self.assertEqual(quota["ag_reported_reset_at_utc"], "2026-12-06T12:14:08Z")
+            for prior_duration, today_duration in (("4h30m", "96h14m8s"), ("96h14m8s", "4h30m")):
+                with self.subTest(prior_duration=prior_duration, today_duration=today_duration):
+                    prior_log.write_text(prior_weekly + quota_line("1202 12:00:00", prior_duration))
+                    today_log.write_text(quota_line("1202 12:00:00", today_duration))
+                    quota = readout([], log_glob=glob)["antigravity_quota"]
+                    self.assertEqual(quota["ag_limit_hits_24h"], 2)
+                    self.assertEqual(quota["ag_last_limit_hit_utc"], "2026-12-02T12:00:00Z")
+                    self.assertEqual(quota["ag_cap_kind"], "weekly")
+                    self.assertEqual(quota["ag_reported_reset_at_utc"], "2026-12-06T12:14:08Z")
 
     def test_output_privacy_plan_overrides_and_cache_flag(self):
         with TemporaryDirectory(prefix="private-account-") as logs:
@@ -293,6 +298,7 @@ class DigestCostReadoutTests(unittest.TestCase):
                         self.assertNotIn(private, rendered)
                     self.assertIn("4159", rendered)
                     if output_format == "markdown":
+                        self.assertIn("(list-equivalent)", rendered)
                         self.assertIn("Previous 7-day daily average: 100 tokens", rendered)
                         self.assertIn("Gemini API list-equivalent | Google AI Ultra plan-amortized", rendered)
                         self.assertIn(f"${monthly:,.2f}/mo", rendered)
