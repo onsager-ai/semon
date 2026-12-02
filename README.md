@@ -346,9 +346,20 @@ unchanged. Admission scans the configured native homes in full. `--since` and
 and `--batch-steps N` limits admitted steps (default 8192). Both limits must be
 positive integers no greater than `min(usize::MAX, i64::MAX)` for the build
 (9223372036854775807 on a 64-bit build); a session exceeding the step budget
-stays whole. One-shot runs drain chunks immediately from a single committed
-Index snapshot. Later commits appear on the next drain. Watch admits native logs
-again on each pass and uses a minimum spacing of 2 s between chunk attempts.
+stays whole. By default, one-shot runs drain chunks immediately from a single
+committed Index snapshot. Later commits appear on the next drain. Watch admits
+native logs again on each pass and uses a minimum spacing of 2 s between chunk
+attempts.
+
+For native one-shot runs, `--max-batches N` caps committed batches and
+`--max-wall-secs SECS` sets a soft wall-clock budget. Both take positive integers.
+Budget checks follow publication and compaction. Native admission, setup, or one
+large batch can overrun the time budget. A partial run exits successfully with
+`more_work=true`. Run the same command again to finish the saved sweep.
+Continuations skip native admission and read remaining owners from the current
+Index up to the original source ceiling. The next sweep admits new native logs
+and revisits changes behind the cursor. `more_work=false` means the current
+sweep has finished.
 
 A publication chain owns its request generation, progress and a budget of three
 operational failures across opening the store, reload barriers, chunks and
@@ -358,13 +369,13 @@ chain and three-failure budget, suspending and restoring the entire publication
 chain. Its retries can add failures to the overall wait; they neither spend nor
 reset the publication budget. Terminal refusal, NoWriter, owning-waiter
 cancellation and shutdown drop the chain. The next chain starts at zero.
-Each request waits for all required chunks and final compaction. `--watch` exits
+Each request waits for the last selected chunk and its compaction. `--watch` exits
 on admission or publication failure and cancels its wait on SIGINT/SIGTERM before
 joining the writer and re-raising the signal.
 
 ```sh
 semon analytics materialize --all
-semon analytics materialize --all --batch-sessions 16 --batch-steps 4096
+semon analytics materialize --all --batch-sessions 16 --batch-steps 4096 --max-wall-secs 480
 semon analytics materialize --watch --since 7d
 ```
 
