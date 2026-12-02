@@ -193,6 +193,39 @@ fn native_transcript_adds_scoped_usage_to_a_populated_v6_store() {
         ]
     ]);
     assert_eq!(query(local, sql, "[]")["rows"], expected);
+    let batch_account = local.join(account);
+    let cascade_transcript = batch_account
+        .join("antigravity-acp/brain/fixture-cascade+/.system_generated/logs/transcript.jsonl");
+    home.write(cascade_transcript.to_str().unwrap(), TRANSCRIPT.as_bytes());
+    fs::remove_file(local.join(format!("{log_dir}/transcript.jsonl"))).unwrap();
+    let batch = materialize_command(local, false)
+        .arg("--antigravity-transcript-account")
+        .arg(&batch_account)
+        .output()
+        .unwrap();
+    assert!(
+        batch.status.success(),
+        "{}",
+        String::from_utf8_lossy(&batch.stderr)
+    );
+    let batch_rows = query(local, sql, "[]")["rows"].clone();
+    assert_eq!(batch_rows.as_array().unwrap().len(), 3);
+    assert!(
+        batch_rows
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row[0] == format!("{origin}/antigravity/fixture-cascade%2B"))
+    );
+    assert_eq!(
+        query(
+            local,
+            "SELECT count(*) FROM fact_antigravity_run WHERE session_uid LIKE '%/fixture-next'",
+            "[]"
+        )["rows"],
+        json!([[4]])
+    );
+    home.write(&transcript, TRANSCRIPT.as_bytes());
     let params = json!([uid, "2026-11-29T00:11:11Z", "2026-11-29T02:30:18Z"]);
     assert_eq!(
         query(local, TRANSCRIPT_USAGE, &params.to_string())["rows"],
@@ -294,6 +327,24 @@ fn native_transcript_adds_scoped_usage_to_a_populated_v6_store() {
     );
     assert_eq!(query(local, sql, "[]")["rows"], expected);
     assert_eq!(baseline(), before);
+}
+
+#[test]
+fn transcript_conversation_requires_account() {
+    let output = Command::new(env!("CARGO_BIN_EXE_semon"))
+        .args([
+            "analytics",
+            "materialize",
+            "--antigravity-transcript-conversation",
+            "fixture-next",
+        ])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("requires --antigravity-transcript-account DIR")
+    );
 }
 
 #[test]

@@ -58,30 +58,51 @@ impl ManagedAntigravitySources {
         self.link(&t3, &mut native)
             .map_err(|e| source_error("T3 projections", e))?;
         if let Some(source) = &self.transcript {
-            let session = native.get_mut(&source.conversation_id).ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "transcript lacks a matching ACP conversation",
-                )
-            })?;
-            // Check for competing references even outside the selected instance.
-            // Neither current nor historical T3 IDs are attributed to the steps.
-            let references = t3.query_row(
-                "SELECT count(*) FROM (
-                    SELECT DISTINCT provider_thread_id FROM orchestration_v2_projection_provider_threads
-                    WHERE driver = 'antigravity' AND payload_json ->> '$.nativeThreadRef.nativeId' = ?1
-                    LIMIT 2
-                )",
-                [&source.conversation_id],
-                |row| row.get::<_, u32>(0),
-            ).map_err(|error| source_error("T3 transcript binding", error))?;
-            if session.current.len() != 1 || references != 1 {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "transcript requires one strong binding to the authorized Antigravity provider instance",
-                ));
+            let selected: Vec<String> = match &source.conversation_id {
+                Some(id) => vec![id.clone()],
+                None => native
+                    .iter()
+                    .filter_map(|(id, session)| (!session.current.is_empty()).then_some(id.clone()))
+                    .collect(),
+            };
+            for id in selected {
+                let Some(session) = native.get_mut(&id) else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "transcript lacks a matching ACP conversation",
+                    ));
+                };
+                if session.current.is_empty() && source.conversation_id.is_none() {
+                    continue;
+                }
+                // Check for competing references even outside the selected instance.
+                // Neither current nor historical T3 IDs are attributed to the steps.
+                let references = t3.query_row(
+                    "SELECT count(*) FROM (
+                        SELECT DISTINCT provider_thread_id FROM orchestration_v2_projection_provider_threads
+                        WHERE driver = 'antigravity' AND payload_json ->> '$.nativeThreadRef.nativeId' = ?1
+                        LIMIT 2
+                    )",
+                    [&id],
+                    |row| row.get::<_, u32>(0),
+                ).map_err(|error| source_error("T3 transcript binding", error))?;
+                if session.current.len() != 1 || references != 1 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "transcript requires one strong binding to the authorized Antigravity provider instance",
+                    ));
+                }
+                match source.read(&id) {
+                    Ok(steps) => session.transcript_steps = steps,
+                    Err(error)
+                        if source.conversation_id.is_none()
+                            && error.kind() == io::ErrorKind::NotFound =>
+                    {
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                }
             }
-            session.transcript_steps = source.read()?;
         }
         Ok(native
             .into_iter()

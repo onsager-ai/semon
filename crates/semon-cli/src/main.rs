@@ -521,15 +521,16 @@ fn parse_materialize_args(
     }
     let transcript = match (transcript_account, transcript_conversation) {
         (None, None) => None,
-        (Some(account_root), Some(conversation_id)) => {
+        (Some(account_root), conversation_id) => {
             Some(semon_sessions::AntigravityTranscriptSource {
                 account_root,
                 conversation_id,
             })
         }
-        _ => {
-            return Err("Antigravity transcript requires both --antigravity-transcript-account DIR and --antigravity-transcript-conversation ID".into());
-        }
+        (None, Some(_)) => return Err(
+            "--antigravity-transcript-conversation requires --antigravity-transcript-account DIR"
+                .into(),
+        ),
     };
     let (managed_antigravity, t3_db) = match (conversations, t3_db) {
         (Some(conversations), Some(t3_db)) if !provider_instances.is_empty() && !watch => (
@@ -2712,7 +2713,7 @@ fn analytics_usage() -> String {
      Usage: semon analytics materialize --t3-db PATH [--cache PATH]\n\
      Publishes one local T3 snapshot of hourly owner interactions, historical waits and historical runs.\n\
      \n\
-     Usage: semon analytics materialize --antigravity-conversations DIR --t3-db PATH --t3-provider-instance ID [--t3-provider-instance ID ...] [--t3-executed-model-writer SHA] [--antigravity-transcript-account DIR --antigravity-transcript-conversation ID] [--cache PATH]\n\
+     Usage: semon analytics materialize --antigravity-conversations DIR --t3-db PATH --t3-provider-instance ID [--t3-provider-instance ID ...] [--t3-executed-model-writer SHA] [--antigravity-transcript-account DIR [--antigravity-transcript-conversation ID]] [--cache PATH]\n\
      Publishes one origin-local managed Antigravity metadata snapshot. Pass the complete set of provider instances for the snapshot.\n\
      \n\
      Usage: semon analytics coverage [--cache PATH] [--json]\n\

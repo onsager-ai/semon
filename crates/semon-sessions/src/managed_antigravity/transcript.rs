@@ -10,7 +10,7 @@ use serde::Deserialize;
 /// provider instance. The file itself is resolved from the native conversation.
 pub struct AntigravityTranscriptSource {
     pub account_root: PathBuf,
-    pub conversation_id: String,
+    pub conversation_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -28,8 +28,8 @@ struct NativeStep {
 }
 
 impl AntigravityTranscriptSource {
-    pub(super) fn read(&self) -> io::Result<Vec<AntigravityTranscriptStep>> {
-        let conversation = Path::new(&self.conversation_id);
+    pub(super) fn read(&self, conversation_id: &str) -> io::Result<Vec<AntigravityTranscriptStep>> {
+        let conversation = Path::new(conversation_id);
         if conversation.file_name() != Some(conversation.as_os_str()) {
             return Err(invalid("invalid conversation ID"));
         }
@@ -38,12 +38,7 @@ impl AntigravityTranscriptSource {
             .join("antigravity-acp/brain")
             .join(conversation)
             .join(".system_generated/logs/transcript.jsonl");
-        let file = crate::read_path::open_input(&path).map_err(|error| {
-            io::Error::new(
-                error.kind(),
-                "could not open canonical Antigravity transcript",
-            )
-        })?;
+        let file = crate::read_path::open_input(&path)?;
         let mut remaining = file.metadata()?.len();
         let mut reader = BufReader::new(file.take(remaining));
         let mut previous = None;
