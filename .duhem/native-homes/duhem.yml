@@ -11,7 +11,7 @@ criteria:
             with:
               command:
                 - bash
-                - -lc
+                - -c
                 - ./bin/semon sessions --all --json --proc-root empty-proc --cache cache/index.json > sessions.json
               cwd: .
               env:
@@ -19,21 +19,16 @@ criteria:
                 XDG_STATE_HOME: semon-state
                 CLAUDE_CONFIG_DIR: configured-claude
                 CODEX_HOME: configured-codex
+                SEMON_PRICING_REFRESH: "off"
           - id: claude
             uses: cli/invoke
             with:
-              command:
-                - bash
-                - -lc
-                - jq -e '.roots[].id | select(. == "00000000-0000-4000-8000-000000000001")' sessions.json
+              command: [jq, -e, '.roots[].id | select(. == "00000000-0000-4000-8000-000000000001")', sessions.json]
               cwd: .
           - id: codex
             uses: cli/invoke
             with:
-              command:
-                - bash
-                - -lc
-                - jq -e '.roots[].id | select(. == "00000000-0000-4000-8000-000000000002")' sessions.json
+              command: [jq, -e, '.roots[].id | select(. == "00000000-0000-4000-8000-000000000002")', sessions.json]
               cwd: .
           - id: preservation
             uses: cli/invoke

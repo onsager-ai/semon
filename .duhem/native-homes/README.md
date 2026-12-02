@@ -12,4 +12,8 @@ Run it from the repository root with Duhem 0.9.7 and a downloaded `semon-linux-x
   --artifact-url https://github.com/onsager-ai/semon/actions/runs/<run-id>
 ```
 
-The evidence directory must not already exist. It retains `report.json`, `exit-code.txt`, `metadata.json`, and the Duhem evidence database on either pass or failure. The temporary fixture is removed when the runner exits. Review the JSON verdict and require all four steps to pass before treating the pilot run as successful.
+The evidence directory must not already exist. Once `duhem run` executes, the runner retains `report.json`, `exit-code.txt`, `metadata.json`, and the Duhem evidence database on either pass or failure. A `duhem validate` failure exits before creating the evidence directory. The temporary fixture is removed when the runner exits.
+
+Acceptance requires the named check `native-homes-configured-roots` and all four assertions passing. The `cli/invoke` steps can complete with nonzero exit codes while Duhem still emits a report, so check the assertions and the report verdict together.
+
+For each UTC date counted as a successful pilot run, verify that the successful `release-binary.yml` run's `head_sha` matches `--candidate-sha`. Record that run's `--artifact-id` and the runner's `binary_sha256` from `metadata.json` alongside the date.
