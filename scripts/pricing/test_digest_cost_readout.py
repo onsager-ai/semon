@@ -4,6 +4,7 @@ import io
 import json
 from pathlib import Path
 import sqlite3
+import stat
 import subprocess
 from tempfile import TemporaryDirectory
 import time
@@ -18,6 +19,18 @@ GENERATED = datetime(2026, 12, 2, 15, tzinfo=timezone.utc)
 FACT_TS = "2026-12-02 14:33:00.63+00"
 ANTI_TS = "2026-12-02T11:00:00Z"
 META = [FACT_TS, ANTI_TS, 75.0, FACT_TS, ANTI_TS]
+SOURCE_FRESH = {
+    "claude_last_ingest_utc": "2026-12-02T14:00:00Z",
+    "codex_last_ingest_utc": "2026-12-02T14:00:00Z",
+    "antigravity_latest_turn_utc": "2026-12-02T14:00:00Z",
+    "antigravity_latest_transcript_step_utc": "2026-12-02T14:00:00Z",
+    "antigravity_transcript_step_count": 5,
+    "t3_materialized_at_utc": "2026-12-02T14:00:00Z",
+    "t3_latest_run_at_utc": "2026-12-02T14:00:00Z",
+    "kiro_last_ingest_utc": "2026-12-02T14:00:00Z",
+}
+FRESH_MANIFEST = {"manifest_mtime_utc": "2026-12-02T14:30:00Z", "generation": 7,
+                  "warehouse_cursor_phase": None}
 SEMON_REPO = "github.com/onsager-ai/semon"
 NO_LOGS = "/nonexistent/acp-server-*.log"
 
@@ -45,9 +58,11 @@ def anti(**values):
     })
 
 
-def readout(rows, metadata=META, log_glob=NO_LOGS):
-    return digest.cost_readout(rows, metadata, TODAY, snapshot="4159", generated=GENERATED,
-                               ag_log_glob=log_glob)
+def readout(rows, metadata=META, log_glob=NO_LOGS, source_data=SOURCE_FRESH,
+            manifest=FRESH_MANIFEST, generated=GENERATED, threshold=120):
+    return digest.cost_readout(rows, metadata, TODAY, snapshot="4159", generated=generated,
+                               ag_log_glob=log_glob, source_freshness_row=source_data,
+                               analytics_manifest=manifest, stale_threshold_minutes=threshold)
 
 
 def quota_line(stamp, duration):
@@ -55,7 +70,167 @@ def quota_line(stamp, duration):
             f"ResourceExhausted, HTTP 429 quota limit. Resets in {duration}\n")
 
 
+def agy_fixture():
+    return {"command": {"data": {"groups": [
+        {"name": "Gemini Models", "description": "private description", "buckets": [
+            {"id": "gemini-weekly", "name": "Weekly Limit Remaining", "window": "weekly",
+             "remaining_fraction": 0.7007728219, "reset_time": "2026-12-08T05:59:37Z",
+             "conversation_id": "private-conversation", "response": "private response", "usage": "secret"},
+            {"id": "gemini-5h", "name": "Five Hour Limit Remaining", "window": "5h",
+             "remaining_fraction": 0.9499015212, "reset_time": "2026-12-03T00:42:25Z"},
+        ]},
+        {"name": "Claude and GPT models", "buckets": [
+            {"id": "3p-weekly", "name": "Weekly Limit Remaining", "window": "weekly",
+             "remaining_fraction": 1, "reset_time": "1970-01-01T00:00:00Z"},
+        ]},
+    ]}}}
+
+
 class DigestCostReadoutTests(unittest.TestCase):
+    def test_all_sources_fresh_and_stale_threshold_boundary(self):
+        report = readout([])
+        freshness = report["freshness"]
+        self.assertEqual(freshness["stale_threshold_minutes"], 120)
+        self.assertEqual(freshness["stale_sources"], [])
+        self.assertEqual(set(freshness["sources"]), set(digest.SOURCE_NAMES))
+        self.assertTrue(all(source["status"] == "fresh" for source in freshness["sources"].values()))
+        boundary = {**SOURCE_FRESH, "codex_last_ingest_utc": "2026-12-02T13:00:00Z"}
+        at_boundary = readout([], source_data=boundary)
+        self.assertEqual(at_boundary["freshness"]["sources"]["codex"]["status"], "fresh")
+        over = {**boundary, "codex_last_ingest_utc": "2026-12-02T12:59:59Z"}
+        stale = readout([], source_data=over)
+        self.assertEqual(stale["freshness"]["sources"]["codex"]["status"], "stale")
+        self.assertIn("no newer Codex steps recorded", stale["freshness"]["sources"]["codex"]["cause"])
+
+    def test_warehouse_stale_causes_inventory_idle_and_old_manifest(self):
+        stale_data = {**SOURCE_FRESH, "claude_last_ingest_utc": "2026-12-02T10:00:00Z",
+                      "codex_last_ingest_utc": "2026-12-02T10:00:00Z",
+                      "kiro_last_ingest_utc": "2026-12-02T10:00:00Z"}
+        inventory_manifest = {**FRESH_MANIFEST, "warehouse_cursor_phase": {
+            "phase": "inventory", "snapshot": 9001, "after_ordinal": 336, "through_ordinal": 500}}
+        inventory = readout([], source_data=stale_data, manifest=inventory_manifest)["freshness"]
+        self.assertIn("336/500", inventory["sources"]["claude"]["cause"])
+        self.assertIn("336/500", inventory["sources"]["kiro"]["cause"])
+        idle = readout([], source_data=stale_data, manifest=FRESH_MANIFEST)["freshness"]
+        self.assertIn("materialized recently", idle["sources"]["kiro"]["cause"])
+        old_manifest = {**FRESH_MANIFEST, "manifest_mtime_utc": "2026-12-02T10:00:00Z"}
+        old = readout([], source_data=stale_data, manifest=old_manifest)["freshness"]
+        self.assertIn("not republished in >2h", old["sources"]["claude"]["cause"])
+
+    def test_antigravity_t3_and_missing_source_causes(self):
+        stale_data = {**SOURCE_FRESH,
+                      "antigravity_latest_turn_utc": "2026-12-02T10:00:00Z",
+                      "antigravity_latest_transcript_step_utc": None,
+                      "antigravity_transcript_step_count": 0,
+                      "t3_materialized_at_utc": "2026-12-02T10:00:00Z",
+                      "t3_latest_run_at_utc": "2026-12-02T14:30:00Z"}
+        freshness = readout([], source_data=stale_data)["freshness"]
+        self.assertIn("materializer failing or paused", freshness["sources"]["antigravity"]["cause"])
+        self.assertIn("materialized_at is >2h old", freshness["sources"]["t3"]["cause"])
+        missing_data = {**SOURCE_FRESH, "kiro_last_ingest_utc": None}
+        missing = readout([], source_data=missing_data)["freshness"]["sources"]["kiro"]
+        self.assertEqual(missing["status"], "missing")
+        self.assertEqual(missing["cause"], "no ingested rows in analytics store")
+
+    def test_manifest_metadata_and_markdown_do_not_leak_paths_or_checkpoint_ids(self):
+        with TemporaryDirectory(prefix="private-manifest-path-") as temp:
+            path = Path(temp) / "manifest.json"
+            path.write_text(json.dumps({"generation": 9, "checkpoints": {
+                "origin-private-source-id": json.dumps({"cursor": {"phase": "inventory", "snapshot": 8,
+                    "after": "warehouse-source/00000000000000000336",
+                    "through": "warehouse-source/00000000000000000500/price-v1", "hash": "private-hash"}})}}))
+            manifest = digest.read_analytics_manifest(path)
+            self.assertEqual(manifest["generation"], 9)
+            self.assertEqual(manifest["warehouse_cursor_phase"], {
+                "phase": "inventory", "snapshot": 8, "after_ordinal": 336, "through_ordinal": 500})
+            report = readout([], source_data={**SOURCE_FRESH,
+                "claude_last_ingest_utc": "2026-12-02T10:00:00Z"}, manifest=manifest)
+            output = io.StringIO()
+            with redirect_stdout(output):
+                digest.render_markdown(report)
+            rendered = output.getvalue()
+            self.assertIn("Claude: 2026-12-02T10:00Z · STALE (5h 0m)", rendered)
+            self.assertIn("warehouse full inventory sweep", rendered)
+            for private in (temp, "origin-private-source-id", "00000000000000000336", "private-hash"):
+                self.assertNotIn(private, rendered)
+
+    def test_agy_payload_is_redacted_and_normalizes_epoch(self):
+        sanitized = digest.sanitize_agy_usage(agy_fixture(), "2026-12-02T15:00:00Z")
+        bucket = sanitized["groups"][0]["buckets"][0]
+        self.assertEqual(bucket["used_pct"], 29.9)
+        self.assertEqual(bucket["remaining_pct"], 70.1)
+        self.assertIsNone(sanitized["groups"][1]["buckets"][0]["reset_time"])
+        encoded = json.dumps(sanitized)
+        for private in ("conversation_id", "private-conversation", "response", "private response",
+                        "usage", "secret", "description", "private description"):
+            self.assertNotIn(private, encoded)
+        self.assertEqual(set(sanitized), {"fetched_at_utc", "groups"})
+        self.assertEqual(set(bucket), {"id", "name", "window", "remaining_fraction", "used_pct",
+                                       "remaining_pct", "reset_time"})
+
+    def test_agy_cache_hit_and_expiry(self):
+        now = datetime(2026, 12, 2, 15, tzinfo=timezone.utc)
+        with TemporaryDirectory() as temp:
+            cache = Path(temp) / "usage.json"
+            initial = digest.sanitize_agy_usage(agy_fixture(), "2026-12-02T14:30:00Z")
+            cache.write_text(json.dumps(initial))
+            with patch.object(digest.subprocess, "run") as run:
+                fresh = digest.agy_usage(cache, now=now, agy_bin="agy", no_thermal_gate=True)
+                self.assertEqual(fresh["source"], "cache")
+                run.assert_not_called()
+                cache.write_text(json.dumps({**initial, "fetched_at_utc": "2026-12-02T13:59:59Z"}))
+                run.return_value = subprocess.CompletedProcess([], 0, json.dumps(agy_fixture()), "")
+                updated = digest.agy_usage(cache, now=now, agy_bin="agy", no_thermal_gate=True)
+                self.assertEqual(updated["source"], "live")
+                run.assert_called_once()
+                self.assertEqual(stat.S_IMODE(cache.stat().st_mode), 0o600)
+                stored = cache.read_text()
+                self.assertNotIn("conversation_id", stored)
+                self.assertEqual(set(json.loads(stored)), {"fetched_at_utc", "groups"})
+
+    def test_agy_poll_failure_is_soft_and_does_not_leak_errors(self):
+        now = datetime(2026, 12, 2, 15, tzinfo=timezone.utc)
+        with TemporaryDirectory() as temp:
+            cache = Path(temp) / "usage.json"
+            stale = digest.sanitize_agy_usage(agy_fixture(), "2026-12-02T13:00:00Z")
+            cache.write_text(json.dumps(stale))
+            for result, expected in ((subprocess.CompletedProcess([], 75, "", "/private/path private stderr"),
+                                      "thermal_blocked"),
+                                     (subprocess.CompletedProcess([], 1, "", "private stderr"), "error"),
+                                     (subprocess.TimeoutExpired("agy", 45, stderr="private stderr"), "error")):
+                patch_args = ({"side_effect": result} if isinstance(result, subprocess.TimeoutExpired)
+                              else {"return_value": result})
+                with self.subTest(expected=expected), patch.object(digest.subprocess, "run", **patch_args):
+                    usage = digest.agy_usage(cache, now=now, agy_bin="agy", no_thermal_gate=True)
+                    self.assertTrue(usage["stale"])
+                    self.assertEqual(usage["poll_status"], expected)
+                    self.assertNotIn("private", json.dumps(usage))
+            cache.unlink()
+            with patch.object(digest.subprocess, "run", side_effect=subprocess.TimeoutExpired(
+                    "agy", 45, stderr="private stderr")):
+                unavailable = digest.agy_usage(cache, now=now, agy_bin="agy", no_thermal_gate=True)
+            fields = digest.quota_usage_fields(unavailable)
+            self.assertIsNone(fields["ag_quota_pct"])
+            self.assertEqual(fields["quota_used_pct_status"], "unavailable (error)")
+            self.assertNotIn("private", json.dumps(unavailable))
+
+    def test_live_quota_fields_and_markdown(self):
+        usage = digest.sanitize_agy_usage(agy_fixture(), "2026-12-02T15:00:00Z")
+        usage.update(source="live", stale=False)
+        report = readout([])
+        report["antigravity_quota"].update(digest.quota_usage_fields(usage))
+        quota = report["antigravity_quota"]
+        self.assertEqual(quota["ag_quota_pct"], 29.9)
+        self.assertEqual(quota["gemini_weekly_remaining_pct"], 70.1)
+        self.assertEqual(quota["gemini_5h_remaining_pct"], 95.0)
+        output = io.StringIO()
+        with redirect_stdout(output):
+            digest.render_markdown(report)
+        rendered = output.getvalue()
+        self.assertIn("Gemini quota: 70.1% weekly rem (resets 2026-12-08T05:59Z) · "
+                      "95.0% 5h rem (resets 2026-12-03T00:42Z) · 3p 100% rem", rendered)
+        self.assertNotIn("n/a, owner surface", rendered)
+
     def test_all_cohorts_priced_with_exact_proxy_and_range(self):
         cache_unknown = {"cache_unknown": True, "cache_read_tokens": 0, "cache_write_5m_tokens": 0,
                          "cache_write_tokens": 0, "total_tokens": 120}
@@ -329,12 +504,21 @@ class DigestCostReadoutTests(unittest.TestCase):
                             anti(date_key=20261201, input_tokens=700, output_tokens=0,
                                  cache_read_tokens=0, cache_write_tokens=0, total_tokens=700)]
                     argv = ["digest", "--date", str(TODAY), "--cache", "/home/private-cache",
-                            "--format", output_format, "--ag-log-glob", glob, *flags]
-                    responses = [{"snapshot": "4160", "rows": [META]}, {"snapshot": "4159", "rows": rows}]
+                            "--agy-usage-cache", str(Path(logs) / "missing-agy-cache.json"),
+                            "--format", output_format, "--ag-log-glob", glob, "--no-agy-poll",
+                            "--no-analytics-manifest", *flags]
+                    source_values = [SOURCE_FRESH[key] for key in (
+                        "claude_last_ingest_utc", "codex_last_ingest_utc",
+                        "antigravity_latest_turn_utc", "antigravity_latest_transcript_step_utc",
+                        "antigravity_transcript_step_count", "t3_materialized_at_utc",
+                        "t3_latest_run_at_utc", "kiro_last_ingest_utc")]
+                    responses = [{"snapshot": "4160", "rows": [META]}, {"rows": [source_values]},
+                                 {"snapshot": "4159", "rows": rows}]
                     with (patch("sys.argv", argv), patch.dict("os.environ", {"SEMON_ANTIGRAVITY_PLAN_USD": "199"}),
                           patch.object(digest, "query", side_effect=responses) as query, redirect_stdout(output)):
                         digest.main()
-                    self.assertEqual([call.args[1] for call in query.call_args_list], [digest.META_SQL, digest.SQL])
+                    self.assertEqual([call.args[1] for call in query.call_args_list],
+                                     [digest.META_SQL, digest.SOURCE_FRESHNESS_SQL, digest.SQL])
                     self.assertEqual(query.call_args.args[2][-2:], ("2026-12-02T06:00:00Z", "2026-11-25T11:00:00Z"))
                     for call in query.call_args_list:
                         self.assertEqual(call.kwargs, {"cache": "/home/private-cache"})
@@ -359,6 +543,65 @@ class DigestCostReadoutTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "^ASI query failed to open the cache$"):
                 digest.query("semon", digest.META_SQL, (20261202,), cache="/local/cache")
         self.assertEqual(run.call_args.args[0][-2:], ["--cache", "/local/cache"])
+
+    def test_manifest_path_accepts_cache_index_file(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            cache_file = root / "sessions-index.json"
+            manifest = root / "analytics-store" / "analytics" / "manifest.json"
+            manifest.parent.mkdir(parents=True)
+            manifest.write_text(json.dumps({"generation": 4}))
+            self.assertEqual(digest.analytics_manifest_path(cache_file), manifest)
+            self.assertEqual(digest.read_analytics_manifest(digest.analytics_manifest_path(cache_file))["generation"], 4)
+
+    def test_manifest_missing_or_corrupt_is_soft(self):
+        with TemporaryDirectory() as temp:
+            missing = digest.read_analytics_manifest(Path(temp) / "missing.json")
+            corrupt_path = Path(temp) / "corrupt.json"
+            corrupt_path.write_text("{")
+            corrupt = digest.read_analytics_manifest(corrupt_path)
+        expected = {"manifest_mtime_utc": None, "generation": None, "warehouse_cursor_phase": None}
+        self.assertEqual(missing, expected)
+        self.assertEqual(corrupt, expected)
+
+    def test_agy_corrupt_cache_fails_soft(self):
+        with TemporaryDirectory() as temp:
+            cache = Path(temp) / "usage.json"
+            for content in ('{"fetched_at_utc": 1700000000, "groups": []}', "{"):
+                cache.write_text(content)
+                self.assertIsNone(digest.read_agy_cache(cache))
+
+    def test_agy_poll_assembles_default_thermal_gate_command(self):
+        now = datetime(2026, 12, 2, 15, tzinfo=timezone.utc)
+        with TemporaryDirectory() as temp, patch.object(digest.subprocess, "run", return_value=
+                subprocess.CompletedProcess([], 0, json.dumps(agy_fixture()), "")) as run, \
+                patch.object(digest, "write_agy_cache"):
+            digest.agy_usage(Path(temp) / "cache.json", now=now, agy_bin="agy-bin", thermal_gate_bin="gate-bin")
+        self.assertEqual(run.call_args.args[0], ["gate-bin", "ops", "thermal", "gate", "--",
+                                                  "agy-bin", "usage", "--json"])
+
+    def test_agy_missing_binaries_fail_soft(self):
+        with TemporaryDirectory() as temp, patch.object(digest, "agy_bin_path", return_value=None):
+            result = digest.agy_usage(Path(temp) / "cache.json", now=GENERATED)
+            self.assertEqual(result["poll_status"], "agy_missing")
+        with TemporaryDirectory() as temp, patch.object(digest, "agy_bin_path", return_value="agy"), \
+                patch.object(digest, "thermal_gate_path", return_value=None):
+            result = digest.agy_usage(Path(temp) / "cache.json", now=GENERATED)
+            self.assertEqual(result["poll_status"], "thermal_gate_missing")
+
+    def test_antigravity_activity_cause_and_t3_latest_run_fallback(self):
+        stale_data = {**SOURCE_FRESH, "antigravity_latest_turn_utc": "2026-12-02T10:00:00Z",
+                      "antigravity_latest_transcript_step_utc": None,
+                      "antigravity_transcript_step_count": 5,
+                      "t3_materialized_at_utc": None, "t3_latest_run_at_utc": "2026-12-02T14:30:00Z"}
+        freshness = readout([], source_data=stale_data)["freshness"]
+        self.assertIn("behind recent T3 activity", freshness["sources"]["antigravity"]["cause"])
+        stale_t3 = readout([], source_data={**stale_data,
+            "t3_latest_run_at_utc": "2026-12-02T10:00:00Z"})["freshness"]["sources"]["t3"]
+        self.assertIn("latest_run_at is >2h old", stale_t3["cause"])
+        custom = readout([], source_data={**stale_data, "kiro_last_ingest_utc": "2026-12-02T10:00:00Z"},
+                         threshold=90)["freshness"]
+        self.assertIn(">90m", custom["sources"]["kiro"]["cause"])
 
 
 if __name__ == "__main__":
