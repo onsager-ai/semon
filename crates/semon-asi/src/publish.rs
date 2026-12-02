@@ -60,8 +60,9 @@ pub struct PublishProgress {
 /// not a claim that every retained session has those recorded versions. The
 /// transform target is always the current pure projection version. A
 /// `ReplaceNamespace` batch marks prior live sessions absent from its complete
-/// namespace UID inventory source-missing; it retains their facts. Each call
-/// publishes one chunk. The caller controls draining/yielding and the 2 s cadence.
+/// namespace UID inventory source-missing; it retains their facts. A complete,
+/// unchanged chunk reuses the current generation when the durable outbox is idle.
+/// The caller controls draining/yielding and the 2 s cadence.
 pub fn publish_cycle<C: Clock, I: AnalyticsInput>(
     store: &mut Store<C>,
     input: &mut I,
@@ -84,9 +85,36 @@ pub fn publish_cycle<C: Clock, I: AnalyticsInput>(
         )));
     }
     let complete = batch.complete;
-    let generation = update_for_batch(store, batch, versions, false)
-        .and_then(|update| store.publish(&update))
-        .map_err(PublishError::Store)?;
+    let unchanged = complete
+        && batch.changes.is_empty()
+        && matches!(
+            batch.reconciliation,
+            crate::input::Reconciliation::Incremental
+        )
+        && checkpoint == Some(batch.checkpoint.as_str())
+        && versions == store.manifest().versions;
+    let generation = if unchanged {
+        // Native input can be idle while the durable outbox still has labels.
+        let mut tables = Vec::new();
+        let durable_revision =
+            crate::durable::append_export(store, &mut tables).map_err(PublishError::Store)?;
+        if tables.is_empty() && durable_revision == store.manifest().durable_revision {
+            store.manifest().generation
+        } else {
+            store
+                .publish(&Update {
+                    tables,
+                    durable_revision,
+                    versions,
+                    ..Update::default()
+                })
+                .map_err(PublishError::Store)?
+        }
+    } else {
+        update_for_batch(store, batch, versions, false)
+            .and_then(|update| store.publish(&update))
+            .map_err(PublishError::Store)?
+    };
     Ok(PublishProgress {
         generation,
         complete,

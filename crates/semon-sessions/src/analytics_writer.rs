@@ -180,7 +180,7 @@ impl Shared {
 pub struct Handle {
     shared: Arc<Shared>,
     thread: Option<JoinHandle<()>>,
-    resume_inventory: bool,
+    resume_drain: bool,
 }
 
 #[cfg(test)]
@@ -199,10 +199,10 @@ impl Drop for PublishHold {
 }
 
 impl Handle {
-    /// The writer has a snapshot that can continue its saved inventory.
-    /// Native admission can wait until the next sweep.
-    pub fn resumes_inventory(&self) -> bool {
-        self.resume_inventory
+    /// The writer can finish a saved drain using the committed Index snapshot.
+    /// Native admission can wait until the next drain.
+    pub fn resumes_drain(&self) -> bool {
+        self.resume_drain
     }
 
     /// Records a successful catalog publication. Notifications coalesce.
@@ -580,11 +580,11 @@ impl Owner {
                     .get(&config.namespace)
                     .map(String::as_str),
             )
-            .map_err(|error| format!("analytics inventory resume: {error}"))?
+            .map_err(|error| format!("analytics drain resume: {error}"))?
         } else {
             None
         };
-        let resume_inventory = resume_input.is_some();
+        let resume_drain = resume_input.is_some();
         // The first publication uses the same snapshot that decided admission
         // could wait, even if the Index or cache receipts change meanwhile.
         let mut handle = start_thread(
@@ -601,7 +601,7 @@ impl Owner {
             },
             |_| Ok(false),
         );
-        handle.resume_inventory = resume_inventory;
+        handle.resume_drain = resume_drain;
         Ok(handle)
     }
 
@@ -707,7 +707,7 @@ where
     Handle {
         shared,
         thread: Some(thread),
-        resume_inventory: false,
+        resume_drain: false,
     }
 }
 
@@ -2115,7 +2115,7 @@ mod tests {
         Handle {
             shared,
             thread: Some(thread),
-            resume_inventory: false,
+            resume_drain: false,
         }
     }
 

@@ -224,7 +224,7 @@ fn materialize_publishes_once_and_reuses_its_namespace() {
         assert_eq!(&fs::read(path).unwrap(), bytes);
     }
     drop(repeated);
-    let second = materialize(&home);
+    let second = materialize_with(&home, &["--max-batches", "1"]);
     assert!(
         second.status.success(),
         "{}",
@@ -237,6 +237,8 @@ fn materialize_publishes_once_and_reuses_its_namespace() {
         namespace
     );
     assert_eq!(live_session_rows(&store), first_rows);
+    assert!(String::from_utf8_lossy(&second.stdout).contains("status=idle more_work=false"));
+    assert_eq!(fs::read(&manifest).unwrap(), manifest_bytes);
 }
 
 #[test]
@@ -659,11 +661,10 @@ fn bounded_materialization_admits_sources_when_checkpoint_evidence_changes() {
             let mut manifest = semon_asi::read_manifest(&store).unwrap().unwrap();
             let checkpoint = manifest.checkpoints.values_mut().next().unwrap();
             let mut saved: serde_json::Value = serde_json::from_str(checkpoint).unwrap();
-            let through = saved["cursor"]["through"].as_str().unwrap();
             // Model a checkpoint written with a historical custody export that
             // has since been removed. Only the checkpoint needs the old version.
-            saved["cursor"]["through"] =
-                serde_json::Value::String(format!("{through}/custody-v5:previous"));
+            saved["warehouse_versions"]["historical_prices"] =
+                serde_json::Value::String("custody-v5:previous".into());
             *checkpoint = serde_json::to_string(&saved).unwrap();
             fs::write(
                 store.join("analytics/manifest.json"),

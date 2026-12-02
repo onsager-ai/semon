@@ -1703,7 +1703,7 @@ fn run_materialize(args: MaterializeArgs) -> Result<(), String> {
         interrupt::stop_on_signal(&stop);
     }
     let result = (|| {
-        if !writer.resumes_inventory() {
+        if !writer.resumes_drain() {
             semon_sessions::admit_warehouse(&options, || stop.is_stopped())
                 .map_err(|error| format!("Index admission: {error}"))?;
         }
