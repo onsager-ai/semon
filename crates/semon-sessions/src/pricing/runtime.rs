@@ -874,19 +874,21 @@ fn v2_ttl_rates(value: &Value, field: &str) -> io::Result<TtlRates> {
             .as_object()
             .ok_or_else(|| invalid(format!("field {field}: invalid {key} object")))?;
     }
+    v2_ttl_rates_write(object, field)
+}
+
+fn v2_ttl_rates_write(
+    object: &serde_json::Map<String, Value>,
+    field: &str,
+) -> io::Result<TtlRates> {
     let mut rates = TtlRates::default();
     for (key, target) in [("5m", &mut rates.five_minutes), ("1h", &mut rates.one_hour)] {
         if let Some(value) = object.get(key).filter(|value| !value.is_null()) {
-            let rate = value.as_f64().ok_or_else(|| {
-                invalid(format!(
-                    "field {field}.text.input.cache.write.{key}: nonnumeric rate"
-                ))
-            })?;
-            validate_rate(rate).map_err(|_| {
-                invalid(format!(
-                    "field {field}.text.input.cache.write.{key}: invalid rate"
-                ))
-            })?;
+            let rate = value
+                .as_f64()
+                .ok_or_else(|| invalid(format!("field {field}.{key}: nonnumeric rate")))?;
+            validate_rate(rate)
+                .map_err(|_| invalid(format!("field {field}.{key}: invalid rate")))?;
             *target = Some(rate);
         }
     }
@@ -894,21 +896,56 @@ fn v2_ttl_rates(value: &Value, field: &str) -> io::Result<TtlRates> {
 }
 
 fn v2_context_ttls(cost: &Value, threshold: u64) -> io::Result<Option<TtlRates>> {
-    let Some(tiers) = cost.get("tiers").filter(|v| !v.is_null()) else {
+    let Some(overrides) = cost
+        .pointer("/text/input/overrides")
+        .filter(|v| !v.is_null())
+    else {
         return Ok(None);
     };
-    let entries = tiers
+    let entries = overrides
         .as_array()
-        .ok_or_else(|| invalid("field cost.tiers: invalid array"))?;
+        .ok_or_else(|| invalid("field cost.text.input.overrides: invalid array"))?;
     let mut rates = None;
     for entry in entries {
-        if context_boundary(entry)? == Some(threshold) {
+        let Some(when) = entry.get("when").and_then(Value::as_object) else {
+            continue;
+        };
+        // The override must describe only this context boundary. Other filters
+        // (such as speed or service_tier) are distinct prices, not the standard rate.
+        if when.len() != 1 {
+            continue;
+        }
+        let Some(context) = when.get("context").and_then(Value::as_object) else {
+            continue;
+        };
+        if context.len() != 1 {
+            continue;
+        }
+        let matches_threshold = context.get("gt").and_then(|value| {
+            value.as_u64().or_else(|| {
+                value.as_f64().and_then(|number| {
+                    (number.is_finite() && number >= 0.0 && number.fract() == 0.0)
+                        .then_some(number as u64)
+                        .filter(|integer| *integer as f64 == number)
+                })
+            })
+        }) == Some(threshold);
+        if matches_threshold {
             if rates.is_some() {
-                return Err(invalid("field cost.tiers: duplicate context boundary"));
+                return Err(invalid(
+                    "field cost.text.input.overrides: duplicate context boundary",
+                ));
             }
-            rates = Some(v2_ttl_rates(
-                entry.get("cost").unwrap_or(entry),
-                "cost.tiers[].cost",
+            let Some(cache_write) = entry.pointer("/cache/write") else {
+                rates = Some(TtlRates::default());
+                continue;
+            };
+            let cache_write = cache_write.as_object().ok_or_else(|| {
+                invalid("field cost.text.input.overrides[].cache.write: invalid write object")
+            })?;
+            rates = Some(v2_ttl_rates_write(
+                cache_write,
+                "cost.text.input.overrides[].cache.write",
             )?);
         }
     }
@@ -1552,7 +1589,7 @@ mod tests {
     }
 
     #[test]
-    fn v2_ttl_supplement_prices_new_exact_anthropic_ids_and_matching_context_tiers() {
+    fn v2_ttl_supplement_prices_new_exact_anthropic_ids_and_context_overrides() {
         let mut v1 = fixture();
         v1["anthropic"]["models"]["claude-new"] = serde_json::json!({
             "id":"claude-new",
@@ -1591,7 +1628,46 @@ mod tests {
         assert_eq!(long.cache_write_1h, Some(8.0));
         let row = &effective.providers["anthropic"]["claude-new"];
         assert_eq!(row.provenance["cache_write_5m"], "models_dev_v2");
+        assert_eq!(
+            row.provenance["long_context.cache_write_5m"],
+            "models_dev_v2"
+        );
+        assert_eq!(
+            row.provenance["long_context.cache_write_1h"],
+            "models_dev_v2"
+        );
         assert_eq!(row.v2_fetched_at, Some(200));
+
+        effective.fetched_at = 200;
+        effective.observe_rates(None).unwrap();
+        for kind in [Kind::CacheWrite5m, Kind::CacheWrite1h] {
+            let series = effective.history["anthropic"]["claude-new"]
+                .iter()
+                .find(|series| {
+                    series.selector.kind == kind && series.selector.threshold == Some(272_000)
+                })
+                .unwrap();
+            assert_eq!(series.intervals[0].valid_from, 200);
+            assert_eq!(series.intervals[0].valid_to, None);
+        }
+        let usage = MessageUsage {
+            model: Some("claude-new".into()),
+            billing: BillingUsage {
+                timestamp: Some(201),
+                cache_write_5m: 1_000_000,
+                prompt_size: 1_000_000,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut cost = CostBuild::with_table(Arc::new(effective.clone()));
+        cost.message(&usage);
+        assert_eq!(cost.finish().usd, Some(5.5));
+        let mut cost = CostBuild::with_table(Arc::new(effective.clone()));
+        cost.message(&usage);
+        let priced = cost.finish_step();
+        assert_eq!(priced.cache_write, Some(5.5));
+        assert_eq!(priced.list, Some(5.5));
 
         // Explicit v1 category data outranks the optional v2 field.
         let opus = &effective.providers["anthropic"]["claude-opus-5-5"];
@@ -1629,6 +1705,25 @@ mod tests {
         let mut cost = CostBuild::with_table(effective);
         cost.message(&long);
         assert_eq!(cost.finish().usd, Some(5.5));
+    }
+
+    #[test]
+    fn v2_context_overrides_require_exact_unfiltered_integer_threshold_and_valid_rates() {
+        let cost = serde_json::json!({"text":{"input":{"overrides":[
+            {"when":{"context":{"gt":272000.0}},"cache":{"write":{"5m":5.5,"1h":8}}},
+            {"when":{"context":{"gt":272000},"speed":"fast"},"cache":{"write":{"5m":99}}},
+            {"when":{"context":{"gt":300000}},"cache":{"write":{"5m":99}}},
+            {"when":{"speed":"fast"},"cache":{"write":{"5m":99}}}
+        ]}}});
+        let rates = v2_context_ttls(&cost, 272_000).unwrap().unwrap();
+        assert_eq!(rates.five_minutes, Some(5.5));
+        assert_eq!(rates.one_hour, Some(8.0));
+        assert!(v2_context_ttls(&cost, 100_000).unwrap().is_none());
+
+        let malformed = serde_json::json!({"text":{"input":{"overrides":[
+            {"when":{"context":{"gt":272000}},"cache":{"write":{"5m":"bad"}}}
+        ]}}});
+        assert!(v2_context_ttls(&malformed, 272_000).is_err());
     }
 
     #[test]
