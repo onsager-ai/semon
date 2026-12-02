@@ -2775,7 +2775,7 @@ fn usage() -> String {
         .chain(["proc"])
         .collect::<Vec<_>>()
         .join(",");
-    format!("Usage: semon receive --dir DIR [--listen ADDR] [--public-url https://HOST]\n\
+    format!("Usage: semon receive --dir DIR [--listen ADDR] [--public-url https://HOST] [--max-bytes SIZE]\n\
          Usage: semon pair --dir DIR\n\
          Usage: semon pair URL CODE\n\
          Usage: semon unpair [MACHINE_ID --dir DIR]\n\
@@ -2827,7 +2827,6 @@ fn usage() -> String {
          Usage: semon archive prune [--retention-days N] [--cache PATH]\n\
          Explicit archive maintenance. Omit retention to keep every chain indefinitely; native logs are never deleted.\n\
          \n\
-         Usage: semon receive --dir DIR [--listen ADDR] [--max-bytes SIZE]\n\
          Usage: semon receive machines --dir DIR\n\
          Usage: semon receive name ID NAME --dir DIR\n\
          Usage: semon receive name ID --clear --dir DIR\n\
@@ -2835,6 +2834,36 @@ fn usage() -> String {
          DIR/machines/ID/. It listens on 127.0.0.1:8735 by default; use --listen for a proxy-facing address.\n\
          Serve plain HTTP behind an HTTPS proxy. Legacy DIR/tokens is refused.\n\
          --max-bytes caps each machine's copy (20G by default); a push past it gets 507.")
+}
+
+#[cfg(test)]
+mod usage_tests {
+    use super::usage;
+
+    #[test]
+    fn receive_usage_has_one_complete_base_synopsis_and_keeps_subcommands() {
+        let output = usage();
+        let base_lines = output
+            .lines()
+            .filter(|line| {
+                line.trim_start()
+                    .starts_with("Usage: semon receive --dir DIR ")
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(base_lines.len(), 1, "{base_lines:?}");
+        assert!(base_lines[0].contains("--public-url https://HOST"));
+        assert!(base_lines[0].contains("--max-bytes SIZE"));
+
+        for expected in [
+            "Usage: semon receive machines --dir DIR",
+            "Usage: semon receive name ID NAME --dir DIR",
+            "Usage: semon receive name ID --clear --dir DIR",
+            "Usage: semon pair --dir DIR",
+            "Usage: semon pair URL CODE",
+        ] {
+            assert!(output.contains(expected), "missing {expected}");
+        }
+    }
 }
 
 #[cfg(test)]
