@@ -49,6 +49,8 @@ FROM candidates k
 CROSS JOIN dim_session d ON d.source=k.owner
 CROSS JOIN warehouse_current c ON c.source=d.source
 CROSS JOIN warehouse_source s ON s.source=d.source AND s.origin=?1
+CROSS JOIN lineage_member m ON m.source=d.source
+CROSS JOIN lineage_group g ON g.id=m.component AND g.owner=d.source
 LEFT JOIN fact_session_observation header ON header.source=d.source
     AND header.pos=-1 AND header.block=0 AND header.kind='header' AND header.occurrence=0
 WHERE k.owner>?6
