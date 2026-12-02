@@ -13,7 +13,7 @@ WITH members AS MATERIALIZED (
   WHERE m.harness='claude' AND m.source<>old.source
 ), questions AS (
   SELECT c.*,m.native_id,m.harness,m.end,
-    (SELECT t.pos FROM fact_codex_turn t WHERE t.source=c.source AND t.pos<m.end
+    (SELECT t.pos FROM fact_turn_lifecycle t WHERE t.source=c.source AND t.pos<m.end
       AND t.thread_id=m.native_id ORDER BY t.pos DESC,t.block DESC,t.occurrence DESC LIMIT 1) AS turn_pos
   FROM members m JOIN fact_tool_call c ON c.source=m.source AND c.pos<m.end
   JOIN fact_record r ON r.source=c.source AND r.pos=c.pos AND r.block=0 AND NOT r.gap

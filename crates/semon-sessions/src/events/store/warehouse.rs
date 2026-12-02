@@ -480,7 +480,11 @@ fn write_fact(
                  ORDER BY pos DESC LIMIT 1",
             )?.query_row(params![source, pos], |row| row.get(0)).optional()?;
             at!(fact_record, kind=>Option::<&str>::None, uuid=>Option::<&str>::None,
-                message_id=>Option::<&str>::None,parent_id=>Option::<&str>::None,ts=>time,gap=>true)
+                message_id=>Option::<&str>::None,parent_id=>Option::<&str>::None,ts=>time,gap=>true)?;
+            if batch.harness == "claude" {
+                at!(fact_turn_lifecycle,kind=>"invalidated",confidence=>"recorded")?;
+            }
+            Ok(())
         }
         Fact::PromptImages(recipe) => at!(fact_prompt_images, recipe=>json(recipe)?),
         Fact::NativeFields(recipe) => at!(fact_native_fields, recipe=>json(recipe)?),
@@ -642,19 +646,20 @@ fn write_fact(
                 }
             }
         }
-        Fact::CodexTurn {
+        Fact::Turn {
             thread_id,
             turn_id,
+            interaction_id,
             phase,
-        } => {
-            use crate::codex_lifecycle::TurnPhase;
-            let phase = match phase {
-                TurnPhase::Active => "active",
-                TurnPhase::Completed => "completed",
-                TurnPhase::Aborted => "aborted",
-                TurnPhase::Errored => "errored",
-            };
-            at!(fact_codex_turn,thread_id=>thread_id,turn_id=>turn_id,phase=>phase)
+            start_offset,
+            evidence_offset,
+        } => at!(fact_turn_lifecycle,
+            kind=>if *phase == crate::TurnPhase::Active {"start"} else {"terminal"},
+            confidence=>"recorded",thread_id=>thread_id,turn_id=>turn_id,
+            interaction_id=>interaction_id,phase=>phase.as_str(),start_pos=>int(*start_offset),
+            evidence_pos=>evidence_offset.map(int)),
+        Fact::TurnInvalidated => {
+            at!(fact_turn_lifecycle,kind=>"invalidated",confidence=>"recorded")
         }
         Fact::WorkerOutcome(outcome) => {
             fact!(tx,fact_worker_outcome,[source=>source,pos=>pos,block=>block,
@@ -739,12 +744,43 @@ fn write_fact(
                     pid=>peer_pid,start=>peer_start,sock=>peer_sock,ts=>time)?;
             }
             let kind = match kind {
-                Kind::A if batch.harness != "copilot" => "assistant",
+                Kind::A if batch.harness != "copilot" => {
+                    if batch.harness == "claude" {
+                        // Claude replies are candidates. Only a prompt in the
+                        // same ungapped source prefix supplies a local anchor.
+                        tx.prepare_cached(
+                            "INSERT INTO fact_turn_lifecycle
+                              (source,pos,block,occurrence,ordinal,kind,confidence,phase,start_pos)
+                             VALUES(?1,?2,?3,?4,?5,'inferred_end','inferred','completed',(
+                               SELECT start_pos FROM fact_turn_lifecycle WHERE source=?1
+                               AND pos<?2 AND kind IN ('start','invalidated')
+                               ORDER BY pos DESC,block DESC,occurrence DESC LIMIT 1
+                             ))
+                             ON CONFLICT DO UPDATE SET source=NULL WHERE NOT (
+                               fact_turn_lifecycle.ordinal IS excluded.ordinal
+                               AND fact_turn_lifecycle.kind IS excluded.kind
+                               AND fact_turn_lifecycle.confidence IS excluded.confidence
+                               AND fact_turn_lifecycle.phase IS excluded.phase
+                               AND fact_turn_lifecycle.start_pos IS excluded.start_pos
+                               AND fact_turn_lifecycle.thread_id IS NULL
+                               AND fact_turn_lifecycle.turn_id IS NULL
+                               AND fact_turn_lifecycle.interaction_id IS NULL
+                               AND fact_turn_lifecycle.evidence_pos IS NULL
+                             )",
+                        )?
+                        .execute(params![source, pos, block, occurrence, ordinal])?;
+                    }
+                    "assistant"
+                }
                 Kind::Agm => "agm",
                 Kind::Xsm => "xsm",
                 Kind::Tool if batch.harness != "copilot" => "tool",
                 Kind::Tn => "tn",
                 Kind::Ask | Kind::U => {
+                    if batch.harness == "claude" {
+                        at!(fact_turn_lifecycle,kind=>"start",confidence=>"inferred",
+                            phase=>"active",start_pos=>pos)?;
+                    }
                     return at!(fact_prompt,kind=>if *kind == Kind::Ask {"ask"} else {"user"},ts=>time);
                 }
                 _ => return Ok(()),

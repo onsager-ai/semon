@@ -138,7 +138,7 @@ const STATUS: &str = "SELECT p.value,d.harness,d.native_id,s.carrier,s.ledger,d.
     CROSS JOIN lineage_member m ON m.component=root.component
     CROSS JOIN dim_session d ON d.source=m.source
     CROSS JOIN warehouse_source s ON s.source=m.source
-    ORDER BY p.value,m.source";
+    ORDER BY p.value,d.last_ts DESC,m.source DESC";
 const RECEIPTS: &str =
     "SELECT paths.key,paths.value,s.source,s.ledger,m.sidecar_revision,m.eof_witness,a.evidence,a.source_path IS NOT NULL
     FROM json_each(?1) paths
@@ -399,7 +399,15 @@ pub(super) struct Row {
     usage_evidence: Option<crate::UsageEvidence>,
     pub(super) cost: Option<crate::pricing::Cost>,
     pub(super) status: Option<&'static str>,
+    runtime: RuntimeStatus,
     details: Option<serde_json::Value>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct RuntimeStatus {
+    liveness: crate::turn_lifecycle::Liveness,
+    last_turn: Option<crate::turn_lifecycle::Observation>,
+    state: Option<&'static str>,
 }
 
 impl Row {
@@ -450,6 +458,8 @@ impl Row {
         serde_json::json!({
             "state": self.status,
             "observation": if self.status.is_some() { "current" } else { "unavailable" },
+            "liveness": self.runtime.liveness,
+            "last_turn_outcome": self.runtime.last_turn.as_ref().map(|turn| turn.phase),
         })
     }
 }
@@ -867,8 +877,9 @@ impl<'a> Snapshot<'a> {
         owners: &[i64],
         selected: bool,
         observed: &crate::native_evidence::RuntimeObservations,
-    ) -> Result<BTreeMap<i64, &'static str>, ReadError> {
+    ) -> Result<BTreeMap<i64, RuntimeStatus>, ReadError> {
         use crate::facts::source_authority::CurrentSources;
+        use crate::turn_lifecycle::{self, Liveness};
         let options = self.source.options;
         let authority = options
             .facts
@@ -936,17 +947,8 @@ impl<'a> Snapshot<'a> {
         let dependencies = encode(&dependencies)?;
         let mut statement = self.transaction.prepare_cached(STATUS).map_err(index)?;
         let mut members = statement.query([dependencies]).map_err(index)?;
-        let mut phases = self
-            .transaction
-            .prepare_cached(
-                "SELECT phase FROM fact_codex_turn WHERE source=?1 AND thread_id=?2
-             ORDER BY pos DESC,block DESC,occurrence DESC LIMIT 1",
-            )
-            .map_err(index)?;
-        let mut status = BTreeMap::new();
+        let mut status = BTreeMap::<i64, RuntimeStatus>::new();
         let mut unqualified = BTreeSet::new();
-        let mut alive = BTreeSet::new();
-        let mut pids = BTreeMap::new();
         while let Some(row) = members.next().map_err(index)? {
             let owner: i64 = row.get(0).map_err(index)?;
             let harness: String = row.get(1).map_err(index)?;
@@ -965,46 +967,35 @@ impl<'a> Snapshot<'a> {
                 unqualified.insert(owner);
                 continue;
             }
-            let process = observed.warehouse_process(&harness, &native_id);
-            if process.is_some() {
-                alive.insert(owner);
+            let liveness = observed.warehouse_liveness(&harness, &native_id);
+            let runtime = status.entry(owner).or_default();
+            if lineage || harness != "claude" {
+                runtime.liveness =
+                    match (runtime.liveness, liveness) {
+                        (
+                            Liveness::Running { pid: previous, .. },
+                            Liveness::Running { pid, .. },
+                        ) if previous >= pid => runtime.liveness,
+                        (_, Liveness::Running { .. })
+                        | (Liveness::Unavailable, Liveness::Stopped) => liveness,
+                        _ => runtime.liveness,
+                    };
             }
-            if harness == "claude" && lineage {
-                status.entry(owner).or_insert("done");
-                if let Some((pid, state)) = process
-                    && pids.get(&owner).is_none_or(|previous| pid > *previous)
-                {
-                    pids.insert(owner, pid);
-                    status.insert(owner, state);
-                }
-            } else if harness == "codex" {
-                let live = process.is_some();
-                if selected {
-                    let state = crate::events::store::committed_codex_lifecycle(
-                        self.transaction,
-                        &path,
-                        &ledger,
-                        &native_id,
-                    )
-                    .map_err(index)?
-                    .map_or("off", |turn| turn.state(live));
-                    status.entry(owner).or_insert(state);
-                    continue;
-                }
-                let phase: Option<String> = phases
-                    .query_row(params![id, native_id], |r| r.get(0))
-                    .optional()
-                    .map_err(index)?;
-                status
-                    .entry(owner)
-                    .or_insert(match (phase.as_deref(), live) {
-                        (Some("active"), true) => "work",
-                        (Some("completed" | "aborted"), true) => "idle",
-                        (Some("completed" | "aborted"), false) => "done",
-                        (Some("errored"), _) => "err",
-                        _ => "off",
-                    });
+            if runtime.last_turn.is_none() {
+                runtime.last_turn =
+                    turn_lifecycle::latest(self.transaction, id, &native_id, &ledger)
+                        .map_err(index)?;
             }
+        }
+        for runtime in status.values_mut() {
+            runtime.state = turn_lifecycle::status(
+                runtime.liveness,
+                runtime.last_turn.as_ref().map(|turn| &turn.phase),
+                runtime
+                    .last_turn
+                    .as_ref()
+                    .is_some_and(|turn| turn.confidence == "inferred"),
+            );
         }
         let mut evidence = self
             .transaction
@@ -1017,15 +1008,29 @@ impl<'a> Snapshot<'a> {
                 && !unqualified.contains(&child.root)
                 && !unqualified.contains(&child.child)
             {
-                let root_alive = alive.contains(&child.root);
-                let state = if selected {
-                    child_runtime_state(&mut evidence, &child, root_alive)?
-                } else if root_alive {
-                    "work"
-                } else {
-                    "done"
+                let root = status
+                    .get(&child.root)
+                    .map_or(Liveness::Unavailable, |root| root.liveness);
+                let liveness = match root {
+                    Liveness::Running { pid, .. } => Liveness::Running {
+                        pid,
+                        activity: None,
+                    },
+                    other => other,
                 };
-                status.insert(child.child, state);
+                let phase = if selected {
+                    child_runtime_outcome(&mut evidence, &child)?
+                } else {
+                    crate::TurnPhase::Active
+                };
+                let runtime = status.entry(child.child).or_default();
+                if phase == crate::TurnPhase::Active {
+                    runtime.liveness = liveness;
+                    runtime.state = turn_lifecycle::status(liveness, Some(&phase), true);
+                } else {
+                    runtime.state =
+                        turn_lifecycle::status(Liveness::Unavailable, Some(&phase), false);
+                }
             }
         }
         status.retain(|owner, _| !unqualified.contains(owner));
@@ -1075,7 +1080,7 @@ impl<'a> Snapshot<'a> {
     fn enrich_with_status(
         &self,
         rows: &mut [Row],
-        status: &BTreeMap<i64, &'static str>,
+        status: &BTreeMap<i64, RuntimeStatus>,
         include_evidence: bool,
     ) -> Result<(), ReadError> {
         if rows.is_empty() {
@@ -1179,7 +1184,8 @@ impl<'a> Snapshot<'a> {
                 .iter()
                 .map(|member| member.source.native_id.clone())
                 .collect();
-            row.status = status.get(&row.owner).copied();
+            row.runtime = status.get(&row.owner).cloned().unwrap_or_default();
+            row.status = row.runtime.state;
         }
         Ok(())
     }
@@ -1297,7 +1303,8 @@ fn selected_runtime_status(
     };
     Ok(snapshot
         .runtime_status(&[owner], true, view.runtime())?
-        .remove(&owner))
+        .remove(&owner)
+        .and_then(|runtime| runtime.state))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1425,30 +1432,19 @@ fn selected_details(
     family: serde_json::Value,
     pending: (bool, bool, String),
 ) -> Result<serde_json::Value, ReadError> {
-    let (cwd, copilot, path, native_id, ledger) = transaction
+    let (cwd, copilot) = transaction
         .query_row(
-            "SELECT f.cwd,f.copilot,c.path,d.native_id,s.ledger FROM warehouse_current c
-             CROSS JOIN files f USING(path) CROSS JOIN dim_session d USING(source)
-             CROSS JOIN warehouse_source s ON s.source=c.source WHERE c.source=?1",
+            "SELECT f.cwd,f.copilot FROM warehouse_current c
+             CROSS JOIN files f USING(path) WHERE c.source=?1",
             [row.owner],
             |record| {
                 Ok((
                     record.get::<_, Option<String>>(0)?,
                     record.get::<_, Option<String>>(1)?,
-                    record.get::<_, String>(2)?,
-                    record.get::<_, String>(3)?,
-                    record.get::<_, String>(4)?,
                 ))
             },
         )
         .map_err(index)?;
-    let turn_lifecycle = if row.harness == "codex" {
-        let ledger = serde_json::from_str(&ledger).map_err(index)?;
-        crate::events::store::committed_codex_lifecycle(transaction, &path, &ledger, &native_id)
-            .map_err(index)?
-    } else {
-        None
-    };
     let activity = if row.status == Some("work") {
         selected::active_tool(
             transaction,
@@ -1504,10 +1500,12 @@ fn selected_details(
     let tools = crate::model::capped_tool_counts(tools);
     Ok(serde_json::json!({
         "state": row.status.unwrap_or("off"), "cwd": cwd, "family": family,
-        "turn_lifecycle": turn_lifecycle, "activity": activity,
+        "turn_lifecycle": row.runtime.last_turn, "activity": activity,
+        "liveness": row.runtime.liveness,
+        "last_turn_outcome": row.runtime.last_turn.as_ref().map(|turn| turn.phase),
         "turns": turns, "calls": calls, "errors": errors, "tool_calls": tools,
         "signals": signals, "cost": row.cost, "copied_usage": row.usage[3..].iter().any(|count| *count > 0),
-        "live_observation": row.status.is_some(),
+        "live_observation": row.runtime.liveness != crate::turn_lifecycle::Liveness::Unavailable,
         "copilot": copilot, "usage": row.usage_evidence, "reported_runs": [], "cost_check": [],
     }))
 }
@@ -1635,6 +1633,7 @@ fn read_row(
         usage_evidence: None,
         cost: None,
         status: None,
+        runtime: RuntimeStatus::default(),
         details: None,
     };
     if row.harness == "codex" {
@@ -1685,11 +1684,11 @@ fn read_row(
     Ok(row)
 }
 
-fn child_runtime_state(
+fn child_runtime_outcome(
     evidence: &mut rusqlite::Statement<'_>,
     child: &ChildRuntime,
-    running: bool,
-) -> Result<&'static str, ReadError> {
+) -> Result<crate::TurnPhase, ReadError> {
+    use crate::TurnPhase;
     use crate::events::{AGM_DOWN, AGM_FINAL, ASYNC};
     let mut events = evidence
         .query(params![
@@ -1735,16 +1734,15 @@ fn child_runtime_state(
             _ => return Err(index("Unknown warehouse child runtime event")),
         }
     }
-    let working = if running { "work" } else { "done" };
     let finished = if run.ended() {
         Some(run.notification.unwrap_or(false))
     } else {
         synchronous
     };
     Ok(match (resumed && !run.ended(), finished) {
-        (true, _) | (_, None) => working,
-        (_, Some(true)) => "err",
-        (_, Some(false)) => "done",
+        (true, _) | (_, None) => TurnPhase::Active,
+        (_, Some(true)) => TurnPhase::Errored,
+        (_, Some(false)) => TurnPhase::Completed,
     })
 }
 

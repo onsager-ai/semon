@@ -65,24 +65,24 @@ pub(in crate::events::store) fn certify(
         return Ok(());
     }
     let trace_peers = json(&observe_trace_peers(tx, &source_key, row)?)?;
-    let turn_lifecycle = if row.harness == "codex" {
-        let (carrier, ledger): (String, String) = tx.query_row(
-            "SELECT carrier,ledger FROM warehouse_source WHERE source=?1",
-            [owner],
-            |record| Ok((record.get(0)?, record.get(1)?)),
-        )?;
-        let ledger: Ledger = serde_json::from_str(&ledger).map_err(data)?;
-        crate::events::store::committed_codex_lifecycle(tx, &carrier, &ledger, &native_id)?
-    } else {
-        None
-    };
+    let ledger: String = tx.query_row(
+        "SELECT ledger FROM warehouse_source WHERE source=?1",
+        [owner],
+        |record| record.get(0),
+    )?;
+    let ledger: Ledger = serde_json::from_str(&ledger).map_err(data)?;
+    let turn_lifecycle = crate::turn_lifecycle::latest(tx, owner, &native_id, &ledger)?;
     let metadata = json(&serde_json::json!({
         "key": row.key, "name": row.name, "harness": row.harness,
         "kind": row.kind, "presentation_kind": row.presentation_kind,
         "native_ids": row.native_ids, "parent": row.parent, "parent_source": row.parent_source,
         "repo": row.repo, "branch": row.branch, "model": row.model, "effort": row.effort,
         "start": row.start, "last": row.last, "tokens": row.tokens, "cost": row.cost,
-        "details": {"turn_lifecycle":turn_lifecycle,"live_observation":false},
+        "details": {
+            "turn_lifecycle":turn_lifecycle, "live_observation":false,
+            "liveness":crate::turn_lifecycle::Liveness::Unavailable,
+            "last_turn_outcome":turn_lifecycle.as_ref().map(|turn| turn.phase),
+        },
     }))?;
     let mut witness = binding_digest(&(
         source_key.as_str(),
