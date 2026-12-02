@@ -315,7 +315,12 @@ def pricing_coverage(items):
 
 
 def parse_utc(ts):
-    return datetime.fromisoformat(ts.replace("Z", "+00:00")).astimezone(timezone.utc) if ts else None
+    if not isinstance(ts, str) or not ts:
+        return None
+    try:
+        return datetime.fromisoformat(ts.replace("Z", "+00:00")).astimezone(timezone.utc)
+    except ValueError:
+        return None
 
 
 def utc_string(ts):
@@ -324,7 +329,9 @@ def utc_string(ts):
 
 def analytics_manifest_path(cache=None):
     if cache:
-        return Path(cache) / "analytics-store" / "analytics" / "manifest.json"
+        cache_path = Path(cache).expanduser()
+        root = cache_path if cache_path.is_dir() else cache_path.parent
+        return root / "analytics-store" / "analytics" / "manifest.json"
     state_home = os.environ.get("XDG_STATE_HOME") or str(Path.home() / ".local" / "state")
     return Path(state_home) / "semon" / "analytics-store" / "analytics" / "manifest.json"
 
@@ -354,15 +361,18 @@ def read_analytics_manifest(path):
             if not isinstance(cursor, dict):
                 continue
             phase = cursor.get("phase")
-            if phase not in ("inventory", "incremental", "warehouse_delta"):
+            if phase not in ("inventory", "incremental", "replay", "warehouse_delta"):
                 continue
             after = cursor.get("after")
-            ordinal_match = re.search(r"warehouse-source/(\d+)$", after) if isinstance(after, str) else None
+            ordinal_match = re.search(r"^warehouse-source/(\d+)(?:/|$)", after) if isinstance(after, str) else None
+            through = cursor.get("through")
+            through_match = re.search(r"^warehouse-source/(\d+)(?:/|$)", through) if isinstance(through, str) else None
             snapshot = cursor.get("snapshot")
             cursor_summary = {
                 "phase": phase,
                 "snapshot": snapshot if isinstance(snapshot, int) and not isinstance(snapshot, bool) else None,
                 "after_ordinal": int(ordinal_match.group(1)) if ordinal_match else None,
+                "through_ordinal": int(through_match.group(1)) if through_match else None,
             }
             break
     generation = payload.get("generation")
@@ -392,6 +402,8 @@ def source_freshness(source_row, manifest, now, threshold_minutes=DEFAULT_STALE_
     manifest_time = parse_utc(manifest.get("manifest_mtime_utc"))
     manifest_age = (now - manifest_time).total_seconds() / 60 if manifest_time else None
     cursor = manifest.get("warehouse_cursor_phase")
+    threshold_text = (f">{threshold_minutes / 60:g}h" if threshold_minutes % 60 == 0
+                      else f">{threshold_minutes:g}m")
     count = source_row.get("antigravity_transcript_step_count") or 0
     result = {}
     stale_sources = []
@@ -405,17 +417,17 @@ def source_freshness(source_row, manifest, now, threshold_minutes=DEFAULT_STALE_
             cause = "no ingested rows in analytics store"
         elif status == "stale" and name in ("claude", "codex", "kiro"):
             if cursor and cursor.get("phase") == "inventory":
-                after, snapshot = cursor.get("after_ordinal"), cursor.get("snapshot")
-                cause = (f"warehouse full inventory sweep in progress ({after}/{snapshot}); newer sessions not yet reached"
-                         if after is not None and snapshot is not None else
+                after, through = cursor.get("after_ordinal"), cursor.get("through_ordinal")
+                cause = (f"warehouse full inventory sweep in progress ({after}/{through}); newer sessions not yet reached"
+                         if after is not None and through is not None else
                          "warehouse full inventory sweep in progress")
             elif manifest_age is not None and manifest_age > threshold_minutes:
-                cause = f"analytics store not republished in >2h (last publish {manifest_time:%H:%MZ})"
+                cause = f"analytics store not republished in {threshold_text} (last publish {manifest_time:%H:%MZ})"
             elif manifest_age is not None:
                 cause = (f"warehouse materialized recently ({manifest_time:%H:%MZ}); no newer "
-                         f"{name.title()} steps recorded (>2h since last activity)")
+                         f"{name.title()} steps recorded ({threshold_text} since last activity)")
             else:
-                cause = "latest recorded step is >2h old (cause unknown; manifest unavailable)"
+                cause = f"latest recorded step is {threshold_text} old (cause unknown; manifest unavailable)"
         elif status == "stale" and name == "antigravity":
             t3_run = parse_utc(t3_latest_run)
             if count == 0 and (t3_run and (not observed or t3_run > observed) or age > threshold_minutes):
@@ -423,11 +435,11 @@ def source_freshness(source_row, manifest, now, threshold_minutes=DEFAULT_STALE_
             elif t3_run and observed and (t3_run - observed).total_seconds() > 3600:
                 cause = "Antigravity ingest behind recent T3 activity (check semon-antigravity.service)"
             else:
-                cause = "no Antigravity runs ingested in >2h (check semon-antigravity.service or no recent runs)"
+                cause = f"no Antigravity runs ingested in {threshold_text} (check semon-antigravity.service or no recent runs)"
         elif status == "stale" and name == "t3":
-            cause = ("T3 telemetry materialized_at is >2h old (check semon-t3-telemetry.service)"
+            cause = (f"T3 telemetry materialized_at is {threshold_text} old (check semon-t3-telemetry.service)"
                      if materialized else
-                     "T3 telemetry has no materialized_at timestamp and latest_run_at is >2h old "
+                     f"T3 telemetry has no materialized_at timestamp and latest_run_at is {threshold_text} old "
                      "(check semon-t3-telemetry.service)")
         if status == "stale":
             stale_sources.append(name)
@@ -616,8 +628,11 @@ def sanitize_agy_usage(data, fetched_at_utc):
                 raise ValueError("invalid remaining fraction")
             fraction = min(1.0, max(0.0, float(fraction)))
             reset = bucket.get("reset_time")
-            if not isinstance(reset, str) or not reset or reset == "1970-01-01T00:00:00Z":
+            reset_time = parse_utc(reset)
+            if reset_time is None or reset_time.timestamp() <= 0:
                 reset = None
+            else:
+                reset = utc_string(reset_time)
             clean_buckets.append({
                 "id": bucket.get("id") if isinstance(bucket.get("id"), str) else "",
                 "name": bucket.get("name") if isinstance(bucket.get("name"), str) else "",
@@ -962,10 +977,12 @@ def render_markdown(report):
     else:
         pieces = []
         if quota["gemini_weekly_remaining_pct"] is not None:
-            reset = f" (resets {weekly_reset[:16]}Z)" if weekly_reset else ""
+            weekly_reset_time = parse_utc(weekly_reset)
+            reset = f" (resets {weekly_reset_time:%Y-%m-%dT%H:%MZ})" if weekly_reset_time else ""
             pieces.append(f"{quota['gemini_weekly_remaining_pct']:.1f}% weekly rem{reset}")
         if quota["gemini_5h_remaining_pct"] is not None:
-            reset = f" (resets {five_hour_reset[:16]}Z)" if five_hour_reset else ""
+            five_hour_reset_time = parse_utc(five_hour_reset)
+            reset = f" (resets {five_hour_reset_time:%Y-%m-%dT%H:%MZ})" if five_hour_reset_time else ""
             pieces.append(f"{quota['gemini_5h_remaining_pct']:.1f}% 5h rem{reset}")
         if quota.get("3p_remaining_pct") is not None:
             pieces.append(f"3p {quota['3p_remaining_pct']:.0f}% rem")
