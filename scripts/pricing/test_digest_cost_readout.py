@@ -2,8 +2,11 @@ from contextlib import redirect_stdout
 from datetime import date, datetime, timezone
 import io
 import json
+from pathlib import Path
 import sqlite3
 import subprocess
+from tempfile import TemporaryDirectory
+import time
 import unittest
 from unittest.mock import patch
 
@@ -11,9 +14,12 @@ from scripts.pricing import digest_cost_readout as digest
 
 
 TODAY = date(2026, 12, 2)
-GENERATED = datetime(2026, 12, 2, 12, tzinfo=timezone.utc)
-META = ["2026-12-02T10:00:00Z", "2026-12-02T11:00:00Z", 75.0]
+GENERATED = datetime(2026, 12, 2, 15, tzinfo=timezone.utc)
+FACT_TS = "2026-12-02 14:33:00.63+00"
+ANTI_TS = "2026-12-02T11:00:00Z"
+META = [FACT_TS, ANTI_TS, 75.0, FACT_TS, ANTI_TS]
 SEMON_REPO = "github.com/onsager-ai/semon"
+NO_LOGS = "/nonexistent/acp-server-*.log"
 
 
 def record(kind, **values):
@@ -23,167 +29,283 @@ def record(kind, **values):
 def step(**values):
     return record("step", **{
         "date_key": 20261202, "repo_key": SEMON_REPO, "harness_key": "codex",
-        "model_key": "gpt-6.2-sol", "cache_unknown": False, "is_priced": True,
-        "haiku_long_context": False, "input_tokens": 10, "output_tokens": 2,
-        "cache_read_tokens": 3, "cache_write_tokens": 1, "total_tokens": 16,
-        "usd_est": 0.25, **values,
+        "model_key": "gpt-6.2-sol", "cache_unknown": False, "context_threshold": 0,
+        "input_tokens": 100, "output_tokens": 20, "cache_read_tokens": 30,
+        "cache_write_5m_tokens": 10, "cache_write_1h_tokens": 0, "cache_write_tokens": 10,
+        "total_tokens": 160, "usd_est": None, **values,
     })
 
 
 def anti(**values):
     return record("antigravity", **{
-        "date_key": 20261202, "repo_key": SEMON_REPO, "model_key": "gemini-pro",
-        "input_tokens": 7, "output_tokens": 4, "cache_read_tokens": 9,
-        "cache_write_tokens": 2, "total_tokens": 22, **values,
+        "date_key": 20261202, "repo_key": SEMON_REPO, "model_key": "gemini-4-neon",
+        "has_executed_model": False, "usd_est": None, "input_tokens": 100,
+        "output_tokens": 20, "cache_read_tokens": 30, "cache_write_tokens": 10,
+        "total_tokens": 160, **values,
     })
 
 
+def readout(rows, metadata=META, log_glob=NO_LOGS):
+    return digest.cost_readout(rows, metadata, TODAY, snapshot="4159", generated=GENERATED,
+                               ag_log_glob=log_glob)
+
+
+def quota_line(stamp, duration):
+    return (f"E{stamp}.123 1 errorreport.go:282] agent executor error: account-private-hash "
+            f"ResourceExhausted, HTTP 429 quota limit. Resets in {duration}\n")
+
+
 class DigestCostReadoutTests(unittest.TestCase):
-    def test_sections_and_same_cohort_daily_average(self):
+    def test_all_cohorts_priced_with_exact_proxy_and_range(self):
+        cache_unknown = {"cache_unknown": True, "cache_read_tokens": 0, "cache_write_5m_tokens": 0,
+                         "cache_write_tokens": 0, "total_tokens": 120}
         rows = [
-            step(),
-            step(repo_key="unknown", harness_key="claude", model_key="group/auto-claude",
-                 cache_unknown=True, input_tokens=4, output_tokens=2, cache_read_tokens=0,
-                 cache_write_tokens=0, total_tokens=6, usd_est=None, is_priced=False),
-            step(date_key=20261125, repo_key="github.com/tikazyq/infra", harness_key="claude",
-                 model_key="onsager/model", input_tokens=70, output_tokens=0,
-                 cache_read_tokens=0, cache_write_tokens=0, total_tokens=70,
-                 usd_est=None, is_priced=False),
-            anti(), anti(date_key=20261201),
+            step(usd_est=0.25),
+            step(model_key="onsager/codex/gpt-6.2-astra", context_threshold=272000),
+            step(model_key="group/auto-claude-sonnet-5-5"),
+            step(model_key="onsager/auto/gemini-4-neon"),
+            step(harness_key="claude", model_key="gpt-6.2-sol"),
+            step(harness_key="claude", model_key="claude-haiku-5-5", context_threshold=100000),
+            step(harness_key="claude", model_key="onsager/auto/claude-opus-5-5", **cache_unknown),
+            anti(), anti(usd_est=0.15), anti(usd_est=0.5, has_executed_model=True),
+            step(date_key=20261130, model_key="claude-opus-5-5", **cache_unknown),
+            anti(date_key=20261130),
         ]
-        report = digest.cost_readout(rows, META, TODAY, snapshot="4159", generated=GENERATED)
+        report = readout(rows)
         self.assertEqual(report["schema"], "semon-digest-cost/v1")
-        lanes = {r["lane"]: r for r in report["by_lane"]}
-        anti_row = next(r for r in report["by_harness_model"] if r["harness"] == "antigravity")
-        self.assertEqual((anti_row["input_tokens"], anti_row["cache_read_tokens"], anti_row["usd_est"]),
-                         (7, 9, None))
         coverage = report["pricing_coverage"]
-        self.assertEqual(coverage["unpriced_by_cause"]["cache_unknown"], 6)
-        self.assertEqual(coverage["unpriced_by_cause"]["antigravity_unpriced"], 22)
-        self.assertEqual(coverage["prev_7d_priced_pct"], 0.0)
-        self.assertEqual(lanes["infra"]["prev_7d_daily_avg"]["tokens"], 10.0)
-        self.assertEqual(lanes["semon"]["prev_7d_daily_avg"]["tokens"], 22 / 7)
-        self.assertEqual(lanes["semon"]["total_tokens"], 38)
-        self.assertEqual(coverage["total_tokens"], sum(r["total_tokens"] for r in lanes.values()))
-        self.assertEqual(report["freshness"]["fact_step_lag_minutes"], 120.0)
-        self.assertEqual(report["freshness"]["dim_repo_known_pct"], 75.0)
+        for period in (coverage, coverage["prev_7d"]):
+            self.assertEqual(period["priced_pct"], 100.0)
+            self.assertEqual(period["unpriced_tokens"], 0)
+            self.assertAlmostEqual(sum(period[f"{m}_pct"] for m in ("exact", "proxy", "range")), 100)
+        self.assertEqual(coverage["prev_7d_priced_pct"], 100.0)
+        self.assertEqual(coverage["fact_step_priced_pct"], 100.0)
+        self.assertEqual(coverage["prev_7d_fact_step_priced_pct"], 100.0)
+        self.assertEqual(coverage["exact_tokens"], 320)
+        self.assertEqual(coverage["proxy_tokens"], 1120)
+        self.assertEqual(coverage["range_tokens"], 120)
+        methods = coverage["by_method"]
+        self.assertAlmostEqual(methods["exact"]["usd_est"], 0.75)
+        self.assertAlmostEqual(methods["proxy:gpt-6.2-astra"]["usd_est"], (1600 + 24 + 1200) / 1e6)
+        self.assertAlmostEqual(methods["proxy:claude-sonnet-5-5"]["usd_est"], (200 + 3 + 25 + 200) / 1e6)
+        self.assertAlmostEqual(methods["proxy:gemini-4-neon"]["usd_est"], (300 + 4.5 + 300) / 1e6 * 2 + 0.15)
+        self.assertAlmostEqual(methods["proxy:gpt-6.2-sol"]["usd_est"], (200 + 3 + 200) / 1e6)
+        self.assertAlmostEqual(methods["proxy:claude-haiku-5-5"]["usd_est"], (50 + 1.5 + 6.25 + 50) / 1e6)
+        self.assertEqual(methods["range"]["usd_range"], [420 / 1e6, 800 / 1e6])
+        self.assertAlmostEqual(methods["range"]["usd_est"], 610 / 1e6)
+        lane, = report["by_lane"]
+        self.assertEqual(lane["prev_7d_daily_avg"]["tokens"], 280 / 7)
+        self.assertEqual(lane["total_tokens"], coverage["total_tokens"])
         self.assertEqual(len(report["top_drivers_today"]), 3)
+        self.assertEqual(report["freshness"]["dim_repo_known_pct"], 75)
 
-    def test_top_driver_preserves_priced_and_unpriced_haiku_tokens(self):
-        haiku = {"harness_key": "claude", "model_key": "claude-haiku-5-5"}
-        rows = [
-            step(**haiku),
-            step(**haiku, is_priced=False, usd_est=None, haiku_long_context=True,
-                 input_tokens=100_001, total_tokens=100_007),
-            step(**haiku, is_priced=False, usd_est=None, cache_unknown=True),
-        ]
-        report = digest.cost_readout(rows, META, TODAY, snapshot="4159", generated=GENERATED)
-        driver, = report["top_drivers_today"]
-        self.assertEqual(driver["cause"], "partially_priced")
-        self.assertEqual(driver["usd_est"], 0.25)
-        self.assertEqual(driver["priced_tokens"], 16)
-        self.assertEqual(driver["tokens"], 100_039)
-        self.assertEqual(driver["unpriced_by_cause"], {"haiku_long_context": 100_007, "cache_unknown": 16})
-        causes = report["pricing_coverage"]["unpriced_by_cause"]
-        self.assertEqual(causes["haiku_long_context"], 100_007)
-        self.assertEqual(causes["missing_rate"], 0)
+    def test_cache_unknown_haiku_uses_long_context_rates(self):
+        row = step(harness_key="claude", model_key="claude-haiku-5-5", cache_unknown=True,
+                   context_threshold=100000)
+        priced = json.loads(row[1])
+        priced["kind"] = "step"
+        digest.apply_price(priced)
+        self.assertEqual(priced["usd_range"], [55 / 1_000_000, 100 / 1_000_000])
 
-    def test_unpriced_cause_classification(self):
-        for model, harness, expected in [
-            ("onsager/auto/x", "codex", "alias"),
-            ("onsager/x", "codex", "unmatched_gateway_id"),
-            ("gpt-x", "claude", "unmatched_gateway_id"),
-            ("other", "codex", "missing_rate"),
-        ]:
-            with self.subTest(model=model):
-                self.assertEqual(digest.cause({"kind": "step", "model_key": model, "harness_key": harness}),
-                                 expected)
+    def test_unknown_rates_are_reported_without_overstating_fact_step_coverage(self):
+        report = readout([anti(), step(model_key="onsager/codex/gpt-unknown"),
+                          step(model_key="other", usd_est=0.25)])
+        coverage = report["pricing_coverage"]
+        self.assertEqual(coverage["unpriced_tokens"], 160)
+        self.assertEqual(coverage["unpriced_by_cause"]["unmatched_gateway_id"], 160)
+        self.assertEqual(coverage["fact_step_priced_pct"], 50)
 
-    def test_zero_rows_and_null_metadata(self):
-        report = digest.cost_readout([], [None, None, 0.0], TODAY, snapshot="4159", generated=GENERATED)
+    def test_antigravity_side_by_side_month_math_and_argon_cutover(self):
+        totals = record("antigravity_totals", mtd_tokens=1_000_000, burn_5h=160, burn_7d=320,
+                        burn_proxy_as_of_utc="2026-12-02 11:00:00+00")
+        metas = ["2026-12-02T12:00:00Z", ANTI_TS, 75.0, "2026-12-02T12:00:00Z", ANTI_TS]
+        report = readout([step(usd_est=7), anti(model_key="gemini-4-argon"),
+                          anti(model_key="gemini-4-argon", date_key=20261130), totals], metas)
+        views = report["antigravity_views"]
+        listed, plan = views["list_equivalent"], views["plan_amortized"]
+        self.assertAlmostEqual(listed["today"]["usd_est"], (400 + 6 + 400) / 1e6)
+        self.assertAlmostEqual(listed["prev_7d_daily_avg"]["usd_est"], (200 + 3 + 200) / 1e6 / 7)
+        self.assertEqual(listed["today"]["by_method"]["proxy:gemini-4-argon"]["tokens"], 160)
+        self.assertEqual(plan["monthly_plan_usd"], 250.0)
+        self.assertEqual(plan["plan_name"], "Google AI Ultra")
+        self.assertEqual(plan["method"], "plan-amortized")
+        self.assertEqual(plan["basis"], "owner-stated, approx")
+        self.assertAlmostEqual(plan["daily_prorated_usd"], 250 / 31)
+        self.assertAlmostEqual(plan["today_prorated_usd"], 125 / 31)
+        self.assertAlmostEqual(plan["usd_per_1m_tokens_mtd"], 375 / 31)
+        headline = views["digest_headline_view"]
+        self.assertAlmostEqual(headline["today_cash_burn"]["usd_est"], 7 + 125 / 31)
+        self.assertAlmostEqual(headline["today_combined_list_equivalent"]["usd_est"], 7 + 806 / 1e6)
+        self.assertEqual(report["antigravity_quota"]["burn_proxy_5h_tokens"], 160)
+        self.assertEqual(report["antigravity_quota"]["burn_proxy_7d_tokens"], 320)
+        self.assertEqual(report["antigravity_quota"]["burn_proxy_as_of_utc"], ANTI_TS)
+
+    def test_eod_projection_uses_target_day_duckdb_timestamp_and_matching_cohorts(self):
+        report = readout([step(usd_est=100), step(date_key=20261201, usd_est=700),
+                          anti(usd_est=200), anti(date_key=20261201, usd_est=1400)])
+        projection = report["eod_projection"]
+        fraction = (14 * 3600 + 33 * 60 + 0.63) / 86400
+        self.assertAlmostEqual(projection["elapsed_day_fraction"], fraction)
+        self.assertAlmostEqual(projection["fact_step_projected_eod_usd_est"], 100 / fraction)
+        self.assertAlmostEqual(projection["combined_list_projected_eod_usd_est"], 300 / fraction)
+        self.assertAlmostEqual(projection["projected_eod_tokens"], 320 / fraction)
+        self.assertAlmostEqual(projection["fact_step_projected_vs_7d_ratio"], 1 / fraction)
+        self.assertAlmostEqual(projection["combined_projected_vs_7d_ratio"], 1 / fraction)
+        self.assertIn("At 14:33Z (60.6% of day)", projection["note"])
+        self.assertAlmostEqual(report["freshness"]["fact_step_lag_minutes"], (27 * 60 - 0.63) / 60)
+
+    def test_eod_projection_guards_midnight_empty_and_out_of_day(self):
+        report = readout([], [FACT_TS, None, 0.0, FACT_TS, None])
         self.assertEqual(report["by_lane"], [])
         self.assertEqual(report["by_harness_model"], [])
         self.assertEqual(report["top_drivers_today"], [])
         self.assertEqual(report["pricing_coverage"]["total_tokens"], 0)
-        self.assertIsNone(report["freshness"]["fact_step_lag_minutes"])
-        self.assertEqual(report["freshness"]["snapshot"], "4159")
+        self.assertEqual(report["freshness"]["fact_step_max_ts_utc"], FACT_TS)
+        self.assertIsNone(report["eod_projection"]["elapsed_day_fraction"])
+        for ts in ("2026-12-02T00:09:59.999Z", "2026-12-01T23:59:59Z", None):
+            with self.subTest(ts=ts):
+                report = readout([step(usd_est=1)], [FACT_TS, None, 0.0, ts, None])
+                self.assertIsNone(report["eod_projection"]["elapsed_day_fraction"])
+                self.assertIsNone(report["eod_projection"]["fact_step_projected_eod_usd_est"])
+        self.assertAlmostEqual(digest.elapsed_fraction("2026-12-02T00:10:00Z", TODAY), 600 / 86400)
 
-    def test_antigravity_sql_subtracts_cache_writes_and_handles_nulls(self):
-        # Exercise the production CTEs with SQLite's date and grouping syntax.
-        anti_sql = digest.SQL.split("), anti_turns AS (", 1)[1].split("SELECT 'step'", 1)[0]
-        sql = ("WITH anti_turns AS (" + anti_sql + "SELECT * FROM anti_groups")
+    def test_eod_projection_uses_antigravity_timestamp_without_steps(self):
+        report = readout([anti()], [FACT_TS, "2026-12-03T10:00:00Z", 0.0, None, "2026-12-02T12:00:00Z"])
+        self.assertEqual(report["eod_projection"]["elapsed_day_fraction"], 0.5)
+
+    def test_antigravity_sql_subtracts_cache_writes_and_separates_catalog_estimates(self):
+        # Adapt production CTEs to SQLite's date and grouping syntax.
+        anti_sql = digest.SQL.split("), anti_turns AS (", 1)[1].split("), anti_window", 1)[0]
+        sql = ("WITH anti_turns AS (" + anti_sql + ") SELECT * FROM anti_groups")
         sql = sql.replace("strftime(t.started_at, '%Y%m%d')", "strftime('%Y%m%d', t.started_at)")
         sql = sql.replace("AS TIMESTAMPTZ", "AS TEXT").replace(
-            "GROUP BY ALL", "GROUP BY date_key, repo_key, model_key")
+            "GROUP BY ALL", "GROUP BY date_key, repo_key, model_key, has_executed_model, is_priced")
         with sqlite3.connect(":memory:") as db:
             db.create_function("greatest", -1, max)
             db.executescript("""
                 CREATE TABLE dim_session (session_uid, repo_key, harness_key);
                 CREATE TABLE fact_turn (
                     session_uid, started_at, run_id, executed_model, selected_model,
-                    input_tokens, output_tokens, cached_input_tokens, cache_creation_tokens
+                    input_tokens, output_tokens, cached_input_tokens, cache_creation_tokens,
+                    usd_est, reasoning_tokens
                 );
                 INSERT INTO dim_session VALUES ('private-session', 'unknown', 'antigravity');
                 INSERT INTO fact_turn VALUES
                     ('private-session', '2026-12-02T08:00:00Z', 'private-run', 'executed', 'selected',
-                     100, 20, 30, 10),
+                     100, 20, 30, 10, 1.0, 8),
                     ('private-session', '2026-12-02T09:00:00Z', 'private-run-2', NULL, 'executed',
-                     5, NULL, NULL, NULL),
-                    ('private-session', '2026-12-02T10:00:00Z', 'private-run-3', NULL, NULL,
-                     NULL, NULL, NULL, NULL),
+                     5, NULL, NULL, NULL, 0.2, NULL),
+                    ('private-session', '2026-12-02T10:00:00Z', 'private-run-3', NULL, 'executed',
+                     7, NULL, NULL, NULL, NULL, NULL),
                     ('private-session', '2026-12-02T11:00:00Z', 'private-run-4', NULL, NULL,
-                     NULL, NULL, 2, 3);
+                     NULL, NULL, 2, 3, NULL, NULL),
+                    ('private-session', '2026-12-02T11:30:00Z', NULL, 'excluded', NULL,
+                     100, 30, NULL, NULL, NULL, NULL);
             """)
             rows = db.execute(sql, ("2026-12-02T00:00:00Z", "2026-12-03T00:00:00Z")).fetchall()
         self.assertCountEqual(rows, [
-            (20261202, "unknown", "executed", 65, 20, 30, 10, 125),
-            (20261202, "unknown", "unknown", 0, 0, 2, 3, 5),
+            (20261202, "unknown", "executed", 1, 1, 60, 20, 30, 10, 120, 1.0),
+            (20261202, "unknown", "executed", 0, 1, 5, 0, 0, 0, 5, 0.2),
+            (20261202, "unknown", "executed", 0, 0, 7, 0, 0, 0, 7, None),
+            (20261202, "unknown", "unknown", 0, 0, 0, 0, 2, 3, 5, None),
         ])
 
-    def test_meta_sql_weights_todays_exclusive_steps_by_tokens(self):
+    def test_meta_sql_weights_todays_exclusive_steps_and_preserves_global_timestamps(self):
         with sqlite3.connect(":memory:") as db:
             db.create_function("greatest", -1, max)
             db.executescript("""
                 CREATE TABLE fact_step (
-                    repo_key, date_key, usage_owner, ts, input_tokens, output_tokens,
+                    session_uid, repo_key, date_key, usage_owner, ts, input_tokens, output_tokens,
                     cache_read_tokens, cache_write_5m_tokens, cache_write_1h_tokens
                 );
                 CREATE TABLE fact_turn (session_uid, started_at, run_id);
                 CREATE TABLE dim_session (session_uid, harness_key);
+                INSERT INTO dim_session VALUES ('s', 'codex'), ('a', 'antigravity');
                 INSERT INTO fact_step VALUES
-                    ('known', 20261202, 'exclusive', '2026-12-02 10:00:00+00', 10, 5, 10, 3, 2),
-                    ('unknown', 20261202, 'exclusive', NULL, 4, 2, 2, 1, 1),
-                    ('unknown', 20261202, 'copied', NULL, 30, 0, 0, 0, 0),
-                    ('unknown', 20261201, 'exclusive', NULL, 30, 0, 0, 0, 0);
+                    ('s', 'known', 20261202, 'exclusive', '2026-12-02T10:00:00Z', 10, 5, 10, 3, 2),
+                    ('s', 'unknown', 20261202, 'exclusive', NULL, 4, 2, 2, 1, 1),
+                    ('s', 'unknown', 20261202, 'copied', NULL, 30, 0, 0, 0, 0),
+                    ('s', 'unknown', 20261203, 'exclusive', '2026-12-03T10:00:00Z', 30, 0, 0, 0, 0);
+                INSERT INTO fact_turn VALUES ('a', '2026-12-03T10:00:00Z', 'r'),
+                    ('a', '2026-12-02T11:00:00Z', 'r');
             """)
-            row = db.execute(digest.META_SQL, (20261202,)).fetchone()
-        self.assertEqual(row, ("2026-12-02 10:00:00+00", None, 75.0))
+            sql = digest.META_SQL.replace("AS TIMESTAMPTZ", "AS TEXT")
+            row = db.execute(sql, (20261202, "2026-12-03T00:00:00Z")).fetchone()
+        self.assertEqual(row, ("2026-12-03T10:00:00Z", "2026-12-03T10:00:00Z", 75.0,
+                               "2026-12-02T10:00:00Z", "2026-12-02T11:00:00Z"))
 
-    def test_output_privacy_and_cache_flag(self):
-        for output_format in ("json", "markdown"):
-            with self.subTest(output_format=output_format):
-                output = io.StringIO()
-                rows = [step(repo_key="/home/private-repo"), anti(repo_key="private-local-repo-id"),
-                        anti(date_key=20261201, repo_key="private-local-repo-id", input_tokens=700,
-                             output_tokens=0, cache_read_tokens=0, cache_write_tokens=0, total_tokens=700)]
-                argv = ["digest", "--date", str(TODAY), "--cache", "/home/private-cache",
-                        "--format", output_format]
-                responses = [{"snapshot": "4159", "rows": rows}, {"snapshot": "4160", "rows": [META]}]
-                with patch("sys.argv", argv), patch.object(digest, "query", side_effect=responses) as query:
-                    with redirect_stdout(output):
+    def test_quota_logs_track_rolling_and_weekly_hits_and_bound_scan(self):
+        self.assertEqual(readout([])["antigravity_quota"]["ag_cap_kind"], "none")
+        with TemporaryDirectory() as logs, patch.dict("os.environ", {"TZ": "UTC"}):
+            time.tzset()
+            self.addCleanup(time.tzset)
+            directory = Path(logs)
+            glob = str(directory / "acp-server-*.log")
+            prior_weekly = quota_line("1130 05:06:20", "96h14m8s")
+            rolling = quota_line("1202 11:00:00", "4h30m")
+            today_log = directory / "acp-server-20261202_today.log"
+            today_log.write_text(rolling + rolling + quota_line("1201 23:59:59", "25m"))
+            prior_log = directory / "acp-server-20261130_account-private-hash.log"
+            prior_log.write_text(prior_weekly + quota_line("1202 12:00:00", "4h30m"))
+            (directory / "acp-server-20261124_expired.log").write_text(quota_line("1124 10:00:00", "200h"))
+            with (directory / "acp-server-20261202_large.log").open("wb") as large:
+                large.write(quota_line("1202 14:00:00", "24h").encode())
+                large.truncate(digest.MAX_LOG_BYTES + 1)
+            quota = readout([], log_glob=glob)["antigravity_quota"]
+            self.assertEqual(quota["ag_limit_hits_24h"], 2)
+            self.assertEqual(quota["ag_last_limit_hit_utc"], "2026-12-02T12:00:00Z")
+            self.assertEqual(quota["ag_reported_reset_at_utc"], "2026-12-02T16:30:00Z")
+            self.assertEqual(quota["ag_cap_kind"], "5h_rolling")
+            self.assertEqual(quota["next_known_weekly_reset_utc"], "2026-12-04T05:20:28Z")
+            for prior_duration, today_duration in (("4h30m", "96h14m8s"), ("96h14m8s", "4h30m")):
+                with self.subTest(prior_duration=prior_duration, today_duration=today_duration):
+                    prior_log.write_text(prior_weekly + quota_line("1202 12:00:00", prior_duration))
+                    today_log.write_text(quota_line("1202 12:00:00", today_duration))
+                    quota = readout([], log_glob=glob)["antigravity_quota"]
+                    self.assertEqual(quota["ag_limit_hits_24h"], 2)
+                    self.assertEqual(quota["ag_last_limit_hit_utc"], "2026-12-02T12:00:00Z")
+                    self.assertEqual(quota["ag_cap_kind"], "weekly")
+                    self.assertEqual(quota["ag_reported_reset_at_utc"], "2026-12-06T12:14:08Z")
+
+    def test_output_privacy_plan_overrides_and_cache_flag(self):
+        with TemporaryDirectory(prefix="private-account-") as logs:
+            log = Path(logs) / "acp-server-20261202_account-private-hash.log"
+            log.write_text(quota_line("1202 11:00:00", "4h"))
+            glob = str(log.parent / "acp-server-*.log")
+            for output_format, flags, monthly in (
+                ("json", [], 199.0), ("json", ["--antigravity-plan-usd", "300"], 300.0),
+                ("markdown", [], 199.0),
+            ):
+                with self.subTest(output_format=output_format, flags=flags):
+                    output = io.StringIO()
+                    rows = [step(repo_key="/home/private-repo", usd_est=5),
+                            anti(repo_key="private-local-repo-id", model_key="/home/private-model", usd_est=0),
+                            anti(date_key=20261201, input_tokens=700, output_tokens=0,
+                                 cache_read_tokens=0, cache_write_tokens=0, total_tokens=700)]
+                    argv = ["digest", "--date", str(TODAY), "--cache", "/home/private-cache",
+                            "--format", output_format, "--ag-log-glob", glob, *flags]
+                    responses = [{"snapshot": "4160", "rows": [META]}, {"snapshot": "4159", "rows": rows}]
+                    with (patch("sys.argv", argv), patch.dict("os.environ", {"SEMON_ANTIGRAVITY_PLAN_USD": "199"}),
+                          patch.object(digest, "query", side_effect=responses) as query, redirect_stdout(output)):
                         digest.main()
-                self.assertEqual([call.args[1] for call in query.call_args_list], [digest.SQL, digest.META_SQL])
-                for call in query.call_args_list:
-                    self.assertEqual(call.kwargs, {"cache": "/home/private-cache"})
-                rendered = output.getvalue()
-                for private in ("session_uid", "run_id", "thread_id", "machine_key", "repo_key", "body",
-                                "/home/", "private-local-repo-id", "4160"):
-                    self.assertNotIn(private, rendered)
-                self.assertIn("4159", rendered)
-                if output_format == "markdown":
-                    self.assertIn("Previous 7-day daily average: 100 tokens", rendered)
-                else:
-                    self.assertEqual(json.loads(rendered)["pricing_coverage"]["total_tokens"], 38)
+                    self.assertEqual([call.args[1] for call in query.call_args_list], [digest.META_SQL, digest.SQL])
+                    self.assertEqual(query.call_args.args[2][-2:], ("2026-12-02T06:00:00Z", "2026-11-25T11:00:00Z"))
+                    for call in query.call_args_list:
+                        self.assertEqual(call.kwargs, {"cache": "/home/private-cache"})
+                    rendered = output.getvalue()
+                    for private in ("session_uid", "run_id", "thread_id", "machine_key", "repo_key", "body",
+                                    "/home/", "private-local-repo-id", "4160", logs, "account-private-hash"):
+                        self.assertNotIn(private, rendered)
+                    self.assertIn("4159", rendered)
+                    if output_format == "markdown":
+                        self.assertIn("(list-equivalent)", rendered)
+                        self.assertIn("Previous 7-day daily average: 100 tokens", rendered)
+                        self.assertIn("Gemini API list-equivalent | Google AI Ultra plan-amortized", rendered)
+                        self.assertIn(f"${monthly:,.2f}/mo", rendered)
+                    else:
+                        parsed = json.loads(rendered)
+                        self.assertEqual(parsed["pricing_coverage"]["total_tokens"], 320)
+                        self.assertEqual(parsed["antigravity_views"]["plan_amortized"]["monthly_plan_usd"], monthly)
 
     def test_query_surfaces_stderr_without_decoding_failed_stdout(self):
         with patch.object(subprocess, "run", return_value=subprocess.CompletedProcess(
