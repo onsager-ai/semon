@@ -405,9 +405,32 @@ pub(super) struct Row {
 
 #[derive(Clone, Debug, Default)]
 struct RuntimeStatus {
-    liveness: crate::turn_lifecycle::Liveness,
+    liveness: Option<crate::turn_lifecycle::Liveness>,
     last_turn: Option<crate::turn_lifecycle::Observation>,
     state: Option<&'static str>,
+}
+
+impl RuntimeStatus {
+    fn liveness(&self) -> crate::turn_lifecycle::Liveness {
+        self.liveness.unwrap_or_default()
+    }
+
+    fn observe_liveness(&mut self, liveness: crate::turn_lifecycle::Liveness) {
+        use crate::turn_lifecycle::Liveness::{Running, Stopped, Unavailable};
+
+        self.liveness = Some(match (self.liveness, liveness) {
+            (
+                Some(
+                    previous @ Running {
+                        pid: previous_pid, ..
+                    },
+                ),
+                Running { pid, .. },
+            ) if previous_pid >= pid => previous,
+            (_, Running { .. }) | (None, _) | (Some(Stopped), Unavailable) => liveness,
+            (Some(previous), _) => previous,
+        });
+    }
 }
 
 impl Row {
@@ -458,7 +481,7 @@ impl Row {
         serde_json::json!({
             "state": self.status,
             "observation": if self.status.is_some() { "current" } else { "unavailable" },
-            "liveness": self.runtime.liveness,
+            "liveness": self.runtime.liveness(),
             "last_turn_outcome": self.runtime.last_turn.as_ref().map(|turn| turn.phase),
         })
     }
@@ -970,16 +993,7 @@ impl<'a> Snapshot<'a> {
             let liveness = observed.warehouse_liveness(&harness, &native_id);
             let runtime = status.entry(owner).or_default();
             if lineage || harness != "claude" {
-                runtime.liveness =
-                    match (runtime.liveness, liveness) {
-                        (
-                            Liveness::Running { pid: previous, .. },
-                            Liveness::Running { pid, .. },
-                        ) if previous >= pid => runtime.liveness,
-                        (_, Liveness::Running { .. })
-                        | (Liveness::Unavailable, Liveness::Stopped) => liveness,
-                        _ => runtime.liveness,
-                    };
+                runtime.observe_liveness(liveness);
             }
             if runtime.last_turn.is_none() {
                 runtime.last_turn =
@@ -989,7 +1003,7 @@ impl<'a> Snapshot<'a> {
         }
         for runtime in status.values_mut() {
             runtime.state = turn_lifecycle::status(
-                runtime.liveness,
+                runtime.liveness(),
                 runtime.last_turn.as_ref().map(|turn| &turn.phase),
                 runtime
                     .last_turn
@@ -1010,7 +1024,7 @@ impl<'a> Snapshot<'a> {
             {
                 let root = status
                     .get(&child.root)
-                    .map_or(Liveness::Unavailable, |root| root.liveness);
+                    .map_or(Liveness::Unavailable, RuntimeStatus::liveness);
                 let liveness = match root {
                     Liveness::Running { pid, .. } => Liveness::Running {
                         pid,
@@ -1025,7 +1039,7 @@ impl<'a> Snapshot<'a> {
                 };
                 let runtime = status.entry(child.child).or_default();
                 if phase == crate::TurnPhase::Active {
-                    runtime.liveness = liveness;
+                    runtime.liveness = Some(liveness);
                     runtime.state = turn_lifecycle::status(liveness, Some(&phase), true);
                 } else {
                     runtime.state =
@@ -1501,11 +1515,11 @@ fn selected_details(
     Ok(serde_json::json!({
         "state": row.status.unwrap_or("off"), "cwd": cwd, "family": family,
         "turn_lifecycle": row.runtime.last_turn, "activity": activity,
-        "liveness": row.runtime.liveness,
+        "liveness": row.runtime.liveness(),
         "last_turn_outcome": row.runtime.last_turn.as_ref().map(|turn| turn.phase),
         "turns": turns, "calls": calls, "errors": errors, "tool_calls": tools,
         "signals": signals, "cost": row.cost, "copied_usage": row.usage[3..].iter().any(|count| *count > 0),
-        "live_observation": row.runtime.liveness != crate::turn_lifecycle::Liveness::Unavailable,
+        "live_observation": row.runtime.liveness() != crate::turn_lifecycle::Liveness::Unavailable,
         "copilot": copilot, "usage": row.usage_evidence, "reported_runs": [], "cost_check": [],
     }))
 }

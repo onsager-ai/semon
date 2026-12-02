@@ -67,12 +67,18 @@ pub(crate) struct Observation {
     pub(crate) source_generation: String,
 }
 
+pub(crate) fn read_offset(column: usize, value: i64) -> rusqlite::Result<u64> {
+    u64::try_from(value).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(column, value))
+}
+
 pub(crate) fn latest(
     db: &Connection,
     source: i64,
     native_id: &str,
     ledger: &crate::events::Ledger,
 ) -> rusqlite::Result<Option<Observation>> {
+    let committed_offset = i64::try_from(ledger.offset)
+        .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
     db.prepare_cached(
         "SELECT turn_id,kind,confidence,phase,pos,block,start_pos,evidence_pos
          FROM fact_turn_lifecycle WHERE source=?1 AND pos<?2
@@ -80,7 +86,7 @@ pub(crate) fn latest(
            AND (start_pos IS NOT NULL OR kind='invalidated')
          ORDER BY pos DESC,block DESC,occurrence DESC LIMIT 1",
     )?
-    .query_row(params![source, ledger.offset, native_id], |row| {
+    .query_row(params![source, committed_offset, native_id], |row| {
         let Some(phase) = row.get::<_, Option<String>>(3)? else {
             return Ok(None);
         };
@@ -90,10 +96,13 @@ pub(crate) fn latest(
             kind: row.get(1)?,
             confidence: row.get(2)?,
             phase: TurnPhase::from_str(&phase)?,
-            offset: row.get(4)?,
+            offset: read_offset(4, row.get::<_, i64>(4)?)?,
             block: row.get(5)?,
-            start_offset: row.get(6)?,
-            evidence_offset: row.get(7)?,
+            start_offset: read_offset(6, row.get::<_, i64>(6)?)?,
+            evidence_offset: row
+                .get::<_, Option<i64>>(7)?
+                .map(|offset| read_offset(7, offset))
+                .transpose()?,
             source_generation: crate::sealed::hex(&ledger.prefix),
         }))
     })
@@ -180,6 +189,7 @@ mod tests {
 
     #[test]
     fn missing_liveness_does_not_turn_an_open_log_into_live_work() {
+        assert_eq!(status(Liveness::Stopped, None, false), Some("done"));
         assert_eq!(
             status(Liveness::Unavailable, Some(&TurnPhase::Active), false),
             None

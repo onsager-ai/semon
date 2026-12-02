@@ -377,13 +377,20 @@ fn observed_end(
                 interaction
             ],
             |row| {
+                use crate::turn_lifecycle::read_offset;
+
+                let optional_offset = |column| {
+                    row.get::<_, Option<i64>>(column)?
+                        .map(|offset| read_offset(column, offset))
+                        .transpose()
+                };
                 Ok((
-                    row.get::<_, u64>(0)?,
+                    read_offset(0, row.get::<_, i64>(0)?)?,
                     row.get::<_, String>(1)?,
                     row.get::<_, Option<String>>(2)?,
-                    row.get::<_, Option<u64>>(3)?,
+                    optional_offset(3)?,
                     row.get::<_, Option<i64>>(4)?,
-                    row.get::<_, Option<u64>>(5)?,
+                    optional_offset(5)?,
                     row.get::<_, Option<i64>>(6)?,
                     row.get::<_, Option<i64>>(7)?,
                     row.get::<_, Option<i64>>(8)?,

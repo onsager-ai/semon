@@ -707,7 +707,7 @@ fn codex_observations_match_prototype_at_admission() {
         .observations
         .iter()
         .filter_map(|o| match &o.fact {
-            Fact::CodexTurn { phase, .. } => Some(phase.clone()),
+            Fact::Turn { phase, .. } => Some(*phase),
             _ => None,
         })
         .collect::<Vec<_>>();

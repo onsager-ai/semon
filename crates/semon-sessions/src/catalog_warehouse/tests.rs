@@ -2517,6 +2517,26 @@ fn warehouse_trace_copilot_pairs_the_terminal_and_prioritizes_abort() {
     assert_eq!(replied["incomplete"], false);
 }
 
+#[test]
+fn lineage_liveness_preserves_unavailable_member() {
+    use crate::turn_lifecycle::Liveness::{Running, Stopped, Unavailable};
+
+    let running = Running {
+        pid: Some(42),
+        activity: None,
+    };
+    for (first, second) in [(Stopped, Unavailable), (Unavailable, Stopped)] {
+        let mut runtime = RuntimeStatus::default();
+        runtime.observe_liveness(first);
+        assert_eq!(runtime.liveness(), first);
+        runtime.observe_liveness(second);
+        assert_eq!(runtime.liveness(), Unavailable);
+        runtime.observe_liveness(running);
+        runtime.observe_liveness(Unavailable);
+        assert_eq!(runtime.liveness(), running);
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn warehouse_catalog_publishes_turn_outcome_separately_from_liveness() {
