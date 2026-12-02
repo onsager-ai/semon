@@ -177,10 +177,12 @@ under that account. It checks the ACP cascade and a unique strong T3 reference
 before opening the regular file. It reads one bounded file prefix ending at
 the observed length. An incomplete record, repeated step index, or ambiguous
 binding refuses the refresh and preserves the previous generation. Use the same
-selector when refreshing the managed snapshot. That command still replaces
-the whole managed evidence cohort, so omitting the selector publishes ACP/T3
-evidence alone. The ordinary Index materializer has its own inventory and can
-refresh the same store independently.
+selector when refreshing a single conversation. With only
+`--antigravity-transcript-account`, batch mode skips transcripts with missing
+files or ambiguous bindings and publishes qualified ACP/T3 evidence for the
+whole cohort. Omitting both transcript flags publishes ACP/T3 evidence alone.
+The ordinary Index materializer has its own inventory and can refresh the same
+store independently.
 
 `fact_antigravity_transcript_step` identifies observations by qualified native
 session UID and native step index. The November 30 transcript audit establishes
