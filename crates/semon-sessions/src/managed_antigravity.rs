@@ -12,14 +12,18 @@ use chrono::{DateTime, FixedOffset};
 use rusqlite::{Connection, Params};
 use semon_asi::input::{
     AdmittedSession, AntigravityTranscriptStep, Coverage, Derivation, ManagedAntigravity,
-    ManagedRun, ManagedThread, ManagedTiming, ManagedTurn, ManagedUsage, ParentMethod,
-    RecordedVersions, Repo, Role, Session, SourceWitness, Status, UNKNOWN_REPO_KEY,
+    ManagedRun, ManagedThread, ManagedTiming, ManagedTurn, ManagedUsage, ParentMethod, Price,
+    RateKind, RecordedVersions, Repo, Role, Session, SourceWitness, Status, UNKNOWN_REPO_KEY,
     encode_component,
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use crate::t3_telemetry::{open_source, source_error};
+use crate::{
+    origin_projection::decode_prices,
+    pricing::{self, EffectiveTable, runtime::recorded_snapshot},
+    t3_telemetry::{open_source, source_error},
+};
 
 pub const EXECUTED_MODEL_WRITER: &str = "5d94090ed031fd37d27cca847f571ab5ce2da26c";
 
@@ -105,9 +109,25 @@ impl ManagedAntigravitySources {
                 }
             }
         }
+        let table = pricing::snapshot();
+        let google_rates: Vec<_> = decode_prices(&recorded_snapshot(&table), &table.fingerprint)
+            .map_err(|error| source_error("Antigravity pricing snapshot", error))?
+            .into_iter()
+            .filter(|rate| {
+                rate.provider == "google"
+                    && rate.speed.is_none()
+                    && rate.threshold_tokens.is_none()
+                    && matches!(
+                        rate.rate_kind,
+                        RateKind::Input | RateKind::CacheRead | RateKind::Output
+                    )
+            })
+            .collect();
         Ok(native
             .into_iter()
-            .map(|(cascade, evidence)| self.session(origin, cascade, evidence))
+            .map(|(cascade, evidence)| {
+                self.session(origin, cascade, evidence, &table, &google_rates)
+            })
             .collect())
     }
 
@@ -317,17 +337,25 @@ impl ManagedAntigravitySources {
             timing: timing(rows.iter().map(|row| (row.1, row.2))),
             executed_model: agreed(rows.iter().map(|row| row.3.clone())).flatten(),
             usage: agreed(rows.into_iter().map(|row| row.4)).unwrap_or_default(),
+            usd_est: None,
         }))
     }
 
-    fn session(&self, origin: &str, cascade: String, evidence: NativeSession) -> AdmittedSession {
+    fn session(
+        &self,
+        origin: &str,
+        cascade: String,
+        evidence: NativeSession,
+        table: &EffectiveTable,
+        google_rates: &[Price],
+    ) -> AdmittedSession {
         let session_uid = format!(
             "{}/antigravity/{}",
             encode_component(origin),
             encode_component(&cascade)
         );
         let current_thread = agreed(evidence.current);
-        let managed_antigravity = ManagedAntigravity {
+        let mut managed_antigravity = ManagedAntigravity {
             trajectory_id: evidence.trajectory,
             current_thread,
             runs: evidence.runs,
@@ -339,6 +367,41 @@ impl ManagedAntigravitySources {
             "{:x}",
             Sha256::digest(format!("{session_uid}\n{managed_antigravity:?}"))
         );
+        let mut used = BTreeMap::<_, BTreeSet<_>>::new();
+        for run in &mut managed_antigravity.runs {
+            for turn in &mut run.turns {
+                let model = turn
+                    .executed_model
+                    .as_deref()
+                    .or(run.selected_model.as_deref());
+                let at = turn.timing.ended_at.or(turn.timing.started_at);
+                if let (Some(model), Some(at)) = (model, at)
+                    && let Some(cost) = turn_cost(table, model, at, &turn.usage)
+                {
+                    turn.usd_est = Some(cost);
+                    used.entry(model.strip_prefix("google/").unwrap_or(model))
+                        .or_default()
+                        .insert(at);
+                }
+            }
+        }
+        let prices = google_rates
+            .iter()
+            .filter(|rate| {
+                used.get(rate.model.as_str()).is_some_and(|times| {
+                    times
+                        .range(rate.valid_from..)
+                        .next()
+                        .is_some_and(|at| rate.valid_to.is_none_or(|end| *at < end))
+                })
+            })
+            .cloned()
+            .collect();
+        let price_version = if used.is_empty() {
+            "unpriced"
+        } else {
+            &table.fingerprint
+        };
         let profile = if self.executed_model_writer {
             EXECUTED_MODEL_WRITER
         } else {
@@ -360,7 +423,7 @@ impl ManagedAntigravitySources {
             versions: RecordedVersions {
                 transform: semon_asi::ANALYTICS_TRANSFORM_VERSION,
                 rules: 0,
-                price: "unpriced".into(),
+                price: price_version.into(),
                 taxonomy: None,
                 coverage: Coverage {
                     session_count: 1,
@@ -391,9 +454,33 @@ impl ManagedAntigravitySources {
             steps: Vec::new(),
             compactions: Vec::new(),
             usage_complete: false,
-            prices: Vec::new(),
+            prices,
         }
     }
+}
+
+fn turn_cost(table: &EffectiveTable, model: &str, at: i64, usage: &ManagedUsage) -> Option<f64> {
+    let id = model.strip_prefix("google/").unwrap_or(model);
+    if !matches!(id, "gemini-4-neon" | "gemini-4-hydrogen" | "gemini-4-argon")
+        || usage.status != Some("complete")
+        || usage.cache_creation_tokens.unwrap_or(0) != 0
+    {
+        return None;
+    }
+    let input = usage.input_tokens?;
+    let cached = usage.cached_input_tokens?;
+    let output = usage.output_tokens?;
+    if input < cached || output < usage.reasoning_tokens.unwrap_or(0) {
+        return None;
+    }
+    let rate = table.execution_price("google", id, at)?;
+    // The reported output already includes reasoning.
+    Some(
+        ((input - cached) as f64 * rate.input?
+            + cached as f64 * rate.cache_read?
+            + output as f64 * rate.output?)
+            / 1_000_000.0,
+    )
 }
 
 struct Attempt {
@@ -617,5 +704,79 @@ fn timing(rows: impl Iterator<Item = (Option<Instant>, Option<Instant>)> + Clone
         started_at: start.map(utc_ms),
         ended_at: end.map(utc_ms),
         duration_ms,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn complete_usage() -> ManagedUsage {
+        ManagedUsage {
+            status: Some("complete"),
+            input_tokens: Some(12),
+            cached_input_tokens: Some(3),
+            output_tokens: Some(4),
+            reasoning_tokens: Some(2),
+            ..ManagedUsage::default()
+        }
+    }
+
+    #[test]
+    fn turn_cost_uses_dated_gemini_rates_and_inclusive_counters() {
+        let table = pricing::snapshot();
+        let usage = complete_usage();
+        for (model, at, usd_per_million) in [
+            ("google/gemini-4-neon", "2026-11-18T22:06:46Z", 87.45),
+            ("gemini-4-hydrogen", "2026-11-12T18:23:38Z", 43.725),
+            ("gemini-4-argon", "2026-11-30T23:59:59.999Z", 58.3),
+            ("gemini-4-argon", "2026-12-01T00:00:00Z", 116.6),
+        ] {
+            let at = utc_ms(parse_time(Some(at)).unwrap());
+            let cost = turn_cost(&table, model, at, &usage).unwrap();
+            assert!((cost - usd_per_million / 1_000_000.0).abs() < 1e-15);
+        }
+    }
+
+    #[test]
+    fn turn_cost_requires_complete_consistent_usage_and_a_covering_rate() {
+        let table = pricing::snapshot();
+        let usage = complete_usage();
+        let model = "gemini-4-neon";
+        let start = utc_ms(parse_time(Some("2026-11-18T22:06:46Z")).unwrap());
+        for unsupported in [
+            ManagedUsage {
+                status: Some("partial"),
+                ..usage.clone()
+            },
+            ManagedUsage {
+                input_tokens: None,
+                ..usage.clone()
+            },
+            ManagedUsage {
+                cached_input_tokens: None,
+                ..usage.clone()
+            },
+            ManagedUsage {
+                output_tokens: None,
+                ..usage.clone()
+            },
+            ManagedUsage {
+                cached_input_tokens: Some(13),
+                ..usage.clone()
+            },
+            ManagedUsage {
+                reasoning_tokens: Some(5),
+                ..usage.clone()
+            },
+            ManagedUsage {
+                cache_creation_tokens: Some(1),
+                ..usage.clone()
+            },
+        ] {
+            assert_eq!(turn_cost(&table, model, start, &unsupported), None);
+        }
+        assert_eq!(turn_cost(&table, model, start - 1, &usage), None);
+        assert_eq!(turn_cost(&table, "gemini-unknown", start, &usage), None);
     }
 }

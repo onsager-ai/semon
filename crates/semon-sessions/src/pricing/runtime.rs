@@ -184,7 +184,7 @@ pub(crate) fn gateway_billing_only(id: &str) -> bool {
 }
 
 impl EffectiveTable {
-    pub(super) fn execution_price(&self, provider: &str, id: &str, at: i64) -> Option<Price> {
+    pub(crate) fn execution_price(&self, provider: &str, id: &str, at: i64) -> Option<Price> {
         if gateway_billing_only(id) {
             return None;
         }
@@ -438,7 +438,11 @@ fn provenance_fields(
 
 static TABLE: OnceLock<RwLock<Arc<EffectiveTable>>> = OnceLock::new();
 fn store() -> &'static RwLock<Arc<EffectiveTable>> {
-    TABLE.get_or_init(|| RwLock::new(Arc::new(bundled())))
+    TABLE.get_or_init(|| {
+        let mut table = bundled();
+        backfill::add_bundled_google_history(&mut table);
+        RwLock::new(Arc::new(table))
+    })
 }
 #[cfg(test)]
 thread_local! {
@@ -480,7 +484,8 @@ pub(crate) fn snapshot() -> Arc<EffectiveTable> {
     Arc::clone(&store().read().unwrap_or_else(|e| e.into_inner()))
 }
 
-fn install(table: EffectiveTable) {
+fn install(mut table: EffectiveTable) {
+    backfill::add_bundled_google_history(&mut table);
     let changed = {
         let mut current = store().write().unwrap_or_else(|e| e.into_inner());
         let changed = current.fingerprint != table.fingerprint;
