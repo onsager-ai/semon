@@ -133,6 +133,33 @@ SELECT CAST((SELECT max(ts) FROM fact_step WHERE usage_owner = 'exclusive') AS V
 FROM today_steps
 """
 
+# One read-only projection of the latest successful warehouse and native-source
+# timestamps already materialized in ASI.
+SOURCE_FRESHNESS_SQL = r"""
+SELECT
+ CAST((SELECT max(f.ts) FROM fact_step f JOIN dim_session s USING (session_uid)
+       WHERE f.usage_owner = 'exclusive' AND s.harness_key = 'claude' AND NOT f.cache_unknown) AS VARCHAR)
+       AS claude_last_ingest_utc,
+ CAST((SELECT max(f.ts) FROM fact_step f JOIN dim_session s USING (session_uid)
+       WHERE f.usage_owner = 'exclusive' AND s.harness_key = 'codex') AS VARCHAR)
+       AS codex_last_ingest_utc,
+ CAST((SELECT max(t.started_at) FROM fact_turn t JOIN dim_session s USING (session_uid)
+       WHERE s.harness_key = 'antigravity' AND t.run_id IS NOT NULL) AS VARCHAR)
+       AS antigravity_latest_turn_utc,
+ CAST((SELECT max(observed_at) FROM fact_antigravity_transcript_step) AS VARCHAR)
+       AS antigravity_latest_transcript_step_utc,
+ (SELECT count(*) FROM fact_antigravity_transcript_step) AS antigravity_transcript_step_count,
+ CAST((SELECT max(materialized_at) FROM dim_t3_source) AS VARCHAR) AS t3_materialized_at_utc,
+ CAST((SELECT max(latest_run_at) FROM dim_t3_source) AS VARCHAR) AS t3_latest_run_at_utc,
+ CAST((SELECT max(f.ts) FROM fact_step f JOIN dim_session s USING (session_uid)
+       WHERE f.usage_owner = 'exclusive' AND
+         (s.harness_key = 'kiro' OR (s.harness_key = 'claude' AND f.cache_unknown))) AS VARCHAR)
+       AS kiro_last_ingest_utc
+"""
+
+SOURCE_NAMES = ("claude", "codex", "antigravity", "kiro", "t3")
+DEFAULT_STALE_THRESHOLD_MINUTES = 120.0
+
 
 def query(semon, sql, params, *, cache=None):
     command = [semon, "query", "sql", sql, "--timeout-ms", "5000", "--limit", "10000",
@@ -293,6 +320,124 @@ def parse_utc(ts):
 
 def utc_string(ts):
     return ts.isoformat().replace("+00:00", "Z") if ts is not None else None
+
+
+def analytics_manifest_path(cache=None):
+    if cache:
+        return Path(cache) / "analytics-store" / "analytics" / "manifest.json"
+    state_home = os.environ.get("XDG_STATE_HOME") or str(Path.home() / ".local" / "state")
+    return Path(state_home) / "semon" / "analytics-store" / "analytics" / "manifest.json"
+
+
+def read_analytics_manifest(path):
+    """Read only non-sensitive manifest metadata; unavailable/corrupt data is optional."""
+    try:
+        manifest_path = Path(path)
+        payload = json.loads(manifest_path.read_text())
+        mtime = datetime.fromtimestamp(manifest_path.stat().st_mtime, timezone.utc)
+    except (OSError, ValueError, TypeError):
+        return {"manifest_mtime_utc": None, "generation": None, "warehouse_cursor_phase": None}
+    if not isinstance(payload, dict):
+        return {"manifest_mtime_utc": None, "generation": None, "warehouse_cursor_phase": None}
+    cursor_summary = None
+    checkpoints = payload.get("checkpoints", {})
+    if isinstance(checkpoints, dict):
+        for key, value in checkpoints.items():
+            if not isinstance(key, str) or not key.startswith("origin-"):
+                continue
+            if isinstance(value, str):
+                try:
+                    value = json.loads(value)
+                except ValueError:
+                    continue
+            cursor = value.get("cursor") if isinstance(value, dict) else None
+            if not isinstance(cursor, dict):
+                continue
+            phase = cursor.get("phase")
+            if phase not in ("inventory", "incremental", "warehouse_delta"):
+                continue
+            after = cursor.get("after")
+            ordinal_match = re.search(r"warehouse-source/(\d+)$", after) if isinstance(after, str) else None
+            snapshot = cursor.get("snapshot")
+            cursor_summary = {
+                "phase": phase,
+                "snapshot": snapshot if isinstance(snapshot, int) and not isinstance(snapshot, bool) else None,
+                "after_ordinal": int(ordinal_match.group(1)) if ordinal_match else None,
+            }
+            break
+    generation = payload.get("generation")
+    if not isinstance(generation, int) or isinstance(generation, bool):
+        generation = None
+    return {"manifest_mtime_utc": utc_string(mtime), "generation": generation,
+            "warehouse_cursor_phase": cursor_summary}
+
+
+def source_freshness(source_row, manifest, now, threshold_minutes=DEFAULT_STALE_THRESHOLD_MINUTES):
+    source_row = source_row or {}
+    manifest = manifest or {"manifest_mtime_utc": None, "generation": None,
+                            "warehouse_cursor_phase": None}
+    antigravity_turn = source_row.get("antigravity_latest_turn_utc")
+    antigravity_transcript = source_row.get("antigravity_latest_transcript_step_utc")
+    anti_candidates = [ts for ts in (antigravity_turn, antigravity_transcript) if ts]
+    anti_latest = max(anti_candidates, key=parse_utc) if anti_candidates else None
+    materialized = source_row.get("t3_materialized_at_utc")
+    t3_latest_run = source_row.get("t3_latest_run_at_utc")
+    timestamps = {
+        "claude": source_row.get("claude_last_ingest_utc"),
+        "codex": source_row.get("codex_last_ingest_utc"),
+        "antigravity": anti_latest,
+        "kiro": source_row.get("kiro_last_ingest_utc"),
+        "t3": materialized or t3_latest_run,
+    }
+    manifest_time = parse_utc(manifest.get("manifest_mtime_utc"))
+    manifest_age = (now - manifest_time).total_seconds() / 60 if manifest_time else None
+    cursor = manifest.get("warehouse_cursor_phase")
+    count = source_row.get("antigravity_transcript_step_count") or 0
+    result = {}
+    stale_sources = []
+    for name in SOURCE_NAMES:
+        stamp = timestamps[name]
+        observed = parse_utc(stamp)
+        age = max(0.0, (now - observed).total_seconds() / 60) if observed else None
+        status = "missing" if observed is None else "stale" if age > threshold_minutes else "fresh"
+        cause = None
+        if status == "missing":
+            cause = "no ingested rows in analytics store"
+        elif status == "stale" and name in ("claude", "codex", "kiro"):
+            if cursor and cursor.get("phase") == "inventory":
+                after, snapshot = cursor.get("after_ordinal"), cursor.get("snapshot")
+                cause = (f"warehouse full inventory sweep in progress ({after}/{snapshot}); newer sessions not yet reached"
+                         if after is not None and snapshot is not None else
+                         "warehouse full inventory sweep in progress")
+            elif manifest_age is not None and manifest_age > threshold_minutes:
+                cause = f"analytics store not republished in >2h (last publish {manifest_time:%H:%MZ})"
+            elif manifest_age is not None:
+                cause = (f"warehouse materialized recently ({manifest_time:%H:%MZ}); no newer "
+                         f"{name.title()} steps recorded (>2h since last activity)")
+            else:
+                cause = "latest recorded step is >2h old (cause unknown; manifest unavailable)"
+        elif status == "stale" and name == "antigravity":
+            t3_run = parse_utc(t3_latest_run)
+            if count == 0 and (t3_run and (not observed or t3_run > observed) or age > threshold_minutes):
+                cause = "no Antigravity transcript steps ingested (semon-antigravity materializer failing or paused)"
+            elif t3_run and observed and (t3_run - observed).total_seconds() > 3600:
+                cause = "Antigravity ingest behind recent T3 activity (check semon-antigravity.service)"
+            else:
+                cause = "no Antigravity runs ingested in >2h (check semon-antigravity.service or no recent runs)"
+        elif status == "stale" and name == "t3":
+            cause = ("T3 telemetry materialized_at is >2h old (check semon-t3-telemetry.service)"
+                     if materialized else
+                     "T3 telemetry has no materialized_at timestamp and latest_run_at is >2h old "
+                     "(check semon-t3-telemetry.service)")
+        if status == "stale":
+            stale_sources.append(name)
+        result[name] = {"last_ingest_utc": utc_string(observed), "age_minutes": age,
+                        "status": status, "cause": cause}
+    return {"sources": result, "stale_threshold_minutes": threshold_minutes,
+            "stale_sources": stale_sources, "as_of_utc": utc_string(now),
+            "manifest_mtime_utc": manifest.get("manifest_mtime_utc"),
+            "generation": manifest.get("generation"),
+            "warehouse_cursor_phase": cursor}
 
 
 def midnight(day):
@@ -639,7 +784,9 @@ def quota_events(today, generated, log_glob):
 
 
 def cost_readout(groups, meta_row, today, *, snapshot, generated=None,
-                 monthly_plan_usd=DEFAULT_PLAN_USD, ag_log_glob=None, agy_usage_data=None):
+                 monthly_plan_usd=DEFAULT_PLAN_USD, ag_log_glob=None, agy_usage_data=None,
+                 source_freshness_row=None, analytics_manifest=None,
+                 stale_threshold_minutes=DEFAULT_STALE_THRESHOLD_MINUTES):
     generated = generated or datetime.now(timezone.utc)
     start = today - timedelta(days=7)
     end = today - timedelta(days=1)
@@ -727,7 +874,9 @@ def cost_readout(groups, meta_row, today, *, snapshot, generated=None,
         "freshness": {"snapshot": snapshot, "fact_step_max_ts_utc": fact_ts,
                       "fact_step_lag_minutes": lag, "antigravity_max_ts_utc": anti_ts,
                       "dim_repo_known_pct": repo_known_pct,
-                      "target_date_fact_step_max_ts_utc": today_fact_ts},
+                      "target_date_fact_step_max_ts_utc": today_fact_ts,
+                      **source_freshness(source_freshness_row, analytics_manifest, generated,
+                                        stale_threshold_minutes)},
         "by_lane": by_lane, "by_harness_model": by_model,
         "pricing_coverage": {**pricing_coverage(all_today),
                              "fact_step_priced_pct": pricing_coverage(today_steps)["priced_pct"],
@@ -751,6 +900,23 @@ def cost_readout(groups, meta_row, today, *, snapshot, generated=None,
 def render_markdown(report):
     coverage = report["pricing_coverage"]
     print(f"Semon cost digest {report['date_utc']} (snapshot {report['freshness']['snapshot']})")
+    freshness = report["freshness"]
+    threshold = freshness["stale_threshold_minutes"]
+    print(f"\nSource freshness (>{threshold:g}m = stale)")
+    for name in SOURCE_NAMES:
+        source = freshness["sources"][name]
+        label = name.title()
+        stamp = source["last_ingest_utc"]
+        observed = parse_utc(stamp)
+        stamp_text = f"{observed:%Y-%m-%dT%H:%MZ}" if observed else "no timestamp"
+        if source["status"] == "fresh":
+            detail = "fresh"
+        elif source["status"] == "stale":
+            age = source["age_minutes"]
+            detail = f"STALE ({int(age // 60)}h {int(age % 60)}m) · {source['cause']}"
+        else:
+            detail = f"MISSING · {source['cause']}"
+        print(f"- {label}: {stamp_text} · {detail}")
     for label, period in (("Today", coverage), ("Previous 7 days", coverage["prev_7d"])):
         print(f"{label} · {period['total_tokens']:,} tokens · {period['priced_pct']:.2f}% priced "
               f"({period['exact_pct']:.2f}% exact, {period['proxy_pct']:.2f}% proxy, "
@@ -834,10 +1000,23 @@ def positive_int(value):
     return result
 
 
+def positive_float(value):
+    result = float(value)
+    if not math.isfinite(result) or result <= 0:
+        raise argparse.ArgumentTypeError("expected a finite positive number of minutes")
+    return result
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--semon", "--semon-bin", default="semon")
     parser.add_argument("--cache", help="origin-local ASI cache passed to semon query sql")
+    parser.add_argument("--analytics-manifest", type=Path,
+                        help="optional Semon analytics manifest used to explain warehouse staleness")
+    parser.add_argument("--no-analytics-manifest", action="store_true",
+                        help="skip optional analytics manifest metadata")
+    parser.add_argument("--stale-threshold-minutes", type=positive_float,
+                        default=DEFAULT_STALE_THRESHOLD_MINUTES)
     parser.add_argument("--date", type=date.fromisoformat, default=datetime.now(timezone.utc).date())
     parser.add_argument("--format", choices=("json", "markdown"), default="json")
     parser.add_argument("--antigravity-plan-usd", type=plan_price,
@@ -857,6 +1036,15 @@ def main():
     try:
         meta_response = query(args.semon, META_SQL, (date_key(today), utc_string(window_end)), cache=args.cache)
         meta_row = meta_response["rows"][0]
+        source_response = query(args.semon, SOURCE_FRESHNESS_SQL, (), cache=args.cache)
+        source_freshness_row = dict(zip(
+            ("claude_last_ingest_utc", "codex_last_ingest_utc", "antigravity_latest_turn_utc",
+             "antigravity_latest_transcript_step_utc", "antigravity_transcript_step_count",
+             "t3_materialized_at_utc", "t3_latest_run_at_utc", "kiro_last_ingest_utc"),
+            source_response["rows"][0]))
+        manifest_path = (args.analytics_manifest if args.analytics_manifest is not None
+                         else analytics_manifest_path(args.cache))
+        manifest = None if args.no_analytics_manifest else read_analytics_manifest(manifest_path)
         anchor = parse_utc(meta_row[4]) or window_end
         seven_days_ago = anchor - timedelta(days=7)
         totals_start = min(midnight(month_start), seven_days_ago)
@@ -871,7 +1059,9 @@ def main():
                           thermal_gate_bin=args.thermal_gate_bin, no_thermal_gate=args.no_thermal_gate)
         report = cost_readout(response["rows"], meta_row, today,
                               snapshot=response.get("snapshot"), monthly_plan_usd=args.antigravity_plan_usd,
-                              ag_log_glob=args.ag_log_glob, agy_usage_data=usage)
+                              ag_log_glob=args.ag_log_glob, agy_usage_data=usage,
+                              source_freshness_row=source_freshness_row, analytics_manifest=manifest,
+                              stale_threshold_minutes=args.stale_threshold_minutes)
     except (OSError, ValueError, subprocess.TimeoutExpired) as error:
         parser.exit(1, f"Semon cost digest unavailable: {error}\n")
     if args.format == "json":

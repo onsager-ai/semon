@@ -19,6 +19,18 @@ GENERATED = datetime(2026, 12, 2, 15, tzinfo=timezone.utc)
 FACT_TS = "2026-12-02 14:33:00.63+00"
 ANTI_TS = "2026-12-02T11:00:00Z"
 META = [FACT_TS, ANTI_TS, 75.0, FACT_TS, ANTI_TS]
+SOURCE_FRESH = {
+    "claude_last_ingest_utc": "2026-12-02T14:00:00Z",
+    "codex_last_ingest_utc": "2026-12-02T14:00:00Z",
+    "antigravity_latest_turn_utc": "2026-12-02T14:00:00Z",
+    "antigravity_latest_transcript_step_utc": "2026-12-02T14:00:00Z",
+    "antigravity_transcript_step_count": 5,
+    "t3_materialized_at_utc": "2026-12-02T14:00:00Z",
+    "t3_latest_run_at_utc": "2026-12-02T14:00:00Z",
+    "kiro_last_ingest_utc": "2026-12-02T14:00:00Z",
+}
+FRESH_MANIFEST = {"manifest_mtime_utc": "2026-12-02T14:30:00Z", "generation": 7,
+                  "warehouse_cursor_phase": None}
 SEMON_REPO = "github.com/onsager-ai/semon"
 NO_LOGS = "/nonexistent/acp-server-*.log"
 
@@ -46,9 +58,11 @@ def anti(**values):
     })
 
 
-def readout(rows, metadata=META, log_glob=NO_LOGS):
-    return digest.cost_readout(rows, metadata, TODAY, snapshot="4159", generated=GENERATED,
-                               ag_log_glob=log_glob)
+def readout(rows, metadata=META, log_glob=NO_LOGS, source_data=SOURCE_FRESH,
+            manifest=FRESH_MANIFEST, generated=GENERATED, threshold=120):
+    return digest.cost_readout(rows, metadata, TODAY, snapshot="4159", generated=generated,
+                               ag_log_glob=log_glob, source_freshness_row=source_data,
+                               analytics_manifest=manifest, stale_threshold_minutes=threshold)
 
 
 def quota_line(stamp, duration):
@@ -73,6 +87,72 @@ def agy_fixture():
 
 
 class DigestCostReadoutTests(unittest.TestCase):
+    def test_all_sources_fresh_and_stale_threshold_boundary(self):
+        report = readout([])
+        freshness = report["freshness"]
+        self.assertEqual(freshness["stale_threshold_minutes"], 120)
+        self.assertEqual(freshness["stale_sources"], [])
+        self.assertEqual(set(freshness["sources"]), set(digest.SOURCE_NAMES))
+        self.assertTrue(all(source["status"] == "fresh" for source in freshness["sources"].values()))
+        boundary = {**SOURCE_FRESH, "codex_last_ingest_utc": "2026-12-02T13:00:00Z"}
+        at_boundary = readout([], source_data=boundary)
+        self.assertEqual(at_boundary["freshness"]["sources"]["codex"]["status"], "fresh")
+        over = {**boundary, "codex_last_ingest_utc": "2026-12-02T12:59:59Z"}
+        stale = readout([], source_data=over)
+        self.assertEqual(stale["freshness"]["sources"]["codex"]["status"], "stale")
+        self.assertIn("no newer Codex steps recorded", stale["freshness"]["sources"]["codex"]["cause"])
+
+    def test_warehouse_stale_causes_inventory_idle_and_old_manifest(self):
+        stale_data = {**SOURCE_FRESH, "claude_last_ingest_utc": "2026-12-02T10:00:00Z",
+                      "codex_last_ingest_utc": "2026-12-02T10:00:00Z",
+                      "kiro_last_ingest_utc": "2026-12-02T10:00:00Z"}
+        inventory_manifest = {**FRESH_MANIFEST, "warehouse_cursor_phase": {
+            "phase": "inventory", "snapshot": 500, "after_ordinal": 336}}
+        inventory = readout([], source_data=stale_data, manifest=inventory_manifest)["freshness"]
+        self.assertIn("336/500", inventory["sources"]["claude"]["cause"])
+        self.assertIn("336/500", inventory["sources"]["kiro"]["cause"])
+        idle = readout([], source_data=stale_data, manifest=FRESH_MANIFEST)["freshness"]
+        self.assertIn("materialized recently", idle["sources"]["kiro"]["cause"])
+        old_manifest = {**FRESH_MANIFEST, "manifest_mtime_utc": "2026-12-02T10:00:00Z"}
+        old = readout([], source_data=stale_data, manifest=old_manifest)["freshness"]
+        self.assertIn("not republished in >2h", old["sources"]["claude"]["cause"])
+
+    def test_antigravity_t3_and_missing_source_causes(self):
+        stale_data = {**SOURCE_FRESH,
+                      "antigravity_latest_turn_utc": "2026-12-02T10:00:00Z",
+                      "antigravity_latest_transcript_step_utc": None,
+                      "antigravity_transcript_step_count": 0,
+                      "t3_materialized_at_utc": "2026-12-02T10:00:00Z",
+                      "t3_latest_run_at_utc": "2026-12-02T14:30:00Z"}
+        freshness = readout([], source_data=stale_data)["freshness"]
+        self.assertIn("materializer failing or paused", freshness["sources"]["antigravity"]["cause"])
+        self.assertIn("materialized_at is >2h old", freshness["sources"]["t3"]["cause"])
+        missing_data = {**SOURCE_FRESH, "kiro_last_ingest_utc": None}
+        missing = readout([], source_data=missing_data)["freshness"]["sources"]["kiro"]
+        self.assertEqual(missing["status"], "missing")
+        self.assertEqual(missing["cause"], "no ingested rows in analytics store")
+
+    def test_manifest_metadata_and_markdown_do_not_leak_paths_or_checkpoint_ids(self):
+        with TemporaryDirectory(prefix="private-manifest-path-") as temp:
+            path = Path(temp) / "manifest.json"
+            path.write_text(json.dumps({"generation": 9, "checkpoints": {
+                "origin-private-source-id": {"cursor": {"phase": "inventory", "snapshot": 8,
+                    "after": "warehouse-source/00000000000000000336", "hash": "private-hash"}}}}))
+            manifest = digest.read_analytics_manifest(path)
+            self.assertEqual(manifest["generation"], 9)
+            self.assertEqual(manifest["warehouse_cursor_phase"], {
+                "phase": "inventory", "snapshot": 8, "after_ordinal": 336})
+            report = readout([], source_data={**SOURCE_FRESH,
+                "claude_last_ingest_utc": "2026-12-02T10:00:00Z"}, manifest=manifest)
+            output = io.StringIO()
+            with redirect_stdout(output):
+                digest.render_markdown(report)
+            rendered = output.getvalue()
+            self.assertIn("Claude: 2026-12-02T10:00Z · STALE (5h 0m)", rendered)
+            self.assertIn("warehouse full inventory sweep", rendered)
+            for private in (temp, "origin-private-source-id", "00000000000000000336", "private-hash"):
+                self.assertNotIn(private, rendered)
+
     def test_agy_payload_is_redacted_and_normalizes_epoch(self):
         sanitized = digest.sanitize_agy_usage(agy_fixture(), "2026-12-02T15:00:00Z")
         bucket = sanitized["groups"][0]["buckets"][0]
@@ -423,12 +503,20 @@ class DigestCostReadoutTests(unittest.TestCase):
                             anti(date_key=20261201, input_tokens=700, output_tokens=0,
                                  cache_read_tokens=0, cache_write_tokens=0, total_tokens=700)]
                     argv = ["digest", "--date", str(TODAY), "--cache", "/home/private-cache",
-                            "--format", output_format, "--ag-log-glob", glob, "--no-agy-poll", *flags]
-                    responses = [{"snapshot": "4160", "rows": [META]}, {"snapshot": "4159", "rows": rows}]
+                            "--format", output_format, "--ag-log-glob", glob, "--no-agy-poll",
+                            "--no-analytics-manifest", *flags]
+                    source_values = [SOURCE_FRESH[key] for key in (
+                        "claude_last_ingest_utc", "codex_last_ingest_utc",
+                        "antigravity_latest_turn_utc", "antigravity_latest_transcript_step_utc",
+                        "antigravity_transcript_step_count", "t3_materialized_at_utc",
+                        "t3_latest_run_at_utc", "kiro_last_ingest_utc")]
+                    responses = [{"snapshot": "4160", "rows": [META]}, {"rows": [source_values]},
+                                 {"snapshot": "4159", "rows": rows}]
                     with (patch("sys.argv", argv), patch.dict("os.environ", {"SEMON_ANTIGRAVITY_PLAN_USD": "199"}),
                           patch.object(digest, "query", side_effect=responses) as query, redirect_stdout(output)):
                         digest.main()
-                    self.assertEqual([call.args[1] for call in query.call_args_list], [digest.META_SQL, digest.SQL])
+                    self.assertEqual([call.args[1] for call in query.call_args_list],
+                                     [digest.META_SQL, digest.SOURCE_FRESHNESS_SQL, digest.SQL])
                     self.assertEqual(query.call_args.args[2][-2:], ("2026-12-02T06:00:00Z", "2026-11-25T11:00:00Z"))
                     for call in query.call_args_list:
                         self.assertEqual(call.kwargs, {"cache": "/home/private-cache"})
