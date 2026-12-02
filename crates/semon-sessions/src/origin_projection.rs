@@ -432,7 +432,7 @@ fn prices(
     decode_prices(&snapshot, fingerprint)
 }
 
-fn decode_prices(snapshot: &str, fingerprint: &str) -> rusqlite::Result<Vec<Price>> {
+pub(crate) fn decode_prices(snapshot: &str, fingerprint: &str) -> rusqlite::Result<Vec<Price>> {
     let rates = crate::pricing::runtime::recorded_rates(snapshot, fingerprint)
         .map_err(|_| rusqlite::Error::InvalidQuery)?;
     rates

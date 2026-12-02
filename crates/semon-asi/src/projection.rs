@@ -492,7 +492,7 @@ fn managed_turns(output: &mut ProjectedSession, session: &AdmittedSession) -> Re
                     ),
                     ("reasoning_tokens", int_opt(usage.reasoning_tokens)),
                     ("has_subagents", boolean(usage.has_subagents)),
-                    ("usd_est", float(None)),
+                    ("usd_est", float(turn.usd_est)),
                 ]),
             )?;
         }

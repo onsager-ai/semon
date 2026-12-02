@@ -15,8 +15,10 @@ The public endpoint is <https://models.dev/api.json>; its
 [API documentation](https://github.com/anomalyco/models.dev#api) describes a
 community-maintained catalog. Prices are estimates, not provider invoices.
 The local cache is `models-dev-rate-history.json` in Semon's existing XDG state
-directory, or Hub's configured data root. Startup prefers a validated cache,
-then an empty valuation history. The bundled `pricing.json` supplies reference metadata for normalization. Corruption, network errors, invalid prices or
+directory, or Hub's configured data root. Startup loads the validated observation
+cache and adds the bundled, dated Google rates to the effective history. The
+bundled `pricing.json` supplies reference metadata for normalization.
+Corruption, network errors, invalid prices or
 persistence failures retain the previous effective table. Fetches have a
 10-second connection timeout, a 30-second total timeout, no redirects and a
 16 MiB streaming response limit. A normalized cache is fsynced and atomically
@@ -39,9 +41,13 @@ service tier. The exact catalog ID can also be written as `google/<id>`.
 Google lookup has no aliases or cross-provider routing. Use fresh input for the
 input category, and count reasoning in output only when the source establishes
 that its output counter includes it. Missing billing evidence leaves the total
-unknown. Gemini 4 Neon’s public standard rates are $3 input, $0.15 cache read
-and $15 output per million tokens. Observed rates enter the interval history at
-refresh time. [models.dev source](https://github.com/anomalyco/models.dev/blob/eac1d4ff8250e894f107cdb27c057f639c288d16/providers/google/models/gemini-4-neon.toml)
+unknown. Managed Antigravity turns use those standard API list rates as an
+estimate for Gemini 4 Neon, Hydrogen and Argon. The bundled history records the
+published rates, including Argon's change from introductory to regular rates at
+00:00 UTC on December 1, 2026. The latest published rate for each category stays
+effective until a subsequent runtime observation begins. The observation cache
+keeps its original evidence.
+[Google Gemini API pricing](https://ai.google.dev/gemini-api/docs/pricing)
 
 For each category, precedence is valid explicit v1, valid exact-ID Anthropic v2
 TTL supplement, same-model bundled value, then unknown. Explicit v1 categories
