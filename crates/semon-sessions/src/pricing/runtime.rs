@@ -874,7 +874,7 @@ fn v2_ttl_rates(value: &Value, field: &str) -> io::Result<TtlRates> {
             .as_object()
             .ok_or_else(|| invalid(format!("field {field}: invalid {key} object")))?;
     }
-    v2_ttl_rates_write(object, field)
+    v2_ttl_rates_write(object, &format!("{field}.text.input.cache.write"))
 }
 
 fn v2_ttl_rates_write(
@@ -921,33 +921,48 @@ fn v2_context_ttls(cost: &Value, threshold: u64) -> io::Result<Option<TtlRates>>
         if context.len() != 1 {
             continue;
         }
-        let matches_threshold = context.get("gt").and_then(|value| {
-            value.as_u64().or_else(|| {
-                value.as_f64().and_then(|number| {
-                    (number.is_finite() && number >= 0.0 && number.fract() == 0.0)
+        let Some(gt) = context.get("gt") else {
+            continue;
+        };
+        let boundary = gt
+            .as_u64()
+            .or_else(|| {
+                gt.as_f64().and_then(|number| {
+                    (number > 0.0 && number < u64::MAX as f64 && number.fract() == 0.0)
                         .then_some(number as u64)
-                        .filter(|integer| *integer as f64 == number)
                 })
             })
-        }) == Some(threshold);
-        if matches_threshold {
-            if rates.is_some() {
-                return Err(invalid(
-                    "field cost.text.input.overrides: duplicate context boundary",
-                ));
-            }
-            let Some(cache_write) = entry.pointer("/cache/write") else {
-                rates = Some(TtlRates::default());
-                continue;
-            };
-            let cache_write = cache_write.as_object().ok_or_else(|| {
-                invalid("field cost.text.input.overrides[].cache.write: invalid write object")
+            .filter(|size| *size > 0)
+            .ok_or_else(|| {
+                invalid("field cost.text.input.overrides[].when.context.gt: invalid boundary")
             })?;
-            rates = Some(v2_ttl_rates_write(
-                cache_write,
-                "cost.text.input.overrides[].cache.write",
-            )?);
+        if boundary != threshold {
+            continue;
         }
+        if rates.is_some() {
+            return Err(invalid(
+                "field cost.text.input.overrides: duplicate context boundary",
+            ));
+        }
+        let cache_write = match entry.get("cache") {
+            None | Some(Value::Null) => None,
+            Some(cache) => cache
+                .as_object()
+                .ok_or_else(|| {
+                    invalid("field cost.text.input.overrides[].cache: invalid cache object")
+                })?
+                .get("write"),
+        };
+        rates = Some(match cache_write {
+            None | Some(Value::Null) => TtlRates::default(),
+            Some(write) => {
+                let field = "cost.text.input.overrides[].cache.write";
+                let object = write
+                    .as_object()
+                    .ok_or_else(|| invalid(format!("field {field}: invalid write object")))?;
+                v2_ttl_rates_write(object, field)?
+            }
+        });
     }
     Ok(rates)
 }
@@ -1693,8 +1708,6 @@ mod tests {
             },
             ..Default::default()
         };
-        effective.fetched_at = 200;
-        effective.observe_rates(None).unwrap();
         let effective = Arc::new(effective);
         let mut cost = CostBuild::with_table(Arc::clone(&effective));
         cost.message(&used);
@@ -1712,6 +1725,7 @@ mod tests {
         let cost = serde_json::json!({"text":{"input":{"overrides":[
             {"when":{"context":{"gt":272000.0}},"cache":{"write":{"5m":5.5,"1h":8}}},
             {"when":{"context":{"gt":272000},"speed":"fast"},"cache":{"write":{"5m":99}}},
+            {"when":{"context":{"gt":272000,"lte":500000}},"cache":{"write":{"5m":99}}},
             {"when":{"context":{"gt":300000}},"cache":{"write":{"5m":99}}},
             {"when":{"speed":"fast"},"cache":{"write":{"5m":99}}}
         ]}}});
@@ -1720,10 +1734,46 @@ mod tests {
         assert_eq!(rates.one_hour, Some(8.0));
         assert!(v2_context_ttls(&cost, 100_000).unwrap().is_none());
 
-        let malformed = serde_json::json!({"text":{"input":{"overrides":[
-            {"when":{"context":{"gt":272000}},"cache":{"write":{"5m":"bad"}}}
-        ]}}});
-        assert!(v2_context_ttls(&malformed, 272_000).is_err());
+        let mut duplicate = cost.clone();
+        duplicate["text"]["input"]["overrides"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({"when":{"context":{"gt":272000}}}));
+        assert!(v2_context_ttls(&duplicate, 272_000).is_err());
+
+        for gt in [
+            serde_json::json!("272000"),
+            serde_json::json!(0),
+            serde_json::json!(-1),
+            serde_json::json!(272000.5),
+            Value::Null,
+        ] {
+            let mut malformed = cost.clone();
+            malformed["text"]["input"]["overrides"][0]["when"]["context"]["gt"] = gt;
+            assert!(v2_context_ttls(&malformed, 272_000).is_err());
+        }
+
+        for cache in [
+            serde_json::json!("bad"),
+            serde_json::json!({"write":"bad"}),
+            serde_json::json!({"write":{"5m":"bad"}}),
+        ] {
+            let mut malformed = cost.clone();
+            malformed["text"]["input"]["overrides"][0]["cache"] = cache;
+            assert!(v2_context_ttls(&malformed, 272_000).is_err());
+        }
+
+        for cache in [
+            Value::Null,
+            serde_json::json!({}),
+            serde_json::json!({"write":null}),
+        ] {
+            let mut no_rates = cost.clone();
+            no_rates["text"]["input"]["overrides"][0]["cache"] = cache;
+            let rates = v2_context_ttls(&no_rates, 272_000).unwrap().unwrap();
+            assert_eq!(rates.five_minutes, None);
+            assert_eq!(rates.one_hour, None);
+        }
     }
 
     #[test]
@@ -2229,12 +2279,12 @@ mod tests {
             });
             let v1 = serde_json::to_vec(&v1).unwrap();
             let mut v2: Value = serde_json::from_slice(V2_FIXTURE).unwrap();
-            let cost = &mut v2["anthropic"]["models"]["claude-new"]["cost"];
-            cost["text"]["input"]["cache"]["write"]["1h"] = Value::from(at);
+            let input = &mut v2["anthropic"]["models"]["claude-new"]["cost"]["text"]["input"];
+            input["cache"]["write"]["1h"] = Value::from(at);
             if v2_size.is_null() {
-                cost.as_object_mut().unwrap().remove("tiers");
+                input.as_object_mut().unwrap().remove("overrides");
             } else {
-                cost["tiers"][0]["tier"]["size"] = v2_size;
+                input["overrides"][0]["when"]["context"]["gt"] = v2_size;
             }
             let mut next = adapt(&v1, at).unwrap();
             supplement_v2(
