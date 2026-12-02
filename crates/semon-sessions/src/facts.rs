@@ -295,18 +295,22 @@ pub(crate) fn collect_facts(
 /// Fresh allowlisted process/lock/run observations, without transcript, event
 /// index or repository scans. Source inventory is deliberately unknown.
 pub fn local_runtime_facts(options: &crate::Options) -> io::Result<Facts> {
+    Ok(local_runtime_facts_with_locks(options).0)
+}
+
+pub(crate) fn local_runtime_facts_with_locks(options: &Options) -> (Facts, bool) {
     let observations = claude_pids(options)
         .into_iter()
         .filter_map(|pid| observe_claude_proc(options, pid).map(|start| (pid, start)))
         .collect();
-    let codex_locks = codex_locks(options);
+    let locks = codex_lock_observations(options);
+    let locks_known = locks.is_some();
+    let codex_locks = locks.map_or_else(BTreeMap::new, |(_, held)| held);
     let pids = model::pid_files(options, &MachineFacts::Local);
-    Ok(local_process_facts(
-        options,
-        &pids,
-        observations,
-        codex_locks,
-    ))
+    (
+        local_process_facts(options, &pids, observations, codex_locks),
+        locks_known,
+    )
 }
 
 fn observe_claude_proc(options: &Options, pid: u32) -> Option<Option<u64>> {
@@ -449,6 +453,10 @@ pub(crate) struct LocalRuntime {
 }
 
 impl LocalRuntime {
+    pub(crate) fn codex_locks_known(&self) -> bool {
+        self.lock_files.is_some()
+    }
+
     pub(crate) fn capture(options: &Options) -> io::Result<Self> {
         use sha2::{Digest, Sha256};
 

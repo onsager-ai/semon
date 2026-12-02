@@ -203,10 +203,20 @@ CREATE TABLE fact_compaction (
   occurrence INTEGER NOT NULL, ordinal INTEGER, ts INTEGER, trigger TEXT, pre_tokens INTEGER,
   PRIMARY KEY(source,pos,block,occurrence)
 ) STRICT, WITHOUT ROWID;
-CREATE TABLE fact_codex_turn (
+-- Positions are within the same physical source generation as the fact.
+CREATE TABLE fact_turn_lifecycle (
   source INTEGER NOT NULL, pos INTEGER NOT NULL, block INTEGER NOT NULL,
   occurrence INTEGER NOT NULL, ordinal INTEGER,
-  thread_id TEXT NOT NULL, turn_id TEXT NOT NULL, phase TEXT NOT NULL,
+  kind TEXT NOT NULL CHECK(kind IN ('start','terminal','inferred_end','invalidated')),
+  confidence TEXT NOT NULL CHECK(confidence IN ('recorded','inferred')),
+  thread_id TEXT, turn_id TEXT, interaction_id TEXT,
+  phase TEXT CHECK(phase IN ('active','completed','aborted','errored')),
+  start_pos INTEGER CHECK(start_pos<=pos),
+  evidence_pos INTEGER CHECK(evidence_pos BETWEEN start_pos AND pos),
+  CHECK ((kind='invalidated')=(phase IS NULL)),
+  CHECK (kind<>'start' OR (phase='active' AND start_pos IS pos)),
+  CHECK (kind<>'terminal' OR (confidence='recorded' AND start_pos IS NOT NULL AND start_pos<pos)),
+  CHECK (kind<>'inferred_end' OR (confidence='inferred' AND phase='completed')),
   PRIMARY KEY(source,pos,block,occurrence)
 ) STRICT, WITHOUT ROWID;
 CREATE TABLE fact_worker_outcome (

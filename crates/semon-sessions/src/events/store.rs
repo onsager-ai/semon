@@ -270,7 +270,7 @@ fn emit_catalog_publish_attempt(
 // v61: source-relative image ranges and scalar checkpoints for selected reads.
 // v62: assistant result positions for warehouse Home metadata and hydration.
 /// v65: body UIDs identify exact origin-local projected payloads.
-pub(crate) const SCHEMA_VERSION: i64 = 65;
+pub(crate) const SCHEMA_VERSION: i64 = 66;
 
 /// How long a write waits for another process's transaction. Tests wait
 /// less, so the busy paths they drive stay quick.
@@ -5711,18 +5711,6 @@ fn read_tree_summary_header(
         return Ok(None);
     }
     Ok(Some(record.summary))
-}
-
-pub(crate) fn committed_codex_lifecycle(
-    connection: &Connection,
-    path: &str,
-    ledger: &Ledger,
-    native_id: &str,
-) -> rusqlite::Result<Option<crate::TurnLifecycle>> {
-    let mut statement = connection.prepare_cached(NATIVE_METADATA_VALUE)?;
-    Ok(read_tree_summary_header(&mut statement, path, ledger)?
-        .and_then(|summary| summary.codex_turn.owned(native_id))
-        .map(|turn| turn.with_generation(&ledger.prefix)))
 }
 
 fn write_tree_summary(

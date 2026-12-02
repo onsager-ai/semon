@@ -8,6 +8,7 @@ const PREFIX: &str = "scoped-v1:";
 pub(crate) struct RuntimeObservations {
     facts: Option<crate::Facts>,
     local: bool,
+    codex_locks_known: bool,
     pids: BTreeMap<String, Vec<crate::model::PidFile>>,
     names: BTreeMap<(String, String), usize>,
     runs: BTreeMap<String, Vec<usize>>,
@@ -87,34 +88,39 @@ impl RuntimeObservations {
     ) -> Self {
         let started = measurements.start();
         let local = options.facts.is_none();
-        let facts = options
-            .facts
-            .as_ref()
-            .map(|path| {
+        let (facts, codex_locks_known) = if let Some(path) = &options.facts {
+            (
                 crate::read_regular_at_most(path, 64 * 1024 * 1024)
                     .ok()
                     .and_then(|bytes| serde_json::from_slice::<crate::Facts>(&bytes).ok())
-                    .unwrap_or_default()
-            })
-            .or_else(|| {
-                let mut facts = crate::local_runtime_facts(options).ok()?;
-                facts.native_names = crate::facts::MachineFacts::Local.native_names(options);
-                facts.reported_runs = crate::events::current_reported_runs(&options.claude_json);
-                for pid in facts.codex_locks.values() {
-                    if let Some(start) = proc_start(&options.proc_root, *pid) {
-                        facts.proc_starts.insert(*pid, start);
-                    }
-                }
-                Some(facts)
-            });
-        let pids = facts.as_ref().map_or_else(Vec::new, |facts| {
-            crate::model::pid_files(
-                options,
-                &crate::facts::MachineFacts::Recorded(Box::new(facts.clone())),
+                    .unwrap_or_default(),
+                true,
             )
-        });
+        } else {
+            let (mut facts, locks_known) = crate::facts::local_runtime_facts_with_locks(options);
+            facts.native_names = crate::facts::MachineFacts::Local.native_names(options);
+            facts.reported_runs = crate::events::current_reported_runs(&options.claude_json);
+            for pid in facts.codex_locks.values() {
+                if let Some(start) = proc_start(&options.proc_root, *pid) {
+                    facts.proc_starts.insert(*pid, start);
+                }
+            }
+            (facts, locks_known)
+        };
+        let pids = crate::model::pid_files(
+            options,
+            &crate::facts::MachineFacts::Recorded(Box::new(facts.clone())),
+        );
         measurements.record("runtime_ctor_facts", started, 1);
-        Self::from_facts(options, local, facts, pids, sqlite, measurements)
+        Self::from_facts(
+            options,
+            local,
+            facts,
+            pids,
+            codex_locks_known,
+            sqlite,
+            measurements,
+        )
     }
 
     pub(crate) fn from_local_capture(
@@ -125,8 +131,9 @@ impl RuntimeObservations {
         let mut observations = Self::from_facts(
             options,
             true,
-            Some(runtime.facts.clone()),
+            runtime.facts.clone(),
             runtime.pids.clone(),
+            runtime.codex_locks_known(),
             true,
             measurements,
         );
@@ -137,8 +144,9 @@ impl RuntimeObservations {
     fn from_facts(
         options: &Options,
         local: bool,
-        facts: Option<crate::Facts>,
+        facts: crate::Facts,
         captured_pids: Vec<crate::model::PidFile>,
+        codex_locks_known: bool,
         sqlite: bool,
         measurements: &mut crate::native_timing::Measurements,
     ) -> Self {
@@ -149,15 +157,13 @@ impl RuntimeObservations {
         for pid in captured_pids {
             pids.entry(pid.session.clone()).or_default().push(pid);
         }
-        if let Some(facts) = &facts {
-            for (index, name) in facts.native_names.iter().enumerate() {
-                names.insert((name.harness.clone(), name.native_id.clone()), index);
-            }
-            for (index, run) in facts.reported_runs.iter().enumerate() {
-                runs.entry(run.last_session_id.clone())
-                    .or_default()
-                    .push(index);
-            }
+        for (index, name) in facts.native_names.iter().enumerate() {
+            names.insert((name.harness.clone(), name.native_id.clone()), index);
+        }
+        for (index, run) in facts.reported_runs.iter().enumerate() {
+            runs.entry(run.last_session_id.clone())
+                .or_default()
+                .push(index);
         }
         measurements.record("runtime_ctor_indices", started, 1);
         let started = measurements.start();
@@ -172,8 +178,9 @@ impl RuntimeObservations {
             .flatten();
         measurements.record("runtime_ctor_connection", started, 1);
         Self {
-            facts,
+            facts: Some(facts),
             local,
+            codex_locks_known,
             pids,
             names,
             runs,
@@ -181,30 +188,40 @@ impl RuntimeObservations {
             fallback: None,
         }
     }
-    pub(crate) fn warehouse_process(
+    pub(crate) fn warehouse_liveness(
         &self,
         harness: &str,
         native_id: &str,
-    ) -> Option<(u32, &'static str)> {
-        let facts = self.facts.as_ref().filter(|facts| {
+    ) -> crate::turn_lifecycle::Liveness {
+        use crate::turn_lifecycle::Liveness::{Running, Stopped, Unavailable};
+        let Some(facts) = self.facts.as_ref().filter(|facts| {
             facts.version == crate::facts::FACTS_VERSION && facts.offline_since.is_none()
-        })?;
+        }) else {
+            return Unavailable;
+        };
         match harness {
-            "claude" => self
-                .pids
-                .get(native_id)?
-                .iter()
-                .rev()
-                .find(|pid| pid.alive)
-                .map(|pid| (pid.pid, pid.observed_state())),
-            "codex" => {
-                let pid = *facts.codex_locks.get(native_id)?;
-                facts
-                    .proc_starts
-                    .contains_key(&pid)
-                    .then_some((pid, "work"))
+            "claude" => {
+                let pids = self.pids.get(native_id).map(Vec::as_slice).unwrap_or(&[]);
+                if let Some(pid) = pids.iter().rev().find(|pid| pid.alive) {
+                    Running {
+                        pid: Some(pid.pid),
+                        activity: Some(pid.observed_activity()),
+                    }
+                } else if pids.iter().any(|pid| !pid.gone) {
+                    Unavailable
+                } else {
+                    Stopped
+                }
             }
-            _ => None,
+            "codex" if self.codex_locks_known => match facts.codex_locks.get(native_id) {
+                Some(&pid) if facts.proc_starts.contains_key(&pid) => Running {
+                    pid: Some(pid),
+                    activity: None,
+                },
+                Some(_) => Unavailable,
+                None => Stopped,
+            },
+            _ => Unavailable,
         }
     }
 
