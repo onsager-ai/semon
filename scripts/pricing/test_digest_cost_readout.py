@@ -4,6 +4,7 @@ import io
 import json
 from pathlib import Path
 import sqlite3
+import stat
 import subprocess
 from tempfile import TemporaryDirectory
 import time
@@ -55,7 +56,100 @@ def quota_line(stamp, duration):
             f"ResourceExhausted, HTTP 429 quota limit. Resets in {duration}\n")
 
 
+def agy_fixture():
+    return {"command": {"data": {"groups": [
+        {"name": "Gemini Models", "description": "private description", "buckets": [
+            {"id": "gemini-weekly", "name": "Weekly Limit Remaining", "window": "weekly",
+             "remaining_fraction": 0.7007728219, "reset_time": "2026-12-08T05:59:37Z",
+             "conversation_id": "private-conversation", "response": "private response", "usage": "secret"},
+            {"id": "gemini-5h", "name": "Five Hour Limit Remaining", "window": "5h",
+             "remaining_fraction": 0.9499015212, "reset_time": "2026-12-03T00:42:25Z"},
+        ]},
+        {"name": "Claude and GPT models", "buckets": [
+            {"id": "3p-weekly", "name": "Weekly Limit Remaining", "window": "weekly",
+             "remaining_fraction": 1, "reset_time": "1970-01-01T00:00:00Z"},
+        ]},
+    ]}}}
+
+
 class DigestCostReadoutTests(unittest.TestCase):
+    def test_agy_payload_is_redacted_and_normalizes_epoch(self):
+        sanitized = digest.sanitize_agy_usage(agy_fixture(), "2026-12-02T15:00:00Z")
+        bucket = sanitized["groups"][0]["buckets"][0]
+        self.assertEqual(bucket["used_pct"], 29.9)
+        self.assertEqual(bucket["remaining_pct"], 70.1)
+        self.assertIsNone(sanitized["groups"][1]["buckets"][0]["reset_time"])
+        encoded = json.dumps(sanitized)
+        for private in ("conversation_id", "private-conversation", "response", "private response",
+                        "usage", "secret", "description", "private description"):
+            self.assertNotIn(private, encoded)
+        self.assertEqual(set(sanitized), {"fetched_at_utc", "groups"})
+        self.assertEqual(set(bucket), {"id", "name", "window", "remaining_fraction", "used_pct",
+                                       "remaining_pct", "reset_time"})
+
+    def test_agy_cache_hit_and_expiry(self):
+        now = datetime(2026, 12, 2, 15, tzinfo=timezone.utc)
+        with TemporaryDirectory() as temp:
+            cache = Path(temp) / "usage.json"
+            initial = digest.sanitize_agy_usage(agy_fixture(), "2026-12-02T14:30:00Z")
+            cache.write_text(json.dumps(initial))
+            with patch.object(digest.subprocess, "run") as run:
+                fresh = digest.agy_usage(cache, now=now, agy_bin="agy", no_thermal_gate=True)
+                self.assertEqual(fresh["source"], "cache")
+                run.assert_not_called()
+                cache.write_text(json.dumps({**initial, "fetched_at_utc": "2026-12-02T13:59:59Z"}))
+                run.return_value = subprocess.CompletedProcess([], 0, json.dumps(agy_fixture()), "")
+                updated = digest.agy_usage(cache, now=now, agy_bin="agy", no_thermal_gate=True)
+                self.assertEqual(updated["source"], "live")
+                run.assert_called_once()
+                self.assertEqual(stat.S_IMODE(cache.stat().st_mode), 0o600)
+                stored = cache.read_text()
+                self.assertNotIn("conversation_id", stored)
+                self.assertEqual(set(json.loads(stored)), {"fetched_at_utc", "groups"})
+
+    def test_agy_poll_failure_is_soft_and_does_not_leak_errors(self):
+        now = datetime(2026, 12, 2, 15, tzinfo=timezone.utc)
+        with TemporaryDirectory() as temp:
+            cache = Path(temp) / "usage.json"
+            stale = digest.sanitize_agy_usage(agy_fixture(), "2026-12-02T13:00:00Z")
+            cache.write_text(json.dumps(stale))
+            for result, expected in ((subprocess.CompletedProcess([], 75, "", "/private/path private stderr"),
+                                      "thermal_blocked"),
+                                     (subprocess.CompletedProcess([], 1, "", "private stderr"), "error"),
+                                     (subprocess.TimeoutExpired("agy", 45, stderr="private stderr"), "error")):
+                patch_args = ({"side_effect": result} if isinstance(result, subprocess.TimeoutExpired)
+                              else {"return_value": result})
+                with self.subTest(expected=expected), patch.object(digest.subprocess, "run", **patch_args):
+                    usage = digest.agy_usage(cache, now=now, agy_bin="agy", no_thermal_gate=True)
+                    self.assertTrue(usage["stale"])
+                    self.assertEqual(usage["poll_status"], expected)
+                    self.assertNotIn("private", json.dumps(usage))
+            cache.unlink()
+            with patch.object(digest.subprocess, "run", side_effect=subprocess.TimeoutExpired(
+                    "agy", 45, stderr="private stderr")):
+                unavailable = digest.agy_usage(cache, now=now, agy_bin="agy", no_thermal_gate=True)
+            fields = digest.quota_usage_fields(unavailable)
+            self.assertIsNone(fields["ag_quota_pct"])
+            self.assertEqual(fields["quota_used_pct_status"], "unavailable (error)")
+            self.assertNotIn("private", json.dumps(unavailable))
+
+    def test_live_quota_fields_and_markdown(self):
+        usage = digest.sanitize_agy_usage(agy_fixture(), "2026-12-02T15:00:00Z")
+        usage.update(source="live", stale=False)
+        report = readout([])
+        report["antigravity_quota"].update(digest.quota_usage_fields(usage))
+        quota = report["antigravity_quota"]
+        self.assertEqual(quota["ag_quota_pct"], 29.9)
+        self.assertEqual(quota["gemini_weekly_remaining_pct"], 70.1)
+        self.assertEqual(quota["gemini_5h_remaining_pct"], 95.0)
+        output = io.StringIO()
+        with redirect_stdout(output):
+            digest.render_markdown(report)
+        rendered = output.getvalue()
+        self.assertIn("Gemini quota: 70.1% weekly rem (resets 2026-12-08T05:59Z) · "
+                      "95.0% 5h rem (resets 2026-12-03T00:42Z) · 3p 100% rem", rendered)
+        self.assertNotIn("n/a, owner surface", rendered)
+
     def test_all_cohorts_priced_with_exact_proxy_and_range(self):
         cache_unknown = {"cache_unknown": True, "cache_read_tokens": 0, "cache_write_5m_tokens": 0,
                          "cache_write_tokens": 0, "total_tokens": 120}
@@ -329,7 +423,7 @@ class DigestCostReadoutTests(unittest.TestCase):
                             anti(date_key=20261201, input_tokens=700, output_tokens=0,
                                  cache_read_tokens=0, cache_write_tokens=0, total_tokens=700)]
                     argv = ["digest", "--date", str(TODAY), "--cache", "/home/private-cache",
-                            "--format", output_format, "--ag-log-glob", glob, *flags]
+                            "--format", output_format, "--ag-log-glob", glob, "--no-agy-poll", *flags]
                     responses = [{"snapshot": "4160", "rows": [META]}, {"snapshot": "4159", "rows": rows}]
                     with (patch("sys.argv", argv), patch.dict("os.environ", {"SEMON_ANTIGRAVITY_PLAN_USD": "199"}),
                           patch.object(digest, "query", side_effect=responses) as query, redirect_stdout(output)):
