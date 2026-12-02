@@ -356,10 +356,10 @@ Grain: One T3 thread per machine key and thread ID. Kind: `origin_snapshot`.
 | `thread_id` | `text` | false | `key` |  |  | Origin-local T3 app thread ID. |
 | `project_id` | `text` | false | `key` |  |  | Origin-local T3 project ID. |
 | `parent_thread_id` | `text` | true | `key` |  |  | Origin-local parent thread ID recorded by T3. |
-| `root_thread_id` | `text` | true | `key` |  |  | Origin-local root reached through the parent chain, null for a broken chain or cycle. |
+| `root_thread_id` | `text` | true | `key` |  |  | Own thread ID for top-level threads, otherwise the root reached through subagent parents. Null for a broken chain or cycle. |
 | `relationship_to_parent` | `text` | true | `name` |  |  | Recorded T3 lineage relationship. |
-| `thread_role` | `text` | false | `enum` |  | `top_level`, `subagent` | Subagent if T3 marks it as one or records a parent, otherwise top level. |
-| `repo_key` | `text` | false | `key` |  |  | Canonical repository key when recorded, otherwise unknown. |
+| `thread_role` | `text` | false | `enum` |  | `top_level`, `subagent` | Subagent if T3 records the subagent relationship or a parent without a relationship. Otherwise top level. |
+| `repo_key` | `text` | false | `key` |  |  | Canonical remote Git origin resolved from the workspace root during local materialization. Unknown when unavailable or using recorded facts. |
 | `project_title` | `text` | true | `name` |  |  | T3 project title, null when the project is missing. |
 | `workspace_root` | `text` | true | `path` |  |  | T3 project workspace root, null when the project is missing. |
 | `created_at` | `timestamp_ms_utc` | false | `time` |  |  | Time T3 created the thread. |

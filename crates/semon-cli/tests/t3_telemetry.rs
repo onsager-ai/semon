@@ -61,9 +61,20 @@ fn verify_factory_queries(home: &fixture::Fixture) {
     let results: Vec<_> = FACTORY_SQL
         .split("```sql\n")
         .skip(1)
-        .map(|block| query(home, block.split_once("\n```").unwrap().0))
+        .enumerate()
+        .map(|(index, block)| {
+            let sql = block.split_once("\n```").unwrap().0;
+            if index == 2 {
+                // Anchor the activity window to 2026-12-01 04:00 UTC.
+                return query(
+                    home,
+                    &sql.replace("epoch_ms(s.materialized_at)", "1796097600000"),
+                );
+            }
+            query(home, sql)
+        })
         .collect();
-    let [touches, lane_touches, _, waits, worker_runs] = results.as_slice() else {
+    let [touches, lane_touches, lane_hours, waits, worker_runs] = results.as_slice() else {
         panic!("expected five factory digest queries");
     };
     assert_eq!(
@@ -73,6 +84,20 @@ fn verify_factory_queries(home: &fixture::Fixture) {
     assert_eq!(
         *lane_touches,
         json!([[20261201, "hp-code-2", "thread-codex", "unknown", 2]])
+    );
+    let [codex, custom] = lane_hours.as_array().unwrap().as_slice() else {
+        panic!("expected two root-thread lanes");
+    };
+    assert_eq!(
+        json!(&codex.as_array().unwrap()[..4]),
+        json!(["hp-code-2", "thread-codex", "Fixture project", "unknown"])
+    );
+    assert!((codex[4].as_f64().unwrap() - 843_333.0 / 3_600_000.0).abs() < 1e-9);
+    assert!((codex[5].as_f64().unwrap() - 18_056_667.0 / 3_600_000.0).abs() < 1e-9);
+    assert_eq!(codex[6], 4.75);
+    assert_eq!(
+        *custom,
+        json!(["hp-code-2", "thread-custom", null, "unknown", 0.0, 1.5, 1.5])
     );
     assert!(waits.as_array().unwrap().iter().any(|row| {
         row[1] == "thread-codex" && row[3] == "user_input" && row[4] == "resolved" && row[5] == 3

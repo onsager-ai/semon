@@ -6,6 +6,8 @@ use rusqlite::{Connection, OpenFlags, Row};
 use semon_asi::input::UNKNOWN_REPO_KEY;
 use semon_asi::projection::t3::{InteractionHour, Run, Snapshot, Thread, Wait};
 
+use crate::{facts::RepoId, repo::repo_id};
+
 // T3 persists projects separately from the v2 thread projection. The project
 // table contains the title and workspace root, but no repository identity.
 const THREADS: &str = "
@@ -111,8 +113,23 @@ const RUNS: &str = "
       LEFT JOIN execution_models e ON e.run_id = r.run_id
      ORDER BY r.run_id";
 
-pub(crate) fn read(path: &Path) -> io::Result<Snapshot> {
-    read_snapshot(path).map_err(|error| source_error("T3 telemetry", error))
+pub(crate) fn read(path: &Path, home: Option<&Path>, use_local_git: bool) -> io::Result<Snapshot> {
+    let mut snapshot = read_snapshot(path).map_err(|error| source_error("T3 telemetry", error))?;
+    if use_local_git {
+        let mut repo_keys = HashMap::new();
+        for thread in &mut snapshot.threads {
+            if let Some(workspace) = thread.workspace_root.as_deref() {
+                thread.repo_key = repo_keys
+                    .entry(workspace)
+                    .or_insert_with(|| match repo_id(workspace, home) {
+                        Some(RepoId::Remote(id)) => id,
+                        _ => UNKNOWN_REPO_KEY.to_owned(),
+                    })
+                    .clone();
+            }
+        }
+    }
+    Ok(snapshot)
 }
 
 fn read_snapshot(path: &Path) -> rusqlite::Result<Snapshot> {
@@ -195,8 +212,11 @@ fn resolve_roots(threads: &mut [Thread]) {
             let Some(thread) = by_id.get(current) else {
                 break None;
             };
+            if !thread.is_subagent() {
+                break Some(current);
+            }
             let Some(parent) = thread.parent_thread_id.as_deref() else {
-                break (!thread.is_subagent()).then_some(current);
+                break None;
             };
             // A second visit before this walk completes is a cycle.
             roots.insert(current, None);
@@ -325,7 +345,7 @@ mod tests {
         writer.execute(delete, []).unwrap();
         assert_eq!(count(&source), 5);
 
-        let snapshot = read(&path).unwrap();
+        let snapshot = read(&path, None, false).unwrap();
         assert_eq!(snapshot.runs.len(), 4);
         assert_eq!(snapshot.waits.len(), 8);
         assert_eq!(snapshot.interactions.len(), 4);
@@ -352,10 +372,72 @@ mod tests {
     }
 
     #[test]
+    fn resolves_local_git_origins_and_stops_at_explicit_forks() {
+        let scratch = Scratch::new();
+        let workspace = scratch.0.join("repo");
+        let git = workspace.join(".git");
+        fs::create_dir_all(&git).unwrap();
+        fs::write(
+            git.join("config"),
+            "[remote \"origin\"]\nurl = git@github.com:fixture/example.git\n",
+        )
+        .unwrap();
+
+        let path = scratch.0.join("t3.sqlite");
+        let writer = Connection::open(&path).unwrap();
+        writer
+            .execute_batch(include_str!(
+                "../../../tests/fixtures/compatibility/t3-telemetry.sql"
+            ))
+            .unwrap();
+        writer
+            .execute(
+                "INSERT INTO projection_projects VALUES ('project-local', 'Local project', ?)",
+                [workspace.to_str().unwrap()],
+            )
+            .unwrap();
+        writer
+            .execute_batch(
+                r#"UPDATE orchestration_v2_projection_threads
+                    SET project_id = 'project-local',
+                        payload_json = '{"lineage":{"parentThreadId":"thread-codex","relationshipToParent":"fork"}}'
+                  WHERE thread_id = 'thread-claude';"#,
+            )
+            .unwrap();
+
+        let local = read(&path, Some(&scratch.0), true).unwrap();
+        let fork = local
+            .threads
+            .iter()
+            .find(|t| t.thread_id == "thread-claude")
+            .unwrap();
+        assert_eq!(fork.repo_key, "github.com/fixture/example");
+        assert!(!fork.is_subagent());
+        assert_eq!(fork.root_thread_id.as_deref(), Some("thread-claude"));
+        let child = local
+            .threads
+            .iter()
+            .find(|t| t.thread_id == "thread-ag")
+            .unwrap();
+        assert!(child.is_subagent());
+        assert_eq!(child.root_thread_id.as_deref(), Some("thread-claude"));
+        assert_eq!(child.workspace_root.as_deref(), Some("/fixture/workspace"));
+        assert_eq!(child.repo_key, UNKNOWN_REPO_KEY);
+
+        let recorded = read(&path, None, false).unwrap();
+        assert!(
+            recorded
+                .threads
+                .iter()
+                .all(|t| t.repo_key == UNKNOWN_REPO_KEY)
+        );
+    }
+
+    #[test]
     fn refuses_missing_or_symlinked_sources() {
         let scratch = Scratch::new();
         let missing = scratch.0.join("missing.sqlite");
-        assert!(read(&missing).is_err());
+        assert!(read(&missing, None, false).is_err());
         assert!(!missing.exists());
         #[cfg(unix)]
         {

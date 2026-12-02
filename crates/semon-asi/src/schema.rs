@@ -971,7 +971,7 @@ pub static DIM_T3_THREAD: Table = Table {
         ),
         key_opt(
             "root_thread_id",
-            "Origin-local root reached through the parent chain, null for a broken chain or cycle.",
+            "Own thread ID for top-level threads, otherwise the root reached through subagent parents. Null for a broken chain or cycle.",
         ),
         label_opt(
             "relationship_to_parent",
@@ -980,11 +980,11 @@ pub static DIM_T3_THREAD: Table = Table {
         en(
             "thread_role",
             T3_THREAD_ROLE,
-            "Subagent if T3 marks it as one or records a parent, otherwise top level.",
+            "Subagent if T3 records the subagent relationship or a parent without a relationship. Otherwise top level.",
         ),
         key(
             "repo_key",
-            "Canonical repository key when recorded, otherwise unknown.",
+            "Canonical remote Git origin resolved from the workspace root during local materialization. Unknown when unavailable or using recorded facts.",
         ),
         label_opt(
             "project_title",

@@ -9,8 +9,9 @@ response and use `--limit` if needed.
 A lane is a T3 thread family identified by `(machine_key, root_thread_id)`.
 Join T3 facts to threads on both `machine_key` and `thread_id`. Use the root
 thread ID to match your lane roster. Project titles are display labels and
-can repeat. The current T3 SQLite project projection has no canonical repository
-key, so the recipes group those rows under `unknown`. The wait recipes retain
+can repeat. Materialization derives repository keys from the Git origin at each
+project's workspace root. Workspaces without a remote Git origin and snapshots
+materialized with recorded facts use `unknown`. The wait recipes retain
 observations with an unknown lane when a thread or its root cannot be resolved.
 
 ## Owner touches per UTC day
@@ -34,9 +35,11 @@ ORDER BY date_key DESC
 
 Answered user-input requests are the owner-touch component attributable to a lane
 and repo. The hourly source aggregates messages and secrets before attribution.
+Converting through epoch milliseconds gives `strftime` a UTC timestamp
+regardless of the session time zone.
 
 ```sql
-SELECT CAST(strftime(w.resolved_at, '%Y%m%d') AS INTEGER) AS date_key,
+SELECT CAST(strftime(epoch_ms(epoch_ms(w.resolved_at)), '%Y%m%d') AS INTEGER) AS date_key,
        w.machine_key, t.root_thread_id AS lane_thread_id,
        coalesce(t.repo_key, 'unknown') AS repo_key,
        count(*) AS user_input_answers

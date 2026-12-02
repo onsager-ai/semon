@@ -591,7 +591,11 @@ impl Owner {
     ) -> Result<u64, String> {
         let (_, mut store) = self.bind(config)?;
         let machine = crate::model::local_hostname(options);
-        let snapshot = crate::t3_telemetry::read(path).map_err(|error| error.to_string())?;
+        let use_local_git = options.facts.is_none();
+        let home = use_local_git.then(crate::facts::env_home).flatten();
+        let snapshot =
+            crate::t3_telemetry::read(path, home.as_deref().map(Path::new), use_local_git)
+                .map_err(|error| error.to_string())?;
         semon_asi::publish::publish_t3_snapshot(&mut store, &machine, snapshot, target_versions())
             .map_err(|error| error.to_string())
     }

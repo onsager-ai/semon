@@ -31,8 +31,10 @@ pub struct Thread {
 
 impl Thread {
     pub fn is_subagent(&self) -> bool {
-        self.parent_thread_id.is_some()
-            || self.relationship_to_parent.as_deref() == Some("subagent")
+        match self.relationship_to_parent.as_deref() {
+            Some(relationship) => relationship == "subagent",
+            None => self.parent_thread_id.is_some(),
+        }
     }
 }
 
