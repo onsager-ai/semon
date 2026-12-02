@@ -1,6 +1,12 @@
 //! Runtime-free Index admission and a full scan of committed warehouse input.
 
-use std::{collections::BTreeSet, io, path::PathBuf, sync::Arc};
+use std::{
+    cell::RefCell,
+    collections::{BTreeMap, BTreeSet},
+    io,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use semon_asi::historical_prices::HistoricalPrices;
 use sha2::{Digest, Sha256};
@@ -177,6 +183,7 @@ pub struct WarehouseAnalyticsInput {
     machine: MachineFacts,
     historical_prices: Option<Arc<HistoricalPrices>>,
     cache_unknown: CacheUnknown,
+    repo_cache: RefCell<BTreeMap<String, Repo>>,
 }
 
 impl WarehouseAnalyticsInput {
@@ -224,6 +231,7 @@ impl WarehouseAnalyticsInput {
             machine,
             historical_prices: None,
             cache_unknown: CacheUnknown::open(),
+            repo_cache: RefCell::new(BTreeMap::new()),
         })
     }
 
@@ -744,16 +752,26 @@ impl WarehouseAnalyticsInput {
     }
 
     fn repo(&self, cwd: Option<&str>) -> rusqlite::Result<Repo> {
-        let id = cwd
-            .and_then(|cwd| self.machine.recorded_repo_id(cwd))
-            .flatten();
+        let Some(cwd) = cwd else {
+            return Ok(unknown_repo());
+        };
+        if let Some(repo) = self.repo_cache.borrow().get(cwd) {
+            return Ok(repo.clone());
+        }
+        let id = self.machine.recorded_repo_id(cwd).unwrap_or_else(|| {
+            crate::repo::repo_id(cwd, crate::facts::env_home().as_deref().map(Path::new))
+        });
         if let Some(RepoId::Remote(id)) = &id {
-            return Ok(Repo {
+            let repo = Repo {
                 key: id.clone(),
                 repo_id: Some(id.clone()),
                 local_path: None,
                 display_name: "remote repository".into(),
-            });
+            };
+            self.repo_cache
+                .borrow_mut()
+                .insert(cwd.to_owned(), repo.clone());
+            return Ok(repo);
         }
         if let Some(RepoId::Path(path)) = &id
             && let Some(key) = self
@@ -765,19 +783,31 @@ impl WarehouseAnalyticsInput {
                 )
                 .optional()?
         {
-            return Ok(Repo {
+            let repo = Repo {
                 key,
                 repo_id: None,
                 local_path: Some(path.clone()),
                 display_name: "local".into(),
-            });
+            };
+            self.repo_cache
+                .borrow_mut()
+                .insert(cwd.to_owned(), repo.clone());
+            return Ok(repo);
         }
-        Ok(Repo {
-            key: UNKNOWN_REPO_KEY.into(),
-            repo_id: None,
-            local_path: None,
-            display_name: "unknown".into(),
-        })
+        let repo = unknown_repo();
+        self.repo_cache
+            .borrow_mut()
+            .insert(cwd.to_owned(), repo.clone());
+        Ok(repo)
+    }
+}
+
+fn unknown_repo() -> Repo {
+    Repo {
+        key: UNKNOWN_REPO_KEY.into(),
+        repo_id: None,
+        local_path: None,
+        display_name: "unknown".into(),
     }
 }
 

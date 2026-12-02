@@ -168,6 +168,59 @@ fn logical_rows(
 }
 
 #[test]
+fn warehouse_repo_uses_local_git_metadata_and_caches_by_cwd() {
+    let fixture = Fixture::new("repo-origin");
+    fixture.admit();
+    let repo_dir = fixture.root.join("work/repo");
+    fs::create_dir_all(repo_dir.join(".git")).unwrap();
+    fs::write(
+        repo_dir.join(".git/config"),
+        "[remote \"origin\"]\n\turl = https://github.com/example/project.git\n",
+    )
+    .unwrap();
+    let cwd = repo_dir.to_string_lossy().into_owned();
+    let input = fixture.open();
+
+    let first = input.repo(Some(&cwd)).unwrap();
+    assert_eq!(first.key, "github.com/example/project");
+    assert_eq!(first.repo_id.as_deref(), Some("github.com/example/project"));
+    assert_eq!(input.repo(Some(&cwd)).unwrap(), first);
+}
+
+#[test]
+fn warehouse_repo_keeps_non_git_and_missing_cwd_unknown() {
+    let fixture = Fixture::new("repo-unknown");
+    fixture.admit();
+    let cwd = fixture.root.join("scratch");
+    fs::create_dir_all(&cwd).unwrap();
+    let input = fixture.open();
+
+    assert_eq!(
+        input.repo(Some(cwd.to_str().unwrap())).unwrap().key,
+        UNKNOWN_REPO_KEY
+    );
+    assert_eq!(input.repo(None).unwrap().key, UNKNOWN_REPO_KEY);
+}
+
+#[test]
+fn warehouse_repo_recorded_facts_do_not_inspect_local_git() {
+    let fixture = Fixture::new("repo-recorded");
+    fixture.admit();
+    let repo_dir = fixture.root.join("work/repo");
+    fs::create_dir_all(repo_dir.join(".git")).unwrap();
+    fs::write(
+        repo_dir.join(".git/config"),
+        "[remote \"origin\"]\n\turl = https://github.com/example/project.git\n",
+    )
+    .unwrap();
+    let cwd = repo_dir.to_string_lossy().into_owned();
+    let mut input = fixture.open();
+    input.machine = MachineFacts::Recorded(Box::default());
+
+    assert_eq!(input.repo(Some(&cwd)).unwrap().key, UNKNOWN_REPO_KEY);
+}
+
+#[test]
 fn cold_start_warehouse_matches_semantic_origin() {
     let fixture = Fixture::new("cold");
     fixture.seed("a");
