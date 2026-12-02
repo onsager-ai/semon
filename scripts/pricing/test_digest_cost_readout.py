@@ -154,6 +154,52 @@ class DigestCostReadoutTests(unittest.TestCase):
         self.assertIn("At 14:33Z (60.6% of day)", projection["note"])
         self.assertAlmostEqual(report["freshness"]["fact_step_lag_minutes"], (27 * 60 - 0.63) / 60)
 
+    def test_eod_projection_separates_exact_proxy_and_kiro_spend(self):
+        noon = "2026-12-02T12:00:00Z"
+        meta = [noon, ANTI_TS, 100.0, noon, ANTI_TS]
+        rows = [step(usd_est=100), step(date_key=20261125, usd_est=700),
+                anti(usd_est=150), anti(date_key=20261201, usd_est=1050)]
+        proxy = {"model_key": "onsager/codex/gpt-6.2-sol", "output_tokens": 0,
+                 "cache_read_tokens": 0, "cache_write_5m_tokens": 0, "cache_write_tokens": 0}
+        rows.extend([step(input_tokens=1_000_000, total_tokens=1_000_000, **proxy),
+                     step(date_key=20261201, input_tokens=140_000_000, total_tokens=140_000_000, **proxy)])
+        kiro = {**proxy, "harness_key": "claude", "model_key": "claude-opus-5-5", "cache_unknown": True}
+        report = readout(rows + [
+            step(input_tokens=1_000_000, total_tokens=1_000_000, **kiro),
+            step(date_key=20261201, input_tokens=700_000_000, total_tokens=700_000_000, **kiro),
+        ], meta)
+        projection = report["eod_projection"]
+        self.assertEqual(projection["baseline_basis"], "fact_step_exact_non_kiro")
+        self.assertEqual(projection["fact_step_projected_eod_usd_est"], 200)
+        self.assertEqual(projection["fact_step_exact_prev_7d_daily_usd"], 100)
+        self.assertEqual(projection["fact_step_projected_vs_7d_ratio"], 2)
+        self.assertEqual(projection["fact_step_non_kiro_projected_eod_usd_est"], 204)
+        self.assertEqual(projection["fact_step_non_kiro_prev_7d_daily_usd"], 140)
+        self.assertAlmostEqual(projection["fact_step_non_kiro_vs_7d_ratio"], 204 / 140)
+        self.assertEqual(projection["combined_list_projected_eod_usd_est"], 504)
+        self.assertAlmostEqual(projection["combined_projected_vs_7d_ratio"], 504 / 290)
+        self.assertEqual(projection["combined_projected_vs_7d_ratio"],
+                         readout(rows, meta)["eod_projection"]["combined_projected_vs_7d_ratio"])
+
+        kiro_range = projection["kiro_range"]
+        self.assertEqual(kiro_range["today_tokens"], 1_000_000)
+        self.assertEqual(kiro_range["today_usd_range"], [0.20, 4.00])
+        self.assertAlmostEqual(kiro_range["today_usd_midpoint"], 2.10)
+        self.assertEqual(kiro_range["prev_7d_daily_tokens"], 100_000_000)
+        self.assertEqual(kiro_range["prev_7d_daily_usd_range"], [20, 400])
+        self.assertEqual(kiro_range["prev_7d_daily_usd_midpoint"], 210)
+        self.assertTrue(kiro_range["excluded_from_ratio"])
+
+        output = io.StringIO()
+        with redirect_stdout(output):
+            digest.render_markdown(report)
+        lines = output.getvalue().splitlines()
+        headline = lines.index(projection["note"])
+        self.assertIn("$200.00 vs $100.00/day 7d baseline (2.00×, matches budget-alerts)", lines[headline])
+        self.assertEqual(lines[headline + 1],
+                         "Kiro cache_unknown (excluded from ratio): today $0.20–$4.00 ($2.10 midpoint) "
+                         "· prev 7d $20.00–$400.00/day ($210.00/day midpoint).")
+
     def test_eod_projection_guards_midnight_empty_and_out_of_day(self):
         report = readout([], [FACT_TS, None, 0.0, FACT_TS, None])
         self.assertEqual(report["by_lane"], [])

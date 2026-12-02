@@ -318,30 +318,63 @@ def usd_estimate(fields):
 
 
 def project_eod(ts, fraction, today_steps, today_all, week_steps, week_all):
-    steps = cost_fields(today_steps, fraction) if fraction else {"usd_est": None}
-    combined = cost_fields(today_all, fraction) if fraction else {"usd_est": None}
-    seven_day = cost_fields(week_steps, 7)
-    step_ratio = divide(steps["usd_est"], seven_day["usd_est"])
-    combined_ratio = divide(combined["usd_est"], cost_fields(week_all, 7)["usd_est"])
+    today_non_kiro = [row for row in today_steps if not row["cache_unknown"]]
+    week_non_kiro = [row for row in week_steps if not row["cache_unknown"]]
+    # On fact_step, "exact" means the catalog supplied usd_est, as in budget-alerts.
+    today_exact = cost_fields(row for row in today_non_kiro if row["method"] == "exact")["usd_est"]
+    week_exact_daily = cost_fields(
+        (row for row in week_non_kiro if row["method"] == "exact"), 7)["usd_est"]
+    exact_projected = divide(today_exact, fraction)
+    exact_ratio = divide(exact_projected, week_exact_daily)
+
+    non_kiro_projected = cost_fields(today_non_kiro, fraction)["usd_est"]
+    non_kiro_daily = cost_fields(week_non_kiro, 7)["usd_est"]
+    non_kiro_ratio = divide(non_kiro_projected, non_kiro_daily)
+    combined_projected = cost_fields(
+        (row for row in today_all if not row.get("cache_unknown")), fraction)["usd_est"]
+    combined_daily = cost_fields((row for row in week_all if not row.get("cache_unknown")), 7)["usd_est"]
+
+    today_kiro = [row for row in today_steps if row["cache_unknown"]]
+    week_kiro = [row for row in week_steps if row["cache_unknown"]]
+    kiro_today = cost_fields(today_kiro) if today_kiro else {"usd_est": 0.0, "usd_range": [0.0, 0.0]}
+    kiro_daily = cost_fields(week_kiro, 7) if week_kiro else {"usd_est": 0.0, "usd_range": [0.0, 0.0]}
+
     note = "End-of-day projection needs activity (step or Antigravity turn) at or after 00:10 UTC on the target date."
     if fraction is not None:
-        note = (f"At {parse_utc(ts):%H:%M}Z ({fraction:.1%} of day), the linear estimate is "
-                f"{usd_estimate(steps)} for metered steps and {usd_estimate(combined)} combined at list rates")
-        note += (f", against {usd_estimate(seven_day)} per day for metered steps over the previous 7 days "
-                 f"({step_ratio:.2f}×).") if step_ratio is not None else "."
-    result = {
+        note = (f"At {parse_utc(ts):%H:%M}Z ({fraction:.1%} of day), exact metered steps project to "
+                f"{usd(exact_projected)} vs {usd(week_exact_daily)}/day 7d baseline")
+        if exact_ratio is not None:
+            note += f" ({exact_ratio:.2f}×, matches budget-alerts)"
+        note += (f" · All non-Kiro metered steps incl. gateway proxies {usd(non_kiro_projected)} "
+                 f"vs {usd(non_kiro_daily)}/day")
+        if non_kiro_ratio is not None:
+            note += f" ({non_kiro_ratio:.2f}×)"
+        note += f" · Combined non-Kiro list-equivalent {usd(combined_projected)}."
+    return {
         "elapsed_day_fraction": fraction,
-        "fact_step_projected_eod_usd_est": steps["usd_est"],
-        "combined_list_projected_eod_usd_est": combined["usd_est"],
+        "baseline_basis": "fact_step_exact_non_kiro",
+        "fact_step_projected_eod_usd_est": exact_projected,
+        "fact_step_exact_prev_7d_daily_usd": week_exact_daily,
+        "fact_step_projected_vs_7d_ratio": exact_ratio,
+        "fact_step_non_kiro_projected_eod_usd_est": non_kiro_projected,
+        "fact_step_non_kiro_prev_7d_daily_usd": non_kiro_daily,
+        "fact_step_non_kiro_vs_7d_ratio": non_kiro_ratio,
+        "combined_list_projected_eod_usd_est": combined_projected,
+        "combined_projected_vs_7d_ratio": divide(combined_projected, combined_daily),
         "projected_eod_tokens": divide(token_sum(today_all), fraction),
-        "fact_step_projected_vs_7d_ratio": step_ratio,
-        "combined_projected_vs_7d_ratio": combined_ratio,
+        "kiro_range": {
+            "today_tokens": token_sum(today_kiro),
+            "today_usd_midpoint": kiro_today["usd_est"],
+            "today_usd_range": kiro_today.get("usd_range"),
+            "prev_7d_daily_tokens": token_sum(week_kiro) / 7,
+            "prev_7d_daily_usd_midpoint": kiro_daily["usd_est"],
+            "prev_7d_daily_usd_range": kiro_daily.get("usd_range"),
+            "excluded_from_ratio": True,
+            "note": ("Kiro/Magpie cache_unknown range (status-only); excluded from headline ratio "
+                     "so today and prior 7d compare the same sources."),
+        },
         "note": note,
     }
-    if "usd_range" in steps:
-        result["fact_step_projected_eod_usd_range"] = steps["usd_range"]
-        result["combined_list_projected_eod_usd_range"] = combined["usd_range"]
-    return result
 
 
 def antigravity_views(today, fraction, monthly, mtd_tokens, anti, previous_anti, steps, combined):
@@ -568,7 +601,19 @@ def render_markdown(report):
     print(f"Today so far · {usd_estimate(headline['today_cash_burn'])} cash-burn estimate "
           f"(metered steps + Antigravity plan allocation) · "
           f"{usd_estimate(headline['today_combined_list_equivalent'])} total list-equivalent")
-    print(report["eod_projection"]["note"])
+    projection = report["eod_projection"]
+    print(projection["note"])
+    kiro = projection["kiro_range"]
+    periods = []
+    for prefix, unit in (("today", ""), ("prev_7d_daily", "/day")):
+        midpoint = kiro[f"{prefix}_usd_midpoint"]
+        bounds = kiro[f"{prefix}_usd_range"]
+        if midpoint is None or midpoint == 0 or bounds is None:
+            periods.append(usd(midpoint) + (unit if midpoint is not None else ""))
+        else:
+            low, high = bounds
+            periods.append(f"{usd(low)}–{usd(high)}{unit} ({usd(midpoint)}{unit} midpoint)")
+    print(f"Kiro cache_unknown (excluded from ratio): today {periods[0]} · prev 7d {periods[1]}.")
 
     listed, plan = views["list_equivalent"], views["plan_amortized"]
     print("\n### Antigravity\n")
