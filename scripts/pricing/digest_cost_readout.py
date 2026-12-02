@@ -2,69 +2,131 @@
 """Read a compact, privacy-safe ASI token and cost digest."""
 
 import argparse
+from calendar import monthrange
 from collections import defaultdict
 from datetime import date, datetime, timedelta, timezone
+from glob import iglob
 import json
+import math
+import os
+from pathlib import Path
+import re
+import stat
 import subprocess
 
 
-SQL = r"""
-WITH period_steps AS (
- SELECT f.date_key, f.repo_key, s.harness_key, f.model_key, f.cache_unknown,
-        f.usd_est IS NOT NULL is_priced,
-        f.model_key = 'claude-haiku-5-5' AND f.prompt_size_tokens > 100000
-          AND NOT f.cache_unknown AND f.usd_est IS NULL AS haiku_long_context,
-        f.input_tokens, f.output_tokens, f.cache_read_tokens,
-        f.cache_write_5m_tokens + f.cache_write_1h_tokens AS cache_write_tokens,
-        f.usd_est
- FROM fact_step f JOIN dim_session s USING (session_uid)
- WHERE f.usage_owner = 'exclusive' AND s.harness_key IN ('claude', 'codex')
-   AND f.date_key BETWEEN CAST(? AS INTEGER) AND CAST(? AS INTEGER)
-), step_groups AS (
- SELECT date_key, repo_key, harness_key, model_key, cache_unknown, is_priced, haiku_long_context,
-        sum(input_tokens) input_tokens, sum(output_tokens) output_tokens,
-        sum(cache_read_tokens) cache_read_tokens, sum(cache_write_tokens) cache_write_tokens,
-        sum(input_tokens + output_tokens + cache_read_tokens + cache_write_tokens) total_tokens,
-        sum(usd_est) usd_est
- FROM period_steps GROUP BY ALL
-), anti_turns AS (
+# USD per million tokens, in input, cache read, 5m write, 1h write, output order.
+# OpenAI uses 30m/12h write rates. ASI's 5m/1h counters describe Anthropic TTLs.
+MODELS_DEV_COMMIT = "a12a641a9ac6d05316962d69b8e034e93af7e650"
+MODELS_DEV_DATE = "2026-12-01"
+
+# Catalog snapshot for step proxies and ranges, and dated Gemini turn rates.
+RATE_SOURCES = {
+    "claude-haiku-5-5": (MODELS_DEV_DATE, MODELS_DEV_COMMIT, (0.10, 0.01, 0.125, 0.20, 0.50)),
+    "claude-haiku-5-5>100000": (MODELS_DEV_DATE, MODELS_DEV_COMMIT, (0.50, 0.05, 0.625, 1, 2.50)),
+    "claude-opus-5-5": (MODELS_DEV_DATE, MODELS_DEV_COMMIT, (4, 0.20, 5, 8, 20)),
+    "claude-sonnet-5-5": (MODELS_DEV_DATE, MODELS_DEV_COMMIT, (2, 0.10, 2.50, 4, 10)),
+    "gpt-5.6-terra": (MODELS_DEV_DATE, MODELS_DEV_COMMIT, (2, 0.20, 0, 0, 12)),
+    "gpt-6-luna": (MODELS_DEV_DATE, MODELS_DEV_COMMIT, (0.10, 0.01, 0, 0, 0.50)),
+    "gpt-6.1-sol": (MODELS_DEV_DATE, MODELS_DEV_COMMIT, (2, 0.10, 0, 0, 10)),
+    "gpt-6.1-terra": (MODELS_DEV_DATE, MODELS_DEV_COMMIT, (1, 0.05, 0, 0, 5)),
+    "gpt-6.2-sol": (MODELS_DEV_DATE, MODELS_DEV_COMMIT, (2, 0.10, 0, 0, 10)),
+    "gpt-6.2-astra": (MODELS_DEV_DATE, MODELS_DEV_COMMIT, (8, 0.40, 0, 0, 40)),
+    "gemini-4-neon": ("2026-11-18", "af07617a53ad7356cb355ce5a4fcc7e30efffb92", (3, 0.15, 0, 0, 15)),
+    "gemini-4-hydrogen": ("2026-11-12", "736acb896c605c1fbafb31f17d40c9dae8c93ebf", (1.50, 0.075, 0, 0, 7.50)),
+    "gemini-4-argon-promo": ("2026-10-13", "0da444719383739ca9d06adbcd429b508eac80d3", (2, 0.10, 0, 0, 10)),
+    "gemini-4-argon": ("2026-12-01", "413bf5f0046388c007ec969f0a3e2c623153e5ce", (4, 0.20, 0, 0, 20)),
+}
+MILLION = 1_000_000
+DEFAULT_PLAN_USD = 250.0
+
+# Keep the report and the month-to-date denominator on the same token definition.
+ANTI_TURNS = r"""
  SELECT CAST(strftime(t.started_at, '%Y%m%d') AS INTEGER) AS date_key,
+        t.started_at,
         s.repo_key, coalesce(t.executed_model, t.selected_model, 'unknown') AS model_key,
+        t.executed_model IS NOT NULL AS has_executed_model, t.usd_est IS NOT NULL AS is_priced,
         greatest(0, coalesce(t.input_tokens, 0) - coalesce(t.cached_input_tokens, 0)
                     - coalesce(t.cache_creation_tokens, 0)) AS input_tokens,
         coalesce(t.output_tokens, 0) AS output_tokens,
         coalesce(t.cached_input_tokens, 0) AS cache_read_tokens,
-        coalesce(t.cache_creation_tokens, 0) AS cache_write_tokens
+        coalesce(t.cache_creation_tokens, 0) AS cache_write_tokens,
+        t.usd_est
  FROM fact_turn t JOIN dim_session s USING (session_uid)
  WHERE s.harness_key = 'antigravity' AND t.run_id IS NOT NULL
    AND t.started_at >= CAST(? AS TIMESTAMPTZ) AND t.started_at < CAST(? AS TIMESTAMPTZ)
-), anti_groups AS (
- SELECT date_key, repo_key, model_key,
-        sum(input_tokens) input_tokens, sum(output_tokens) output_tokens,
-        sum(cache_read_tokens) cache_read_tokens, sum(cache_write_tokens) cache_write_tokens,
-        sum(input_tokens + output_tokens + cache_read_tokens + cache_write_tokens) total_tokens
+"""
+
+SQL = rf"""
+WITH period_steps AS (
+ SELECT f.date_key, f.repo_key, s.harness_key, f.model_key, f.cache_unknown,
+        f.usd_est IS NOT NULL AS is_priced,
+        CASE
+          WHEN f.prompt_size_tokens > 272000 THEN 272000
+          WHEN f.prompt_size_tokens > 100000 THEN 100000
+          ELSE 0
+        END AS context_threshold,
+        f.input_tokens, f.output_tokens, f.cache_read_tokens,
+        f.cache_write_5m_tokens, f.cache_write_1h_tokens, f.usd_est
+ FROM fact_step f JOIN dim_session s USING (session_uid)
+ WHERE f.usage_owner = 'exclusive' AND s.harness_key IN ('claude', 'codex')
+   AND f.date_key BETWEEN CAST(? AS INTEGER) AND CAST(? AS INTEGER)
+), step_groups AS (
+ SELECT date_key, repo_key, harness_key, model_key, cache_unknown, is_priced, context_threshold,
+        sum(input_tokens) AS input_tokens, sum(output_tokens) AS output_tokens,
+        sum(cache_read_tokens) AS cache_read_tokens,
+        sum(cache_write_5m_tokens) AS cache_write_5m_tokens,
+        sum(cache_write_1h_tokens) AS cache_write_1h_tokens,
+        sum(cache_write_5m_tokens + cache_write_1h_tokens) AS cache_write_tokens,
+        sum(input_tokens + output_tokens + cache_read_tokens + cache_write_5m_tokens
+            + cache_write_1h_tokens) AS total_tokens,
+        sum(usd_est) AS usd_est
+ FROM period_steps GROUP BY ALL
+), anti_turns AS ({ANTI_TURNS}), anti_groups AS (
+ SELECT date_key, repo_key, model_key, has_executed_model, is_priced,
+        sum(input_tokens) AS input_tokens, sum(output_tokens) AS output_tokens,
+        sum(cache_read_tokens) AS cache_read_tokens, sum(cache_write_tokens) AS cache_write_tokens,
+        sum(input_tokens + output_tokens + cache_read_tokens + cache_write_tokens) AS total_tokens,
+        sum(usd_est) AS usd_est
  FROM anti_turns GROUP BY ALL
+), anti_window AS ({ANTI_TURNS}), anti_usage AS (
+ SELECT started_at, date_key, input_tokens + output_tokens + cache_read_tokens + cache_write_tokens AS tokens
+ FROM anti_window WHERE started_at <= CAST(? AS TIMESTAMPTZ)
+), anti_totals AS (
+ SELECT coalesce(sum(tokens) FILTER (WHERE date_key >= CAST(? AS INTEGER)), 0) AS mtd_tokens,
+        coalesce(sum(tokens) FILTER (WHERE started_at > CAST(? AS TIMESTAMPTZ)), 0) AS burn_5h,
+        coalesce(sum(tokens) FILTER (WHERE started_at > CAST(? AS TIMESTAMPTZ)), 0) AS burn_7d
+ FROM anti_usage
 )
 SELECT 'step' kind, CAST(to_json(g) AS VARCHAR) payload FROM step_groups g
 UNION ALL
 SELECT 'antigravity' kind, CAST(to_json(a) AS VARCHAR) payload FROM anti_groups a
+UNION ALL
+SELECT 'antigravity_totals' kind, CAST(to_json(a) AS VARCHAR) payload FROM anti_totals a
 """
 
 META_SQL = r"""
 WITH today_steps AS (
- SELECT f.repo_key, f.input_tokens + f.output_tokens + f.cache_read_tokens
+ SELECT f.repo_key, f.ts, s.harness_key, f.input_tokens + f.output_tokens + f.cache_read_tokens
         + f.cache_write_5m_tokens + f.cache_write_1h_tokens AS tokens
- FROM fact_step f
+ FROM fact_step f LEFT JOIN dim_session s USING (session_uid)
  WHERE f.usage_owner = 'exclusive' AND f.date_key = CAST(? AS INTEGER)
+), anti_times AS (
+ SELECT max(t.started_at) AS latest,
+        max(t.started_at) FILTER (WHERE t.started_at < CAST(? AS TIMESTAMPTZ)) AS latest_in_report
+ FROM fact_turn t JOIN dim_session s USING (session_uid)
+ WHERE s.harness_key = 'antigravity' AND t.run_id IS NOT NULL
 )
 SELECT CAST((SELECT max(ts) FROM fact_step WHERE usage_owner = 'exclusive') AS VARCHAR)
          AS fact_step_max_ts_utc,
-       CAST((SELECT max(t.started_at) FROM fact_turn t JOIN dim_session s USING (session_uid)
-             WHERE s.harness_key = 'antigravity' AND t.run_id IS NOT NULL) AS VARCHAR)
+       CAST((SELECT latest FROM anti_times) AS VARCHAR)
          AS antigravity_max_ts_utc,
        -- Share of today's exclusive step tokens whose repo is known.
        100.0 * coalesce(sum(CASE WHEN repo_key <> 'unknown' THEN tokens ELSE 0 END), 0)
-         / greatest(1, coalesce(sum(tokens), 0)) AS dim_repo_known_pct
+         / greatest(1, coalesce(sum(tokens), 0)) AS dim_repo_known_pct,
+       CAST(max(CASE WHEN harness_key IN ('claude', 'codex') THEN ts END) AS VARCHAR)
+         AS target_date_fact_step_max_ts_utc,
+       CAST((SELECT latest_in_report FROM anti_times) AS VARCHAR) AS antigravity_latest_in_report
 FROM today_steps
 """
 
@@ -99,141 +161,445 @@ def lane(repo_key):
     return "unknown"
 
 
+def resolve_model(model):
+    for prefix in ("onsager/codex/", "onsager/auto/", "group/auto-", "codex/"):
+        if model.startswith(prefix):
+            return model.removeprefix(prefix)
+    return model
+
+
+def rates_for(model, day_key, context_threshold=0):
+    if model == "gemini-4-argon" and day_key <= 20261130:
+        model = "gemini-4-argon-promo"
+    if model == "claude-haiku-5-5" and context_threshold >= 100000:
+        model = "claude-haiku-5-5>100000"
+    source = RATE_SOURCES.get(model)
+    if source is None:
+        return None
+    _, _, rates = source
+    if model.startswith("gpt-") and context_threshold >= 272000:
+        rate_in, rate_read, rate_5m, rate_1h, rate_out = rates
+        return 2 * rate_in, 2 * rate_read, rate_5m, rate_1h, 1.5 * rate_out
+    return rates
+
+
+def apply_price(row):
+    anti = row["kind"] == "antigravity"
+    model = resolve_model(row["model_key"])
+    estimate = row["usd_est"]
+    if estimate is not None:
+        row["method"] = f"proxy:{model}" if anti and not row["has_executed_model"] else "exact"
+        return
+
+    cache_unknown = row.get("cache_unknown", False)
+    rates = rates_for(model, row["date_key"], 0 if cache_unknown else row.get("context_threshold", 0))
+    if rates is None or not row["total_tokens"]:
+        row["method"] = "unpriced"
+        return
+    rate_in, rate_read, rate_5m, rate_1h, rate_out = rates
+    inputs, output = row["input_tokens"], row["output_tokens"] * rate_out
+    if cache_unknown:
+        low, high = ((inputs * rate + output) / MILLION for rate in (rate_read, rate_in))
+        row.update(method="range", usd_est=(low + high) / 2, usd_range=[low, high])
+    else:
+        # Gemini input is already net of cached input and cache creation in ANTI_TURNS.
+        estimate = (inputs * rate_in + row["cache_read_tokens"] * rate_read + output
+                    + row.get("cache_write_5m_tokens", 0) * rate_5m
+                    + row.get("cache_write_1h_tokens", 0) * rate_1h) / MILLION
+        row.update(method=f"proxy:{model}", usd_est=estimate)
+
+
+def token_sum(items):
+    return sum(row["total_tokens"] for row in items)
+
+
+def divide(value, divisor):
+    return value / divisor if value is not None and divisor else None
+
+
+def cost_fields(items, divisor=1):
+    priced = [row for row in items if row["usd_est"] is not None]
+    total = sum(row["usd_est"] for row in priced) if priced else None
+    result = {"usd_est": divide(total, divisor)}
+    if any("usd_range" in row for row in priced):
+        result["usd_range"] = [
+            sum(row.get("usd_range", (row["usd_est"],) * 2)[edge] for row in priced) / divisor
+            for edge in (0, 1)
+        ]
+    return result
+
+
+def method_breakdown(items, divisor=1):
+    groups = defaultdict(list)
+    for row in items:
+        if row["total_tokens"] or row["usd_est"]:
+            groups[row["method"]].append(row)
+    return {
+        method: {"tokens": token_sum(rows) / divisor if divisor != 1 else token_sum(rows),
+                 **cost_fields(rows, divisor)}
+        for method, rows in sorted(groups.items())
+    }
+
+
+CAUSES = ("unmatched_gateway_id", "alias", "cache_unknown", "missing_rate",
+          "haiku_long_context", "antigravity_unpriced")
+
+
 def cause(row):
     if row["kind"] == "antigravity":
         return "antigravity_unpriced"
     model = row["model_key"]
-    harness = row["harness_key"]
-    if row.get("cache_unknown"):
+    if row["cache_unknown"]:
         return "cache_unknown"
-    if row.get("haiku_long_context"):
+    if resolve_model(model) == "claude-haiku-5-5" and row["context_threshold"] >= 100000:
         return "haiku_long_context"
-    if model.startswith("group/auto-") or model.startswith("onsager/auto/"):
+    if model.startswith(("group/auto-", "onsager/auto/")):
         return "alias"
-    if model.startswith("onsager/") or (harness == "claude" and model.startswith("gpt-")):
+    if model.startswith("onsager/") or (row["harness_key"] == "claude" and model.startswith("gpt-")):
         return "unmatched_gateway_id"
     return "missing_rate"
 
 
-def cost_readout(groups, meta_row, today, *, snapshot, generated=None):
+def unpriced_causes(items):
+    counts = defaultdict(int)
+    for row in items:
+        if row["method"] == "unpriced" and row["total_tokens"]:
+            counts[cause(row)] += row["total_tokens"]
+    return dict(counts)
+
+
+def pricing_coverage(items):
+    total = token_sum(items)
+    breakdown = method_breakdown(items)
+    counts = dict.fromkeys(("exact", "proxy", "range", "unpriced"), 0)
+    for method, group in breakdown.items():
+        counts[method.split(":", 1)[0]] += group["tokens"]
+
+    result = {"total_tokens": total, "by_method": breakdown,
+              "unpriced_by_cause": {**dict.fromkeys(CAUSES, 0), **unpriced_causes(items)}}
+    counts["priced"] = total - counts["unpriced"]
+    for method, tokens in counts.items():
+        result[f"{method}_tokens"] = tokens
+        result[f"{method}_pct"] = 100 * tokens / total if total else 0.0
+    return result
+
+
+def parse_utc(ts):
+    return datetime.fromisoformat(ts.replace("Z", "+00:00")).astimezone(timezone.utc) if ts else None
+
+
+def utc_string(ts):
+    return ts.isoformat().replace("+00:00", "Z") if ts is not None else None
+
+
+def midnight(day):
+    return datetime(day.year, day.month, day.day, tzinfo=timezone.utc)
+
+
+def elapsed_fraction(ts, day):
+    observed = parse_utc(ts)
+    if observed is None or observed.date() != day:
+        return None
+    seconds = (observed - midnight(day)).total_seconds()
+    return min(1.0, seconds / 86400) if seconds >= 600 else None
+
+
+def usd(value):
+    return f"${value:,.2f}" if value is not None else "unavailable"
+
+
+def usd_estimate(fields):
+    amount = usd(fields["usd_est"])
+    if "usd_range" in fields:
+        low, high = fields["usd_range"]
+        return f"{amount} midpoint [{usd(low)}, {usd(high)}]"
+    return amount
+
+
+def project_eod(ts, fraction, today_steps, today_all, week_steps, week_all):
+    steps = cost_fields(today_steps, fraction) if fraction else {"usd_est": None}
+    combined = cost_fields(today_all, fraction) if fraction else {"usd_est": None}
+    seven_day = cost_fields(week_steps, 7)
+    step_ratio = divide(steps["usd_est"], seven_day["usd_est"])
+    combined_ratio = divide(combined["usd_est"], cost_fields(week_all, 7)["usd_est"])
+    note = "End-of-day projection needs a step at or after 00:10 UTC on the target date."
+    if fraction is not None:
+        note = (f"At {parse_utc(ts):%H:%M}Z ({fraction:.1%} of day), the linear estimate is "
+                f"{usd_estimate(steps)} for metered steps and {usd_estimate(combined)} combined at list rates")
+        note += (f", against {usd_estimate(seven_day)} per day for metered steps over the previous 7 days "
+                 f"({step_ratio:.2f}×).") if step_ratio is not None else "."
+    result = {
+        "elapsed_day_fraction": fraction,
+        "fact_step_projected_eod_usd_est": steps["usd_est"],
+        "combined_list_projected_eod_usd_est": combined["usd_est"],
+        "projected_eod_tokens": divide(token_sum(today_all), fraction),
+        "fact_step_projected_vs_7d_ratio": step_ratio,
+        "combined_projected_vs_7d_ratio": combined_ratio,
+        "note": note,
+    }
+    if "usd_range" in steps:
+        result["fact_step_projected_eod_usd_range"] = steps["usd_range"]
+        result["combined_list_projected_eod_usd_range"] = combined["usd_range"]
+    return result
+
+
+def antigravity_views(today, fraction, monthly, mtd_tokens, anti, previous_anti, steps, combined):
+    days = monthrange(today.year, today.month)[1]
+    daily = monthly / days
+    accrued = daily * fraction if fraction is not None else None
+    mtd_cost = daily * (today.day - 1 + fraction) if fraction is not None else None
+    headline = {"usd_est": (steps["usd_est"] or 0.0) + accrued if accrued is not None else None}
+    if "usd_range" in steps and accrued is not None:
+        headline["usd_range"] = [bound + accrued for bound in steps["usd_range"]]
+    return {
+        "list_equivalent": {
+            "today": {**cost_fields(anti), "by_method": method_breakdown(anti)},
+            "prev_7d_daily_avg": {**cost_fields(previous_anti, 7),
+                                  "by_method": method_breakdown(previous_anti, 7)},
+            "cause": "Gemini API rates value the tokens consumed. The plan allocation is shown separately.",
+        },
+        "plan_amortized": {
+            "plan_name": "Google AI Ultra", "monthly_plan_usd": monthly, "basis": "owner-stated, approx",
+            "method": "plan-amortized", "daily_prorated_usd": daily, "today_prorated_usd": accrued,
+            "usd_per_1m_tokens_mtd": divide(mtd_cost, mtd_tokens / MILLION),
+            "mtd_tokens": mtd_tokens,
+            "cause": f"The {usd(monthly)}/mo Google AI Ultra plan absorbs the Antigravity list-equivalent usage.",
+        },
+        "digest_headline_view": {
+            "method": "fact-step-list-plus-antigravity-plan",
+            "cause": "Cash-burn estimate uses metered step list estimates plus today's Antigravity plan allocation.",
+            "today_cash_burn": headline, "today_fact_step": steps,
+            "today_combined_list_equivalent": combined,
+        },
+    }
+
+
+AG_LOG_GLOB = (str(Path.home() / ".t3/userdata/providers/antigravity")
+               + "/*/antigravity-acp/log/acp-server-*.log")
+AG_LOG_NAME = re.compile(r"acp-server-(\d{8})_.*\.log")
+AG_LIMIT_LINE = re.compile(
+    rb"^E(\d{4} \d{2}:\d{2}:\d{2}).*errorreport\.go:282\] agent executor error:"
+    rb".*ResourceExhausted, HTTP 429.*Resets in "
+    rb"(?=\d)(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?\b", re.MULTILINE
+)
+MAX_LOG_BYTES = 5_000_000
+WEEKLY_THRESHOLD = timedelta(hours=5)
+
+
+def quota_events(today, generated, log_glob):
+    last_hit = last_reset = weekly_reset = None
+    cap_kind = "none"
+    hits = 0
+    local_tz = datetime.now().astimezone().tzinfo
+    recent_start = today - timedelta(days=1)
+    window_start = today - timedelta(days=7)
+    window_end = today + timedelta(days=1)
+    for name in iglob(log_glob or AG_LOG_GLOB):
+        path = Path(name)
+        match = AG_LOG_NAME.fullmatch(path.name)
+        if not match:
+            continue
+        try:
+            file_date = date.fromisoformat(match[1])
+            if not window_start <= file_date <= window_end:
+                continue
+            info = path.lstat()
+            if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_LOG_BYTES:
+                continue
+            with path.open("rb") as log:
+                content = log.read(MAX_LOG_BYTES + 1)
+        except (OSError, ValueError):
+            continue
+        if len(content) > MAX_LOG_BYTES:
+            continue
+
+        seen = set()
+        for match in AG_LIMIT_LINE.finditer(content):
+            # A file spanning local midnight may contain entries from the next year.
+            stamp = match[1].decode("ascii")
+            month = int(stamp[:2])
+            year = file_date.year + (file_date.month == 12 and month == 1) - (file_date.month == 1 and month == 12)
+            try:
+                event = datetime.strptime(f"{year:04d}{stamp}", "%Y%m%d %H:%M:%S")
+                event = event.replace(tzinfo=local_tz).astimezone(timezone.utc)
+                hours, minutes, seconds = (int(part or 0) for part in match.groups()[1:])
+                duration = timedelta(hours=hours, minutes=minutes, seconds=seconds)
+                reset = event + duration
+            except (OverflowError, ValueError):
+                continue
+            if event in seen or event > generated:
+                continue
+            seen.add(event)
+            weekly = duration > WEEKLY_THRESHOLD
+            if weekly and reset > generated and (weekly_reset is None or reset < weekly_reset):
+                weekly_reset = reset
+            if file_date >= recent_start and event.date() == today:
+                hits += 1
+                if last_hit is None or event > last_hit:
+                    last_hit, last_reset = event, reset
+                    cap_kind = "weekly" if weekly else "5h_rolling"
+    return {
+        "ag_limit_hits_24h": hits,
+        "ag_last_limit_hit_utc": utc_string(last_hit),
+        "ag_reported_reset_at_utc": utc_string(last_reset),
+        "ag_cap_kind": cap_kind,
+        "next_known_weekly_reset_utc": utc_string(weekly_reset),
+        "ag_quota_pct": "n/a, owner surface (Antigravity Settings -> Models & Usage; "
+                        "one.google.com/u/0/ai-credits-activity)",
+    }
+
+
+def cost_readout(groups, meta_row, today, *, snapshot, generated=None,
+                 monthly_plan_usd=DEFAULT_PLAN_USD, ag_log_glob=None):
     generated = generated or datetime.now(timezone.utc)
     start = today - timedelta(days=7)
     end = today - timedelta(days=1)
     today_key, start_key, end_key = date_key(today), date_key(start), date_key(end)
-    rows = []
-    for item in groups:
-        row = json.loads(item[1])
-        row["kind"] = item[0]
-        if row["kind"] == "antigravity":
-            row.update(harness_key="antigravity", is_priced=False, usd_est=None)
-        rows.append(row)
-    today_steps = [r for r in rows if r.get("kind") == "step" and r["date_key"] == today_key]
-    week_steps = [r for r in rows if r.get("kind") == "step" and start_key <= r["date_key"] <= end_key]
-    today_anti = [r for r in rows if r.get("kind") == "antigravity" and r["date_key"] == today_key]
-    week_anti = [r for r in rows if r.get("kind") == "antigravity" and start_key <= r["date_key"] <= end_key]
+    today_steps, week_steps, today_anti, week_anti = [], [], [], []
+    anti_totals = {"mtd_tokens": 0, "burn_5h": 0, "burn_7d": 0}
+    for kind, payload in groups:
+        row = json.loads(payload)
+        if kind == "antigravity_totals":
+            anti_totals = row
+            continue
+        row["kind"] = kind
+        if kind == "antigravity":
+            row["harness_key"] = "antigravity"
+        # Preserve ordinary model IDs and known route prefixes without publishing local paths.
+        if row["model_key"] != "<synthetic>" and not re.fullmatch(
+                r"[A-Za-z0-9_][A-Za-z0-9_.:-]*", resolve_model(row["model_key"])):
+            row["model_key"] = "unknown"
+        apply_price(row)
+        current, prior = (today_anti, week_anti) if kind == "antigravity" else (today_steps, week_steps)
+        if row["date_key"] == today_key:
+            current.append(row)
+        elif start_key <= row["date_key"] <= end_key:
+            prior.append(row)
 
-    def token_sum(items):
-        return sum(r["total_tokens"] for r in items)
-
-    def cost_sum(items):
-        values = [r["usd_est"] for r in items if r.get("usd_est") is not None]
-        return sum(values) if values else None
-
+    all_today, all_week = today_steps + today_anti, week_steps + week_anti
     lane_today, lane_week = defaultdict(list), defaultdict(list)
     model_today, model_week = defaultdict(list), defaultdict(list)
-    for r in today_steps + today_anti:
-        lane_today[lane(r["repo_key"])].append(r)
-        model_today[(r["harness_key"], r["model_key"], bool(r.get("cache_unknown")))].append(r)
-    for r in week_steps + week_anti:
-        lane_week[lane(r["repo_key"])].append(r)
-        model_week[(r["harness_key"], r["model_key"], bool(r.get("cache_unknown")))].append(r)
+    for items, lanes, models in ((all_today, lane_today, model_today), (all_week, lane_week, model_week)):
+        for row in items:
+            lanes[lane(row["repo_key"])].append(row)
+            models[(row["harness_key"], row["model_key"], bool(row.get("cache_unknown")))].append(row)
 
     def token_fields(items):
         fields = ("input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens")
-        result = {f: sum(r.get(f, 0) or 0 for r in items) for f in fields}
+        result = {field: sum(row[field] for row in items) for field in fields}
         result["total_tokens"] = sum(result.values())
         return result
 
-    by_lane = []
-    for key in sorted(lane_today.keys() | lane_week.keys()):
-        current, prior = lane_today.get(key, []), lane_week.get(key, [])
-        row = {"lane": key, **token_fields(current), "usd_est": cost_sum(current),
-               "prev_7d_daily_avg": {"tokens": token_sum(prior) / 7.0,
-                                     "usd_est": (cost_sum(prior) / 7.0 if cost_sum(prior) is not None else None)}}
-        by_lane.append(row)
-    by_model = []
-    for key in sorted(model_today.keys() | model_week.keys()):
-        harness, model, unknown_cache = key
-        current, prior = model_today.get(key, []), model_week.get(key, [])
-        fields = token_fields(current)
-        priced = sum(r["total_tokens"] for r in current if r.get("is_priced"))
-        by_model.append({"harness": harness, "model": model, "cache_unknown": unknown_cache,
-                         **fields, "priced_tokens": priced,
-                         "usd_est": cost_sum(current),
-                         "prev_7d_daily_avg": {"tokens": token_sum(prior) / 7.0,
-                                               "usd_est": (cost_sum(prior) / 7.0 if cost_sum(prior) is not None else None)}})
+    def estimate_fields(items, prior):
+        return {
+            **token_fields(items), **cost_fields(items), "by_method": method_breakdown(items),
+            "prev_7d_daily_avg": {"tokens": token_sum(prior) / 7, **cost_fields(prior, 7),
+                                  "by_method": method_breakdown(prior, 7)},
+        }
 
-    all_today = today_steps + today_anti
-    causes = dict.fromkeys(("unmatched_gateway_id", "alias", "cache_unknown", "missing_rate",
-                            "haiku_long_context", "antigravity_unpriced"), 0)
-    for r in all_today:
-        if not r.get("is_priced"):
-            causes[cause(r)] += r["total_tokens"]
-    priced_tokens = sum(r["total_tokens"] for r in all_today if r.get("is_priced"))
-    total_tokens = token_sum(all_today)
-    week_priced = sum(r["total_tokens"] for r in week_steps if r.get("is_priced"))
-    week_total = token_sum(week_steps) + token_sum(week_anti)
-    fact_total = token_sum(today_steps)
-    fact_priced = priced_tokens
-    week_fact_total = token_sum(week_steps)
-    week_fact_priced = week_priced
+    by_lane = [
+        {"lane": key, **estimate_fields(lane_today[key], lane_week[key])}
+        for key in sorted(lane_today.keys() | lane_week.keys())
+    ]
+    by_model = [
+        {"harness": key[0], "model": key[1], "cache_unknown": key[2],
+         "priced_tokens": sum(row["total_tokens"] for row in model_today[key] if row["method"] != "unpriced"),
+         **estimate_fields(model_today[key], model_week[key])}
+        for key in sorted(model_today.keys() | model_week.keys())
+    ]
 
     top = []
     aggregate = defaultdict(list)
-    for r in all_today:
-        aggregate[(lane(r["repo_key"]), r["harness_key"], r["model_key"])].append(r)
+    for row in all_today:
+        aggregate[(lane(row["repo_key"]), row["harness_key"], row["model_key"])].append(row)
     for (ln, harness, model), items in aggregate.items():
-        amount = cost_sum(items)
-        unpriced_by_cause = defaultdict(int)
-        for r in items:
-            if not r.get("is_priced"):
-                unpriced_by_cause[cause(r)] += r["total_tokens"]
-        unpriced_tokens = sum(unpriced_by_cause.values())
+        estimates = cost_fields(items)
+        unpriced = unpriced_causes(items)
         tokens = token_sum(items)
-        if amount is None:
-            driver_cause = max(unpriced_by_cause, key=unpriced_by_cause.get)
+        if estimates["usd_est"] is None:
+            driver_cause = max(unpriced, key=unpriced.get, default="missing_rate")
         else:
-            driver_cause = "partially_priced" if unpriced_tokens else "priced"
-        top.append({"label": f"{harness} / {model}",
-                    "lane": ln, "harness": harness, "model": model,
-                    "tokens": tokens, "usd_est": amount,
-                    "priced_tokens": tokens - unpriced_tokens,
-                    "unpriced_by_cause": dict(unpriced_by_cause),
-                    "cause": driver_cause})
-    top.sort(key=lambda r: (r["usd_est"] is not None, r["usd_est"] or 0, r["tokens"]), reverse=True)
+            driver_cause = "partially_priced" if unpriced else "priced"
+        top.append({"label": f"{harness} / {model}", "lane": ln, "harness": harness, "model": model,
+                    "tokens": tokens, **estimates, "by_method": method_breakdown(items),
+                    "priced_tokens": tokens - sum(unpriced.values()),
+                    "unpriced_by_cause": unpriced, "cause": driver_cause})
+    top.sort(key=lambda row: (row["usd_est"] is not None, row["usd_est"] or 0, row["tokens"]), reverse=True)
 
-    fact_ts, anti_ts, repo_known_pct = meta_row
-
-    def lag(ts):
-        if not ts:
-            return None
-        parsed = datetime.fromisoformat(ts.replace("Z", "+00:00"))
-        return max(0.0, (generated - parsed).total_seconds() / 60.0)
+    fact_ts, anti_ts, repo_known_pct, today_fact_ts, _ = meta_row
+    fact_observed = parse_utc(fact_ts)
+    lag = max(0.0, (generated - fact_observed).total_seconds() / 60) if fact_observed else None
+    fraction = elapsed_fraction(today_fact_ts, today) if today_steps else None
+    prior_coverage = pricing_coverage(all_week)
     return {
-        "schema": "semon-digest-cost/v1", "generated_at_utc": generated.isoformat().replace("+00:00", "Z"),
+        "schema": "semon-digest-cost/v1", "generated_at_utc": utc_string(generated),
         "date_utc": today.isoformat(), "prev_7d_start_utc": start.isoformat(), "prev_7d_end_utc": end.isoformat(),
         "freshness": {"snapshot": snapshot, "fact_step_max_ts_utc": fact_ts,
-                      "fact_step_lag_minutes": lag(fact_ts), "antigravity_max_ts_utc": anti_ts,
-                      "dim_repo_known_pct": repo_known_pct},
+                      "fact_step_lag_minutes": lag, "antigravity_max_ts_utc": anti_ts,
+                      "dim_repo_known_pct": repo_known_pct,
+                      "target_date_fact_step_max_ts_utc": today_fact_ts},
         "by_lane": by_lane, "by_harness_model": by_model,
-        "pricing_coverage": {"priced_pct": 100 * priced_tokens / total_tokens if total_tokens else 0.0,
-                             "priced_tokens": priced_tokens, "total_tokens": total_tokens,
-                             "fact_step_priced_pct": 100 * fact_priced / fact_total if fact_total else 0.0,
-                             "unpriced_by_cause": causes,
-                             "prev_7d_priced_pct": 100 * week_priced / week_total if week_total else 0.0,
-                             "prev_7d_fact_step_priced_pct": 100 * week_fact_priced / week_fact_total if week_fact_total else 0.0},
+        "pricing_coverage": {**pricing_coverage(all_today),
+                             "fact_step_priced_pct": pricing_coverage(today_steps)["priced_pct"],
+                             "prev_7d_priced_pct": prior_coverage["priced_pct"],
+                             "prev_7d_fact_step_priced_pct": pricing_coverage(week_steps)["priced_pct"],
+                             "prev_7d": prior_coverage},
         "top_drivers_today": top[:3],
+        "antigravity_views": antigravity_views(today, fraction, monthly_plan_usd, anti_totals["mtd_tokens"],
+                                             today_anti, week_anti, cost_fields(today_steps), cost_fields(all_today)),
+        "eod_projection": project_eod(today_fact_ts, fraction, today_steps, all_today, week_steps, all_week),
+        "antigravity_quota": {**quota_events(today, generated, ag_log_glob),
+                              "burn_proxy_5h_tokens": anti_totals["burn_5h"],
+                              "burn_proxy_7d_tokens": anti_totals["burn_7d"]},
     }
+
+
+def render_markdown(report):
+    coverage = report["pricing_coverage"]
+    print(f"Semon cost digest {report['date_utc']} (snapshot {report['freshness']['snapshot']})")
+    for label, period in (("Today", coverage), ("Previous 7 days", coverage["prev_7d"])):
+        print(f"{label} · {period['total_tokens']:,} tokens · {period['priced_pct']:.2f}% priced "
+              f"({period['exact_pct']:.2f}% exact, {period['proxy_pct']:.2f}% proxy, "
+              f"{period['range_pct']:.2f}% range)")
+    views = report["antigravity_views"]
+    headline = views["digest_headline_view"]
+    print(f"Today so far · {usd_estimate(headline['today_cash_burn'])} cash-burn estimate "
+          f"(metered steps + Antigravity plan allocation) · "
+          f"{usd_estimate(headline['today_combined_list_equivalent'])} total list-equivalent")
+    print(report["eod_projection"]["note"])
+
+    listed, plan = views["list_equivalent"], views["plan_amortized"]
+    print("\n### Antigravity\n")
+    print(f"| Gemini API list-equivalent | {plan['plan_name']} plan-amortized |")
+    print("| --- | --- |")
+    print(f"| Today {usd_estimate(listed['today'])} | Today {usd(plan['today_prorated_usd'])} |")
+    print(f"| Prior 7-day average {usd_estimate(listed['prev_7d_daily_avg'])}/day | "
+          f"{usd(plan['daily_prorated_usd'])}/day ({usd(plan['monthly_plan_usd'])}/mo, {plan['basis']}) |")
+    print(f"| {listed['cause']} | Month-to-date {usd(plan['usd_per_1m_tokens_mtd'])}/1M tokens |")
+    quota = report["antigravity_quota"]
+    print(f"\nQuota hits today {quota['ag_limit_hits_24h']} · latest cap {quota['ag_cap_kind']}")
+    if quota["ag_last_limit_hit_utc"]:
+        print(f"Last hit {quota['ag_last_limit_hit_utc']} · reset {quota['ag_reported_reset_at_utc']}")
+    print(f"Next known weekly reset {quota['next_known_weekly_reset_utc'] or 'unavailable'}")
+    print(f"Token burn proxy · {quota['burn_proxy_5h_tokens']:,} in 5h · {quota['burn_proxy_7d_tokens']:,} in 7d")
+    print(f"Quota percentage {quota['ag_quota_pct']}")
+
+    drivers = []
+    for row in report["top_drivers_today"]:
+        estimate = usd_estimate(row) if row["usd_est"] is not None else "unpriced"
+        if row["cause"] == "partially_priced":
+            estimate += f" ({row['priced_tokens']:,}/{row['tokens']:,} tokens priced)"
+        drivers.append(f"{row['label']} · {estimate}")
+    print("\nTop drivers: " + ("; ".join(drivers) or "none"))
+    average_tokens = sum(row["prev_7d_daily_avg"]["tokens"] for row in report["by_lane"])
+    print(f"Previous 7-day daily average: {average_tokens:,.0f} tokens")
+
+
+def plan_price(value):
+    amount = float(value)
+    if not math.isfinite(amount) or amount < 0:
+        raise argparse.ArgumentTypeError("expected a finite non-negative plan amount")
+    return amount
 
 
 def main():
@@ -242,32 +608,35 @@ def main():
     parser.add_argument("--cache", help="origin-local ASI cache passed to semon query sql")
     parser.add_argument("--date", type=date.fromisoformat, default=datetime.now(timezone.utc).date())
     parser.add_argument("--format", choices=("json", "markdown"), default="json")
+    parser.add_argument("--antigravity-plan-usd", type=plan_price,
+                        default=os.environ.get("SEMON_ANTIGRAVITY_PLAN_USD", DEFAULT_PLAN_USD))
+    parser.add_argument("--ag-log-glob", help="glob for local Antigravity ACP server logs")
     args = parser.parse_args()
     today = args.date
     beginning = today - timedelta(days=7)
-    params = (date_key(beginning), date_key(today), beginning.isoformat() + "T00:00:00Z",
-              (today + timedelta(days=1)).isoformat() + "T00:00:00Z")
+    window_end = midnight(today + timedelta(days=1))
+    month_start = today.replace(day=1)
     try:
+        meta_response = query(args.semon, META_SQL, (date_key(today), utc_string(window_end)), cache=args.cache)
+        meta_row = meta_response["rows"][0]
+        anchor = parse_utc(meta_row[4]) or window_end
+        seven_days_ago = anchor - timedelta(days=7)
+        totals_start = min(midnight(month_start), seven_days_ago)
+        params = (
+            date_key(beginning), date_key(today), utc_string(midnight(beginning)), utc_string(window_end),
+            utc_string(totals_start), utc_string(window_end), utc_string(anchor), date_key(month_start),
+            utc_string(anchor - timedelta(hours=5)), utc_string(seven_days_ago),
+        )
         response = query(args.semon, SQL, params, cache=args.cache)
-        meta_response = query(args.semon, META_SQL, (date_key(today),), cache=args.cache)
-        report = cost_readout(response["rows"], meta_response["rows"][0], today,
-                              snapshot=response.get("snapshot"))
+        report = cost_readout(response["rows"], meta_row, today,
+                              snapshot=response.get("snapshot"), monthly_plan_usd=args.antigravity_plan_usd,
+                              ag_log_glob=args.ag_log_glob)
     except (OSError, ValueError, subprocess.TimeoutExpired) as error:
         parser.exit(1, f"Semon cost digest unavailable: {error}\n")
     if args.format == "json":
         print(json.dumps(report, separators=(",", ":"), allow_nan=False))
     else:
-        coverage = report["pricing_coverage"]
-        print(f"Semon cost digest {report['date_utc']} (snapshot {report['freshness']['snapshot']})")
-        print(f"Tokens: {coverage['total_tokens']:,}; priced {coverage['priced_pct']:.1f}% ({coverage['priced_tokens']:,})")
-        drivers = []
-        for row in report["top_drivers_today"]:
-            estimate = (f"${row['usd_est']:.4f}" if row["usd_est"] is not None else "unpriced")
-            if row["cause"] == "partially_priced":
-                estimate += f" ({row['priced_tokens']:,}/{row['tokens']:,} tokens priced)"
-            drivers.append(f"{row['label']} · {estimate}")
-        print("Top drivers: " + ("; ".join(drivers) or "none"))
-        print(f"Previous 7-day daily average: {sum(r['prev_7d_daily_avg']['tokens'] for r in report['by_lane']):,.0f} tokens")
+        render_markdown(report)
 
 
 if __name__ == "__main__":
