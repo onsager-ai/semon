@@ -163,8 +163,8 @@ pub(crate) fn admit_namespace(
 }
 
 /// One full inventory over a stable SQLite read snapshot. Open a fresh input
-/// for each one-shot or watch drain. An interrupted inventory may resume at
-/// a matching warehouse boundary.
+/// for each one-shot or watch drain. A bounded drain keeps its source ceiling
+/// across invocations, picking up changes behind the cursor in the next sweep.
 pub struct WarehouseAnalyticsInput {
     connection: Connection,
     namespace: String,
@@ -177,6 +177,7 @@ pub struct WarehouseAnalyticsInput {
     machine: MachineFacts,
     historical_prices: Option<Arc<HistoricalPrices>>,
     cache_unknown: CacheUnknown,
+    bounded_drain: bool,
 }
 
 impl WarehouseAnalyticsInput {
@@ -184,6 +185,48 @@ impl WarehouseAnalyticsInput {
     /// producer's namespace, distinct from the local Index storage binding.
     pub fn open(options: &Options, namespace: impl Into<String>) -> rusqlite::Result<Self> {
         let index = events::EventCache::path(&options.cache);
+        Self::open_snapshot(&index, options, namespace)?.ok_or_else(|| {
+            rusqlite::Error::InvalidParameterName("session index is not initialized".to_owned())
+        })
+    }
+
+    pub(crate) fn open_resume(
+        options: &Options,
+        namespace: &str,
+        prices: Option<Arc<HistoricalPrices>>,
+        checkpoint: Option<&str>,
+    ) -> rusqlite::Result<Option<Self>> {
+        let Some(saved) = checkpoint.map(decode_checkpoint).transpose()? else {
+            return Ok(None);
+        };
+        if !matches!(saved.cursor, Cursor::Inventory { .. }) {
+            return Ok(None);
+        }
+        let index = events::EventCache::path(&options.cache);
+        let input = match Self::open_snapshot(&index, options, namespace) {
+            Err(error)
+                if error.sqlite_error_code() == Some(rusqlite::ErrorCode::CannotOpen)
+                    && std::fs::symlink_metadata(&index)
+                        .is_err_and(|error| error.kind() == io::ErrorKind::NotFound) =>
+            {
+                return Ok(None);
+            }
+            result => result?,
+        };
+        let Some(input) = input else {
+            return Ok(None);
+        };
+        let input = input
+            .with_historical_prices(prices)
+            .with_bounded_drain(true);
+        Ok(input.resume_bounds(&saved)?.map(|_| input))
+    }
+
+    fn open_snapshot(
+        index: &std::path::Path,
+        options: &Options,
+        namespace: impl Into<String>,
+    ) -> rusqlite::Result<Option<Self>> {
         let connection = Connection::open_with_flags(
             index,
             OpenFlags::SQLITE_OPEN_READ_ONLY
@@ -193,7 +236,9 @@ impl WarehouseAnalyticsInput {
         let storage_namespace =
             Namespace::new("local").map_err(|_| rusqlite::Error::InvalidQuery)?;
         connection.execute_batch("BEGIN DEFERRED")?;
-        store::require_current_sql(&connection)?;
+        if !store::current_or_fresh_sql(&connection)? {
+            return Ok(None);
+        }
         sqlite::qualify(&connection, &storage_namespace)
             .map_err(|_| rusqlite::Error::InvalidQuery)?;
         let (incarnation, revision, through) = connection.query_row(
@@ -212,7 +257,7 @@ impl WarehouseAnalyticsInput {
             .map_or(MachineFacts::Local, |facts| {
                 MachineFacts::Recorded(Box::new(facts))
             });
-        Ok(Self {
+        Ok(Some(Self {
             connection,
             namespace: namespace.into(),
             storage_namespace,
@@ -224,7 +269,8 @@ impl WarehouseAnalyticsInput {
             machine,
             historical_prices: None,
             cache_unknown: CacheUnknown::open(),
-        })
+            bounded_drain: false,
+        }))
     }
 
     pub(crate) fn with_historical_prices(mut self, prices: Option<Arc<HistoricalPrices>>) -> Self {
@@ -232,7 +278,60 @@ impl WarehouseAnalyticsInput {
         self
     }
 
-    fn inventory(&self, after: i64, limit: i64) -> rusqlite::Result<Vec<Owner>> {
+    pub(crate) fn with_bounded_drain(mut self, bounded: bool) -> Self {
+        self.bounded_drain = bounded;
+        self
+    }
+
+    fn resume_bounds(&self, saved: &Checkpoint) -> rusqlite::Result<Option<(i64, i64, i64)>> {
+        if saved.namespace != self.namespace {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        let Cursor::Inventory {
+            snapshot,
+            through: end,
+            after,
+        } = &saved.cursor
+        else {
+            return Ok(None);
+        };
+        if saved.incarnation != self.incarnation
+            || saved.cache_receipts != self.cache_unknown.fingerprint()
+            || *snapshot > self.revision
+            || (!self.bounded_drain && *snapshot != self.revision)
+        {
+            return Ok(None);
+        }
+        let Some(through) = end
+            .strip_prefix("warehouse-source/")
+            .and_then(|key| key.split('/').next())
+            .and_then(|key| key.parse::<i64>().ok())
+            .filter(|&through| {
+                *end == self.inventory_end(through)
+                    && (self.bounded_drain || through == self.through)
+            })
+        else {
+            return Ok(None);
+        };
+        let start = after
+            .strip_prefix("warehouse-source/")
+            .and_then(|key| key.parse::<i64>().ok())
+            .filter(|&offset| offset > 0 && offset < through)
+            .ok_or(rusqlite::Error::InvalidQuery)?;
+        Ok(Some((*snapshot, through, start)))
+    }
+
+    fn inventory_end(&self, source: i64) -> String {
+        let mut end = format!("warehouse-source/{source:020}");
+        if let Some(prices) = &self.historical_prices {
+            // A change in custody requires revisiting earlier owners.
+            end.push('/');
+            end.push_str(prices.version());
+        }
+        end
+    }
+
+    fn inventory(&self, after: i64, through: i64, limit: i64) -> rusqlite::Result<Vec<Owner>> {
         let mut statement = self.connection.prepare_cached(
             "SELECT d.source,d.harness,d.native_id,d.lineage,d.parent_id,
                     coalesce(json_extract(header.metadata,'$.guardian_review'),0)
@@ -248,7 +347,7 @@ impl WarehouseAnalyticsInput {
         )?;
         statement
             .query_map(
-                params![self.storage_namespace.binding(), after, self.through, limit],
+                params![self.storage_namespace.binding(), after, through, limit],
                 |row| {
                     Ok(Owner {
                         source: row.get(0)?,
@@ -275,50 +374,17 @@ impl AnalyticsInput for WarehouseAnalyticsInput {
         if budget.max_sessions == 0 || budget.max_steps == 0 {
             return Err(rusqlite::Error::InvalidQuery);
         }
-        let saved = checkpoint.map(decode_checkpoint).transpose()?;
-        if saved
-            .as_ref()
-            .is_some_and(|saved| saved.namespace != self.namespace)
-        {
-            return Err(rusqlite::Error::InvalidQuery);
-        }
-        let mut through = format!("warehouse-source/{:020}", self.through);
-        if let Some(prices) = &self.historical_prices {
-            // Otherwise a restarted inventory could skip already visited
-            // owners after a different custody bundle is installed.
-            through.push('/');
-            through.push_str(prices.version());
-        }
-        let start = match saved {
-            Some(Checkpoint {
-                incarnation,
-                cache_receipts,
-                cursor:
-                    Cursor::Inventory {
-                        snapshot,
-                        through: end,
-                        after,
-                    },
-                ..
-            }) if incarnation == self.incarnation
-                && cache_receipts == self.cache_unknown.fingerprint()
-                && snapshot == self.revision
-                && end == through =>
-            {
-                after
-                    .strip_prefix("warehouse-source/")
-                    .and_then(|key| key.parse::<i64>().ok())
-                    .filter(|&offset| offset > 0 && offset < self.through)
-                    .ok_or(rusqlite::Error::InvalidQuery)?
-            }
-            _ => 0,
+        let bounds = match checkpoint {
+            Some(saved) => self.resume_bounds(&decode_checkpoint(saved)?)?,
+            None => None,
         };
+        let (snapshot, through, start) = bounds.unwrap_or((self.revision, self.through, 0));
         let limit =
             i64::try_from(budget.max_sessions).map_err(|_| rusqlite::Error::InvalidQuery)?;
         let mut changes = Vec::new();
         let mut after = start;
         let mut steps = 0usize;
-        for owner in self.inventory(after, limit)? {
+        for owner in self.inventory(after, through, limit)? {
             let uid = owner.uid(&self.namespace);
             match self.read_session(&owner, uid.clone())? {
                 Some(session) => {
@@ -343,27 +409,27 @@ impl AnalyticsInput for WarehouseAnalyticsInput {
                 break;
             }
         }
-        let complete = self.inventory(after, 1)?.is_empty();
+        let complete = self.inventory(after, through, 1)?.is_empty();
         let (cursor, reconciliation) = if complete {
             let mut session_uids = BTreeSet::new();
             let mut next = 0;
             loop {
-                let owners = self.inventory(next, 64)?;
+                // Reconcile against today's full inventory, including owners
+                // added beyond the ceiling while a bounded sweep was paused.
+                let owners = self.inventory(next, self.through, 64)?;
                 let Some(last) = owners.last() else { break };
                 next = last.source;
                 session_uids.extend(owners.iter().map(|owner| owner.uid(&self.namespace)));
             }
             (
-                Cursor::Incremental {
-                    after: self.revision,
-                },
+                Cursor::Incremental { after: snapshot },
                 Reconciliation::ReplaceNamespace { session_uids },
             )
         } else {
             (
                 Cursor::Inventory {
-                    snapshot: self.revision,
-                    through,
+                    snapshot,
+                    through: self.inventory_end(through),
                     after: format!("warehouse-source/{after:020}"),
                 },
                 Reconciliation::Incremental,
