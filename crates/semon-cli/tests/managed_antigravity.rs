@@ -297,6 +297,156 @@ fn native_transcript_adds_scoped_usage_to_a_populated_v6_store() {
 }
 
 #[test]
+fn batch_transcripts_ingest_linked_conversations_and_skip_missing_files() {
+    let home = fixture::Fixture::new();
+    let local = &home.root;
+    let (db, native) = sources(local, "fixture east");
+    drop(native);
+
+    // Give fixture-missing an ACP conversation without a transcript file.
+    fs::copy(
+        local.join("conversations/fixture-next.db"),
+        local.join("conversations/fixture-missing.db"),
+    )
+    .unwrap();
+    Connection::open(local.join("conversations/fixture-missing.db"))
+        .unwrap()
+        .execute(
+            "UPDATE trajectory_meta SET cascade_id = 'fixture-missing'",
+            [],
+        )
+        .unwrap();
+    db.execute_batch(
+        r#"INSERT INTO orchestration_v2_projection_threads VALUES
+            ('cascade-thread', NULL, NULL, '{}'),
+            ('missing-thread', NULL, NULL, '{}');
+         INSERT INTO orchestration_v2_projection_provider_threads VALUES
+            ('cascade-provider', 'cascade-thread', 'antigravity', 'antigravity',
+             '{"nativeThreadRef":{"driver":"antigravity","strength":"strong","nativeId":"fixture-cascade+"}}'),
+            ('missing-provider', 'missing-thread', 'antigravity', 'antigravity',
+             '{"nativeThreadRef":{"driver":"antigravity","strength":"strong","nativeId":"fixture-missing"}}');
+         WITH missing_runs(run_id) AS (
+            VALUES ('missing-run-1'), ('missing-run-2'), ('missing-run-3'), ('missing-run-4')
+         )
+         INSERT INTO orchestration_v2_projection_runs
+         SELECT run_id, 'missing-thread', 'missing-provider', 'antigravity', 'completed',
+                '{"startedAt":"2026-11-01T00:10:00Z","completedAt":"2026-11-01T00:10:20Z"}'
+         FROM missing_runs;
+         INSERT INTO orchestration_v2_projection_run_attempts
+         SELECT run_id || '-attempt-1', thread_id, run_id, provider_thread_id,
+                provider_instance_id, 1, 'completed', NULL, '{"nativeThreadId":"fixture-missing"}'
+         FROM orchestration_v2_projection_runs
+         WHERE provider_thread_id = 'missing-provider';"#,
+    )
+    .unwrap();
+
+    let account = local.join("userdata/providers/antigravity/fixture-account");
+    for conversation in ["fixture-next", "fixture-cascade+"] {
+        home.write(
+            account
+                .join(format!(
+                    "antigravity-acp/brain/{conversation}/.system_generated/logs/transcript.jsonl"
+                ))
+                .to_str()
+                .unwrap(),
+            TRANSCRIPT.as_bytes(),
+        );
+    }
+    let result = materialize_command(local, false)
+        .arg("--antigravity-transcript-account")
+        .arg(&account)
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+
+    let origin = semon_sessions::read_analytics_namespace(&local.join("state"))
+        .unwrap()
+        .unwrap();
+    let rows = query(
+        local,
+        "SELECT session_uid, step_index FROM fact_antigravity_transcript_step ORDER BY session_uid, step_index",
+        "[]",
+    )["rows"]
+        .clone();
+    assert_eq!(rows.as_array().unwrap().len(), 6);
+    let sessions = rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row[0].as_str().unwrap())
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(sessions.len(), 2);
+    assert!(sessions.contains(format!("{origin}/antigravity/fixture-next").as_str()));
+    assert!(sessions.contains(format!("{origin}/antigravity/fixture-cascade%2B").as_str()));
+    assert_eq!(
+        query(
+            local,
+            "SELECT count(*) FROM fact_antigravity_run WHERE session_uid LIKE '%/fixture-missing'",
+            "[]"
+        )["rows"],
+        json!([[4]])
+    );
+}
+
+#[test]
+fn transcript_conversation_requires_account() {
+    let output = Command::new(env!("CARGO_BIN_EXE_semon"))
+        .args([
+            "analytics",
+            "materialize",
+            "--antigravity-transcript-conversation",
+            "fixture-next",
+        ])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("requires --antigravity-transcript-account DIR")
+    );
+}
+
+#[test]
+fn transcript_account_requires_conversations() {
+    let output = Command::new(env!("CARGO_BIN_EXE_semon"))
+        .args([
+            "analytics",
+            "materialize",
+            "--antigravity-transcript-account",
+            "/missing/account",
+        ])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("requires --antigravity-conversations DIR")
+    );
+}
+
+#[test]
+fn transcript_account_directory_must_exist() {
+    let home = fixture::Fixture::new();
+    let local = &home.root;
+    let (_db, _native) = sources(local, "fixture east");
+    let account = local.join("missing-account");
+    let output = materialize_command(local, false)
+        .arg("--antigravity-transcript-account")
+        .arg(account)
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("could not open Antigravity transcript account")
+    );
+}
+
+#[test]
 fn antigravity_wal_sources_reach_peirce_through_materialize_and_sql() {
     let manifest: Value = serde_json::from_str(MANIFEST).unwrap();
     let east = tempfile::tempdir().unwrap();
