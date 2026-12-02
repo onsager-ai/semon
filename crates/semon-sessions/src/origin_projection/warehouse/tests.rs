@@ -258,7 +258,7 @@ fn magpie_receipts_clear_list_prices_and_change_warehouse_evidence() {
     assert!(step.billing.cache_unknown);
     assert_eq!(step.cost.usd_est, None);
     assert!(step.cost.components.is_empty());
-    assert!(!flagged[uid].usage_complete);
+    assert_eq!(flagged[uid].usage_coverage, crate::UsageCoverage::Partial);
     assert_ne!(
         flagged[uid].derivation.activity_generation,
         before[uid].derivation.activity_generation
@@ -485,8 +485,10 @@ fn copilot_session_fact_requires_committed_start_evidence() {
     let row = &rows["fact_session"][0];
     assert_eq!(row["session_uid"], Cell::Text(Some(uid.clone())));
     assert_eq!(row["step_count"], Cell::Integer(Some(0)));
-    assert_eq!(row["input_tokens"], Cell::Integer(Some(0)));
-    assert_eq!(row["output_tokens"], Cell::Integer(Some(0)));
+    assert_eq!(row["step_coverage"], Cell::Text(Some("none".into())));
+    assert_eq!(row["usage_coverage"], Cell::Text(Some("snapshot".into())));
+    assert_eq!(row["input_tokens"], Cell::Integer(None));
+    assert_eq!(row["output_tokens"], Cell::Integer(None));
     assert_eq!(row["usd_est"], Cell::Float(None));
     assert_eq!(row["reported_usd"], Cell::Float(None));
     for table in ["fact_step", "fact_turn", "fact_tool_call"] {

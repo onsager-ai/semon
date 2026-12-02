@@ -18,8 +18,8 @@ use semon_asi::input::{
     Activity, AdmittedBatch, AdmittedSession, AnalyticsInput, BillingUsage, Compaction,
     ContextBand, Coverage, InputBudget, Model, ParentMethod, Price, PriceUnit, RateKind,
     Reconciliation, RecordedCost, RecordedVersions, Repo, Role, Session, SessionChange, Source,
-    SourceWitness, Status, Step, ToolCall, Trigger, UNKNOWN_REPO_KEY, UsageOwner, WasteKind,
-    encode_component,
+    SourceWitness, Status, Step, StepCoverage, ToolCall, Trigger, UNKNOWN_REPO_KEY, UsageCoverage,
+    UsageOwner, WasteKind, encode_component,
 };
 
 use crate::{
@@ -720,6 +720,7 @@ fn admitted(
         facts: facts.into_iter().map(|(_, id, fact)| (id, fact)).collect(),
         compactions,
         prices,
+        session_usage: UsageCoverage::None,
     })?;
     if let Some(session) = &mut projected {
         session.source_witness = indexed_source_witness(&witness.sources)?;
@@ -737,6 +738,7 @@ struct SessionEvidence<'a> {
     facts: BTreeMap<native_activity::ActivityStepId, native_activity::StepFacts>,
     compactions: Vec<Compaction>,
     prices: Vec<Price>,
+    session_usage: UsageCoverage,
 }
 
 fn project_session(evidence: SessionEvidence<'_>) -> rusqlite::Result<Option<AdmittedSession>> {
@@ -750,6 +752,7 @@ fn project_session(evidence: SessionEvidence<'_>) -> rusqlite::Result<Option<Adm
         facts,
         compactions,
         prices,
+        session_usage,
     } = evidence;
     if facts.len() != steps.len() {
         return Err(rusqlite::Error::InvalidQuery);
@@ -776,9 +779,16 @@ fn project_session(evidence: SessionEvidence<'_>) -> rusqlite::Result<Option<Adm
         .iter()
         .filter(|step| step.activity.is_none())
         .count() as u64;
-    let usage_complete = projected_steps
+    let (step_coverage, usage_coverage) = if projected_steps.is_empty() {
+        (StepCoverage::None, session_usage)
+    } else if projected_steps
         .iter()
-        .all(|step| !step.billing.split_unknown && !step.billing.cache_unknown);
+        .any(|step| step.billing.split_unknown || step.billing.cache_unknown)
+    {
+        (StepCoverage::Response, UsageCoverage::Partial)
+    } else {
+        (StepCoverage::Response, UsageCoverage::Response)
+    };
     Ok(Some(AdmittedSession {
         session_uid,
         source_witness: indexed_source_witness(sources)?,
@@ -806,7 +816,8 @@ fn project_session(evidence: SessionEvidence<'_>) -> rusqlite::Result<Option<Adm
         managed_antigravity: None,
         steps: projected_steps,
         compactions,
-        usage_complete,
+        step_coverage,
+        usage_coverage,
         prices,
     }))
 }

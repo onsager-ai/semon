@@ -495,6 +495,7 @@ impl WarehouseAnalyticsInput {
         }
         let mut files = Vec::with_capacity(members.len());
         let mut sources = Vec::with_capacity(members.len());
+        let mut session_usage = crate::UsageCoverage::None;
         for member in &members {
             let path = std::path::Path::new(&member.path);
             if crate::native_evidence::catalog_input(path, &self.options)
@@ -505,16 +506,17 @@ impl WarehouseAnalyticsInput {
                 return Ok(None);
             }
             if owner.harness == "copilot" {
-                // Copilot snapshots do not support response steps or deltas.
-                if !store::warehouse_copilot_session(
+                let Some(coverage) = store::warehouse_copilot_coverage(
                     &self.connection,
                     member.source,
                     &member.path,
                     &member.ledger,
                     &member.native_id,
-                )? {
+                )?
+                else {
                     return Ok(None);
-                }
+                };
+                session_usage = coverage;
             } else {
                 let Some(file) =
                     store::warehouse_activity_file(&self.connection, &member.path, &member.ledger)?
@@ -630,6 +632,7 @@ impl WarehouseAnalyticsInput {
             facts: projection.facts,
             compactions,
             prices,
+            session_usage,
         })?;
         if let Some(session) = &mut result {
             session.derivation.index_incarnation = Some(self.incarnation.clone());

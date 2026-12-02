@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 
 /// Version of the pure ASI projection. It is independent of the native Event
 /// Index parser/cache version.
-pub const ANALYTICS_TRANSFORM_VERSION: u32 = 1;
+pub const ANALYTICS_TRANSFORM_VERSION: u32 = 2;
 
 /// Shared repository key when no remote or origin-owned local identity is known.
 pub const UNKNOWN_REPO_KEY: &str = "unknown";
@@ -132,8 +132,10 @@ pub struct AdmittedSession {
     pub managed_antigravity: Option<ManagedAntigravity>,
     pub steps: Vec<Step>,
     pub compactions: Vec<Compaction>,
-    /// Every projected step carried a complete StepFacts usage observation.
-    pub usage_complete: bool,
+    /// Availability of normalized response steps.
+    pub step_coverage: StepCoverage,
+    /// Grain and completeness of the usage evidence admitted for this session.
+    pub usage_coverage: UsageCoverage,
     /// The exact historical price rows referenced by `steps`. It is empty only
     /// when every step is unpriced; callers must not fill it from current rates.
     pub prices: Vec<Price>,
@@ -210,6 +212,21 @@ pub struct ManagedUsage {
     pub cache_creation_tokens: Option<i64>,
     pub reasoning_tokens: Option<i64>,
     pub has_subagents: Option<bool>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StepCoverage {
+    Response,
+    None,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UsageCoverage {
+    Response,
+    Snapshot,
+    Partial,
+    None,
 }
 
 /// Producer evidence recorded in the admitted SQLite snapshot. Unknown derivation

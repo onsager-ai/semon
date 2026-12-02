@@ -13,8 +13,8 @@ use rusqlite::{Connection, Params};
 use semon_asi::input::{
     AdmittedSession, AntigravityTranscriptStep, Coverage, Derivation, ManagedAntigravity,
     ManagedRun, ManagedThread, ManagedTiming, ManagedTurn, ManagedUsage, ParentMethod,
-    RecordedVersions, Repo, Role, Session, SourceWitness, Status, UNKNOWN_REPO_KEY,
-    encode_component,
+    RecordedVersions, Repo, Role, Session, SourceWitness, Status, StepCoverage, UNKNOWN_REPO_KEY,
+    UsageCoverage, encode_component,
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -368,7 +368,8 @@ impl ManagedAntigravitySources {
             managed_antigravity: Some(managed_antigravity),
             steps: Vec::new(),
             compactions: Vec::new(),
-            usage_complete: false,
+            step_coverage: StepCoverage::None,
+            usage_coverage: UsageCoverage::None,
             prices: Vec::new(),
         }
     }

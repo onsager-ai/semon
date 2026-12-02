@@ -67,13 +67,15 @@ separate observations. Child `agentMetrics` and compaction usage are not added
 again. Missing or incomplete metrics yield a null snapshot. Snapshot totals do
 not establish fresh branch work, USD billing or original copied-history ownership.
 Copilot costs remain unknown; native request cost units have no USD conversion.
-The common `usage` field carries any observed snapshot and marks coverage and
-ownership unknown; fresh usage and USD remain null.
+The common `usage` field carries the observed snapshot with unknown ownership.
 Snapshot `Tokens.total` is derived input plus output.
 
 ASI admits a session fact when the Index can verify the committed `session.start`
-identity and source ledger. Missing evidence leaves the session pending. Copilot
-snapshots do not produce ASI response steps, token deltas or USD estimates.
+identity and source ledger. Missing evidence leaves the session pending. ASI
+keeps the native session ID and records `step_coverage = none`. Its
+`usage_coverage` is `snapshot` for a complete latest shutdown, including measured
+zero, `partial` for an incomplete latest shutdown, and `none` before the first
+shutdown. The response token, spend and model-time aggregates are null.
 
 ## Redacted viewing copies
 
