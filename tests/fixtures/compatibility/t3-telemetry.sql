@@ -32,7 +32,8 @@ CREATE TABLE orchestration_v2_projection_provider_turns (
     run_attempt_id TEXT, payload_json TEXT NOT NULL
 );
 CREATE TABLE orchestration_v2_projection_provider_threads (
-    provider_thread_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, provider_instance_id TEXT, driver TEXT NOT NULL
+    provider_thread_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, provider_instance_id TEXT, driver TEXT NOT NULL,
+    payload_json TEXT NOT NULL
 );
 
 INSERT INTO projection_projects VALUES
@@ -76,9 +77,17 @@ INSERT INTO orchestration_v2_projection_turn_items VALUES
     ('other', 'tool_call', '{"startedAt":"2026-11-01T00:00:00Z","completedAt":"2026-11-01T00:00:00Z","secretStatus":"saved"}');
 
 INSERT INTO orchestration_v2_projection_provider_threads VALUES
-    ('provider-codex', 'thread-codex', 'local-codex-instance', 'codex'),
-    ('provider-claude', 'thread-claude', 'local-claude-instance', 'claude'),
-    ('provider-ag', 'thread-ag', 'local-ag-instance', 'antigravity');
+    ('provider-codex', 'thread-codex', 'local-codex-instance', 'codex', '{"nativeThreadRef":{"driver":"codex","strength":"strong","nativeId":"00000000-0000-4000-8000-000000000002"}}'),
+    ('provider-claude', 'thread-claude', 'local-claude-instance', 'claude', '{"nativeThreadRef":{"driver":"claude","strength":"strong","nativeId":"claude-id"}}'),
+    ('provider-ag', 'thread-ag', 'local-ag-instance', 'antigravity', '{"nativeThreadRef":{"driver":"antigravity","strength":"strong","nativeId":"mutable-id"}}'),
+    ('provider-weak', 'thread-codex', 'local-codex-instance', 'codex', '{"nativeThreadRef":{"driver":"codex","strength":"weak","nativeId":"weak-id"}}'),
+    ('provider-mismatch', 'thread-codex', 'local-codex-instance', 'codex', '{"nativeThreadRef":{"driver":"claude","strength":"strong","nativeId":"mismatch-id"}}'),
+    ('provider-empty', 'thread-codex', 'local-codex-instance', 'codex', '{"nativeThreadRef":{"driver":"codex","strength":"strong","nativeId":""}}'),
+    ('provider-whitespace', 'thread-codex', 'local-codex-instance', 'codex', '{"nativeThreadRef":{"driver":"codex","strength":"strong","nativeId":"  "}}'),
+    ('provider-number', 'thread-codex', 'local-codex-instance', 'codex', '{"nativeThreadRef":{"driver":"codex","strength":"strong","nativeId":12}}'),
+    ('provider-object', 'thread-codex', 'local-codex-instance', 'codex', '{"nativeThreadRef":{"driver":"codex","strength":"strong","nativeId":{}}}'),
+    ('provider-null', 'thread-codex', 'local-codex-instance', 'codex', '{"nativeThreadRef":{"driver":"codex","strength":"strong","nativeId":null}}'),
+    ('provider-invalid', 'thread-codex', 'local-codex-instance', 'codex', '{invalid');
 
 INSERT INTO orchestration_v2_projection_runs VALUES
     ('run-codex', 'thread-codex', 1, 'local-codex-instance', 'provider-codex', 'local-codex-instance', 'completed', '2026-11-30T22:45:00Z', '2026-11-30T22:50:03.456Z', '{"startedAt":"2026-11-30T22:50:00.123Z","modelSelection":{"model":"fixture-codex-selected"},"output":{"value":"PRIVATE_FIXTURE_BODY"}}'),
@@ -86,6 +95,16 @@ INSERT INTO orchestration_v2_projection_runs VALUES
     ('run-ag', 'thread-ag', 1, 'local-ag-instance', 'provider-ag', 'local-ag-instance', 'waiting', '2026-12-01T00:22:00Z', NULL, '{}'),
     ('run-queued', 'thread-codex', 2, 'codex', NULL, NULL, 'queued', '2026-12-01T01:22:00Z', NULL, '{}'),
     ('run-custom', 'thread-custom', 1, 'local-custom-instance', NULL, 'local-custom-instance', 'cancelled', '2026-12-01T02:30:00.789Z', NULL, '{}');
+
+INSERT INTO orchestration_v2_projection_runs VALUES
+    ('run-weak', 'thread-codex', 3, 'local-codex-instance', 'provider-weak', 'local-codex-instance', 'completed', '2026-12-01T02:31:00Z', NULL, '{}'),
+    ('run-mismatch', 'thread-codex', 4, 'local-codex-instance', 'provider-mismatch', 'local-codex-instance', 'completed', '2026-12-01T02:32:00Z', NULL, '{}'),
+    ('run-empty', 'thread-codex', 5, 'local-codex-instance', 'provider-empty', 'local-codex-instance', 'completed', '2026-12-01T02:33:00Z', NULL, '{}'),
+    ('run-whitespace', 'thread-codex', 6, 'local-codex-instance', 'provider-whitespace', 'local-codex-instance', 'completed', '2026-12-01T02:34:00Z', NULL, '{}'),
+    ('run-number', 'thread-codex', 7, 'local-codex-instance', 'provider-number', 'local-codex-instance', 'completed', '2026-12-01T02:35:00Z', NULL, '{}'),
+    ('run-object', 'thread-codex', 8, 'local-codex-instance', 'provider-object', 'local-codex-instance', 'completed', '2026-12-01T02:36:00Z', NULL, '{}'),
+    ('run-null', 'thread-codex', 9, 'local-codex-instance', 'provider-null', 'local-codex-instance', 'completed', '2026-12-01T02:37:00Z', NULL, '{}'),
+    ('run-invalid', 'thread-codex', 10, 'local-codex-instance', 'provider-invalid', 'local-codex-instance', 'completed', '2026-12-01T02:38:00Z', NULL, '{}');
 
 INSERT INTO orchestration_v2_projection_run_attempts VALUES
     ('attempt-codex', 'thread-codex', 'run-codex', 'provider-codex', 'local-codex-instance', 'turn-codex'),

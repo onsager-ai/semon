@@ -412,6 +412,7 @@ Grain: One historical T3 run per machine key and run ID. Kind: `origin_snapshot`
 | `ordinal` | `integer` | false | `key` |  |  | Run ordinal within the T3 app thread. |
 | `provider` | `text` | false | `name` |  |  | T3 provider driver, or unknown when unqualified. |
 | `provider_instance_id` | `text` | true | `key` |  |  | Origin-local T3 provider instance ID. |
+| `native_session_id` | `text` | true | `key` |  |  | Origin-local native session identifier from a strong Codex provider-thread reference. |
 | `status` | `text` | false | `enum` |  | `preparing`, `queued`, `starting`, `running`, `waiting`, `completed`, `interrupted`, `failed`, `cancelled`, `rolled_back`, `unknown` | Recorded T3 run state. |
 | `selected_model` | `text` | true | `name` |  |  | Model selected on this T3 run. |
 | `executed_model` | `text` | true | `name` |  |  | Reported execution model of the run's unique attributed provider turn. |

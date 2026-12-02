@@ -1509,6 +1509,7 @@ mod tests {
             ("fact_t3_run", "run_id"),
             ("fact_t3_run", "thread_id"),
             ("fact_t3_run", "provider_instance_id"),
+            ("fact_t3_run", "native_session_id"),
             ("dim_t3_thread", "thread_id"),
             ("dim_t3_thread", "project_id"),
             ("dim_t3_thread", "parent_thread_id"),
@@ -1566,6 +1567,7 @@ mod tests {
                     "thread_id",
                     "run_id",
                     "provider_instance_id",
+                    "native_session_id",
                     "project_id",
                 ] {
                     assert!(!wire.contains(id));

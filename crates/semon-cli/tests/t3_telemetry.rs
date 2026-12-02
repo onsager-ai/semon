@@ -333,10 +333,10 @@ fn standalone_t3_materialization_publishes_and_replaces_only_its_machine() {
     assert_eq!(
         query(
             &home,
-            "SELECT run_id, thread_id, ordinal, provider, provider_instance_id,
+        "SELECT run_id, thread_id, ordinal, provider, provider_instance_id, native_session_id,
         status, selected_model, executed_model, requested_at IS NOT NULL,
         started_at IS NOT NULL, completed_at IS NOT NULL, duration_ms, failed
-        FROM fact_t3_run ORDER BY run_id"
+        FROM fact_t3_run WHERE run_id IN ('run-ag', 'run-claude', 'run-codex', 'run-custom', 'run-queued') ORDER BY run_id"
         ),
         json!([
             [
@@ -345,6 +345,7 @@ fn standalone_t3_materialization_publishes_and_replaces_only_its_machine() {
                 1,
                 "antigravity",
                 "local-ag-instance",
+                null,
                 "waiting",
                 null,
                 null,
@@ -360,6 +361,7 @@ fn standalone_t3_materialization_publishes_and_replaces_only_its_machine() {
                 3,
                 "claude",
                 "local-claude-instance",
+                null,
                 "failed",
                 null,
                 null,
@@ -375,6 +377,7 @@ fn standalone_t3_materialization_publishes_and_replaces_only_its_machine() {
                 1,
                 "codex",
                 "local-codex-instance",
+                "00000000-0000-4000-8000-000000000002",
                 "completed",
                 "fixture-codex-selected",
                 "fixture-codex-executed",
@@ -390,6 +393,7 @@ fn standalone_t3_materialization_publishes_and_replaces_only_its_machine() {
                 1,
                 "unknown",
                 "local-custom-instance",
+                null,
                 "cancelled",
                 null,
                 null,
@@ -405,6 +409,7 @@ fn standalone_t3_materialization_publishes_and_replaces_only_its_machine() {
                 2,
                 "codex",
                 null,
+                null,
                 "queued",
                 null,
                 null,
@@ -415,6 +420,37 @@ fn standalone_t3_materialization_publishes_and_replaces_only_its_machine() {
                 false
             ]
         ])
+    );
+    assert_eq!(
+        query(
+            &home,
+            "SELECT run_id, native_session_id FROM fact_t3_run
+             WHERE run_id LIKE 'run-%' ORDER BY run_id"
+        ),
+        json!([
+            ["run-ag", null],
+            ["run-claude", null],
+            ["run-codex", "00000000-0000-4000-8000-000000000002"],
+            ["run-custom", null],
+            ["run-empty", null],
+            ["run-invalid", null],
+            ["run-mismatch", null],
+            ["run-null", null],
+            ["run-number", null],
+            ["run-object", null],
+            ["run-queued", null],
+            ["run-weak", null],
+            ["run-whitespace", null]
+        ])
+    );
+    assert_eq!(
+        query(
+            &home,
+            "SELECT r.run_id, d.native_session_id FROM fact_t3_run r
+             JOIN dim_session d ON d.harness_key = 'codex' AND d.native_session_id = r.native_session_id
+             WHERE r.run_id = 'run-codex'"
+        ),
+        json!([["run-codex", "00000000-0000-4000-8000-000000000002"]])
     );
 
     materialize(&home, Some(&path));

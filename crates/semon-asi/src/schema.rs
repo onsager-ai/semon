@@ -1091,6 +1091,10 @@ pub static FACT_T3_RUN: Table = Table {
             "provider_instance_id",
             "Origin-local T3 provider instance ID.",
         ),
+        key_opt(
+            "native_session_id",
+            "Origin-local native session identifier from a strong Codex provider-thread reference.",
+        ),
         en("status", T3_RUN_STATUS, "Recorded T3 run state."),
         label_opt("selected_model", "Model selected on this T3 run."),
         label_opt(

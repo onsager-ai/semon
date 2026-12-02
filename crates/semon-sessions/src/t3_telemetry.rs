@@ -99,7 +99,16 @@ const RUNS: &str = "
            coalesce(p.driver, CASE WHEN r.provider IN (
                'antigravity', 'claude', 'codex', 'cursor', 'fx', 'kiro', 'muse',
                'opencode', 'opencode2', 'pi', 'acp') THEN r.provider ELSE 'unknown' END),
-           r.provider_instance_id, r.status,
+           r.provider_instance_id,
+           CASE WHEN json_valid(p.payload_json) THEN
+               CASE WHEN p.driver = 'codex'
+                      AND json_extract(p.payload_json, '$.nativeThreadRef.driver') = 'codex'
+                      AND json_extract(p.payload_json, '$.nativeThreadRef.strength') = 'strong'
+                      AND json_type(p.payload_json, '$.nativeThreadRef.nativeId') = 'text'
+                      AND length(trim(json_extract(p.payload_json, '$.nativeThreadRef.nativeId'))) > 0
+                    THEN json_extract(p.payload_json, '$.nativeThreadRef.nativeId') END
+           END,
+           r.status,
            CASE WHEN json_type(r.payload_json, '$.modelSelection.model') = 'text'
                 THEN nullif(r.payload_json ->> '$.modelSelection.model', '') END,
            e.model, r.requested_at,
@@ -180,12 +189,13 @@ fn read_snapshot(path: &Path) -> rusqlite::Result<Snapshot> {
             ordinal: row.get(2)?,
             provider: row.get(3)?,
             provider_instance_id: row.get(4)?,
-            status: row.get(5)?,
-            selected_model: row.get(6)?,
-            executed_model: row.get(7)?,
-            requested_at: required_time(row, 8)?,
-            started_at: optional_time(row, 9)?,
-            completed_at: optional_time(row, 10)?,
+            native_session_id: row.get(5)?,
+            status: row.get(6)?,
+            selected_model: row.get(7)?,
+            executed_model: row.get(8)?,
+            requested_at: required_time(row, 9)?,
+            started_at: optional_time(row, 10)?,
+            completed_at: optional_time(row, 11)?,
         })
     })?;
     Ok(Snapshot {
@@ -339,14 +349,14 @@ mod tests {
             )
             .unwrap()
         };
-        assert_eq!(count(&source), 5);
+        assert_eq!(count(&source), 13);
         let delete = "DELETE FROM orchestration_v2_projection_runs WHERE run_id = 'run-queued'";
         assert!(source.execute(delete, []).is_err());
         writer.execute(delete, []).unwrap();
-        assert_eq!(count(&source), 5);
+        assert_eq!(count(&source), 13);
 
         let snapshot = read(&path, None, false).unwrap();
-        assert_eq!(snapshot.runs.len(), 4);
+        assert_eq!(snapshot.runs.len(), 12);
         assert_eq!(snapshot.waits.len(), 8);
         assert_eq!(snapshot.interactions.len(), 4);
         assert!(!format!("{snapshot:?}").contains("PRIVATE_FIXTURE_BODY"));
@@ -367,6 +377,34 @@ mod tests {
             snapshot.runs[2].executed_model.as_deref(),
             Some("fixture-codex-executed")
         );
+        let native_session_id = |run_id: &str| {
+            snapshot
+                .runs
+                .iter()
+                .find(|run| run.run_id == run_id)
+                .unwrap()
+                .native_session_id
+                .as_deref()
+        };
+        assert_eq!(
+            native_session_id("run-codex"),
+            Some("00000000-0000-4000-8000-000000000002")
+        );
+        for run_id in [
+            "run-ag",
+            "run-claude",
+            "run-custom",
+            "run-empty",
+            "run-invalid",
+            "run-mismatch",
+            "run-null",
+            "run-number",
+            "run-object",
+            "run-weak",
+            "run-whitespace",
+        ] {
+            assert_eq!(native_session_id(run_id), None, "{run_id}");
+        }
         assert!(snapshot.runs[1].executed_model.is_none());
         assert!(snapshot.runs[0].executed_model.is_none());
     }
