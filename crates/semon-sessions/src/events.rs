@@ -104,7 +104,8 @@ pub(crate) fn set_claude_sidecar_hook(hook: impl FnOnce() + 'static) {
 /// v41: usage and compaction signals retain physical record ordinals for ASI anchors.
 /// v42: retain the next physical record ordinal for qualified Copilot sources.
 /// v43: publish anchored turn lifecycle facts across native harnesses.
-pub(crate) const CACHE_VERSION: u32 = 43;
+/// v44: publish explicitly anchored tool results with separate protocol evidence.
+pub(crate) const CACHE_VERSION: u32 = 44;
 
 pub(crate) type FileRevision = (u64, u64, u64, [u8; 32], [u8; 32], Option<i128>);
 
@@ -5119,15 +5120,15 @@ fn open_code_mode_call(summary: &FileIndex) -> Option<usize> {
     open.next().is_none().then_some(first)
 }
 
-/// A code-mode script failed: the harness's header, the output's first
-/// element, says so. Text in later elements is the script's own output and is
-/// never read as a failure.
-fn script_error(output: Option<&Value>) -> bool {
-    output
-        .and_then(Value::as_array)
-        .and_then(|elements| elements.first())
-        .and_then(|header| field(header, "text"))
-        .is_some_and(|text| text.trim_start().starts_with("Script error"))
+/// Code-mode protocol status comes from the harness header in the first
+/// element. Later elements belong to the script's own output.
+fn script_protocol(output: Option<&Value>) -> Option<bool> {
+    let header = field(output?.as_array()?.first()?, "text")?;
+    if header.trim_start().starts_with("Script error") {
+        Some(false)
+    } else {
+        successful_script_header(header).then_some(true)
+    }
 }
 
 /// What a code-mode script gives one key of a `tools` call's object.
@@ -6173,7 +6174,7 @@ fn fold_yield(summary: &mut FileIndex, index: usize, output: Option<&Value>, off
                     f: ACK,
                     ..Reply::default()
                 };
-                summary.tool_result_fact(&id, Some(start), &reply, "yield_closed", None);
+                summary.tool_result_fact(&id, Some(start), &reply, "yield_closed", None, None);
             }
             summary.event_mut(index).expect("event exists").poll = None;
             summary.event_mut(index).expect("event exists").y = Some(Box::default());
@@ -6198,7 +6199,7 @@ fn push_poll(summary: &mut FileIndex, start: usize, offset: u64, time: Option<i6
             f: ACK,
             ..Reply::default()
         };
-        summary.tool_result_fact(&id, Some(start), &reply, "yield_poll", None);
+        summary.tool_result_fact(&id, Some(start), &reply, "yield_poll", None, None);
     }
     if let Some(found) = summary.event_mut(start)
         && let Some(yielded) = found.y.as_mut()
@@ -6256,12 +6257,10 @@ fn exit_code(summary: &mut FileIndex, id: &str, code: i64, offset: u64, time: Op
 
 impl FileIndex {
     fn warehouse_call_index(&self, id: &str) -> Option<usize> {
-        self.pending.get(id).copied().or_else(|| {
-            let [only] = self.tool_ids.get(id)?.as_slice() else {
-                return None;
-            };
-            Some(*only)
-        })
+        let [only] = self.tool_ids.get(id)?.as_slice() else {
+            return None;
+        };
+        Some(*only)
     }
 
     fn tool_result_fact(
@@ -6270,6 +6269,7 @@ impl FileIndex {
         call_index: Option<usize>,
         reply: &Reply,
         kind: &'static str,
+        protocol_ok: Option<bool>,
         exit_code: Option<i64>,
     ) {
         if self.warehouse_observations.is_none() {
@@ -6286,6 +6286,7 @@ impl FileIndex {
             call,
             reply: reply.clone(),
             denial: (reply.f & DENIED != 0).then(|| "declined".to_owned()),
+            protocol_ok,
             exit_code,
             target: None,
             kind,
@@ -6378,7 +6379,13 @@ fn codex_connector_tool(summary: &mut FileIndex, item: &Value, offset: u64, time
         o: offset,
         t: time,
         e: failed,
-        f: if known { 0 } else { UNKNOWN },
+        f: if status == Some("declined") {
+            DENIED
+        } else if known {
+            0
+        } else {
+            UNKNOWN
+        },
         ..Reply::default()
     };
     let mirror = summary.tool_ids.get(id).and_then(|indices| {
@@ -6390,7 +6397,14 @@ fn codex_connector_tool(summary: &mut FileIndex, item: &Value, offset: u64, time
         })
     });
     if let Some(index) = mirror {
-        summary.tool_result_fact(id, mirror, &reply, "connector", None);
+        summary.tool_result_fact(
+            id,
+            summary.warehouse_call_index(id),
+            &reply,
+            "connector",
+            known.then_some(!failed),
+            None,
+        );
         summary.pending.remove(id);
         if let Some(event) = summary.event_mut(index) {
             event.r = Some(reply);
@@ -6412,7 +6426,14 @@ fn codex_connector_tool(summary: &mut FileIndex, item: &Value, offset: u64, time
     summary.tool_call_fact(&event, None);
     let call = summary.events.len();
     tool_event(summary, event);
-    summary.tool_result_fact(id, Some(call), &reply, "connector", None);
+    summary.tool_result_fact(
+        id,
+        Some(call),
+        &reply,
+        "connector",
+        known.then_some(!failed),
+        None,
+    );
 }
 
 /// Claude Code lines: `offset` is the line's byte offset.
@@ -6699,6 +6720,13 @@ fn claude_events(summary: &mut FileIndex, record: &Value, offset: u64) {
     match message.get("content") {
         Some(Value::String(text)) => texts.push(text.as_str()),
         Some(Value::Array(blocks)) => {
+            let only_tool_result = role == Some("user")
+                && blocks
+                    .iter()
+                    .filter(|item| field(item, "type") == Some("tool_result"))
+                    .take(2)
+                    .count()
+                    == 1;
             for (block, item) in blocks.iter().enumerate() {
                 let block = u32::try_from(block).unwrap_or(u32::MAX);
                 match field(item, "type") {
@@ -6783,7 +6811,11 @@ fn claude_events(summary: &mut FileIndex, record: &Value, offset: u64) {
                     }
                     Some("tool_result") if role == Some("user") => {
                         if let Some(id) = field(item, "tool_use_id") {
-                            let error = item.get("is_error").and_then(Value::as_bool) == Some(true);
+                            let protocol_ok = item
+                                .get("is_error")
+                                .and_then(Value::as_bool)
+                                .map(|error| !error);
+                            let error = protocol_ok == Some(false);
                             let kind = field(record, "toolDenialKind");
                             let denial = if error || kind.is_some() {
                                 denial_source(kind, item.get("content"), tool_result)
@@ -6802,16 +6834,22 @@ fn claude_events(summary: &mut FileIndex, record: &Value, offset: u64) {
                                 );
                             }
                             let call = summary
-                                .pending
-                                .get(id)
-                                .and_then(|at| summary.events.get(*at));
+                                .warehouse_call_index(id)
+                                .and_then(|at| summary.events.get(at));
+                            let exit_code = call
+                                .filter(|call| {
+                                    only_tool_result && call.n.as_deref() == Some("Bash")
+                                })
+                                .and_then(|_| tool_result?.get("exitCode")?.as_i64());
                             let (flags, msg_id) =
                                 result_flags(call.and_then(|e| e.n.as_deref()), tool_result);
                             let reply = Reply {
                                 o: offset,
                                 b: block,
                                 t: time,
-                                e: error,
+                                e: error
+                                    || denial.is_some()
+                                    || exit_code.is_some_and(|code| code != 0),
                                 f: flags,
                                 m: msg_id,
                             };
@@ -6840,7 +6878,8 @@ fn claude_events(summary: &mut FileIndex, record: &Value, offset: u64) {
                                     call: call_position,
                                     reply,
                                     denial: denial.map(str::to_owned),
-                                    exit_code: None,
+                                    protocol_ok,
+                                    exit_code,
                                     target: tool_result
                                         .and_then(|result| {
                                             result
@@ -6911,6 +6950,19 @@ fn codex_exit(output: Option<&Value>) -> Option<i64> {
         other => other,
     };
     value.get("metadata")?.get("exit_code")?.as_i64()
+}
+
+fn codex_execution_protocol(status: Option<&str>) -> Option<bool> {
+    match status? {
+        "completed" => Some(true),
+        status
+            if matches!(status, "failed" | "cancelled")
+                || status.eq_ignore_ascii_case("declined") =>
+        {
+            Some(false)
+        }
+        _ => None,
+    }
 }
 
 /// A formatted direct-exec exit is evidence only for the exact native
@@ -7101,11 +7153,10 @@ pub(crate) fn codex(summary: &mut FileIndex, record: &Value, offset: u64) -> boo
             let legacy_tool = field(item, "id").is_some_and(|id| non_code_mode_tool(summary, id));
             let open = open_code_mode_call(summary);
             let code = item.get("exit_code").and_then(Value::as_i64);
-            let failed =
-                code.is_some_and(|code| code != 0) || field(item, "status") == Some("failed");
-            let known = code.is_some()
-                || field(item, "status") == Some("failed")
-                || field(item, "type") == Some("FileChange");
+            let status = field(item, "status");
+            let protocol_ok = codex_execution_protocol(status);
+            let failed = code.is_some_and(|code| code != 0) || protocol_ok == Some(false);
+            let known = code.is_some() || failed || field(item, "type") == Some("FileChange");
             // A yielded command's end: its `process_id` is the session id
             // the starting script answered with. A startup source and an open
             // exec wrapper do not identify a new native invocation: the old
@@ -7148,16 +7199,12 @@ pub(crate) fn codex(summary: &mut FileIndex, record: &Value, offset: u64) -> boo
             {
                 summary.tool_result_fact(
                     id,
-                    yielded
-                        .or(parent)
-                        .or_else(|| summary.warehouse_call_index(id)),
+                    yielded.or_else(|| summary.warehouse_call_index(id)),
                     &Reply {
                         o: offset,
                         t: time,
                         e: failed,
-                        f: if field(item, "status")
-                            .is_some_and(|status| status.eq_ignore_ascii_case("declined"))
-                        {
+                        f: if status.is_some_and(|status| status.eq_ignore_ascii_case("declined")) {
                             DENIED
                         } else if known {
                             0
@@ -7167,6 +7214,7 @@ pub(crate) fn codex(summary: &mut FileIndex, record: &Value, offset: u64) -> boo
                         ..Reply::default()
                     },
                     "item_completed",
+                    protocol_ok,
                     code,
                 );
             }
@@ -7245,8 +7293,8 @@ pub(crate) fn codex(summary: &mut FileIndex, record: &Value, offset: u64) -> boo
                 let code = payload.get("exit_code").and_then(Value::as_i64);
                 let status = field(payload, "status");
                 let denied = status.is_some_and(|status| status.eq_ignore_ascii_case("declined"));
-                let failed =
-                    denied || status == Some("failed") || code.is_some_and(|code| code != 0);
+                let protocol_ok = codex_execution_protocol(status);
+                let failed = protocol_ok == Some(false) || code.is_some_and(|code| code != 0);
                 summary.tool_result_fact(
                     id,
                     summary.warehouse_call_index(id),
@@ -7264,6 +7312,7 @@ pub(crate) fn codex(summary: &mut FileIndex, record: &Value, offset: u64) -> boo
                         ..Reply::default()
                     },
                     "execution_end",
+                    protocol_ok,
                     code,
                 );
             }
@@ -7392,11 +7441,17 @@ pub(crate) fn codex(summary: &mut FileIndex, record: &Value, offset: u64) -> boo
                     });
                     let code_mode_call = code_mode_index.is_some();
                     let script_output = field(payload, "type") == Some("custom_tool_call_output");
+                    let protocol_ok = (script_output && code_mode_call)
+                        .then(|| script_protocol(output))
+                        .flatten();
+                    let script_failed = protocol_ok == Some(false);
+                    if script_failed {
+                        flags &= !UNKNOWN;
+                    }
                     let reply = Reply {
                         o: offset,
                         t: time,
-                        e: code.is_some_and(|code| code != 0)
-                            || (script_output && code_mode_call && script_error(output)),
+                        e: code.is_some_and(|code| code != 0) || script_failed,
                         f: flags,
                         ..Reply::default()
                     };
@@ -7417,7 +7472,7 @@ pub(crate) fn codex(summary: &mut FileIndex, record: &Value, offset: u64) -> boo
                             kind = "yield_poll_wrapper";
                         }
                     }
-                    summary.tool_result_fact(id, call, &indexed, kind, code);
+                    summary.tool_result_fact(id, call, &indexed, kind, protocol_ok, code);
                 }
             }
             Some("reasoning")
@@ -7667,14 +7722,8 @@ pub(crate) fn copilot(summary: &mut FileIndex, record: &Value, offset: u64) {
             let Some(id) = field(data, "toolCallId") else {
                 return;
             };
-            let call = summary
-                .tool_ids
-                .get(id)
-                .and_then(|indices| match indices.as_slice() {
-                    [only] => summary.events.get(*only),
-                    _ => None,
-                });
-            let pending = summary.pending.get(id).copied().filter(|_| call.is_some());
+            let call_index = summary.warehouse_call_index(id);
+            let call = call_index.and_then(|index| summary.events.get(index));
             let success = data.get("success").and_then(Value::as_bool);
             let exit = data
                 .get("shellExecution")
@@ -7682,23 +7731,22 @@ pub(crate) fn copilot(summary: &mut FileIndex, record: &Value, offset: u64) {
                 .and_then(Value::as_i64);
             let denied = data.get("error").and_then(|e| field(e, "code")) == Some("denied");
             let mut flags = if denied { DENIED } else { 0 };
-            if success.is_none()
-                || (call.and_then(|event| event.n.as_deref()) == Some("bash")
-                    && exit.is_none()
-                    && success == Some(true))
+            let failed = denied || success == Some(false) || exit.is_some_and(|code| code != 0);
+            if !failed
+                && exit.is_none()
+                && (success.is_none() || call.and_then(|event| event.n.as_deref()) == Some("bash"))
             {
                 flags |= UNKNOWN;
             }
             let reply = Reply {
                 o: offset,
                 t: time,
-                e: success == Some(false) || exit.is_some_and(|code| code != 0),
+                e: failed,
                 f: flags,
                 ..Default::default()
             };
-            let unique = call.is_some();
-            summary.tool_result_fact(id, pending, &reply, "copilot-execution", exit);
-            if !unique {
+            summary.tool_result_fact(id, call_index, &reply, "execution_end", success, exit);
+            if call_index.is_none() {
                 return;
             }
             if denied {
@@ -10564,6 +10612,78 @@ mod tests {
     fn claude_result(id: &str) -> Value {
         serde_json::json!({"type":"user","uuid":format!("r-{id}"),"timestamp":"2026-09-29T00:00:02Z",
             "message":{"role":"user","content":[{"type":"tool_result","tool_use_id":id,"content":"ok"}]}})
+    }
+
+    #[test]
+    fn claude_tool_result_anchors_keep_denial_protocol_and_exit_independent() {
+        let mut index = FileIndex {
+            warehouse_observations: warehouse::Batch::new("claude"),
+            ..FileIndex::default()
+        };
+        let mut shell = claude_tool("shell");
+        shell["message"]["content"]
+            .as_array_mut()
+            .unwrap()
+            .insert(0, serde_json::json!({"type":"text","text":"Fixture"}));
+        let mut denied = refusal("denied", Value::Null, false, Value::Null);
+        denied["toolDenialKind"] = serde_json::json!("automode-blocked");
+        for (offset, record) in [
+            (10, shell),
+            (
+                20,
+                refusal(
+                    "shell",
+                    Value::Null,
+                    false,
+                    serde_json::json!({"exitCode":7}),
+                ),
+            ),
+            (30, claude_tool("denied")),
+            (40, denied),
+            (50, claude_result("orphan")),
+            (60, claude_tool("orphan")),
+        ] {
+            claude(&mut index, &record, offset);
+        }
+        let batch = index.warehouse_observations.unwrap();
+        let results: Vec<_> = batch
+            .observations
+            .iter()
+            .filter_map(|observation| match &observation.fact {
+                Fact::ToolResult {
+                    id,
+                    call,
+                    reply,
+                    denial,
+                    protocol_ok,
+                    exit_code,
+                    ..
+                } => Some((
+                    id.as_str(),
+                    call.as_ref().map(|call| (call.offset, call.block)),
+                    reply.e,
+                    denial.as_deref(),
+                    *protocol_ok,
+                    *exit_code,
+                )),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            results,
+            [
+                ("shell", Some((10, 1)), true, None, Some(true), Some(7)),
+                (
+                    "denied",
+                    Some((30, 0)),
+                    true,
+                    Some("classifier"),
+                    Some(true),
+                    None
+                ),
+                ("orphan", None, false, None, None, None),
+            ]
+        );
     }
 
     // Compare all Index facts and observable Tree metadata across the in-memory

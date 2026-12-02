@@ -270,7 +270,8 @@ fn emit_catalog_publish_attempt(
 // v61: source-relative image ranges and scalar checkpoints for selected reads.
 // v62: assistant result positions for warehouse Home metadata and hydration.
 /// v65: body UIDs identify exact origin-local projected payloads.
-pub(crate) const SCHEMA_VERSION: i64 = 66;
+/// v67: publish explicit tool-result anchors and nullable protocol evidence.
+pub(crate) const SCHEMA_VERSION: i64 = 67;
 
 /// How long a write waits for another process's transaction. Tests wait
 /// less, so the busy paths they drive stay quick.

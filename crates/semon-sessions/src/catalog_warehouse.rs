@@ -6,7 +6,7 @@ use crate::{
     source_change::AppendEvidence,
     storage::Namespace,
 };
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, named_params, params};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -413,6 +413,15 @@ struct RuntimeStatus {
 impl RuntimeStatus {
     fn liveness(&self) -> crate::turn_lifecycle::Liveness {
         self.liveness.unwrap_or_default()
+    }
+
+    fn can_classify_pending(&self) -> bool {
+        self.liveness() != crate::turn_lifecycle::Liveness::Unavailable
+            || matches!(self.state, Some("done" | "err"))
+    }
+
+    fn live_pending(&self) -> bool {
+        matches!(self.state, Some("work" | "wait"))
     }
 
     fn observe_liveness(&mut self, liveness: crate::turn_lifecycle::Liveness) {
@@ -1298,7 +1307,7 @@ fn selected_runtime_status(
     source: &Source<'_>,
     owner: i64,
     view: &selected::ReadView<'_>,
-) -> Result<Option<&'static str>, ReadError> {
+) -> Result<RuntimeStatus, ReadError> {
     let (ancestors, _) = parents::Parents::new(transaction)?.ancestors(owner)?;
     let authorized = std::iter::once(owner).chain(ancestors).collect::<Vec<_>>();
     let paths = encode(&selected_related_paths(
@@ -1318,7 +1327,7 @@ fn selected_runtime_status(
     Ok(snapshot
         .runtime_status(&[owner], true, view.runtime())?
         .remove(&owner)
-        .and_then(|runtime| runtime.state))
+        .unwrap_or_default())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1423,8 +1432,7 @@ fn selected_metadata(
         "shared_usd": price.map(|price| price.shared),
     });
     row.source_refs = references.to_vec();
-    let resolved_turn = if latest_turn.is_none() && selected::live_pending(&row.harness, row.status)
-    {
+    let resolved_turn = if latest_turn.is_none() && row.runtime.live_pending() {
         selected::pending_boundary(view, source, key)?
     } else {
         None
@@ -1479,17 +1487,20 @@ fn selected_details(
         .map(|projection| projection.evidence());
     let (pending, work, boundary) = pending;
     let mut statement = transaction
-        .prepare_cached(include_str!("events/store/warehouse_selected_details.sql"))
+        .prepare_cached(concat!(
+            include_str!("catalog_warehouse/tool_call_state.sql"),
+            include_str!("events/store/warehouse_selected_details.sql")
+        ))
         .map_err(index)?;
     let mut records = statement
-        .query(params![
-            row.owner,
-            crate::events::ACK,
-            crate::events::UNKNOWN,
-            pending,
-            work,
-            boundary
-        ])
+        .query(named_params! {
+            ":owner": row.owner,
+            ":ack": crate::events::ACK,
+            ":unknown": crate::events::UNKNOWN,
+            ":pending": pending,
+            ":work": work,
+            ":boundary": boundary,
+        })
         .map_err(index)?;
     let (mut turns, mut calls, mut errors) = (0, 0, 0);
     let mut tools = BTreeMap::new();
@@ -1537,10 +1548,10 @@ fn focused_transcript_observation(
         return Ok(None);
     };
     let generation = current_identity_witness(&tx, source, key, &identity, &references)?;
-    let status = selected_runtime_status(&tx, source, identity.0, &view)?;
+    let runtime = selected_runtime_status(&tx, source, identity.0, &view)?;
     let total = selected::entry_count(&tx, source, &identity)?;
     Ok(Some(selected::TranscriptObservation {
-        errors_generation: selected::current_errors_generation(&generation, status),
+        errors_generation: selected::current_errors_generation(&generation, &runtime),
         generation,
         total,
     }))

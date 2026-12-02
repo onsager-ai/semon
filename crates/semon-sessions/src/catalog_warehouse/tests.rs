@@ -2072,6 +2072,13 @@ fn warehouse_component_tool_results_use_the_selected_prefix() {
     assert_eq!(tool["address"]["record"], json!(call));
     assert_eq!(tool["ok"], true);
     assert!(tool.to_string().contains("qualified result"));
+    let outcome = &tool["tool_outcome"];
+    assert_eq!(outcome["call"], tool["address"]);
+    assert_eq!(outcome["qualified"], true);
+    assert_eq!(outcome["native_call_id"], "tool-1");
+    assert!(outcome["pending"].is_null());
+    assert_eq!(outcome["results"][0]["ok"], true);
+    assert!(outcome["results"][0]["protocol_ok"].is_null());
 
     assert_eq!(fresh.causal.turn, previously_committed.causal.turn);
     assert!(fresh.causal.turn.is_some());
@@ -2088,6 +2095,170 @@ fn warehouse_component_tool_results_use_the_selected_prefix() {
     assert_eq!(
         latest[0].native["message"]["content"][0]["content"],
         "qualified result"
+    );
+}
+
+#[test]
+fn warehouse_codex_denial_survives_a_later_output_with_unknown_status() {
+    let mut fixture = Fixture::new("tool-denied-codex");
+    let key = "codex-native";
+    let path = fixture.codex(key);
+    let call_at = fs::metadata(&path).unwrap().len();
+    append_native(
+        &path,
+        json!({"type":"response_item","timestamp":"2026-09-24T00:00:01Z",
+            "payload":{"type":"function_call","call_id":"shell","name":"exec_command","arguments":"{}"}}),
+    );
+    let denial_at = fs::metadata(&path).unwrap().len();
+    append_native(
+        &path,
+        json!({"type":"event_msg","timestamp":"2026-09-24T00:00:02Z",
+            "payload":{"type":"exec_command_end","call_id":"shell","status":"declined"}}),
+    );
+    append_native(
+        &path,
+        json!({"type":"response_item","timestamp":"2026-09-24T00:00:03Z",
+            "payload":{"type":"function_call_output","call_id":"shell","output":"No permission"}}),
+    );
+    scan_file(&path, "codex", &mut fixture.cache, &mut false).unwrap();
+
+    let source = fixture.source(&[&path]);
+    let page = selected::latest_page(&fixture.options, &source, key, 10, None)
+        .unwrap()
+        .unwrap();
+    let entries = selected::render::entries(&page, source.namespace.as_str(), key, 0);
+    let call = entries
+        .iter()
+        .find(|entry| entry["name"] == "exec_command")
+        .unwrap();
+    let outcome = &call["tool_outcome"];
+    assert_eq!(call["ok"], false);
+    assert_eq!(outcome["call"]["record"]["offset"], call_at);
+    assert_eq!(outcome["results"][0]["offset"], denial_at);
+    assert_eq!(outcome["results"][0]["denial"], "declined");
+    assert_eq!(outcome["results"][0]["protocol_ok"], false);
+    assert!(outcome["results"][0]["exit_code"].is_null());
+    assert!(outcome["results"][1]["ok"].is_null());
+    assert!(outcome["pending"].is_null());
+    let row = focused_metadata(&source, key).unwrap().unwrap().0;
+    assert_eq!(row.details.unwrap()["errors"], 1);
+    let annotations = selected::annotations(
+        &source,
+        key,
+        selected::AnnotationRequest {
+            kind: "errors",
+            first: 0,
+            limit: 10,
+        },
+    )
+    .unwrap()
+    .unwrap()
+    .annotations
+    .unwrap();
+    assert_eq!(annotations.total, 1);
+    assert_eq!(annotations.addresses[0].record.offset, call_at);
+}
+
+#[test]
+fn warehouse_copilot_outcomes_use_call_blocks_and_recorded_turn_closure() {
+    let mut fixture = Fixture::new("tool-outcomes-copilot");
+    let key = "01234567-89ab-4cde-8123-456789abcdef";
+    let path = fixture.copilot(key);
+    for record in [
+        json!({"type":"user.message","id":"prompt","data":{"content":"Check workspace"}}),
+        json!({"type":"assistant.turn_start","id":"turn-start","data":{"turnId":"0"}}),
+        json!({"type":"tool.execution_complete","id":"orphan",
+            "data":{"toolCallId":"unmatched","success":true}}),
+    ] {
+        append_native(&path, record);
+    }
+    let call_at = fs::metadata(&path).unwrap().len();
+    append_native(
+        &path,
+        json!({"type":"assistant.message","id":"calls","data":{"turnId":"0","toolRequests":[
+            {"toolCallId":"shell","name":"bash","arguments":{"command":"false"}},
+            {"toolCallId":"unmatched","name":"view","arguments":{"path":"fixture.txt"}},
+            {"toolCallId":"denied","name":"edit","arguments":{}},
+            {"toolCallId":"unknown","name":"bash","arguments":{"command":"pwd"}}
+        ]}}),
+    );
+    for record in [
+        json!({"type":"tool.execution_complete","id":"shell-result",
+            "data":{"toolCallId":"shell","success":true,"shellExecution":{"exitCode":7}}}),
+        json!({"type":"tool.execution_complete","id":"denied-result",
+            "data":{"toolCallId":"denied","error":{"code":"denied","message":"Fixture denial"}}}),
+        json!({"type":"tool.execution_complete","id":"unknown-result",
+            "data":{"toolCallId":"unknown","success":true}}),
+    ] {
+        append_native(&path, record);
+    }
+    scan_file(&path, "copilot", &mut fixture.cache, &mut false).unwrap();
+    let read = |fixture: &Fixture| {
+        let source = fixture.source(&[&path]);
+        let page = selected::latest_page(&fixture.options, &source, key, 16, None)
+            .unwrap()
+            .unwrap();
+        let entries = selected::render::entries(&page, source.namespace.as_str(), key, 0);
+        let outcomes: BTreeMap<_, _> = entries
+            .into_iter()
+            .filter_map(|entry| {
+                let outcome = entry.get("tool_outcome")?;
+                let id = outcome["native_call_id"].as_str()?.to_owned();
+                Some((id, outcome.clone()))
+            })
+            .collect();
+        let row = focused_metadata(&source, key).unwrap().unwrap().0;
+        let markers = selected::annotations(
+            &source,
+            key,
+            selected::AnnotationRequest {
+                kind: "errors",
+                first: 0,
+                limit: 10,
+            },
+        )
+        .unwrap()
+        .unwrap()
+        .annotations
+        .unwrap();
+        assert_eq!(row.details.unwrap()["errors"], markers.total);
+        (outcomes, markers)
+    };
+    let (open, marks) = read(&fixture);
+    assert_eq!(open.len(), 4);
+    assert_eq!(open["shell"]["results"][0]["protocol_ok"], true);
+    assert_eq!(open["shell"]["results"][0]["exit_code"], 7);
+    assert_eq!(open["shell"]["results"][0]["ok"], false);
+    assert_eq!(open["denied"]["call"]["record"]["offset"], call_at);
+    assert_eq!(open["denied"]["call"]["block"], 2);
+    assert_eq!(open["denied"]["results"][0]["denial"], "declined");
+    assert!(open["denied"]["results"][0]["protocol_ok"].is_null());
+    assert_eq!(open["unknown"]["results"][0]["protocol_ok"], true);
+    assert!(open["unknown"]["results"][0]["ok"].is_null());
+    assert!(open["unknown"]["pending"].is_null());
+    assert_eq!(open["unmatched"]["liveness"]["kind"], "unavailable");
+    assert_eq!(open["unmatched"]["pending"], "unknown");
+    assert_eq!(open["unmatched"]["results"], json!([]));
+    assert_eq!(marks.total, 2);
+
+    append_native(
+        &path,
+        json!({"type":"assistant.turn_end","id":"turn-end","data":{"turnId":"0"}}),
+    );
+    scan_file(&path, "copilot", &mut fixture.cache, &mut false).unwrap();
+    let (closed, marks) = read(&fixture);
+    assert_eq!(closed["unmatched"]["pending"], "unfinished");
+    assert_eq!(closed["unmatched"]["liveness"]["kind"], "unavailable");
+    assert_eq!(
+        closed["unmatched"]["call"]["record"],
+        open["unmatched"]["call"]["record"]
+    );
+    assert_eq!(marks.total, 3);
+    assert!(
+        marks
+            .addresses
+            .iter()
+            .any(|address| { address.record.offset == call_at && address.block == 1 })
     );
 }
 
@@ -3879,7 +4050,7 @@ fn warehouse_retained_tool_expansion_reads_the_frozen_reply() {
         .iter()
         .find(|record| !record.causal.calls.is_empty())
         .unwrap();
-    let reply = call.causal.calls[0].replies.first().unwrap();
+    let reply = call.causal.calls[0].display_reply().unwrap();
     assert_eq!(
         component.reply_records[&(call.address.path.clone(), reply.o)]["message"]["content"][0]["content"],
         "original output"
@@ -4613,6 +4784,15 @@ fn warehouse_list_runtime_rejects_pid_reuse_and_tracks_wait() {
         serde_json::from_slice::<serde_json::Value>(&reply.body).unwrap()["session"]["activity"]
             .clone()
     };
+    let pending = page["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["tool_outcome"]["native_call_id"] == "pending-tool")
+        .unwrap();
+    assert_eq!(pending["tool_outcome"]["pending"], "live");
+    assert_eq!(pending["tool_outcome"]["liveness"]["kind"], "running");
+    assert_eq!(pending["tool_outcome"]["results"], json!([]));
     let activity = home_activity();
     assert_eq!(activity[0], "Read");
     assert_eq!(activity[1], "/work/note");

@@ -1,7 +1,7 @@
 //! Selected warehouse positions and origin-local byte proofs.
 use super::{
-    Availability, CatalogReadScope, Ledger, ReadError, Source, Stat, current_identity, encode,
-    index, warehouse,
+    Availability, CatalogReadScope, Ledger, ReadError, RuntimeStatus, Source, Stat,
+    current_identity, encode, index, warehouse,
 };
 pub(super) use crate::session_route::NativeRecordAddress as Address;
 use crate::{
@@ -252,10 +252,9 @@ const TOOL_RESULTS: &str = "WITH call_at AS MATERIALIZED (
     GROUP BY c.call_id,c.pos,c.block HAVING count(*)=1
 )
 SELECT coalesce(r.ts,-9223372036854775808),r.pos,r.block,r.occurrence,r.kind,
-       r.ts,r.failed,r.flags,r.correlation
+       r.ts,r.failed,r.flags,r.correlation,r.denial,r.protocol_ok,r.exit_code
 FROM unique_call c CROSS JOIN fact_tool_result r ON r.source=?1 AND r.call_id=c.call_id
-  AND ((r.call_pos IS NULL AND r.kind<>'copilot-execution')
-       OR (r.call_pos=c.pos AND r.call_block=c.block))
+  AND r.call_pos=c.pos AND r.call_block=c.block
 WHERE r.pos<?4 AND r.kind<>'yield_poll' ORDER BY 1,r.pos,r.block,r.occurrence LIMIT ?5";
 
 #[cfg(test)]
@@ -499,7 +498,7 @@ pub(super) struct Component {
     #[cfg(test)]
     pub(super) member_count: usize,
     pub(super) latest_turn: Option<causal::TurnStart>,
-    pub(super) runtime_status: Option<&'static str>,
+    pub(super) runtime: RuntimeStatus,
     pub(super) records: Vec<Record>,
     pub(super) reply_records: BTreeMap<(String, u64), serde_json::Value>,
     pub(super) fields: Fields,
@@ -520,7 +519,12 @@ impl Component {
         if self.identity.read_scope == CatalogReadScope::RetainedHistory {
             return self.identity.generation.clone();
         }
-        current_errors_generation(&self.identity.generation, self.runtime_status)
+        current_errors_generation(&self.identity.generation, &self.runtime)
+    }
+
+    pub(super) fn can_classify_pending(&self) -> bool {
+        self.identity.read_scope == CatalogReadScope::RetainedHistory
+            || self.runtime.can_classify_pending()
     }
 }
 
@@ -531,10 +535,11 @@ pub(super) struct TranscriptObservation {
     pub(super) total: i64,
 }
 
-pub(super) fn current_errors_generation(generation: &str, status: Option<&str>) -> String {
+pub(super) fn current_errors_generation(generation: &str, runtime: &RuntimeStatus) -> String {
     let mut digest = Sha256::new();
     digest.update(generation.as_bytes());
-    digest.update(status.unwrap_or("off").as_bytes());
+    digest.update(runtime.state.unwrap_or("off").as_bytes());
+    digest.update([u8::from(runtime.can_classify_pending())]);
     format!("{:x}", digest.finalize())
 }
 
@@ -1232,29 +1237,22 @@ struct PendingRuntime {
 }
 
 impl PendingRuntime {
-    fn retained(harness: &str) -> Self {
+    fn retained() -> Self {
         Self {
-            include: harness != "copilot",
+            include: true,
             ..Self::default()
         }
     }
-}
 
-pub(super) fn live_pending(harness: &str, status: Option<&str>) -> bool {
-    harness != "copilot" && matches!(status, Some("work" | "wait"))
-}
-
-impl PendingRuntime {
-    fn current(harness: &str, status: Option<&str>, turn: Option<&causal::TurnStart>) -> Self {
-        let mut runtime = Self::retained(harness);
-        runtime.work = status == Some("work");
-        if live_pending(harness, status) {
-            runtime.boundary = turn.map(|turn| {
+    fn current(runtime: &RuntimeStatus, turn: Option<&causal::TurnStart>) -> Self {
+        Self {
+            include: runtime.can_classify_pending(),
+            work: runtime.state == Some("work"),
+            boundary: turn.filter(|_| runtime.live_pending()).map(|turn| {
                 let at = turn.position;
                 (at.time, at.source, at.offset)
-            });
+            }),
         }
-        runtime
     }
 }
 
@@ -1280,7 +1278,7 @@ pub(super) fn pending_counts_runtime(
     row: &super::Row,
     turn: Option<&causal::TurnStart>,
 ) -> Result<(bool, bool, String), ReadError> {
-    let runtime = PendingRuntime::current(&row.harness, row.status, turn);
+    let runtime = PendingRuntime::current(&row.runtime, turn);
     Ok((runtime.include, runtime.work, encode(&runtime.boundary)?))
 }
 
@@ -1300,20 +1298,23 @@ fn annotation_page(
         })
         .collect::<Vec<_>>();
     let mut statement = db
-        .prepare_cached(include_str!("annotation_page.sql"))
+        .prepare_cached(concat!(
+            include_str!("tool_call_state.sql"),
+            include_str!("annotation_page.sql")
+        ))
         .map_err(index)?;
     let mut rows = statement
-        .query(params![
-            encode(&members_json)?,
-            request.kind,
-            crate::events::ACK,
-            crate::events::UNKNOWN,
-            request.limit,
-            request.first,
-            runtime.include,
-            runtime.work,
-            encode(&runtime.boundary)?
-        ])
+        .query(named_params! {
+            ":members": encode(&members_json)?,
+            ":kind": request.kind,
+            ":ack": crate::events::ACK,
+            ":unknown": crate::events::UNKNOWN,
+            ":limit": request.limit,
+            ":first": request.first,
+            ":pending": runtime.include,
+            ":work": runtime.work,
+            ":boundary": encode(&runtime.boundary)?,
+        })
         .map_err(index)?;
     let mut result = AnnotationPage {
         total: 0,
@@ -1387,12 +1388,11 @@ struct ActiveTool {
 fn active_tool_candidate(
     db: &rusqlite::Connection,
     component: i64,
-    harness: &str,
 ) -> Result<Option<ActiveTool>, ReadError> {
     let active = db
         .prepare_cached(include_str!("active_tool.sql"))
         .map_err(index)?
-        .query_row(params![component, harness], |row| {
+        .query_row(params![component, crate::events::ACK], |row| {
             let Some(since) = row.get(6)? else {
                 return Ok(None);
             };
@@ -1430,7 +1430,7 @@ pub(super) fn active_tool(
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .map_err(index)?;
-    let Some(active) = active_tool_candidate(db, component, harness)? else {
+    let Some(active) = active_tool_candidate(db, component)? else {
         return Ok(None);
     };
     let at = active.position;
@@ -2464,20 +2464,18 @@ fn read_current(
     }
     let members = format!("{:x}", witness.finalize());
     let binding = component_binding(&selection, &members)?;
-    let runtime_status = if direction == Direction::Reverse
+    let runtime = if matches!(target, Target::Page(..) | Target::Address(..))
         || include_home_activity
         || matches!(target, Target::Annotations(_))
     {
         super::selected_runtime_status(db, source, owner, read_view)?
     } else {
-        None
+        RuntimeStatus::default()
     };
     let need_pending_turn = matches!(target, Target::PendingBoundary)
-        || (live_pending(&harness, runtime_status)
-            && (matches!(
-                target,
-                Target::Page(_, Direction::Reverse) | Target::Address(_, Some(_), None)
-            ) || matches!(target, Target::Annotations(request) if request.kind == "errors")));
+        || (runtime.live_pending()
+            && (matches!(target, Target::Page(..) | Target::Address(..))
+                || matches!(target, Target::Annotations(request) if request.kind == "errors")));
     if let Target::Address(_, Some(expected), _) = target
         && expected != binding
     {
@@ -2552,8 +2550,8 @@ fn read_current(
     } else {
         BTreeMap::new()
     };
-    let home_activity = if include_home_activity && runtime_status == Some("work") {
-        active_tool_candidate(db, component, &harness)?
+    let home_activity = if include_home_activity && runtime.state == Some("work") {
+        active_tool_candidate(db, component)?
     } else {
         None
     };
@@ -2656,7 +2654,7 @@ fn read_current(
             request,
             &annotation_members,
             if request.kind == "errors" {
-                PendingRuntime::current(&harness, runtime_status, latest_turn.as_ref())
+                PendingRuntime::current(&runtime, latest_turn.as_ref())
             } else {
                 PendingRuntime::default()
             },
@@ -2921,7 +2919,7 @@ fn read_current(
     {
         detail.set_parent(parent, details);
     }
-    let runtime_status = metadata.as_ref().map_or(runtime_status, |row| row.status);
+    let runtime = metadata.as_ref().map_or(runtime, |row| row.runtime.clone());
     let (_, harness, native_id) = owner_identity;
     let identity = super::present_identity(
         source,
@@ -2954,7 +2952,7 @@ fn read_current(
         metadata: metadata.filter(|_| include_metadata),
         retained_metadata: None,
         latest_turn,
-        runtime_status,
+        runtime,
         records,
         reply_records,
         fields,

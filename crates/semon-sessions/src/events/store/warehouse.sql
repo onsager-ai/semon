@@ -133,7 +133,8 @@ CREATE TABLE fact_tool_result (
   kind TEXT NOT NULL, occurrence INTEGER NOT NULL, ordinal INTEGER,
   call_id TEXT NOT NULL, call_pos INTEGER, call_block INTEGER, ts INTEGER,
   failed INTEGER NOT NULL, flags INTEGER NOT NULL, correlation TEXT,
-  denial TEXT, exit_code INTEGER, target TEXT,
+  denial TEXT, protocol_ok INTEGER CHECK(protocol_ok IN (0,1)), exit_code INTEGER, target TEXT,
+  CHECK((call_pos IS NULL)=(call_block IS NULL) AND (call_pos IS NULL OR call_pos<=pos)),
   PRIMARY KEY(source,pos,block,kind,occurrence)
 ) STRICT, WITHOUT ROWID;
 CREATE TABLE fact_relay_send (
@@ -412,8 +413,7 @@ WITH unique_calls AS (
 SELECT c.source,c.pos,c.call_id,r.pos AS result_pos FROM fact_tool_call c
 JOIN unique_calls u USING(source,call_id)
 LEFT JOIN fact_tool_result r ON r.source=c.source AND r.call_id=c.call_id
-  AND ((r.call_pos IS NULL AND r.kind<>'copilot-execution')
-       OR (r.call_pos=c.pos AND r.call_block=c.block));
+  AND r.call_pos=c.pos AND r.call_block=c.block;
 
 -- Precedence and cycle qualification cross lineage boundaries at read time.
 CREATE VIEW parent_selection AS

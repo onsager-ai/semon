@@ -844,26 +844,22 @@ pub(crate) fn home_with_mode(
                         None,
                     );
                     let answer = if call.tool == "AskUserQuestion" {
-                        call.replies
-                            .iter()
-                            .rev()
-                            .find(|reply| reply.f & crate::events::ACK == 0)
-                            .and_then(|reply| {
-                                if reply.e || reply.f & crate::events::DENIED != 0 {
-                                    return Some(json!([]));
-                                }
-                                let body = component
-                                    .reply_records
-                                    .get(&(record.address.path.clone(), reply.o))?;
-                                Some(crate::model::overview_text(
-                                    &json!({
-                                        "kind":"answer","block":reply.b,"question_block":call.block,
-                                        "structured":reply.f & crate::events::ANSWERED != 0,
-                                    }),
-                                    body,
-                                    Some(&record.native),
-                                ))
-                            })
+                        call.display_reply().and_then(|reply| {
+                            if reply.e || reply.f & crate::events::DENIED != 0 {
+                                return Some(json!([]));
+                            }
+                            let body = component
+                                .reply_records
+                                .get(&(record.address.path.clone(), reply.o))?;
+                            Some(crate::model::overview_text(
+                                &json!({
+                                    "kind":"answer","block":reply.b,"question_block":call.block,
+                                    "structured":reply.f & crate::events::ANSWERED != 0,
+                                }),
+                                body,
+                                Some(&record.native),
+                            ))
+                        })
                     } else {
                         None
                     };

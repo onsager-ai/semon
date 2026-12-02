@@ -960,14 +960,27 @@ fn copilot_observations_match_semantic_catalog_at_admission() {
     assert_eq!(
         rows(
             &db,
-            "SELECT pos,call_pos,exit_code,failed FROM fact_tool_result WHERE call_id='shell'"
+            "SELECT pos,call_pos,call_block,protocol_ok,exit_code,failed
+             FROM fact_tool_result WHERE call_id='shell'"
         ),
         [vec![
             integer(offsets[4]),
             integer(offsets[3]),
+            integer(0),
+            integer(0),
             integer(7),
             integer(1)
         ],]
+    );
+    assert_eq!(
+        rows(
+            &db,
+            "SELECT pos,call_pos,call_block FROM fact_tool_result WHERE call_id='duplicate' ORDER BY pos"
+        ),
+        [
+            vec![integer(offsets[5]), integer(offsets[3]), integer(1)],
+            vec![integer(offsets[13]), Sql::Null, Sql::Null],
+        ]
     );
     assert!(rows(&db, "SELECT * FROM fact_parent_observation").is_empty());
     assert!(rows(&db, "SELECT * FROM fact_subagent_event").is_empty());

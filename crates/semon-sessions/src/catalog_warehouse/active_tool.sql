@@ -21,7 +21,17 @@ FROM running call
 CROSS JOIN events e ON e.file_id=call.file_id AND e.extra=0 AND e.seq=call.seq
 CROSS JOIN fact_record r ON r.source=call.source AND r.pos=e.o AND r.block=0 AND NOT r.gap
 CROSS JOIN members m ON m.source=call.source
-WHERE e.k='tool' AND m.harness=?2 AND r.pos<call.end
+CROSS JOIN fact_tool_call c ON c.source=call.source AND c.pos=r.pos AND c.block=e.b AND c.call_id=e.id
+WHERE e.k='tool' AND r.pos<call.end
+  AND (SELECT count(*) FROM fact_tool_call a WHERE a.source=c.source AND a.pos=c.pos AND a.block=c.block)=1
+  AND (SELECT count(*) FROM fact_tool_call a INDEXED BY tool_call_identity
+       WHERE a.source=c.source AND a.call_id=c.call_id AND a.pos<call.end)=1
+  AND NOT EXISTS (
+      SELECT 1 FROM fact_tool_result answer INDEXED BY tool_result_identity
+      WHERE answer.source=c.source AND answer.call_id=c.call_id AND answer.pos<call.end
+        AND answer.call_pos=c.pos AND answer.call_block=c.block
+        AND (answer.flags & ?2=0 OR answer.kind IN ('yield_closed','yield_poll_wrapper'))
+  )
   AND NOT EXISTS (
       SELECT 1 FROM fact_relation_observation edge
       CROSS JOIN members old ON old.source=edge.source AND edge.pos<old.end

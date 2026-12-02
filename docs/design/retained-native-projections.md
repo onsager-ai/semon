@@ -61,11 +61,23 @@ native manifests remain outside Current scope. Explicit retained-history reads
 can inspect past identity without gaining current control authority.
 
 Pending slot outcomes record the absence of a final native result, separately
-from a recorded result with unknown exit status. Recipes never store live flags
-or elapsed runtime. A current read may display an active call only when qualified
-activity identifies that exact tool and start time; after that observation ends,
-the same pending recipe reports a result not recorded. Retained history cannot
-gain runtime authority from this display metadata.
+from a recorded result with unknown exit status. The Event Index attaches a
+result to the source-relative offset and block of its native call. Unmatched
+results keep their own position and a null call anchor. A repeated native call
+ID is ambiguous within the selected prefix. Readers do not attach a result
+reported before the call or match across physical sources.
+
+Selected transcript tool entries expose `tool_outcome` with the call address,
+its qualification, and the anchored result observations. Each observation
+keeps the nullable result, denial, protocol success and exit code independently.
+An acknowledgement does not close a call. A later result with unknown outcome
+does not erase an earlier known outcome. The process liveness and the pending
+display state are separate. A qualified unmatched call can be live in the
+current working turn, unfinished with a known closure, or unknown when the
+evidence cannot establish either. A recorded turn ending can establish an
+unfinished call even when process liveness is unavailable. Retained history
+reports unfinished calls against its frozen prefix and has no current process
+observation. Recipes never store live flags or elapsed runtime.
 
 The Index records one usage observation contract for response usage and
 cumulative snapshots. It preserves native usage identity, record identity,

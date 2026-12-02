@@ -609,7 +609,7 @@ pub(super) fn read_frozen(
             &binding,
             request,
             &annotation_members,
-            PendingRuntime::retained(&harness),
+            PendingRuntime::retained(),
         )?)
     } else {
         None
@@ -922,7 +922,7 @@ pub(super) fn read_frozen(
         #[cfg(test)]
         member_count,
         latest_turn,
-        runtime_status: None,
+        runtime: Default::default(),
         records,
         reply_records,
         fields,

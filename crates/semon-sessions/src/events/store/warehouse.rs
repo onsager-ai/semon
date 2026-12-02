@@ -710,15 +710,20 @@ fn write_fact(
             call,
             reply,
             denial,
+            protocol_ok,
             exit_code,
             target,
             kind,
         } => {
-            let call_pos = call.as_ref().map(|call| int(call.offset));
+            let call_pos = call
+                .as_ref()
+                .map(|call| i64::try_from(call.offset))
+                .transpose()
+                .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
             let call_block = call.as_ref().map(|call| call.block);
             at!(fact_tool_result,kind=>kind,call_id=>id,call_pos=>call_pos,call_block=>call_block,
                 ts=>reply.t,failed=>reply.e,flags=>reply.f,correlation=>reply.m,denial=>denial,
-                exit_code=>exit_code,target=>target)?;
+                protocol_ok=>protocol_ok,exit_code=>exit_code,target=>target)?;
             if batch.harness == "copilot" {
                 return Ok(());
             }

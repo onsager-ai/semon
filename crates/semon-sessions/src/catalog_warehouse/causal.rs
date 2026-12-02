@@ -335,7 +335,7 @@ pub(in super::super) struct CallSlot {
     pub(in super::super) id: String,
     pub(in super::super) tool: String,
     pub(in super::super) block: u32,
-    pub(in super::super) replies: Vec<crate::events::Reply>,
+    pub(in super::super) replies: Vec<CallReply>,
     pub(super) yield_started: Option<u64>,
     pub(super) yield_open: bool,
     pub(super) polls: Vec<u64>,
@@ -343,6 +343,15 @@ pub(in super::super) struct CallSlot {
     pub(super) qualified: bool,
     pub(super) background: bool,
     pub(super) background_end: Option<BackgroundEnd>,
+}
+
+#[derive(Debug)]
+pub(in super::super) struct CallReply {
+    pub(super) reply: crate::events::Reply,
+    pub(super) kind: String,
+    pub(super) denial: Option<String>,
+    pub(super) protocol_ok: Option<bool>,
+    pub(super) exit_code: Option<i64>,
 }
 
 #[derive(Debug)]
@@ -441,7 +450,16 @@ impl CallSlot {
         self.replies
             .iter()
             .rev()
+            .map(|result| &result.reply)
             .find(|reply| reply.f & crate::events::ACK == 0)
+    }
+
+    pub(super) fn outcome(&self) -> Option<bool> {
+        self.replies
+            .iter()
+            .rev()
+            .find(|result| result.reply.f & (crate::events::ACK | crate::events::UNKNOWN) == 0)
+            .map(|result| !result.reply.e)
     }
 }
 
@@ -515,20 +533,27 @@ impl Inputs {
                 if replies.len() == 128 {
                     return Err(index("Selected reply budget exhausted"));
                 }
-                let (reply, kind) = position(row, at.source).map_err(index)?;
+                let (reply, _) = position(row, at.source).map_err(index)?;
                 let offset = u64::try_from(reply.offset).map_err(index)?;
-                match kind.as_deref() {
-                    Some("yield_started") => yield_started = Some(offset),
-                    Some("yield_closed") => yield_closed = true,
+                let kind: String = row.get(4).map_err(index)?;
+                match kind.as_str() {
+                    "yield_started" => yield_started = Some(offset),
+                    "yield_closed" => yield_closed = true,
                     _ => (),
                 }
-                replies.push(crate::events::Reply {
-                    o: offset,
-                    b: u32::try_from(reply.block).map_err(index)?,
-                    t: row.get(5).map_err(index)?,
-                    e: row.get(6).map_err(index)?,
-                    f: row.get(7).map_err(index)?,
-                    m: row.get(8).map_err(index)?,
+                replies.push(CallReply {
+                    reply: crate::events::Reply {
+                        o: offset,
+                        b: u32::try_from(reply.block).map_err(index)?,
+                        t: row.get(5).map_err(index)?,
+                        e: row.get(6).map_err(index)?,
+                        f: row.get(7).map_err(index)?,
+                        m: row.get(8).map_err(index)?,
+                    },
+                    kind,
+                    denial: row.get(9).map_err(index)?,
+                    protocol_ok: row.get(10).map_err(index)?,
+                    exit_code: row.get(11).map_err(index)?,
                 });
             }
             let mut polls = Vec::new();
@@ -576,9 +601,8 @@ impl Inputs {
             };
             let has_operations: bool = row.get(3).map_err(index)?;
             if !has_operations
-                || call.display_reply().map_or(call.qualified, |reply| {
-                    reply.e && reply.f & crate::events::UNKNOWN == 0
-                })
+                || call.outcome() == Some(false)
+                || (call.display_reply().is_none() && call.qualified)
             {
                 calls.push(call);
             }

@@ -31,8 +31,9 @@ WITH members AS MATERIALIZED (
   LEFT JOIN fact_tool_result t ON (t.source,t.pos,t.block,t.kind,t.occurrence)=(
     SELECT r.source,r.pos,r.block,r.kind,r.occurrence FROM fact_tool_result r
     WHERE r.source=c.source AND r.call_id=c.call_id AND r.pos>c.pos AND r.pos<c.end
-      AND ((r.call_pos=c.pos AND r.call_block=c.block) OR (r.call_pos IS NULL AND 1=(
-        SELECT count(*) FROM fact_tool_call a WHERE a.source=c.source AND a.call_id=c.call_id AND a.pos<c.end)))
+      AND r.call_pos=c.pos AND r.call_block=c.block
+      AND (SELECT count(*) FROM fact_tool_call a
+        WHERE a.source=c.source AND a.call_id=c.call_id AND a.pos<c.end)=1
       AND (c.harness<>'codex' OR (r.flags & ?3)=0 OR
            c.tool IN ('request_user_input_async','functions.request_user_input_async'))
     ORDER BY r.pos DESC,r.block DESC,r.occurrence DESC LIMIT 1)

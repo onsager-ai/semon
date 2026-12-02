@@ -192,6 +192,7 @@ pub(crate) enum Fact {
         call: Option<Position>,
         reply: Reply,
         denial: Option<String>,
+        protocol_ok: Option<bool>,
         exit_code: Option<i64>,
         target: Option<String>,
         kind: &'static str,

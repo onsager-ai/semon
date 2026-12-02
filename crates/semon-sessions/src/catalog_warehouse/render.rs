@@ -1,7 +1,7 @@
 //! Render a selected window using only records already verified by the warehouse reader.
 use super::{Component, Record};
 use crate::{
-    events::{SignalKind, UNKNOWN},
+    events::{ACK, SignalKind, UNKNOWN},
     model::{self, Background, BgEnd, Shown, SignalData, Slot, SlotFile, SlotKind},
     session_route::NativeEntryAddress,
     tx::{self, Lines, RenderContext},
@@ -242,19 +242,20 @@ fn render<T>(
         }
         for call in &record.causal.calls {
             let reply = call.display_reply().cloned();
-            let shown = match reply.as_ref() {
-                Some(reply) if reply.f & UNKNOWN != 0 => Shown::Unknown,
-                Some(reply) if reply.e => Shown::Err,
-                Some(_) => Shown::Ok,
-                None if component.harness == "copilot" || !call.qualified => Shown::Unknown,
+            let shown = match call.outcome() {
+                Some(false) => Shown::Err,
+                Some(true) => Shown::Ok,
+                None if reply.is_some() || !call.qualified || !component.can_classify_pending() => {
+                    Shown::Unknown
+                }
                 None if call.yield_started.is_some() => {
-                    if call.yield_open && component.runtime_status == Some("work") {
+                    if call.yield_open && component.runtime.state == Some("work") {
                         Shown::Live
                     } else {
                         Shown::Unfinished
                     }
                 }
-                None if matches!(component.runtime_status, Some("work" | "wait"))
+                None if component.runtime.live_pending()
                     && component.latest_turn.is_some()
                     && component.latest_turn == record.causal.turn =>
                 {
@@ -379,6 +380,35 @@ fn render<T>(
                 entry["turn"] = json!(turn);
             }
             entry["entry_id"] = json!(entry_id);
+            if let SlotKind::Tool { shown, .. } | SlotKind::Yielded { shown, .. } = slot.kind
+                && let Some(call) = record.causal.calls.iter().find(|call| call.block == slot.block)
+            {
+                let pending = match shown {
+                    Shown::Live => Some("live"),
+                    Shown::Unfinished => Some("unfinished"),
+                    Shown::Unknown if call.display_reply().is_none() => Some("unknown"),
+                    _ => None,
+                };
+                let results: Vec<_> = call
+                    .replies
+                    .iter()
+                    .map(|result| {
+                        let reply = &result.reply;
+                        json!({
+                            "offset": reply.o, "block": reply.b, "kind": result.kind,
+                            "ok": (reply.f & (ACK | UNKNOWN) == 0).then_some(!reply.e),
+                            "acknowledgement": reply.f & ACK != 0,
+                            "denial": result.denial, "protocol_ok": result.protocol_ok,
+                            "exit_code": result.exit_code,
+                        })
+                    })
+                    .collect();
+                entry["tool_outcome"] = json!({
+                    "call": entry["address"], "native_call_id": call.id,
+                    "qualified": call.qualified, "results": results, "pending": pending,
+                    "liveness": component.runtime.liveness(),
+                });
+            }
             let field = field_at(component, record, slot);
             let has_clipped_output = entry["more"].as_array()
                 .is_some_and(|parts| parts.iter().any(|part| part == "out"));

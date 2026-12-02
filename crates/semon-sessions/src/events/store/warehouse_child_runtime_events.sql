@@ -24,7 +24,7 @@ WITH parent_member AS MATERIALIZED (
     SELECT r.failed FROM parent_member m
     JOIN fact_claude_call c ON c.source=m.source AND c.call_id=?4
     JOIN fact_tool_result r ON r.source=c.source AND r.call_id=c.call_id AND r.pos>=c.pos
-      AND (r.call_pos IS NULL OR (r.call_pos=c.pos AND r.call_block=c.block))
+      AND r.call_pos=c.pos AND r.call_block=c.block
     WHERE r.flags & ?7=0 ORDER BY r.ts DESC,r.source,r.pos DESC LIMIT 1
 )
 SELECT kind,failed FROM (SELECT kind,failed,0 AS fallback,ts,source,pos,block,occurrence FROM evidence
