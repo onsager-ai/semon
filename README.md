@@ -158,13 +158,19 @@ a new code replaces the previous one. Three wrong guesses burn it, and three
 burns within an hour pause pairing for thirty minutes. Refusals reveal no details.
 
 One process and port serve pairing, push and the Viewer over received machines.
+Add `--include-local` to `semon receive` to include the receiver host's native
+sessions in that Viewer. The host appears under its hostname with the source key
+`local`, using the same native homes, index cache and archive custody as
+`semon sessions --serve`. The default Viewer includes received machines only.
+
 Semon authenticates all three: `/v1/pair` accepts only the one-time code,
 `/v1/push/*` accepts only that machine's write token, and Viewer pages/APIs accept
 only an owner read token. Open the printed `/?t=TOKEN` URL; it sets an
 `HttpOnly; SameSite=Lax` session cookie and redirects without the token. Lax cookies are withheld on cross-site POSTs; cookie-authenticated POSTs still require the receiver's exact admitted Origin.
 HTTPS public URLs add `Secure`. API clients may send `Authorization: Bearer TOKEN`.
-Read tokens are stored only as hashes, survive restarts, and read all received
-history until revoked. `semon token --dir DIR --list` prints IDs, scopes and creation
+Read tokens are stored only as hashes, survive restarts, and grant access to all
+history served by the Viewer until revoked, including local history when opted
+in. `semon token --dir DIR --list` prints IDs, scopes and creation
 times, never secrets; `semon token --dir DIR --revoke ID` invalidates the token
 and its cookies on the next request. Creation and revocation are audited.
 
@@ -247,7 +253,12 @@ keep that directory unchanged and re-enroll into a new receiver directory.
 A received directory without a machine record is skipped with a re-enrollment warning; recorded machines remain available;
 Semon never deletes or moves retained logs.
 
-`semon receive` serves the received machines directly. For a separate local view, use `semon sessions --serve --machines DIR` ([See all your machines](#see-all-your-machines)).
+A retained loopback copy keeps its generated machine ID and remains a separate
+source. If both sources contain the same native session ID, select the source
+in the Viewer to open its transcript. A link that specifies only that native ID
+returns an ambiguity error. Enabling `--include-local` leaves the copy in place.
+For a separate local view, use `semon sessions --serve --machines DIR`
+([See all your machines](#see-all-your-machines)).
 
 ## See all your machines
 

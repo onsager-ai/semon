@@ -227,7 +227,11 @@ struct PushArgs {
 
 /// `semon receive`: serve pushes, or manage the tokens that may push.
 enum ReceiveArgs {
-    Serve(semon_push::serve::ServeOptions, Option<String>),
+    Serve {
+        options: semon_push::serve::ServeOptions,
+        public_url: Option<String>,
+        include_local: bool,
+    },
     Machines {
         dir: PathBuf,
     },
@@ -1189,7 +1193,7 @@ fn parse_push_args(mut arguments: impl Iterator<Item = String>) -> Result<PushAr
     })
 }
 
-/// `semon receive --dir DIR [--listen ADDR] [--public-url HTTPS_URL]`.
+/// Parse receiver service options or a receiver-local management command.
 fn parse_receive_args(arguments: impl Iterator<Item = String>) -> Result<ReceiveArgs, String> {
     let mut arguments = arguments.peekable();
     if arguments
@@ -1226,6 +1230,7 @@ fn parse_receive_args(arguments: impl Iterator<Item = String>) -> Result<Receive
         };
     }
     let mut public_url = None;
+    let mut include_local = false;
     let mut dir = None;
     let mut listen = semon_push::serve::DEFAULT_LISTEN.to_owned();
     let mut max_bytes = semon_push::receiver::DEFAULT_MAX_BYTES;
@@ -1240,6 +1245,7 @@ fn parse_receive_args(arguments: impl Iterator<Item = String>) -> Result<Receive
             "--listen" => listen = value()?,
             "--max-bytes" => max_bytes = parse_size(&value()?)?,
             "--public-url" => public_url = Some(semon_push::read_token::public_origin(&value()?)?),
+            "--include-local" => include_local = true,
             "-h" | "--help" => return Err(usage()),
             _ => return Err(format!("unknown receive argument: {argument}")),
         }
@@ -1253,7 +1259,11 @@ fn parse_receive_args(arguments: impl Iterator<Item = String>) -> Result<Receive
         listen,
         max_bytes,
     };
-    Ok(ReceiveArgs::Serve(options, public_url))
+    Ok(ReceiveArgs::Serve {
+        options,
+        public_url,
+        include_local,
+    })
 }
 
 /// A byte count: digits, optionally followed by K, M, G or T (powers of
@@ -1289,25 +1299,37 @@ fn run_receive(args: ReceiveArgs) -> Result<(), String> {
     match args {
         ReceiveArgs::Machines { dir } => receive_owner::machines(&dir),
         ReceiveArgs::Name { dir, id, name } => receive_owner::name(&dir, &id, name.as_deref()),
-        ReceiveArgs::Serve(options, public_url) => {
+        ReceiveArgs::Serve {
+            options,
+            public_url,
+            include_local,
+        } => {
             let server = semon_push::serve::Server::bind(&options)?;
             semon_push::read_token::configure(&options.dir, public_url.as_deref())
                 .map_err(|e| e.to_string())?;
-            // The receiver owns Raw and custody under this configured root.
-            let sessions = semon_sessions::Options {
+            let local = semon_sessions::Options {
+                index_recovery: semon_sessions::IndexRecovery::Local,
+                ..Default::default()
+            };
+            let received = semon_sessions::Options {
                 index_recovery: semon_sessions::IndexRecovery::Received {
                     root: options.dir.clone(),
                     custody: server.received_custody(),
                 },
-                ..Default::default()
+                ..local.clone()
+            };
+            let machines = if include_local {
+                vec![(String::new(), local.clone())]
+            } else {
+                Vec::new()
             };
             let viewer = semon_sessions::Viewer::received(
                 semon_sessions::ServeOptions {
-                    sessions: sessions.clone(),
-                    machines: vec![],
+                    sessions: local,
+                    machines,
                     received: Some(semon_sessions::ReceivedMachines::new(
                         options.dir.clone(),
-                        &sessions,
+                        &received,
                     )),
                     listen: options.listen.to_string(),
                 },
@@ -1341,7 +1363,7 @@ fn run_receive(args: ReceiveArgs) -> Result<(), String> {
 fn should_start_pricing_refresh(command: &Command) -> bool {
     matches!(
         command,
-        Command::Receive(ReceiveArgs::Serve(..))
+        Command::Receive(ReceiveArgs::Serve { .. })
             | Command::Mcp(_)
             | Command::Materialize(MaterializeArgs { watch: true, .. })
             | Command::Sessions(SessionsArgs { serve: true, .. })
@@ -2833,7 +2855,7 @@ fn usage() -> String {
         .chain(["proc"])
         .collect::<Vec<_>>()
         .join(",");
-    format!("Usage: semon receive --dir DIR [--listen ADDR] [--public-url https://HOST] [--max-bytes SIZE]\n\
+    format!("Usage: semon receive --dir DIR [--listen ADDR] [--public-url https://HOST] [--max-bytes SIZE] [--include-local]\n\
          Usage: semon pair --dir DIR\n\
          Usage: semon pair URL CODE\n\
          Usage: semon unpair [MACHINE_ID --dir DIR]\n\
@@ -2891,6 +2913,7 @@ fn usage() -> String {
          A push-protocol receiver for semon push from your other machines: it writes each machine's copy to\n\
          DIR/machines/ID/. It listens on 127.0.0.1:8735 by default; use --listen for a proxy-facing address.\n\
          Serve plain HTTP behind an HTTPS proxy. Legacy DIR/tokens is refused.\n\
+         --include-local adds this host's native sessions to the authenticated Viewer.\n\
          --max-bytes caps each machine's copy (20G by default); a push past it gets 507.")
 }
 
@@ -2911,6 +2934,7 @@ mod usage_tests {
         assert_eq!(base_lines.len(), 1, "{base_lines:?}");
         assert!(base_lines[0].contains("--public-url https://HOST"));
         assert!(base_lines[0].contains("--max-bytes SIZE"));
+        assert!(base_lines[0].contains("[--include-local]"));
 
         for expected in [
             "Usage: semon receive machines --dir DIR",
@@ -2958,10 +2982,11 @@ mod tests {
             })
         };
 
-        let receive = Command::Receive(ReceiveArgs::Serve(
-            semon_push::serve::ServeOptions::new(PathBuf::new()),
-            None,
-        ));
+        let receive = Command::Receive(ReceiveArgs::Serve {
+            options: semon_push::serve::ServeOptions::new(PathBuf::new()),
+            public_url: None,
+            include_local: false,
+        });
         let machines = Command::Receive(ReceiveArgs::Machines {
             dir: PathBuf::new(),
         });
@@ -3276,6 +3301,66 @@ mod tests {
             &["--model-json", "--serve"][..],
         ] {
             assert!(parse(refused).is_err(), "{refused:?}");
+        }
+    }
+
+    #[test]
+    fn receive_include_local_is_opt_in_and_combines_with_service_options() {
+        let default = parse_receive_args(["--dir", "/unused"].map(str::to_owned).into_iter());
+        assert!(matches!(
+            default,
+            Ok(ReceiveArgs::Serve {
+                include_local: false,
+                ..
+            })
+        ));
+
+        let args = [
+            "--include-local",
+            "--dir",
+            "/unused",
+            "--listen",
+            "127.0.0.1:8736",
+            "--public-url",
+            "https://viewer.example",
+            "--max-bytes",
+            "5G",
+        ];
+        let ReceiveArgs::Serve {
+            options,
+            public_url,
+            include_local,
+        } = parse_receive_args(args.map(str::to_owned).into_iter()).unwrap()
+        else {
+            panic!("expected receiver service options");
+        };
+        assert!(include_local);
+        assert_eq!(options.dir, Path::new("/unused"));
+        assert_eq!(options.listen.to_string(), "127.0.0.1:8736");
+        assert_eq!(public_url.as_deref(), Some("https://viewer.example"));
+        assert_eq!(options.max_bytes, 5u64 << 30);
+    }
+
+    #[test]
+    fn receive_include_local_requires_a_directory_and_service_mode() {
+        for args in [
+            &["--include-local"][..],
+            &["--dir", "/unused", "--include-local=false"],
+            &["--dir", "/unused", "--include-local", "custom-name"],
+            &["machines", "--dir", "/unused", "--include-local"],
+            &[
+                "name",
+                "machine-id",
+                "new-name",
+                "--dir",
+                "/unused",
+                "--include-local",
+            ],
+        ] {
+            assert!(
+                parse_receive_args(args.iter().map(|arg| (*arg).to_owned())).is_err(),
+                "{args:?}"
+            );
         }
     }
 
