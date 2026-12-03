@@ -1,6 +1,7 @@
 from contextlib import closing, redirect_stderr, redirect_stdout
 from datetime import date, datetime, timedelta, timezone
-from email.message import Message
+import gzip
+import http.client
 import io
 import json
 from pathlib import Path
@@ -10,11 +11,8 @@ import subprocess
 from tempfile import TemporaryDirectory
 import time
 import unittest
-from unittest.mock import patch
-from urllib.error import HTTPError, URLError
+from unittest.mock import Mock, call, patch
 from urllib.parse import parse_qs, urlsplit
-from urllib.request import HTTPHandler, HTTPSHandler, build_opener
-from urllib.response import addinfourl
 
 from scripts.pricing import digest_cost_readout as digest
 
@@ -93,6 +91,25 @@ def agy_fixture():
 
 def gateway_call(provider="codex", host="hp-code-2", stamp="2026-12-02T14:10:00Z", **fields):
     return {"t": stamp, "provider": provider, "callerKeyName": host, "access": "subscription", **fields}
+
+
+def magpie_response(body, *, status=200, headers=()):
+    wire = (f"HTTP/1.1 {status} Fixture\r\n"
+            f"Content-Length: {len(body)}\r\n"
+            + "".join(f"{name}: {value}\r\n" for name, value in headers)
+            + "\r\n").encode("ascii") + body
+    response = http.client.HTTPResponse(Mock(makefile=Mock(return_value=io.BytesIO(wire))))
+    response.begin()
+    return response
+
+
+def mock_magpie(*replies):
+    connection = Mock(spec=http.client.HTTPSConnection, sock=None)
+    connection.getresponse.side_effect = (
+        magpie_response(json.dumps(reply).encode()) if isinstance(reply, dict) else reply
+        for reply in replies
+    )
+    return patch.object(digest, "magpie_connection", return_value=connection)
 
 
 def magpie_day(rows=(), *, probes=None, cause=None, truncated=False):
@@ -921,8 +938,9 @@ class MagpieDigestTests(unittest.TestCase):
         with TemporaryDirectory() as temp:
             secrets = Path(temp) / "magpie.hdr"
             secrets.write_text(f"{header_name}: Bearer {credential}\n")
-            with patch.object(digest.MAGPIE_OPENER, "open", side_effect=URLError(f"{private_path} {credential}")):
+            with mock_magpie(OSError(f"{private_path} {credential}")) as connect:
                 unavailable = digest.read_magpie(TODAY, GENERATED, header_file=secrets)
+            connect.return_value.close.assert_called_once_with()
         rows = [step(host=private_path, workspace_root=private_path, step_uid=private_path,
                      repo_key="unknown", native_session_id=credential)]
         machines = [("origin-local", "hp-code-2", "2026-12-02T09:00:00Z", FACT_TS)]
@@ -956,7 +974,7 @@ class MagpieDigestTests(unittest.TestCase):
                 self.assertNotIn(marker, rendered)
 
     def test_date_and_disabled_checks_do_not_read_header_or_call_network(self):
-        with patch.object(Path, "read_text") as read, patch.object(digest.MAGPIE_OPENER, "open") as fetch:
+        with patch.object(Path, "read_text") as read, patch.object(digest, "magpie_connection") as fetch:
             historical = digest.read_magpie(TODAY - timedelta(days=1), GENERATED)
             disabled = digest.read_magpie(TODAY, GENERATED, disabled=True)
         self.assertEqual(historical["cause"], "magpie period=today does not cover historical date")
@@ -968,7 +986,7 @@ class MagpieDigestTests(unittest.TestCase):
         self.assertEqual(missing["cause"], "Magpie header file missing, unreadable, or invalid")
 
     def test_magpie_rejects_non_https_and_an_alternate_default_credential_origin(self):
-        with patch.object(Path, "read_text") as read, patch.object(digest.MAGPIE_OPENER, "open") as fetch:
+        with patch.object(Path, "read_text") as read, patch.object(digest, "magpie_connection") as fetch:
             for url in ("http://onsager-magpie.fly.dev/private", "ftp://onsager-magpie.fly.dev/private",
                         "https://user:secret@onsager-magpie.fly.dev/private"):
                 with self.subTest(url=url):
@@ -991,28 +1009,123 @@ class MagpieDigestTests(unittest.TestCase):
                                  ("https://other.example/usage", Path("explicit"))):
             with (self.subTest(url=url),
                   patch.object(Path, "read_text", return_value="X-Test: fake", autospec=True) as read,
-                  patch.object(digest, "magpie_page", return_value={"rows": [], "total": 0}) as fetch):
+                  mock_magpie({"rows": [], "total": 0}, *({"rows": []} for _ in digest.IDLE_PROBES)) as connect):
                 data = digest.read_magpie(TODAY, GENERATED, url, header_file)
                 self.assertIsNone(data["cause"])
                 read.assert_called_once_with((header_file or digest.MAGPIE_HEADER_FILE).expanduser(), encoding="utf-8")
-                self.assertEqual(fetch.call_args.args, (url, ("X-Test", "fake")))
+                connect.assert_called_once_with(urlsplit(url))
+                self.assertEqual(connect.return_value.request.call_args.kwargs["headers"]["X-Test"], "fake")
 
     def test_magpie_never_follows_a_redirect_with_credentials(self):
         for target in ("https://other.example/usage", "http://onsager-magpie.fly.dev/usage"):
-            with self.subTest(target=target):
-                headers = Message()
-                headers["Location"] = target
-                response = addinfourl(io.BytesIO(), headers, digest.MAGPIE_URL, 302)
-                response.msg = "Found"
-                with (patch.object(HTTPSHandler, "https_open", return_value=response) as request,
-                      patch.object(HTTPHandler, "http_open", side_effect=AssertionError("unexpected HTTP")),
-                      patch.object(digest, "MAGPIE_OPENER", build_opener(digest.NoMagpieRedirects()))):
-                    with self.assertRaises(HTTPError) as error:
-                        digest.magpie_page(digest.MAGPIE_URL, ("X-Test", "fake"))
-                    error.exception.close()
-                self.assertEqual(error.exception.code, 302)
-                request.assert_called_once()
-                self.assertEqual(request.call_args.args[0].get_header("X-test"), "fake")
+            with (self.subTest(target=target),
+                  mock_magpie(magpie_response(b"", status=302, headers=[("Location", target)])) as connect):
+                with self.assertRaises(ValueError):
+                    digest.magpie_page(digest.MAGPIE_URL, ("X-Test", "fake"))
+                connect.assert_called_once_with(urlsplit(digest.MAGPIE_URL))
+                conn = connect.return_value
+                conn.request.assert_called_once_with(
+                    "GET", "/v1/magpie/usage/requests?via=through",
+                    headers={"X-Test": "fake", "Accept-Encoding": "gzip", "Connection": "keep-alive"})
+                conn.close.assert_called_once_with()
+
+    def test_magpie_requests_gzip_and_preserves_raw_digests(self):
+        body = json.dumps({"total": 1, "rows": [gateway_call(model="fixture-model")]}).encode()
+        url = "https://magpie.example:8443/usage?discard=1#fragment"
+        header = ("Authorization", "Bearer fixture-token")
+        pages = []
+        for encoding, payload in (("", body), ("identity", body), ("  GZip  ", gzip.compress(body))):
+            with (self.subTest(encoding=encoding),
+                  patch.object(http.client, "HTTPSConnection") as connect):
+                conn = connect.return_value
+                conn.sock = None
+                conn.getresponse.return_value = magpie_response(payload, headers=[("Content-Encoding", encoding)])
+                pages.append(digest.magpie_page(url, header, period="today"))
+                connect.assert_called_once_with("magpie.example", 8443, timeout=15)
+                conn.request.assert_called_once_with(
+                    "GET", "/usage?via=through&period=today",
+                    headers={"Authorization": "Bearer fixture-token",
+                             "Accept-Encoding": "gzip", "Connection": "keep-alive"})
+                conn.close.assert_called_once_with()
+        self.assertIn("_raw_digest", pages[0]["rows"][0])
+        self.assertEqual(pages, [pages[0]] * 3)
+
+    def test_magpie_rejects_invalid_or_oversized_bodies(self):
+        body = b'{"rows":[],"total":0}'
+        limit = digest.MAGPIE_MAX_BODY_BYTES
+        at_limit = body.ljust(limit)
+        bomb = gzip.compress(at_limit + b" ")
+        self.assertLess(len(bomb), limit)
+        for name, encoding, payload in (
+            ("oversized wire", "identity", at_limit + b" "),
+            ("oversized gzip output", "gzip", bomb),
+            ("truncated gzip", "gzip", gzip.compress(body)[:-1]),
+            ("bad gzip", "gzip", body),
+            ("trailing gzip data", "gzip", gzip.compress(body) + b"extra"),
+            ("unsupported encoding", "br", body),
+        ):
+            with (self.subTest(name=name), patch.object(Path, "read_text", return_value="X-Test: fake"),
+                  mock_magpie(magpie_response(payload, headers=[("Content-Encoding", encoding)])) as connect):
+                usage = digest.read_magpie(TODAY, GENERATED)
+                self.assertEqual(usage["cause"], "Magpie daily usage request failed")
+                self.assertEqual(usage["rows"], [])
+                connect.return_value.request.assert_called_once()
+                connect.return_value.close.assert_called()
+        for encoding, payload in (("identity", at_limit), ("gzip", gzip.compress(at_limit))):
+            with (self.subTest(encoding=encoding),
+                  mock_magpie(magpie_response(payload, headers=[("Content-Encoding", encoding)]))):
+                self.assertEqual(digest.magpie_page(digest.MAGPIE_URL, ("X-Test", "fake")),
+                                 {"total": 0, "rows": []})
+
+    def test_magpie_retries_a_stale_socket_only_once(self):
+        first = gateway_call()
+        second = gateway_call(stamp="2026-12-02T14:00:00Z")
+        for error in (http.client.RemoteDisconnected, BrokenPipeError, ConnectionResetError):
+            for retry_succeeds in (True, False):
+                retry = {"rows": [second], "total": 2} if retry_succeeds else error()
+                with (self.subTest(error=error, retry_succeeds=retry_succeeds),
+                      patch.object(Path, "read_text", return_value="X-Test: fake"),
+                      patch.object(digest, "MAGPIE_PAGE_SIZE", 1),
+                      patch.object(digest, "IDLE_PROBES", ()),
+                      mock_magpie({"rows": [first], "total": 2}, error(), retry) as connect):
+                    conn = connect.return_value
+                    conn.request.side_effect = lambda *args, **kwargs: setattr(conn, "sock", object())
+                    conn.close.side_effect = lambda: setattr(conn, "sock", None)
+                    usage = digest.read_magpie(TODAY, GENERATED)
+                    connect.assert_called_once()
+                    first_request, second_request, retry_request = conn.request.call_args_list
+                    self.assertNotEqual(first_request, second_request)
+                    self.assertEqual(second_request, retry_request)
+                    self.assertEqual([entry[0] for entry in conn.mock_calls],
+                                     ["request", "getresponse", "request", "getresponse", "close",
+                                      "request", "getresponse", "close"])
+                    self.assertEqual(usage["rows"], [first, second] if retry_succeeds else [])
+                    self.assertEqual(usage["cause"], None if retry_succeeds else "Magpie daily usage request failed")
+
+    def test_magpie_does_not_retry_a_fresh_disconnect_or_reused_socket_timeout(self):
+        for error, reused in ((http.client.RemoteDisconnected, False), (TimeoutError, True)):
+            with self.subTest(error=error), mock_magpie(error()) as connect:
+                conn = connect.return_value
+                conn.sock = object() if reused else None
+                with self.assertRaises(error):
+                    digest.magpie_page(digest.MAGPIE_URL, ("X-Test", "fake"), conn=conn)
+                conn.request.assert_called_once()
+
+    def test_magpie_closes_failed_idle_probe_before_next_probe(self):
+        openrouter = gateway_call("openrouter", stamp="2026-12-01T02:48:00Z")
+        with (patch.object(Path, "read_text", return_value="X-Test: fake"),
+              mock_magpie({"rows": [], "total": 0}, http.client.ResponseNotReady(),
+                          {"rows": [openrouter]}, {"rows": []}) as connect):
+            conn = connect.return_value
+            usage = digest.read_magpie(TODAY, GENERATED)
+            self.assertEqual(conn.method_calls[3:6],
+                             [call.getresponse(), call.close(),
+                              call.request("GET", "/v1/magpie/usage/requests?via=through&provider=openrouter&limit=1",
+                                           headers={"X-Test": "fake", "Accept-Encoding": "gzip",
+                                                    "Connection": "keep-alive"})])
+            self.assertEqual(conn.method_calls[-1], call.close())
+        self.assertIsNone(usage["cause"])
+        self.assertEqual(usage["probes"], {"openrouter": openrouter, "grok": None})
 
     def test_magpie_page_limit_overlap_idle_probes_and_sanitized_labels(self):
         latest = gateway_call()
@@ -1024,20 +1137,21 @@ class MagpieDigestTests(unittest.TestCase):
             secrets = Path(temp) / "magpie.hdr"
             secrets.write_text("X-Magpie-Test: Bearer secret-token\n")
             with (patch.object(digest, "MAGPIE_PAGE_SIZE", 1),
-                  patch.object(digest.MAGPIE_OPENER, "open", side_effect=[
-                      io.BytesIO(json.dumps(reply).encode()) for reply in replies]) as fetch):
+                  mock_magpie(*replies) as connect):
                 usage = digest.read_magpie(TODAY, GENERATED, header_file=secrets)
             with (patch.object(digest, "MAGPIE_PAGE_SIZE", 1), patch.object(digest, "MAGPIE_MAX_PAGES", 1),
-                  patch.object(digest.MAGPIE_OPENER, "open", return_value=io.BytesIO(json.dumps(replies[0]).encode()))):
+                  mock_magpie(replies[0])):
                 truncated = digest.read_magpie(TODAY, GENERATED, header_file=secrets)
         self.assertFalse(usage["truncated"])
         self.assertEqual(usage["rows"], [latest, earlier])
         self.assertNotIn("callerKeyName", usage["probes"]["kiro"])
-        queries = [parse_qs(urlsplit(call.args[0].full_url).query) for call in fetch.call_args_list]
+        connect.assert_called_once_with(urlsplit(digest.MAGPIE_URL))
+        conn = connect.return_value
+        conn.close.assert_called_once_with()
+        queries = [parse_qs(urlsplit(request.args[1]).query) for request in conn.request.call_args_list]
         self.assertEqual([query["offset"] for query in queries[:3]], [["0"], ["1"], ["2"]])
         self.assertEqual([query["provider"] for query in queries[3:]], [["kiro"], ["openrouter"], ["grok"]])
         self.assertTrue(all(query["via"] == ["through"] for query in queries))
-        self.assertTrue(all(call.kwargs["timeout"] == 15 for call in fetch.call_args_list))
         self.assertTrue(truncated["truncated"])
         self.assertEqual(truncated["cause"], "Magpie daily usage rows were truncated")
         self.assertEqual(truncated["probes"], {})
@@ -1048,10 +1162,9 @@ class MagpieDigestTests(unittest.TestCase):
         with (patch.object(Path, "read_text", return_value="X-Test: fake"),
               patch.object(digest, "MAGPIE_PAGE_SIZE", 1),
               patch.object(digest, "MAGPIE_MAX_PAGES", 1),
-              patch.object(digest.MAGPIE_OPENER, "open", side_effect=[
-                  io.BytesIO(json.dumps(reply).encode()) for reply in replies]) as fetch):
+              mock_magpie(*replies) as connect):
             usage = digest.read_magpie(TODAY, GENERATED)
-        fetch.assert_called_once()
+        connect.return_value.request.assert_called_once()
         self.assertEqual(usage["rows"], [gateway])
 
         report = readout([step(host="hp-code-2", native_session_id="shared",
@@ -1078,8 +1191,7 @@ class MagpieDigestTests(unittest.TestCase):
         reply = {"total": 2, "rows": [first, second]}
         with (patch.object(Path, "read_text", return_value="X-Test: fake"),
               patch.object(digest, "IDLE_PROBES", ()),
-              patch.object(digest.MAGPIE_OPENER, "open",
-                           return_value=io.BytesIO(json.dumps(reply).encode()))):
+              mock_magpie(reply)):
             usage = digest.read_magpie(TODAY, GENERATED)
         self.assertFalse(usage["truncated"])
         self.assertEqual(usage["rows"], [first, second])
@@ -1105,8 +1217,7 @@ class MagpieDigestTests(unittest.TestCase):
         with (patch.object(Path, "read_text", return_value="X-Test: fake"),
               patch.object(digest, "MAGPIE_PAGE_SIZE", 3),
               patch.object(digest, "IDLE_PROBES", ()),
-              patch.object(digest.MAGPIE_OPENER, "open", side_effect=[
-                  io.BytesIO(json.dumps(reply).encode()) for reply in replies])):
+              mock_magpie(*replies)):
             usage = digest.read_magpie(TODAY, GENERATED)
         self.assertFalse(usage["truncated"])
         self.assertEqual(usage["rows"], [latest, repeated, repeated, earlier])
@@ -1124,8 +1235,7 @@ class MagpieDigestTests(unittest.TestCase):
         with (patch.object(Path, "read_text", return_value="X-Test: fake"),
               patch.object(digest, "MAGPIE_PAGE_SIZE", 1),
               patch.object(digest, "IDLE_PROBES", ()),
-              patch.object(digest.MAGPIE_OPENER, "open", side_effect=[
-                  io.BytesIO(json.dumps(reply).encode()) for _ in range(2)])):
+              mock_magpie(reply, reply)):
             usage = digest.read_magpie(TODAY, GENERATED)
         self.assertEqual(usage["rows"], [repeated, repeated])
         self.assertFalse(usage["truncated"])
@@ -1149,8 +1259,7 @@ class MagpieDigestTests(unittest.TestCase):
         with (patch.object(Path, "read_text", return_value="X-Test: fake"),
               patch.object(digest, "MAGPIE_PAGE_SIZE", 3),
               patch.object(digest, "IDLE_PROBES", ()),
-              patch.object(digest.MAGPIE_OPENER, "open", side_effect=[
-                  io.BytesIO(json.dumps(reply).encode()) for reply in replies])):
+              mock_magpie(*replies)):
             usage = digest.read_magpie(TODAY, GENERATED)
         self.assertEqual(usage["rows"], [latest, repeated, repeated, repeated, earlier])
         self.assertFalse(usage["truncated"])
@@ -1162,10 +1271,10 @@ class MagpieDigestTests(unittest.TestCase):
         replies = [{"total": 2, "rows": [first]}, {"total": 3, "rows": [mismatch]}]
         with (patch.object(Path, "read_text", return_value="X-Test: fake"),
               patch.object(digest, "MAGPIE_PAGE_SIZE", 1),
-              patch.object(digest.MAGPIE_OPENER, "open", side_effect=[
-                  io.BytesIO(json.dumps(reply).encode()) for reply in replies]) as fetch):
+              mock_magpie(*replies) as connect):
             usage = digest.read_magpie(TODAY, GENERATED)
-        self.assertEqual(fetch.call_count, 2)
+        self.assertEqual(connect.return_value.request.call_count, 2)
+        connect.return_value.close.assert_called_once_with()
         self.assertEqual(usage["rows"], [])
         self.assertFalse(usage["truncated"])
         self.assertEqual(usage["cause"], "Magpie daily usage request failed")
@@ -1183,8 +1292,7 @@ class MagpieDigestTests(unittest.TestCase):
                    {"rows": []}, {"rows": []}, {"rows": []}]
         with (TemporaryDirectory() as temp,
               patch.object(Path, "read_text", return_value="X-Test: fake"),
-              patch.object(digest.MAGPIE_OPENER, "open", side_effect=[
-                  io.BytesIO(json.dumps(reply).encode()) for reply in replies])):
+              mock_magpie(*replies)):
             usage = digest.read_magpie(TODAY, GENERATED, header_file=Path(temp) / "header")
         self.assertFalse(usage["truncated"])
         self.assertEqual(len(usage["rows"]), 2)
@@ -1200,8 +1308,7 @@ class MagpieDigestTests(unittest.TestCase):
         with TemporaryDirectory() as temp:
             secrets = Path(temp) / "magpie.hdr"
             secrets.write_text(f"Authorization: Bearer {credential}\n")
-            with patch.object(digest.MAGPIE_OPENER, "open", side_effect=[
-                    io.BytesIO(json.dumps(reply).encode()) for reply in replies]):
+            with mock_magpie(*replies):
                 usage = digest.read_magpie(TODAY, GENERATED, header_file=secrets)
         self.assertEqual(len(usage["rows"]), len(calls))
         for row in [*usage["rows"], usage["probes"]["kiro"]]:
@@ -1232,8 +1339,7 @@ class MagpieDigestTests(unittest.TestCase):
             sidecar.write_text(json.dumps({"skipped_count": len(names), "skipped_machines": names}))
             self.assertEqual(digest.read_received_status(sidecar), (len(names), valid, names))
             with (patch.object(digest, "IDLE_PROBES", ()),
-                  patch.object(digest.MAGPIE_OPENER, "open",
-                               return_value=io.BytesIO(json.dumps(reply).encode()))):
+                  mock_magpie(reply)):
                 usage = digest.read_magpie(TODAY, GENERATED, header_file=header)
         self.assertEqual([row["callerKeyName"] for row in usage["rows"]], ["unknown"] * len(rejected) + valid)
 
@@ -1254,8 +1360,7 @@ class MagpieDigestTests(unittest.TestCase):
         with (patch.object(Path, "read_text", return_value="X-Test: fake"),
               patch.object(digest, "MAGPIE_PAGE_SIZE", 1),
               patch.object(digest, "IDLE_PROBES", ()),
-              patch.object(digest.MAGPIE_OPENER, "open", side_effect=[
-                  io.BytesIO(json.dumps(reply).encode()) for reply in replies])):
+              mock_magpie(*replies)):
             usage = digest.read_magpie(TODAY, GENERATED)
         self.assertEqual(usage["rows"], [first, first])
         self.assertFalse(usage["truncated"])
@@ -1270,8 +1375,7 @@ class MagpieDigestTests(unittest.TestCase):
         with (patch.object(Path, "read_text", return_value="X-Test: fake"),
               patch.object(digest, "MAGPIE_PAGE_SIZE", 1),
               patch.object(digest, "IDLE_PROBES", ()),
-              patch.object(digest.MAGPIE_OPENER, "open", side_effect=[
-                  io.BytesIO(json.dumps(reply).encode()) for reply in replies])):
+              mock_magpie(*replies)):
             usage = digest.read_magpie(TODAY, GENERATED)
         self.assertEqual(usage["rows"], [first, second])
         self.assertFalse(usage["truncated"])
@@ -1283,8 +1387,7 @@ class MagpieDigestTests(unittest.TestCase):
         with (patch.object(Path, "read_text", return_value="X-Test: fake"),
               patch.object(digest, "MAGPIE_PAGE_SIZE", 1),
               patch.object(digest, "IDLE_PROBES", ()),
-              patch.object(digest.MAGPIE_OPENER, "open", side_effect=[
-                  io.BytesIO(json.dumps(reply).encode()) for reply in replies])):
+              mock_magpie(*replies)):
             usage = digest.read_magpie(TODAY, GENERATED)
         self.assertEqual(usage["rows"], [first, second])
         self.assertFalse(usage["truncated"])
