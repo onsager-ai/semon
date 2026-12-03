@@ -1,5 +1,6 @@
-from contextlib import redirect_stdout
-from datetime import date, datetime, timezone
+from contextlib import closing, redirect_stderr, redirect_stdout
+from datetime import date, datetime, timedelta, timezone
+from email.message import Message
 import io
 import json
 from pathlib import Path
@@ -10,6 +11,10 @@ from tempfile import TemporaryDirectory
 import time
 import unittest
 from unittest.mock import patch
+from urllib.error import HTTPError, URLError
+from urllib.parse import parse_qs, urlsplit
+from urllib.request import HTTPHandler, HTTPSHandler, build_opener
+from urllib.response import addinfourl
 
 from scripts.pricing import digest_cost_readout as digest
 
@@ -59,10 +64,10 @@ def anti(**values):
 
 
 def readout(rows, metadata=META, log_glob=NO_LOGS, source_data=SOURCE_FRESH,
-            manifest=FRESH_MANIFEST, generated=GENERATED, threshold=120):
+            manifest=FRESH_MANIFEST, generated=GENERATED, threshold=120, **kwargs):
     return digest.cost_readout(rows, metadata, TODAY, snapshot="4159", generated=generated,
                                ag_log_glob=log_glob, source_freshness_row=source_data,
-                               analytics_manifest=manifest, stale_threshold_minutes=threshold)
+                               analytics_manifest=manifest, stale_threshold_minutes=threshold, **kwargs)
 
 
 def quota_line(stamp, duration):
@@ -86,7 +91,1226 @@ def agy_fixture():
     ]}}}
 
 
+def gateway_call(provider="codex", host="hp-code-2", stamp="2026-12-02T14:10:00Z", **fields):
+    return {"t": stamp, "provider": provider, "callerKeyName": host, "access": "subscription", **fields}
+
+
+def magpie_day(rows=(), *, probes=None, cause=None, truncated=False):
+    return {"rows": rows, "probes": probes or {}, "cause": cause, "truncated": truncated}
+
+
+def sql_step(uid, **values):
+    _, payload = step(cache_write_1h_tokens=5, usd_est=0.25)
+    row = dict(json.loads(payload), step_uid=uid, host="hp-code-2", machine_key="origin-a",
+               native_session_id="private-session")
+    row.update(values)
+    row["is_priced"] = row["usd_est"] is not None
+    return [row[key] for key in ("step_uid", "host", "machine_key", "harness_key", "native_session_id",
+                                 "model_key", "cache_unknown", "is_priced", "context_threshold",
+                                 "input_tokens", "output_tokens", "cache_read_tokens",
+                                 "cache_write_5m_tokens", "cache_write_1h_tokens", "usd_est")]
+
+
+def aggregate_response(snapshot, groups=(), metadata=META):
+    meta = dict(zip(("fact_step_max_ts_utc", "antigravity_max_ts_utc", "dim_repo_known_pct",
+                     "target_date_fact_step_max_ts_utc", "antigravity_latest_in_report"), metadata))
+    return {"snapshot": snapshot, "rows": [
+        *groups, record("meta", **meta), record("source_freshness", **SOURCE_FRESH),
+        record("machine_freshness", machine_key="origin-a", display_name="hp-code-2",
+               claude=None, codex=metadata[3]),
+    ]}
+
+
+class MagpieDigestTests(unittest.TestCase):
+    def test_daily_step_pages_keep_every_row_and_use_the_last_uid_as_cursor(self):
+        pages = [{"snapshot": "1", "rows": [sql_step("uid/resp_1"), sql_step("uid/resp_2")]},
+                 {"snapshot": "1", "rows": [sql_step("uid/resp_3")]}]
+        with (patch.object(digest, "STEP_PAGE_SIZE", 2),
+              patch.object(digest, "query", side_effect=pages) as query):
+            rows = list(digest.today_steps("semon", 20261202))
+        self.assertEqual([call.args[2] for call in query.call_args_list], [(20261202, ""), (20261202, "uid/resp_2")])
+        self.assertEqual([row["step_uid"] for _, row in rows], ["uid/resp_1", "uid/resp_2", "uid/resp_3"])
+        self.assertEqual(sum(row["total_tokens"] for _, row in rows), 495)
+
+    def test_truncated_step_page_halves_limit_and_retries_same_cursor(self):
+        pages = [{"truncated": True}, {"snapshot": "1", "rows": [sql_step("uid/a")]}]
+        with (patch.object(digest, "STEP_PAGE_SIZE", 8), patch.object(digest, "query", side_effect=pages) as query):
+            rows = list(digest.today_steps("semon", 20261202))
+        self.assertEqual([row["step_uid"] for _, row in rows], ["uid/a"])
+        self.assertEqual([call.args[2] for call in query.call_args_list], [(20261202, ""), (20261202, "")])
+        self.assertTrue(query.call_args_list[0].args[1].rstrip().endswith("LIMIT 8"))
+        self.assertTrue(query.call_args_list[1].args[1].rstrip().endswith("LIMIT 4"))
+
+    def test_unrecoverable_step_truncation_preserves_aggregate_totals(self):
+        aggregate = aggregate_response("1", [step(usd_est=0.25), anti(calls=2, usd_est=3)])
+        with (patch.object(digest, "STEP_PAGE_SIZE", 1),
+              patch.object(digest, "query", side_effect=[aggregate, {"truncated": True}])):
+            response, steps, cause = digest.report_rows("semon", (), 20261202)
+        self.assertIsNone(steps)
+        self.assertEqual(cause, "warehouse step query exceeded response limit")
+        report = readout(response["rows"][:2], magpie=magpie_day([gateway_call()]),
+                         step_coverage_cause=cause, route_steps=steps)
+        self.assertEqual(report["by_route"], [])
+        self.assertEqual(report["by_lane"][0]["total_tokens"], 320)
+        self.assertEqual(report["by_lane"][0]["usd_est"], 3.25)
+        models = {row["harness"]: (row["total_tokens"], row["usd_est"])
+                  for row in report["by_harness_model"]}
+        self.assertEqual(models, {"antigravity": (160, 3), "codex": (160, 0.25)})
+        views = report["antigravity_views"]
+        self.assertEqual(views["list_equivalent"]["today"]["usd_est"], 3)
+        self.assertEqual(views["digest_headline_view"]["today_fact_step"]["usd_est"], 0.25)
+        ultra = report["freshness"]["routes"][0]
+        self.assertEqual(ultra["route"], "google_ultra")
+        self.assertEqual(ultra["calls_today"], 2)
+        self.assertEqual(ultra["last_call_utc"], ANTI_TS)
+        self.assertEqual(report["reconciliation"]["status"], "coverage_unknown")
+        self.assertEqual(report["reconciliation"]["cause"], cause)
+
+    def test_step_query_failure_preserves_aggregate_and_degrades_coverage(self):
+        aggregate = aggregate_response("1", [record("step", date_key=20261202, repo_key=SEMON_REPO,
+            harness_key="codex", model_key="gpt-6.2-sol", cache_unknown=False, context_threshold=0,
+            input_tokens=100, output_tokens=20, cache_read_tokens=30, cache_write_tokens=10,
+            total_tokens=160, usd_est=0.25)])
+        for failure in (RuntimeError("warehouse unavailable"),
+                        subprocess.TimeoutExpired("semon", 10)):
+            with self.subTest(failure=type(failure).__name__):
+                output = io.StringIO()
+                with (patch("sys.argv", ["digest", "--date", str(TODAY), "--no-agy-poll",
+                                          "--no-analytics-manifest", "--ag-log-glob", NO_LOGS]),
+                      patch.object(digest, "query", side_effect=[aggregate, failure]),
+                      patch.object(digest, "read_magpie") as read_magpie,
+                      redirect_stdout(output)):
+                    digest.main()
+                read_magpie.assert_not_called()
+                report = json.loads(output.getvalue())
+                self.assertEqual(report["by_harness_model"][0]["total_tokens"], 160)
+                self.assertEqual(report["by_harness_model"][0]["usd_est"], 0.25)
+                self.assertEqual(report["pricing_coverage"]["total_tokens"], 160)
+                self.assertEqual(report["reconciliation"]["status"], "coverage_unknown")
+                self.assertEqual(report["reconciliation"]["cause"], "warehouse step query failed")
+                self.assertTrue(all(row["status"] == "coverage_unknown"
+                                    for row in report["reconciliation"]["by_host"].values()))
+                self.assertEqual(report["by_route"], [])
+
+    def test_step_pagination_retries_from_the_start_after_a_publish(self):
+        pages = [
+            {"snapshot": "1", "rows": []},
+            {"snapshot": "1", "rows": [sql_step("uid/discarded")]},
+            {"snapshot": "2", "rows": []},
+            {"snapshot": "2", "rows": []},
+            {"snapshot": "2", "rows": [sql_step("uid/resp_1")]},
+            {"snapshot": "2", "rows": [sql_step("uid/resp_2")]},
+            {"snapshot": "2", "rows": []},
+        ]
+        with (patch.object(digest, "STEP_PAGE_SIZE", 1),
+              patch.object(digest, "query", side_effect=pages) as query):
+            aggregate, steps, cause = digest.report_rows("semon", (), 20261202)
+        self.assertEqual(aggregate["snapshot"], "2")
+        self.assertIsNone(cause)
+        self.assertEqual([row["step_uid"] for _, row in steps], ["uid/resp_1", "uid/resp_2"])
+        self.assertEqual([call.args[2] for call in query.call_args_list], [
+            (), (20261202, ""), (20261202, "uid/discarded"),
+            (), (20261202, ""), (20261202, "uid/resp_1"), (20261202, "uid/resp_2"),
+        ])
+
+    def test_step_pagination_marks_coverage_unknown_after_three_inconsistent_attempts(self):
+        provisional_row = sql_step("uid/resp_1")
+        aggregate_row = record("step", date_key=20261202, repo_key=SEMON_REPO, harness_key="codex",
+                               model_key="gpt-6.2-sol", cache_unknown=False, context_threshold=0,
+                               input_tokens=100, output_tokens=20, cache_read_tokens=30,
+                               cache_write_5m_tokens=15, cache_write_1h_tokens=0,
+                               cache_write_tokens=15, total_tokens=165, usd_est=0.25)
+        aggregate = {"snapshot": "2", "rows": [aggregate_row]}
+        pages = [{"snapshot": "1", "rows": [aggregate_row]}, {"snapshot": "2", "rows": []},
+                 aggregate, {"snapshot": "2", "rows": [provisional_row]}, {"snapshot": "3", "rows": []},
+                 aggregate, {"snapshot": "2", "rows": [provisional_row]}, {"snapshot": "3", "rows": []}]
+        with (patch.object(digest, "STEP_PAGE_SIZE", 1),
+              patch.object(digest, "query", side_effect=pages) as query):
+            aggregate, steps, cause = digest.report_rows("semon", (), 20261202)
+        self.assertEqual(query.call_count, 8)
+        self.assertEqual(steps, [])
+        report = readout(aggregate["rows"] + steps, magpie=magpie_day([gateway_call()]),
+                         step_coverage_cause=cause, route_steps=steps)
+        self.assertEqual(report["by_route"], [])
+        self.assertEqual(report["reconciliation"]["status"], "coverage_unknown")
+        self.assertEqual(report["reconciliation"]["by_host"]["hp-code-2"]["status"], "coverage_unknown")
+        self.assertEqual(report["reconciliation"]["cause"], "warehouse snapshot changed during step pagination")
+        self.assertEqual(report["by_harness_model"][0]["total_tokens"], 165)
+        self.assertEqual(report["by_harness_model"][0]["usd_est"], 0.25)
+        self.assertEqual(report["by_lane"][0]["total_tokens"], 165)
+        self.assertEqual(report["by_lane"][0]["usd_est"], 0.25)
+        self.assertEqual(report["pricing_coverage"]["total_tokens"], 165)
+        self.assertEqual(report["top_drivers_today"][0]["tokens"], 165)
+        self.assertEqual(report["top_drivers_today"][0]["usd_est"], 0.25)
+        self.assertEqual(report["antigravity_views"]["digest_headline_view"]["today_fact_step"]["usd_est"], 0.25)
+        self.assertGreater(report["eod_projection"]["fact_step_non_kiro_projected_eod_usd_est"], 0.25)
+        self.assertGreater(report["eod_projection"]["projected_eod_tokens"], 165)
+        self.assertIn(cause, report["freshness"]["today_coverage_label"])
+        counts = report["reconciliation"]["by_host"]["hp-code-2"]
+        self.assertIsNone(counts["harness_calls"])
+        self.assertIsNone(counts["matched_calls"])
+        self.assertIsNone(counts["unmatched_harness_calls"])
+        self.assertIsNone(counts["gap_calls"])
+        self.assertEqual(counts["gateway_harness_calls"], 1)
+        self.assertEqual(counts["status"], "coverage_unknown")
+        rendered = io.StringIO()
+        with redirect_stdout(rendered):
+            digest.render_markdown(report)
+        self.assertIn("unknown warehouse", rendered.getvalue())
+        self.assertIn("gap unknown", rendered.getvalue())
+        self.assertNotIn("0 warehouse", rendered.getvalue())
+        self.assertNotIn("gap +1", rendered.getvalue())
+
+    def test_cli_prices_proxy_and_range_route_steps(self):
+        proxy = {"model_key": "onsager/codex/gpt-6.2-sol", "context_threshold": 272000,
+                 "cache_write_1h_tokens": 0, "usd_est": None}
+        ranged = {"harness_key": "claude", "model_key": "claude-haiku-5-5", "cache_unknown": True,
+                  "context_threshold": 100000, "cache_write_1h_tokens": 0, "usd_est": None}
+        responses = [aggregate_response("2", [step(**proxy), step(**ranged)]),
+                     {"snapshot": "2", "rows": [sql_step("uid/resp_1", **proxy),
+                                                 sql_step("uid/msg_1", **ranged)]}]
+        output = io.StringIO()
+        with (patch("sys.argv", ["digest", "--date", str(TODAY), "--no-agy-poll",
+                                "--no-analytics-manifest", "--no-magpie", "--ag-log-glob", NO_LOGS]),
+              patch.object(digest, "query", side_effect=responses), redirect_stdout(output)):
+            digest.main()
+        report = json.loads(output.getvalue())
+        routes = {row["route"]: row for row in report["by_route"]}
+        self.assertEqual(set(routes), {"unmatched:codex", "unmatched:claude"})
+        self.assertEqual(routes["unmatched:codex"]["usd_est"], 0.000706)
+        self.assertEqual(routes["unmatched:claude"]["usd_range"], [0.000055, 0.0001])
+        lane = report["by_lane"][0]
+        self.assertEqual(sum(row["tokens"] for row in routes.values()), lane["total_tokens"])
+        self.assertEqual(sum(row["usd_est"] for row in routes.values()), lane["usd_est"])
+
+    def test_cli_uses_warehouse_hosts_for_antigravity_t3_and_google_ultra(self):
+        fresh, stale = SOURCE_FRESH["antigravity_latest_turn_utc"], ANTI_TS
+        aggregate = aggregate_response("1", [anti(host="warehouse-host"), anti(host="other-origin")])
+        aggregate["rows"][-1:] = [
+            record("machine_freshness", machine_key="origin-a", display_name="warehouse-host",
+                   claude=None, codex=None, antigravity=fresh),
+            record("machine_freshness", machine_key="origin-b", display_name="other-origin",
+                   claude=None, codex=None, antigravity=stale),
+            record("machine_freshness", machine_key="origin-c", display_name="transcript-only",
+                   claude=None, codex=None, antigravity=fresh),
+            record("t3_freshness", machine_key="t3-host", materialized_at=fresh, latest_run_at=stale),
+            record("t3_freshness", machine_key="t3-remote", materialized_at=None, latest_run_at=stale),
+        ]
+        output = io.StringIO()
+        argv = ["digest", "--date", str(TODAY), "--no-agy-poll",
+                "--no-analytics-manifest", "--no-magpie", "--ag-log-glob", NO_LOGS]
+        with (patch("sys.argv", argv), patch.object(digest, "datetime", wraps=datetime) as clock,
+              patch.object(digest, "query", side_effect=[aggregate, {"snapshot": "1", "rows": []}]),
+              redirect_stdout(output)):
+            clock.now.return_value = GENERATED
+            digest.main()
+
+        report = json.loads(output.getvalue())
+        harnesses = report["freshness"]["harnesses"]
+        antigravity = {row["host"]: row for row in harnesses if row["harness"] == "antigravity"}
+        t3 = {row["host"]: row for row in harnesses if row["harness"] == "t3"}
+        self.assertEqual(set(antigravity), {"warehouse-host", "other-origin", "transcript-only"})
+        self.assertEqual(antigravity["warehouse-host"]["machine_key"], "origin-a")
+        self.assertEqual(antigravity["warehouse-host"]["status"], "fresh")
+        self.assertEqual(set(t3), {"t3-host", "t3-remote"})
+        self.assertEqual(t3["t3-host"]["last_ingest_utc"], fresh)
+        self.assertEqual(t3["t3-remote"]["last_ingest_utc"], stale)
+        for row in (antigravity["other-origin"], t3["t3-remote"]):
+            self.assertEqual(row["status"], "stale")
+            self.assertTrue(row["cause"])
+        for rows in (report["by_route"], report["freshness"]["routes"]):
+            google_ultra = next(row for row in rows if row["route"] == "google_ultra")
+            self.assertEqual(google_ultra["hosts"], ["other-origin", "warehouse-host"])
+
+    def test_warehouse_host_fallbacks_when_source_rows_lack_hosts(self):
+        machines = [("origin-a", "warehouse-host", None, None),
+                    ("origin-b", "other-origin", None, None, None)]
+        for origins, local_host, harness_host, route_hosts in (
+            (machines, None, "unknown", []),
+            (machines[:1], None, "warehouse-host", ["warehouse-host"]),
+            (machines, "explicit-host", "explicit-host", ["explicit-host"]),
+        ):
+            with self.subTest(origins=origins, local_host=local_host):
+                report = readout([anti()], machines=origins, local_host=local_host)
+                freshness = report["freshness"]
+                self.assertEqual(
+                    {row["harness"]: row["host"] for row in freshness["harnesses"]
+                     if row["harness"] in ("antigravity", "t3")},
+                    {"antigravity": harness_host, "t3": harness_host},
+                )
+                self.assertEqual(freshness["routes"][0]["hosts"], route_hosts)
+                self.assertEqual(report["by_route"][0]["hosts"], [harness_host])
+
+        machines[1] = ("origin-b", "other-origin", None, None, ANTI_TS)
+        report = readout([anti()], machines=machines)
+        self.assertEqual(report["freshness"]["routes"][0]["hosts"], ["other-origin"])
+        self.assertEqual(report["by_route"][0]["hosts"], ["other-origin"])
+
+    def test_cli_reads_magpie_after_validating_warehouse_snapshot(self):
+        events = []
+
+        def query(_semon, sql, _params, *, cache=None):
+            if sql == digest.SQL:
+                events.append("aggregate")
+                return aggregate_response("1", [step(usd_est=0.25)])
+            events.append("steps")
+            return {"snapshot": "1", "rows": [sql_step("uid/resp_1", cache_write_1h_tokens=0)]}
+
+        def read_magpie(*args, **kwargs):
+            calls = [gateway_call(native_session="private-session", response_id="resp_1")] if "steps" in events else []
+            events.append("magpie")
+            return magpie_day(calls)
+
+        argv = ["digest", "--date", str(TODAY), "--no-agy-poll",
+                "--no-analytics-manifest", "--ag-log-glob", NO_LOGS]
+        output = io.StringIO()
+        with (patch("sys.argv", argv), patch.object(digest, "query", side_effect=query),
+              patch.object(digest, "read_magpie", side_effect=read_magpie), redirect_stdout(output)):
+            digest.main()
+        self.assertEqual(events, ["aggregate", "steps", "magpie"])
+        report = json.loads(output.getvalue())
+        self.assertEqual(report["reconciliation"]["status"], "available")
+        self.assertEqual([(row["route"], row["usd_est"]) for row in report["by_route"]],
+                         [("magpie:codex", 0.25)])
+
+        with (patch("sys.argv", argv),
+              patch.object(digest, "query", side_effect=ValueError("warehouse unavailable")),
+              patch.object(digest, "read_magpie") as magpie, redirect_stderr(io.StringIO()),
+              self.assertRaises(SystemExit) as failure):
+            digest.main()
+        self.assertEqual(failure.exception.code, 1)
+        magpie.assert_not_called()
+
+    def test_cli_retries_metadata_with_aggregate_after_publish(self):
+        responses = [aggregate_response("1", metadata=[None, None, 0, None, None]),
+                     {"snapshot": "2", "rows": []},
+                     aggregate_response("2", [step(usd_est=0.25)]),
+                     {"snapshot": "2", "rows": [sql_step("uid/resp_1", cache_write_1h_tokens=0)]}]
+        output = io.StringIO()
+        with (patch("sys.argv", ["digest", "--date", str(TODAY), "--no-agy-poll",
+                                "--no-analytics-manifest", "--no-magpie", "--ag-log-glob", NO_LOGS]),
+              patch.object(digest, "query", side_effect=responses) as query, redirect_stdout(output)):
+            digest.main()
+        self.assertEqual([call.args[1] for call in query.call_args_list],
+                         [digest.SQL, digest.TODAY_STEPS_SQL] * 2)
+        self.assertIn(digest.META_SQL, digest.SQL)
+        report = json.loads(output.getvalue())
+        self.assertEqual(report["freshness"]["snapshot"], "2")
+        self.assertEqual(report["freshness"]["target_date_fact_step_max_ts_utc"], FACT_TS)
+        self.assertEqual(report["by_lane"][0]["total_tokens"], 160)
+        self.assertEqual(report["by_lane"][0]["usd_est"], 0.25)
+        projection = report["eod_projection"]
+        fraction = digest.elapsed_fraction(FACT_TS, TODAY)
+        self.assertEqual(projection["projected_eod_tokens"], 160 / fraction)
+        self.assertEqual(projection["fact_step_non_kiro_projected_eod_usd_est"], 0.25 / fraction)
+
+    def test_manifest_keeps_all_origins_and_uses_lowest_active_backfill(self):
+        def inventory(after):
+            return json.dumps({"cursor": {"phase": "inventory", "snapshot": 100,
+                                         "after": f"warehouse-source/{after}",
+                                         "through": "warehouse-source/100"}})
+        checkpoints = {"origin-local": json.dumps({"cursor": {"phase": "incremental", "after": 55}}),
+                       "origin-first-remote": inventory(85), "origin-second-remote": inventory(20)}
+        with TemporaryDirectory() as temp:
+            path = Path(temp) / "manifest.json"
+            path.write_text(json.dumps({"checkpoints": checkpoints,
+                                        "origin_identities": dict.fromkeys(checkpoints, {})}))
+            manifest = digest.read_analytics_manifest(path)
+        self.assertEqual(set(manifest["origin_cursors"]), set(checkpoints))
+        self.assertEqual(manifest["origin_cursors"]["origin-local"]["after_ordinal"], 55)
+        self.assertEqual(manifest["warehouse_cursor_phase"], manifest["origin_cursors"]["origin-second-remote"])
+        self.assertEqual(readout([], manifest=manifest)["freshness"]["window_coverage_label"],
+                         "partial: backfill 20% done")
+
+    def test_route_join_preserves_exact_tokens_and_cost_and_uses_alias_only_as_fallback(self):
+        steps = [
+            step(host="hp-code-2", native_session_id="same", step_uid="prefix/resp_1", usd_est=2.11),
+            step(host="hp-code-1", native_session_id="same", step_uid="prefix/msg_1", usd_est=3.19,
+                 harness_key="claude", model_key="claude-sonnet-5-5"),
+            step(host="hp-code-2", native_session_id="other", step_uid="prefix/resp_1", usd_est=5.47),
+            step(host="hp-code-2", native_session_id="other", step_uid="prefix/resp_2"),
+        ]
+        gateway = [
+            gateway_call("kiro", session="same", response_id="resp_1"),
+            gateway_call(native_session="same", response_id="resp_1"),
+            gateway_call("copilot", host="hp-code-1", native_session="differed", session="same",
+                         response_id="msg_1", access="api"),
+        ]
+        result = readout([*steps, anti(calls=3, usd_est=12)], magpie=magpie_day(gateway), local_host="hp-code-2")
+        routes = {row["route"]: row for row in result["by_route"]}
+        self.assertEqual(set(routes), {"google_ultra", "magpie:codex", "magpie:copilot", "direct:codex"})
+        self.assertEqual(routes["magpie:codex"]["calls"], 1)
+        self.assertEqual(routes["magpie:copilot"]["access"], "api")
+        self.assertEqual(routes["direct:codex"]["calls"], 2)
+        self.assertEqual(routes["google_ultra"]["calls"], 3)
+        metered = [row for route, row in routes.items() if route != "google_ultra"]
+        self.assertEqual(sum(row["tokens"] for row in metered), 640)
+        self.assertEqual(sum(row["calls"] for row in metered), len(steps))
+        self.assertAlmostEqual(sum(row["usd_est"] for row in metered),
+                               result["antigravity_views"]["digest_headline_view"]["today_fact_step"]["usd_est"],
+                               places=9)
+        for cause in ("truncated", None):
+            with self.subTest(cause=cause):
+                partial = readout([*steps, anti(calls=3, usd_est=12)],
+                                  magpie=magpie_day(gateway, truncated=True, cause=cause))
+                self.assertTrue(partial["reconciliation"]["truncated"])
+                self.assertEqual(partial["reconciliation"]["status"], "coverage_unknown")
+                self.assertEqual(partial["reconciliation"]["cause"],
+                                 cause or "Magpie daily usage rows were truncated")
+                routes = {row["route"]: row for row in partial["by_route"]}
+                self.assertEqual(set(routes), {"google_ultra", "unmatched:codex", "unmatched:claude"})
+                self.assertEqual(routes["google_ultra"]["access"], "subscription")
+                self.assertEqual(routes["google_ultra"]["calls"], 3)
+
+    def test_route_join_leaves_a_gateway_row_shared_by_two_origins_unmatched(self):
+        machines = [("origin-a", "hp-code-2", None, FACT_TS),
+                    ("origin-b", "hp-code-1", None, FACT_TS)]
+        gateway = gateway_call(native_session="shared", session="alias", response_id="resp_1")
+        for second_session in ("shared", "alias"):
+            with self.subTest(second_session=second_session):
+                steps = [step(machine_key="origin-a", host="hp-code-2", native_session_id="shared",
+                              step_uid="origin-a/resp_1", usd_est=0.25),
+                         step(machine_key="origin-b", host="hp-code-1", native_session_id=second_session,
+                              step_uid="origin-b/resp_1", usd_est=0.50)]
+                report = readout(steps, machines=machines, magpie=magpie_day([gateway]))
+                self.assertEqual(sum(row["total_tokens"] for row in report["by_lane"]), 320)
+                headline = report["antigravity_views"]["digest_headline_view"]["today_fact_step"]
+                self.assertEqual(headline["usd_est"], 0.75)
+                route, = report["by_route"]
+                self.assertEqual((route["route"], route["access"]), ("unmatched:codex", "unknown"))
+                self.assertEqual((route["calls"], route["tokens"], route["usd_est"]), (2, 320, 0.75))
+                by_host = report["reconciliation"]["by_host"]
+                for origin, host, *_ in machines:
+                    counts = by_host[host]
+                    self.assertEqual(counts["machine_key"], origin)
+                    self.assertEqual(counts["harness_calls"], 1)
+                    self.assertEqual(counts["matched_calls"], 0)
+                    self.assertIsNone(counts["gap_calls"])
+                    self.assertEqual(counts["status"], "coverage_unknown")
+                    self.assertEqual(counts["cause"], "ambiguous gateway match across multiple warehouse steps/origins")
+
+    def test_route_join_rejects_duplicate_gateway_keys_at_the_selected_precedence(self):
+        for identity in ("native_session", "session"):
+            with self.subTest(identity=identity):
+                gateway = [gateway_call(response_id="resp_1", **{identity: "shared"}) for _ in range(2)]
+                if identity == "native_session":
+                    gateway.append(gateway_call("kiro", session="shared", response_id="resp_1"))
+                report = readout([step(machine_key="origin-a", host="hp-code-2", native_session_id="shared",
+                                       step_uid="origin-a/resp_1", usd_est=0.25)], magpie=magpie_day(gateway))
+                self.assertEqual([row["route"] for row in report["by_route"]], ["unmatched:codex"])
+                counts = report["reconciliation"]["by_host"]["hp-code-2"]
+                self.assertEqual(counts["matched_calls"], 0)
+                self.assertEqual(counts["status"], "coverage_unknown")
+                self.assertEqual(counts["cause"], "multiple gateway rows share a session and response ID")
+
+    def assert_unmatched_codex_route(self, report, cause):
+        route, = report["by_route"]
+        self.assertEqual((route["route"], route["access"], route["tokens"], route["usd_est"]),
+                         ("unmatched:codex", "unknown", 160, 1.0))
+        counts = report["reconciliation"]["by_host"]["hp-code-2"]
+        self.assertEqual(counts["matched_calls"], 0)
+        self.assertIsNone(counts["gap_calls"])
+        self.assertEqual(counts["status"], "coverage_unknown")
+        self.assertEqual(counts["cause"], cause)
+
+    def test_route_join_leaves_spend_unmatched_when_gateway_response_id_is_missing(self):
+        row = step(machine_key="origin-a", host="hp-code-2", native_session_id="s1",
+                   step_uid="origin-a/resp_1", usd_est=1.0)
+        for identity in ({}, {"response_id": " "}, {"response_id": 123}):
+            with self.subTest(identity=identity):
+                report = readout([row], magpie=magpie_day([gateway_call(native_session="s1", **identity)]))
+                self.assert_unmatched_codex_route(
+                    report, "gateway rows lack session or response ID needed for route attribution")
+
+    def test_route_join_leaves_spend_unmatched_when_gateway_session_is_missing(self):
+        row = step(machine_key="origin-a", host="hp-code-2", native_session_id="s1",
+                   step_uid="origin-a/resp_1", usd_est=1.0)
+        report = readout([row], magpie=magpie_day([gateway_call(response_id="resp_1")]))
+        self.assert_unmatched_codex_route(
+            report, "gateway rows lack session or response ID needed for route attribution")
+
+    def test_route_join_leaves_spend_unmatched_when_warehouse_identity_is_missing(self):
+        gateway = magpie_day([gateway_call(native_session="s1", response_id="resp_1")])
+        for identity in ({"step_uid": "origin-a/resp_1"}, {"native_session_id": "s1", "step_uid": "origin-a/"}):
+            with self.subTest(identity=identity):
+                row = step(machine_key="origin-a", host="hp-code-2", usd_est=1.0, **identity)
+                self.assert_unmatched_codex_route(
+                    readout([row], magpie=gateway),
+                    "warehouse step lacks session or response ID needed for route attribution")
+
+    def test_route_join_decodes_the_warehouse_response_id_once(self):
+        report = readout(
+            [step(host="hp-code-2", native_session_id="session", step_uid="prefix/resp_%252F%2F")],
+            magpie=magpie_day([gateway_call(native_session="session", response_id="resp_%2F/")]),
+        )
+        self.assertEqual([row["route"] for row in report["by_route"]], ["magpie:codex"])
+
+    def test_two_layer_freshness_and_per_host_reconciliation(self):
+        old = "2026-12-02T10:00:00Z"
+        machines = [("origin-local", "hp-code-2", old, old),
+                    ("origin-remote", "hp-code-1", "2026-12-02T14:30:00Z", old),
+                    ("origin-draining", "t3-sg", old, None)]
+        manifest = {**FRESH_MANIFEST, "origin_cursors": {
+            "origin-local": {"phase": "incremental"}, "origin-remote": {"phase": "incremental"},
+            "origin-draining": {"phase": "inventory", "backfill_pct": 37},
+        }}
+        gateway = [gateway_call(native_session="local", response_id="resp_1"),
+                   gateway_call("typesafe", access="api"),
+                   gateway_call("typesafe", host="gateway-only"),
+                   gateway_call("codex", host="hp-code-1", stamp="2026-12-02T14:55:00Z"),
+                   gateway_call("copilot", host="hp-code-2", stamp=old, agent="claude"),
+                   gateway_call("copilot", host="t3-sg", agent="claude")]
+        kiro_probe = gateway_call("kiro", host="t3-sg", stamp="2026-12-01T02:48:06.123456789Z")
+        rows = [step(host="hp-code-2", native_session_id="local", step_uid="some/resp_1", usd_est=2),
+                anti(calls=2, usd_est=3)]
+        report = readout(rows, machines=machines, manifest=manifest, local_host="hp-code-2",
+                         magpie=magpie_day(gateway, probes={"kiro": kiro_probe, "grok": None}))
+        self.assertEqual(len(report["freshness"]["harnesses"]), 8)
+        freshness = {(r["host"], r["harness"]): r for r in report["freshness"]["harnesses"]}
+        self.assertEqual(freshness[("hp-code-2", "claude")]["status"], "quiet")
+        self.assertEqual(freshness[("hp-code-2", "codex")]["status"], "stale")
+        self.assertIn("250m", freshness[("hp-code-2", "codex")]["cause"])
+        self.assertEqual(freshness[("hp-code-1", "claude")]["status"], "fresh")
+        self.assertEqual(freshness[("hp-code-1", "codex")]["status"], "fresh")
+        self.assertEqual(freshness[("hp-code-1", "codex")]["cause"],
+                         "latest gateway call is within the 10m flush grace")
+        self.assertEqual(freshness[("t3-sg", "codex")]["cause"], "inventory backfill 37% done")
+        routes = {r["route"]: r for r in report["freshness"]["routes"]}
+        self.assertEqual(routes["magpie:kiro"]["status"], "quiet")
+        self.assertEqual(routes["magpie:kiro"]["last_call_utc"], "2026-12-01T02:48:06.123456Z")
+        self.assertEqual(routes["magpie:kiro"]["calls_today"], 0)
+        self.assertEqual(routes["magpie:openrouter"]["status"], "coverage_unknown")
+        self.assertEqual(routes["magpie:codex"]["status"], "fresh")
+        self.assertEqual(routes["google_ultra"]["calls_today"], 2)
+        counts = report["reconciliation"]["by_host"]
+        self.assertEqual(counts["hp-code-2"], {
+            "harness_calls": 1, "gateway_harness_calls": 2, "gateway_non_harness_calls": 1,
+            "matched_calls": 1, "gap_calls": 1, "unmatched_harness_calls": 0,
+            "host": "hp-code-2", "machine_key": "origin-local", "cross_host_matches": 0,
+            "status": "gap", "cause": "gateway counted 1 more harness calls than the warehouse",
+        })
+        self.assertEqual(counts["hp-code-1"]["status"], "ok")
+        self.assertEqual(counts["t3-sg"]["status"], "backfill_in_progress")
+        self.assertEqual(counts["gateway-only"]["gateway_non_harness_calls"], 1)
+        self.assertEqual(counts["gateway-only"]["gap_calls"], 0)
+
+    def test_a_shared_caller_key_keeps_the_match_on_its_warehouse_host(self):
+        report = readout([step(host="hp-code-1", native_session_id="remote", step_uid="prefix/resp_1")],
+                         machines=[("origin-local", "hp-code-2", None, FACT_TS),
+                                   ("origin-remote", "hp-code-1", None, FACT_TS)],
+                         magpie=magpie_day([gateway_call(native_session="remote", response_id="resp_1")]))
+        counts = report["reconciliation"]["by_host"]
+        self.assertEqual(counts["hp-code-1"]["gap_calls"], -1)
+        self.assertEqual(counts["hp-code-1"]["matched_calls"], 1)
+        self.assertEqual(counts["hp-code-1"]["status"], "gap")
+        self.assertIn("different caller key", counts["hp-code-1"]["cause"])
+        self.assertEqual(counts["hp-code-2"]["gateway_harness_calls"], 1)
+        self.assertEqual(counts["hp-code-2"]["matched_calls"], 0)
+
+    def test_cross_host_match_does_not_make_the_caller_key_host_stale(self):
+        old = "2026-12-02T10:00:00Z"
+        machines = [("origin-local", "hp-code-2", old, old), ("origin-remote", "hp-code-1", old, FACT_TS)]
+        report = readout([step(host="hp-code-1", native_session_id="remote", step_uid="prefix/resp_1")],
+                         machines=machines,
+                         magpie=magpie_day([gateway_call(native_session="remote", response_id="resp_1")]))
+        freshness = {(r["host"], r["harness"]): r for r in report["freshness"]["harnesses"]}
+        self.assertEqual(freshness[("hp-code-2", "codex")]["status"], "quiet")
+
+    def test_duplicate_machine_display_names_keep_origin_cursors_and_report_ambiguity(self):
+        old = "2026-12-02T10:00:00Z"
+        machines = [("origin-inventory", "shared-label", old, old),
+                    ("origin-incremental", "shared-label", old, old)]
+        manifest = {**FRESH_MANIFEST, "origin_cursors": {
+            "origin-inventory": {"phase": "inventory", "backfill_pct": 37},
+            "origin-incremental": {"phase": "incremental"},
+        }}
+        steps = [step(machine_key=key, host="shared-label", native_session_id=key, step_uid=f"uid/resp_{i}")
+                 for key, count in (("origin-inventory", 5), ("origin-incremental", 2))
+                 for i in range(count)]
+        gateway = [gateway_call(host="shared-label", native_session="origin-inventory", response_id="resp_0"),
+                   gateway_call(host="shared-label", native_session="origin-inventory", response_id="resp_1"),
+                   gateway_call(host="shared-label", native_session="origin-incremental", response_id="resp_0")]
+        report = readout(steps, machines=machines, manifest=manifest, magpie=magpie_day(gateway))
+        harnesses = {(row["machine_key"], row["harness"]): row
+                     for row in report["freshness"]["harnesses"] if "machine_key" in row}
+        self.assertEqual(harnesses[("origin-inventory", "codex")]["status"], "coverage_unknown")
+        self.assertEqual(harnesses[("origin-inventory", "codex")]["cause"], "inventory backfill 37% done")
+        self.assertEqual(harnesses[("origin-incremental", "codex")]["status"], "coverage_unknown")
+        self.assertIn("multiple machine origins", harnesses[("origin-incremental", "codex")]["cause"])
+        by_host = report["reconciliation"]["by_host"]
+        self.assertEqual(by_host["shared-label"]["gateway_harness_calls"], 3)
+        self.assertEqual(by_host["shared-label"]["harness_calls"], 0)
+        for key, calls, matched in (("origin-inventory", 5, 2), ("origin-incremental", 2, 1)):
+            origin = by_host[f"shared-label ({key})"]
+            self.assertEqual(origin["machine_key"], key)
+            self.assertEqual(origin["harness_calls"], calls)
+            self.assertEqual(origin["matched_calls"], matched)
+            self.assertEqual(origin["unmatched_harness_calls"], calls - matched)
+            self.assertEqual(origin["status"], "coverage_unknown")
+            self.assertIn("caller-key reconciliation is ambiguous", origin["cause"])
+
+    def test_recent_codex_ingest_is_fresh_for_both_origins_with_a_shared_label(self):
+        stamp = "2026-12-02T14:33:00Z"
+        machines = [("origin-inventory", "shared-label", None, stamp),
+                    ("origin-incremental", "shared-label", None, stamp)]
+        manifest = {**FRESH_MANIFEST, "origin_cursors": {
+            "origin-inventory": {"phase": "inventory", "backfill_pct": 37},
+            "origin-incremental": {"phase": "incremental"},
+        }}
+        report = readout([], machines=machines, manifest=manifest, magpie=magpie_day())
+        codex = {row["machine_key"]: (row["age_minutes"], row["status"], row["cause"])
+                 for row in report["freshness"]["harnesses"] if row["harness"] == "codex"}
+        self.assertEqual(codex, {
+            "origin-inventory": (27, "fresh", "recent warehouse ingest; inventory backfill 37% done"),
+            "origin-incremental": (27, "fresh", "recent warehouse ingest"),
+        })
+
+    def test_ambiguous_origins_keep_keys_distinct_from_literal_host_labels(self):
+        machines = [("origin-a", "New host", None, None),
+                    ("origin-b", "New host", None, None),
+                    ("origin-c", "New host (origin-a)", None, None)]
+        report = readout([], machines=machines, magpie=magpie_day())
+        by_host = report["reconciliation"]["by_host"]
+        self.assertEqual({key: row["machine_key"] for key, row in by_host.items()}, {
+            "New host (origin-a) #2": "origin-a",
+            "New host (origin-b)": "origin-b",
+            "New host (origin-a)": "origin-c",
+        })
+
+    def test_skipped_display_label_or_machine_key_overrides_recent_ingest(self):
+        for skipped in ("hp-code-1", "origin-skipped"):
+            with self.subTest(skipped=skipped), TemporaryDirectory() as tmp:
+                path = Path(tmp) / "analytics-manifest.json"
+                path.with_name("received-status.json").write_text(json.dumps({
+                    "skipped_count": 1, "skipped_machines": [skipped],
+                }))
+                report = readout([], machines=[("origin-skipped", "hp-code-1", FACT_TS, FACT_TS)],
+                                 manifest=digest.read_analytics_manifest(path), magpie=magpie_day())
+                harnesses = [row for row in report["freshness"]["harnesses"]
+                             if row.get("machine_key") == "origin-skipped"]
+                self.assertEqual([row["status"] for row in harnesses], ["coverage_unknown"] * 3)
+                self.assertEqual(report["reconciliation"]["by_host"]["hp-code-1"]["status"], "coverage_unknown")
+
+    def test_skipped_machine_without_dim_row_is_reported_with_or_without_gateway_calls(self):
+        label = "newly-enrolled-host"
+        manifest = {**FRESH_MANIFEST, "skipped_machines": [label]}
+        cause = "machine was skipped in warehouse materialization"
+        for calls, expected_count in (([], 0), ([gateway_call(host=label)], 1)):
+            with self.subTest(gateway_calls=expected_count):
+                report = readout([], manifest=manifest, magpie=magpie_day(calls))
+                rows = [row for row in report["freshness"]["harnesses"] if row["host"] == label]
+                self.assertEqual({row["harness"] for row in rows}, {"claude", "codex"})
+                for row in rows:
+                    self.assertEqual(row["machine_key"], None)
+                    self.assertIsNone(row["last_ingest_utc"])
+                    self.assertIsNone(row["age_minutes"])
+                    self.assertEqual(row["status"], "coverage_unknown")
+                    self.assertEqual(row["cause"], cause)
+                host = report["reconciliation"]["by_host"][label]
+                self.assertEqual(host["status"], "coverage_unknown")
+                self.assertEqual(host["cause"], cause)
+                self.assertEqual(host["gateway_harness_calls"], expected_count)
+
+    def test_free_text_host_labels_match_skipped_hosts_and_gateway(self):
+        manifest = {**FRESH_MANIFEST, "skipped_machines": ["New host"]}
+        report = readout([], manifest=manifest, magpie=magpie_day([gateway_call(host="New host")]))
+        by_host = report["reconciliation"]["by_host"]
+        self.assertEqual(by_host["New host"]["gateway_harness_calls"], 1)
+        self.assertEqual(by_host["New host"]["status"], "coverage_unknown")
+        self.assertNotIn("unknown", by_host)
+        host_rows = [row for row in report["freshness"]["harnesses"] if row["host"] == "New host"]
+        self.assertTrue(host_rows)
+        self.assertTrue(all(row["status"] == "coverage_unknown" for row in host_rows))
+
+    def test_free_text_skipped_label_does_not_duplicate_machine_row(self):
+        manifest = {**FRESH_MANIFEST, "skipped_machines": ["New host"]}
+        report = readout([], machines=[("origin-a", "New host", None, None)], manifest=manifest)
+        self.assertCountEqual([row["harness"] for row in report["freshness"]["harnesses"]
+                               if row["host"] == "New host"],
+                              ["antigravity", "claude", "codex", "t3"])
+        self.assertEqual(list(report["reconciliation"]["by_host"]), ["New host"])
+
+    def test_multiline_host_labels_render_as_single_line(self):
+        bad = "Bad\nHost\r\nName"
+        manifest = {**FRESH_MANIFEST, "skipped_machines": [bad]}
+        report = readout([], manifest=manifest, magpie=magpie_day([gateway_call(host=bad)]))
+        self.assertIn("Bad Host Name", report["reconciliation"]["by_host"])
+        self.assertNotIn(bad, json.dumps(report))
+        with redirect_stdout(io.StringIO()) as output:
+            digest.render_markdown(report)
+        markdown = output.getvalue()
+        self.assertIn("- Bad Host Name ·", markdown)
+        self.assertNotIn("- Bad\nHost", markdown)
+
+    def test_c1_control_in_host_label_is_replaced_with_space(self):
+        host = "Host\u009bName"
+        self.assertEqual(digest.normalize_host_label(host), "Host Name")
+        report = readout([], magpie=magpie_day([gateway_call(host=host)]))
+        self.assertIn("Host Name", report["reconciliation"]["by_host"])
+        with redirect_stdout(io.StringIO()) as output:
+            digest.render_markdown(report)
+        self.assertIn("- Host Name ·", output.getvalue())
+        self.assertNotIn("\u009b", output.getvalue())
+
+    def test_freshness_uses_recent_ingest_and_trailing_flush_grace(self):
+        machines = [("origin-local", "hp-code-2", "2026-12-02T14:00:00Z", "2026-12-02T14:00:00Z")]
+        manifest = {**FRESH_MANIFEST, "origin_cursors": {"origin-local": {"phase": "incremental"}}}
+        def status(stamp, calls, magpie=None):
+            machines_at_stamp = [("origin-local", "hp-code-2", stamp, stamp)]
+            report = readout([], machines=machines_at_stamp, manifest=manifest,
+                             generated=datetime(2026, 12, 2, 15, tzinfo=timezone.utc),
+                             magpie=magpie if magpie is not None else magpie_day(calls))
+            return {(row["host"], row["harness"]): row for row in report["freshness"]["harnesses"]}[
+                ("hp-code-2", "codex")]
+
+        recent = status("2026-12-02T13:00:00Z", [gateway_call(stamp="2026-12-02T14:59:00Z")])
+        self.assertEqual(recent["status"], "fresh")
+        grace = status("2026-12-02T12:00:00Z", [gateway_call(stamp="2026-12-02T14:57:00Z")])
+        self.assertEqual(grace["status"], "fresh")
+        self.assertEqual(grace["cause"], "latest gateway call is within the 10m flush grace")
+        mixed = status("2026-12-02T12:00:00Z", [gateway_call(stamp="2026-12-02T14:30:00Z"),
+                                                 gateway_call(stamp="2026-12-02T14:57:00Z")])
+        self.assertEqual(mixed["status"], "stale")
+        stale = status("2026-12-02T12:00:00Z", [gateway_call(stamp="2026-12-02T14:35:00Z")])
+        self.assertEqual(stale["status"], "stale")
+        quiet = status("2026-12-02T12:00:00Z", [])
+        self.assertEqual(quiet["status"], "quiet")
+        unavailable = status("2026-12-02T12:00:00Z", [], magpie_day([], cause="Magpie daily usage request failed"))
+        self.assertEqual(unavailable["status"], "coverage_unknown")
+
+    def test_recent_warehouse_ingest_is_fresh_despite_gateway_gap(self):
+        for ingest, generated, overdue_call in (
+            ("2026-12-01T23:55:00Z", datetime(2026, 12, 2, 0, 15, tzinfo=timezone.utc),
+             "2026-12-02T00:01:00Z"),
+            ("2026-12-02T13:30:00Z", GENERATED, "2026-12-02T14:10:00Z"),
+        ):
+            with self.subTest(ingest=ingest):
+                recent_call = digest.utc_string(generated - timedelta(minutes=5))
+                calls = [gateway_call(stamp=stamp) for stamp in (overdue_call, recent_call)]
+                machines = [("origin-local", "hp-code-2", None, ingest)]
+                report = readout([], machines=machines, generated=generated, magpie=magpie_day(calls))
+                codex = next(row for row in report["freshness"]["harnesses"] if row["harness"] == "codex")
+                self.assertEqual((codex["status"], codex["cause"]), ("fresh", "recent warehouse ingest"))
+                counts = report["reconciliation"]["by_host"]["hp-code-2"]
+                self.assertEqual((counts["status"], counts["gap_calls"], counts["matched_calls"]), ("gap", 2, 0))
+
+    def test_cross_host_notes_survive_equal_counts_and_flush_grace(self):
+        hosts = ("hp-code-1", "hp-code-2")
+        machines = [(host, host, None, FACT_TS) for host in hosts]
+        rows = [step(host="hp-code-1", native_session_id="remote", step_uid="prefix/resp_1"),
+                step(host="hp-code-2", native_session_id="direct", step_uid="prefix/resp_2")]
+        gateway = [gateway_call(native_session="remote", response_id="resp_1"),
+                   gateway_call(host="hp-code-1", stamp="2026-12-02T14:55:00Z",
+                                native_session="pending", response_id="resp_3")]
+        recent = [gateway_call(host=host, stamp="2026-12-02T14:59:00Z",
+                               native_session=host, response_id="resp_4") for host in hosts]
+        for gap, calls in ((0, gateway), (1, gateway + recent)):
+            with self.subTest(gap=gap):
+                counts = readout(rows, machines=machines, magpie=magpie_day(calls))["reconciliation"]["by_host"]
+                for host in hosts:
+                    self.assertEqual(counts[host]["gap_calls"], gap)
+                    self.assertEqual(counts[host]["status"], "ok")
+                self.assertIn("1 matched requests used a different caller key", counts["hp-code-1"]["cause"])
+                self.assertIn("1 gateway calls matched another host's warehouse sessions",
+                              counts["hp-code-2"]["cause"])
+
+    def test_direct_step_cannot_mask_an_overdue_unmatched_gateway_call(self):
+        machines = [("origin-local", "hp-code-2", None, FACT_TS)]
+        rows = [step(host="hp-code-2", native_session_id="direct", step_uid="prefix/resp_1")]
+        overdue = gateway_call(native_session="gateway", response_id="resp_2")
+        recent = gateway_call(stamp="2026-12-02T14:55:00Z", native_session="gateway", response_id="resp_3")
+        for gap, calls in ((0, [overdue]), (1, [overdue, recent])):
+            with self.subTest(gap=gap):
+                report = readout(rows, machines=machines, magpie=magpie_day(calls))
+                counts = report["reconciliation"]["by_host"]["hp-code-2"]
+                self.assertEqual(counts["gap_calls"], gap)
+                self.assertEqual(counts["status"], "gap")
+                self.assertIn("1 unmatched gateway calls exceed the 10m flush grace", counts["cause"])
+
+    def test_inventory_reports_overdue_gateway_call_with_zero_gap(self):
+        cursor = {"phase": "inventory", "backfill_pct": 37}
+        manifest = {**FRESH_MANIFEST, "origin_cursors": {"origin-local": cursor}}
+        machines = [("origin-local", "hp-code-2", None, FACT_TS)]
+        rows = [step(host="hp-code-2", native_session_id="direct", step_uid="prefix/resp_1")]
+        overdue = gateway_call(native_session="gateway", response_id="resp_2")
+        report = readout(rows, machines=machines, manifest=manifest, magpie=magpie_day([overdue]))
+        counts = report["reconciliation"]["by_host"]["hp-code-2"]
+        self.assertEqual(counts["gap_calls"], 0)
+        self.assertEqual(counts["status"], "backfill_in_progress")
+        self.assertEqual(counts["cause"], "inventory backfill 37% done; "
+                         "1 unmatched gateway calls exceed the 10m flush grace")
+
+    def test_unknown_harness_gateway_calls_affect_metered_freshness(self):
+        old = "2026-12-02T12:00:00Z"
+        machines = [("origin-local", "hp-code-2", old, old)]
+        for stamp, status, cause in (
+            ("2026-12-02T14:10:00Z", "coverage_unknown", "newer gateway calls lack harness identity"),
+            ("2026-12-02T14:55:00Z", "fresh", "latest gateway call is within the 10m flush grace"),
+        ):
+            with self.subTest(stamp=stamp):
+                calls = [gateway_call("openrouter", stamp=stamp)]
+                report = readout([], machines=machines, magpie=magpie_day(calls))
+                freshness = {(r["host"], r["harness"]): r for r in report["freshness"]["harnesses"]}
+                for harness in ("claude", "codex"):
+                    entry = freshness[("hp-code-2", harness)]
+                    self.assertEqual((entry["status"], entry["cause"]), (status, cause))
+
+        calls = [gateway_call("openrouter", native_session="matched", response_id="opaque-id")]
+        rows = [step(host="hp-code-2", native_session_id="matched", step_uid="prefix/opaque-id")]
+        report = readout(rows, machines=machines, magpie=magpie_day(calls))
+        freshness = {(r["host"], r["harness"]): r for r in report["freshness"]["harnesses"]}
+        self.assertEqual(freshness[("hp-code-2", "claude")]["status"], "quiet")
+        self.assertEqual(freshness[("hp-code-2", "codex")]["status"], "stale")
+
+    def test_recent_identified_call_cannot_mask_overdue_unidentified_call(self):
+        machines = [("origin-local", "hp-code-2", None, "2026-12-02T12:00:00Z")]
+        calls = [gateway_call("openrouter", stamp="2026-12-02T14:10:00Z"),
+                 gateway_call("codex", stamp="2026-12-02T14:55:00Z")]
+        report = readout([], machines=machines, magpie=magpie_day(calls))
+        codex = next(row for row in report["freshness"]["harnesses"] if row["harness"] == "codex")
+        self.assertEqual(codex["status"], "coverage_unknown")
+        self.assertEqual(codex["cause"], "newer gateway calls lack harness identity")
+
+    def test_freshness_requires_ingest_in_utc_magpie_window(self):
+        generated = datetime(2026, 12, 2, 0, 15, tzinfo=timezone.utc)
+        prior_day = "2026-12-01T20:00:00Z"
+        old_ingest_cause = "last warehouse ingest predates today's Magpie window"
+        for ingest, call, status, cause in (
+            (prior_day, None, "coverage_unknown", old_ingest_cause),
+            (prior_day, "2026-12-02T00:10:00Z", "coverage_unknown", old_ingest_cause),
+            (prior_day, "2026-12-02T00:01:00Z", "stale", "gateway calls lead warehouse ingest by up to 241m"),
+            (None, None, "coverage_unknown", old_ingest_cause),
+        ):
+            with self.subTest(ingest=ingest, call=call):
+                machines = [("origin-local", "hp-code-2", None, ingest)]
+                calls = [gateway_call("codex", stamp=call)] if call else []
+                report = readout([], machines=machines, magpie=magpie_day(calls), generated=generated)
+                codex = next(row for row in report["freshness"]["harnesses"] if row["harness"] == "codex")
+                self.assertEqual((codex["status"], codex["cause"]), (status, cause))
+
+    def test_recent_ingest_during_inventory_is_fresh_but_coverage_is_partial(self):
+        cursor = {"phase": "inventory", "backfill_pct": 37}
+        manifest = {**FRESH_MANIFEST, "warehouse_cursor_phase": cursor, "origin_cursors": {"origin-local": cursor}}
+        machines = [("origin-local", "hp-code-2", None, "2026-12-02T14:40:00Z")]
+        report = readout([], machines=machines, manifest=manifest, magpie=magpie_day())
+        freshness = {(r["host"], r["harness"]): r for r in report["freshness"]["harnesses"]}
+        self.assertEqual(freshness[("hp-code-2", "codex")]["age_minutes"], 20)
+        self.assertEqual(freshness[("hp-code-2", "codex")]["status"], "fresh")
+        self.assertEqual(freshness[("hp-code-2", "claude")]["status"], "coverage_unknown")
+        self.assertEqual(report["freshness"]["window_coverage_label"], "partial: backfill 37% done")
+        self.assertEqual(report["reconciliation"]["by_host"]["hp-code-2"]["status"], "backfill_in_progress")
+
+    def test_same_day_idle_probe_reports_activity_with_unknown_count(self):
+        for stamp, status in (("2026-12-02T14:59:00Z", "fresh"), ("2026-12-02T10:00:00Z", "coverage_unknown")):
+            with self.subTest(stamp=stamp):
+                probe = gateway_call("kiro", stamp=stamp)
+                report = readout([], magpie=magpie_day(probes={"kiro": probe}))
+                routes = {row["route"]: row for row in report["freshness"]["routes"]}
+                kiro = routes["magpie:kiro"]
+                self.assertEqual(kiro["status"], status)
+                self.assertIsNone(kiro["calls_today"])
+                self.assertEqual(kiro["cause"], "gateway call landed on target date after daily pagination; count unknown")
+                output = io.StringIO()
+                with redirect_stdout(output):
+                    digest.render_markdown(report)
+                self.assertIn("call count unknown", output.getvalue())
+
+    def test_unavailable_magpie_and_privacy(self):
+        private_path = "/home/private/.t3/workspace"
+        header_name, credential = "X-Magpie-Test-Header", "private-magpie-token"
+        with TemporaryDirectory() as temp:
+            secrets = Path(temp) / "magpie.hdr"
+            secrets.write_text(f"{header_name}: Bearer {credential}\n")
+            with patch.object(digest.MAGPIE_OPENER, "open", side_effect=URLError(f"{private_path} {credential}")):
+                unavailable = digest.read_magpie(TODAY, GENERATED, header_file=secrets)
+        rows = [step(host=private_path, workspace_root=private_path, step_uid=private_path,
+                     repo_key="unknown", native_session_id=credential)]
+        machines = [("origin-local", "hp-code-2", "2026-12-02T09:00:00Z", FACT_TS)]
+        report = readout(rows, magpie=unavailable, machines=machines, local_host="hp-code-2")
+        self.assertEqual(report["by_route"][0]["route"], "unmatched:codex")
+        self.assertEqual(report["reconciliation"]["by_host"]["hp-code-2"]["status"], "coverage_unknown")
+        self.assertEqual(report["reconciliation"]["cause"], "Magpie daily usage request failed")
+        counts = report["reconciliation"]["by_host"]["hp-code-2"]
+        self.assertIsNone(counts["gateway_harness_calls"])
+        self.assertIsNone(counts["gap_calls"])
+        self.assertIsNone(counts["matched_calls"])
+        self.assertIsNone(counts["unmatched_harness_calls"])
+        self.assertEqual(counts["harness_calls"], 0)
+        self.assertTrue(all(route["calls_today"] is None for route in report["freshness"]["routes"]
+                            if route["route"].startswith("magpie:")))
+        self.assertTrue(all(route["status"] == "coverage_unknown" for route in report["freshness"]["routes"]
+                            if route["route"].startswith("magpie:")))
+        harnesses = {r["harness"]: r for r in report["freshness"]["harnesses"]}
+        self.assertEqual(harnesses["claude"]["status"], "coverage_unknown")
+        self.assertEqual(harnesses["codex"]["status"], "fresh")
+        output = io.StringIO()
+        with redirect_stdout(output):
+            digest.render_markdown(report)
+        self.assertIn("unknown gateway harness calls", output.getvalue())
+        self.assertIn("unknown other gateway calls", output.getvalue())
+        self.assertIn("gap unknown", output.getvalue())
+        for heading in ("Harnesses", "Routes", "Reconciliation"):
+            self.assertIn(f"### {heading}", output.getvalue())
+        for rendered in (output.getvalue(), json.dumps(report)):
+            for marker in ("/home/", "/.t3/", header_name, credential, str(secrets)):
+                self.assertNotIn(marker, rendered)
+
+    def test_date_and_disabled_checks_do_not_read_header_or_call_network(self):
+        with patch.object(Path, "read_text") as read, patch.object(digest.MAGPIE_OPENER, "open") as fetch:
+            historical = digest.read_magpie(TODAY - timedelta(days=1), GENERATED)
+            disabled = digest.read_magpie(TODAY, GENERATED, disabled=True)
+        self.assertEqual(historical["cause"], "magpie period=today does not cover historical date")
+        self.assertEqual(disabled["cause"], "Magpie lookup disabled")
+        read.assert_not_called()
+        fetch.assert_not_called()
+        with TemporaryDirectory() as temp:
+            missing = digest.read_magpie(TODAY, GENERATED, header_file=Path(temp) / "missing")
+        self.assertEqual(missing["cause"], "Magpie header file missing, unreadable, or invalid")
+
+    def test_magpie_rejects_non_https_and_an_alternate_default_credential_origin(self):
+        with patch.object(Path, "read_text") as read, patch.object(digest.MAGPIE_OPENER, "open") as fetch:
+            for url in ("http://onsager-magpie.fly.dev/private", "ftp://onsager-magpie.fly.dev/private",
+                        "https://user:secret@onsager-magpie.fly.dev/private"):
+                with self.subTest(url=url):
+                    data = digest.read_magpie(TODAY, GENERATED, url, header_file="explicit")
+                    self.assertEqual(data["cause"],
+                                     "Magpie URL must be a valid HTTPS endpoint without user information")
+            for url in ("https://other.example/private", "https://onsager-magpie.fly.dev:8443/private"):
+                with self.subTest(url=url):
+                    data = digest.read_magpie(TODAY, GENERATED, url)
+                    self.assertEqual(data["cause"],
+                                     "Magpie URL uses a different origin and requires --magpie-header-file")
+            read.assert_not_called()
+            fetch.assert_not_called()
+            with self.assertRaises(ValueError):
+                digest.magpie_page("http://onsager-magpie.fly.dev/private", ("X-Test", "fake"))
+            fetch.assert_not_called()
+
+    def test_magpie_reads_credentials_for_canonical_or_explicit_origin(self):
+        for url, header_file in (("https://onsager-magpie.fly.dev:443/usage", None),
+                                 ("https://other.example/usage", Path("explicit"))):
+            with (self.subTest(url=url),
+                  patch.object(Path, "read_text", return_value="X-Test: fake", autospec=True) as read,
+                  patch.object(digest, "magpie_page", return_value={"rows": [], "total": 0}) as fetch):
+                data = digest.read_magpie(TODAY, GENERATED, url, header_file)
+                self.assertIsNone(data["cause"])
+                read.assert_called_once_with((header_file or digest.MAGPIE_HEADER_FILE).expanduser(), encoding="utf-8")
+                self.assertEqual(fetch.call_args.args, (url, ("X-Test", "fake")))
+
+    def test_magpie_never_follows_a_redirect_with_credentials(self):
+        for target in ("https://other.example/usage", "http://onsager-magpie.fly.dev/usage"):
+            with self.subTest(target=target):
+                headers = Message()
+                headers["Location"] = target
+                response = addinfourl(io.BytesIO(), headers, digest.MAGPIE_URL, 302)
+                response.msg = "Found"
+                with (patch.object(HTTPSHandler, "https_open", return_value=response) as request,
+                      patch.object(HTTPHandler, "http_open", side_effect=AssertionError("unexpected HTTP")),
+                      patch.object(digest, "MAGPIE_OPENER", build_opener(digest.NoMagpieRedirects()))):
+                    with self.assertRaises(HTTPError) as error:
+                        digest.magpie_page(digest.MAGPIE_URL, ("X-Test", "fake"))
+                    error.exception.close()
+                self.assertEqual(error.exception.code, 302)
+                request.assert_called_once()
+                self.assertEqual(request.call_args.args[0].get_header("X-test"), "fake")
+
+    def test_magpie_page_limit_overlap_idle_probes_and_sanitized_labels(self):
+        latest = gateway_call()
+        earlier = gateway_call("typesafe", stamp="2026-12-02T14:00:00Z")
+        kiro = gateway_call("kiro", stamp="2026-12-01T02:48:00Z", host="secret-token")
+        replies = [{"total": 2, "rows": [latest]}, {"total": 3, "rows": [latest]},
+                   {"total": 3, "rows": [earlier]}, {"rows": [kiro]}, {"rows": []}, {"rows": []}]
+        with TemporaryDirectory() as temp:
+            secrets = Path(temp) / "magpie.hdr"
+            secrets.write_text("X-Magpie-Test: Bearer secret-token\n")
+            with (patch.object(digest, "MAGPIE_PAGE_SIZE", 1),
+                  patch.object(digest.MAGPIE_OPENER, "open", side_effect=[
+                      io.BytesIO(json.dumps(reply).encode()) for reply in replies]) as fetch):
+                usage = digest.read_magpie(TODAY, GENERATED, header_file=secrets)
+            with (patch.object(digest, "MAGPIE_PAGE_SIZE", 1), patch.object(digest, "MAGPIE_MAX_PAGES", 1),
+                  patch.object(digest.MAGPIE_OPENER, "open", return_value=io.BytesIO(json.dumps(replies[0]).encode()))):
+                truncated = digest.read_magpie(TODAY, GENERATED, header_file=secrets)
+        self.assertFalse(usage["truncated"])
+        self.assertEqual(usage["rows"], [latest, earlier])
+        self.assertNotIn("callerKeyName", usage["probes"]["kiro"])
+        queries = [parse_qs(urlsplit(call.args[0].full_url).query) for call in fetch.call_args_list]
+        self.assertEqual([query["offset"] for query in queries[:3]], [["0"], ["1"], ["2"]])
+        self.assertEqual([query["provider"] for query in queries[3:]], [["kiro"], ["openrouter"], ["grok"]])
+        self.assertTrue(all(query["via"] == ["through"] for query in queries))
+        self.assertTrue(all(call.kwargs["timeout"] == 15 for call in fetch.call_args_list))
+        self.assertTrue(truncated["truncated"])
+        self.assertEqual(truncated["cause"], "Magpie daily usage rows were truncated")
+        self.assertEqual(truncated["probes"], {})
+
+    def test_magpie_page_cap_leaves_apparently_unique_warehouse_step_unmatched(self):
+        gateway = gateway_call(host="hp-code-1", native_session="shared", response_id="resp_1")
+        replies = [{"total": 2, "rows": [gateway]}, {"total": 2, "rows": [gateway]}]
+        with (patch.object(Path, "read_text", return_value="X-Test: fake"),
+              patch.object(digest, "MAGPIE_PAGE_SIZE", 1),
+              patch.object(digest, "MAGPIE_MAX_PAGES", 1),
+              patch.object(digest.MAGPIE_OPENER, "open", side_effect=[
+                  io.BytesIO(json.dumps(reply).encode()) for reply in replies]) as fetch):
+            usage = digest.read_magpie(TODAY, GENERATED)
+        fetch.assert_called_once()
+        self.assertEqual(usage["rows"], [gateway])
+
+        report = readout([step(host="hp-code-2", native_session_id="shared",
+                               step_uid="prefix/resp_1", usd_est=0.25)], magpie=usage)
+        route, = report["by_route"]
+        self.assertEqual((route["route"], route["access"]), ("unmatched:codex", "unknown"))
+        self.assertEqual((route["calls"], route["tokens"], route["usd_est"]), (1, 160, 0.25))
+
+        reconciliation = report["reconciliation"]
+        self.assertTrue(reconciliation["truncated"])
+        self.assertEqual(reconciliation["status"], "coverage_unknown")
+        self.assertEqual(reconciliation["cause"], "Magpie daily usage rows were truncated")
+        for counts in reconciliation["by_host"].values():
+            self.assertEqual(counts["status"], "coverage_unknown")
+            self.assertEqual(counts["cause"], reconciliation["cause"])
+            self.assertEqual(counts["cross_host_matches"], 0)
+            for field in ("gateway_harness_calls", "gateway_non_harness_calls", "matched_calls",
+                          "unmatched_harness_calls", "gap_calls"):
+                self.assertIsNone(counts[field])
+
+    def test_magpie_same_page_access_variants_leave_warehouse_step_unmatched(self):
+        first = gateway_call(native_session="shared", session="alias", response_id="resp_1")
+        second = {**first, "access": "api"}
+        reply = {"total": 2, "rows": [first, second]}
+        with (patch.object(Path, "read_text", return_value="X-Test: fake"),
+              patch.object(digest, "IDLE_PROBES", ()),
+              patch.object(digest.MAGPIE_OPENER, "open",
+                           return_value=io.BytesIO(json.dumps(reply).encode()))):
+            usage = digest.read_magpie(TODAY, GENERATED)
+        self.assertFalse(usage["truncated"])
+        self.assertEqual(usage["rows"], [first, second])
+
+        report = readout([step(host="hp-code-2", native_session_id="shared",
+                               step_uid="prefix/resp_1", usd_est=0.25)], magpie=usage)
+        route, = report["by_route"]
+        self.assertEqual((route["route"], route["access"]), ("unmatched:codex", "unknown"))
+        self.assertEqual((route["calls"], route["tokens"], route["usd_est"]), (1, 160, 0.25))
+        counts = report["reconciliation"]["by_host"]["hp-code-2"]
+        self.assertEqual(counts["status"], "coverage_unknown")
+        self.assertEqual(counts["cause"], "multiple gateway rows share a session and response ID")
+        self.assertEqual(sum(row["total_tokens"] for row in report["by_lane"]), 160)
+        headline = report["antigravity_views"]["digest_headline_view"]["today_fact_step"]
+        self.assertEqual(headline["usd_est"], 0.25)
+
+    def test_magpie_preserves_identical_same_page_rows_and_trims_shifted_overlap(self):
+        latest = gateway_call(stamp="2026-12-02T14:20:00Z")
+        repeated = gateway_call(native_session="shared", response_id="resp_1")
+        earlier = gateway_call(stamp="2026-12-02T14:00:00Z")
+        replies = [{"total": 4, "rows": [latest, repeated, repeated]},
+                   {"total": 6, "rows": [repeated, repeated, earlier]}]
+        with (patch.object(Path, "read_text", return_value="X-Test: fake"),
+              patch.object(digest, "MAGPIE_PAGE_SIZE", 3),
+              patch.object(digest, "IDLE_PROBES", ()),
+              patch.object(digest.MAGPIE_OPENER, "open", side_effect=[
+                  io.BytesIO(json.dumps(reply).encode()) for reply in replies])):
+            usage = digest.read_magpie(TODAY, GENERATED)
+        self.assertFalse(usage["truncated"])
+        self.assertEqual(usage["rows"], [latest, repeated, repeated, earlier])
+
+        report = readout([step(host="hp-code-2", native_session_id="shared",
+                               step_uid="prefix/resp_1", usd_est=0.25)], magpie=usage)
+        self.assertEqual([row["route"] for row in report["by_route"]], ["unmatched:codex"])
+        counts = report["reconciliation"]["by_host"]["hp-code-2"]
+        self.assertEqual(counts["status"], "coverage_unknown")
+        self.assertEqual(counts["cause"], "multiple gateway rows share a session and response ID")
+
+    def test_magpie_preserves_identical_rows_on_static_pages(self):
+        repeated = gateway_call(native_session="shared", response_id="resp_1")
+        reply = {"total": 2, "rows": [repeated]}
+        with (patch.object(Path, "read_text", return_value="X-Test: fake"),
+              patch.object(digest, "MAGPIE_PAGE_SIZE", 1),
+              patch.object(digest, "IDLE_PROBES", ()),
+              patch.object(digest.MAGPIE_OPENER, "open", side_effect=[
+                  io.BytesIO(json.dumps(reply).encode()) for _ in range(2)])):
+            usage = digest.read_magpie(TODAY, GENERATED)
+        self.assertEqual(usage["rows"], [repeated, repeated])
+        self.assertFalse(usage["truncated"])
+        self.assertIsNone(usage["cause"])
+
+        report = readout([step(host="hp-code-2", native_session_id="shared",
+                               step_uid="prefix/resp_1", usd_est=0.25)], magpie=usage)
+        route, = report["by_route"]
+        self.assertEqual((route["route"], route["calls"], route["tokens"], route["usd_est"]),
+                         ("unmatched:codex", 1, 160, 0.25))
+        counts = report["reconciliation"]["by_host"]["hp-code-2"]
+        self.assertEqual(counts["status"], "coverage_unknown")
+        self.assertEqual(counts["cause"], "multiple gateway rows share a session and response ID")
+
+    def test_magpie_one_arrival_trims_only_one_identical_row(self):
+        latest = gateway_call(stamp="2026-12-02T14:20:00Z")
+        repeated = gateway_call()
+        earlier = gateway_call(stamp="2026-12-02T14:00:00Z")
+        replies = [{"total": 5, "rows": [latest, repeated, repeated]},
+                   {"total": 6, "rows": [repeated, repeated, earlier]}]
+        with (patch.object(Path, "read_text", return_value="X-Test: fake"),
+              patch.object(digest, "MAGPIE_PAGE_SIZE", 3),
+              patch.object(digest, "IDLE_PROBES", ()),
+              patch.object(digest.MAGPIE_OPENER, "open", side_effect=[
+                  io.BytesIO(json.dumps(reply).encode()) for reply in replies])):
+            usage = digest.read_magpie(TODAY, GENERATED)
+        self.assertEqual(usage["rows"], [latest, repeated, repeated, repeated, earlier])
+        self.assertFalse(usage["truncated"])
+        self.assertIsNone(usage["cause"])
+
+    def test_magpie_overlap_mismatch_discards_partial_rows(self):
+        first = gateway_call(native_session="shared", response_id="resp_1")
+        mismatch = {**first, "response_id": "resp_2"}
+        replies = [{"total": 2, "rows": [first]}, {"total": 3, "rows": [mismatch]}]
+        with (patch.object(Path, "read_text", return_value="X-Test: fake"),
+              patch.object(digest, "MAGPIE_PAGE_SIZE", 1),
+              patch.object(digest.MAGPIE_OPENER, "open", side_effect=[
+                  io.BytesIO(json.dumps(reply).encode()) for reply in replies]) as fetch):
+            usage = digest.read_magpie(TODAY, GENERATED)
+        self.assertEqual(fetch.call_count, 2)
+        self.assertEqual(usage["rows"], [])
+        self.assertFalse(usage["truncated"])
+        self.assertEqual(usage["cause"], "Magpie daily usage request failed")
+
+        report = readout([step(host="hp-code-2", native_session_id="shared",
+                               step_uid="prefix/resp_1", usd_est=0.25)], magpie=usage)
+        self.assertEqual([row["route"] for row in report["by_route"]], ["unmatched:codex"])
+        self.assertEqual(report["reconciliation"]["status"], "coverage_unknown")
+        self.assertEqual(report["reconciliation"]["cause"], usage["cause"])
+
+    def test_idless_magpie_rows_differing_only_in_discarded_field_are_retained(self):
+        first = {**gateway_call(), "model": "gpt-a"}
+        second = {**gateway_call(), "model": "gpt-b"}
+        replies = [{"total": 2, "rows": [first]}, {"total": 2, "rows": [second]},
+                   {"rows": []}, {"rows": []}, {"rows": []}]
+        with (TemporaryDirectory() as temp,
+              patch.object(Path, "read_text", return_value="X-Test: fake"),
+              patch.object(digest.MAGPIE_OPENER, "open", side_effect=[
+                  io.BytesIO(json.dumps(reply).encode()) for reply in replies])):
+            usage = digest.read_magpie(TODAY, GENERATED, header_file=Path(temp) / "header")
+        self.assertFalse(usage["truncated"])
+        self.assertEqual(len(usage["rows"]), 2)
+        self.assertTrue(all("_raw_digest" not in row and "model" not in row for row in usage["rows"]))
+
+    def test_magpie_caller_credentials_are_redacted_before_and_after_normalization(self):
+        credential = "fixture-token"
+        calls = [gateway_call(host=host) for host in (
+            "Bearer  fixture-token", "Bearer\nfixture-token", "host-fixture-token-suffix",
+        )]
+        idle = gateway_call("kiro", stamp="2026-12-01T02:48:00Z", host="Bearer\u009bfixture-token")
+        replies = [{"total": len(calls), "rows": calls}, {"rows": [idle]}, {"rows": []}, {"rows": []}]
+        with TemporaryDirectory() as temp:
+            secrets = Path(temp) / "magpie.hdr"
+            secrets.write_text(f"Authorization: Bearer {credential}\n")
+            with patch.object(digest.MAGPIE_OPENER, "open", side_effect=[
+                    io.BytesIO(json.dumps(reply).encode()) for reply in replies]):
+                usage = digest.read_magpie(TODAY, GENERATED, header_file=secrets)
+        self.assertEqual(len(usage["rows"]), len(calls))
+        for row in [*usage["rows"], usage["probes"]["kiro"]]:
+            self.assertNotIn("callerKeyName", row)
+        report = readout([], magpie=usage)
+        self.assertIn("unknown", report["reconciliation"]["by_host"])
+        with redirect_stdout(io.StringIO()) as output:
+            digest.render_markdown(report)
+        for rendered in (json.dumps(report), output.getvalue()):
+            self.assertNotIn(f"Bearer {credential}", rendered)
+            self.assertNotIn(credential, rendered)
+
+    def test_authority_and_uri_delimiters_are_excluded_from_host_labels(self):
+        rejected = ["user:password@host", "token@host", "host?token=abc",
+                    "host:443", "host?query", "host#fixture-fragment", "host=fixture-value"]
+        valid = ["hp-code-2", "New host", "unknown", "a" * 121 + ".example.com", "b" * 243 + ".example.com"]
+        for label in rejected:
+            with self.subTest(label=label):
+                self.assertIsNone(digest.normalize_host_label(label))
+        self.assertEqual([digest.normalize_host_label(label) for label in valid], valid)
+
+        names = rejected + valid
+        reply = {"total": len(names), "rows": [gateway_call(host=label) for label in names]}
+        with TemporaryDirectory() as temp:
+            header = Path(temp) / "magpie.hdr"
+            header.write_text("X-Test: unrelated-fixture-token\n")
+            sidecar = Path(temp) / "received-status.json"
+            sidecar.write_text(json.dumps({"skipped_count": len(names), "skipped_machines": names}))
+            self.assertEqual(digest.read_received_status(sidecar), (len(names), valid, names))
+            with (patch.object(digest, "IDLE_PROBES", ()),
+                  patch.object(digest.MAGPIE_OPENER, "open",
+                               return_value=io.BytesIO(json.dumps(reply).encode()))):
+                usage = digest.read_magpie(TODAY, GENERATED, header_file=header)
+        self.assertEqual([row["callerKeyName"] for row in usage["rows"]], ["unknown"] * len(rejected) + valid)
+
+        report = readout([], magpie=usage)
+        self.assertEqual(set(report["reconciliation"]["by_host"]), set(valid))
+        route = next(row for row in report["freshness"]["routes"] if row["route"] == "magpie:codex")
+        self.assertEqual(route["hosts"], sorted(valid))
+        with redirect_stdout(io.StringIO()) as output:
+            digest.render_markdown(report)
+        for rendered in (json.dumps(report), output.getvalue()):
+            for value in (*rejected, "password", "token=abc"):
+                self.assertNotIn(value, rendered)
+
+    def test_magpie_pagination_deduplicates_using_raw_caller_labels(self):
+        first = gateway_call(host="New host")
+        second = gateway_call(host="New  host")
+        replies = [{"total": 2, "rows": [first]}, {"total": 2, "rows": [second]}]
+        with (patch.object(Path, "read_text", return_value="X-Test: fake"),
+              patch.object(digest, "MAGPIE_PAGE_SIZE", 1),
+              patch.object(digest, "IDLE_PROBES", ()),
+              patch.object(digest.MAGPIE_OPENER, "open", side_effect=[
+                  io.BytesIO(json.dumps(reply).encode()) for reply in replies])):
+            usage = digest.read_magpie(TODAY, GENERATED)
+        self.assertEqual(usage["rows"], [first, first])
+        self.assertFalse(usage["truncated"])
+        self.assertIsNone(usage["cause"])
+        report = readout([], magpie=usage)
+        self.assertEqual(report["reconciliation"]["by_host"]["New host"]["gateway_harness_calls"], 2)
+
+    def test_magpie_pagination_keeps_distinct_idless_rows(self):
+        first = gateway_call(stamp="2026-12-02T14:10:00Z", access="api", agent="codex")
+        second = gateway_call(stamp="2026-12-02T14:10:00Z", access="subscription", agent="claude")
+        replies = [{"total": 2, "rows": [first]}, {"total": 2, "rows": [second]}]
+        with (patch.object(Path, "read_text", return_value="X-Test: fake"),
+              patch.object(digest, "MAGPIE_PAGE_SIZE", 1),
+              patch.object(digest, "IDLE_PROBES", ()),
+              patch.object(digest.MAGPIE_OPENER, "open", side_effect=[
+                  io.BytesIO(json.dumps(reply).encode()) for reply in replies])):
+            usage = digest.read_magpie(TODAY, GENERATED)
+        self.assertEqual(usage["rows"], [first, second])
+        self.assertFalse(usage["truncated"])
+
+    def test_magpie_pagination_keeps_distinct_rows_with_empty_response_id(self):
+        first = gateway_call(stamp="2026-12-02T14:10:00Z", response_id="", access="api")
+        second = gateway_call(stamp="2026-12-02T14:10:00Z", response_id="", access="subscription")
+        replies = [{"total": 2, "rows": [first]}, {"total": 2, "rows": [second]}]
+        with (patch.object(Path, "read_text", return_value="X-Test: fake"),
+              patch.object(digest, "MAGPIE_PAGE_SIZE", 1),
+              patch.object(digest, "IDLE_PROBES", ()),
+              patch.object(digest.MAGPIE_OPENER, "open", side_effect=[
+                  io.BytesIO(json.dumps(reply).encode()) for reply in replies])):
+            usage = digest.read_magpie(TODAY, GENERATED)
+        self.assertEqual(usage["rows"], [first, second])
+        self.assertFalse(usage["truncated"])
+
+    def test_magpie_route_timestamp_is_canonicalized_before_rendering(self):
+        gateway = gateway_call(stamp="2026-12-02\n08:00:00Z")
+        report = readout([], magpie=magpie_day([gateway]))
+        route = next(row for row in report["freshness"]["routes"] if row["route"] == "magpie:codex")
+        timestamp = route["last_call_utc"]
+        self.assertEqual(timestamp, "2026-12-02T08:00:00Z")
+        self.assertFalse(any(ord(char) < 32 for char in timestamp))
+        rendered = io.StringIO()
+        with redirect_stdout(rendered):
+            digest.render_markdown(report)
+        line = next(line for line in rendered.getvalue().splitlines() if "magpie:codex" in line)
+        self.assertIn(timestamp, line)
+        self.assertFalse(any(ord(char) < 32 for char in line))
+
+
 class DigestCostReadoutTests(unittest.TestCase):
+    def test_claude_freshness_sql_excludes_kiro_at_both_scopes(self):
+        predicate = "s.harness_key = 'claude' AND NOT f.cache_unknown"
+        self.assertIn(f"max(f.ts) FILTER (WHERE {predicate}) AS claude,", digest.MACHINE_FRESHNESS_SQL)
+        self.assertIn(f"WHERE f.usage_owner = 'exclusive' AND {predicate}) AS VARCHAR)\n"
+                      "       AS claude_last_ingest_utc", digest.SOURCE_FRESHNESS_SQL)
+
     def test_scratch_workspace_attribution_and_repo_precedence(self):
         scratch = "/home/user/.t3/scratch/2026-11-26-research-pm-ccd22446"
         self.assertEqual(digest.lane("unknown", workspace_root=scratch), "hayek")
@@ -114,7 +1338,7 @@ class DigestCostReadoutTests(unittest.TestCase):
         self.assertNotIn("JOIN dim_session ds ON ds.session_uid = a.session_uid", sql)
         expression = ("SELECT CASE WHEN ? IS NOT NULL AND ? <> 'unknown' THEN ? "
                       "WHEN ? IS NOT NULL AND ? <> 'unknown' THEN ? ELSE 'unknown' END")
-        with sqlite3.connect(":memory:") as db:
+        with closing(sqlite3.connect(":memory:")) as db:
             self.assertEqual(db.execute(expression, ("known-child", "known-child", "known-child",
                                                        "unknown", "unknown", "unknown")).fetchone()[0], "known-child")
             self.assertEqual(db.execute(expression, ("unknown", "unknown", "unknown",
@@ -310,14 +1534,153 @@ class DigestCostReadoutTests(unittest.TestCase):
             self.assertIsNone(summary["generation"])
             self.assertEqual(summary["skipped_machines_count"], 1)
             self.assertEqual(summary["skipped_machines"], ["hp-code-1"])
-            for invalid in ("{", "[]", '{"skipped_count": true, "skipped_machines": ["hp-code-1"]}',
-                            '{"skipped_count": 2, "skipped_machines": ["hp-code-1"]}',
-                            json.dumps({"skipped_count": 1, "skipped_machines": [temp]})):
-                with self.subTest(invalid=invalid):
-                    sidecar.write_text(invalid)
+            for raw, expected_count, expected_names in (
+                ("{", 0, []),
+                ("[]", 0, []),
+                ('{"skipped_count": true, "skipped_machines": ["hp-code-1"]}', 1, ["hp-code-1"]),
+                ('{"skipped_count": 2, "skipped_machines": ["hp-code-1"]}', 2, ["hp-code-1"]),
+                (json.dumps({"skipped_count": 1, "skipped_machines": [temp]}), 1, []),
+            ):
+                with self.subTest(raw=raw):
+                    sidecar.write_text(raw)
                     summary = digest.read_analytics_manifest(path)
-                    self.assertEqual(summary["skipped_machines_count"], 0)
-                    self.assertEqual(summary["skipped_machines"], [])
+                    self.assertEqual(summary["skipped_machines_count"], expected_count)
+                    self.assertEqual(summary["skipped_machines"], expected_names)
+
+    def test_received_status_keeps_valid_names_when_an_item_is_not_a_string(self):
+        with TemporaryDirectory() as temp:
+            path = Path(temp) / "manifest.json"
+            sidecar = path.with_name("received-status.json")
+            sidecar.write_text(json.dumps({
+                "skipped_count": 2, "skipped_machines": [None, "hp-code-2"]}))
+            self.assertEqual(digest.read_received_status(sidecar), (2, ["hp-code-2"], ["hp-code-2"]))
+            manifest = digest.read_analytics_manifest(path)
+        report = readout([], manifest=manifest, magpie=magpie_day(),
+                         machines=[("origin-a", "hp-code-2", FACT_TS, FACT_TS)])
+        self.assertEqual(report["freshness"]["skipped_machines_count"], 2)
+        self.assertEqual(report["freshness"]["skipped_machines"], ["hp-code-2"])
+        harnesses = [row for row in report["freshness"]["harnesses"] if row.get("machine_key") == "origin-a"]
+        self.assertEqual([row["status"] for row in harnesses], ["coverage_unknown"] * 3)
+        self.assertEqual(report["reconciliation"]["by_host"]["hp-code-2"]["status"], "coverage_unknown")
+
+    def test_received_status_omits_unrenderable_name_without_marking_unknown_host(self):
+        with TemporaryDirectory() as temp:
+            path = Path(temp) / "manifest.json"
+            sidecar = path.with_name("received-status.json")
+            sidecar.write_text(json.dumps({
+                "skipped_count": 1, "skipped_machines": ["/bad/path"]}))
+            self.assertEqual(digest.read_received_status(sidecar), (1, [], ["/bad/path"]))
+            manifest = digest.read_analytics_manifest(path)
+        report = readout([], manifest=manifest, magpie=magpie_day(),
+                         machines=[("origin-a", "unknown", FACT_TS, FACT_TS)])
+        freshness = report["freshness"]
+        self.assertEqual(freshness["skipped_machines_count"], 1)
+        self.assertEqual(freshness["skipped_machines"], [])
+        self.assertEqual(freshness["today_coverage_label"], "partial: 1 machine(s) skipped")
+        harnesses = [row for row in freshness["harnesses"] if row.get("machine_key") == "origin-a"]
+        self.assertEqual([row["status"] for row in harnesses], ["fresh"] * 3)
+        self.assertEqual(report["reconciliation"]["by_host"]["unknown"]["status"], "ok")
+
+    def test_received_status_matches_redacted_display_name_to_its_origin(self):
+        label = "Office: East"
+        with TemporaryDirectory() as temp:
+            path = Path(temp) / "manifest.json"
+            path.with_name("received-status.json").write_text(json.dumps({
+                "skipped_count": 1, "skipped_machines": [label]}))
+            manifest = digest.read_analytics_manifest(path)
+        office = ("origin-office", label, FACT_TS, FACT_TS)
+        unknown = ("origin-u", "unknown", FACT_TS, FACT_TS)
+        cause = "machine was skipped in warehouse materialization"
+        for machines in ([office], [office, unknown]):
+            with self.subTest(unrelated_origin=len(machines) > 1):
+                report = readout([], manifest=manifest, magpie=magpie_day(), machines=machines)
+                rows = report["freshness"]["harnesses"]
+                self.assertEqual({
+                    row["harness"]: (row["status"], row["cause"]) for row in rows
+                    if row.get("machine_key") == "origin-office" and row["harness"] in ("claude", "codex")
+                }, {"claude": ("coverage_unknown", cause), "codex": ("coverage_unknown", cause)})
+                by_origin = {row["machine_key"]: row["status"]
+                             for row in report["reconciliation"]["by_host"].values()}
+                self.assertEqual(by_origin["origin-office"], "coverage_unknown")
+                if unknown in machines:
+                    self.assertEqual({
+                        row["harness"]: row["status"] for row in rows
+                        if row.get("machine_key") == "origin-u" and row["harness"] in ("claude", "codex")
+                    }, {"claude": "fresh", "codex": "fresh"})
+                self.assertEqual(report["freshness"]["skipped_machines"], [])
+                self.assertNotIn(label, json.dumps(report))
+                with redirect_stdout(io.StringIO()) as output:
+                    digest.render_markdown(report)
+                self.assertNotIn(label, output.getvalue())
+
+    def test_literal_unknown_skip_only_marks_the_matching_machine(self):
+        with TemporaryDirectory() as temp:
+            path = Path(temp) / "manifest.json"
+            path.with_name("received-status.json").write_text(json.dumps({
+                "skipped_count": 1, "skipped_machines": ["unknown"]}))
+            manifest = digest.read_analytics_manifest(path)
+        for label, status in (("Office: East", "fresh"), ("unknown", "coverage_unknown")):
+            with self.subTest(label=label):
+                report = readout([], manifest=manifest, magpie=magpie_day(),
+                                 machines=[("origin-office", label, FACT_TS, FACT_TS)])
+                harnesses = report["freshness"]["harnesses"]
+                self.assertEqual({
+                    row["harness"]: row["status"] for row in harnesses
+                    if row.get("machine_key") == "origin-office" and row["harness"] in ("claude", "codex")
+                }, {"claude": status, "codex": status})
+                self.assertEqual({row["harness"]: row["status"] for row in harnesses
+                                  if row["harness"] in ("antigravity", "t3")},
+                                 {"antigravity": status, "t3": status})
+                origin, = [row for row in report["reconciliation"]["by_host"].values()
+                           if row.get("machine_key") == "origin-office"]
+                self.assertEqual(origin["status"], "ok" if status == "fresh" else status)
+
+    def test_received_status_matches_redacted_t3_source(self):
+        label = "Office: East"
+        with TemporaryDirectory() as temp:
+            path = Path(temp) / "manifest.json"
+            path.with_name("received-status.json").write_text(json.dumps({
+                "skipped_count": 1, "skipped_machines": [label]}))
+            manifest = digest.read_analytics_manifest(path)
+        report = readout([], manifest=manifest, magpie=magpie_day(),
+                         t3_sources=[(label, FACT_TS, FACT_TS)])
+        row, = [row for row in report["freshness"]["harnesses"] if row["harness"] == "t3"]
+        self.assertEqual(row["host"], "unknown")
+        self.assertEqual(row["status"], "coverage_unknown")
+        self.assertEqual(row["cause"], "machine was skipped in warehouse materialization")
+        self.assertNotIn(label, json.dumps(report))
+        with redirect_stdout(io.StringIO()) as output:
+            digest.render_markdown(report)
+        self.assertNotIn(label, output.getvalue())
+
+    def test_received_status_preserves_literal_unknown_skipped_host(self):
+        names = ["unknown", "New host"]
+        with TemporaryDirectory() as temp:
+            path = Path(temp) / "manifest.json"
+            path.with_name("received-status.json").write_text(
+                json.dumps({"skipped_count": len(names), "skipped_machines": names}))
+            manifest = digest.read_analytics_manifest(path)
+        report = readout([], manifest=manifest)
+        freshness = report["freshness"]
+        self.assertEqual(freshness["skipped_machines_count"], 2)
+        self.assertEqual(freshness["skipped_machines"], names)
+        self.assertEqual(freshness["today_coverage_label"], "partial: 2 machine(s) skipped")
+        self.assertEqual(freshness["window_coverage_label"], "partial: 2 machine(s) skipped")
+
+    def test_received_status_preserves_long_fqdn_and_partial_coverage(self):
+        names = ["a" * 121 + ".example.com", "b" * 243 + ".example.com"]
+        self.assertEqual([len(name) for name in names], [133, 255])
+        with TemporaryDirectory() as temp:
+            path = Path(temp) / "manifest.json"
+            sidecar = path.with_name("received-status.json")
+            sidecar.write_text(json.dumps({"skipped_count": 2, "skipped_machines": names}))
+            self.assertEqual(digest.read_received_status(sidecar), (2, names, names))
+            manifest = digest.read_analytics_manifest(path)
+        freshness = readout([], manifest=manifest)["freshness"]
+        self.assertEqual(freshness["skipped_machines_count"], 2)
+        self.assertEqual(freshness["skipped_machines"], names)
+        self.assertEqual(freshness["today_coverage_label"], "partial: 2 machine(s) skipped")
+        self.assertEqual(freshness["window_coverage_label"], "partial: 2 machine(s) skipped")
 
     def test_manifest_metadata_and_markdown_do_not_leak_paths_or_checkpoint_ids(self):
         with TemporaryDirectory(prefix="private-manifest-path-") as temp:
@@ -584,22 +1947,26 @@ class DigestCostReadoutTests(unittest.TestCase):
 
     def test_antigravity_sql_subtracts_cache_writes_and_separates_catalog_estimates(self):
         # Adapt production CTEs to SQLite's date and grouping syntax.
-        anti_sql = digest.SQL.split("), anti_turns AS (", 1)[1].split("), anti_window", 1)[0]
+        anti_sql = digest.SQL.split("), anti_turns AS (", 1)[1].split("), report_bounds", 1)[0]
         sql = ("WITH anti_turns AS (" + anti_sql + ") SELECT * FROM anti_groups")
         sql = sql.replace("strftime(t.started_at, '%Y%m%d')", "strftime('%Y%m%d', t.started_at)")
         sql = sql.replace("AS TIMESTAMPTZ", "AS TEXT").replace(
-            "GROUP BY ALL", "GROUP BY date_key, repo_key, model_key, has_executed_model, is_priced")
-        with sqlite3.connect(":memory:") as db:
+            "GROUP BY ALL", "GROUP BY date_key, host, repo_key, workspace_root, model_key, has_executed_model, is_priced")
+        with closing(sqlite3.connect(":memory:")) as db:
             db.create_function("greatest", -1, max)
             db.executescript("""
-                CREATE TABLE dim_session (session_uid, repo_key, harness_key);
+                CREATE TABLE dim_session (session_uid, repo_key, harness_key, machine_key);
+                CREATE TABLE dim_machine (machine_key, display_name);
                 CREATE TABLE anti_thread_lookup (session_uid, run_id, repo_key, workspace_root);
                 CREATE TABLE fact_turn (
                     session_uid, started_at, run_id, executed_model, selected_model,
                     input_tokens, output_tokens, cached_input_tokens, cache_creation_tokens,
                     usd_est, reasoning_tokens
                 );
-                INSERT INTO dim_session VALUES ('private-session', 'unknown', 'antigravity');
+                INSERT INTO dim_machine VALUES ('origin-a', 'warehouse-host');
+                INSERT INTO dim_session VALUES
+                    ('private-session', 'unknown', 'antigravity', 'origin-a'),
+                    ('remote-session', 'unknown', 'antigravity', 'origin-b');
                 INSERT INTO fact_turn VALUES
                     ('private-session', '2026-12-02T08:00:00Z', 'private-run', 'executed', 'selected',
                      100, 20, 30, 10, 1.0, 8),
@@ -609,19 +1976,22 @@ class DigestCostReadoutTests(unittest.TestCase):
                      7, NULL, NULL, NULL, NULL, NULL),
                     ('private-session', '2026-12-02T11:00:00Z', 'private-run-4', NULL, NULL,
                      NULL, NULL, 2, 3, NULL, NULL),
+                    ('remote-session', '2026-12-02T11:00:00Z', 'remote-run', NULL, NULL,
+                     NULL, NULL, 4, 2, NULL, NULL),
                     ('private-session', '2026-12-02T11:30:00Z', NULL, 'excluded', NULL,
                      100, 30, NULL, NULL, NULL, NULL);
             """)
             rows = db.execute(sql, ("2026-12-02T00:00:00Z", "2026-12-03T00:00:00Z")).fetchall()
         self.assertCountEqual(rows, [
-            (20261202, "unknown", None, "executed", 1, 1, 60, 20, 30, 10, 120, 1.0),
-            (20261202, "unknown", None, "executed", 0, 1, 5, 0, 0, 0, 5, 0.2),
-            (20261202, "unknown", None, "executed", 0, 0, 7, 0, 0, 0, 7, None),
-            (20261202, "unknown", None, "unknown", 0, 0, 0, 0, 2, 3, 5, None),
+            (20261202, "warehouse-host", "unknown", None, "executed", 1, 1, 1, 60, 20, 30, 10, 120, 1.0),
+            (20261202, "warehouse-host", "unknown", None, "executed", 0, 1, 1, 5, 0, 0, 0, 5, 0.2),
+            (20261202, "warehouse-host", "unknown", None, "executed", 0, 0, 1, 7, 0, 0, 0, 7, None),
+            (20261202, "warehouse-host", "unknown", None, "unknown", 0, 0, 1, 0, 0, 2, 3, 5, None),
+            (20261202, "origin-b", "unknown", None, "unknown", 0, 0, 1, 0, 0, 4, 2, 6, None),
         ])
 
     def test_meta_sql_weights_todays_exclusive_steps_and_preserves_global_timestamps(self):
-        with sqlite3.connect(":memory:") as db:
+        with closing(sqlite3.connect(":memory:")) as db:
             db.create_function("greatest", -1, max)
             db.executescript("""
                 CREATE TABLE fact_step (
@@ -688,32 +2058,34 @@ class DigestCostReadoutTests(unittest.TestCase):
             ):
                 with self.subTest(output_format=output_format, flags=flags):
                     output = io.StringIO()
-                    rows = [step(repo_key="/home/private-repo", usd_est=5),
-                            anti(repo_key="private-local-repo-id", model_key="/home/private-model", usd_est=0),
+                    rows = [anti(repo_key="private-local-repo-id", model_key="/home/private-model", usd_est=0),
                             anti(date_key=20261201, input_tokens=700, output_tokens=0,
                                  cache_read_tokens=0, cache_write_tokens=0, total_tokens=700)]
                     argv = ["digest", "--date", str(TODAY), "--cache", "/home/private-cache",
                             "--agy-usage-cache", str(Path(logs) / "missing-agy-cache.json"),
                             "--format", output_format, "--ag-log-glob", glob, "--no-agy-poll",
                             "--no-analytics-manifest", *flags]
-                    source_values = [SOURCE_FRESH[key] for key in (
-                        "claude_last_ingest_utc", "codex_last_ingest_utc",
-                        "antigravity_latest_turn_utc", "antigravity_latest_transcript_step_utc",
-                        "antigravity_transcript_step_count", "t3_materialized_at_utc",
-                        "t3_latest_run_at_utc", "kiro_last_ingest_utc")]
-                    responses = [{"snapshot": "4160", "rows": [META]}, {"rows": [source_values]},
-                                 {"snapshot": "4159", "rows": rows}]
+                    metered = sql_step("private-step", cache_write_1h_tokens=0, usd_est=5.0)
+                    aggregate_step = record("step", date_key=20261202, repo_key="unknown", harness_key="codex",
+                                             model_key="gpt-6.2-sol", cache_unknown=False, context_threshold=0,
+                                             input_tokens=100, output_tokens=20, cache_read_tokens=30,
+                                             cache_write_5m_tokens=10, cache_write_1h_tokens=0,
+                                             cache_write_tokens=10, total_tokens=160, usd_est=5.0)
+                    responses = [aggregate_response("4159", rows + [aggregate_step]),
+                                 {"snapshot": "4159", "rows": [metered]}]
                     with (patch("sys.argv", argv), patch.dict("os.environ", {"SEMON_ANTIGRAVITY_PLAN_USD": "199"}),
                           patch.object(digest, "query", side_effect=responses) as query, redirect_stdout(output)):
                         digest.main()
                     self.assertEqual([call.args[1] for call in query.call_args_list],
-                                     [digest.META_SQL, digest.SOURCE_FRESHNESS_SQL, digest.SQL])
-                    self.assertEqual(query.call_args.args[2][-2:], ("2026-12-02T06:00:00Z", "2026-11-25T11:00:00Z"))
+                                     [digest.SQL, digest.TODAY_STEPS_SQL])
+                    period_params = query.call_args_list[0].args[2]
+                    self.assertEqual(period_params[2:4], (20261125, 20261202))
+                    self.assertEqual(period_params[-2:], ("2026-12-01T00:00:00Z", 20261201))
                     for call in query.call_args_list:
                         self.assertEqual(call.kwargs, {"cache": "/home/private-cache"})
                     rendered = output.getvalue()
-                    for private in ("session_uid", "run_id", "thread_id", "machine_key", "repo_key", "body",
-                                    "/home/", "private-local-repo-id", "4160", logs, "account-private-hash"):
+                    for private in ("session_uid", "run_id", "thread_id", "repo_key", "body",
+                                    "/home/", "private-local-repo-id", logs, "account-private-hash"):
                         self.assertNotIn(private, rendered)
                     self.assertIn("4159", rendered)
                     if output_format == "markdown":
@@ -750,7 +2122,8 @@ class DigestCostReadoutTests(unittest.TestCase):
             corrupt_path.write_text("{")
             corrupt = digest.read_analytics_manifest(corrupt_path)
         expected = {"manifest_mtime_utc": None, "generation": None, "warehouse_cursor_phase": None,
-                    "skipped_machines_count": 0, "skipped_machines": []}
+                    "origin_cursors": {},
+                    "skipped_machines_count": 0, "skipped_machines": [], "_skipped_raw": []}
         self.assertEqual(missing, expected)
         self.assertEqual(corrupt, expected)
 
