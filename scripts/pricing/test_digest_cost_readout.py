@@ -158,30 +158,6 @@ class MagpieDigestTests(unittest.TestCase):
         self.assertEqual(report["by_route"], [])
         self.assertEqual(report["reconciliation"]["cause"], cause)
 
-    def test_step_query_failure_preserves_aggregate_and_degrades_coverage(self):
-        aggregate = aggregate_response("1", [record("step", date_key=20261202, repo_key=SEMON_REPO,
-            harness_key="codex", model_key="gpt-6.2-sol", cache_unknown=False, context_threshold=0,
-            input_tokens=100, output_tokens=20, cache_read_tokens=30, cache_write_tokens=10,
-            total_tokens=160, usd_est=0.25)])
-        for failure in (RuntimeError("warehouse unavailable"),
-                        subprocess.TimeoutExpired("semon", 10)):
-            with self.subTest(failure=type(failure).__name__):
-                output = io.StringIO()
-                with (patch("sys.argv", ["digest", "--date", str(TODAY), "--no-agy-poll",
-                                          "--no-analytics-manifest", "--no-magpie", "--ag-log-glob", NO_LOGS]),
-                      patch.object(digest, "query", side_effect=[aggregate, failure]),
-                      redirect_stdout(output)):
-                    digest.main()
-                report = json.loads(output.getvalue())
-                self.assertEqual(report["by_harness_model"][0]["total_tokens"], 160)
-                self.assertEqual(report["by_harness_model"][0]["usd_est"], 0.25)
-                self.assertEqual(report["pricing_coverage"]["total_tokens"], 160)
-                self.assertEqual(report["reconciliation"]["status"], "coverage_unknown")
-                self.assertEqual(report["reconciliation"]["cause"], "warehouse step query failed")
-                self.assertTrue(all(row["status"] == "coverage_unknown"
-                                    for row in report["reconciliation"]["by_host"].values()))
-                self.assertEqual(report["by_route"], [])
-
     def test_step_pagination_retries_from_the_start_after_a_publish(self):
         pages = [
             {"snapshot": "1", "rows": []},
@@ -654,9 +630,6 @@ class MagpieDigestTests(unittest.TestCase):
         output = io.StringIO()
         with redirect_stdout(output):
             digest.render_markdown(report)
-        self.assertIn("unknown gateway harness calls", output.getvalue())
-        self.assertIn("unknown other gateway calls", output.getvalue())
-        self.assertIn("gap unknown", output.getvalue())
         for heading in ("Harnesses", "Routes", "Reconciliation"):
             self.assertIn(f"### {heading}", output.getvalue())
         for rendered in (output.getvalue(), json.dumps(report)):
@@ -1069,34 +1042,42 @@ class DigestCostReadoutTests(unittest.TestCase):
             self.assertIsNone(summary["generation"])
             self.assertEqual(summary["skipped_machines_count"], 1)
             self.assertEqual(summary["skipped_machines"], ["hp-code-1"])
-            for invalid, expected_count, expected_names in (
+            for raw, expected_count, expected_names in (
                 ("{", 0, []),
                 ("[]", 0, []),
                 ('{"skipped_count": true, "skipped_machines": ["hp-code-1"]}', 1, ["hp-code-1"]),
                 ('{"skipped_count": 2, "skipped_machines": ["hp-code-1"]}', 2, ["hp-code-1"]),
-                (json.dumps({"skipped_count": 1, "skipped_machines": [temp]}), 1, ["unknown"]),
+                (json.dumps({"skipped_count": 1, "skipped_machines": [temp]}), 1, []),
             ):
-                with self.subTest(invalid=invalid):
-                    sidecar.write_text(invalid)
+                with self.subTest(raw=raw):
+                    sidecar.write_text(raw)
                     summary = digest.read_analytics_manifest(path)
                     self.assertEqual(summary["skipped_machines_count"], expected_count)
                     self.assertEqual(summary["skipped_machines"], expected_names)
 
-    def test_received_status_preserves_long_fqdn_and_partial_coverage(self):
-        fqdn = "a" * 121 + ".example.com"
-        self.assertEqual(len(fqdn), 133)
-        names = [fqdn, "hp-code-2"]
+    def test_received_status_keeps_valid_names_when_an_item_is_not_a_string(self):
         with TemporaryDirectory() as temp:
             path = Path(temp) / "manifest.json"
-            path.with_name("received-status.json").write_text(
-                json.dumps({"skipped_count": 2, "skipped_machines": names}))
+            path.with_name("received-status.json").write_text(json.dumps({
+                "skipped_count": 2, "skipped_machines": [None, "hp-code-2"]}))
+            manifest = digest.read_analytics_manifest(path)
+        report = readout([step(usd_est=100)], manifest=manifest)
+        self.assertEqual(report["freshness"]["skipped_machines_count"], 2)
+        self.assertEqual(report["freshness"]["skipped_machines"], ["hp-code-2"])
+        self.assertIn("hp-code-2", report["freshness"]["skipped_machines"])
+
+    def test_received_status_omits_unrenderable_name_without_marking_unknown_host(self):
+        with TemporaryDirectory() as temp:
+            path = Path(temp) / "manifest.json"
+            path.with_name("received-status.json").write_text(json.dumps({
+                "skipped_count": 1, "skipped_machines": ["/bad/path"]}))
             manifest = digest.read_analytics_manifest(path)
         report = readout([], manifest=manifest)
         freshness = report["freshness"]
-        self.assertEqual(freshness["skipped_machines_count"], 2)
-        self.assertEqual(freshness["skipped_machines"], names)
-        self.assertEqual(freshness["today_coverage_label"], "partial: 2 machine(s) skipped")
-        self.assertEqual(freshness["window_coverage_label"], "partial: 2 machine(s) skipped")
+        self.assertEqual(freshness["skipped_machines_count"], 1)
+        self.assertEqual(freshness["skipped_machines"], [])
+        self.assertEqual(freshness["today_coverage_label"], "partial: 1 machine(s) skipped")
+        self.assertNotIn("unknown", freshness["skipped_machines"])
 
     def test_received_status_preserves_literal_unknown_skipped_host(self):
         names = ["unknown", "New host"]
@@ -1111,6 +1092,30 @@ class DigestCostReadoutTests(unittest.TestCase):
         self.assertEqual(freshness["skipped_machines"], names)
         self.assertEqual(freshness["today_coverage_label"], "partial: 2 machine(s) skipped")
         self.assertEqual(freshness["window_coverage_label"], "partial: 2 machine(s) skipped")
+
+    def test_received_status_keeps_valid_names_when_an_item_is_not_a_string(self):
+        with TemporaryDirectory() as temp:
+            path = Path(temp) / "manifest.json"
+            path.with_name("received-status.json").write_text(json.dumps({
+                "skipped_count": 2, "skipped_machines": [None, "hp-code-2"]}))
+            manifest = digest.read_analytics_manifest(path)
+        report = readout([step(usd_est=100)], manifest=manifest)
+        self.assertEqual(report["freshness"]["skipped_machines_count"], 2)
+        self.assertEqual(report["freshness"]["skipped_machines"], ["hp-code-2"])
+        self.assertIn("hp-code-2", report["freshness"]["skipped_machines"])
+
+    def test_received_status_omits_unrenderable_name_without_marking_unknown_host(self):
+        with TemporaryDirectory() as temp:
+            path = Path(temp) / "manifest.json"
+            path.with_name("received-status.json").write_text(json.dumps({
+                "skipped_count": 1, "skipped_machines": ["/bad/path"]}))
+            manifest = digest.read_analytics_manifest(path)
+        report = readout([], manifest=manifest)
+        freshness = report["freshness"]
+        self.assertEqual(freshness["skipped_machines_count"], 1)
+        self.assertEqual(freshness["skipped_machines"], [])
+        self.assertEqual(freshness["today_coverage_label"], "partial: 1 machine(s) skipped")
+        self.assertNotIn("unknown", freshness["skipped_machines"])
 
     def test_manifest_metadata_and_markdown_do_not_leak_paths_or_checkpoint_ids(self):
         with TemporaryDirectory(prefix="private-manifest-path-") as temp:

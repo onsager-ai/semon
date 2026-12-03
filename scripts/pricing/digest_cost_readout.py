@@ -350,8 +350,6 @@ def report_rows(semon, params, day_key, *, cache=None):
             steps = list(today_steps(semon, day_key, snapshot=snapshot, cache=cache))
         except WarehouseStepsTruncated:
             return aggregate, None, "warehouse step query exceeded response limit"
-        except (RuntimeError, ValueError, OSError, subprocess.SubprocessError):
-            return aggregate, None, "warehouse step query failed"
         except WarehouseSnapshotChanged:
             continue
         return aggregate, steps, None
@@ -702,9 +700,12 @@ def read_received_status(path):
         count = status.get("skipped_count")
         names = status.get("skipped_machines")
         valid_count = count if type(count) is int and count >= 0 else 0
-        clean_names = ([host_label(name) for name in names]
-                       if isinstance(names, list) and all(isinstance(name, str) for name in names)
-                       else [])
+        clean_names = []
+        if isinstance(names, list):
+            for name in names:
+                normalized = normalize_host_label(name)
+                if normalized is not None:
+                    clean_names.append(normalized)
         if valid_count or clean_names:
             return max(valid_count, len(clean_names)), clean_names
     return 0, []
@@ -1678,11 +1679,12 @@ def render_markdown(report):
     for host, row in reconciliation["by_host"].items():
         count_text = lambda value: "unknown" if value is None else f"{value:,}"
         warehouse = f"{count_text(row['harness_calls'])} warehouse calls"
-        warehouse = (f"{count_text(row['harness_calls'])} warehouse / "
-                     f"{count_text(row['gateway_harness_calls'])} gateway harness calls")
-        gap = "unknown" if row["gap_calls"] is None else f"{row['gap_calls']:+,}"
-        gateway = (f"{count_text(row['gateway_non_harness_calls'])} other gateway calls · "
-                   f"gap {gap} · ")
+        gateway = ""
+        if row["gateway_harness_calls"] is not None:
+            warehouse = (f"{count_text(row['harness_calls'])} warehouse / "
+                         f"{count_text(row['gateway_harness_calls'])} gateway harness calls")
+            gap = "unknown" if row["gap_calls"] is None else f"{row['gap_calls']:+,}"
+            gateway = f"{count_text(row['gateway_non_harness_calls'])} other gateway calls · gap {gap} · "
         print(f"- {host} · {warehouse} · {count_text(row['matched_calls'])} matched · "
               f"{count_text(row['unmatched_harness_calls'])} unmatched warehouse calls · "
               f"{gateway}{row['status']} · {row['cause']}")
