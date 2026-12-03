@@ -900,7 +900,8 @@ def age_minutes(stamp, now):
 def gateway_harness(row):
     if row.get("agent") in METERED_HARNESSES:
         return row["agent"]
-    response_id = row.get("response_id") or ""
+    response_id = row.get("response_id")
+    response_id = response_id if isinstance(response_id, str) else ""
     provider = row.get("provider")
     if response_id.startswith("resp_"):
         return "codex"
@@ -1067,6 +1068,7 @@ def day_attribution(steps, anti, anti_last, machines, local_host, manifest, sour
     warehouse_counts = defaultdict(lambda: dict(harness_calls=0, matched_calls=0, cross_host_matches=0))
     gateway_routes = defaultdict(list)
     native, alternate = {}, {}
+    gateway_harnesses, unjoinable_harnesses = set(), set()
     recent_calls = defaultdict(set)
     caller_key_matches = defaultdict(int)
     gateway_calls = defaultdict(dict)
@@ -1079,6 +1081,8 @@ def day_attribution(steps, anti, anti_last, machines, local_host, manifest, sour
         if provider == "typesafe" or not (provider in HARNESS_PROVIDERS or harness or has_native_identity):
             gateway_counts[host]["gateway_non_harness_calls"] += 1
             continue
+        possible_harnesses = METERED_HARNESSES if harness is None else (harness,)
+        gateway_harnesses.update(possible_harnesses)
         gateway_counts[host]["gateway_harness_calls"] += 1
         gateway_routes[provider].append(row)
         stamp = parse_utc(row["t"])
@@ -1086,21 +1090,36 @@ def day_attribution(steps, anti, anti_last, machines, local_host, manifest, sour
         gateway_calls[key][idx] = stamp
         if now - stamp <= FLUSH_GRACE:
             recent_calls[host].add(idx)
-        if response_id and not magpie_cause:
-            for index, session in ((native, row.get("native_session")), (alternate, row.get("session"))):
-                if session:
-                    key = (session, response_id)
-                    index[key] = None if key in index else idx
+        if magpie_cause:
+            continue
+        sessions = [(index, session) for index, session in
+                    ((native, row.get("native_session")), (alternate, row.get("session")))
+                    if isinstance(session, str) and session.strip()]
+        if not sessions or not isinstance(response_id, str) or not response_id.strip():
+            unjoinable_harnesses.update(possible_harnesses)
+            continue
+        for index, session in sessions:
+            key = (session, response_id)
+            index[key] = None if key in index else idx
 
     step_candidates = []
     gateway_match_count = defaultdict(int)
     for step in steps:
         response = unquote((step.get("step_uid") or "").rsplit("/", 1)[-1])
-        key = (step.get("native_session_id"), response)
+        session = step.get("native_session_id")
+        key = (session if isinstance(session, str) else None, response)
         # Preserve native identity precedence, including when that key is ambiguous.
         index = native if key in native else alternate
         idx = index.get(key)
         cause = "multiple gateway rows share a session and response ID" if idx is None and key in index else None
+        if idx is None and not cause and not magpie_cause:
+            harness = step["harness_key"]
+            if harness in unjoinable_harnesses:
+                cause = "gateway rows lack session or response ID needed for route attribution"
+            elif harness in gateway_harnesses and (
+                not isinstance(session, str) or not session.strip() or not response.strip()
+            ):
+                cause = "warehouse step lacks session or response ID needed for route attribution"
         step_candidates.append((idx, cause))
         if idx is not None:
             gateway_match_count[idx] += 1

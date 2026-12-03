@@ -495,6 +495,41 @@ class MagpieDigestTests(unittest.TestCase):
                 self.assertEqual(counts["status"], "coverage_unknown")
                 self.assertEqual(counts["cause"], "multiple gateway rows share a session and response ID")
 
+    def assert_unmatched_codex_route(self, report, cause):
+        route, = report["by_route"]
+        self.assertEqual((route["route"], route["access"], route["tokens"], route["usd_est"]),
+                         ("unmatched:codex", "unknown", 160, 1.0))
+        counts = report["reconciliation"]["by_host"]["hp-code-2"]
+        self.assertEqual(counts["matched_calls"], 0)
+        self.assertIsNone(counts["gap_calls"])
+        self.assertEqual(counts["status"], "coverage_unknown")
+        self.assertEqual(counts["cause"], cause)
+
+    def test_route_join_leaves_spend_unmatched_when_gateway_response_id_is_missing(self):
+        row = step(machine_key="origin-a", host="hp-code-2", native_session_id="s1",
+                   step_uid="origin-a/resp_1", usd_est=1.0)
+        for identity in ({}, {"response_id": " "}, {"response_id": 123}):
+            with self.subTest(identity=identity):
+                report = readout([row], magpie=magpie_day([gateway_call(native_session="s1", **identity)]))
+                self.assert_unmatched_codex_route(
+                    report, "gateway rows lack session or response ID needed for route attribution")
+
+    def test_route_join_leaves_spend_unmatched_when_gateway_session_is_missing(self):
+        row = step(machine_key="origin-a", host="hp-code-2", native_session_id="s1",
+                   step_uid="origin-a/resp_1", usd_est=1.0)
+        report = readout([row], magpie=magpie_day([gateway_call(response_id="resp_1")]))
+        self.assert_unmatched_codex_route(
+            report, "gateway rows lack session or response ID needed for route attribution")
+
+    def test_route_join_leaves_spend_unmatched_when_warehouse_identity_is_missing(self):
+        gateway = magpie_day([gateway_call(native_session="s1", response_id="resp_1")])
+        for identity in ({"step_uid": "origin-a/resp_1"}, {"native_session_id": "s1", "step_uid": "origin-a/"}):
+            with self.subTest(identity=identity):
+                row = step(machine_key="origin-a", host="hp-code-2", usd_est=1.0, **identity)
+                self.assert_unmatched_codex_route(
+                    readout([row], magpie=gateway),
+                    "warehouse step lacks session or response ID needed for route attribution")
+
     def test_route_join_decodes_the_warehouse_response_id_once(self):
         report = readout(
             [step(host="hp-code-2", native_session_id="session", step_uid="prefix/resp_%252F%2F")],
@@ -723,9 +758,11 @@ class MagpieDigestTests(unittest.TestCase):
         hosts = ("hp-code-1", "hp-code-2")
         machines = [(host, host, None, FACT_TS) for host in hosts]
         rows = [step(host="hp-code-1", native_session_id="remote", step_uid="prefix/resp_1"),
-                step(host="hp-code-2")]
-        gateway = [gateway_call(native_session="remote", response_id="resp_1"), gateway_call(host="hp-code-1")]
-        recent = [gateway_call(host=host, stamp="2026-12-02T14:59:00Z") for host in hosts]
+                step(host="hp-code-2", native_session_id="direct", step_uid="prefix/resp_2")]
+        gateway = [gateway_call(native_session="remote", response_id="resp_1"),
+                   gateway_call(host="hp-code-1", native_session="pending", response_id="resp_3")]
+        recent = [gateway_call(host=host, stamp="2026-12-02T14:59:00Z",
+                               native_session=host, response_id="resp_4") for host in hosts]
         for gap, calls in ((0, gateway), (1, gateway + recent)):
             with self.subTest(gap=gap):
                 counts = readout(rows, machines=machines, magpie=magpie_day(calls))["reconciliation"]["by_host"]
