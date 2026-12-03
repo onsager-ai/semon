@@ -93,12 +93,16 @@ def gateway_call(provider="codex", host="hp-code-2", stamp="2026-12-02T14:10:00Z
     return {"t": stamp, "provider": provider, "callerKeyName": host, "access": "subscription", **fields}
 
 
+def magpie_socket(wire):
+    return Mock(makefile=Mock(return_value=io.BytesIO(wire)))
+
+
 def magpie_response(body, *, status=200, headers=(), content_length=None):
     wire = (f"HTTP/1.1 {status} Fixture\r\n"
             f"Content-Length: {len(body) if content_length is None else content_length}\r\n"
             + "".join(f"{name}: {value}\r\n" for name, value in headers)
             + "\r\n").encode("ascii") + body
-    response = http.client.HTTPResponse(Mock(makefile=Mock(return_value=io.BytesIO(wire))))
+    response = http.client.HTTPResponse(magpie_socket(wire))
     response.begin()
     return response
 
@@ -1084,6 +1088,48 @@ class MagpieDigestTests(unittest.TestCase):
         self.assertIn("_raw_digest", pages[0]["rows"][0])
         self.assertEqual(pages, [pages[0]] * 3)
 
+    def test_magpie_accepts_close_delimited_body_and_closes_connection(self):
+        response = http.client.HTTPResponse(magpie_socket(b'HTTP/1.1 200 OK\r\n\r\n{"rows":[],"total":0}'))
+        response.begin()
+        with mock_magpie(response) as connect:
+            conn = connect.return_value
+            page = digest.magpie_page(digest.MAGPIE_URL, ("X-Test", "fake"), conn=conn)
+        self.assertEqual(page, {"rows": [], "total": 0})
+        self.assertTrue(response.isclosed())
+        conn.close.assert_called_once_with()
+
+    def test_magpie_rejects_oversized_close_delimited_body(self):
+        body = b'{"rows":[],"total":0}'.ljust(digest.MAGPIE_MAX_BODY_BYTES + 1)
+        response = http.client.HTTPResponse(magpie_socket(b"HTTP/1.1 200 OK\r\n\r\n" + body))
+        response.begin()
+        with mock_magpie(response) as connect:
+            conn = connect.return_value
+            with self.assertRaises(ValueError):
+                digest.magpie_page(digest.MAGPIE_URL, ("X-Test", "fake"), conn=conn)
+        conn.close.assert_called_once_with()
+
+    def test_read_magpie_reconnects_after_close_delimited_responses(self):
+        wire = b'HTTP/1.1 200 OK\r\n\r\n{"rows":[],"total":0}'
+        sockets = [magpie_socket(wire) for _ in range(1 + len(digest.IDLE_PROBES))]
+        conn = http.client.HTTPSConnection("onsager-magpie.fly.dev", 443)
+        available = iter(sockets)
+
+        def connect():
+            conn.sock = next(available)
+
+        with (patch.object(Path, "read_text", return_value="X-Test: fake"),
+              patch.object(digest, "magpie_connection", return_value=conn),
+              patch.object(conn, "connect", side_effect=connect) as reconnect):
+            usage = digest.read_magpie(TODAY, GENERATED)
+        self.assertIsNone(usage["cause"])
+        self.assertEqual(usage["total"], 0)
+        self.assertEqual(usage["rows"], [])
+        self.assertEqual(usage["probes"], dict.fromkeys(digest.IDLE_PROBES))
+        self.assertEqual(reconnect.call_count, len(sockets))
+        for sock in sockets:
+            sock.sendall.assert_called_once()
+            sock.close.assert_called_once_with()
+
     def test_magpie_rejects_invalid_content_length_and_closes_connection(self):
         body = b'{"rows":[],"total":0}'
         for length in ("100", "-1", "+20", "invalid"):
@@ -1100,13 +1146,14 @@ class MagpieDigestTests(unittest.TestCase):
         self.assertEqual(usage["cause"], "Magpie daily usage request failed")
 
     def test_magpie_closes_connection_when_body_read_is_incomplete(self):
-        response = magpie_response(b"")
-        error = http.client.IncompleteRead(b"partial")
-        with patch.object(response, "read", side_effect=error), mock_magpie(response) as connect:
+        wire = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n10\r\npartial"
+        response = http.client.HTTPResponse(magpie_socket(wire))
+        response.begin()
+        with mock_magpie(response) as connect:
             conn = connect.return_value
             with self.assertRaises(ValueError) as exc:
                 digest.magpie_page(digest.MAGPIE_URL, ("X-Test", "fake"), conn=conn)
-            self.assertIs(exc.exception.__cause__, error)
+            self.assertIsInstance(exc.exception.__cause__, http.client.IncompleteRead)
             conn.close.assert_called_once_with()
 
     def test_magpie_rejects_invalid_or_oversized_bodies(self):

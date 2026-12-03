@@ -613,8 +613,14 @@ def magpie_page(url, header, *, conn=None, **params):
                     declared_length = content_length.strip()
                     if not re.fullmatch(r"[0-9]+", declared_length) or len(raw) != int(declared_length):
                         raise ValueError
-                if response.length not in (None, 0) or not response.isclosed():
+                if response.length not in (None, 0):
                     raise ValueError
+                if not response.isclosed():
+                    # A bounded read can reach a close-delimited body's EOF without closing it.
+                    if response.read(1):
+                        raise ValueError
+                    if not owned and (response.will_close or (content_length is None and not response.chunked)):
+                        conn.close()
                 encoding = (response.getheader("Content-Encoding") or "").strip().lower()
         except (OSError, http.client.HTTPException) as exc:
             raise ValueError("Could not read Magpie response body") from exc
