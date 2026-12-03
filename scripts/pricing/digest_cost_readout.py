@@ -3,7 +3,7 @@
 
 import argparse
 from calendar import monthrange
-from collections import defaultdict
+from collections import Counter, defaultdict
 from datetime import date, datetime, timedelta, timezone
 from glob import iglob
 import hashlib
@@ -530,7 +530,7 @@ def normalize_host_label(value) -> str | None:
         return None
     cleaned = "".join(" " if unicodedata.category(ch).startswith("C") else ch for ch in value)
     label = " ".join(cleaned.split())
-    if not label or "/" in label or "\\" in label or len(label) > 255:
+    if not label or any(ch in label for ch in "/\\@:?#=") or len(label) > 255:
         return None
     return label
 
@@ -612,7 +612,7 @@ def read_magpie(today, now, url=MAGPIE_URL, header_file=None, *, disabled=False)
     # Keep the first page's total. Calls can arrive during pagination and shift
     # rows across offsets. Trim that overlap to retain the initial day's rows.
     offset = 0
-    seen_calls = set()
+    emitted_digests = Counter()
     try:
         for _ in range(MAGPIE_MAX_PAGES):
             page = magpie_page(url, (name, value), period="today", limit=MAGPIE_PAGE_SIZE, offset=offset)
@@ -624,22 +624,15 @@ def read_magpie(today, now, url=MAGPIE_URL, header_file=None, *, disabled=False)
                 data["total"] = total
             if any(parse_utc(row["t"]).date() != today for row in rows):
                 raise ValueError
+            page_overlap = emitted_digests.copy()
             for row in rows:
-                response_id = row.get("response_id")
-                if not (isinstance(response_id, str) and response_id.strip()):
-                    # Without a response ID, only an identical raw row is a
-                    # safe duplicate. Keep fields such as access and agent in
-                    # the key so distinct calls cannot disappear across pages.
-                    identity = ("row", row["_raw_digest"])
-                else:
-                    # Keep full timestamp precision and the request identity.
-                    # Python datetimes alone would collapse same-microsecond calls.
-                    identity = ("response", tuple(row.get(key) for key in (
-                        "t", "callerKeyName", "provider", "response_id", "native_session", "session")))
-                if identity not in seen_calls:
-                    seen_calls.add(identity)
-                    data["rows"].append(sanitize_labels({key: value for key, value in row.items()
-                                                          if key != "_raw_digest"}))
+                digest = row["_raw_digest"]
+                if page_overlap[digest] > 0:
+                    page_overlap[digest] -= 1
+                    continue
+                emitted_digests[digest] += 1
+                data["rows"].append(sanitize_labels({key: value for key, value in row.items()
+                                                      if key != "_raw_digest"}))
             offset += len(rows)
             if not rows or (type(page["total"]) is int and offset >= page["total"]):
                 break
