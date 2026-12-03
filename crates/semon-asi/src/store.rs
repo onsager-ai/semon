@@ -850,23 +850,21 @@ pub fn read_manifest(root: &Path) -> Result<Option<Manifest>> {
     read_manifest_in(&root.join(ANALYTICS_DIR))
 }
 
-/// Qualify local custody read-only, before any writer recovery.
+/// Require the local origin in an existing store before any writer recovery.
 pub fn qualify_local_store(root: &Path, namespace: Option<&str>) -> Result<()> {
     qualify_store(root, |manifest, live| {
         let namespace =
             namespace.ok_or_else(|| Error::invalid("published state without local identity"))?;
-        if live
-            .keys()
-            .any(|uid| !uid.starts_with(&format!("{namespace}/")))
-            || manifest.checkpoints.keys().any(|key| key != namespace)
-            || manifest
-                .origin_incarnations
-                .keys()
-                .any(|key| key != namespace)
+        if manifest.origin_incarnations.contains_key(namespace)
+            || manifest.checkpoints.contains_key(namespace)
+            || live.keys().any(|uid| {
+                uid.split_once('/')
+                    .is_some_and(|(origin, _)| origin == namespace)
+            })
         {
-            return Err(Error::invalid("store is not owned by the local namespace"));
+            return Ok(());
         }
-        Ok(())
+        Err(Error::invalid("store is not owned by the local namespace"))
     })
     .map(drop)
 }
@@ -1114,6 +1112,26 @@ mod tests {
             files.push((table.to_owned(), fs::read(path).unwrap()));
         }
         files
+    }
+
+    #[test]
+    fn local_qualification_requires_a_published_origin() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = open(dir.path(), &TestClock::new(0));
+        store.bind_origin("bound", "producer").unwrap();
+        let mut update = update(&[(S1, 1)], "a", 0);
+        update
+            .checkpoints
+            .insert("checkpointed".into(), "cursor".into());
+        store.publish(&update).unwrap();
+
+        for namespace in ["bound", "checkpointed", "m1"] {
+            qualify_local_store(dir.path(), Some(namespace)).unwrap();
+        }
+        let error = qualify_local_store(dir.path(), Some("other")).unwrap_err();
+        assert!(
+            matches!(error, Error::Invalid(message) if message == "store is not owned by the local namespace")
+        );
     }
 
     #[test]
