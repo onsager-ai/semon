@@ -97,17 +97,19 @@ class DigestCostReadoutTests(unittest.TestCase):
     def test_t3_lookup_sql_collapses_before_fact_joins_and_redacts_workspace(self):
         sql = digest.SQL
         self.assertNotIn("nullif", sql.lower())
-        self.assertIn("PARTITION BY r.machine_key, r.native_session_id", sql)
-        self.assertIn("PARTITION BY ds.machine_key, a.session_uid, a.run_id", sql)
+        self.assertIn("PARTITION BY r.native_session_id", sql)
+        self.assertIn("PARTITION BY a.session_uid, a.run_id", sql)
         self.assertIn("QUALIFY row_number()", sql)
-        self.assertIn("LEFT JOIN step_thread_lookup thread ON thread.machine_key = s.machine_key\n"
-                      "                                      AND thread.native_session_id = s.native_session_id", sql)
+        self.assertIn("LEFT JOIN step_thread_lookup thread ON thread.native_session_id = s.native_session_id", sql)
         self.assertIn("LEFT JOIN anti_thread_lookup thread ON thread.session_uid = t.session_uid AND thread.run_id = t.run_id", sql)
         self.assertNotIn(" || ", sql)
         self.assertIn("WHEN th.repo_key IS NOT NULL AND th.repo_key <> 'unknown' THEN th.repo_key", sql)
         self.assertIn("th.machine_key = r.machine_key AND th.thread_id = r.thread_id", sql)
-        self.assertIn("JOIN dim_session ds ON ds.session_uid = a.session_uid", sql)
-        self.assertIn("th.machine_key = ds.machine_key AND th.thread_id = a.thread_id", sql)
+        self.assertIn("root.machine_key = th.machine_key AND root.thread_id = th.root_thread_id", sql)
+        self.assertIn("FROM fact_antigravity_run a JOIN thread_lookup th ON th.thread_id = a.thread_id", sql)
+        self.assertNotIn("thread.machine_key = s.machine_key", sql)
+        self.assertNotIn("th.machine_key = ds.machine_key", sql)
+        self.assertNotIn("JOIN dim_session ds ON ds.session_uid = a.session_uid", sql)
         expression = ("SELECT CASE WHEN ? IS NOT NULL AND ? <> 'unknown' THEN ? "
                       "WHEN ? IS NOT NULL AND ? <> 'unknown' THEN ? ELSE 'unknown' END")
         with sqlite3.connect(":memory:") as db:

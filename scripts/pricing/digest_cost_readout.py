@@ -66,7 +66,7 @@ THREAD_LOOKUPS = r"""thread_lookup AS (
  SELECT th.machine_key, th.thread_id, th.root_thread_id, th.repo_key, th.workspace_root
  FROM dim_t3_thread th
 ), step_thread_lookup AS (
- SELECT r.machine_key, r.native_session_id,
+ SELECT r.native_session_id,
         CASE
           WHEN th.repo_key IS NOT NULL AND th.repo_key <> 'unknown' THEN th.repo_key
           WHEN root.repo_key IS NOT NULL AND root.repo_key <> 'unknown' THEN root.repo_key
@@ -76,7 +76,7 @@ THREAD_LOOKUPS = r"""thread_lookup AS (
  FROM fact_t3_run r JOIN thread_lookup th ON th.machine_key = r.machine_key AND th.thread_id = r.thread_id
  LEFT JOIN thread_lookup root ON root.machine_key = th.machine_key AND root.thread_id = th.root_thread_id
  WHERE r.native_session_id IS NOT NULL
- QUALIFY row_number() OVER (PARTITION BY r.machine_key, r.native_session_id
+ QUALIFY row_number() OVER (PARTITION BY r.native_session_id
                             ORDER BY r.completed_at DESC NULLS LAST,
                             r.requested_at DESC, r.run_id) = 1
 ), anti_thread_lookup AS (
@@ -87,10 +87,9 @@ THREAD_LOOKUPS = r"""thread_lookup AS (
           ELSE 'unknown'
         END AS repo_key,
         coalesce(root.workspace_root, th.workspace_root) AS workspace_root
- FROM fact_antigravity_run a JOIN dim_session ds ON ds.session_uid = a.session_uid
- JOIN thread_lookup th ON th.machine_key = ds.machine_key AND th.thread_id = a.thread_id
+ FROM fact_antigravity_run a JOIN thread_lookup th ON th.thread_id = a.thread_id
  LEFT JOIN thread_lookup root ON root.machine_key = th.machine_key AND root.thread_id = th.root_thread_id
- QUALIFY row_number() OVER (PARTITION BY ds.machine_key, a.session_uid, a.run_id
+ QUALIFY row_number() OVER (PARTITION BY a.session_uid, a.run_id
                             ORDER BY a.started_at DESC NULLS LAST, a.thread_id) = 1
 )
 """
@@ -110,8 +109,7 @@ WITH {THREAD_LOOKUPS}, period_steps AS (
         f.input_tokens, f.output_tokens, f.cache_read_tokens,
         f.cache_write_5m_tokens, f.cache_write_1h_tokens, f.usd_est
  FROM fact_step f JOIN dim_session s USING (session_uid)
- LEFT JOIN step_thread_lookup thread ON thread.machine_key = s.machine_key
-                                      AND thread.native_session_id = s.native_session_id
+ LEFT JOIN step_thread_lookup thread ON thread.native_session_id = s.native_session_id
  WHERE f.usage_owner = 'exclusive' AND s.harness_key IN ('claude', 'codex')
    AND f.date_key BETWEEN CAST(? AS INTEGER) AND CAST(? AS INTEGER)
 ), step_groups AS (
