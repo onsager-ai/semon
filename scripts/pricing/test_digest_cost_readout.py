@@ -1069,14 +1069,34 @@ class DigestCostReadoutTests(unittest.TestCase):
             self.assertIsNone(summary["generation"])
             self.assertEqual(summary["skipped_machines_count"], 1)
             self.assertEqual(summary["skipped_machines"], ["hp-code-1"])
-            for invalid in ("{", "[]", '{"skipped_count": true, "skipped_machines": ["hp-code-1"]}',
-                            '{"skipped_count": 2, "skipped_machines": ["hp-code-1"]}',
-                            json.dumps({"skipped_count": 1, "skipped_machines": [temp]})):
+            for invalid, expected_count, expected_names in (
+                ("{", 0, []),
+                ("[]", 0, []),
+                ('{"skipped_count": true, "skipped_machines": ["hp-code-1"]}', 1, ["hp-code-1"]),
+                ('{"skipped_count": 2, "skipped_machines": ["hp-code-1"]}', 2, ["hp-code-1"]),
+                (json.dumps({"skipped_count": 1, "skipped_machines": [temp]}), 1, ["unknown"]),
+            ):
                 with self.subTest(invalid=invalid):
                     sidecar.write_text(invalid)
                     summary = digest.read_analytics_manifest(path)
-                    self.assertEqual(summary["skipped_machines_count"], 0)
-                    self.assertEqual(summary["skipped_machines"], [])
+                    self.assertEqual(summary["skipped_machines_count"], expected_count)
+                    self.assertEqual(summary["skipped_machines"], expected_names)
+
+    def test_received_status_preserves_long_fqdn_and_partial_coverage(self):
+        fqdn = "a" * 121 + ".example.com"
+        self.assertEqual(len(fqdn), 133)
+        names = [fqdn, "hp-code-2"]
+        with TemporaryDirectory() as temp:
+            path = Path(temp) / "manifest.json"
+            path.with_name("received-status.json").write_text(
+                json.dumps({"skipped_count": 2, "skipped_machines": names}))
+            manifest = digest.read_analytics_manifest(path)
+        report = readout([], manifest=manifest)
+        freshness = report["freshness"]
+        self.assertEqual(freshness["skipped_machines_count"], 2)
+        self.assertEqual(freshness["skipped_machines"], names)
+        self.assertEqual(freshness["today_coverage_label"], "partial: 2 machine(s) skipped")
+        self.assertEqual(freshness["window_coverage_label"], "partial: 2 machine(s) skipped")
 
     def test_received_status_preserves_literal_unknown_skipped_host(self):
         names = ["unknown", "New host"]

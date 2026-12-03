@@ -530,7 +530,7 @@ def normalize_host_label(value) -> str | None:
         return None
     cleaned = "".join(" " if unicodedata.category(ch).startswith("C") else ch for ch in value)
     label = " ".join(cleaned.split())
-    if not label or "/" in label or "\\" in label or len(label) > 120:
+    if not label or "/" in label or "\\" in label or len(label) > 255:
         return None
     return label
 
@@ -701,10 +701,12 @@ def read_received_status(path):
     if isinstance(status, dict):
         count = status.get("skipped_count")
         names = status.get("skipped_machines")
-        if type(count) is int and isinstance(names, list) and count == len(names):
-            clean_names = [normalize_host_label(name) for name in names]
-            if all(name is not None for name in clean_names):
-                return count, clean_names
+        valid_count = count if type(count) is int and count >= 0 else 0
+        clean_names = ([host_label(name) for name in names]
+                       if isinstance(names, list) and all(isinstance(name, str) for name in names)
+                       else [])
+        if valid_count or clean_names:
+            return max(valid_count, len(clean_names)), clean_names
     return 0, []
 
 
