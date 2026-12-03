@@ -323,9 +323,9 @@ semon query list_sessions --since 90d --newer-than 60d   # a wider window
 semon query get_session SESSION_ID --all                 # every log file
 ```
 
-## Local analytics materialization
+## Analytics materialization
 
-`semon analytics materialize` is the explicit, local-only entry point for
+`semon analytics materialize` is the explicit entry point for
 analytics publication. It admits native logs into the Event Index and reads the
 committed warehouse without observing live runtime. It publishes Parquet under
 `<index parent>/analytics-store`. Viewer, MCP, push and receive never enable it
@@ -342,6 +342,34 @@ native admission. On contention the command reports the other writer and
 preserves the Index and namespace. Corrupt or unsupported indexes are refused
 unchanged. Admission scans the configured native homes in full. `--since` and
 `--all` do not bound analytics input.
+
+To add the enrolled machines from a receiver, run
+`semon analytics materialize --machines DIR --cache PATH`. The writer reads
+the native homes under `DIR/machines/` and keeps each received Event Index and
+its producer identity under `analytics-store/received-indexes/<machine-id>/`.
+Choose a cache outside the receiver. Each received machine needs a readable
+`facts.json` with a stable host ID or sender analytics namespace. Run
+`semon push` with a current sender to refresh missing identity. When local
+materialization is enabled, a received copy sharing either identifier with the
+local machine is skipped. Duplicate enrollments are refused, including when an
+earlier enrollment already published the same machine into the store.
+An enrollment that reports a change to an already published identifier is
+refused. The materialize summary reports `skipped=N` for machines whose facts
+lack usable identity. `analytics-store/analytics/received-status.json` records
+that count and the skipped names for the digest cost readout, even when the
+analytics generation stays the same. Exclusions and local mirrors do not add
+to the count.
+`--no-local` selects received machines only, and `--exclude-machine ID_OR_NAME`
+can be repeated to match enrollment IDs, owner names or facts hostnames.
+An exclusion affects the current drain. Published origins stay in the store.
+Use a separate cache when switching between local and mirrored copies of a host
+already represented in the store. Keep passing `--machines` when writing to a
+shared store. Analytics export and reset support single-origin local stores.
+
+Each origin keeps its durable `dim_machine.machine_key`. The label uses the
+local hostname or the received machine's owner name, hostname or ID, in that
+order. Label changes can publish without replaying existing sessions.
+
 `--batch-sessions N` limits sessions per chunk (default 64),
 and `--batch-steps N` limits admitted steps (default 8192). Both limits must be
 positive integers no greater than `min(usize::MAX, i64::MAX)` for the build
@@ -353,6 +381,9 @@ attempts.
 
 For native one-shot runs, `--max-batches N` caps committed batches and
 `--max-wall-secs SECS` sets a soft wall-clock budget. Both take positive integers.
+These limits apply to the whole command, across selected machines. With
+`--max-batches`, each selected machine gets one batch per round while budget
+remains. A display name update alone uses no batch.
 Budget checks follow publication and compaction. Native admission, setup, or one
 large batch can overrun the time budget. A partial run exits successfully with
 `more_work=true`. Run the same command again to finish the saved sweep.

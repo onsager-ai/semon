@@ -15,6 +15,7 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::{Options, events::EventCache, lock_pid, model, proc_start};
 
@@ -44,7 +45,14 @@ pub struct Facts {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub push_sequence: Option<u64>,
     /// What the model names the machine by.
+    #[serde(default)]
     pub hostname: String,
+    /// Existing sender-local analytics namespace, when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub analytics_namespace: Option<String>,
+    /// Domain-separated hash of the OS machine ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_id: Option<String>,
     /// `$HOME`, which paths in tool summaries are shortened against.
     pub home: Option<String>,
     /// The start time (`/proc/<pid>/stat` field 22) of each process a Claude
@@ -165,6 +173,77 @@ impl Facts {
     }
 }
 
+/// Observe machine identity without opening or creating an analytics index.
+pub fn local_analytics_identity(options: &Options) -> semon_asi::store::OriginIdentity {
+    semon_asi::store::OriginIdentity {
+        enrollment_id: None,
+        analytics_namespace: options
+            .cache
+            .parent()
+            .and_then(|state| crate::analytics_namespace::read_file(state).ok().flatten())
+            .map(|identity| identity.namespace),
+        host_id: host_id(),
+    }
+}
+
+fn host_id() -> Option<String> {
+    let raw = if let Some(path) = env::var_os("SEMON_HOST_ID_PATH") {
+        fs::read_to_string(path)
+            .ok()
+            .and_then(|value| normalize_machine_id(&value))
+    } else {
+        os_machine_id()
+    }?;
+    let mut hash = Sha256::new();
+    hash.update(b"semon:analytics:host-id:v1\0");
+    hash.update(raw);
+    Some(format!("host-id:{:x}", hash.finalize()))
+}
+
+fn normalize_machine_id(value: &str) -> Option<String> {
+    let hex = value.trim().replace('-', "").to_ascii_lowercase();
+    (hex.len() == 32
+        && hex.bytes().all(|byte| byte.is_ascii_hexdigit())
+        && hex.bytes().any(|byte| byte != b'0'))
+    .then_some(hex)
+}
+
+#[cfg(target_os = "linux")]
+fn os_machine_id() -> Option<String> {
+    ["/etc/machine-id", "/var/lib/dbus/machine-id"]
+        .into_iter()
+        .find_map(|path| {
+            fs::read_to_string(path)
+                .ok()
+                .and_then(|id| normalize_machine_id(&id))
+        })
+}
+
+#[cfg(target_os = "macos")]
+fn os_machine_id() -> Option<String> {
+    let output = std::process::Command::new("/usr/sbin/ioreg")
+        .args(["-rd1", "-c", "IOPlatformExpertDevice"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    std::str::from_utf8(&output.stdout)
+        .ok()?
+        .lines()
+        .find_map(|line| {
+            let (key, value) = line.split_once('=')?;
+            (key.trim() == "\"IOPlatformUUID\"")
+                .then(|| normalize_machine_id(value.trim().trim_matches('"')))
+                .flatten()
+        })
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn os_machine_id() -> Option<String> {
+    None
+}
+
 /// Reads this machine's facts for the homes `options` names. The working
 /// directories come from the shared native metadata scan and reusable Event
 /// Index; repositories are
@@ -278,6 +357,9 @@ pub(crate) fn collect_facts(
         })
         .collect();
     let mut facts = local_runtime_facts(options)?;
+    let identity = local_analytics_identity(options);
+    facts.analytics_namespace = identity.analytics_namespace;
+    facts.host_id = identity.host_id;
     facts.repos = repos;
     facts.repo_ids = repo_ids;
     facts.codex_rollouts = Some(
@@ -360,6 +442,8 @@ fn local_process_facts(
         push_observation_id: None,
         push_sequence: None,
         hostname: model::local_hostname(options),
+        analytics_namespace: None,
+        host_id: None,
         home: env_home(),
         proc_starts,
         missing_claude_pids,

@@ -432,6 +432,7 @@ impl ManagedAntigravitySources {
             },
             session: Session {
                 machine: origin.to_owned(),
+                machine_display_name: None,
                 harness: "antigravity".into(),
                 native_session_id: cascade,
                 role: Role::Unknown,

@@ -173,6 +173,12 @@ fn export_copies_a_verified_snapshot_without_changing_the_store() {
     assert!(destination.join("export.json").is_file());
     assert!(destination.join("analytics/manifest.json").is_file());
     assert!(destination.join("analytics-namespace").is_file());
+    let published = semon_asi::read_manifest(&state.join("analytics-store"))
+        .unwrap()
+        .unwrap();
+    let exported = semon_asi::read_manifest(&destination).unwrap().unwrap();
+    assert_eq!(published.origin_identities.len(), 1);
+    assert_eq!(exported.origin_identities, published.origin_identities);
     assert_eq!(recursive_listing(&state), before);
 }
 

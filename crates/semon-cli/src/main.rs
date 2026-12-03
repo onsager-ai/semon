@@ -9,6 +9,7 @@ use std::{
 
 #[cfg(feature = "asi-query")]
 mod lane_health;
+mod materialize;
 mod push_service;
 
 const ANALYTICS_NAMESPACE_FILE: &str = "analytics-namespace";
@@ -188,7 +189,7 @@ enum AsiFormat {
     Tsv,
 }
 
-/// Explicit local origin analytics publication over one native Event Index.
+/// Explicit analytics publication from native Event Indexes or a managed source.
 struct MaterializeArgs {
     home: HomeArgs,
     watch: bool,
@@ -197,6 +198,7 @@ struct MaterializeArgs {
     max_wall_time: Option<Duration>,
     managed_antigravity: Option<semon_sessions::ManagedAntigravitySources>,
     t3_db: Option<PathBuf>,
+    received: Option<materialize::ReceivedArgs>,
 }
 
 /// Read-only coverage over the currently published local analytics snapshot.
@@ -461,6 +463,9 @@ fn parse_materialize_args(
     let mut input_budget = semon_sessions::InputBudget::default();
     let (mut max_batches, mut max_wall_time) = (None, None);
     let (mut conversations, mut t3_db) = (None, None);
+    let mut machines = None;
+    let mut no_local = false;
+    let mut exclude = Vec::new();
     let (mut transcript_account, mut transcript_conversation) = (None, None);
     let mut provider_instances = std::collections::BTreeSet::new();
     let mut executed_model_writer = false;
@@ -468,6 +473,7 @@ fn parse_materialize_args(
         let mut value = || {
             arguments
                 .next()
+                .filter(|value| !value.starts_with("--"))
                 .ok_or_else(|| format!("{argument} requires a value"))
         };
         if home.take(&argument, &mut value)? {
@@ -475,6 +481,16 @@ fn parse_materialize_args(
         }
         match argument.as_str() {
             "--watch" => watch = true,
+            "--machines" if machines.is_none() => machines = Some(PathBuf::from(value()?)),
+            "--machines" => return Err("--machines may only be specified once".into()),
+            "--no-local" => no_local = true,
+            "--exclude-machine" => {
+                let name = value()?;
+                if name.trim().is_empty() {
+                    return Err("--exclude-machine requires a machine ID or name".into());
+                }
+                exclude.push(name);
+            }
             "--antigravity-conversations" => conversations = Some(value()?.into()),
             "--antigravity-transcript-account" => transcript_account = Some(value()?.into()),
             "--antigravity-transcript-conversation" => transcript_conversation = Some(value()?),
@@ -531,6 +547,15 @@ fn parse_materialize_args(
         }
     }
     home.check()?;
+    if machines.is_some() && (conversations.is_some() || t3_db.is_some()) {
+        return Err("--machines is exclusive with --t3-db and --antigravity-conversations".into());
+    }
+    if machines.is_none() && no_local {
+        return Err("--no-local requires --machines DIR".into());
+    }
+    if machines.is_none() && !exclude.is_empty() {
+        return Err("--exclude-machine requires --machines DIR".into());
+    }
     if (max_batches.is_some() || max_wall_time.is_some())
         && (watch || conversations.is_some() || t3_db.is_some())
     {
@@ -588,6 +613,11 @@ fn parse_materialize_args(
         max_wall_time,
         managed_antigravity,
         t3_db,
+        received: machines.map(|dir| materialize::ReceivedArgs {
+            dir,
+            no_local,
+            exclude,
+        }),
     })
 }
 
@@ -1549,7 +1579,12 @@ fn run_coverage(args: CoverageArgs) -> Result<(), String> {
             index_path.display()
         )
     })?;
-    admit_coverage_store(&index_path, &store_root)?;
+    if store_root.join("received-indexes").exists() {
+        semon_sessions::analytics::qualify_shared(&store_root)
+            .map_err(|error| format!("analytics coverage: {error}"))?;
+    } else {
+        admit_coverage_store(&index_path, &store_root)?;
+    }
     let report = semon_asi::coverage::read(&store_root)
         .map_err(|error| format!("analytics coverage: {error}"))?
         .ok_or_else(|| format!("no analytics store at {}", store_root.display()))?;
@@ -1655,7 +1690,10 @@ fn publish_materialization(
 
 /// Admit native sources and materialize the committed warehouse into the
 /// local Analytics Store.
-fn run_materialize(args: MaterializeArgs) -> Result<(), String> {
+fn run_materialize(mut args: MaterializeArgs) -> Result<(), String> {
+    if let Some(received) = args.received.take() {
+        return materialize::run_received(args, received);
+    }
     let options = semon_sessions::Options {
         since: args.home.window.unwrap_or(semon_sessions::DEFAULT_WINDOW),
         ..args.home.options
@@ -1677,6 +1715,10 @@ fn run_materialize(args: MaterializeArgs) -> Result<(), String> {
         index_path,
         store_root.clone(),
     );
+    config.machine_display_name = semon_sessions::observed_local_hostname(&options);
+    let mut identity = semon_sessions::local_analytics_identity(&options);
+    identity.analytics_namespace = Some(namespace.clone());
+    config.origin_identity = Some(identity);
     if let Some(sources) = args.managed_antigravity {
         let generation = owner.materialize_managed_antigravity(&config, &sources)?;
         println!("managed Antigravity materialized: namespace={namespace} generation={generation}");
@@ -1703,11 +1745,7 @@ fn run_materialize(args: MaterializeArgs) -> Result<(), String> {
         interrupt::stop_on_signal(&stop);
     }
     let result = (|| {
-        if !writer.resumes_drain() {
-            semon_sessions::admit_warehouse(&options, || stop.is_stopped())
-                .map_err(|error| format!("Index admission: {error}"))?;
-        }
-        let progress = match publish_materialization(&writer, &stop)? {
+        let progress = match drain_warehouse(&writer, &options, &stop)? {
             Some(batches) => format!("partial batches={batches} more_work=true"),
             None if bounded => "idle more_work=false".into(),
             None => "idle".into(),
@@ -1736,6 +1774,18 @@ fn run_materialize(args: MaterializeArgs) -> Result<(), String> {
         interrupt::raise_received();
     }
     result
+}
+
+fn drain_warehouse(
+    writer: &semon_sessions::Handle,
+    options: &semon_sessions::Options,
+    stop: &semon_push::Stop,
+) -> Result<Option<usize>, String> {
+    if !writer.resumes_drain() {
+        semon_sessions::admit_warehouse(options, || stop.is_stopped())
+            .map_err(|error| format!("Index admission: {error}"))?;
+    }
+    publish_materialization(writer, stop)
 }
 
 fn run_token(args: &[String]) -> Result<(), String> {
@@ -2743,11 +2793,14 @@ fn native_home_options() -> String {
 fn analytics_usage() -> String {
     let home_options = native_home_options();
     format!(
-        "Usage: semon analytics materialize [--watch | [--max-batches N] [--max-wall-secs SECS]] [--batch-sessions N] [--batch-steps N] [--since DURATION | --all] {home_options} [--claude-json PATH] [--proc-root PATH] [--cache PATH] [--facts FILE]\n\
-     Admits native logs to the local Event Index, then materializes its committed warehouse.\n\
+        "Usage: semon analytics materialize [--watch | [--max-batches N] [--max-wall-secs SECS]] [--batch-sessions N] [--batch-steps N] [--machines DIR [--no-local] [--exclude-machine ID_OR_NAME]...] [--since DURATION | --all] {home_options} [--claude-json PATH] [--proc-root PATH] [--cache PATH] [--facts FILE]\n\
+     Admits native logs to each selected Event Index, then materializes the committed warehouses.\n\
+     --machines DIR adds enrolled machines from DIR/machines/ to the same Analytics Store. It skips received copies of this host by owner name or hostname.\n\
+     --no-local leaves the local Event Index alone. Repeat --exclude-machine to skip received machines by ID, owner name or hostname. Both flags require --machines.\n\
+     The receiver is read-only. Received indexes and producer identities live under analytics-store/received-indexes/.\n\
      Native admission scans the configured homes in full. --since/--all do not bound analytics input.\n\
      Batch limits are positive integers up to min(usize::MAX, i64::MAX) for this build; defaults are 64 sessions and 8192 steps. An oversize session stays whole.\n\
-     By default, one-shot drains one committed warehouse snapshot. Later commits belong to the next drain.\n\
+     By default, one-shot drains one committed warehouse snapshot per machine. Later commits belong to the next drain.\n\
      --max-batches N caps the number of committed batches in a one-shot run.\n\
      --max-wall-secs SECS is a soft budget, including native admission. Admission and the first batch always finish.\n\
      Both limits accept positive integers. The writer checks them after each batch and compaction and prints more_work=true if the sweep is unfinished.\n\
@@ -2798,8 +2851,8 @@ fn usage() -> String {
          Usage: semon query TOOL [ARGUMENTS] [--json] [--since DURATION | --all] [home options as for sessions, and --machine DIR]\n\
          The agent read surface over native session evidence. `semon query` alone lists each tool's arguments.\n\
          \n\
-         Usage: semon analytics materialize [--watch | [--max-batches N] [--max-wall-secs SECS]] [--batch-sessions N] [--batch-steps N] [--since DURATION | --all] [home options as for sessions]\n\
-         Explicitly admits native logs and materializes local-only analytics from the Event Index warehouse. Nothing starts this writer by default.\n\
+         Usage: semon analytics materialize [--watch | [--max-batches N] [--max-wall-secs SECS]] [--batch-sessions N] [--batch-steps N] [--machines DIR [--no-local] [--exclude-machine ID_OR_NAME]...] [--since DURATION | --all] [home options as for sessions]\n\
+         Explicitly admits native logs and materializes analytics from the selected Event Index warehouses. Nothing starts this writer by default.\n\
          Batch limits default to 64 sessions and 8192 steps; an oversize session stays whole. Limits are positive and at most min(usize::MAX, i64::MAX).\n\
          \n\
          Usage: semon analytics coverage [--cache PATH] [--json]\n\
@@ -2901,6 +2954,7 @@ mod tests {
                 max_wall_time: None,
                 managed_antigravity: None,
                 t3_db: None,
+                received: None,
             })
         };
 
@@ -2929,6 +2983,58 @@ mod tests {
         assert!(!should_start_pricing_refresh(&sessions(false, false)));
         assert!(!should_start_pricing_refresh(&materialize(false)));
         assert!(!should_start_pricing_refresh(&Command::Version));
+    }
+
+    #[test]
+    fn received_materialize_flags_require_the_receiver_mode() {
+        for (arguments, expected) in [
+            (vec!["--no-local"], "--no-local requires --machines"),
+            (
+                vec!["--exclude-machine", "host"],
+                "--exclude-machine requires --machines",
+            ),
+            (
+                vec!["--machines", "--no-local"],
+                "--machines requires a value",
+            ),
+            (
+                vec!["--machines", "dir", "--machine", "home"],
+                "--machine is not supported",
+            ),
+            (
+                vec!["--machines", "dir", "--t3-db", "db"],
+                "--machines is exclusive",
+            ),
+            (
+                vec!["--machines", "dir", "--antigravity-conversations", "logs"],
+                "--machines is exclusive",
+            ),
+        ] {
+            let error = parse_materialize_args(arguments.into_iter().map(str::to_owned))
+                .err()
+                .expect("invalid flag combination");
+            assert!(error.contains(expected), "{error}");
+        }
+        let args = parse_materialize_args(
+            [
+                "--machines",
+                "dir",
+                "--watch",
+                "--no-local",
+                "--exclude-machine",
+                "first",
+                "--exclude-machine",
+                "second",
+            ]
+            .into_iter()
+            .map(str::to_owned),
+        )
+        .unwrap();
+        assert!(args.watch);
+        let received = args.received.unwrap();
+        assert!(received.no_local);
+        assert_eq!(received.dir, PathBuf::from("dir"));
+        assert_eq!(received.exclude, ["first", "second"]);
     }
 
     #[test]
@@ -2986,6 +3092,7 @@ mod tests {
             max_wall_time: None,
             managed_antigravity: None,
             t3_db: None,
+            received: None,
         })
         .unwrap();
         let db = rusqlite::Connection::open(index).unwrap();

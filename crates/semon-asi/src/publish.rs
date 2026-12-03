@@ -52,6 +52,7 @@ impl<E: std::error::Error + 'static> std::error::Error for PublishError<E> {
 pub struct PublishProgress {
     pub generation: u64,
     pub complete: bool,
+    pub committed_batch: bool,
 }
 
 /// Publishes one coherent input batch as one store generation.
@@ -96,9 +97,14 @@ pub fn publish_cycle<C: Clock, I: AnalyticsInput>(
     let generation = if unchanged {
         // Native input can be idle while the durable outbox still has labels.
         let mut tables = Vec::new();
+        append_machine_rename(store, namespace, input.machine_display_name(), &mut tables)
+            .map_err(PublishError::Store)?;
         let durable_revision =
             crate::durable::append_export(store, &mut tables).map_err(PublishError::Store)?;
-        if tables.is_empty() && durable_revision == store.manifest().durable_revision {
+        if tables.is_empty()
+            && durable_revision == store.manifest().durable_revision
+            && !store.origin_identity_changed()
+        {
             store.manifest().generation
         } else {
             store
@@ -111,13 +117,21 @@ pub fn publish_cycle<C: Clock, I: AnalyticsInput>(
                 .map_err(PublishError::Store)?
         }
     } else {
-        update_for_batch(store, batch, versions, false)
-            .and_then(|update| store.publish(&update))
-            .map_err(PublishError::Store)?
+        let mut update =
+            update_for_batch(store, batch, versions, false).map_err(PublishError::Store)?;
+        append_machine_rename(
+            store,
+            namespace,
+            input.machine_display_name(),
+            &mut update.tables,
+        )
+        .map_err(PublishError::Store)?;
+        store.publish(&update).map_err(PublishError::Store)?
     };
     Ok(PublishProgress {
         generation,
         complete,
+        committed_batch: !unchanged,
     })
 }
 
@@ -361,6 +375,35 @@ fn dimension_updates<C: Clock>(
         }
     }
     Ok(updates)
+}
+
+// A host label can change while every admitted session stays current.
+fn append_machine_rename<C: Clock>(
+    store: &Store<C>,
+    namespace: &str,
+    name: Option<&str>,
+    tables: &mut Vec<TableBatch>,
+) -> crate::Result<()> {
+    let Some(name) = name else { return Ok(()) };
+    let table = &crate::schema::DIM_MACHINE;
+    if tables.iter().any(|batch| batch.table.name == table.name) {
+        return Ok(());
+    }
+    let mut rows = stored_rows(store, table)?;
+    let key = Cell::Text(Some(namespace.to_owned()));
+    let display_name = Cell::Text(Some(name.to_owned()));
+    if let Some(row) = rows
+        .iter_mut()
+        .find(|row| row.get("machine_key") == Some(&key))
+        && row.get("display_name") != Some(&display_name)
+    {
+        row.insert("display_name", display_name);
+        tables.push(TableBatch {
+            table,
+            batch: rows_to_batch(table, &rows)?,
+        });
+    }
+    Ok(())
 }
 
 fn stored_rows<C: Clock>(store: &Store<C>, table: &'static Table) -> crate::Result<Vec<Row>> {
@@ -737,6 +780,7 @@ mod tests {
             },
             session: Session {
                 machine: NAMESPACE.into(),
+                machine_display_name: None,
                 harness: "codex".into(),
                 native_session_id: id.into(),
                 role: Role::Solo,
@@ -1142,7 +1186,8 @@ mod tests {
             first,
             PublishProgress {
                 generation: 2,
-                complete: false
+                complete: false,
+                committed_batch: true,
             }
         );
         assert!(store.manifest().source_missing.is_empty());
@@ -1154,7 +1199,8 @@ mod tests {
             last,
             PublishProgress {
                 generation: 3,
-                complete: true
+                complete: true,
+                committed_batch: true,
             }
         );
         assert_eq!(input.budgets, vec![budget, budget]);

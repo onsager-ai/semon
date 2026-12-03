@@ -37,6 +37,8 @@ const ANALYTICS_DIR: &str = "analytics";
 const LOCK_FILE: &str = "analytics.lock";
 const MANIFEST_FILE: &str = "manifest.json";
 const MANIFEST_TMP: &str = "manifest.json.tmp";
+const RECEIVED_STATUS_FILE: &str = "received-status.json";
+const RECEIVED_STATUS_TMP: &str = "received-status.json.tmp";
 const LIVE_DIR: &str = "live";
 
 /// A file leaves the store this long after the first generation that no longer names it.
@@ -101,6 +103,67 @@ pub struct FileEntry {
     pub dead: Option<u64>,
 }
 
+/// At least one validated, stable identifier for a machine.
+#[derive(Clone, Debug)]
+pub struct MachineIdentity {
+    analytics_namespace: Option<String>,
+    host_id: Option<String>,
+}
+
+impl MachineIdentity {
+    pub fn new(analytics_namespace: Option<&str>, host_id: Option<&str>) -> Option<Self> {
+        let analytics_namespace = analytics_namespace
+            .filter(|value| valid_identity(value, "origin-"))
+            .map(str::to_owned);
+        let host_id = host_id
+            .filter(|value| valid_identity(value, "host-id:"))
+            .map(str::to_owned);
+        (analytics_namespace.is_some() || host_id.is_some()).then_some(Self {
+            analytics_namespace,
+            host_id,
+        })
+    }
+
+    pub fn matches(&self, other: &Self) -> bool {
+        self.analytics_namespace.is_some() && self.analytics_namespace == other.analytics_namespace
+            || self.host_id.is_some() && self.host_id == other.host_id
+    }
+
+    pub fn received(self, enrollment_id: String) -> OriginIdentity {
+        OriginIdentity {
+            enrollment_id: Some(enrollment_id),
+            analytics_namespace: self.analytics_namespace,
+            host_id: self.host_id,
+        }
+    }
+}
+
+pub fn valid_identity(value: &str, prefix: &str) -> bool {
+    value.strip_prefix(prefix).is_some_and(|hex| {
+        hex.len() == 64
+            && hex
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
+    })
+}
+
+/// Machine identity observed by the producer of a published origin.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct OriginIdentity {
+    #[serde(default)]
+    pub enrollment_id: Option<String>,
+    #[serde(default)]
+    pub analytics_namespace: Option<String>,
+    #[serde(default)]
+    pub host_id: Option<String>,
+}
+
+impl OriginIdentity {
+    pub fn machine_identity(&self) -> Option<MachineIdentity> {
+        MachineIdentity::new(self.analytics_namespace.as_deref(), self.host_id.as_deref())
+    }
+}
+
 /// What readers see: the files, the live map and the checkpoints of one generation.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Manifest {
@@ -114,6 +177,9 @@ pub struct Manifest {
     pub checkpoints: BTreeMap<String, String>,
     /// Durable producer identities, independent of native index rebuilds.
     pub origin_incarnations: BTreeMap<String, String>,
+    /// Stable machine identifiers and receiver enrollments by published namespace.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub origin_identities: BTreeMap<String, OriginIdentity>,
     /// Last durable revision exported to `fact_label`.
     pub durable_revision: u64,
     /// Live sessions whose native source is gone, by `session_uid`.
@@ -132,6 +198,7 @@ impl Manifest {
             live_map: None,
             checkpoints: BTreeMap::new(),
             origin_incarnations: BTreeMap::new(),
+            origin_identities: BTreeMap::new(),
             durable_revision: 0,
             source_missing: BTreeMap::new(),
             unpublished: BTreeMap::new(),
@@ -140,6 +207,77 @@ impl Manifest {
 
     pub fn files_of<'a>(&'a self, table: &'a str) -> impl Iterator<Item = &'a FileEntry> {
         self.files.iter().filter(move |file| file.table == table)
+    }
+
+    /// Preserve published machine identity and refuse a second origin for the same machine.
+    /// The published key also serves as evidence for older local publications.
+    pub fn check_origin_identity(
+        &self,
+        namespace: Option<&str>,
+        incoming: &OriginIdentity,
+    ) -> Result<()> {
+        for (origin, existing) in &self.origin_identities {
+            let enrollment = existing.enrollment_id.as_deref();
+            if (namespace == Some(origin.as_str())
+                || enrollment.is_some() && enrollment == incoming.enrollment_id.as_deref())
+                && (existing.host_id.is_some() && existing.host_id != incoming.host_id
+                    || existing.analytics_namespace.is_some()
+                        && existing.analytics_namespace != incoming.analytics_namespace)
+            {
+                let enrollment = incoming
+                    .enrollment_id
+                    .as_deref()
+                    .or(enrollment)
+                    .map(|id| format!(" for received enrollment {id}"))
+                    .unwrap_or_default();
+                return Err(Error::invalid(format!(
+                    "machine identity changed for published origin {origin}{enrollment}"
+                )));
+            }
+        }
+        let Some(identity) = incoming.machine_identity() else {
+            return if incoming.enrollment_id.is_some() {
+                Err(Error::invalid(
+                    "received origin lacks a stable machine identity",
+                ))
+            } else {
+                Ok(())
+            };
+        };
+        let legacy_origins = self
+            .origin_incarnations
+            .keys()
+            .filter(|origin| !self.origin_identities.contains_key(*origin));
+        for origin in self.origin_identities.keys().chain(legacy_origins) {
+            let existing = self.origin_identities.get(origin);
+            let enrollment = existing.and_then(|entry| entry.enrollment_id.as_deref());
+            let matches = identity.analytics_namespace.as_deref() == Some(origin.as_str())
+                || existing
+                    .and_then(OriginIdentity::machine_identity)
+                    .is_some_and(|existing| identity.matches(&existing));
+            if !matches
+                || (enrollment == incoming.enrollment_id.as_deref()
+                    && (enrollment.is_some() || namespace == Some(origin.as_str())))
+            {
+                continue;
+            }
+            let message = match (enrollment, incoming.enrollment_id.as_deref()) {
+                (Some(old), Some(new)) => format!(
+                    "received enrollments {old} and {new} represent the same machine, already published as {origin}; retry with --exclude-machine {new}"
+                ),
+                (None, Some(id)) => format!(
+                    "received enrollment {id} matches existing local origin {origin}; retry with --exclude-machine {id}"
+                ),
+                (Some(id), None) => format!(
+                    "the local machine already has a different origin {origin} from received enrollment {id}; use a separate --cache to materialize the local copy"
+                ),
+                (None, None) => format!(
+                    "the local machine already has a different origin {origin}; use a separate --cache to materialize the local copy"
+                ),
+            };
+            return Err(Error::invalid(message));
+        }
+        Ok(())
     }
 }
 
@@ -237,6 +375,29 @@ impl WriterLock {
             file,
         })
     }
+
+    /// Publish receiver coverage independently of the current analytics generation.
+    pub fn write_received_status(&self, skipped_machines: &[String]) -> Result<()> {
+        let analytics = self.root.join(ANALYTICS_DIR);
+        create_durable_dir(&analytics)?;
+        let temporary = analytics.join(RECEIVED_STATUS_TMP);
+        match fs::remove_file(&temporary) {
+            Ok(()) => {}
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        let now = chrono::DateTime::<chrono::Utc>::from(SystemTime::now());
+        let status = serde_json::json!({
+            "skipped_count": skipped_machines.len(),
+            "skipped_machines": skipped_machines,
+            "updated_at_utc": now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        });
+        let mut file = File::create_new(&temporary)?;
+        file.write_all(&serde_json::to_vec(&status)?)?;
+        file.sync_all()?;
+        fs::rename(&temporary, analytics.join(RECEIVED_STATUS_FILE))?;
+        sync_dir(&analytics)
+    }
 }
 
 pub(crate) fn lock_file(file: &File, exclusive: bool) -> Result<()> {
@@ -258,6 +419,7 @@ pub struct Store<C: Clock = SystemClock> {
     pub(crate) clock: C,
     pub(crate) manifest: Manifest,
     pub(crate) live: HashMap<String, i64>,
+    origin_identity: Option<(String, OriginIdentity)>,
     #[cfg(test)]
     pub(crate) fault: Option<Fault>,
     _lock: LockGuard,
@@ -291,6 +453,7 @@ impl<C: Clock> Store<C> {
             clock,
             manifest,
             live,
+            origin_identity: None,
             #[cfg(test)]
             fault: None,
             _lock: lock.file,
@@ -317,6 +480,26 @@ impl<C: Clock> Store<C> {
 
     pub fn manifest(&self) -> &Manifest {
         &self.manifest
+    }
+
+    /// Stage machine evidence with the next publication of the bound producer.
+    pub fn bind_machine_identity(
+        &mut self,
+        namespace: &str,
+        identity: OriginIdentity,
+    ) -> Result<()> {
+        self.manifest
+            .check_origin_identity(Some(namespace), &identity)?;
+        self.origin_identity = Some((namespace.to_owned(), identity));
+        Ok(())
+    }
+
+    pub(crate) fn origin_identity_changed(&self) -> bool {
+        self.origin_identity
+            .as_ref()
+            .is_some_and(|(namespace, identity)| {
+                self.manifest.origin_identities.get(namespace) != Some(identity)
+            })
     }
 
     pub fn live_map(&self) -> &HashMap<String, i64> {
@@ -384,6 +567,12 @@ impl<C: Clock> Store<C> {
     /// Writes the files of the next generation and fsyncs them; the manifest still
     /// names the previous generation.
     pub(crate) fn stage(&self, update: &Update) -> Result<Staged> {
+        let mut origin_identities = self.manifest.origin_identities.clone();
+        if let Some((namespace, identity)) = &self.origin_identity {
+            self.manifest
+                .check_origin_identity(Some(namespace), identity)?;
+            origin_identities.insert(namespace.clone(), identity.clone());
+        }
         let touched: HashSet<&str> = update.touched_sessions.iter().map(String::as_str).collect();
         if update
             .removed_sessions
@@ -550,6 +739,7 @@ impl<C: Clock> Store<C> {
             live_map,
             checkpoints,
             origin_incarnations: self.manifest.origin_incarnations.clone(),
+            origin_identities,
             durable_revision: update.durable_revision,
             source_missing,
         };
@@ -662,15 +852,70 @@ pub fn read_manifest(root: &Path) -> Result<Option<Manifest>> {
 
 /// Qualify local custody read-only, before any writer recovery.
 pub fn qualify_local_store(root: &Path, namespace: Option<&str>) -> Result<()> {
+    qualify_store(root, |manifest, live| {
+        let namespace =
+            namespace.ok_or_else(|| Error::invalid("published state without local identity"))?;
+        if live
+            .keys()
+            .any(|uid| !uid.starts_with(&format!("{namespace}/")))
+            || manifest.checkpoints.keys().any(|key| key != namespace)
+            || manifest
+                .origin_incarnations
+                .keys()
+                .any(|key| key != namespace)
+        {
+            return Err(Error::invalid("store is not owned by the local namespace"));
+        }
+        Ok(())
+    })
+    .map(drop)
+}
+
+/// Qualify a shared store against the producer identities held by its cache.
+pub fn qualify_shared_store(
+    root: &Path,
+    identities: &BTreeMap<String, String>,
+) -> Result<Option<Manifest>> {
+    qualify_store(root, |manifest, live| {
+        let bound = &manifest.origin_incarnations;
+        if bound
+            .iter()
+            .any(|(namespace, incarnation)| identities.get(namespace) != Some(incarnation))
+            || manifest
+                .checkpoints
+                .keys()
+                .any(|key| !bound.contains_key(key))
+            || live.keys().any(|uid| {
+                uid.split_once('/')
+                    .is_none_or(|(namespace, _)| !bound.contains_key(namespace))
+            })
+        {
+            return Err(Error::invalid("store contains an unbound producer"));
+        }
+        Ok(())
+    })
+}
+
+fn qualify_store(
+    root: &Path,
+    check_ownership: impl FnOnce(&Manifest, &HashMap<String, i64>) -> Result<()>,
+) -> Result<Option<Manifest>> {
     let Some(manifest) = read_manifest(root)? else {
         let analytics = root.join(ANALYTICS_DIR);
-        if analytics.exists() && fs::read_dir(analytics)?.next().is_some() {
-            return Err(Error::invalid("unpublished store without a manifest"));
+        if analytics.exists() {
+            for entry in fs::read_dir(analytics)? {
+                let entry = entry?;
+                if !matches!(
+                    entry.file_name().to_str(),
+                    Some(RECEIVED_STATUS_FILE | RECEIVED_STATUS_TMP)
+                ) || !entry.file_type()?.is_file()
+                {
+                    return Err(Error::invalid("unpublished store without a manifest"));
+                }
+            }
         }
-        return Ok(());
+        return Ok(None);
     };
-    let namespace =
-        namespace.ok_or_else(|| Error::invalid("published state without local identity"))?;
     let analytics = root.join(ANALYTICS_DIR);
     for relative in manifest
         .files
@@ -706,19 +951,9 @@ pub fn qualify_local_store(root: &Path, namespace: Option<&str>) -> Result<()> {
         }
     }
     let live = read_live_map(root, &manifest)?;
-    if live
-        .keys()
-        .any(|uid| !uid.starts_with(&format!("{namespace}/")))
-        || manifest.checkpoints.keys().any(|key| key != namespace)
-        || manifest
-            .origin_incarnations
-            .keys()
-            .any(|key| key != namespace)
-    {
-        return Err(Error::invalid("store is not owned by the local namespace"));
-    }
+    check_ownership(&manifest, &live)?;
     crate::provenance::validate(&root.join(ANALYTICS_DIR), &manifest, &live)?;
-    Ok(())
+    Ok(Some(manifest))
 }
 
 /// The live map a manifest names: `session_uid -> _gen`.
@@ -879,6 +1114,68 @@ mod tests {
             files.push((table.to_owned(), fs::read(path).unwrap()));
         }
         files
+    }
+
+    #[test]
+    fn published_origin_identity_can_be_enriched_but_cannot_change() {
+        let namespace = format!("origin-{}", "1".repeat(64));
+        let sender_namespace = format!("origin-{}", "2".repeat(64));
+        let identity = OriginIdentity {
+            enrollment_id: Some("machine-aaaaaaaaaaaaaaaa".to_owned()),
+            analytics_namespace: None,
+            host_id: Some(format!("host-id:{}", "a".repeat(64))),
+        };
+        let mut manifest = Manifest::empty();
+        manifest
+            .origin_identities
+            .insert(namespace.clone(), identity.clone());
+        for key in [None, Some(namespace.as_str())] {
+            assert!(manifest.check_origin_identity(key, &identity).is_ok());
+            for host_id in [None, Some(format!("host-id:{}", "b".repeat(64)))] {
+                let changed = OriginIdentity {
+                    host_id,
+                    ..identity.clone()
+                };
+                let error = manifest
+                    .check_origin_identity(key, &changed)
+                    .unwrap_err()
+                    .to_string();
+                assert!(error.contains("identity changed"), "{error}");
+                assert!(error.contains("machine-aaaaaaaaaaaaaaaa"), "{error}");
+                assert!(error.contains(&namespace), "{error}");
+            }
+        }
+
+        let enriched = OriginIdentity {
+            analytics_namespace: Some(sender_namespace),
+            ..identity.clone()
+        };
+        assert!(manifest.check_origin_identity(None, &enriched).is_ok());
+        manifest
+            .origin_identities
+            .insert(namespace.clone(), enriched.clone());
+        for changed in [
+            identity,
+            OriginIdentity {
+                analytics_namespace: Some(format!("origin-{}", "3".repeat(64))),
+                ..enriched.clone()
+            },
+            OriginIdentity {
+                host_id: None,
+                ..enriched.clone()
+            },
+            OriginIdentity {
+                enrollment_id: None,
+                host_id: None,
+                ..enriched
+            },
+        ] {
+            let error = manifest
+                .check_origin_identity(Some(&namespace), &changed)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("identity changed"), "{error}");
+        }
     }
 
     #[test]

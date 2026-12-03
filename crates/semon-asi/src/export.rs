@@ -275,6 +275,13 @@ pub(crate) fn require_namespace_ownership(
     manifest: &Manifest,
     namespace: &str,
 ) -> Result<()> {
+    if manifest
+        .origin_incarnations
+        .keys()
+        .any(|key| key != namespace)
+    {
+        return Err(Error::invalid("published store has more than one origin"));
+    }
     let Some(live_map) = &manifest.live_map else {
         return Ok(());
     };

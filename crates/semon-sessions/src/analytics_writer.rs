@@ -48,6 +48,8 @@ const RETIREMENT_CADENCE: Duration = Duration::from_secs(10 * 60);
 pub struct AnalyticsWriterConfig {
     /// Origin namespace. This is deliberately caller-supplied.
     pub namespace: String,
+    pub machine_display_name: Option<String>,
+    pub origin_identity: Option<semon_asi::store::OriginIdentity>,
     /// Read-only native Event Index path.
     pub index_path: PathBuf,
     /// Root that contains `analytics.lock` and the `analytics/` directory.
@@ -73,6 +75,8 @@ impl AnalyticsWriterConfig {
     ) -> Self {
         Self {
             namespace: namespace.into(),
+            machine_display_name: None,
+            origin_identity: None,
             index_path: index_path.into(),
             store_root: store_root.into(),
             interval: DEFAULT_ANALYTICS_WRITER_INTERVAL,
@@ -110,6 +114,7 @@ struct State {
     stop: bool,
     notifications: u64,
     consumed: u64,
+    committed_batches: usize,
     status: AnalyticsWriterStatus,
     requests: BTreeMap<u64, Option<AnalyticsWriterStatus>>,
     cancelled: Vec<u64>,
@@ -147,6 +152,7 @@ impl Shared {
                 stop: false,
                 notifications: 0,
                 consumed: 0,
+                committed_batches: 0,
                 status: AnalyticsWriterStatus::Idle,
                 requests: BTreeMap::new(),
                 cancelled: Vec::new(),
@@ -256,6 +262,11 @@ impl Handle {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             state = next;
         }
+    }
+
+    /// Successful publication batches that advanced the manifest in this writer.
+    pub fn committed_batches(&self) -> usize {
+        lock(&self.shared.state).committed_batches
     }
 
     /// Stops future scheduling and joins without flushing, retirement, or a
@@ -581,6 +592,7 @@ impl Owner {
                     .map(String::as_str),
             )
             .map_err(|error| format!("analytics drain resume: {error}"))?
+            .map(|input| input.with_machine_display_name(config.machine_display_name.clone()))
         } else {
             None
         };
@@ -595,6 +607,7 @@ impl Owner {
             move |config| {
                 WarehouseAnalyticsInput::open(&options, &config.namespace).map(|input| {
                     input
+                        .with_machine_display_name(config.machine_display_name.clone())
                         .with_historical_prices(historical_prices.clone())
                         .with_bounded_drain(bounded)
                 })
@@ -612,9 +625,12 @@ impl Owner {
         sources: &crate::ManagedAntigravitySources,
     ) -> Result<u64, String> {
         let (_, mut store) = self.bind(config)?;
-        let sessions = sources
+        let mut sessions = sources
             .read(&config.namespace)
             .map_err(|error| error.to_string())?;
+        for session in &mut sessions {
+            session.session.machine_display_name = config.machine_display_name.clone();
+        }
         semon_asi::publish::publish_managed_antigravity(
             &mut store,
             &config.namespace,
@@ -649,7 +665,7 @@ impl Owner {
         let identity = config
             .index_path
             .parent()
-            .map(crate::analytics_namespace::read_identity)
+            .map(crate::analytics_namespace::read_file)
             .transpose()
             .map_err(|error| error.to_string())?
             .flatten();
@@ -663,11 +679,25 @@ impl Owner {
             )
             .to_string());
         }
+        // Check under the writer lock before store recovery can touch any files.
+        if let Some(origin) = &config.origin_identity
+            && let Some(manifest) =
+                semon_asi::read_manifest(&config.store_root).map_err(|error| error.to_string())?
+        {
+            manifest
+                .check_origin_identity(Some(&config.namespace), origin)
+                .map_err(|error| error.to_string())?;
+        }
         let mut store = Store::open_with_lock(self.lock, Arc::clone(&self.clock))
             .map_err(|error| format!("analytics writer refused: {error}"))?;
         if let Some(identity) = identity {
             store
                 .bind_origin(&identity.namespace, &identity.origin_incarnation)
+                .map_err(|error| error.to_string())?;
+        }
+        if let Some(identity) = &config.origin_identity {
+            store
+                .bind_machine_identity(&config.namespace, identity.clone())
                 .map_err(|error| error.to_string())?;
         }
         Ok((self.clock, store))
@@ -796,6 +826,7 @@ enum ChainEvent {
     },
     Published {
         complete: bool,
+        committed: bool,
     },
     Yield,
     Succeeded(Operation),
@@ -878,10 +909,13 @@ impl Scheduler {
                 }
                 ChainEffect::Idle
             }
-            ChainEvent::Published { complete } => {
+            ChainEvent::Published {
+                complete,
+                committed,
+            } => {
                 let chain = self.active.as_mut().expect("active publication chain");
                 chain.drain_complete = complete;
-                chain.batches += 1;
+                chain.batches += usize::from(committed);
                 chain.operation = Operation::Compact;
                 chain.retry_at = None;
                 ChainEffect::Progress(chain.captured_generation)
@@ -1163,6 +1197,10 @@ fn run<C, I>(
                 scheduler.publication_attempted(clock.now_ms(), config.interval);
                 match result {
                     Ok(progress) => {
+                        let committed = progress.committed_batch;
+                        if committed {
+                            lock(&shared.state).committed_batches += 1;
+                        }
                         if progress.complete {
                             input = None;
                         }
@@ -1171,6 +1209,7 @@ fn run<C, I>(
                         (
                             ChainEvent::Published {
                                 complete: progress.complete,
+                                committed,
                             },
                             None,
                         )
@@ -1694,7 +1733,10 @@ mod tests {
                 name: "chunk advances progress but keeps budget",
                 active: Some(failed.clone()),
                 suspended: None,
-                event: ChainEvent::Published { complete: false },
+                event: ChainEvent::Published {
+                    complete: false,
+                    committed: true,
+                },
                 expected_active: Some(Chain {
                     operation: Operation::Compact,
                     retry_at: None,
@@ -1972,7 +2014,13 @@ mod tests {
         }
         scheduler.transition(ChainEvent::Succeeded(Operation::Open), 3_000);
         scheduler.transition(ChainEvent::Endpoint { inherited: false }, 3_000);
-        scheduler.transition(ChainEvent::Published { complete: false }, 3_000);
+        scheduler.transition(
+            ChainEvent::Published {
+                complete: false,
+                committed: true,
+            },
+            3_000,
+        );
         scheduler.transition(ChainEvent::Succeeded(Operation::Compact), 3_000);
         assert_eq!(
             scheduler.transition(

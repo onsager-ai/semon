@@ -1,6 +1,6 @@
 //! Explicit producer admission, with no source refresh or publication.
 use crate::{analytics_namespace, analytics_writer::Owner, events::store};
-use std::{fs, path::Path};
+use std::{collections::BTreeMap, fs, io, path::Path};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Binding {
@@ -115,13 +115,36 @@ pub fn initialize(
     expected: Option<&Binding>,
     cancelled: impl Fn() -> bool,
 ) -> Result<Initialized, Error> {
-    let state = index
+    let root = index_state(index)?.join("analytics-store");
+    initialize_at(index, &root, expected, false, cancelled)
+}
+
+/// Admit one native index into a shared store, qualifying custody again under the writer lock.
+pub fn initialize_shared(
+    index: &Path,
+    root: &Path,
+    cancelled: impl Fn() -> bool,
+) -> Result<Initialized, Error> {
+    initialize_at(index, root, None, true, cancelled)
+}
+
+fn index_state(index: &Path) -> Result<&Path, Error> {
+    index
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
-        .ok_or_else(|| Error::new(ErrorKind::InconsistentState, Stage::Preflight))?;
-    let root = state.join("analytics-store");
+        .ok_or_else(|| Error::new(ErrorKind::InconsistentState, Stage::Preflight))
+}
+
+fn initialize_at(
+    index: &Path,
+    root: &Path,
+    expected: Option<&Binding>,
+    shared: bool,
+    cancelled: impl Fn() -> bool,
+) -> Result<Initialized, Error> {
+    let state = index_state(index)?;
     check_cancelled(&cancelled, Stage::Preflight)?;
-    qualify(index, state, expected)?;
+    qualify(index, state, root, expected, shared)?;
     let mut directory = fs::DirBuilder::new();
     directory.recursive(true);
     #[cfg(unix)]
@@ -133,9 +156,9 @@ pub fn initialize(
         .create(state)
         .map_err(|_| Error::new(ErrorKind::Io, Stage::Ownership))?;
     let owner =
-        Owner::acquire_qualified(&root).map_err(|error| Error::store(error, Stage::Ownership))?;
+        Owner::acquire_qualified(root).map_err(|error| Error::store(error, Stage::Ownership))?;
     check_cancelled(&cancelled, Stage::Ownership)?;
-    let (identity, incarnation) = qualify(index, state, expected)?;
+    let (identity, incarnation) = qualify(index, state, root, expected, shared)?;
     let created = identity.is_none() || incarnation.is_none() || !root.join("analytics").exists();
     // Install identity first: a crash before cold index creation leaves an
     // explicit partial binding that the next admission refuses.
@@ -166,11 +189,9 @@ pub fn initialize(
 
 /// Read and qualify an existing producer binding without creating any state.
 pub fn read_binding(index: &Path) -> Result<Option<Binding>, Error> {
-    let state = index
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .ok_or_else(|| Error::new(ErrorKind::InconsistentState, Stage::Preflight))?;
-    let (identity, incarnation) = qualify(index, state, None)?;
+    let state = index_state(index)?;
+    let (identity, incarnation) =
+        qualify(index, state, &state.join("analytics-store"), None, false)?;
     Ok(identity
         .zip(incarnation)
         .map(|(identity, incarnation)| identity.binding(incarnation)))
@@ -187,14 +208,12 @@ fn check_cancelled(cancelled: &impl Fn() -> bool, stage: Stage) -> Result<(), Er
 fn qualify(
     index: &Path,
     state: &Path,
+    root: &Path,
     expected: Option<&Binding>,
+    shared: bool,
 ) -> Result<(Option<analytics_namespace::Identity>, Option<String>), Error> {
     safe_ancestors(state)?;
-    let root = state.join("analytics-store");
-    directory(&root)?;
-    directory(&root.join("analytics"))?;
-    regular(&root.join("analytics.lock"))?;
-    regular(&root.join("analytics/manifest.json"))?;
+    qualify_store_paths(root)?;
     regular(index)?;
     // A leftover namespace write is unproven, even if the index is current.
     if state.exists() {
@@ -209,7 +228,19 @@ fn qualify(
             }
         }
     }
-    let identity = analytics_namespace::read_identity(state)?;
+    let identity = if shared {
+        let local_state = index_state(root)?;
+        let received_id = state.file_name().and_then(|name| name.to_str());
+        let is_received = state.parent() == Some(root.join("received-indexes").as_path())
+            && received_id.is_some_and(crate::machine_id::valid);
+        if state != local_state && !is_received {
+            return Err(Error::new(ErrorKind::InconsistentState, Stage::Preflight));
+        }
+        qualify_shared(root)?;
+        analytics_namespace::read_file(state)?
+    } else {
+        analytics_namespace::read_identity(state)?
+    };
     let incarnation = if index.exists() {
         Some(store::analytics_index_incarnation(index)?)
     } else {
@@ -227,14 +258,63 @@ fn qualify(
             return Err(Error::new(ErrorKind::BindingMismatch, Stage::Preflight));
         }
     }
-    semon_asi::qualify_local_store(
-        &root,
-        identity
-            .as_ref()
-            .map(|identity| identity.namespace.as_str()),
-    )
-    .map_err(|error| Error::store(error, Stage::Store))?;
+    if !shared {
+        semon_asi::qualify_local_store(
+            root,
+            identity
+                .as_ref()
+                .map(|identity| identity.namespace.as_str()),
+        )
+        .map_err(|error| Error::store(error, Stage::Store))?;
+    }
     Ok((identity, incarnation))
+}
+
+fn qualify_store_paths(root: &Path) -> Result<(), Error> {
+    safe_ancestors(root)?;
+    directory(&root.join("analytics"))?;
+    regular(&root.join("analytics.lock"))?;
+    regular(&root.join("analytics/manifest.json"))
+}
+
+/// Validate published shared custody without opening any native index.
+pub fn qualify_shared(root: &Path) -> Result<Option<semon_asi::Manifest>, Error> {
+    qualify_store_paths(root)?;
+    let mut identities = BTreeMap::new();
+    if root.join("analytics/manifest.json").exists() {
+        let local = index_state(root)?;
+        let received = root.join("received-indexes");
+        directory(&received)?;
+        let mut states = vec![local.to_path_buf()];
+        match fs::read_dir(&received) {
+            Ok(entries) => {
+                for entry in entries {
+                    let entry = entry.map_err(|_| Error::new(ErrorKind::Io, Stage::Store))?;
+                    if entry
+                        .file_name()
+                        .to_str()
+                        .is_some_and(crate::machine_id::valid)
+                    {
+                        directory(&entry.path())?;
+                        states.push(entry.path());
+                    }
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => return Err(Error::new(ErrorKind::Io, Stage::Store)),
+        }
+        for state in states {
+            if let Some(identity) = analytics_namespace::read_file(&state)?
+                && identities
+                    .insert(identity.namespace, identity.origin_incarnation)
+                    .is_some()
+            {
+                return Err(Error::new(ErrorKind::BindingMismatch, Stage::Store));
+            }
+        }
+    }
+    semon_asi::qualify_shared_store(root, &identities)
+        .map_err(|error| Error::store(error, Stage::Store))
 }
 
 fn safe_ancestors(path: &Path) -> Result<(), Error> {

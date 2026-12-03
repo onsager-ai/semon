@@ -144,7 +144,16 @@ pub fn project(session: &AdmittedSession) -> Result<ProjectedSession> {
         "dim_machine",
         row([
             ("machine_key", text(&session.session.machine)),
-            ("display_name", text(&session.session.machine)),
+            (
+                "display_name",
+                text(
+                    session
+                        .session
+                        .machine_display_name
+                        .as_deref()
+                        .unwrap_or(&session.session.machine),
+                ),
+            ),
         ]),
     )?;
     add(
@@ -880,6 +889,7 @@ mod tests {
             },
             session: Session {
                 machine: "machine".into(),
+                machine_display_name: None,
                 harness: "codex".into(),
                 native_session_id: "session".into(),
                 role: Role::Solo,

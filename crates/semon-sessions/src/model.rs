@@ -953,12 +953,16 @@ pub(crate) fn native_copy_identity(event: &Event) -> Option<String> {
 
 /// This machine's hostname, as `/proc` (or `/etc/hostname`) gives it.
 pub(crate) fn local_hostname(options: &Options) -> String {
+    observed_local_hostname(options).unwrap_or_else(|| "localhost".into())
+}
+
+/// The local hostname when available from the host's files.
+pub fn observed_local_hostname(options: &Options) -> Option<String> {
     fs::read_to_string(options.proc_root.join("sys/kernel/hostname"))
         .or_else(|_| fs::read_to_string("/etc/hostname"))
         .ok()
         .map(|name| name.trim().to_owned())
         .filter(|name| !name.is_empty())
-        .unwrap_or_else(|| "localhost".into())
 }
 
 // ---- Scan: every file's metadata summary --------------------------------------------------

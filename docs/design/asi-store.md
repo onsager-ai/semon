@@ -384,8 +384,11 @@ tables.
     manifest stays small at any number of sessions.
   - It fsyncs those files, then writes `manifest.json`: the generation, file
     lists with their compaction level, versions, each namespace's opaque
-    resumable input checkpoint, the durable revision checkpoint, and the live-map
-    file. It fsyncs the manifest, renames it into place, and fsyncs the
+    resumable input checkpoint, the durable revision checkpoint, the live-map
+    file, and any published machine identities. Schema v9 stores without the
+    optional `origin_identities` map can record identity on their next
+    publication without resetting an input checkpoint. The writer fsyncs the
+    manifest, renames it into place, and fsyncs the
     directory. A crash leaves the previous generation.
   - The local service coalesces catalog-publication notifications. Operational
     classification covers direct store I/O, Parquet `External` I/O, and SQLite
