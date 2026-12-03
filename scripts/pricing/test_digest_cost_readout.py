@@ -775,6 +775,53 @@ class MagpieDigestTests(unittest.TestCase):
         self.assertEqual(old_host["cause"], "machine was skipped in warehouse materialization")
         self.assertEqual({row["host"] for row in report["freshness"]["harnesses"]}, {"old-label"})
 
+    def test_refused_enrollment_sharing_an_active_label_leaves_gateway_calls_unassigned(self):
+        healthy = "origin-" + "a" * 64
+        refused = "origin-" + "b" * 64
+        for label, origins, codex_stamp in (("new-label", [refused], "2026-12-02T10:00:00Z"),
+                                            ("hp-code-1", [], None)):
+            with self.subTest(label=label), TemporaryDirectory() as tmp:
+                path = Path(tmp) / "manifest.json"
+                path.with_name("received-status.json").write_text(
+                    json.dumps(received_status([(label, origins)]))
+                )
+                manifest = digest.read_analytics_manifest(path)
+                machines = [(healthy, label, FACT_TS, codex_stamp)]
+                if origins:
+                    machines.append((refused, "old-label", FACT_TS, FACT_TS))
+                steps = [step(machine_key=healthy, host=label, native_session_id="healthy", step_uid=f"step/{uid}")
+                         for uid in ("resp_0", "resp_1")]
+                calls = [gateway_call(host=label, stamp="2026-12-02T09:00:00Z",
+                                      native_session="healthy", response_id="resp_0")]
+                calls.extend(gateway_call(host=label, native_session="refused", response_id=uid)
+                             for uid in ("resp_2", "resp_3"))
+                report = readout(steps, machines=machines, manifest=manifest, magpie=magpie_day(calls))
+                by_host = report["reconciliation"]["by_host"]
+                origin = by_host[f"{label} ({healthy})"]
+                caller = by_host[label]
+                self.assertEqual(origin["machine_key"], healthy)
+                self.assertEqual(origin["harness_calls"], 2)
+                self.assertEqual(origin["matched_calls"], 1)
+                self.assertEqual(origin["unmatched_harness_calls"], 1)
+                self.assertIsNone(origin["gateway_harness_calls"])
+                self.assertIsNone(origin["gateway_non_harness_calls"])
+                self.assertIsNone(caller.get("machine_key"))
+                self.assertEqual(caller["gateway_harness_calls"], 3)
+                for row in (origin, caller):
+                    self.assertIsNone(row["gap_calls"])
+                    self.assertEqual(row["status"], "coverage_unknown")
+                    self.assertIn("a skipped enrollment shares display_name", row["cause"])
+                harnesses = {row["harness"]: (row["status"], row["cause"])
+                             for row in report["freshness"]["harnesses"] if row.get("machine_key") == healthy}
+                self.assertEqual(harnesses["codex"], (
+                    "coverage_unknown", "a skipped enrollment shares display_name; callerKeyName is ambiguous"))
+                self.assertEqual(harnesses["claude"], ("fresh", "recent warehouse ingest"))
+                if origins:
+                    old_host = by_host["old-label"]
+                    self.assertEqual(old_host["machine_key"], refused)
+                    self.assertEqual(old_host["status"], "coverage_unknown")
+                    self.assertEqual(old_host["cause"], "machine was skipped in warehouse materialization")
+
     def test_skipped_machine_without_dim_row_is_reported_with_or_without_gateway_calls(self):
         label = "mac-mini"
         manifest = {**FRESH_MANIFEST, "skipped_entries": [{"label": label, "origins": []}]}
@@ -807,12 +854,12 @@ class MagpieDigestTests(unittest.TestCase):
         self.assertTrue(all(row["status"] == "coverage_unknown" for row in host_rows))
 
     def test_free_text_skipped_label_does_not_duplicate_machine_row(self):
-        manifest = {**FRESH_MANIFEST, "skipped_entries": [{"label": "New host", "origins": []}]}
+        manifest = {**FRESH_MANIFEST, "skipped_entries": [{"label": " New  host ", "origins": []}]}
         report = readout([], machines=[("origin-a", "New host", None, None)], manifest=manifest)
         self.assertCountEqual([row["harness"] for row in report["freshness"]["harnesses"]
                                if row["host"] == "New host"],
                               ["antigravity", "claude", "codex", "t3"])
-        self.assertEqual(list(report["reconciliation"]["by_host"]), ["New host"])
+        self.assertEqual(list(report["reconciliation"]["by_host"]), ["New host (origin-a)"])
 
     def test_multiline_host_labels_render_as_single_line(self):
         bad = "Bad\nHost\r\nName"
@@ -1835,7 +1882,9 @@ class DigestCostReadoutTests(unittest.TestCase):
         self.assertEqual(report["freshness"]["skipped_machines"], ["hp-code-2"])
         harnesses = [row for row in report["freshness"]["harnesses"] if row.get("machine_key") == "origin-a"]
         self.assertEqual([row["status"] for row in harnesses], ["fresh"] * 3)
-        self.assertEqual(report["reconciliation"]["by_host"]["hp-code-2"]["status"], "ok")
+        by_host = report["reconciliation"]["by_host"]
+        self.assertEqual(list(by_host), ["hp-code-2 (origin-a)"])
+        self.assertEqual(by_host["hp-code-2 (origin-a)"]["status"], "coverage_unknown")
 
     def test_received_status_omits_unrenderable_name_without_marking_unknown_host(self):
         with TemporaryDirectory() as temp:

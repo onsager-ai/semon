@@ -1005,7 +1005,8 @@ def antigravity_origins(machines):
 
 
 def host_harness_freshness(machines, cursors, sources, gateway_calls, magpie_cause, today, now, threshold,
-                           *, skipped_machine_keys, skipped_without_machine, fallback, t3_sources):
+                           *, skipped_machine_keys, skipped_without_machine, skipped_label_conflicts,
+                           fallback, t3_sources):
     day_start = midnight(today)
     name_counts = defaultdict(int)
     for _, host, *_ in machines:
@@ -1054,6 +1055,9 @@ def host_harness_freshness(machines, cursors, sources, gateway_calls, magpie_cau
         elif name_counts[host] > 1 and harness in METERED_HARNESSES:
             status, cause = "coverage_unknown", (
                 "multiple machine origins share display_name; callerKeyName is ambiguous")
+        elif host in skipped_label_conflicts and harness in METERED_HARNESSES:
+            status, cause = "coverage_unknown", (
+                "a skipped enrollment shares display_name; callerKeyName is ambiguous")
         elif stamp is None and harness not in METERED_HARNESSES:
             status, cause = "coverage_unknown", "no ingested rows for this harness"
         elif harness not in METERED_HARNESSES:
@@ -1156,6 +1160,11 @@ def day_attribution(steps, anti, anti_last, machines, local_host, manifest, sour
     machine_hosts = {key: host_label(host) for key, host in raw_machine_hosts.items()}
     for key, host in machine_hosts.items():
         host_machine_keys[host].append(key)
+    skipped_label_conflicts = {
+        label for entry in skipped_entries
+        if (label := normalize_host_label(entry["label"])) != "unknown" and label in host_machine_keys
+        if not entry["origins"] or any(origin not in host_machine_keys[label] for origin in entry["origins"])
+    }
     magpie_cause = magpie["cause"] or (
         "Magpie daily usage rows were truncated" if magpie.get("truncated") else None
     )
@@ -1278,7 +1287,8 @@ def day_attribution(steps, anti, anti_last, machines, local_host, manifest, sour
     }
     for host in sorted(host_labels):
         machine_keys = host_machine_keys[host]
-        if len(machine_keys) > 1:
+        ambiguous_label = len(machine_keys) > 1 or host in skipped_label_conflicts
+        if ambiguous_label:
             for key in sorted(machine_keys):
                 base = label = f"{host} ({key})"
                 suffix = 2
@@ -1289,7 +1299,7 @@ def day_attribution(steps, anti, anti_last, machines, local_host, manifest, sour
                     **warehouse_counts[key], "host": host, "machine_key": key,
                     "gateway_harness_calls": None, "gateway_non_harness_calls": None,
                 }
-        if len(machine_keys) == 1:
+        if len(machine_keys) == 1 and not ambiguous_label:
             key = machine_keys[0]
             by_host[host] = {**warehouse_counts[key], **gateway_counts[host], "host": host, "machine_key": key}
         elif host in gateway_counts or (host,) in warehouse_counts:
@@ -1314,7 +1324,7 @@ def day_attribution(steps, anti, anti_last, machines, local_host, manifest, sour
                           matched_calls=None, unmatched_harness_calls=None)
         gateway_harness_calls = counts["gateway_harness_calls"]
         warehouse_calls = counts["harness_calls"]
-        ambiguous_label = len(host_machine_keys[host]) > 1
+        ambiguous_label = len(host_machine_keys[host]) > 1 or host in skipped_label_conflicts
         gap = (gateway_harness_calls - warehouse_calls
                if not (ambiguous_label or match_cause) and gateway_harness_calls is not None
                and warehouse_calls is not None else None)
@@ -1325,8 +1335,9 @@ def day_attribution(steps, anti, anti_last, machines, local_host, manifest, sour
         elif match_cause:
             status, cause = "coverage_unknown", match_cause
         elif ambiguous_label:
-            status, cause = "coverage_unknown", (
-                "multiple machine origins share display_name; caller-key reconciliation is ambiguous")
+            shared_label = ("multiple machine origins share display_name" if len(host_machine_keys[host]) > 1
+                            else "a skipped enrollment shares display_name")
+            status, cause = "coverage_unknown", f"{shared_label}; caller-key reconciliation is ambiguous"
         elif reconciliation_cause:
             status, cause = "coverage_unknown", reconciliation_cause
         elif machine_key is None:
@@ -1362,6 +1373,7 @@ def day_attribution(steps, anti, anti_last, machines, local_host, manifest, sour
                                        reconciliation_cause, today, now, threshold,
                                        skipped_machine_keys=skipped_machine_keys,
                                        skipped_without_machine=skipped_without_machine,
+                                       skipped_label_conflicts=skipped_label_conflicts,
                                        fallback=(fallback_key, fallback_host, fallback_skipped), t3_sources=t3_sources)
     anti_hosts = sorted({host_label(row["host"]) for row in anti if row.get("host")} or anti_machine_hosts)
     if not anti_hosts and fallback_host is not None:
