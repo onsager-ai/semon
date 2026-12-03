@@ -3,7 +3,7 @@
 
 import argparse
 from calendar import monthrange
-from collections import Counter, defaultdict
+from collections import defaultdict
 from datetime import date, datetime, timedelta, timezone
 from glob import iglob
 import hashlib
@@ -612,35 +612,44 @@ def read_magpie(today, now, url=MAGPIE_URL, header_file=None, *, disabled=False)
     # Keep the first page's total. Calls can arrive during pagination and shift
     # rows across offsets. Trim that overlap to retain the initial day's rows.
     offset = 0
-    emitted_digests = Counter()
+    total_0 = prev_total = None
+    collected_digests = []
     try:
         for _ in range(MAGPIE_MAX_PAGES):
             page = magpie_page(url, (name, value), period="today", limit=MAGPIE_PAGE_SIZE, offset=offset)
             rows = page["rows"]
-            if offset == 0:
-                total = page.get("total")
-                if type(total) is not int or total < 0:
-                    raise ValueError
-                data["total"] = total
-            if any(parse_utc(row["t"]).date() != today for row in rows):
+            page_total = page.get("total")
+            if type(page_total) is not int or page_total < 0:
                 raise ValueError
-            page_overlap = emitted_digests.copy()
-            for row in rows:
-                digest = row["_raw_digest"]
-                if page_overlap[digest] > 0:
-                    page_overlap[digest] -= 1
-                    continue
-                emitted_digests[digest] += 1
+            if total_0 is None:
+                total_0 = data["total"] = page_total
+            elif page_total < prev_total:
+                raise ValueError
+            prev_total = page_total
+            if offset + len(rows) > page_total or any(parse_utc(row["t"]).date() != today for row in rows):
+                raise ValueError
+
+            shift = page_total - total_0
+            collected_end = shift + len(collected_digests)
+            overlap_lo = max(offset, shift)
+            overlap_hi = min(offset + len(rows), collected_end)
+            for server_idx in range(overlap_lo, overlap_hi):
+                if rows[server_idx - offset]["_raw_digest"] != collected_digests[server_idx - shift]:
+                    raise ValueError
+            skip = min(len(rows), max(0, collected_end - offset))
+            for row in rows[skip:]:
+                collected_digests.append(row["_raw_digest"])
                 data["rows"].append(sanitize_labels({key: value for key, value in row.items()
                                                       if key != "_raw_digest"}))
-            offset += len(rows)
-            if not rows or (type(page["total"]) is int and offset >= page["total"]):
+            if not rows or len(collected_digests) >= total_0:
                 break
+            offset = shift + len(collected_digests)
     except (OSError, ValueError, HTTPException):
+        data["rows"].clear()
         data["cause"] = "Magpie daily usage request failed"
 
-    data["truncated"] = data["total"] is not None and len(data["rows"]) < data["total"]
-    if data["truncated"] and data["cause"] is None:
+    if data["cause"] is None and total_0 is not None and len(data["rows"]) < total_0:
+        data["truncated"] = True
         data["cause"] = "Magpie daily usage rows were truncated"
     if data["cause"] is None:
         active = {report_label(row.get("provider")) for row in data["rows"]}

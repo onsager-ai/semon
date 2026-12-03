@@ -827,6 +827,64 @@ class MagpieDigestTests(unittest.TestCase):
         self.assertEqual(counts["status"], "coverage_unknown")
         self.assertEqual(counts["cause"], "multiple gateway rows share a session and response ID")
 
+    def test_magpie_preserves_identical_rows_on_static_pages(self):
+        repeated = gateway_call(native_session="shared", response_id="resp_1")
+        reply = {"total": 2, "rows": [repeated]}
+        with (patch.object(Path, "read_text", return_value="X-Test: fake"),
+              patch.object(digest, "MAGPIE_PAGE_SIZE", 1),
+              patch.object(digest, "IDLE_PROBES", ()),
+              patch.object(digest.MAGPIE_OPENER, "open", side_effect=[
+                  io.BytesIO(json.dumps(reply).encode()) for _ in range(2)])):
+            usage = digest.read_magpie(TODAY, GENERATED)
+        self.assertEqual(usage["rows"], [repeated, repeated])
+        self.assertFalse(usage["truncated"])
+        self.assertIsNone(usage["cause"])
+
+        report = readout([step(host="hp-code-2", native_session_id="shared",
+                               step_uid="prefix/resp_1", usd_est=0.25)], magpie=usage)
+        route, = report["by_route"]
+        self.assertEqual((route["route"], route["calls"], route["tokens"], route["usd_est"]),
+                         ("unmatched:codex", 1, 160, 0.25))
+        counts = report["reconciliation"]["by_host"]["hp-code-2"]
+        self.assertEqual(counts["status"], "coverage_unknown")
+        self.assertEqual(counts["cause"], "multiple gateway rows share a session and response ID")
+
+    def test_magpie_one_arrival_trims_only_one_identical_row(self):
+        latest = gateway_call(stamp="2026-12-02T14:20:00Z")
+        repeated = gateway_call()
+        earlier = gateway_call(stamp="2026-12-02T14:00:00Z")
+        replies = [{"total": 5, "rows": [latest, repeated, repeated]},
+                   {"total": 6, "rows": [repeated, repeated, earlier]}]
+        with (patch.object(Path, "read_text", return_value="X-Test: fake"),
+              patch.object(digest, "MAGPIE_PAGE_SIZE", 3),
+              patch.object(digest, "IDLE_PROBES", ()),
+              patch.object(digest.MAGPIE_OPENER, "open", side_effect=[
+                  io.BytesIO(json.dumps(reply).encode()) for reply in replies])):
+            usage = digest.read_magpie(TODAY, GENERATED)
+        self.assertEqual(usage["rows"], [latest, repeated, repeated, repeated, earlier])
+        self.assertFalse(usage["truncated"])
+        self.assertIsNone(usage["cause"])
+
+    def test_magpie_overlap_mismatch_discards_partial_rows(self):
+        first = gateway_call(native_session="shared", response_id="resp_1")
+        mismatch = {**first, "response_id": "resp_2"}
+        replies = [{"total": 2, "rows": [first]}, {"total": 3, "rows": [mismatch]}]
+        with (patch.object(Path, "read_text", return_value="X-Test: fake"),
+              patch.object(digest, "MAGPIE_PAGE_SIZE", 1),
+              patch.object(digest.MAGPIE_OPENER, "open", side_effect=[
+                  io.BytesIO(json.dumps(reply).encode()) for reply in replies]) as fetch):
+            usage = digest.read_magpie(TODAY, GENERATED)
+        self.assertEqual(fetch.call_count, 2)
+        self.assertEqual(usage["rows"], [])
+        self.assertFalse(usage["truncated"])
+        self.assertEqual(usage["cause"], "Magpie daily usage request failed")
+
+        report = readout([step(host="hp-code-2", native_session_id="shared",
+                               step_uid="prefix/resp_1", usd_est=0.25)], magpie=usage)
+        self.assertEqual([row["route"] for row in report["by_route"]], ["unmatched:codex"])
+        self.assertEqual(report["reconciliation"]["status"], "coverage_unknown")
+        self.assertEqual(report["reconciliation"]["cause"], usage["cause"])
+
     def test_idless_magpie_rows_differing_only_in_discarded_field_are_retained(self):
         first = {**gateway_call(), "model": "gpt-a"}
         second = {**gateway_call(), "model": "gpt-b"}
