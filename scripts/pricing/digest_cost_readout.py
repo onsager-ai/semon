@@ -7,7 +7,7 @@ from collections import defaultdict
 from datetime import date, datetime, timedelta, timezone
 from glob import iglob
 import hashlib
-from http.client import HTTPException
+import http.client
 from itertools import chain
 import json
 import math
@@ -15,12 +15,13 @@ import os
 from pathlib import Path
 import re
 import shutil
+import ssl
 import stat
 import subprocess
 import tempfile
 import unicodedata
 from urllib.parse import unquote, urlencode, urlsplit
-from urllib.request import HTTPRedirectHandler, Request, build_opener
+import zlib
 
 
 # USD per million tokens, in input, cache read, 5m write, 1h write, output order.
@@ -283,7 +284,8 @@ FLUSH_GRACE = timedelta(minutes=10)
 MAGPIE_URL = "https://onsager-magpie.fly.dev/v1/magpie/usage/requests"
 MAGPIE_HEADER_FILE = Path("~/.config/magpie/semon-read.hdr")
 MAGPIE_PAGE_SIZE = 500
-MAGPIE_MAX_PAGES = 50
+MAGPIE_MAX_PAGES = 100
+MAGPIE_MAX_BODY_BYTES = 2_000_000
 TRACKED_PROVIDERS = ("codex", "copilot", "kiro", "openrouter", "grok")
 IDLE_PROBES = ("kiro", "openrouter", "grok")
 HARNESS_PROVIDERS = frozenset((*TRACKED_PROVIDERS, "anthropic", "openai", "claude"))
@@ -295,14 +297,6 @@ class WarehouseSnapshotChanged(Exception):
 
 class WarehouseStepsTruncated(Exception):
     pass
-
-
-class NoMagpieRedirects(HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None
-
-
-MAGPIE_OPENER = build_opener(NoMagpieRedirects())
 
 
 def query(semon, sql, params, *, cache=None):
@@ -574,16 +568,87 @@ def magpie_endpoint(url):
     endpoint = urlsplit(url)
     if endpoint.scheme != "https" or not endpoint.hostname or endpoint.username is not None:
         raise ValueError
-    origin = (endpoint.scheme, endpoint.hostname, 443 if endpoint.port is None else endpoint.port)
+    port = endpoint.port
+    origin = (endpoint.scheme, endpoint.hostname, 443 if port is None else port)
     return endpoint, origin
 
 
-def magpie_page(url, header, **params):
-    endpoint, _ = magpie_endpoint(url)
-    request = Request(endpoint._replace(query=urlencode({"via": "through", **params})).geturl())
-    request.add_unredirected_header(*header)
-    with MAGPIE_OPENER.open(request, timeout=15) as response:
-        payload = json.loads(response.read(2_000_000))
+def magpie_connection(endpoint, origin):
+    return http.client.HTTPSConnection(endpoint.hostname, origin[2], timeout=15,
+                                       context=ssl.create_default_context())
+
+
+def magpie_page(url, header, *, conn=None, **params):
+    endpoint, origin = magpie_endpoint(url)
+    path = (endpoint.path or "/") + "?" + urlencode({"via": "through", **params})
+    headers = {header[0]: header[1], "Accept-Encoding": "gzip", "Connection": "keep-alive"}
+    owned = conn is None
+    if owned:
+        conn = magpie_connection(endpoint, origin)
+    elif not isinstance(conn, http.client.HTTPSConnection):
+        raise ValueError("Magpie requires an HTTPS connection")
+    elif (conn.host, conn.port) != origin[1:] or getattr(conn, "_tunnel_host", None) is not None:
+        raise ValueError("Magpie connection does not match endpoint origin")
+    reused_socket = conn.sock is not None
+    try:
+        try:
+            conn.request("GET", path, headers=headers)
+            response = conn.getresponse()
+        except (http.client.RemoteDisconnected, BrokenPipeError, ConnectionResetError):
+            if not reused_socket:
+                raise
+            conn.close()
+            conn.request("GET", path, headers=headers)
+            response = conn.getresponse()
+
+        try:
+            with response:
+                if response.status != 200:
+                    raise ValueError
+                raw = response.read(MAGPIE_MAX_BODY_BYTES + 1)
+                if len(raw) > MAGPIE_MAX_BODY_BYTES:
+                    raise ValueError
+                content_length = response.getheader("Content-Length")
+                if content_length is not None and not response.chunked:
+                    declared_length = content_length.strip()
+                    if not re.fullmatch(r"[0-9]+", declared_length) or len(raw) != int(declared_length):
+                        raise ValueError
+                if response.length not in (None, 0):
+                    raise ValueError
+                if not response.isclosed():
+                    # A bounded read can reach a close-delimited body's EOF without closing it.
+                    if response.read(1):
+                        raise ValueError
+                    if not owned and (response.will_close or (content_length is None and not response.chunked)):
+                        conn.close()
+                encoding = (response.getheader("Content-Encoding") or "").strip().lower()
+        except (OSError, http.client.HTTPException) as exc:
+            raise ValueError("Could not read Magpie response body") from exc
+
+        if encoding == "gzip":
+            decompressor = zlib.decompressobj(16 + zlib.MAX_WBITS)
+            body = decompressor.decompress(raw, MAGPIE_MAX_BODY_BYTES + 1)
+            # EOF confirms the trailer was checked within the output limit.
+            if (len(body) > MAGPIE_MAX_BODY_BYTES or decompressor.unconsumed_tail
+                    or not decompressor.eof or decompressor.unused_data):
+                raise ValueError
+        elif encoding in ("", "identity"):
+            body = raw
+        else:
+            raise ValueError
+        payload = json.loads(body)
+    except (http.client.IncompleteRead, zlib.error) as exc:
+        if not owned:
+            conn.close()
+        raise ValueError from exc
+    except ValueError:
+        if not owned:
+            conn.close()
+        raise
+    finally:
+        if owned:
+            conn.close()
+
     if not isinstance(payload, dict) or not isinstance(payload.get("rows"), list):
         raise ValueError
     fields = ("t", "provider", "access", "callerKeyName", "agent", "native_session", "session", "response_id")
@@ -605,7 +670,7 @@ def read_magpie(today, now, url=MAGPIE_URL, header_file=None, *, disabled=False)
     if disabled:
         return {**data, "cause": "Magpie lookup disabled"}
     try:
-        _, origin = magpie_endpoint(url)
+        endpoint, origin = magpie_endpoint(url)
     except ValueError:
         return {**data, "cause": "Magpie URL must be a valid HTTPS endpoint without user information"}
     if header_file is None:
@@ -645,9 +710,12 @@ def read_magpie(today, now, url=MAGPIE_URL, header_file=None, *, disabled=False)
     offset = 0
     total_0 = prev_total = None
     collected_digests = []
+    conn = None
     try:
+        conn = magpie_connection(endpoint, origin)
         for _ in range(MAGPIE_MAX_PAGES):
-            page = magpie_page(url, (name, value), period="today", limit=MAGPIE_PAGE_SIZE, offset=offset)
+            page = magpie_page(url, (name, value), conn=conn, period="today",
+                               limit=MAGPIE_PAGE_SIZE, offset=offset)
             rows = page["rows"]
             page_total = page.get("total")
             if type(page_total) is not int or page_total < 0:
@@ -675,25 +743,28 @@ def read_magpie(today, now, url=MAGPIE_URL, header_file=None, *, disabled=False)
             if not rows or len(collected_digests) >= total_0:
                 break
             offset = shift + len(collected_digests)
-    except (OSError, ValueError, HTTPException):
-        data["rows"].clear()
-        data["cause"] = "Magpie daily usage request failed"
 
-    if data["cause"] is None and total_0 is not None and len(data["rows"]) < total_0:
-        data["truncated"] = True
-        data["cause"] = "Magpie daily usage rows were truncated"
-    if data["cause"] is None:
+        if total_0 is not None and len(data["rows"]) < total_0:
+            data["truncated"] = True
+            data["cause"] = "Magpie daily usage rows were truncated"
+            return data
         active = {report_label(row.get("provider")) for row in data["rows"]}
         for provider in IDLE_PROBES:
             if provider in active:
                 continue
             try:
-                rows = magpie_page(url, (name, value), provider=provider, limit=1)["rows"]
+                rows = magpie_page(url, (name, value), conn=conn, provider=provider, limit=1)["rows"]
                 data["probes"][provider] = (sanitize_labels({key: value for key, value in rows[0].items()
                                                                if key != "_raw_digest"}) if rows else None)
-            except (OSError, ValueError, HTTPException):
+            except (OSError, ValueError, http.client.HTTPException):
                 # An unavailable probe affects only that route's last call.
-                continue
+                conn.close()
+    except (OSError, ValueError, http.client.HTTPException):
+        data["rows"].clear()
+        data["cause"] = "Magpie daily usage request failed"
+    finally:
+        if conn is not None:
+            conn.close()
     return data
 
 
