@@ -127,15 +127,15 @@ impl MachineIdentity {
     }
 
     pub fn matches(&self, other: &Self) -> bool {
-        self.analytics_namespace.is_some() && self.analytics_namespace == other.analytics_namespace
-            || self.host_id.is_some() && self.host_id == other.host_id
+        self.shares_namespace(other) || self.host_id.is_some() && self.host_id == other.host_id
     }
 
-    pub fn conflicts(&self, other: &Self) -> bool {
-        self.analytics_namespace.is_some()
-            && other.analytics_namespace.is_some()
-            && self.analytics_namespace != other.analytics_namespace
-            || self.host_id.is_some() && other.host_id.is_some() && self.host_id != other.host_id
+    pub fn shares_namespace(&self, other: &Self) -> bool {
+        self.analytics_namespace.is_some() && self.analytics_namespace == other.analytics_namespace
+    }
+
+    pub fn host_conflicts(&self, other: &Self) -> bool {
+        self.host_id.is_some() && other.host_id.is_some() && self.host_id != other.host_id
     }
 
     pub fn received(self, enrollment_id: String) -> OriginIdentity {
@@ -225,19 +225,23 @@ impl Manifest {
         namespace: Option<&str>,
         incoming: &OriginIdentity,
     ) -> Result<()> {
-        self.check_origin_claims(namespace, incoming, false)
+        self.check_origin_claims(namespace, incoming, None)
     }
 
-    /// Check a local mirror against published received origins before ignoring it.
-    pub fn check_local_mirror_identity(&self, incoming: &OriginIdentity) -> Result<()> {
-        self.check_origin_claims(None, incoming, true)
+    /// Check a local mirror against every published origin except its local counterpart.
+    pub fn check_local_mirror_identity(
+        &self,
+        local_namespace: Option<&str>,
+        incoming: &OriginIdentity,
+    ) -> Result<()> {
+        self.check_origin_claims(None, incoming, local_namespace)
     }
 
     fn check_origin_claims(
         &self,
         namespace: Option<&str>,
         incoming: &OriginIdentity,
-        local_mirror: bool,
+        mirrored_local_namespace: Option<&str>,
     ) -> Result<()> {
         for (origin, existing) in &self.origin_identities {
             let enrollment = existing.enrollment_id.as_deref();
@@ -279,7 +283,7 @@ impl Manifest {
                     .and_then(OriginIdentity::machine_identity)
                     .is_some_and(|existing| identity.matches(&existing));
             if !matches
-                || (local_mirror && enrollment.is_none())
+                || (enrollment.is_none() && mirrored_local_namespace == Some(origin.as_str()))
                 || (enrollment == incoming.enrollment_id.as_deref()
                     && (enrollment.is_some() || namespace == Some(origin.as_str())))
             {
@@ -401,31 +405,33 @@ impl WriterLock {
     }
 
     /// Publish receiver coverage independently of the current analytics generation.
-    pub fn write_received_status(
-        &self,
-        skipped_machines: &[String],
-        skipped_enrollments: &BTreeSet<String>,
-    ) -> Result<()> {
-        let mut skipped_origins = Vec::new();
-        if !skipped_enrollments.is_empty()
+    /// Each skipped pair contains an enrollment ID and its display label.
+    pub fn write_received_status(&self, skipped: &[(String, String)]) -> Result<()> {
+        let mut origins_by_enrollment = BTreeMap::<String, Vec<String>>::new();
+        if !skipped.is_empty()
             && let Some(manifest) = read_manifest(&self.root)?
         {
             for (key, identity) in manifest.origin_identities {
                 if valid_identity(&key, "origin-")
-                    && identity
-                        .enrollment_id
-                        .as_ref()
-                        .is_some_and(|id| skipped_enrollments.contains(id))
+                    && let Some(id) = identity.enrollment_id
                 {
-                    skipped_origins.push(key);
+                    origins_by_enrollment.entry(id).or_default().push(key);
                 }
             }
         }
+        let skipped_machines: Vec<_> = skipped.iter().map(|(_, label)| label).collect();
+        let skipped_entries: Vec<_> = skipped
+            .iter()
+            .map(|(id, label)| {
+                let origins = origins_by_enrollment.get(id).map_or(&[][..], Vec::as_slice);
+                serde_json::json!({"label": label, "origins": origins})
+            })
+            .collect();
         let now = chrono::DateTime::<chrono::Utc>::from(SystemTime::now());
         let status = serde_json::json!({
-            "skipped_count": skipped_machines.len(),
+            "skipped_count": skipped_entries.len(),
             "skipped_machines": skipped_machines,
-            "skipped_origins": skipped_origins,
+            "skipped_entries": skipped_entries,
             "updated_at_utc": now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
         });
         self.write_receiver_metadata(

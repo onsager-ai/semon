@@ -793,29 +793,31 @@ def read_received_status(path):
     try:
         status = json.loads(path.read_text())
     except (OSError, ValueError):
-        return 0, [], []
-    if isinstance(status, dict):
-        count = status.get("skipped_count")
-        names = status.get("skipped_machines")
-        origins = status.get("skipped_origins")
-        valid_count = count if type(count) is int and count >= 0 else 0
-        raw_names = [name for name in names if isinstance(name, str) and name] if isinstance(names, list) else []
-        clean_names = [label for name in raw_names if (label := normalize_host_label(name)) is not None]
+        return []
+    raw_entries = status.get("skipped_entries") if isinstance(status, dict) else None
+    if not isinstance(raw_entries, list):
+        return []
+    entries = []
+    for entry in raw_entries:
+        if not isinstance(entry, dict):
+            continue
+        origins = entry.get("origins")
         origin_keys = [key for key in origins if isinstance(key, str)
                        and re.fullmatch(r"origin-[0-9a-f]{64}", key)] if isinstance(origins, list) else []
-        return max(valid_count, len(clean_names)), clean_names, origin_keys
-    return 0, [], []
+        entries.append({"label": normalize_host_label(entry.get("label")), "origins": origin_keys})
+    return entries
 
 
 def read_analytics_manifest(path):
     """Read report metadata and receiver coverage."""
     summary = {"manifest_mtime_utc": None, "generation": None, "warehouse_cursor_phase": None,
                "origin_cursors": {},
-               "skipped_machines_count": 0, "skipped_machines": [], "skipped_origins": []}
+               "skipped_machines_count": 0, "skipped_machines": [], "skipped_entries": []}
     try:
         manifest_path = Path(path)
-        count, names, origins = read_received_status(manifest_path.with_name("received-status.json"))
-        summary.update(skipped_machines_count=count, skipped_machines=names, skipped_origins=origins)
+        entries = read_received_status(manifest_path.with_name("received-status.json"))
+        summary.update(skipped_machines_count=len(entries), skipped_entries=entries,
+                       skipped_machines=[entry["label"] for entry in entries if entry["label"] is not None])
         payload = json.loads(manifest_path.read_text())
         mtime = datetime.fromtimestamp(manifest_path.stat().st_mtime, timezone.utc)
     except (OSError, ValueError, TypeError):
@@ -1129,16 +1131,19 @@ def day_attribution(steps, anti, anti_last, machines, local_host, manifest, sour
                     today, now, threshold, *, step_coverage_cause=None, t3_sources=None):
     manifest = manifest or {}
     cursors = manifest.get("origin_cursors", {})
-    clean_skipped = {label for name in manifest.get("skipped_machines", [])
-                     if (label := normalize_host_label(name)) is not None}
-    skipped_machine_keys = set(manifest.get("skipped_origins", []))
+    skipped_entries = manifest.get("skipped_entries", [])
+    skipped_machine_keys = {origin for entry in skipped_entries for origin in entry["origins"]}
     raw_machine_hosts = {key: host for key, host, *_ in machines}
     for step in steps:
         if step.get("machine_key") is not None:
             raw_machine_hosts.setdefault(step["machine_key"], step.get("host"))
     known_labels = {value for key, host in raw_machine_hosts.items()
                     for value in (key, normalize_host_label(host))}
-    skipped_without_machine = clean_skipped - known_labels
+    skipped_without_machine = {
+        label for entry in skipped_entries
+        if raw_machine_hosts.keys().isdisjoint(entry["origins"])
+        if (label := normalize_host_label(entry["label"])) is not None and label not in known_labels
+    }
     fallback_key, raw_fallback_host = fallback_origin(machines, local_host)
     fallback_skipped = (fallback_key in skipped_machine_keys if fallback_key is not None
                         else normalize_host_label(raw_fallback_host) in skipped_without_machine)
@@ -1268,7 +1273,7 @@ def day_attribution(steps, anti, anti_last, machines, local_host, manifest, sour
 
     by_host = {}
     host_labels = host_machine_keys.keys() | gateway_counts.keys()
-    reserved_labels = host_labels | clean_skipped | skipped_machine_keys | {
+    reserved_labels = host_labels | skipped_without_machine | skipped_machine_keys | {
         host_label(row.get("callerKeyName")) for row in magpie["probes"].values() if row is not None
     }
     for host in sorted(host_labels):

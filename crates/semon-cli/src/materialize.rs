@@ -8,7 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use semon_asi::store::{OriginIdentity, WriterLock};
+use semon_asi::store::{MachineIdentity, OriginIdentity, WriterLock};
 use semon_sessions::{AnalyticsWriterConfig, Options, ReceivedAnalyticsSource, ReceivedMachines};
 
 use crate::{MaterializeArgs, drain_warehouse, interrupt};
@@ -91,7 +91,7 @@ pub(crate) fn run_received(args: MaterializeArgs, received: ReceivedArgs) -> Res
                     lock.write_received_rotation(key)
                         .map_err(|error| format!("writing received rotation: {error}"))?;
                 }
-                lock.write_received_status(&skipped.labels, &skipped.enrollments)
+                lock.write_received_status(&skipped)
                     .map_err(|error| format!("writing received-status.json: {error}"))?;
             }
             if last_skipped.as_ref() != Some(&skipped) {
@@ -100,15 +100,16 @@ pub(crate) fn run_received(args: MaterializeArgs, received: ReceivedArgs) -> Res
                 } else {
                     "idle more_work=false".to_owned()
                 };
-                let names = if skipped.labels.is_empty() {
+                let names = if skipped.is_empty() {
                     String::new()
                 } else {
-                    format!(" ({})", skipped.labels.join(", "))
+                    let labels: Vec<_> = skipped.iter().map(|(_, label)| label.as_str()).collect();
+                    format!(" ({})", labels.join(", "))
                 };
                 println!(
                     "analytics materialized: store={} status={progress} skipped={}{names}",
                     root.display(),
-                    skipped.labels.len()
+                    skipped.len()
                 );
                 last_skipped = Some(skipped);
             }
@@ -163,11 +164,7 @@ impl<'a> Target<'a> {
     }
 }
 
-#[derive(Default, PartialEq, Eq)]
-struct SkippedReceived {
-    labels: Vec<String>,
-    enrollments: BTreeSet<String>,
-}
+type SkippedReceived = Vec<(String, String)>;
 
 fn skip_received(
     source: &ReceivedAnalyticsSource,
@@ -181,8 +178,7 @@ fn skip_received(
         .flatten()
         .find(|name| !name.contains(['/', '\\']))
         .unwrap_or(&source.id);
-    skipped.labels.push(label.clone());
-    skipped.enrollments.insert(source.id.clone());
+    skipped.push((source.id.clone(), label.clone()));
     if warned.insert(format!("{}:{reason}", source.id)) {
         eprintln!(
             "semon analytics materialize: skipping received machine {} because {reason}",
@@ -205,6 +201,15 @@ fn targets_for_pass<'a>(
     let local_identity = local_origin
         .as_ref()
         .and_then(OriginIdentity::machine_identity);
+    // Separate caches on the same host have distinct analytics namespaces.
+    let mirrors_local = |identity: &MachineIdentity| {
+        local_identity
+            .as_ref()
+            .is_some_and(|local| local.matches(identity) && !local.host_conflicts(identity))
+    };
+    let local_namespace = local_origin
+        .as_ref()
+        .and_then(|origin| origin.analytics_namespace.clone());
     let mut targets = Vec::new();
     let mut skipped = SkippedReceived::default();
     if let Some(identity) = local_origin {
@@ -251,14 +256,10 @@ fn targets_for_pass<'a>(
         let local_claim = local_identity
             .as_ref()
             .is_some_and(|local| local.matches(&identity));
-        let local_mirror = !published
-            && local_claim
-            && !local_identity
-                .as_ref()
-                .is_some_and(|local| local.conflicts(&identity));
+        let local_mirror = !published && mirrors_local(&identity);
         if let Some(manifest) = &manifest {
             let check = if local_mirror {
-                manifest.check_local_mirror_identity(origin)
+                manifest.check_local_mirror_identity(local_namespace.as_deref(), origin)
             } else {
                 manifest.check_origin_identity(None, origin)
             };
@@ -277,6 +278,28 @@ fn targets_for_pass<'a>(
             continue;
         }
         if local_mirror {
+            // A namespace claimed by a remote sender still needs a refusal.
+            if let Some(other) = sources.iter().find(|other| {
+                other.id != source.id
+                    && other
+                        .origin_identity
+                        .as_ref()
+                        .and_then(OriginIdentity::machine_identity)
+                        .is_some_and(|other| {
+                            identity.shares_namespace(&other) && !mirrors_local(&other)
+                        })
+            }) {
+                skip_received(
+                    source,
+                    &format!(
+                        "enrollment {} claims the same analytics namespace",
+                        other.id
+                    ),
+                    &mut skipped,
+                    warned,
+                );
+                continue;
+            }
             if warned.insert(format!("mirror:{}", source.id)) {
                 eprintln!(
                     "semon analytics materialize: skipping received machine {} because its stable identity matches the local machine",

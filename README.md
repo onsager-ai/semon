@@ -362,9 +362,9 @@ resumes after the last origin it served when the shared budget ran out.
 labels into the analytics warehouse and its exports. The materialize summary
 reports `skipped=N` for received machines with missing, invalid, or conflicting
 identity. `analytics-store/analytics/received-status.json` records the count
-and shares only display labels for skipped machines with the digest cost
-readout, even when the analytics generation stays the same. Exclusions and
-local mirrors do not add to the count.
+and pairs each skipped enrollment's display label with its published origin
+keys for the digest cost readout, even when the analytics generation stays the
+same. Exclusions and benign local mirrors do not add to the count.
 `--no-local` selects received machines only, and `--exclude-machine ID_OR_NAME`
 can be repeated to match enrollment IDs, owner names or facts hostnames.
 An exclusion affects the current drain. Published origins stay in the store.

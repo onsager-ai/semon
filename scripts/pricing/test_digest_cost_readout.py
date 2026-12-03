@@ -68,6 +68,12 @@ def readout(rows, metadata=META, log_glob=NO_LOGS, source_data=SOURCE_FRESH,
                                analytics_manifest=manifest, stale_threshold_minutes=threshold, **kwargs)
 
 
+def received_status(entries):
+    entries = [{"label": label, "origins": origins} for label, origins in entries]
+    return {"skipped_count": len(entries), "skipped_machines": [entry["label"] for entry in entries],
+            "skipped_entries": entries}
+
+
 def quota_line(stamp, duration):
     return (f"E{stamp}.123 1 errorreport.go:282] agent executor error: account-private-hash "
             f"ResourceExhausted, HTTP 429 quota limit. Resets in {duration}\n")
@@ -701,14 +707,11 @@ class MagpieDigestTests(unittest.TestCase):
     def test_received_skips_only_clear_counts_and_freshness_for_the_owned_origin(self):
         healthy = "origin-" + "a" * 64
         refused = "origin-" + "b" * 64
-        for label, skipped_origins in (("Named remote", []), ("shared-host", []),
-                                       ("shared-host", [refused])):
-            with self.subTest(label=label, skipped_origins=skipped_origins), TemporaryDirectory() as tmp:
+        for label, origins in (("hp-code-1", []), ("workstation", [refused])):
+            with self.subTest(label=label, origins=origins), TemporaryDirectory() as tmp:
                 path = Path(tmp) / "analytics-manifest.json"
-                path.with_name("received-status.json").write_text(json.dumps({
-                    "skipped_count": 1, "skipped_machines": [label], "skipped_origins": skipped_origins,
-                }))
-                keys = [healthy, *skipped_origins]
+                path.with_name("received-status.json").write_text(json.dumps(received_status([(label, origins)])))
+                keys = [healthy, *origins]
                 machines = [(key, label, FACT_TS, FACT_TS, FACT_TS) for key in keys]
                 steps = [step(machine_key=key, host=label, native_session_id=key, step_uid="step/resp_0")
                          for key in keys]
@@ -724,7 +727,7 @@ class MagpieDigestTests(unittest.TestCase):
                 by_origin = {row.get("machine_key"): row for row in report["reconciliation"]["by_host"].values()}
                 counts = ("harness_calls", "matched_calls", "unmatched_harness_calls")
                 self.assertEqual([by_origin[healthy][key] for key in counts], [1, 1, 0])
-                if skipped_origins:
+                if origins:
                     cause = "machine was skipped in warehouse materialization"
                     self.assertEqual([by_origin[refused][key] for key in counts], [None] * 3)
                     self.assertEqual(by_origin[refused]["cause"], cause)
@@ -732,9 +735,31 @@ class MagpieDigestTests(unittest.TestCase):
                                       if row.get("machine_key") == refused], [cause] * 3)
                     self.assertEqual(by_origin[None]["harness_calls"], 0)
 
+    def test_renamed_refused_origin_has_one_machine_with_unknown_coverage(self):
+        origin = "origin-" + "a" * 64
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "manifest.json"
+            path.with_name("received-status.json").write_text(
+                json.dumps(received_status([("new-label", [origin])]))
+            )
+            report = readout([], manifest=digest.read_analytics_manifest(path), magpie=magpie_day(),
+                             machines=[(origin, "old-label", FACT_TS, FACT_TS, FACT_TS)])
+        by_host = report["reconciliation"]["by_host"]
+        self.assertEqual([(label, row["machine_key"]) for label, row in by_host.items()
+                          if row["status"] == "coverage_unknown"], [("old-label", origin)])
+        self.assertNotIn("new-label", by_host)
+        freshness = report["freshness"]
+        self.assertEqual(freshness["skipped_machines_count"], 1)
+        self.assertEqual(freshness["skipped_machines"], ["new-label"])
+        self.assertCountEqual(
+            [(row["host"], row["machine_key"], row["harness"]) for row in freshness["harnesses"]
+             if row["status"] == "coverage_unknown"],
+            [("old-label", origin, harness) for harness in ("antigravity", "claude", "codex")],
+        )
+
     def test_skipped_machine_without_dim_row_is_reported_with_or_without_gateway_calls(self):
-        label = "newly-enrolled-host"
-        manifest = {**FRESH_MANIFEST, "skipped_machines": [label], "skipped_origins": []}
+        label = "mac-mini"
+        manifest = {**FRESH_MANIFEST, "skipped_entries": [{"label": label, "origins": []}]}
         cause = "machine was skipped in warehouse materialization"
         for calls, expected_count in (([], 0), ([gateway_call(host=label)], 1)):
             with self.subTest(gateway_calls=expected_count):
@@ -753,7 +778,7 @@ class MagpieDigestTests(unittest.TestCase):
                 self.assertEqual(host["gateway_harness_calls"], expected_count)
 
     def test_free_text_host_labels_match_skipped_hosts_and_gateway(self):
-        manifest = {**FRESH_MANIFEST, "skipped_machines": ["New host"]}
+        manifest = {**FRESH_MANIFEST, "skipped_entries": [{"label": "New host", "origins": []}]}
         report = readout([], manifest=manifest, magpie=magpie_day([gateway_call(host="New host")]))
         by_host = report["reconciliation"]["by_host"]
         self.assertEqual(by_host["New host"]["gateway_harness_calls"], 1)
@@ -764,7 +789,7 @@ class MagpieDigestTests(unittest.TestCase):
         self.assertTrue(all(row["status"] == "coverage_unknown" for row in host_rows))
 
     def test_free_text_skipped_label_does_not_duplicate_machine_row(self):
-        manifest = {**FRESH_MANIFEST, "skipped_machines": ["New host"]}
+        manifest = {**FRESH_MANIFEST, "skipped_entries": [{"label": "New host", "origins": []}]}
         report = readout([], machines=[("origin-a", "New host", None, None)], manifest=manifest)
         self.assertCountEqual([row["harness"] for row in report["freshness"]["harnesses"]
                                if row["host"] == "New host"],
@@ -773,7 +798,7 @@ class MagpieDigestTests(unittest.TestCase):
 
     def test_multiline_host_labels_render_as_single_line(self):
         bad = "Bad\nHost\r\nName"
-        manifest = {**FRESH_MANIFEST, "skipped_machines": [bad]}
+        manifest = {**FRESH_MANIFEST, "skipped_entries": [{"label": bad, "origins": []}]}
         report = readout([], manifest=manifest, magpie=magpie_day([gateway_call(host=bad)]))
         self.assertIn("Bad Host Name", report["reconciliation"]["by_host"])
         self.assertNotIn(bad, json.dumps(report))
@@ -1461,8 +1486,9 @@ class MagpieDigestTests(unittest.TestCase):
             header = Path(temp) / "magpie.hdr"
             header.write_text("X-Test: unrelated-fixture-token\n")
             sidecar = Path(temp) / "received-status.json"
-            sidecar.write_text(json.dumps({"skipped_count": len(names), "skipped_machines": names, "skipped_origins": []}))
-            self.assertEqual(digest.read_received_status(sidecar), (len(names), valid, []))
+            sidecar.write_text(json.dumps(received_status((name, []) for name in names)))
+            self.assertEqual([entry["label"] for entry in digest.read_received_status(sidecar)],
+                             [None] * len(rejected) + valid)
             with (patch.object(digest, "IDLE_PROBES", ()),
                   mock_magpie(reply)):
                 usage = digest.read_magpie(TODAY, GENERATED, header_file=header)
@@ -1721,7 +1747,7 @@ class DigestCostReadoutTests(unittest.TestCase):
                 for count in (0, 1, 2):
                     with self.subTest(phase=phase, after=after, count=count):
                         names = ["hp-code-1", "t3-sg"][:count]
-                        sidecar.write_text(json.dumps({"skipped_count": count, "skipped_machines": names, "skipped_origins": []}))
+                        sidecar.write_text(json.dumps(received_status((name, []) for name in names)))
                         manifest = digest.read_analytics_manifest(path)
                         report = readout([step(usd_est=100)], manifest=manifest)
                         freshness = report["freshness"]
@@ -1757,7 +1783,7 @@ class DigestCostReadoutTests(unittest.TestCase):
         with TemporaryDirectory() as temp:
             path = Path(temp) / "manifest.json"
             sidecar = path.with_name("received-status.json")
-            sidecar.write_text(json.dumps({"skipped_count": 1, "skipped_machines": ["hp-code-1"], "skipped_origins": []}))
+            sidecar.write_text(json.dumps(received_status([("hp-code-1", [])])))
             summary = digest.read_analytics_manifest(path)
             self.assertIsNone(summary["generation"])
             self.assertEqual(summary["skipped_machines_count"], 1)
@@ -1765,9 +1791,11 @@ class DigestCostReadoutTests(unittest.TestCase):
             for raw, expected_count, expected_names in (
                 ("{", 0, []),
                 ("[]", 0, []),
-                ('{"skipped_count": true, "skipped_machines": ["hp-code-1"], "skipped_origins": []}', 1, ["hp-code-1"]),
-                ('{"skipped_count": 2, "skipped_machines": ["hp-code-1"], "skipped_origins": []}', 2, ["hp-code-1"]),
-                (json.dumps({"skipped_count": 1, "skipped_machines": [temp]}), 1, []),
+                (json.dumps({**received_status([("hp-code-1", [])]), "skipped_count": True}),
+                 1, ["hp-code-1"]),
+                (json.dumps({**received_status([("hp-code-1", [])]),
+                             "skipped_count": 2, "skipped_machines": ["unrelated"]}), 1, ["hp-code-1"]),
+                (json.dumps(received_status([(temp, [])])), 1, []),
             ):
                 with self.subTest(raw=raw):
                     sidecar.write_text(raw)
@@ -1779,9 +1807,9 @@ class DigestCostReadoutTests(unittest.TestCase):
         with TemporaryDirectory() as temp:
             path = Path(temp) / "manifest.json"
             sidecar = path.with_name("received-status.json")
-            sidecar.write_text(json.dumps({
-                "skipped_count": 2, "skipped_machines": [None, "hp-code-2"], "skipped_origins": []}))
-            self.assertEqual(digest.read_received_status(sidecar), (2, ["hp-code-2"], []))
+            sidecar.write_text(json.dumps(received_status([(None, []), ("hp-code-2", [])])))
+            self.assertEqual(digest.read_received_status(sidecar),
+                             [{"label": None, "origins": []}, {"label": "hp-code-2", "origins": []}])
             manifest = digest.read_analytics_manifest(path)
         report = readout([], manifest=manifest, magpie=magpie_day(),
                          machines=[("origin-a", "hp-code-2", FACT_TS, FACT_TS)])
@@ -1795,9 +1823,8 @@ class DigestCostReadoutTests(unittest.TestCase):
         with TemporaryDirectory() as temp:
             path = Path(temp) / "manifest.json"
             sidecar = path.with_name("received-status.json")
-            sidecar.write_text(json.dumps({
-                "skipped_count": 1, "skipped_machines": ["/bad/path"], "skipped_origins": []}))
-            self.assertEqual(digest.read_received_status(sidecar), (1, [], []))
+            sidecar.write_text(json.dumps(received_status([("/bad/path", [])])))
+            self.assertEqual(digest.read_received_status(sidecar), [{"label": None, "origins": []}])
             manifest = digest.read_analytics_manifest(path)
         report = readout([], manifest=manifest, magpie=magpie_day(),
                          machines=[("origin-a", "unknown", FACT_TS, FACT_TS)])
@@ -1814,8 +1841,7 @@ class DigestCostReadoutTests(unittest.TestCase):
         office_key = "origin-" + "a" * 64
         with TemporaryDirectory() as temp:
             path = Path(temp) / "manifest.json"
-            path.with_name("received-status.json").write_text(json.dumps({
-                "skipped_count": 1, "skipped_machines": [label], "skipped_origins": [office_key]}))
+            path.with_name("received-status.json").write_text(json.dumps(received_status([(label, [office_key])])))
             manifest = digest.read_analytics_manifest(path)
         office = (office_key, label, FACT_TS, FACT_TS)
         unknown = ("origin-u", "unknown", FACT_TS, FACT_TS)
@@ -1845,8 +1871,7 @@ class DigestCostReadoutTests(unittest.TestCase):
     def test_literal_unknown_skip_does_not_mark_an_active_origin(self):
         with TemporaryDirectory() as temp:
             path = Path(temp) / "manifest.json"
-            path.with_name("received-status.json").write_text(json.dumps({
-                "skipped_count": 1, "skipped_machines": ["unknown"], "skipped_origins": []}))
+            path.with_name("received-status.json").write_text(json.dumps(received_status([("unknown", [])])))
             manifest = digest.read_analytics_manifest(path)
         for label in ("Office: East", "unknown"):
             with self.subTest(label=label):
@@ -1868,8 +1893,7 @@ class DigestCostReadoutTests(unittest.TestCase):
         label = "Office: East"
         with TemporaryDirectory() as temp:
             path = Path(temp) / "manifest.json"
-            path.with_name("received-status.json").write_text(json.dumps({
-                "skipped_count": 1, "skipped_machines": [label], "skipped_origins": []}))
+            path.with_name("received-status.json").write_text(json.dumps(received_status([(label, [])])))
             manifest = digest.read_analytics_manifest(path)
         report = readout([], manifest=manifest, magpie=magpie_day(),
                          t3_sources=[(label, FACT_TS, FACT_TS)])
@@ -1886,7 +1910,7 @@ class DigestCostReadoutTests(unittest.TestCase):
         with TemporaryDirectory() as temp:
             path = Path(temp) / "manifest.json"
             path.with_name("received-status.json").write_text(
-                json.dumps({"skipped_count": len(names), "skipped_machines": names, "skipped_origins": []}))
+                json.dumps(received_status((name, []) for name in names)))
             manifest = digest.read_analytics_manifest(path)
         report = readout([], manifest=manifest)
         freshness = report["freshness"]
@@ -1901,8 +1925,9 @@ class DigestCostReadoutTests(unittest.TestCase):
         with TemporaryDirectory() as temp:
             path = Path(temp) / "manifest.json"
             sidecar = path.with_name("received-status.json")
-            sidecar.write_text(json.dumps({"skipped_count": 2, "skipped_machines": names, "skipped_origins": []}))
-            self.assertEqual(digest.read_received_status(sidecar), (2, names, []))
+            sidecar.write_text(json.dumps(received_status((name, []) for name in names)))
+            self.assertEqual(digest.read_received_status(sidecar),
+                             [{"label": name, "origins": []} for name in names])
             manifest = digest.read_analytics_manifest(path)
         freshness = readout([], manifest=manifest)["freshness"]
         self.assertEqual(freshness["skipped_machines_count"], 2)
@@ -2351,7 +2376,7 @@ class DigestCostReadoutTests(unittest.TestCase):
             corrupt = digest.read_analytics_manifest(corrupt_path)
         expected = {"manifest_mtime_utc": None, "generation": None, "warehouse_cursor_phase": None,
                     "origin_cursors": {},
-                    "skipped_machines_count": 0, "skipped_machines": [], "skipped_origins": []}
+                    "skipped_machines_count": 0, "skipped_machines": [], "skipped_entries": []}
         self.assertEqual(missing, expected)
         self.assertEqual(corrupt, expected)
 
