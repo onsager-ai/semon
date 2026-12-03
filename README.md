@@ -363,8 +363,11 @@ to the count.
 can be repeated to match enrollment IDs, owner names or facts hostnames.
 An exclusion affects the current drain. Published origins stay in the store.
 Use a separate cache when switching between local and mirrored copies of a host
-already represented in the store. Keep passing `--machines` when writing to a
-shared store. Analytics export and reset support single-origin local stores.
+already represented in the store. Once `--machines` has published the local
+origin, local-only materialization, including T3 telemetry and managed
+Antigravity, can use the same cache. Use `--machines` without `--no-local` to
+admit the local origin into a received-only store. Analytics export and reset
+support single-origin local stores.
 
 Each origin keeps its durable `dim_machine.machine_key`. The label uses the
 local hostname or the received machine's owner name, hostname or ID, in that

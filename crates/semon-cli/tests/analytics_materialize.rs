@@ -267,6 +267,75 @@ fn multi_machine_materialize_preserves_read_only_receiver_and_local_totals() {
 }
 
 #[test]
+fn local_materializers_preserve_origins_in_a_shared_store() {
+    let home = receiver_fixture();
+    let store = home.root.join("state/analytics-store");
+    let manifest_path = store.join("analytics/manifest.json");
+    rusqlite::Connection::open(home.root.join("t3.sqlite3"))
+        .unwrap()
+        .execute_batch(include_str!(
+            "../../../tests/fixtures/compatibility/t3-telemetry.sql"
+        ))
+        .unwrap();
+    fs::create_dir(home.root.join("conversations")).unwrap();
+    rusqlite::Connection::open(home.root.join("conversations/fixture-cascade+.db"))
+        .unwrap()
+        .execute_batch(include_str!(
+            "../../../tests/fixtures/compatibility/antigravity-acp-1.5.18/conversations/fixture-cascade+.db.sql"
+        ))
+        .unwrap();
+    let modes: [(&[&str], &str); 3] = [
+        (&["--t3-db", "t3.sqlite3"], "T3 telemetry materialized"),
+        (
+            &[
+                "--antigravity-conversations",
+                "conversations",
+                "--t3-db",
+                "t3.sqlite3",
+                "--t3-provider-instance",
+                "antigravity",
+            ],
+            "managed Antigravity materialized",
+        ),
+        (&[], "analytics materialized"),
+    ];
+
+    assert_success(materialize_with(
+        &home,
+        &[
+            "--machines",
+            "received",
+            "--no-local",
+            "--exclude-machine",
+            LOCAL_MIRROR,
+        ],
+    ));
+    let received_manifest = fs::read(&manifest_path).unwrap();
+    for (args, _) in modes {
+        let output = materialize_with(&home, args);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success());
+        assert!(stderr.contains("unsupported or inconsistent"), "{stderr}");
+        assert_eq!(fs::read(&manifest_path).unwrap(), received_manifest);
+        assert!(!home.root.join("state/analytics-namespace").exists());
+    }
+
+    assert_success(materialize_with(&home, &["--machines", "received"]));
+    let shared = semon_asi::read_manifest(&store).unwrap().unwrap();
+    let machines = live_rows(&store).remove("dim_machine").unwrap();
+    assert_eq!(shared.origin_incarnations.len(), 3);
+    assert_eq!(machines.len(), 3);
+    for (args, message) in modes {
+        let stdout = assert_success(materialize_with(&home, args));
+        assert!(stdout.contains(message), "{stdout}");
+        let manifest = semon_asi::read_manifest(&store).unwrap().unwrap();
+        assert_eq!(manifest.origin_incarnations, shared.origin_incarnations);
+        assert_eq!(manifest.origin_identities, shared.origin_identities);
+        assert_eq!(live_rows(&store)["dim_machine"], machines);
+    }
+}
+
+#[test]
 fn received_only_skips_exclusions_without_opening_local_index() {
     let home = receiver_fixture();
     home.write("state/index.sqlite3", b"local index must not be opened");
@@ -1751,12 +1820,26 @@ fn materialize_requires_the_existing_stores_namespace() {
     let state = home.root.join("state");
     let manifest = state.join("analytics-store/analytics/manifest.json");
     let before = fs::read(&manifest).unwrap();
-    fs::remove_file(state.join("analytics-namespace")).unwrap();
+    let identity_path = state.join("analytics-namespace");
+    let mut identity: serde_json::Value =
+        serde_json::from_slice(&fs::read(&identity_path).unwrap()).unwrap();
+    fs::remove_file(&identity_path).unwrap();
     let output = materialize(&home);
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("unsupported or inconsistent"));
+    assert_eq!(fs::read(&manifest).unwrap(), before);
+    assert!(!identity_path.exists());
+
+    identity["namespace"] = format!("origin-{}", "f".repeat(64)).into();
+    let foreign_identity = serde_json::to_vec(&identity).unwrap();
+    fs::write(&identity_path, &foreign_identity).unwrap();
+    let output = materialize(&home);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains(
+        "Local analytics do not match the requested enrollment; existing data was preserved."
+    ));
     assert_eq!(fs::read(manifest).unwrap(), before);
-    assert!(!state.join("analytics-namespace").exists());
+    assert_eq!(fs::read(identity_path).unwrap(), foreign_identity);
 }
 
 #[test]
