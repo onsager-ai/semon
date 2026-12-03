@@ -6,6 +6,7 @@ from calendar import monthrange
 from collections import defaultdict
 from datetime import date, datetime, timedelta, timezone
 from glob import iglob
+import hashlib
 from http.client import HTTPException
 from itertools import chain
 import json
@@ -47,7 +48,7 @@ RATE_SOURCES = {
 }
 MILLION = 1_000_000
 DEFAULT_PLAN_USD = 250.0
-STEP_PAGE_SIZE = 2000
+STEP_PAGE_SIZE = 500
 
 # Keep the report and the month-to-date denominator on the same token definition.
 ANTI_TURNS = r"""
@@ -269,6 +270,10 @@ class WarehouseSnapshotChanged(Exception):
     pass
 
 
+class WarehouseStepsTruncated(Exception):
+    pass
+
+
 class NoMagpieRedirects(HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
@@ -299,8 +304,25 @@ def today_steps(semon, day_key, *, snapshot=None, cache=None):
                "cache_unknown", "is_priced", "context_threshold", "input_tokens", "output_tokens",
                "cache_read_tokens", "cache_write_5m_tokens", "cache_write_1h_tokens", "usd_est")
     after = ""
+    page_limit = STEP_PAGE_SIZE
     while True:
-        page = query(semon, TODAY_STEPS_SQL, (day_key, after), cache=cache)
+        try:
+            prefix, suffix = TODAY_STEPS_SQL.rsplit("LIMIT ", 1)
+            page_sql = prefix + f"LIMIT {page_limit}" + ("\n" if suffix.endswith("\n") else "")
+            page = query(semon, page_sql,
+                         (day_key, after), cache=cache)
+        except ValueError as error:
+            if "truncated" not in str(error).lower():
+                raise
+            if page_limit == 1:
+                raise WarehouseStepsTruncated from error
+            page_limit = max(1, page_limit // 2)
+            continue
+        if page.get("truncated"):
+            if page_limit == 1:
+                raise WarehouseStepsTruncated
+            page_limit = max(1, page_limit // 2)
+            continue
         page_snapshot = page.get("snapshot")
         if page_snapshot is None or (snapshot is not None and snapshot != page_snapshot):
             raise WarehouseSnapshotChanged
@@ -313,7 +335,7 @@ def today_steps(semon, day_key, *, snapshot=None, cache=None):
             row["total_tokens"] = sum(row[key] for key in (
                 "input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens"))
             yield "step", row
-        if len(rows) < STEP_PAGE_SIZE:
+        if len(rows) < page_limit:
             return
         after = rows[-1][0]
 
@@ -326,6 +348,8 @@ def report_rows(semon, params, day_key, *, cache=None):
             continue
         try:
             steps = list(today_steps(semon, day_key, snapshot=snapshot, cache=cache))
+        except WarehouseStepsTruncated:
+            return aggregate, None, "warehouse step query exceeded response limit"
         except WarehouseSnapshotChanged:
             continue
         return aggregate, steps, None
@@ -535,6 +559,8 @@ def magpie_page(url, header, **params):
         if not isinstance(record, dict) or not parse_utc(record.get("t")):
             raise ValueError
         row = {key: record[key] for key in fields if isinstance(record.get(key), str)}
+        row["_raw_digest"] = hashlib.sha256(json.dumps(
+            record, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")).hexdigest()
         rows.append(row)
     return {"rows": rows, "total": payload.get("total")}
 
@@ -602,8 +628,7 @@ def read_magpie(today, now, url=MAGPIE_URL, header_file=None, *, disabled=False)
                     # Without a response ID, only an identical raw row is a
                     # safe duplicate. Keep fields such as access and agent in
                     # the key so distinct calls cannot disappear across pages.
-                    identity = ("row", json.dumps(row, sort_keys=True, separators=(",", ":"),
-                                                  ensure_ascii=True))
+                    identity = ("row", row["_raw_digest"])
                 else:
                     # Keep full timestamp precision and the request identity.
                     # Python datetimes alone would collapse same-microsecond calls.
@@ -611,7 +636,8 @@ def read_magpie(today, now, url=MAGPIE_URL, header_file=None, *, disabled=False)
                         "t", "callerKeyName", "provider", "response_id", "native_session", "session")))
                 if identity not in seen_calls:
                     seen_calls.add(identity)
-                    data["rows"].append(sanitize_labels(row))
+                    data["rows"].append(sanitize_labels({key: value for key, value in row.items()
+                                                          if key != "_raw_digest"}))
             offset += len(rows)
             if not rows or (type(page["total"]) is int and offset >= page["total"]):
                 break
@@ -628,7 +654,8 @@ def read_magpie(today, now, url=MAGPIE_URL, header_file=None, *, disabled=False)
                 continue
             try:
                 rows = magpie_page(url, (name, value), provider=provider, limit=1)["rows"]
-                data["probes"][provider] = sanitize_labels(rows[0]) if rows else None
+                data["probes"][provider] = (sanitize_labels({key: value for key, value in rows[0].items()
+                                                               if key != "_raw_digest"}) if rows else None)
             except (OSError, ValueError, HTTPException):
                 # An unavailable probe affects only that route's last call.
                 continue
@@ -1552,9 +1579,9 @@ def cost_readout(groups, meta_row, today, *, snapshot, generated=None,
         )
     if magpie is None:
         magpie = {"rows": [], "probes": {}, "truncated": False, "cause": "Magpie lookup unavailable"}
-    priced_steps = today_steps
+    priced_steps = (today_steps if route_steps is None
+                    and step_coverage_cause != "warehouse step query exceeded response limit" else [])
     if route_steps is not None:
-        priced_steps = []
         for kind, payload in route_steps:
             row = dict(payload, kind=kind)
             apply_price(row)

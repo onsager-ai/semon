@@ -132,6 +132,32 @@ class MagpieDigestTests(unittest.TestCase):
         self.assertEqual([row["step_uid"] for _, row in rows], ["uid/resp_1", "uid/resp_2", "uid/resp_3"])
         self.assertEqual(sum(row["total_tokens"] for _, row in rows), 495)
 
+    def test_truncated_step_page_halves_limit_and_retries_same_cursor(self):
+        pages = [{"truncated": True}, {"snapshot": "1", "rows": [sql_step("uid/a")]}]
+        with (patch.object(digest, "STEP_PAGE_SIZE", 8), patch.object(digest, "query", side_effect=pages) as query):
+            rows = list(digest.today_steps("semon", 20261202))
+        self.assertEqual([row["step_uid"] for _, row in rows], ["uid/a"])
+        self.assertEqual([call.args[2] for call in query.call_args_list], [(20261202, ""), (20261202, "")])
+        self.assertTrue(query.call_args_list[0].args[1].rstrip().endswith("LIMIT 8"))
+        self.assertTrue(query.call_args_list[1].args[1].rstrip().endswith("LIMIT 4"))
+
+    def test_unrecoverable_step_truncation_preserves_aggregate_totals(self):
+        aggregate = aggregate_response("1", [record("step", date_key=20261202, repo_key=SEMON_REPO,
+            harness_key="codex", model_key="gpt-6.2-sol", cache_unknown=False, context_threshold=0,
+            input_tokens=100, output_tokens=20, cache_read_tokens=30, cache_write_tokens=10,
+            total_tokens=160, usd_est=0.25)])
+        with (patch.object(digest, "STEP_PAGE_SIZE", 1),
+              patch.object(digest, "query", side_effect=[aggregate, {"truncated": True}])):
+            response, steps, cause = digest.report_rows("semon", (), 20261202)
+        self.assertIsNone(steps)
+        self.assertEqual(cause, "warehouse step query exceeded response limit")
+        report = readout(response["rows"][:1], magpie=magpie_day([gateway_call()]),
+                         step_coverage_cause=cause, route_steps=steps)
+        self.assertEqual(report["by_harness_model"][0]["total_tokens"], 160)
+        self.assertEqual(report["reconciliation"]["status"], "coverage_unknown")
+        self.assertEqual(report["by_route"], [])
+        self.assertEqual(report["reconciliation"]["cause"], cause)
+
     def test_step_pagination_retries_from_the_start_after_a_publish(self):
         pages = [
             {"snapshot": "1", "rows": []},
@@ -674,6 +700,20 @@ class MagpieDigestTests(unittest.TestCase):
         self.assertTrue(truncated["truncated"])
         self.assertEqual(truncated["cause"], "Magpie daily usage rows were truncated")
         self.assertEqual(truncated["probes"], {})
+
+    def test_idless_magpie_rows_differing_only_in_discarded_field_are_retained(self):
+        first = {**gateway_call(), "model": "gpt-a"}
+        second = {**gateway_call(), "model": "gpt-b"}
+        replies = [{"total": 2, "rows": [first]}, {"total": 2, "rows": [second]},
+                   {"rows": []}, {"rows": []}, {"rows": []}]
+        with (TemporaryDirectory() as temp,
+              patch.object(Path, "read_text", return_value="X-Test: fake"),
+              patch.object(digest.MAGPIE_OPENER, "open", side_effect=[
+                  io.BytesIO(json.dumps(reply).encode()) for reply in replies])):
+            usage = digest.read_magpie(TODAY, GENERATED, header_file=Path(temp) / "header")
+        self.assertFalse(usage["truncated"])
+        self.assertEqual(len(usage["rows"]), 2)
+        self.assertTrue(all("_raw_digest" not in row and "model" not in row for row in usage["rows"]))
 
     def test_magpie_caller_credentials_are_redacted_before_and_after_normalization(self):
         credential = "fixture-token"
