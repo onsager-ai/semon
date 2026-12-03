@@ -210,6 +210,7 @@ fn multi_machine_materialize_preserves_read_only_receiver_and_local_totals() {
     let status = received_status(&store);
     assert_eq!(status["skipped_count"], 0);
     assert_eq!(status["skipped_machines"], serde_json::json!([]));
+    assert_eq!(status["skipped_origins"], serde_json::json!([]));
     let rows = live_rows(&store);
     let remote_owner = semon_sessions::read_analytics_namespace(
         &store.join("received-indexes").join(OWNER_MACHINE),
@@ -433,11 +434,22 @@ fn distinct_received_machines_can_share_a_hostname() {
     write_registry(&home, None);
     edit_facts(&home, OWNER_MACHINE, |facts| {
         facts["hostname"] = "remote-host".into();
+        facts["host_id"] = serde_json::Value::Null;
+    });
+    let stdout = assert_success(materialize_with(&home, &["--machines", "received"]));
+    assert!(stdout.contains("skipped=1 (remote-host)"), "{stdout}");
+    let status = received_status(&store);
+    assert_eq!(status["skipped_origins"], serde_json::json!([]));
+    assert_eq!(live_session_rows(&store).len(), 3);
+
+    edit_facts(&home, OWNER_MACHINE, |facts| {
+        facts["host_id"] = format!("host-id:{}", "a".repeat(64)).into();
     });
     let stdout = assert_success(materialize_with(&home, &["--machines", "received"]));
     assert!(stdout.contains("skipped=0"), "{stdout}");
     let manifest = semon_asi::read_manifest(&store).unwrap().unwrap();
     let machines = live_rows(&store).remove("dim_machine").unwrap();
+    let mut keys = BTreeMap::new();
     for (id, hex) in [(OWNER_MACHINE, "a"), (HOST_MACHINE, "b")] {
         let (namespace, identity) = manifest
             .origin_identities
@@ -453,8 +465,24 @@ fn distinct_received_machines_can_share_a_hostname() {
                 .iter()
                 .any(|row| &row[0] == namespace && row[1] == "remote-host")
         );
+        keys.insert(id, namespace);
     }
     assert_eq!(live_session_rows(&store).len(), 4);
+
+    edit_facts(&home, OWNER_MACHINE, |facts| {
+        facts["host_id"] = serde_json::Value::Null;
+    });
+    let stdout = assert_success(materialize_with(&home, &["--machines", "received"]));
+    assert!(stdout.contains("skipped=1"), "{stdout}");
+    let status = received_status(&store);
+    assert_eq!(
+        status["skipped_machines"],
+        serde_json::json!(["remote-host"])
+    );
+    assert_eq!(
+        status["skipped_origins"],
+        serde_json::json!([keys[OWNER_MACHINE]])
+    );
 }
 
 #[test]
@@ -618,11 +646,13 @@ fn a_published_enrollment_cannot_change_host_identity() {
     before.remove(&status);
     let manifest = semon_asi::read_manifest(&store).unwrap().unwrap();
     let original_host = format!("host-id:{}", "a".repeat(64));
-    assert!(manifest.origin_identities.values().any(|identity| {
-        identity.enrollment_id.as_deref() == Some(OWNER_MACHINE)
-            && identity.host_id.as_deref() == Some(original_host.as_str())
-            && identity.analytics_namespace.is_none()
-    }));
+    let (key, identity) = manifest
+        .origin_identities
+        .iter()
+        .find(|(_, identity)| identity.enrollment_id.as_deref() == Some(OWNER_MACHINE))
+        .unwrap();
+    assert_eq!(identity.host_id.as_deref(), Some(original_host.as_str()));
+    assert!(identity.analytics_namespace.is_none());
     edit_facts(&home, OWNER_MACHINE, |facts| {
         facts["host_id"] = format!("host-id:{}", "d".repeat(64)).into();
     });
@@ -634,7 +664,9 @@ fn a_published_enrollment_cannot_change_host_identity() {
     );
     let stdout = assert_success(result);
     assert!(stdout.contains("skipped=1 (Named remote)"), "{stdout}");
-    assert_eq!(received_status(&store)["skipped_count"], 1);
+    let received = received_status(&store);
+    assert_eq!(received["skipped_count"], 1);
+    assert_eq!(received["skipped_origins"], serde_json::json!([key]));
     // The manifest, live map, and every published table file are byte-for-byte unchanged.
     let mut after = receiver_snapshot(&store.join("analytics"));
     after.remove(&status);
@@ -663,6 +695,7 @@ fn duplicate_received_identity_is_refused_without_hostnames() {
     assert!(stdout.contains("skipped=2"), "{stdout}");
     let status = received_status(&store);
     assert_eq!(status["skipped_count"], 2);
+    assert_eq!(status["skipped_origins"], serde_json::json!([]));
     assert_eq!(
         status["skipped_machines"],
         serde_json::json!(["Named remote", HOST_MACHINE])
@@ -696,15 +729,19 @@ fn a_reenrolled_machine_cannot_publish_a_second_origin() {
     let before = semon_asi::read_manifest(&store).unwrap().unwrap();
     let prior_live = semon_asi::read_live_map(&store, &before).unwrap();
     let registry = home.root.join("received/enrollment/registry.json");
-    let updated = fs::read_to_string(&registry)
+    let mut updated: serde_json::Value =
+        serde_json::from_slice(&fs::read(&registry).unwrap()).unwrap();
+    updated["machines"]
+        .as_array_mut()
         .unwrap()
-        .replace(OWNER_MACHINE, NEW_ENROLLMENT);
-    fs::write(registry, updated).unwrap();
-    fs::rename(
-        home.root.join("received/machines").join(OWNER_MACHINE),
-        home.root.join("received/machines").join(NEW_ENROLLMENT),
-    )
-    .unwrap();
+        .push(serde_json::json!({
+            "id": NEW_ENROLLMENT, "directory": NEW_ENROLLMENT, "owner_name": "Named remote",
+        }));
+    fs::write(registry, serde_json::to_vec(&updated).unwrap()).unwrap();
+    home.write(
+        &format!("received/machines/{NEW_ENROLLMENT}/facts.json"),
+        &fs::read(facts_path(&home, OWNER_MACHINE)).unwrap(),
+    );
     let result = materialize_with(&home, &["--machines", "received"]);
     let stderr = String::from_utf8_lossy(&result.stderr);
     assert!(
@@ -716,6 +753,7 @@ fn a_reenrolled_machine_cannot_publish_a_second_origin() {
     assert!(stdout.contains("skipped=1 (Named remote)"), "{stdout}");
     let status = received_status(&store);
     assert_eq!(status["skipped_count"], 1);
+    assert_eq!(status["skipped_origins"], serde_json::json!([]));
     assert_eq!(
         status["skipped_machines"],
         serde_json::json!(["Named remote"])
@@ -740,6 +778,75 @@ fn a_reenrolled_machine_cannot_publish_a_second_origin() {
         assert_eq!(live[&uid], generation);
     }
     assert!(!store.join("received-indexes").join(NEW_ENROLLMENT).exists());
+}
+
+#[test]
+fn refused_mirror_cannot_block_a_published_sender() {
+    let home = receiver_fixture();
+    let store = home.root.join("state/analytics-store");
+    let args = ["--machines", "received"];
+    assert_success(materialize_with(&home, &args));
+    let published = semon_sessions::read_analytics_namespace(
+        &store.join("received-indexes").join(OWNER_MACHINE),
+    )
+    .unwrap()
+    .unwrap();
+    edit_facts(&home, OWNER_MACHINE, |facts| {
+        facts["analytics_namespace"] = published.clone().into();
+    });
+    edit_facts(&home, LOCAL_MIRROR, |facts| {
+        facts["analytics_namespace"] = published.clone().into();
+    });
+
+    let result = materialize_with(&home, &args);
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(
+        stderr.contains(&format!("skipping received machine {LOCAL_MIRROR}")),
+        "{stderr}"
+    );
+    assert!(
+        !stderr.contains(&format!("skipping received machine {OWNER_MACHINE}")),
+        "{stderr}"
+    );
+    assert_success(result);
+    let status = received_status(&store);
+    assert_eq!(
+        status["skipped_machines"],
+        serde_json::json!(["Renamed local mirror"])
+    );
+    assert_eq!(status["skipped_origins"], serde_json::json!([]));
+    let manifest = semon_asi::read_manifest(&store).unwrap().unwrap();
+    assert_eq!(
+        manifest.origin_identities[&published]
+            .analytics_namespace
+            .as_deref(),
+        Some(published.as_str())
+    );
+    assert!(!store.join("received-indexes").join(LOCAL_MIRROR).exists());
+}
+
+#[test]
+fn split_local_identity_cannot_block_an_unpublished_sender() {
+    let home = receiver_fixture();
+    let store = home.root.join("state/analytics-store");
+    assert_success(materialize(&home));
+    let remote_namespace = format!("origin-{}", "a".repeat(64));
+    for id in [OWNER_MACHINE, LOCAL_MIRROR] {
+        edit_facts(&home, id, |facts| {
+            facts["analytics_namespace"] = remote_namespace.clone().into();
+        });
+    }
+    let stdout = assert_success(materialize_with(&home, &["--machines", "received"]));
+    assert!(
+        stdout.contains("skipped=1 (Renamed local mirror)"),
+        "{stdout}"
+    );
+    assert_eq!(
+        received_status(&store)["skipped_origins"],
+        serde_json::json!([])
+    );
+    assert_eq!(live_session_rows(&store).len(), 4);
+    assert!(!store.join("received-indexes").join(LOCAL_MIRROR).exists());
 }
 
 #[test]
