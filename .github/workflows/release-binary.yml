@@ -21,7 +21,9 @@ on:
       - Cargo.lock
       - tests/ui/manage-dashboard.mjs
       - tests/ui/lib.mjs
+      - tests/ui/fixture.mjs
       - tests/ui/launch-options.mjs
+      - tests/ui/fontconfig.conf
       - tests/ui/fixtures/manage-snapshot.json
       - tests/ui/package.json
       - tests/ui/package-lock.json

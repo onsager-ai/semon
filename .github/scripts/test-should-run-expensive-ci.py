@@ -202,6 +202,16 @@ class ClassifierTests(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertTrue(CLASSIFIER.is_manage_path(path))
 
+    def test_manage_pr_runs_for_fixture_and_font_config_changes(self):
+        (self.repo / "tests/ui").mkdir(parents=True)
+        base = self.base
+        for path in ("tests/ui/fixture.mjs", "tests/ui/fontconfig.conf"):
+            with self.subTest(path=path):
+                (self.repo / path).write_text("manage input\n")
+                head = self.commit(f"change {path}")
+                self.assertTrue(self.classify(base=base)[2])
+                base = head
+
     def test_manage_ignores_unrelated_inputs(self):
         for path in (
             b"scripts/pricing/digest_cost_readout.py",
