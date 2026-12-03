@@ -1,4 +1,4 @@
-from contextlib import closing, redirect_stdout
+from contextlib import closing, redirect_stderr, redirect_stdout
 from datetime import date, datetime, timedelta, timezone
 from email.message import Message
 import io
@@ -272,6 +272,41 @@ class MagpieDigestTests(unittest.TestCase):
         lane = report["by_lane"][0]
         self.assertEqual(sum(row["tokens"] for row in routes.values()), lane["total_tokens"])
         self.assertEqual(sum(row["usd_est"] for row in routes.values()), lane["usd_est"])
+
+    def test_cli_reads_magpie_after_validating_warehouse_snapshot(self):
+        events = []
+
+        def query(_semon, sql, _params, *, cache=None):
+            if sql == digest.SQL:
+                events.append("aggregate")
+                return aggregate_response("1", [step(usd_est=0.25)])
+            events.append("steps")
+            return {"snapshot": "1", "rows": [sql_step("uid/resp_1", cache_write_1h_tokens=0)]}
+
+        def read_magpie(*args, **kwargs):
+            calls = [gateway_call(native_session="private-session", response_id="resp_1")] if "steps" in events else []
+            events.append("magpie")
+            return magpie_day(calls)
+
+        argv = ["digest", "--date", str(TODAY), "--no-agy-poll",
+                "--no-analytics-manifest", "--ag-log-glob", NO_LOGS]
+        output = io.StringIO()
+        with (patch("sys.argv", argv), patch.object(digest, "query", side_effect=query),
+              patch.object(digest, "read_magpie", side_effect=read_magpie), redirect_stdout(output)):
+            digest.main()
+        self.assertEqual(events, ["aggregate", "steps", "magpie"])
+        report = json.loads(output.getvalue())
+        self.assertEqual(report["reconciliation"]["status"], "available")
+        self.assertEqual([(row["route"], row["usd_est"]) for row in report["by_route"]],
+                         [("magpie:codex", 0.25)])
+
+        with (patch("sys.argv", argv),
+              patch.object(digest, "query", side_effect=ValueError("warehouse unavailable")),
+              patch.object(digest, "read_magpie") as magpie, redirect_stderr(io.StringIO()),
+              self.assertRaises(SystemExit) as failure):
+            digest.main()
+        self.assertEqual(failure.exception.code, 1)
+        magpie.assert_not_called()
 
     def test_cli_retries_metadata_with_aggregate_after_publish(self):
         responses = [aggregate_response("1", metadata=[None, None, 0, None, None]),

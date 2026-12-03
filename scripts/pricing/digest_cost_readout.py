@@ -1842,11 +1842,6 @@ def main():
     window_end = midnight(today + timedelta(days=1))
     month_start = today.replace(day=1)
     try:
-        magpie = read_magpie(today, datetime.now(timezone.utc), args.magpie_url,
-                             args.magpie_header_file, disabled=args.no_magpie)
-        manifest_path = (args.analytics_manifest if args.analytics_manifest is not None
-                         else analytics_manifest_path(args.cache))
-        manifest = None if args.no_analytics_manifest else read_analytics_manifest(manifest_path)
         window_end_utc = utc_string(window_end)
         params = (
             date_key(today), window_end_utc,
@@ -1872,6 +1867,12 @@ def main():
                 groups.append((kind, payload))
         if meta_row is None:
             raise ValueError("warehouse metadata is missing")
+        # Gateway calls precede warehouse ingestion, so read Magpie after the warehouse snapshot.
+        magpie = read_magpie(today, datetime.now(timezone.utc), args.magpie_url,
+                             args.magpie_header_file, disabled=args.no_magpie)
+        manifest_path = (args.analytics_manifest if args.analytics_manifest is not None
+                         else analytics_manifest_path(args.cache))
+        manifest = None if args.no_analytics_manifest else read_analytics_manifest(manifest_path)
         usage = agy_usage(args.agy_usage_cache, args.agy_usage_ttl_seconds,
                           poll=not args.no_agy_poll, agy_bin=args.agy_bin,
                           thermal_gate_bin=args.thermal_gate_bin, no_thermal_gate=args.no_thermal_gate)
