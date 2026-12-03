@@ -123,8 +123,30 @@ fn chunk(
     budget: InputBudget,
 ) -> PublishProgress {
     let generation = store.manifest().generation;
-    let progress = publish_cycle(store, input, NAMESPACE, Versions::default(), budget).unwrap();
+    let progress = publish_chunk(store, input, budget);
     assert_eq!(progress.generation, generation + 1);
+    progress
+}
+
+fn idle_chunk(store: &mut Store<TestClock>, input: &mut ObservedInput, budget: InputBudget) {
+    let generation = store.manifest().generation;
+    let progress = publish_chunk(store, input, budget);
+    assert_eq!(
+        progress,
+        PublishProgress {
+            generation,
+            complete: true,
+        }
+    );
+    assert!(input.last.as_ref().unwrap().changes.is_empty());
+}
+
+fn publish_chunk(
+    store: &mut Store<TestClock>,
+    input: &mut ObservedInput,
+    budget: InputBudget,
+) -> PublishProgress {
+    let progress = publish_cycle(store, input, NAMESPACE, Versions::default(), budget).unwrap();
     assert_eq!(
         store.manifest().checkpoints[NAMESPACE],
         input.last.as_ref().unwrap().checkpoint
@@ -373,7 +395,7 @@ fn bounded_inventory_restart_resumes_manifest_and_defers_absence_until_final() {
             expected.manifest().checkpoints
         );
         time.0.store(900, Ordering::SeqCst);
-        assert!(chunk(&mut store, &mut input, selected).complete);
+        idle_chunk(&mut store, &mut input, selected);
         new_incarnation(&mut native);
         drain(&mut store, &mut input, selected);
         assert_eq!(
@@ -744,8 +766,7 @@ fn bounded_incremental_pages_preserve_sequence_order_and_idempotence() {
         assert_eq!(progress.complete, page == 2);
         assert_eq!(live_rows(&store), expected);
     }
-    assert!(chunk(&mut store, &mut input, budget(1, 1)).complete);
-    assert!(input.last.as_ref().unwrap().changes.is_empty());
+    idle_chunk(&mut store, &mut input, budget(1, 1));
     fs::remove_dir_all(root).unwrap();
 }
 

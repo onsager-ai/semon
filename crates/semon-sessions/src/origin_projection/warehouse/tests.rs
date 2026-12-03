@@ -69,6 +69,17 @@ impl Fixture {
     }
 
     fn seed_codex(&self, id: &str, parent: Option<&str>, cache_write: u64) {
+        self.seed_codex_with_context(id, parent, cache_write, "/work/synthetic", None);
+    }
+
+    fn seed_codex_with_context(
+        &self,
+        id: &str,
+        parent: Option<&str>,
+        cache_write: u64,
+        cwd: &str,
+        branch: Option<&str>,
+    ) {
         let path = self
             .options
             .codex_home
@@ -76,7 +87,8 @@ impl Fixture {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         let records = [
             json!({"type":"session_meta", "timestamp":"2026-11-24T00:00:00Z", "payload":{
-                "id":id, "cwd":"/work/synthetic", "originator":"codex_exec",
+                "id":id, "cwd":cwd, "originator":"codex_exec",
+                "git":branch.map(|branch| json!({"branch":branch})),
                 "thread_source":if parent.is_some() { "subagent" } else { "user" },
                 "parent_thread_id":parent, "agent_path":parent.map(|_| "root/worker")
             }}),
@@ -125,6 +137,687 @@ fn append(path: &Path, id: &str, index: u32) {
     .unwrap();
 }
 
+const MOVED_CODEX_ID: &str = "01a238f0-3f07-7432-af4e-5b049352275f";
+const MOVED_CODEX_UID: &str = "fixture/codex/01a238f0-3f07-7432-af4e-5b049352275f";
+
+fn codex_move_paths(fixture: &Fixture) -> (PathBuf, PathBuf) {
+    fixture.seed_codex(MOVED_CODEX_ID, None, 0);
+    let filename = format!("rollout-{MOVED_CODEX_ID}.jsonl");
+    let live = fixture.options.codex_home.join("sessions").join(&filename);
+    let archive = fixture.options.codex_home.join("archived_sessions");
+    fs::create_dir(&archive).unwrap();
+    (live, archive.join(filename))
+}
+
+fn index_codex_move_duplicates(fixture: &Fixture, live: &Path, archive: &Path) -> (i64, i64) {
+    // Index the archive first to reproduce the lower source ID observed after
+    // rebuild. Two present paths must be admitted as separate sources.
+    fs::rename(live, archive).unwrap();
+    fixture.admit();
+    fs::hard_link(archive, live).unwrap();
+    fixture.admit();
+    let (archive_source, live_source) = fixture
+        .open()
+        .connection
+        .query_row(
+            "SELECT archived.source,live.source
+             FROM warehouse_current archived CROSS JOIN warehouse_current live
+             JOIN files a ON a.path=archived.path JOIN files l ON l.path=live.path
+             JOIN dim_session ad ON ad.source=archived.source
+             JOIN dim_session ld ON ld.source=live.source
+             WHERE archived.path=?1 AND live.path=?2 AND a.dev=l.dev AND a.ino=l.ino
+               AND ad.last_ts IS ld.last_ts",
+            params![archive.to_str(), live.to_str()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert!(archive_source < live_source);
+    let tied = fixture.open().inventory(None, i64::MAX, 2).unwrap();
+    assert_eq!(tied.len(), 1);
+    assert_eq!(tied[0].source, live_source);
+    (archive_source, live_source)
+}
+
+fn legacy_codex_move(fixture: &Fixture) -> (PathBuf, i64, i64) {
+    let (live, archive) = codex_move_paths(fixture);
+    let (archive_source, live_source) = index_codex_move_duplicates(fixture, &live, &archive);
+    fs::remove_file(live).unwrap();
+    let mut file = OpenOptions::new().append(true).open(&archive).unwrap();
+    writeln!(
+        file,
+        "{}",
+        json!({"type":"turn_context", "timestamp":"2026-11-24T00:02:00Z", "payload":{"model":"gpt-6-sol"}})
+    )
+    .unwrap();
+    fixture.admit();
+    (archive, archive_source, live_source)
+}
+
+#[test]
+#[cfg(unix)]
+fn warehouse_only_admission_reuses_a_moved_codex_source() {
+    let fixture = Fixture::new("warehouse-codex-relocation");
+    let (live, archive) = codex_move_paths(&fixture);
+    fixture.admit();
+    let mut input = fixture.open();
+    let original = input.through;
+    let initial = input.read_admitted(None, BUDGET).unwrap();
+    drop(input);
+
+    fs::rename(&live, &archive).unwrap();
+    fixture.admit();
+    let mut input = fixture.open();
+    let batch = input
+        .read_admitted(Some(&initial.checkpoint), BUDGET)
+        .unwrap();
+    assert_eq!(input.through, original);
+    assert_eq!(batch.reconciliation, Reconciliation::Incremental);
+    assert!(matches!(
+        batch.changes.as_slice(),
+        [SessionChange::SourceRestored { .. }, SessionChange::Admitted(session)]
+            if session.session_uid == MOVED_CODEX_UID
+                && session.source_witness.sources[0].local_path == archive.to_str().unwrap()
+    ));
+}
+
+#[test]
+fn inventory_publishes_a_moved_codex_session_once_and_resumes_its_descending_cursor() {
+    let fixture = Fixture::new("warehouse-moved-codex-inventory");
+    let (archive, archive_source, _) = legacy_codex_move(&fixture);
+    fixture.seed("newest");
+    fixture.admit();
+    let mut input = fixture.open();
+    let sessions = drain(&mut input);
+    let moved = &sessions[MOVED_CODEX_UID];
+    assert_eq!(
+        moved.source_witness.sources[0].local_path,
+        archive.to_str().unwrap()
+    );
+    assert_eq!(project(moved).unwrap().tables["fact_session"].len(), 1);
+    assert_eq!(sessions.len(), 2);
+
+    let versions = input.versions().targets;
+    let mut single = Store::open(&fixture.root.join("single")).unwrap();
+    assert!(
+        publish_cycle(
+            &mut single,
+            &mut input,
+            NAMESPACE,
+            versions.clone(),
+            InputBudget::default()
+        )
+        .unwrap()
+        .complete
+    );
+    assert_eq!(single.live_map().len(), 2);
+    assert!(single.live_map().contains_key(MOVED_CODEX_UID));
+
+    let mut paged = Store::open(&fixture.root.join("paged")).unwrap();
+    assert!(
+        !publish_cycle(&mut paged, &mut input, NAMESPACE, versions.clone(), BUDGET)
+            .unwrap()
+            .complete
+    );
+    let ceiling = input.through;
+    let checkpoint = &paged.manifest().checkpoints[NAMESPACE];
+    assert!(matches!(
+        decode_checkpoint(checkpoint).unwrap().cursor,
+        Cursor::Inventory { snapshot, through, after }
+            if snapshot == input.revision
+                && through == format!("warehouse-source-desc/{ceiling:020}/~")
+                && after == format!("warehouse-source-desc/{ceiling:020}/{:020}", i64::MAX - ceiling)
+    ));
+    assert!(!paged.live_map().contains_key(MOVED_CODEX_UID));
+    drop(input);
+    let mut resumed =
+        WarehouseAnalyticsInput::open_resume(&fixture.options, NAMESPACE, None, Some(checkpoint))
+            .unwrap()
+            .unwrap();
+    assert_eq!(
+        resumed.inventory(Some(ceiling), ceiling, 2).unwrap()[0].source,
+        archive_source
+    );
+    assert!(
+        publish_cycle(&mut paged, &mut resumed, NAMESPACE, versions, BUDGET)
+            .unwrap()
+            .complete
+    );
+    assert_eq!(paged.live_map().len(), 2);
+    assert!(paged.live_map().contains_key(MOVED_CODEX_UID));
+}
+
+#[test]
+fn delta_maps_both_moved_codex_sources_and_a_loser_only_change_to_one_owner() {
+    let fixture = Fixture::new("warehouse-moved-codex-delta");
+    fixture.admit();
+    let mut store = Store::open(&fixture.root.join("warehouse-analytics")).unwrap();
+    let mut input = fixture.open();
+    let versions = input.versions().targets;
+    assert!(
+        publish_cycle(&mut store, &mut input, NAMESPACE, versions.clone(), BUDGET)
+            .unwrap()
+            .complete
+    );
+    drop(input);
+
+    let (archive, archive_source, live_source) = legacy_codex_move(&fixture);
+    let mut input = fixture.open();
+    let changed = input
+        .read_admitted(Some(&store.manifest().checkpoints[NAMESPACE]), BUDGET)
+        .unwrap();
+    assert!(changed.complete);
+    assert_eq!(changed.reconciliation, Reconciliation::Incremental);
+    assert!(matches!(
+        changed.changes.as_slice(),
+        [SessionChange::SourceRestored { .. }, SessionChange::Admitted(session)]
+            if session.session_uid == MOVED_CODEX_UID
+                && session.source_witness.sources[0].local_path == archive.to_str().unwrap()
+    ));
+    assert!(
+        publish_cycle(
+            &mut store,
+            &mut input,
+            NAMESPACE,
+            versions.clone(),
+            InputBudget::default()
+        )
+        .unwrap()
+        .complete
+    );
+    let revision = input.revision + 1;
+    drop(input);
+
+    // Record an amendment to the old path alone, with the archive's prefix
+    // outside the delta range. The old source must resolve to the archive.
+    let connection = Connection::open(crate::analytics_index_path(&fixture.options.cache)).unwrap();
+    connection
+        .execute(
+            "INSERT OR REPLACE INTO meta VALUES('warehouse_analytics_revision',?1),(?2,?3)",
+            params![
+                revision.to_string(),
+                format!("warehouse_analytics_change/{revision:020}"),
+                live_source.to_string()
+            ],
+        )
+        .unwrap();
+    let mut input = fixture.open();
+    let owners = input.delta(revision - 1, revision, 0, 2).unwrap();
+    assert_eq!(owners.len(), 1);
+    assert_eq!(owners[0].source, archive_source);
+    assert!(
+        publish_cycle(&mut store, &mut input, NAMESPACE, versions, BUDGET)
+            .unwrap()
+            .complete
+    );
+    assert_eq!(store.live_map().len(), 1);
+    assert!(store.live_map().contains_key(MOVED_CODEX_UID));
+}
+
+#[test]
+fn inventory_and_delta_project_one_codex_session_when_the_higher_source_path_vanishes() {
+    let fixture = Fixture::new("warehouse-moved-codex-tied");
+    fixture.admit();
+    let initial = fixture.open().read_admitted(None, BUDGET).unwrap();
+    assert!(initial.complete);
+
+    let (live, archive) = codex_move_paths(&fixture);
+    index_codex_move_duplicates(&fixture, &live, &archive);
+    fs::remove_file(&live).unwrap();
+
+    // Keep both indexed rows. The tie selects the higher source, whose path
+    // has vanished, and projection uses its committed ledger and facts.
+    let mut input = fixture.open();
+    for checkpoint in [None, Some(initial.checkpoint.as_str())] {
+        let batch = input.read_admitted(checkpoint, BUDGET).unwrap();
+        assert!(batch.complete);
+        assert!(matches!(
+            batch.changes.as_slice(),
+            [SessionChange::SourceRestored { .. }, SessionChange::Admitted(session)]
+                if session.session_uid == MOVED_CODEX_UID
+                    && session.source_witness.sources[0].local_path == live.to_str().unwrap()
+        ));
+        assert_eq!(
+            batch.reconciliation == Reconciliation::Incremental,
+            checkpoint.is_some()
+        );
+    }
+}
+
+#[test]
+fn inventory_resumes_from_a_7a50e7e2_checkpoint() {
+    let fixture = Fixture::new("warehouse-literal-inventory-checkpoint");
+    fixture.seed("older");
+    fixture.admit();
+    fixture.seed("newer");
+    fixture.admit();
+
+    let input = fixture.open();
+    let versions = input.versions();
+    // Keep the JSON field names and cursor spelling from 7a50e7e2 independent
+    // of the current encoder. The values bind it to this fixture's Index.
+    let checkpoint = format!(
+        r#"{{"namespace":"fixture","incarnation":"{incarnation}","cache_receipts":"{receipts}",
+             "warehouse_versions":{{"schema":{schema},"targets":{{"transform":{transform},"rules":{rules},"price":{price}}},"historical_prices":null}},
+             "cursor":{{"phase":"inventory","snapshot":{snapshot},"through":"warehouse-source-desc/{ceiling:020}/~",
+                        "after":"warehouse-source-desc/{ceiling:020}/{position:020}"}}}}"#,
+        incarnation = input.incarnation,
+        receipts = input.cache_unknown.fingerprint(),
+        schema = versions.schema,
+        transform = versions.targets.transform,
+        rules = versions.targets.rules,
+        price = serde_json::to_string(&versions.targets.price).unwrap(),
+        snapshot = input.revision,
+        ceiling = input.through,
+        position = i64::MAX - input.through,
+    );
+    drop(input);
+
+    let mut resumed =
+        WarehouseAnalyticsInput::open_resume(&fixture.options, NAMESPACE, None, Some(&checkpoint))
+            .unwrap()
+            .unwrap();
+    let batch = resumed.read_admitted(Some(&checkpoint), BUDGET).unwrap();
+    assert!(batch.complete);
+    assert!(matches!(
+        batch.changes.as_slice(),
+        [SessionChange::SourceRestored { .. }, SessionChange::Admitted(session)]
+            if session.session.native_session_id == "older"
+    ));
+}
+
+#[test]
+fn bounded_inventory_keeps_its_cursor_and_ceiling_when_the_index_advances() {
+    let fixture = Fixture::new("bounded-index-advances");
+    let first = fixture.seed("first");
+    fixture.admit();
+    fixture.seed("second");
+    fixture.admit();
+    let mut input = fixture.open().with_bounded_drain(true);
+    let opening_revision = input.revision;
+    let opening_ceiling = input.through;
+    let partial = input.read_admitted(None, BUDGET).unwrap();
+    assert!(!partial.complete);
+    assert!(matches!(&partial.changes[..], [
+        SessionChange::SourceRestored { .. }, SessionChange::Admitted(session)
+    ] if session.session.native_session_id == "second"));
+    drop(input);
+
+    append(&first, "first", 2);
+    fixture.seed("third");
+    fixture.admit();
+    let mut resumed = fixture.open().with_bounded_drain(true);
+    assert!(resumed.revision > opening_revision);
+    assert!(resumed.through > opening_ceiling);
+    let final_batch = resumed
+        .read_admitted(Some(&partial.checkpoint), BUDGET)
+        .unwrap();
+    assert!(final_batch.complete);
+    assert!(matches!(&final_batch.changes[..], [
+        SessionChange::SourceRestored { .. }, SessionChange::Admitted(session)
+    ] if session.session.native_session_id == "first"));
+    assert!(matches!(
+        &final_batch.reconciliation,
+        Reconciliation::ReplaceNamespace { session_uids }
+            if session_uids.contains(&session_uid(NAMESPACE, &("claude".into(), "third".into())))
+    ));
+    assert!(matches!(
+        decode_checkpoint(&final_batch.checkpoint).unwrap().cursor,
+        Cursor::Incremental { after } if after == opening_revision
+    ));
+    let next = drain(&mut resumed);
+    assert_eq!(next.len(), 3);
+    assert_eq!(
+        next[&session_uid(NAMESPACE, &("claude".into(), "first".into()))]
+            .steps
+            .len(),
+        2
+    );
+}
+
+#[test]
+fn incremental_delta_resumes_across_snapshots_and_preserves_unaffected_sessions() {
+    let fixture = Fixture::new("incremental-resume");
+    let first = fixture.seed("first");
+    fixture.admit();
+    let second = fixture.seed("second");
+    fixture.seed("historical");
+    fixture.admit();
+    let mut store = Store::open(&fixture.root.join("warehouse-analytics")).unwrap();
+    let mut input = fixture.open();
+    let base = input.revision;
+    let versions = input.versions().targets;
+    let initial = publish_cycle(
+        &mut store,
+        &mut input,
+        NAMESPACE,
+        versions,
+        InputBudget::default(),
+    )
+    .unwrap();
+    assert!(initial.complete);
+    let idle = input
+        .read_admitted(Some(&store.manifest().checkpoints[NAMESPACE]), BUDGET)
+        .unwrap();
+    assert!(idle.complete);
+    assert!(idle.changes.is_empty());
+    assert_eq!(idle.reconciliation, Reconciliation::Incremental);
+    assert_eq!(idle.checkpoint, store.manifest().checkpoints[NAMESPACE]);
+    drop(input);
+
+    let original = store.live_map().clone();
+    let publish = |store: &mut Store, input: &mut WarehouseAnalyticsInput| {
+        let versions = input.versions().targets;
+        publish_cycle(store, input, NAMESPACE, versions, BUDGET).unwrap()
+    };
+    let idle = publish(&mut store, &mut fixture.open());
+    assert_eq!(idle, initial);
+
+    append(&first, "first", 2);
+    append(&second, "second", 2);
+    fixture.seed_codex("fresh", None, 0);
+    fixture.admit();
+    let mut input = fixture.open();
+    let endpoint = input.revision;
+    assert!(endpoint > base);
+    let partial = publish(&mut store, &mut input);
+    assert!(!partial.complete);
+    drop(input);
+    let first_uid = "fixture/claude/first";
+    let second_uid = "fixture/claude/second";
+    let historical_uid = "fixture/claude/historical";
+    let fresh_uid = "fixture/codex/fresh";
+    assert_ne!(store.live_map()[first_uid], original[first_uid]);
+    assert_eq!(store.live_map()[second_uid], original[second_uid]);
+    assert_eq!(store.live_map()[historical_uid], original[historical_uid]);
+    assert!(matches!(
+        decode_checkpoint(&store.manifest().checkpoints[NAMESPACE]).unwrap().cursor,
+        Cursor::WarehouseDelta { base: saved, through, .. } if saved == base && through == endpoint
+    ));
+
+    // A second append to an already visited source is beyond this endpoint.
+    append(&first, "first", 3);
+    fixture.admit();
+    let resume = |store: &Store| {
+        WarehouseAnalyticsInput::open_resume(
+            &fixture.options,
+            NAMESPACE,
+            None,
+            Some(&store.manifest().checkpoints[NAMESPACE]),
+        )
+        .unwrap()
+        .unwrap()
+    };
+    let mut input = resume(&store);
+    assert!(!publish(&mut store, &mut input).complete);
+    assert_ne!(store.live_map()[second_uid], original[second_uid]);
+    assert_eq!(store.live_map()[first_uid], partial.generation as i64);
+    drop(input);
+    let mut input = resume(&store);
+    assert!(publish(&mut store, &mut input).complete);
+    drop(input);
+    assert!(store.live_map().contains_key(fresh_uid));
+    assert!(matches!(
+        decode_checkpoint(&store.manifest().checkpoints[NAMESPACE]).unwrap().cursor,
+        Cursor::Incremental { after } if after == endpoint
+    ));
+
+    let mut input = fixture.open();
+    let batch = input
+        .read_admitted(Some(&store.manifest().checkpoints[NAMESPACE]), BUDGET)
+        .unwrap();
+    assert!(batch.complete);
+    assert!(matches!(
+        batch.changes.as_slice(),
+        [SessionChange::SourceRestored { .. }, SessionChange::Admitted(session)]
+            if session.session_uid == first_uid && session.steps.len() == 3
+    ));
+    assert!(publish(&mut store, &mut input).complete);
+    assert!(matches!(
+        decode_checkpoint(&store.manifest().checkpoints[NAMESPACE]).unwrap().cursor,
+        Cursor::Incremental { after } if after == input.revision
+    ));
+    assert_eq!(store.live_map().len(), 4);
+    assert_eq!(store.live_map()[historical_uid], original[historical_uid]);
+}
+
+#[test]
+fn invalid_incremental_checkpoint_restarts_inventory_at_newest_source() {
+    let fixture = Fixture::new("incremental-guards");
+    fixture.seed("older");
+    fixture.admit();
+    fixture.seed("newer");
+    fixture.admit();
+    let mut input = fixture.open();
+    let initial = input.read_admitted(None, InputBudget::default()).unwrap();
+    assert!(initial.complete);
+    for (path, value) in [
+        ("/namespace", json!("other")),
+        ("/incarnation", json!("00000000000000000000000000000000")),
+        ("/cache_receipts", json!("previous")),
+        ("/warehouse_versions/schema", json!(7)),
+        ("/warehouse_versions/targets/rules", json!(0)),
+        ("/warehouse_versions/targets/transform", json!(0)),
+        ("/warehouse_versions/targets/price", json!("previous")),
+        ("/warehouse_versions/historical_prices", json!("previous")),
+        ("/cursor/after", json!(input.revision + 1)),
+    ] {
+        let mut previous: serde_json::Value = serde_json::from_str(&initial.checkpoint).unwrap();
+        *previous.pointer_mut(path).unwrap() = value;
+        let batch = input
+            .read_admitted(Some(&previous.to_string()), BUDGET)
+            .unwrap();
+        assert!(!batch.complete, "{path}");
+        assert!(matches!(
+            decode_checkpoint(&batch.checkpoint).unwrap().cursor,
+            Cursor::Inventory { .. }
+        ));
+        assert!(
+            matches!(
+                batch.changes.as_slice(),
+                [SessionChange::SourceRestored { .. }, SessionChange::Admitted(session)]
+                    if session.session.native_session_id == "newer"
+            ),
+            "{path}"
+        );
+    }
+}
+
+#[test]
+fn incremental_parent_admission_revisits_an_unchanged_codex_child() {
+    let fixture = Fixture::new("incremental-parent");
+    fixture.seed_codex("child", Some("parent"), 0);
+    fixture.seed_codex("unrelated", None, 0);
+    fixture.admit();
+    let budget = InputBudget::default();
+    let initial = fixture.open().read_admitted(None, budget).unwrap();
+    assert!(initial.complete);
+    fixture.seed_codex("parent", None, 0);
+    let archive = fixture.options.codex_home.join("archived_sessions");
+    fs::create_dir(&archive).unwrap();
+    fs::hard_link(
+        fixture
+            .options
+            .codex_home
+            .join("sessions/rollout-parent.jsonl"),
+        archive.join("rollout-parent.jsonl"),
+    )
+    .unwrap();
+    fixture.admit();
+    let batch = fixture
+        .open()
+        .read_admitted(Some(&initial.checkpoint), budget)
+        .unwrap();
+    assert!(batch.complete);
+    let parents: BTreeMap<_, _> = batch
+        .changes
+        .into_iter()
+        .filter_map(|change| match change {
+            SessionChange::Admitted(session) => Some((
+                session.session.native_session_id,
+                session.session.parent_session_uid,
+            )),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        parents,
+        BTreeMap::from([
+            ("child".into(), Some("fixture/codex/parent".into())),
+            ("parent".into(), None),
+        ])
+    );
+}
+
+#[test]
+fn codex_parent_resolves_with_duplicate_current_sources_and_after_lineage_merge() {
+    let fixture = Fixture::new("codex-parent-duplicates-and-lineage");
+    let (live, archive) = codex_move_paths(&fixture);
+    let (archive_source, live_source) = index_codex_move_duplicates(&fixture, &live, &archive);
+    fixture.seed_codex("child", Some(MOVED_CODEX_ID), 0);
+    fixture.seed_codex("lineage-owner", None, 0);
+    fixture.admit();
+
+    let input = fixture.open();
+    let owners = input.inventory(None, input.through, 4).unwrap();
+    let child = owners
+        .iter()
+        .find(|owner| owner.native_id == "child")
+        .unwrap();
+    let lineage_owner = owners
+        .iter()
+        .find(|owner| owner.native_id == "lineage-owner")
+        .unwrap()
+        .source;
+    assert_eq!(
+        input.native_parent(child).unwrap().as_deref(),
+        Some(MOVED_CODEX_ID)
+    );
+    drop(input);
+
+    // Codex admission creates singleton groups. Set up the merged warehouse
+    // state directly and keep both native parent paths current.
+    let mut connection =
+        Connection::open(crate::analytics_index_path(&fixture.options.cache)).unwrap();
+    let tx = connection.transaction().unwrap();
+    assert_eq!(
+        tx.execute(
+            "UPDATE lineage_member SET component=?1 WHERE source IN (?2,?3)",
+            params![lineage_owner, archive_source, live_source],
+        )
+        .unwrap(),
+        2
+    );
+    tx.execute(
+        "DELETE FROM lineage_group WHERE id IN (?1,?2)",
+        params![archive_source, live_source],
+    )
+    .unwrap();
+    tx.execute(
+        "UPDATE lineage_group SET weight=3,minimum=?2 WHERE id=?1",
+        params![lineage_owner, archive_source],
+    )
+    .unwrap();
+    tx.commit().unwrap();
+
+    let input = fixture.open();
+    assert_eq!(
+        input.native_parent(child).unwrap().as_deref(),
+        Some(MOVED_CODEX_ID)
+    );
+}
+
+#[test]
+fn incremental_sidecar_admission_keeps_the_prefix_and_revisits_its_owner() {
+    let fixture = Fixture::new("incremental-sidecar");
+    let parent = fixture.seed("parent");
+    let child = parent
+        .parent()
+        .unwrap()
+        .join("parent/subagents/agent-child.jsonl");
+    fs::create_dir_all(child.parent().unwrap()).unwrap();
+    fs::write(&child, []).unwrap();
+    append(&child, "child", 2);
+    fixture.admit();
+    let prefix_revision = |input: &WarehouseAnalyticsInput| {
+        input
+            .connection
+            .query_row("SELECT max(revision) FROM warehouse_prefix", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .unwrap()
+    };
+    let mut input = fixture.open();
+    let prefix = prefix_revision(&input);
+    let initial = input.read_admitted(None, InputBudget::default()).unwrap();
+    drop(input);
+    fs::write(
+        child.with_extension("meta.json"),
+        json!({"gitBranch":"extra"}).to_string(),
+    )
+    .unwrap();
+    fixture.admit();
+
+    let mut input = fixture.open();
+    assert_eq!(prefix_revision(&input), prefix);
+    let batch = input
+        .read_admitted(Some(&initial.checkpoint), BUDGET)
+        .unwrap();
+    assert!(batch.complete);
+    assert_eq!(batch.reconciliation, Reconciliation::Incremental);
+    assert_ne!(batch.checkpoint, initial.checkpoint);
+    assert!(matches!(
+        batch.changes.as_slice(),
+        [SessionChange::SourceRestored { .. }, SessionChange::Admitted(session)]
+            if session.session_uid == "fixture/claude/child"
+    ));
+}
+
+#[test]
+fn missing_and_uninitialized_indexes_cannot_resume_a_saved_inventory() {
+    let fixture = Fixture::new("bounded-cold-index");
+    fixture.seed("first");
+    fixture.seed("second");
+    fixture.admit();
+    let partial = fixture.open().read_admitted(None, BUDGET).unwrap();
+    assert!(!partial.complete);
+
+    let mut options = fixture.options.clone();
+    options.cache = fixture.root.join("state/blank.json");
+    let resume = || {
+        WarehouseAnalyticsInput::open_resume(&options, NAMESPACE, None, Some(&partial.checkpoint))
+            .unwrap()
+    };
+    assert!(resume().is_none());
+    drop(Connection::open(crate::analytics_index_path(&options.cache)).unwrap());
+    assert!(resume().is_none());
+}
+
+#[test]
+fn expired_wall_budget_still_commits_one_batch() {
+    let fixture = Fixture::new("bounded-wall");
+    fixture.seed("first");
+    fixture.seed("second");
+    let index = crate::analytics_index_path(&fixture.options.cache);
+    let root = crate::analytics_store_root(&index).unwrap();
+    let initialized = crate::analytics::initialize(&index, None, || false).unwrap();
+    let mut config =
+        crate::AnalyticsWriterConfig::new(initialized.binding.namespace, index, root.clone());
+    config.input_budget = BUDGET;
+    config.max_wall_time = Some(Duration::ZERO);
+    fixture.admit();
+    let handle = initialized
+        .owner
+        .start_warehouse(config, fixture.options.clone())
+        .unwrap();
+    assert_eq!(
+        handle.publish_and_wait(),
+        crate::AnalyticsWriterStatus::Partial { batches: 1 }
+    );
+    handle.stop_and_join();
+    let manifest = semon_asi::read_manifest(&root).unwrap().unwrap();
+    assert_eq!(semon_asi::read_live_map(&root, &manifest).unwrap().len(), 1);
+}
+
 fn drain(
     input: &mut impl AnalyticsInput<Error = rusqlite::Error>,
 ) -> BTreeMap<String, semon_asi::AdmittedSession> {
@@ -165,6 +858,113 @@ fn logical_rows(
     rows.values()
         .map(|session| project(session).unwrap())
         .collect()
+}
+
+#[test]
+fn warehouse_repo_uses_local_git_metadata_and_caches_by_cwd() {
+    let fixture = Fixture::new("repo-origin");
+    fixture.admit();
+    let repo_dir = fixture.root.join("work/repo");
+    fs::create_dir_all(repo_dir.join(".git")).unwrap();
+    fs::write(
+        repo_dir.join(".git/config"),
+        "[remote \"origin\"]\n\turl = https://github.com/example/project.git\n",
+    )
+    .unwrap();
+    let cwd = repo_dir.to_string_lossy().into_owned();
+    let input = fixture.open();
+
+    let first = input.repo(Some(&cwd)).unwrap();
+    assert_eq!(first.key, "github.com/example/project");
+    assert_eq!(first.repo_id.as_deref(), Some("github.com/example/project"));
+    fs::remove_file(repo_dir.join(".git/config")).unwrap();
+    assert_eq!(input.repo(Some(&cwd)).unwrap(), first);
+}
+
+#[test]
+fn warehouse_admission_projects_repo_and_branch_only_for_git_cwds() {
+    use semon_asi::Cell;
+
+    let fixture = Fixture::new("repo-branch-projection");
+    let repo_dir = fixture.root.join("work/repo");
+    fs::create_dir_all(repo_dir.join(".git/refs/heads")).unwrap();
+    fs::write(
+        repo_dir.join(".git/config"),
+        "[remote \"origin\"]\n\turl = https://github.com/example/project.git\n",
+    )
+    .unwrap();
+    fs::write(repo_dir.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    fs::write(repo_dir.join(".git/refs/heads/main"), "0123456789abcdef\n").unwrap();
+    let repo_cwd = repo_dir.to_string_lossy().into_owned();
+    let non_git_cwd = fixture.root.join("scratch");
+    fs::create_dir_all(&non_git_cwd).unwrap();
+    let non_git_cwd = non_git_cwd.to_string_lossy().into_owned();
+
+    fixture.seed_codex_with_context("git-session", None, 0, &repo_cwd, Some("main"));
+    fixture.seed_codex_with_context("non-git-session", None, 0, &non_git_cwd, Some("topic"));
+    fixture.admit();
+
+    let rows = drain(&mut fixture.open());
+    let git_session = &rows["fixture/codex/git-session"];
+    assert_eq!(git_session.session.repo.key, "github.com/example/project");
+    assert_eq!(git_session.session.branch.as_deref(), Some("main"));
+    let git_projection = project(git_session).unwrap();
+    assert_eq!(
+        git_projection.tables["dim_repo"][0]["repo_key"],
+        Cell::Text(Some("github.com/example/project".into()))
+    );
+    assert!(
+        git_projection.tables["fact_step"].iter().all(|row| {
+            row["repo_key"] == Cell::Text(Some("github.com/example/project".into()))
+        })
+    );
+
+    let non_git_session = &rows["fixture/codex/non-git-session"];
+    assert_eq!(non_git_session.session.repo.key, UNKNOWN_REPO_KEY);
+    assert_eq!(non_git_session.session.branch, None);
+    let non_git_projection = project(non_git_session).unwrap();
+    assert_eq!(
+        non_git_projection.tables["dim_repo"][0]["repo_key"],
+        Cell::Text(Some(UNKNOWN_REPO_KEY.into()))
+    );
+    assert!(
+        non_git_projection.tables["fact_step"]
+            .iter()
+            .all(|row| { row["repo_key"] == Cell::Text(Some(UNKNOWN_REPO_KEY.into())) })
+    );
+}
+
+#[test]
+fn warehouse_repo_keeps_non_git_and_missing_cwd_unknown() {
+    let fixture = Fixture::new("repo-unknown");
+    fixture.admit();
+    let cwd = fixture.root.join("scratch");
+    fs::create_dir_all(&cwd).unwrap();
+    let input = fixture.open();
+
+    assert_eq!(
+        input.repo(Some(cwd.to_str().unwrap())).unwrap().key,
+        UNKNOWN_REPO_KEY
+    );
+    assert_eq!(input.repo(None).unwrap().key, UNKNOWN_REPO_KEY);
+}
+
+#[test]
+fn warehouse_repo_recorded_facts_do_not_inspect_local_git() {
+    let fixture = Fixture::new("repo-recorded");
+    fixture.admit();
+    let repo_dir = fixture.root.join("work/repo");
+    fs::create_dir_all(repo_dir.join(".git")).unwrap();
+    fs::write(
+        repo_dir.join(".git/config"),
+        "[remote \"origin\"]\n\turl = https://github.com/example/project.git\n",
+    )
+    .unwrap();
+    let cwd = repo_dir.to_string_lossy().into_owned();
+    let mut input = fixture.open();
+    input.machine = MachineFacts::Recorded(Box::default());
+
+    assert_eq!(input.repo(Some(&cwd)).unwrap().key, UNKNOWN_REPO_KEY);
 }
 
 #[test]
@@ -650,14 +1450,15 @@ fn claude_agent_without_sidecar_keeps_storage_parent() {
 #[test]
 fn watch_rescan_pins_a_drain_and_sees_next_append() {
     let fixture = Fixture::new("watch");
-    fixture.seed("a");
-    let path = fixture.seed("b");
+    let path = fixture.seed("a");
+    fixture.admit();
+    fixture.seed("b");
     fixture.admit();
     let mut input = fixture.open();
     let first = input.read_admitted(None, BUDGET).unwrap();
     assert!(!first.complete);
     assert_eq!(input.read_admitted(None, BUDGET).unwrap(), first);
-    append(&path, "b", 2);
+    append(&path, "a", 2);
     fixture.admit();
     let pinned = input
         .read_admitted(Some(&first.checkpoint), BUDGET)
@@ -672,11 +1473,11 @@ fn watch_rescan_pins_a_drain_and_sees_next_append() {
     };
     assert_eq!(
         (session.session_uid.as_str(), session.steps.len()),
-        ("fixture/claude/b", 1)
+        ("fixture/claude/a", 1)
     );
     drop(input);
     let updated = drain(&mut fixture.open());
-    assert_eq!(updated["fixture/claude/b"].steps.len(), 2);
+    assert_eq!(updated["fixture/claude/a"].steps.len(), 2);
 }
 
 #[test]
@@ -763,6 +1564,12 @@ fn next_inventory_reflects_replacement_and_committed_withdrawal() {
     fixture.admit();
     assert_eq!(drain(&mut fixture.open()).len(), 1);
     producer.retain(&BTreeSet::new(), &mut false);
+    let mut input = fixture.open();
+    assert!(matches!(
+        input.read_admitted(Some(&store.manifest().checkpoints[NAMESPACE]), BUDGET)
+            .unwrap().reconciliation,
+        Reconciliation::ReplaceNamespace { session_uids } if session_uids.is_empty()
+    ));
     publish(&mut store);
     assert!(store.live_map().contains_key(uid));
     assert!(store.manifest().source_missing.contains_key(uid));

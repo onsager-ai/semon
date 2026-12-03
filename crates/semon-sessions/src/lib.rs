@@ -153,8 +153,10 @@ mod native_record;
 mod native_sidecar;
 mod native_tree;
 pub mod session_route;
-pub use codex_lifecycle::{TurnLifecycle, TurnPhase};
+mod turn_lifecycle;
+pub use codex_lifecycle::TurnLifecycle;
 use native_tree::Summary;
+pub use turn_lifecycle::TurnPhase;
 mod read_capabilities;
 mod source_change;
 pub use source_change::{

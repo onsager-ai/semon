@@ -152,17 +152,46 @@ fn trace_end(
     root: &selected::Record,
     provider: Option<&dyn SessionSourceReader>,
 ) -> Result<(Value, bool), ReadError> {
-    let (mut end, last) = recorded_end(view, source, component, root)?;
-    if end["why"] != "unavailable" || !matches!(component.harness.as_str(), "claude" | "copilot") {
+    let (mut end, last, witnesses) = observed_end(view, source, component, root)?;
+    let key = &component.identity.catalog_key;
+    let window = |address: &selected::Address| match component.identity.read_scope {
+        CatalogReadScope::RetainedHistory => selected::retained_trace_window(
+            view,
+            source,
+            key,
+            &component.identity.generation,
+            address,
+            provider,
+        )
+        .map(Some),
+        CatalogReadScope::Current => selected::trace_record(view, source, key, address),
+    };
+    for address in witnesses {
+        match window(&address) {
+            Ok(Some(window))
+                if window.records.iter().any(|record| {
+                    record.address == address && record.causal.turn == root.causal.turn
+                }) => {}
+            Ok(_)
+            | Err(
+                ReadError::RetainedPreparing
+                | ReadError::RetainedUnavailable
+                | ReadError::PeerUnavailable(_)
+                | ReadError::SourceBudget,
+            ) => {
+                return Ok((
+                    json!({"st":"off","why":"unavailable",
+                    "reason":"A terminal observation could not be verified in the selected prefix."}),
+                    last,
+                ));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    if end["why"] != "unavailable" || component.harness != "claude" {
         return Ok((end, last));
     }
-    let copilot = component.harness == "copilot";
-    let native_turn = root.native.pointer("/data/turnId").and_then(Value::as_str);
-    if copilot && native_turn.is_none() {
-        end["reason"] = json!("The selected prompt does not identify a native Copilot turn.");
-        return Ok((end, last));
-    }
-    let limit = if copilot { 32 } else { 8 };
+    let limit = 8;
     let addresses = {
         let tx = view.lock()?;
         let retained = (component.identity.read_scope == CatalogReadScope::RetainedHistory)
@@ -180,8 +209,7 @@ fn trace_end(
             })
             .transpose()?;
         let harness = crate::InputRoot::parse(&component.harness).ok_or(ReadError::Restart)?;
-        let order = if copilot { "ASC" } else { "DESC" };
-        let sql = format!(
+        let sql =
             "WITH member(source) AS (
                SELECT m.source FROM warehouse_identity_member m
                WHERE m.identity=?1 AND json_extract(m.receipt,'$.path')=?2
@@ -192,23 +220,21 @@ fn trace_end(
                WHERE ?1 IS NULL AND w.path=?2
              )
              SELECT r.pos,r.occurrence,r.ts FROM member m
-             CROSS JOIN fact_record r ON r.source=m.source
-             WHERE r.pos>?4 AND r.pos<min(coalesce((
+             CROSS JOIN fact_turn_lifecycle t ON t.source=m.source AND t.kind='inferred_end'
+             CROSS JOIN fact_record r ON r.source=t.source AND r.pos=t.pos AND r.block=0 AND NOT r.gap
+             WHERE t.pos>?4 AND t.pos<min(coalesce((
                SELECT min(p.pos) FROM fact_prompt p WHERE p.source=m.source AND p.pos>?4 AND p.pos<?5
              ),?5),coalesce((
                SELECT min(g.pos) FROM fact_record g WHERE g.source=m.source AND g.pos>?4 AND g.pos<?5 AND g.gap
-             ),?5)) AND NOT r.gap AND r.block=0 AND (
-               (NOT ?6 AND r.kind='assistant') OR (?6 AND r.kind IN
-                 ('assistant.turn_start','assistant.message','abort','assistant.turn_end'))
-             ) AND coalesce(r.ts,-9223372036854775808)>=?7
-             ORDER BY r.ts {order},r.pos {order},r.occurrence {order} LIMIT ?8"
-        );
-        let mut lookup = tx.prepare_cached(&sql).map_err(super::index)?;
+             ),?5)) AND coalesce(r.ts,-9223372036854775808)>=?6
+             GROUP BY r.pos,r.occurrence,r.ts
+             ORDER BY r.ts DESC,r.pos DESC,r.occurrence DESC LIMIT ?7";
+        let mut lookup = tx.prepare_cached(sql).map_err(super::index)?;
         let mut addresses = Vec::new();
         for member in &component.identity.source_refs {
             let reference = &member.source;
             let same = reference.path == root.address.path;
-            if !same && (copilot || root.at.is_none()) {
+            if !same && root.at.is_none() {
                 continue;
             }
             let carrier = harness.home(source.options).join(&reference.path);
@@ -223,7 +249,6 @@ fn trace_end(
                         -1
                     },
                     i64::try_from(reference.offset).map_err(super::index)?,
-                    copilot,
                     if same {
                         i64::MIN
                     } else {
@@ -244,43 +269,25 @@ fn trace_end(
                     },
                 ));
             }
-            if !copilot {
-                addresses.sort_by(|(a_at, a), (b_at, b)| {
-                    (b_at, &b.path, b.offset, b.occurrence).cmp(&(
-                        a_at,
-                        &a.path,
-                        a.offset,
-                        a.occurrence,
-                    ))
-                });
-            }
+            addresses.sort_by(|(a_at, a), (b_at, b)| {
+                (b_at, &b.path, b.offset, b.occurrence).cmp(&(
+                    a_at,
+                    &a.path,
+                    a.offset,
+                    a.occurrence,
+                ))
+            });
             addresses.truncate(limit + 1);
         }
         addresses
     };
-    let key = &component.identity.catalog_key;
-    let mut started = false;
-    let mut interrupted = None;
-    let mut reply = None;
     let mut reason = if addresses.len() > limit {
         "The native turn end was outside the Trace candidate limit."
     } else {
         "No terminal record matched this turn in the selected prefix."
     };
     for (_, address) in addresses.into_iter().take(limit) {
-        let window = match component.identity.read_scope {
-            CatalogReadScope::RetainedHistory => selected::retained_trace_window(
-                view,
-                source,
-                key,
-                &component.identity.generation,
-                &address,
-                provider,
-            )
-            .map(Some),
-            CatalogReadScope::Current => selected::trace_record(view, source, key, &address),
-        };
-        let window = match window {
+        let window = match window(&address) {
             Ok(Some(window)) => window,
             Ok(None)
             | Err(
@@ -290,9 +297,6 @@ fn trace_end(
             ) => {
                 reason =
                     "A candidate terminal record could not be verified in the selected prefix.";
-                if copilot {
-                    break;
-                }
                 continue;
             }
             Err(ReadError::SourceBudget) => {
@@ -309,45 +313,9 @@ fn trace_end(
         else {
             continue;
         };
-        if !copilot {
-            if selected::render::has_assistant_text(record) {
-                end = json!({"st":"done","why":"replied","at":record.at});
-                break;
-            }
-            continue;
-        }
-        let candidate = record
-            .native
-            .pointer("/data/turnId")
-            .and_then(Value::as_str);
-        let matches_turn = candidate == native_turn;
-        match record.kind.as_deref() {
-            Some("assistant.turn_start") if started => break,
-            Some("assistant.turn_start") => {
-                let interaction = root.native.pointer("/data/interactionId");
-                started = matches_turn
-                    && interaction
-                        .is_none_or(|id| record.native.pointer("/data/interactionId") == Some(id));
-            }
-            Some("abort") if started && (candidate.is_none() || matches_turn) => {
-                interrupted = Some(record.at);
-            }
-            Some("assistant.message") if started && matches_turn => {
-                if selected::render::has_assistant_text(record) {
-                    reply = Some(record.at);
-                }
-            }
-            Some("assistant.turn_end") if started && matches_turn => {
-                end = if let Some(at) = interrupted {
-                    json!({"st":"off","why":"interrupted","at":at})
-                } else if let Some(at) = reply {
-                    json!({"st":"done","why":"replied","at":at})
-                } else {
-                    json!({"st":"done","why":"completed","at":record.at})
-                };
-                break;
-            }
-            _ => (),
+        if selected::render::has_assistant_text(record) {
+            end = json!({"st":"done","why":"replied","at":record.at,"confidence":"inferred"});
+            break;
         }
     }
     if end["why"] == "unavailable" {
@@ -362,82 +330,121 @@ pub(super) fn recorded_end(
     component: &selected::Component,
     root: &selected::Record,
 ) -> Result<(Value, bool), ReadError> {
+    observed_end(view, source, component, root).map(|(end, last, _)| (end, last))
+}
+
+fn observed_end(
+    view: &selected::ReadView<'_>,
+    source: &Source<'_>,
+    component: &selected::Component,
+    root: &selected::Record,
+) -> Result<(Value, bool, Vec<selected::Address>), ReadError> {
     let unavailable = || json!({"st":"off","why":"unavailable"});
     let last = root
         .causal
         .turn
         .as_ref()
         .is_some_and(|turn| component.latest_turn.as_ref() == Some(turn));
-    if component.harness != "codex"
-        || root.causal.turn.as_ref().is_none_or(|turn| turn.handoff)
-        || root.prompt_anchor.is_none()
-    {
-        return Ok((unavailable(), last));
+    if root.causal.turn.as_ref().is_none_or(|turn| turn.handoff) || root.prompt_anchor.is_none() {
+        return Ok((unavailable(), last, Vec::new()));
     }
-    // A Codex terminal fact names the same native turn as a reducer-qualified
-    // start. Stop at the next human turn so a later task cannot close this one.
-    let carrier = source.options.codex_home.join(&root.address.path);
+    // Copilot prompts name their native turn. Codex prompts are joined to
+    // the recorded start by the surrounding prompt boundaries.
+    let native_turn = root.native.pointer("/data/turnId").and_then(Value::as_str);
+    if component.harness == "copilot" && native_turn.is_none() {
+        return Ok((unavailable(), last, Vec::new()));
+    }
+    let interaction = root
+        .native
+        .pointer("/data/interactionId")
+        .and_then(Value::as_str);
     let tx = view.lock()?;
     let (start, limit) = (
         i64::try_from(root.address.offset).map_err(super::index)?,
         i64::try_from(root.reference.offset).map_err(super::index)?,
     );
     let source_id = root.source;
-    let next: Option<i64> = tx.query_row(
-        "SELECT min(pos) FROM fact_prompt WHERE source=?1 AND pos>?2 AND pos<?3 AND kind IN ('user','ask')",
-        params![source_id, start, limit], |row| row.get(0),
-    ).map_err(super::index)?;
     let owned_turn = tx
+        .prepare_cached(include_str!("turn_lifecycle.sql"))
+        .map_err(super::index)?
         .query_row(
-            "WITH boundary AS (
-           SELECT coalesce(max(pos),-1) AS at FROM fact_prompt
-           WHERE source=?1 AND pos<?2 AND kind IN ('user','ask')
-         ), active AS (
-           SELECT t.turn_id,t.pos FROM boundary b
-           CROSS JOIN fact_codex_turn t ON t.source=?1 AND t.pos>b.at AND t.pos<?3
-             AND t.thread_id=?4 AND t.phase='active'
-           WHERE NOT EXISTS (SELECT 1 FROM fact_codex_turn earlier
-              WHERE earlier.source=t.source AND earlier.turn_id=t.turn_id
-                AND earlier.pos>t.pos AND earlier.pos<?2 AND earlier.phase<>'active')
-           ORDER BY (t.pos>?2), CASE WHEN t.pos<=?2 THEN -t.pos ELSE t.pos END LIMIT 1
-         ), stop AS (
-           SELECT coalesce(min(t.pos),?3) AS pos FROM active a
-           CROSS JOIN fact_codex_turn t ON t.source=?1 AND t.pos>a.pos AND t.pos<?3
-             AND t.thread_id=?4 AND t.phase='active'
-         )
-         SELECT a.turn_id,t.phase,r.ts FROM active a CROSS JOIN stop
-         LEFT JOIN fact_codex_turn t ON t.source=?1 AND t.turn_id=a.turn_id AND t.thread_id=?4
-           AND t.pos>a.pos AND t.pos>=?2 AND t.pos<stop.pos AND t.phase<>'active'
-         LEFT JOIN fact_record r ON r.source=t.source AND r.pos=t.pos AND r.block=0 AND NOT r.gap
-         WHERE stop.pos>?2
-         ORDER BY t.pos LIMIT 1",
             params![
                 source_id,
                 start,
-                next.unwrap_or(limit),
-                root.reference.native_id
+                limit,
+                root.reference.native_id,
+                native_turn,
+                interaction
             ],
             |row| {
+                use crate::turn_lifecycle::read_offset;
+
+                let optional_offset = |column| {
+                    row.get::<_, Option<i64>>(column)?
+                        .map(|offset| read_offset(column, offset))
+                        .transpose()
+                };
                 Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, Option<String>>(1)?,
-                    row.get::<_, Option<i64>>(2)?,
+                    read_offset(0, row.get::<_, i64>(0)?)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    optional_offset(3)?,
+                    row.get::<_, Option<i64>>(4)?,
+                    optional_offset(5)?,
+                    row.get::<_, Option<i64>>(6)?,
+                    row.get::<_, Option<i64>>(7)?,
+                    row.get::<_, Option<i64>>(8)?,
                 ))
             },
         )
         .optional()
         .map_err(super::index)?;
+    let mut witnesses = Vec::new();
     let end = match owned_turn {
-        Some((_, Some(phase), at)) => {
+        Some((
+            start,
+            _,
+            Some(phase),
+            evidence,
+            at,
+            terminal,
+            start_at,
+            terminal_at,
+            evidence_at,
+        )) => {
+            if native_turn.is_some() {
+                // Preserve native verification for Copilot correlation, including
+                // the reply or abort when it is distinct from the terminal.
+                let (Some(start_at), Some(terminal), Some(terminal_at)) =
+                    (start_at, terminal, terminal_at)
+                else {
+                    return Ok((unavailable(), last, witnesses));
+                };
+                let address = |offset, occurrence| selected::Address {
+                    path: root.address.path.clone(),
+                    offset,
+                    occurrence,
+                    block: 0,
+                };
+                witnesses.push(address(start, start_at));
+                if let Some(evidence) = evidence {
+                    let Some(evidence_at) = evidence_at else {
+                        return Ok((unavailable(), last, Vec::new()));
+                    };
+                    witnesses.push(address(evidence, evidence_at));
+                }
+                witnesses.push(address(terminal, terminal_at));
+            }
             let (state, reason) = match phase.as_str() {
+                "completed" if evidence.is_some() => ("done", "replied"),
                 "completed" => ("done", "completed"),
                 "aborted" => ("off", "interrupted"),
                 "errored" => ("err", "failed"),
-                _ => return Ok((unavailable(), last)),
+                _ => return Ok((unavailable(), last, Vec::new())),
             };
-            json!({"st":state,"why":reason,"at":at})
+            json!({"st":state,"why":reason,"at":at,"confidence":"recorded"})
         }
-        Some((native_turn, None, _))
+        Some((start_offset, native_turn, None, ..))
             if last && component.identity.read_scope == CatalogReadScope::Current =>
         {
             let ledger = tx
@@ -448,15 +455,13 @@ pub(super) fn recorded_end(
                 )
                 .map_err(super::index)?;
             let ledger = serde_json::from_str(&ledger).map_err(super::index)?;
-            let lifecycle = crate::events::store::committed_codex_lifecycle(
-                &tx,
-                carrier.to_str().ok_or(ReadError::Restart)?,
-                &ledger,
-                &root.reference.native_id,
-            )
-            .map_err(super::index)?;
+            let lifecycle =
+                crate::turn_lifecycle::latest(&tx, source_id, &root.reference.native_id, &ledger)
+                    .map_err(super::index)?;
             if lifecycle.is_some_and(|turn| {
-                turn.turn_id == native_turn && turn.phase == crate::TurnPhase::Active
+                turn.start_offset == start_offset
+                    && turn.turn_id.as_deref() == Some(native_turn.as_str())
+                    && turn.phase == crate::TurnPhase::Active
             }) && super::selected_runtime_status(&tx, source, source_id, view)? == Some("work")
             {
                 json!({"st":"work","why":"working"})
@@ -466,5 +471,5 @@ pub(super) fn recorded_end(
         }
         _ => unavailable(),
     };
-    Ok((end, last))
+    Ok((end, last, witnesses))
 }

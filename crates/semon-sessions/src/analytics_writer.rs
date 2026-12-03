@@ -12,10 +12,11 @@
 
 use std::{
     collections::BTreeMap,
+    num::NonZeroUsize,
     path::{Path, PathBuf},
     sync::{Arc, Condvar, Mutex, MutexGuard},
     thread::{self, JoinHandle},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use rusqlite::{Error as SqliteError, ErrorCode};
@@ -56,6 +57,10 @@ pub struct AnalyticsWriterConfig {
     /// Input work per generation. Incomplete chunks continue at `interval`
     /// without requiring another external notification.
     pub input_budget: InputBudget,
+    /// Maximum successful batches per drain request.
+    pub max_batches: Option<NonZeroUsize>,
+    /// Soft wall-clock budget checked after a batch and its compaction.
+    pub max_wall_time: Option<Duration>,
     /// Bounded policy used for one compaction attempt after each publication.
     pub compaction_policy: CompactionPolicy,
 }
@@ -72,6 +77,8 @@ impl AnalyticsWriterConfig {
             store_root: store_root.into(),
             interval: DEFAULT_ANALYTICS_WRITER_INTERVAL,
             input_budget: InputBudget::default(),
+            max_batches: None,
+            max_wall_time: None,
             compaction_policy: CompactionPolicy::default(),
         }
     }
@@ -91,6 +98,7 @@ pub fn analytics_store_root(index_path: &Path) -> Option<PathBuf> {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum AnalyticsWriterStatus {
     Idle,
+    Partial { batches: usize },
     Running,
     NoWriter,
     Refused { reason: String },
@@ -172,6 +180,7 @@ impl Shared {
 pub struct Handle {
     shared: Arc<Shared>,
     thread: Option<JoinHandle<()>>,
+    resume_drain: bool,
 }
 
 #[cfg(test)]
@@ -190,6 +199,12 @@ impl Drop for PublishHold {
 }
 
 impl Handle {
+    /// The writer can finish a saved drain using the committed Index snapshot.
+    /// Native admission can wait until the next drain.
+    pub fn resumes_drain(&self) -> bool {
+        self.resume_drain
+    }
+
     /// Records a successful catalog publication. Notifications coalesce.
     pub fn notify(&self) {
         let mut state = lock(&self.shared.state);
@@ -202,7 +217,7 @@ impl Handle {
         lock(&self.shared.state).status.clone()
     }
 
-    /// Requests publication through input completion and waits for it to settle.
+    /// Requests publication through input completion or a configured budget.
     ///
     /// A successful request includes the final chunk's bounded compaction step.
     /// Later notifications require their own publication. A replay drain has a
@@ -464,6 +479,7 @@ where
         config,
         clock,
         None,
+        None,
         open_semantic_input,
         SqliteAnalyticsInput::resumes_replay,
     )
@@ -510,6 +526,7 @@ impl Owner {
             config,
             clock,
             Some(store),
+            None,
             open_semantic_input,
             SqliteAnalyticsInput::resumes_replay,
         ))
@@ -551,16 +568,41 @@ impl Owner {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
             Err(error) => return Err(format!("step price custody: {error}")),
         };
-        Ok(start_thread(
+        let bounded = config.max_batches.is_some() || config.max_wall_time.is_some();
+        let resume_input = if bounded {
+            WarehouseAnalyticsInput::open_resume(
+                &options,
+                &config.namespace,
+                historical_prices.clone(),
+                store
+                    .manifest()
+                    .checkpoints
+                    .get(&config.namespace)
+                    .map(String::as_str),
+            )
+            .map_err(|error| format!("analytics drain resume: {error}"))?
+        } else {
+            None
+        };
+        let resume_drain = resume_input.is_some();
+        // The first publication uses the same snapshot that decided admission
+        // could wait, even if the Index or cache receipts change meanwhile.
+        let mut handle = start_thread(
             config,
             clock,
             Some(store),
+            resume_input,
             move |config| {
-                WarehouseAnalyticsInput::open(&options, &config.namespace)
-                    .map(|input| input.with_historical_prices(historical_prices.clone()))
+                WarehouseAnalyticsInput::open(&options, &config.namespace).map(|input| {
+                    input
+                        .with_historical_prices(historical_prices.clone())
+                        .with_bounded_drain(bounded)
+                })
             },
             |_| Ok(false),
-        ))
+        );
+        handle.resume_drain = resume_drain;
+        Ok(handle)
     }
 
     /// Read and publish one origin-local managed Antigravity snapshot.
@@ -641,12 +683,13 @@ fn start_thread<C, I>(
     config: AnalyticsWriterConfig,
     clock: Arc<C>,
     store: Option<Store<Arc<C>>>,
+    input: Option<I>,
     open_input: impl Fn(&AnalyticsWriterConfig) -> rusqlite::Result<I> + Send + 'static,
     resumes_replay: ReplayCheck,
 ) -> Handle
 where
     C: Clock + Send + Sync + 'static,
-    I: AnalyticsInput<Error = SqliteError>,
+    I: AnalyticsInput<Error = SqliteError> + Send + 'static,
 {
     let shared = Arc::new(Shared::new());
     let worker_shared = Arc::clone(&shared);
@@ -659,6 +702,7 @@ where
                 clock,
                 worker_shared,
                 store,
+                input,
                 open_input,
                 resumes_replay,
             )
@@ -667,6 +711,7 @@ where
     Handle {
         shared,
         thread: Some(thread),
+        resume_drain: false,
     }
 }
 
@@ -720,6 +765,7 @@ struct Chain {
     operation: Operation,
     retry_at: Option<i64>,
     drain_complete: bool,
+    batches: usize,
 }
 
 impl Chain {
@@ -733,6 +779,7 @@ impl Chain {
             operation,
             retry_at: None,
             drain_complete: false,
+            batches: 0,
         }
     }
 }
@@ -750,6 +797,7 @@ enum ChainEvent {
     Published {
         complete: bool,
     },
+    Yield,
     Succeeded(Operation),
     Failed {
         resume: Operation,
@@ -770,6 +818,7 @@ enum ChainEffect {
     Progress(u64),
     Retrying(u32),
     Success(u64),
+    Partial(u64, usize),
     Refused {
         generation: u64,
         exhausted: Option<u32>,
@@ -832,9 +881,14 @@ impl Scheduler {
             ChainEvent::Published { complete } => {
                 let chain = self.active.as_mut().expect("active publication chain");
                 chain.drain_complete = complete;
+                chain.batches += 1;
                 chain.operation = Operation::Compact;
                 chain.retry_at = None;
                 ChainEffect::Progress(chain.captured_generation)
+            }
+            ChainEvent::Yield => {
+                let chain = self.active.take().expect("active publication chain");
+                ChainEffect::Partial(chain.captured_generation, chain.batches)
             }
             ChainEvent::Succeeded(operation) => {
                 let chain = self.active.as_mut().expect("active operation chain");
@@ -1038,6 +1092,7 @@ fn run<C, I>(
     clock: Arc<C>,
     shared: Arc<Shared>,
     mut store: Option<Store<Arc<C>>>,
+    mut input: Option<I>,
     open_input: impl Fn(&AnalyticsWriterConfig) -> rusqlite::Result<I>,
     resumes_replay: ReplayCheck,
 ) where
@@ -1045,10 +1100,16 @@ fn run<C, I>(
     I: AnalyticsInput<Error = SqliteError>,
 {
     let mut scheduler = Scheduler::new(clock.now_ms());
-    let mut input = None;
-    while let Some(operation) =
-        next_operation(&shared, &clock, &mut scheduler, store.is_some(), &mut input)
-    {
+    // The one-shot request includes time spent waiting for native admission.
+    let mut drain_started = Instant::now();
+    while let Some(operation) = next_operation(
+        &shared,
+        &clock,
+        &mut scheduler,
+        store.is_some(),
+        &mut input,
+        &mut drain_started,
+    ) {
         let (event, reason) = match operation {
             Operation::Open => match Store::open_with_clock(&config.store_root, Arc::clone(&clock))
             {
@@ -1138,7 +1199,21 @@ fn run<C, I>(
                     .expect("opened store")
                     .compact(&config.compaction_policy)
                 {
-                    Ok(_) => (ChainEvent::Succeeded(operation), None),
+                    Ok(_) => {
+                        let chain = scheduler.active.as_ref().expect("active compaction chain");
+                        let budget_reached = config
+                            .max_batches
+                            .is_some_and(|limit| chain.batches >= limit.get())
+                            || config
+                                .max_wall_time
+                                .is_some_and(|limit| drain_started.elapsed() >= limit);
+                        if !chain.drain_complete && budget_reached {
+                            input = None;
+                            (ChainEvent::Yield, None)
+                        } else {
+                            (ChainEvent::Succeeded(operation), None)
+                        }
+                    }
                     Err(error) => (
                         ChainEvent::Failed {
                             resume: Operation::Reload(Resume::Compact),
@@ -1174,6 +1249,12 @@ fn run<C, I>(
             },
         };
         let effect = scheduler.transition(event, clock.now_ms());
+        if matches!(
+            effect,
+            ChainEffect::Success(_) | ChainEffect::Partial(..) | ChainEffect::Refused { .. }
+        ) {
+            drain_started = Instant::now();
+        }
         if matches!(effect, ChainEffect::Refused { .. }) {
             input = None;
         }
@@ -1197,6 +1278,7 @@ fn next_operation<C: Clock, I>(
     scheduler: &mut Scheduler,
     has_store: bool,
     input: &mut Option<I>,
+    drain_started: &mut Instant,
 ) -> Option<Operation> {
     let mut state = lock(&shared.state);
     loop {
@@ -1209,6 +1291,7 @@ fn next_operation<C: Clock, I>(
             let effect = scheduler.transition(ChainEvent::Cancel { generation }, clock.now_ms());
             if matches!(effect, ChainEffect::Cancelled(_)) {
                 *input = None;
+                *drain_started = Instant::now();
             }
             apply_effect(&mut state, effect, None);
         }
@@ -1289,6 +1372,9 @@ fn apply_effect(state: &mut State, effect: ChainEffect, reason: Option<&str>) {
             return;
         }
         ChainEffect::Success(generation) => (generation, AnalyticsWriterStatus::Idle),
+        ChainEffect::Partial(generation, batches) => {
+            (generation, AnalyticsWriterStatus::Partial { batches })
+        }
         ChainEffect::Refused {
             generation,
             exhausted,
@@ -1612,6 +1698,7 @@ mod tests {
                 expected_active: Some(Chain {
                     operation: Operation::Compact,
                     retry_at: None,
+                    batches: 1,
                     ..failed.clone()
                 }),
                 expected_suspended: None,
@@ -2024,6 +2111,7 @@ mod tests {
                 clock,
                 worker_shared,
                 None,
+                None,
                 open_semantic_input,
                 SqliteAnalyticsInput::resumes_replay,
             )
@@ -2031,6 +2119,7 @@ mod tests {
         Handle {
             shared,
             thread: Some(thread),
+            resume_drain: false,
         }
     }
 

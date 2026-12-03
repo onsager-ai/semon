@@ -270,7 +270,7 @@ fn emit_catalog_publish_attempt(
 // v61: source-relative image ranges and scalar checkpoints for selected reads.
 // v62: assistant result positions for warehouse Home metadata and hydration.
 /// v65: body UIDs identify exact origin-local projected payloads.
-pub(crate) const SCHEMA_VERSION: i64 = 65;
+pub(crate) const SCHEMA_VERSION: i64 = 66;
 
 /// How long a write waits for another process's transaction. Tests wait
 /// less, so the busy paths they drive stay quick.
@@ -5125,8 +5125,19 @@ pub(crate) fn current_or_fresh(connection: &Connection) -> io::Result<bool> {
 /// before changing durable rows or proof metadata. Writers that touch archive
 /// custody validate only the selected marker at that call site.
 pub(crate) fn require_current_sql(connection: &Connection) -> rusqlite::Result<()> {
+    if current_or_fresh_sql(connection)? {
+        Ok(())
+    } else {
+        Err(rusqlite::Error::InvalidParameterName(
+            "session index is not initialized".to_owned(),
+        ))
+    }
+}
+
+pub(crate) fn current_or_fresh_sql(connection: &Connection) -> rusqlite::Result<bool> {
     match qualify_contract(connection)? {
-        Init::Ready => Ok(()),
+        Init::Ready => Ok(true),
+        Init::Fresh => Ok(false),
         Init::Unsupported(reason) => Err(rusqlite::Error::InvalidParameterName(
             unsupported_message(connection, reason),
         )),
@@ -5702,18 +5713,6 @@ fn read_tree_summary_header(
     Ok(Some(record.summary))
 }
 
-pub(crate) fn committed_codex_lifecycle(
-    connection: &Connection,
-    path: &str,
-    ledger: &Ledger,
-    native_id: &str,
-) -> rusqlite::Result<Option<crate::TurnLifecycle>> {
-    let mut statement = connection.prepare_cached(NATIVE_METADATA_VALUE)?;
-    Ok(read_tree_summary_header(&mut statement, path, ledger)?
-        .and_then(|summary| summary.codex_turn.owned(native_id))
-        .map(|turn| turn.with_generation(&ledger.prefix)))
-}
-
 fn write_tree_summary(
     transaction: &Transaction<'_>,
     path: &str,
@@ -6273,7 +6272,7 @@ pub(crate) fn warehouse_has_codex_usage(
     native_usage::normalized(connection, path, ledger)
 }
 
-/// Read the latest session usage marker from the admitted Copilot prefix.
+/// Verify the committed Copilot start and read the latest usage marker, if any.
 pub(crate) fn warehouse_copilot_coverage(
     connection: &Connection,
     source: i64,
@@ -6289,13 +6288,16 @@ pub(crate) fn warehouse_copilot_coverage(
     let offset = i64::try_from(expected.offset).map_err(|_| rusqlite::Error::InvalidQuery)?;
     let coverage: Option<String> = connection
         .prepare_cached(
-            "SELECT u.coverage FROM fact_usage_observation u
-             WHERE u.source=?1 AND u.kind='cumulative_snapshot' AND u.scope='session'
-               AND u.item=0 AND u.pos>=0 AND u.pos<?2
-               AND EXISTS(SELECT 1 FROM fact_session_observation s
-                          WHERE s.source=u.source AND s.kind='session-id' AND s.pos=0
-                            AND s.block=0 AND s.native_id=?3)
-             ORDER BY u.pos DESC LIMIT 1",
+            "SELECT coalesce((
+                 SELECT u.coverage FROM fact_usage_observation u
+                 WHERE u.source=s.source AND u.kind='cumulative_snapshot' AND u.scope='session'
+                   AND u.item=0 AND u.pos>=0 AND u.pos<?2
+                 ORDER BY u.pos DESC LIMIT 1
+             ), 'none')
+             FROM fact_session_observation s
+             WHERE s.source=?1 AND s.kind='session-id' AND s.pos=0
+               AND s.block=0 AND s.native_id=?3
+             LIMIT 1",
         )?
         .query_row(params![source, offset, native_id], |row| row.get(0))
         .optional()?;

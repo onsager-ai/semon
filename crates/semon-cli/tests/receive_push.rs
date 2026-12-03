@@ -98,6 +98,7 @@ impl Fixture {
             .args(extra)
             .env("HOME", self.path("home"))
             .env("XDG_STATE_HOME", self.path("receiver-state"))
+            .env("SEMON_PRICING_REFRESH", "off")
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .spawn()
