@@ -1169,7 +1169,7 @@ def day_attribution(steps, anti, anti_last, machines, local_host, manifest, sour
                 counts["cross_host_matches"] += 1
                 caller_key_matches[caller] += 1
         billed[(route, access)].append((host, step))
-    if anti:
+    if anti and not step_coverage_cause:
         anti_fallback = next(iter(anti_machine_hosts)) if len(anti_machine_hosts) == 1 else fallback_host or "unknown"
         billed[("google_ultra", "subscription")] = [
             (host_label(row["host"]) if row.get("host") else anti_fallback, row) for row in anti

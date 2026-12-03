@@ -142,20 +142,28 @@ class MagpieDigestTests(unittest.TestCase):
         self.assertTrue(query.call_args_list[1].args[1].rstrip().endswith("LIMIT 4"))
 
     def test_unrecoverable_step_truncation_preserves_aggregate_totals(self):
-        aggregate = aggregate_response("1", [record("step", date_key=20261202, repo_key=SEMON_REPO,
-            harness_key="codex", model_key="gpt-6.2-sol", cache_unknown=False, context_threshold=0,
-            input_tokens=100, output_tokens=20, cache_read_tokens=30, cache_write_tokens=10,
-            total_tokens=160, usd_est=0.25)])
+        aggregate = aggregate_response("1", [step(usd_est=0.25), anti(calls=2, usd_est=3)])
         with (patch.object(digest, "STEP_PAGE_SIZE", 1),
               patch.object(digest, "query", side_effect=[aggregate, {"truncated": True}])):
             response, steps, cause = digest.report_rows("semon", (), 20261202)
         self.assertIsNone(steps)
         self.assertEqual(cause, "warehouse step query exceeded response limit")
-        report = readout(response["rows"][:1], magpie=magpie_day([gateway_call()]),
+        report = readout(response["rows"][:2], magpie=magpie_day([gateway_call()]),
                          step_coverage_cause=cause, route_steps=steps)
-        self.assertEqual(report["by_harness_model"][0]["total_tokens"], 160)
-        self.assertEqual(report["reconciliation"]["status"], "coverage_unknown")
         self.assertEqual(report["by_route"], [])
+        self.assertEqual(report["by_lane"][0]["total_tokens"], 320)
+        self.assertEqual(report["by_lane"][0]["usd_est"], 3.25)
+        models = {row["harness"]: (row["total_tokens"], row["usd_est"])
+                  for row in report["by_harness_model"]}
+        self.assertEqual(models, {"antigravity": (160, 3), "codex": (160, 0.25)})
+        views = report["antigravity_views"]
+        self.assertEqual(views["list_equivalent"]["today"]["usd_est"], 3)
+        self.assertEqual(views["digest_headline_view"]["today_fact_step"]["usd_est"], 0.25)
+        ultra = report["freshness"]["routes"][0]
+        self.assertEqual(ultra["route"], "google_ultra")
+        self.assertEqual(ultra["calls_today"], 2)
+        self.assertEqual(ultra["last_call_utc"], ANTI_TS)
+        self.assertEqual(report["reconciliation"]["status"], "coverage_unknown")
         self.assertEqual(report["reconciliation"]["cause"], cause)
 
     def test_step_query_failure_preserves_aggregate_and_degrades_coverage(self):
