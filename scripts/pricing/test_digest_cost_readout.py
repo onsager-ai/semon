@@ -168,10 +168,12 @@ class MagpieDigestTests(unittest.TestCase):
             with self.subTest(failure=type(failure).__name__):
                 output = io.StringIO()
                 with (patch("sys.argv", ["digest", "--date", str(TODAY), "--no-agy-poll",
-                                          "--no-analytics-manifest", "--no-magpie", "--ag-log-glob", NO_LOGS]),
+                                          "--no-analytics-manifest", "--ag-log-glob", NO_LOGS]),
                       patch.object(digest, "query", side_effect=[aggregate, failure]),
+                      patch.object(digest, "read_magpie") as read_magpie,
                       redirect_stdout(output)):
                     digest.main()
+                read_magpie.assert_not_called()
                 report = json.loads(output.getvalue())
                 self.assertEqual(report["by_harness_model"][0]["total_tokens"], 160)
                 self.assertEqual(report["by_harness_model"][0]["usd_est"], 0.25)
@@ -272,6 +274,69 @@ class MagpieDigestTests(unittest.TestCase):
         lane = report["by_lane"][0]
         self.assertEqual(sum(row["tokens"] for row in routes.values()), lane["total_tokens"])
         self.assertEqual(sum(row["usd_est"] for row in routes.values()), lane["usd_est"])
+
+    def test_cli_uses_warehouse_hosts_for_antigravity_t3_and_google_ultra(self):
+        fresh, stale = SOURCE_FRESH["antigravity_latest_turn_utc"], ANTI_TS
+        aggregate = aggregate_response("1", [anti(host="warehouse-host"), anti(host="other-origin")])
+        aggregate["rows"][-1:] = [
+            record("machine_freshness", machine_key="origin-a", display_name="warehouse-host",
+                   claude=None, codex=None, antigravity=fresh),
+            record("machine_freshness", machine_key="origin-b", display_name="other-origin",
+                   claude=None, codex=None, antigravity=stale),
+            record("machine_freshness", machine_key="origin-c", display_name="transcript-only",
+                   claude=None, codex=None, antigravity=fresh),
+            record("t3_freshness", machine_key="t3-host", materialized_at=fresh, latest_run_at=stale),
+            record("t3_freshness", machine_key="t3-remote", materialized_at=None, latest_run_at=stale),
+        ]
+        output = io.StringIO()
+        argv = ["digest", "--date", str(TODAY), "--no-agy-poll",
+                "--no-analytics-manifest", "--no-magpie", "--ag-log-glob", NO_LOGS]
+        with (patch("sys.argv", argv), patch.object(digest, "datetime", wraps=datetime) as clock,
+              patch.object(digest, "query", side_effect=[aggregate, {"snapshot": "1", "rows": []}]),
+              redirect_stdout(output)):
+            clock.now.return_value = GENERATED
+            digest.main()
+
+        report = json.loads(output.getvalue())
+        harnesses = report["freshness"]["harnesses"]
+        antigravity = {row["host"]: row for row in harnesses if row["harness"] == "antigravity"}
+        t3 = {row["host"]: row for row in harnesses if row["harness"] == "t3"}
+        self.assertEqual(set(antigravity), {"warehouse-host", "other-origin", "transcript-only"})
+        self.assertEqual(antigravity["warehouse-host"]["machine_key"], "origin-a")
+        self.assertEqual(antigravity["warehouse-host"]["status"], "fresh")
+        self.assertEqual(set(t3), {"t3-host", "t3-remote"})
+        self.assertEqual(t3["t3-host"]["last_ingest_utc"], fresh)
+        self.assertEqual(t3["t3-remote"]["last_ingest_utc"], stale)
+        for row in (antigravity["other-origin"], t3["t3-remote"]):
+            self.assertEqual(row["status"], "stale")
+            self.assertTrue(row["cause"])
+        for rows in (report["by_route"], report["freshness"]["routes"]):
+            google_ultra = next(row for row in rows if row["route"] == "google_ultra")
+            self.assertEqual(google_ultra["hosts"], ["other-origin", "warehouse-host"])
+
+    def test_warehouse_host_fallbacks_when_source_rows_lack_hosts(self):
+        machines = [("origin-a", "warehouse-host", None, None),
+                    ("origin-b", "other-origin", None, None, None)]
+        for origins, local_host, harness_host, route_hosts in (
+            (machines, None, "unknown", []),
+            (machines[:1], None, "warehouse-host", ["warehouse-host"]),
+            (machines, "explicit-host", "explicit-host", ["explicit-host"]),
+        ):
+            with self.subTest(origins=origins, local_host=local_host):
+                report = readout([anti()], machines=origins, local_host=local_host)
+                freshness = report["freshness"]
+                self.assertEqual(
+                    {row["harness"]: row["host"] for row in freshness["harnesses"]
+                     if row["harness"] in ("antigravity", "t3")},
+                    {"antigravity": harness_host, "t3": harness_host},
+                )
+                self.assertEqual(freshness["routes"][0]["hosts"], route_hosts)
+                self.assertEqual(report["by_route"][0]["hosts"], [harness_host])
+
+        machines[1] = ("origin-b", "other-origin", None, None, ANTI_TS)
+        report = readout([anti()], machines=machines)
+        self.assertEqual(report["freshness"]["routes"][0]["hosts"], ["other-origin"])
+        self.assertEqual(report["by_route"][0]["hosts"], ["other-origin"])
 
     def test_cli_reads_magpie_after_validating_warehouse_snapshot(self):
         events = []
@@ -564,7 +629,7 @@ class MagpieDigestTests(unittest.TestCase):
                                  manifest=digest.read_analytics_manifest(path), magpie=magpie_day())
                 harnesses = [row for row in report["freshness"]["harnesses"]
                              if row.get("machine_key") == "origin-skipped"]
-                self.assertEqual([row["status"] for row in harnesses], ["coverage_unknown", "coverage_unknown"])
+                self.assertEqual([row["status"] for row in harnesses], ["coverage_unknown"] * 3)
                 self.assertEqual(report["reconciliation"]["by_host"]["hp-code-1"]["status"], "coverage_unknown")
 
     def test_skipped_machine_without_dim_row_is_reported_with_or_without_gateway_calls(self):
@@ -601,9 +666,9 @@ class MagpieDigestTests(unittest.TestCase):
     def test_free_text_skipped_label_does_not_duplicate_machine_row(self):
         manifest = {**FRESH_MANIFEST, "skipped_machines": ["New host"]}
         report = readout([], machines=[("origin-a", "New host", None, None)], manifest=manifest)
-        self.assertEqual([row["host"] for row in report["freshness"]["harnesses"]
-                          if row["host"] == "New host"],
-                         ["New host", "New host"])
+        self.assertCountEqual([row["harness"] for row in report["freshness"]["harnesses"]
+                               if row["host"] == "New host"],
+                              ["antigravity", "claude", "codex", "t3"])
         self.assertEqual(list(report["reconciliation"]["by_host"]), ["New host"])
 
     def test_multiline_host_labels_render_as_single_line(self):
@@ -1337,7 +1402,7 @@ class DigestCostReadoutTests(unittest.TestCase):
         self.assertEqual(report["freshness"]["skipped_machines_count"], 2)
         self.assertEqual(report["freshness"]["skipped_machines"], ["hp-code-2"])
         harnesses = [row for row in report["freshness"]["harnesses"] if row.get("machine_key") == "origin-a"]
-        self.assertEqual([row["status"] for row in harnesses], ["coverage_unknown", "coverage_unknown"])
+        self.assertEqual([row["status"] for row in harnesses], ["coverage_unknown"] * 3)
         self.assertEqual(report["reconciliation"]["by_host"]["hp-code-2"]["status"], "coverage_unknown")
 
     def test_received_status_omits_unrenderable_name_without_marking_unknown_host(self):
@@ -1355,7 +1420,7 @@ class DigestCostReadoutTests(unittest.TestCase):
         self.assertEqual(freshness["skipped_machines"], [])
         self.assertEqual(freshness["today_coverage_label"], "partial: 1 machine(s) skipped")
         harnesses = [row for row in freshness["harnesses"] if row.get("machine_key") == "origin-a"]
-        self.assertEqual([row["status"] for row in harnesses], ["fresh", "fresh"])
+        self.assertEqual([row["status"] for row in harnesses], ["fresh"] * 3)
         self.assertEqual(report["reconciliation"]["by_host"]["unknown"]["status"], "ok")
 
     def test_received_status_preserves_literal_unknown_skipped_host(self):
@@ -1656,18 +1721,22 @@ class DigestCostReadoutTests(unittest.TestCase):
         sql = ("WITH anti_turns AS (" + anti_sql + ") SELECT * FROM anti_groups")
         sql = sql.replace("strftime(t.started_at, '%Y%m%d')", "strftime('%Y%m%d', t.started_at)")
         sql = sql.replace("AS TIMESTAMPTZ", "AS TEXT").replace(
-            "GROUP BY ALL", "GROUP BY date_key, repo_key, model_key, has_executed_model, is_priced")
+            "GROUP BY ALL", "GROUP BY date_key, host, repo_key, workspace_root, model_key, has_executed_model, is_priced")
         with closing(sqlite3.connect(":memory:")) as db:
             db.create_function("greatest", -1, max)
             db.executescript("""
-                CREATE TABLE dim_session (session_uid, repo_key, harness_key);
+                CREATE TABLE dim_session (session_uid, repo_key, harness_key, machine_key);
+                CREATE TABLE dim_machine (machine_key, display_name);
                 CREATE TABLE anti_thread_lookup (session_uid, run_id, repo_key, workspace_root);
                 CREATE TABLE fact_turn (
                     session_uid, started_at, run_id, executed_model, selected_model,
                     input_tokens, output_tokens, cached_input_tokens, cache_creation_tokens,
                     usd_est, reasoning_tokens
                 );
-                INSERT INTO dim_session VALUES ('private-session', 'unknown', 'antigravity');
+                INSERT INTO dim_machine VALUES ('origin-a', 'warehouse-host');
+                INSERT INTO dim_session VALUES
+                    ('private-session', 'unknown', 'antigravity', 'origin-a'),
+                    ('remote-session', 'unknown', 'antigravity', 'origin-b');
                 INSERT INTO fact_turn VALUES
                     ('private-session', '2026-12-02T08:00:00Z', 'private-run', 'executed', 'selected',
                      100, 20, 30, 10, 1.0, 8),
@@ -1677,15 +1746,18 @@ class DigestCostReadoutTests(unittest.TestCase):
                      7, NULL, NULL, NULL, NULL, NULL),
                     ('private-session', '2026-12-02T11:00:00Z', 'private-run-4', NULL, NULL,
                      NULL, NULL, 2, 3, NULL, NULL),
+                    ('remote-session', '2026-12-02T11:00:00Z', 'remote-run', NULL, NULL,
+                     NULL, NULL, 4, 2, NULL, NULL),
                     ('private-session', '2026-12-02T11:30:00Z', NULL, 'excluded', NULL,
                      100, 30, NULL, NULL, NULL, NULL);
             """)
             rows = db.execute(sql, ("2026-12-02T00:00:00Z", "2026-12-03T00:00:00Z")).fetchall()
         self.assertCountEqual(rows, [
-            (20261202, "unknown", None, "executed", 1, 1, 1, 60, 20, 30, 10, 120, 1.0),
-            (20261202, "unknown", None, "executed", 0, 1, 1, 5, 0, 0, 0, 5, 0.2),
-            (20261202, "unknown", None, "executed", 0, 0, 1, 7, 0, 0, 0, 7, None),
-            (20261202, "unknown", None, "unknown", 0, 0, 1, 0, 0, 2, 3, 5, None),
+            (20261202, "warehouse-host", "unknown", None, "executed", 1, 1, 1, 60, 20, 30, 10, 120, 1.0),
+            (20261202, "warehouse-host", "unknown", None, "executed", 0, 1, 1, 5, 0, 0, 0, 5, 0.2),
+            (20261202, "warehouse-host", "unknown", None, "executed", 0, 0, 1, 7, 0, 0, 0, 7, None),
+            (20261202, "warehouse-host", "unknown", None, "unknown", 0, 0, 1, 0, 0, 2, 3, 5, None),
+            (20261202, "origin-b", "unknown", None, "unknown", 0, 0, 1, 0, 0, 4, 2, 6, None),
         ])
 
     def test_meta_sql_weights_todays_exclusive_steps_and_preserves_global_timestamps(self):
