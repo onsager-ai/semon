@@ -809,6 +809,32 @@ class MagpieDigestTests(unittest.TestCase):
         self.assertEqual(freshness[("hp-code-2", "claude")]["status"], "quiet")
         self.assertEqual(freshness[("hp-code-2", "codex")]["status"], "stale")
 
+    def test_recent_identified_call_cannot_mask_overdue_unidentified_call(self):
+        machines = [("origin-local", "hp-code-2", None, "2026-12-02T12:00:00Z")]
+        calls = [gateway_call("openrouter", stamp="2026-12-02T14:10:00Z"),
+                 gateway_call("codex", stamp="2026-12-02T14:55:00Z")]
+        report = readout([], machines=machines, magpie=magpie_day(calls))
+        codex = next(row for row in report["freshness"]["harnesses"] if row["harness"] == "codex")
+        self.assertEqual(codex["status"], "coverage_unknown")
+        self.assertEqual(codex["cause"], "newer gateway calls lack harness identity")
+
+    def test_freshness_requires_ingest_in_utc_magpie_window(self):
+        generated = datetime(2026, 12, 2, 0, 15, tzinfo=timezone.utc)
+        prior_day = "2026-12-01T20:00:00Z"
+        old_ingest_cause = "last warehouse ingest predates today's Magpie window"
+        for ingest, call, status, cause in (
+            (prior_day, None, "coverage_unknown", old_ingest_cause),
+            (prior_day, "2026-12-02T00:10:00Z", "coverage_unknown", old_ingest_cause),
+            (prior_day, "2026-12-02T00:01:00Z", "stale", "gateway calls lead warehouse ingest by up to 241m"),
+            (None, None, "coverage_unknown", old_ingest_cause),
+        ):
+            with self.subTest(ingest=ingest, call=call):
+                machines = [("origin-local", "hp-code-2", None, ingest)]
+                calls = [gateway_call("codex", stamp=call)] if call else []
+                report = readout([], machines=machines, magpie=magpie_day(calls), generated=generated)
+                codex = next(row for row in report["freshness"]["harnesses"] if row["harness"] == "codex")
+                self.assertEqual((codex["status"], codex["cause"]), (status, cause))
+
     def test_recent_ingest_during_inventory_is_fresh_but_coverage_is_partial(self):
         cursor = {"phase": "inventory", "backfill_pct": 37}
         manifest = {**FRESH_MANIFEST, "warehouse_cursor_phase": cursor, "origin_cursors": {"origin-local": cursor}}

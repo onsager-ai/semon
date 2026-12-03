@@ -934,7 +934,8 @@ def antigravity_origins(machines):
 
 
 def host_harness_freshness(machines, cursors, skipped, sources, local_host, gateway_calls, magpie_cause,
-                           now, threshold, *, t3_sources=None):
+                           today, now, threshold, *, t3_sources=None):
+    day_start = midnight(today)
     name_counts = defaultdict(int)
     for _, host, *_ in machines:
         name_counts[host] += 1
@@ -982,20 +983,21 @@ def host_harness_freshness(machines, cursors, skipped, sources, local_host, gate
             status, cause = "stale", sources[harness]["cause"] or "last warehouse ingest exceeds the freshness threshold"
         elif magpie_cause:
             status, cause = "coverage_unknown", magpie_cause
-        elif not newer_calls and not newer_unknown:
-            status, cause = "quiet", "no newer gateway calls since last ingest"
-        elif not newer_calls:
-            if all(now - call <= FLUSH_GRACE for call in newer_unknown):
-                status, cause = "fresh", "latest gateway call is within the 10m flush grace"
-            else:
-                status, cause = "coverage_unknown", "newer gateway calls lack harness identity"
-        elif latest and now - latest <= FLUSH_GRACE and not any(
-                now - call > FLUSH_GRACE for call in newer_calls):
-            status, cause = "fresh", "latest gateway call is within the 10m flush grace"
-        else:
+        elif any(now - call > FLUSH_GRACE for call in newer_calls):
             lag = (latest - stamp).total_seconds() / 60 if stamp and latest else None
             status, cause = "stale", (f"gateway calls lead warehouse ingest by up to {lag:.0f}m" if lag is not None
                                        else "gateway calls are missing from warehouse ingest")
+        elif any(now - call > FLUSH_GRACE for call in newer_unknown):
+            status, cause = "coverage_unknown", "newer gateway calls lack harness identity"
+        elif newer_calls or newer_unknown:
+            if stamp is not None and stamp >= day_start:
+                status, cause = "fresh", "latest gateway call is within the 10m flush grace"
+            else:
+                status, cause = "coverage_unknown", "last warehouse ingest predates today's Magpie window"
+        elif stamp is not None and stamp >= day_start:
+            status, cause = "quiet", "no newer gateway calls since last ingest"
+        else:
+            status, cause = "coverage_unknown", "last warehouse ingest predates today's Magpie window"
         entry = {"host": host, "harness": harness, "last_ingest_utc": utc_string(stamp),
                  "age_minutes": age, "status": status, "cause": cause}
         if machine_key is not None or (host in skipped and host not in known_labels):
@@ -1268,7 +1270,7 @@ def day_attribution(steps, anti, anti_last, machines, local_host, manifest, sour
 
     harnesses = host_harness_freshness(machines, host_cursors, skipped, sources, local_host,
                                        {key: calls.values() for key, calls in gateway_calls.items()},
-                                       reconciliation_cause, now, threshold, t3_sources=t3_sources)
+                                       reconciliation_cause, today, now, threshold, t3_sources=t3_sources)
     anti_hosts = sorted({host_label(row["host"]) for row in anti if row.get("host")} or anti_machine_hosts)
     if not anti_hosts and fallback_host is not None:
         anti_hosts = [fallback_host]
