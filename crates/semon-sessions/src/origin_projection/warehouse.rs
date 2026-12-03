@@ -201,6 +201,17 @@ enum Drain {
     },
 }
 
+// Resolve the native identity before applying a page boundary. Index the
+// lookup by (harness, native_id) so ranking touches only competing owners.
+const CANONICAL_OWNER: &str = "SELECT candidate.source
+    FROM dim_session candidate INDEXED BY session_native
+    CROSS JOIN warehouse_current current ON current.source=candidate.source
+    CROSS JOIN warehouse_source origin ON origin.source=candidate.source AND origin.origin=?1
+    CROSS JOIN lineage_member member ON member.source=candidate.source
+    CROSS JOIN lineage_group family ON family.id=member.component AND family.owner=candidate.source
+    WHERE candidate.harness=d.harness AND candidate.native_id=d.native_id
+    ORDER BY coalesce(candidate.last_ts,0) DESC,candidate.source DESC LIMIT 1";
+
 impl WarehouseAnalyticsInput {
     /// Open the local Index after admission. `namespace` is the analytics
     /// producer's namespace, distinct from the local Index storage binding.
@@ -395,19 +406,15 @@ impl WarehouseAnalyticsInput {
         limit: i64,
     ) -> rusqlite::Result<Vec<Owner>> {
         let upper = before.map_or(ceiling, |source| source - 1);
-        let mut statement = self.connection.prepare_cached(
+        let mut statement = self.connection.prepare_cached(&format!(
             "SELECT d.source,d.harness,d.native_id,d.lineage,d.parent_id,
                     coalesce(json_extract(header.metadata,'$.guardian_review'),0)
              FROM dim_session d
-             CROSS JOIN warehouse_current c ON c.source=d.source
-             CROSS JOIN warehouse_source s ON s.source=d.source AND s.origin=?1
-             CROSS JOIN lineage_member m ON m.source=d.source
-             CROSS JOIN lineage_group g ON g.id=m.component AND g.owner=d.source
              LEFT JOIN fact_session_observation header ON header.source=d.source
                  AND header.pos=-1 AND header.block=0 AND header.kind='header' AND header.occurrence=0
-             WHERE d.source<=?2
+             WHERE d.source<=?2 AND d.source=({CANONICAL_OWNER})
              ORDER BY d.source DESC LIMIT ?3",
-        )?;
+        ))?;
         statement
             .query_map(
                 params![self.storage_namespace.binding(), upper, limit],
@@ -427,7 +434,10 @@ impl WarehouseAnalyticsInput {
             return Ok(Vec::new());
         }
         self.connection
-            .prepare_cached(include_str!("warehouse_delta.sql"))?
+            .prepare_cached(&format!(
+                include_str!("warehouse_delta.sql"),
+                canonical_owner = CANONICAL_OWNER
+            ))?
             .query_map(
                 params![
                     self.storage_namespace.binding(),
@@ -896,10 +906,16 @@ impl WarehouseAnalyticsInput {
             return self
                 .connection
                 .query_row(
-                    "SELECT d.native_id FROM dim_session d JOIN warehouse_current c USING(source)
-                 WHERE d.harness='codex' AND d.native_id=?1 AND d.source<>?2
-                 GROUP BY d.native_id HAVING count(*)=1",
-                    params![owner.parent_id, owner.source],
+                    "SELECT d.native_id FROM dim_session d
+                     JOIN warehouse_current c USING(source)
+                     JOIN warehouse_source s ON s.source=d.source AND s.origin=?1
+                     WHERE d.harness='codex' AND d.native_id=?2 AND d.native_id<>?3
+                     LIMIT 1",
+                    params![
+                        self.storage_namespace.binding(),
+                        owner.parent_id,
+                        owner.native_id
+                    ],
                     |row| row.get(0),
                 )
                 .optional();

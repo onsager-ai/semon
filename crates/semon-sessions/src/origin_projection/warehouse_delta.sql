@@ -42,15 +42,17 @@ WITH RECURSIVE changed(source) AS (
     CROSS JOIN fact_agent_observation a ON a.call_id=call.call_id
     CROSS JOIN maintenance_cursor c ON c.source=a.source AND c.sidecar_revision=a.revision
     WHERE d.harness='claude'
+), canonical(owner) AS (
+    -- A changed source may have lost the native-identity ranking. Resolve
+    -- its winner before deduplicating and applying the ascending cursor.
+    SELECT DISTINCT ({canonical_owner}) FROM candidates k
+    CROSS JOIN dim_session d ON d.source=k.owner
+    CROSS JOIN warehouse_source s ON s.source=k.owner AND s.origin=?1
 )
 SELECT d.source,d.harness,d.native_id,d.lineage,d.parent_id,
        coalesce(json_extract(header.metadata,'$.guardian_review'),0)
-FROM candidates k
+FROM canonical k
 CROSS JOIN dim_session d ON d.source=k.owner
-CROSS JOIN warehouse_current c ON c.source=d.source
-CROSS JOIN warehouse_source s ON s.source=d.source AND s.origin=?1
-CROSS JOIN lineage_member m ON m.source=d.source
-CROSS JOIN lineage_group g ON g.id=m.component AND g.owner=d.source
 LEFT JOIN fact_session_observation header ON header.source=d.source
     AND header.pos=-1 AND header.block=0 AND header.kind='header' AND header.occurrence=0
 WHERE k.owner>?6
