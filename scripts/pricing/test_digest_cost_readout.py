@@ -180,7 +180,7 @@ class MagpieDigestTests(unittest.TestCase):
                 self.assertEqual(report["reconciliation"]["cause"], "warehouse step query failed")
                 self.assertTrue(all(row["status"] == "coverage_unknown"
                                     for row in report["reconciliation"]["by_host"].values()))
-                self.assertEqual(report["by_route"][0]["route"], "unmatched:codex")
+                self.assertEqual(report["by_route"], [])
 
     def test_step_pagination_retries_from_the_start_after_a_publish(self):
         pages = [

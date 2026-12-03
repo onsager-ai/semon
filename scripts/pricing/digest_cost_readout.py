@@ -1595,8 +1595,7 @@ def cost_readout(groups, meta_row, today, *, snapshot, generated=None,
         )
     if magpie is None:
         magpie = {"rows": [], "probes": {}, "truncated": False, "cause": "Magpie lookup unavailable"}
-    priced_steps = (today_steps if route_steps is None
-                    and step_coverage_cause != "warehouse step query exceeded response limit" else [])
+    priced_steps = (today_steps if route_steps is None and step_coverage_cause is None else [])
     if route_steps is not None:
         for kind, payload in route_steps:
             row = dict(payload, kind=kind)
