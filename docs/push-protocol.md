@@ -295,6 +295,13 @@ File identity, size and raw head are revalidated between slices; equal-length mo
 
 Full `/facts` requests optionally carry paired `push_observation_id` and `push_sequence` fields from that same allocator. Orphan markers are invalid; local/runtime facts omit both. The sender prepares the fence only after synchronizing targets to the exact completed sweep. A receiver serializes full facts and status observations together, records the full-facts fence, clears provisional proof on full inventory commit and rejects any later-arriving status at or below that sequence in the same observation. A higher-sequence fresh status may prove subsequent source changes without replacing the committed inventory. Legacy full facts remain accepted and clear provisional proof conservatively. Receiver status and generation metadata count against the machine quota and are included on restart; admitted growth reserves bounded metadata space before invalidating an old generation proof. Refused growth retains the previous accepted proof.
 
+Full facts can carry `host_id`, a domain-separated SHA-256 hash of the OS
+machine ID, and `analytics_namespace`, the existing sender-local analytics
+namespace when present. The sender reads the namespace without initializing
+analytics and sends only the hash of the OS identifier. Analytics
+materialization uses these fields to distinguish machines across hostname
+changes and receiver enrollments.
+
 ## Raw custody
 
 `machines/<machine-id>/archive/` is the receiver's raw archive (`semon_sessions::archive`):

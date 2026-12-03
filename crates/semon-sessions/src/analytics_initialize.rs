@@ -1,10 +1,6 @@
 //! Explicit producer admission, with no source refresh or publication.
 use crate::{analytics_namespace, analytics_writer::Owner, events::store};
-use std::{
-    collections::BTreeMap,
-    fs, io,
-    path::{Path, PathBuf},
-};
+use std::{collections::BTreeMap, fs, io, path::Path};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Binding {
@@ -41,7 +37,6 @@ pub enum ErrorKind {
     InconsistentState,
     WriterBusy,
     BindingMismatch,
-    ConflictingOrigin,
     Io,
     RandomnessUnavailable,
     Cancelled,
@@ -93,9 +88,6 @@ impl Error {
             ErrorKind::BindingMismatch => {
                 "Local analytics do not match the requested enrollment; existing data was preserved. Re-run connect against the matching setup, or see the analytics export/reset recovery guidance (docs/design/asi-store.md#generations-publication-and-versions) when ownership is unclear."
             }
-            ErrorKind::ConflictingOrigin => {
-                "This host already has a different origin in the shared analytics store. Use a separate --cache to change which copy is materialized."
-            }
             ErrorKind::Io => {
                 "Local analytics setup could not complete; nothing was deleted. Check the state directory's permissions and free space, then retry."
             }
@@ -124,18 +116,16 @@ pub fn initialize(
     cancelled: impl Fn() -> bool,
 ) -> Result<Initialized, Error> {
     let root = index_state(index)?.join("analytics-store");
-    initialize_at(index, &root, expected, None, cancelled)
+    initialize_at(index, &root, expected, false, cancelled)
 }
 
-/// Admit one native index into a shared store. Conflicting producer states are
-/// checked again under the shared writer lock before an identity can be created.
+/// Admit one native index into a shared store, qualifying custody again under the writer lock.
 pub fn initialize_shared(
     index: &Path,
     root: &Path,
-    conflicting_states: &[PathBuf],
     cancelled: impl Fn() -> bool,
 ) -> Result<Initialized, Error> {
-    initialize_at(index, root, None, Some(conflicting_states), cancelled)
+    initialize_at(index, root, None, true, cancelled)
 }
 
 fn index_state(index: &Path) -> Result<&Path, Error> {
@@ -149,7 +139,7 @@ fn initialize_at(
     index: &Path,
     root: &Path,
     expected: Option<&Binding>,
-    shared: Option<&[PathBuf]>,
+    shared: bool,
     cancelled: impl Fn() -> bool,
 ) -> Result<Initialized, Error> {
     let state = index_state(index)?;
@@ -201,7 +191,7 @@ fn initialize_at(
 pub fn read_binding(index: &Path) -> Result<Option<Binding>, Error> {
     let state = index_state(index)?;
     let (identity, incarnation) =
-        qualify(index, state, &state.join("analytics-store"), None, None)?;
+        qualify(index, state, &state.join("analytics-store"), None, false)?;
     Ok(identity
         .zip(incarnation)
         .map(|(identity, incarnation)| identity.binding(incarnation)))
@@ -220,7 +210,7 @@ fn qualify(
     state: &Path,
     root: &Path,
     expected: Option<&Binding>,
-    shared: Option<&[PathBuf]>,
+    shared: bool,
 ) -> Result<(Option<analytics_namespace::Identity>, Option<String>), Error> {
     safe_ancestors(state)?;
     qualify_store_paths(root)?;
@@ -238,7 +228,7 @@ fn qualify(
             }
         }
     }
-    let identity = if let Some(conflicting_states) = shared {
+    let identity = if shared {
         let local_state = index_state(root)?;
         let received_id = state.file_name().and_then(|name| name.to_str());
         let is_received = state.parent() == Some(root.join("received-indexes").as_path())
@@ -246,18 +236,7 @@ fn qualify(
         if state != local_state && !is_received {
             return Err(Error::new(ErrorKind::InconsistentState, Stage::Preflight));
         }
-        let manifest = qualify_shared(root)?;
-        if let Some(manifest) = manifest {
-            for conflict in conflicting_states {
-                if analytics_namespace::read_file(conflict)?.is_some_and(|identity| {
-                    manifest
-                        .origin_incarnations
-                        .contains_key(&identity.namespace)
-                }) {
-                    return Err(Error::new(ErrorKind::ConflictingOrigin, Stage::Store));
-                }
-            }
-        }
+        qualify_shared(root)?;
         analytics_namespace::read_file(state)?
     } else {
         analytics_namespace::read_identity(state)?
@@ -279,7 +258,7 @@ fn qualify(
             return Err(Error::new(ErrorKind::BindingMismatch, Stage::Preflight));
         }
     }
-    if shared.is_none() {
+    if !shared {
         semon_asi::qualify_local_store(
             root,
             identity

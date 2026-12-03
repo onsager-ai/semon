@@ -157,6 +157,7 @@ impl Fixture {
             .arg("--cache")
             .arg(self.path("state/index.json"))
             .env("HOME", &home)
+            .env("SEMON_HOST_ID_PATH", self.path("home/machine-id"))
             .env("XDG_CONFIG_HOME", self.path("config"))
             .env("XDG_STATE_HOME", self.path("state"));
         command
@@ -323,6 +324,7 @@ fn push_carries_only_typed_card_text_in_facts_and_query_merges_hosts() {
     let namespace = semon_sessions::read_analytics_namespace(&fixture.path("state"))
         .unwrap()
         .unwrap();
+    assert_eq!(facts["analytics_namespace"], namespace);
     assert_eq!(
         *remote,
         json!({
@@ -403,6 +405,7 @@ fn push_copies_a_home_into_semon_receive() {
         .as_bytes(),
     );
     fixture.write("home/claude/settings.json", b"{\"NEVER\":\"SENT\"}");
+    fixture.write("home/machine-id", b"11111111111111111111111111111111\n");
 
     let pushed = fixture.push(&url);
     assert_ok(&pushed, "the first push");
@@ -414,6 +417,12 @@ fn push_copies_a_home_into_semon_receive() {
     assert!(!machine.join("claude/settings.json").exists());
     let facts = semon_sessions::read_facts(&machine.join("facts.json")).unwrap();
     assert_eq!(facts.hostname, "laptop");
+    assert_eq!(
+        facts.host_id.as_deref(),
+        Some("host-id:36e593bd7b71bfcd0d3796c23b8e5cf47b9366f55925f9ed2678324efdeda747")
+    );
+    assert!(facts.analytics_namespace.is_none());
+    assert!(!fixture.path("state/analytics-namespace").exists());
 
     // The native Viewer tree names both pushed sessions and their machine.
     let tree = fixture.tree();

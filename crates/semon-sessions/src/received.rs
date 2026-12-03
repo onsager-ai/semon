@@ -72,6 +72,7 @@ pub struct ReceivedAnalyticsSource {
     pub id: String,
     pub owner_name: Option<String>,
     pub hostname: Option<String>,
+    pub origin_identity: Option<semon_asi::store::OriginIdentity>,
     pub options: Options,
     facts: Facts,
 }
@@ -181,6 +182,11 @@ impl ReceivedMachines {
                 .map(str::to_owned);
             let options = self.options_at(&name, &seen, &indexes.join(&seen.machine.id));
             let observed = facts.unwrap_or_default();
+            let origin_identity = semon_asi::store::MachineIdentity::new(
+                observed.analytics_namespace.as_deref(),
+                observed.host_id.as_deref(),
+            )
+            .map(|identity| identity.received(seen.machine.id.clone()));
             // Keep only the recorded inputs used by native warehouse admission
             // and projection. Runtime data stays with the receiver.
             let facts = Facts {
@@ -195,6 +201,7 @@ impl ReceivedMachines {
                 id: seen.machine.id,
                 owner_name: seen.machine.owner_name,
                 hostname,
+                origin_identity,
                 options,
                 facts,
             });

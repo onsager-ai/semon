@@ -1,13 +1,14 @@
 //! Native analytics publication over local and enrolled receiver sources.
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, VecDeque},
     fs, io,
     num::NonZeroUsize,
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 
+use semon_asi::store::{MachineIdentity, OriginIdentity};
 use semon_sessions::{AnalyticsWriterConfig, Options, ReceivedAnalyticsSource, ReceivedMachines};
 
 use crate::{MaterializeArgs, drain_warehouse, interrupt};
@@ -18,47 +19,12 @@ pub(crate) struct ReceivedArgs {
     pub exclude: Vec<String>,
 }
 
-enum Selection {
-    Include,
-    Excluded,
-    LocalCopy,
-    UnknownHost,
-}
-
 fn matches_name(source: &ReceivedAnalyticsSource, name: &str) -> bool {
-    source.id == name || matches_host(source, name)
-}
-
-fn matches_host(source: &ReceivedAnalyticsSource, name: &str) -> bool {
-    [source.owner_name.as_deref(), source.hostname.as_deref()]
-        .into_iter()
-        .flatten()
-        .any(|alias| alias.trim().eq_ignore_ascii_case(name))
-}
-
-fn resolve_targets(
-    sources: &[ReceivedAnalyticsSource],
-    no_local: bool,
-    exclude: &[String],
-    local_hostname: Option<&str>,
-) -> Vec<Selection> {
-    sources
-        .iter()
-        .map(|source| {
-            if !no_local && local_hostname.is_some_and(|host| matches_host(source, host)) {
-                Selection::LocalCopy
-            } else if exclude.iter().any(|name| matches_name(source, name)) {
-                Selection::Excluded
-            } else if !no_local
-                && (local_hostname.is_none()
-                    || (source.owner_name.is_none() && source.hostname.is_none()))
-            {
-                Selection::UnknownHost
-            } else {
-                Selection::Include
-            }
-        })
-        .collect()
+    source.id == name
+        || [source.owner_name.as_deref(), source.hostname.as_deref()]
+            .into_iter()
+            .flatten()
+            .any(|alias| alias.trim().eq_ignore_ascii_case(name))
 }
 
 pub(crate) fn run_received(args: MaterializeArgs, received: ReceivedArgs) -> Result<(), String> {
@@ -95,7 +61,6 @@ pub(crate) fn run_received(args: MaterializeArgs, received: ReceivedArgs) -> Res
         }
     }
     let machines = ReceivedMachines::new(receiver, &options);
-    let local_hostname = semon_sessions::observed_local_hostname(&options);
 
     let stop = semon_push::Stop::new();
     if args.watch {
@@ -109,13 +74,7 @@ pub(crate) fn run_received(args: MaterializeArgs, received: ReceivedArgs) -> Res
             let sources = machines
                 .analytics_sources(&root.join("received-indexes"))
                 .map_err(|error| format!("--machines {}: {error}", machines.dir().display()))?;
-            let targets = targets_for_pass(
-                &sources,
-                &received,
-                &options,
-                local_hostname.as_deref(),
-                &mut warned,
-            );
+            let targets = targets_for_pass(&sources, &received, &options, &root, &mut warned)?;
             let (batches, more_work) = drain_targets(targets, &args, &root, &stop, started)?;
             if first {
                 let progress = if more_work {
@@ -168,98 +127,100 @@ fn outside_receiver(path: &Path, receiver: &Path) -> Result<(), String> {
 
 struct Target<'a> {
     options: &'a Options,
-    display_name: Option<&'a str>,
+    display_name: Option<String>,
     received: Option<&'a ReceivedAnalyticsSource>,
-    conflicts: Vec<PathBuf>,
+    identity: OriginIdentity,
 }
 
 fn targets_for_pass<'a>(
     sources: &'a [ReceivedAnalyticsSource],
     received: &ReceivedArgs,
     local: &'a Options,
-    local_hostname: Option<&'a str>,
+    root: &Path,
     warned: &mut BTreeSet<String>,
-) -> Vec<Target<'a>> {
-    let selections = resolve_targets(
-        sources,
-        received.no_local,
-        &received.exclude,
-        local_hostname,
-    );
-    let local_state = local.cache.parent().expect("absolute cache path");
-    let state = |source: &ReceivedAnalyticsSource| {
-        source
-            .options
-            .cache
-            .parent()
-            .expect("received index state")
-            .to_path_buf()
-    };
+) -> Result<Vec<Target<'a>>, String> {
+    let manifest =
+        semon_sessions::analytics::qualify_shared(root).map_err(|error| error.to_string())?;
+    let local_origin =
+        (!received.no_local).then(|| semon_sessions::local_analytics_identity(local));
+    let local_identity = local_origin
+        .as_ref()
+        .and_then(OriginIdentity::machine_identity);
     let mut targets = Vec::new();
-    if !received.no_local {
+    if let Some(identity) = local_origin {
+        if let Some(manifest) = &manifest {
+            manifest
+                .check_origin_identity(identity.analytics_namespace.as_deref(), &identity)
+                .map_err(|error| error.to_string())?;
+        }
         targets.push(Target {
             options: local,
-            display_name: local_hostname,
+            display_name: semon_sessions::observed_local_hostname(local),
             received: None,
-            conflicts: sources
-                .iter()
-                .filter(|source| {
-                    local_hostname.is_none_or(|host| matches_host(source, host))
-                        || (source.owner_name.is_none() && source.hostname.is_none())
-                })
-                .map(state)
-                .collect(),
+            identity,
         });
     }
-    for (source, selection) in sources.iter().zip(selections) {
-        let reason = match selection {
-            Selection::Include => None,
-            Selection::Excluded => continue,
-            Selection::LocalCopy => {
-                Some("the received hostname or owner name matches the local hostname")
-            }
-            Selection::UnknownHost => {
-                Some("the local and received hostnames could not be distinguished")
-            }
-        };
-        if let Some(reason) = reason {
-            if warned.insert(source.id.clone()) {
+    let mut seen: Vec<(&str, MachineIdentity)> = Vec::new();
+    for source in sources {
+        if received
+            .exclude
+            .iter()
+            .any(|name| matches_name(source, name))
+        {
+            continue;
+        }
+        let Some((origin, identity)) = source
+            .origin_identity
+            .as_ref()
+            .and_then(|origin| origin.machine_identity().map(|identity| (origin, identity)))
+        else {
+            if warned.insert(format!("facts:{}", source.id)) {
                 eprintln!(
-                    "semon analytics materialize: skipping received machine {} because {reason}",
+                    "semon analytics materialize: skipping received machine {} because facts.json is missing, unreadable, or lacks a valid stable machine identity; refresh it with semon push",
+                    source.id
+                );
+            }
+            continue;
+        };
+        if let Some((other, _)) = seen.iter().find(|(_, other)| identity.matches(other)) {
+            return Err(format!(
+                "received enrollments {other} and {} represent the same machine; retry with --exclude-machine <ID> for one copy",
+                source.id
+            ));
+        }
+        let local_copy = local_identity
+            .as_ref()
+            .is_some_and(|local| local.matches(&identity));
+        seen.push((&source.id, identity));
+        if local_copy {
+            if warned.insert(format!("mirror:{}", source.id)) {
+                eprintln!(
+                    "semon analytics materialize: skipping received machine {} because its stable identity matches the local machine",
                     source.id
                 );
             }
             continue;
         }
-        let mut conflicts: Vec<_> = sources
-            .iter()
-            .filter(|other| {
-                other.id != source.id
-                    && source
-                        .hostname
-                        .as_deref()
-                        .zip(other.hostname.as_deref())
-                        .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
-            })
-            .map(state)
-            .collect();
-        if local_hostname.is_none_or(|host| matches_host(source, host))
-            || (source.owner_name.is_none() && source.hostname.is_none())
-        {
-            conflicts.push(local_state.to_path_buf());
+        if let Some(manifest) = &manifest {
+            manifest
+                .check_origin_identity(None, origin)
+                .map_err(|error| error.to_string())?;
         }
         targets.push(Target {
             options: &source.options,
-            display_name: source
-                .owner_name
-                .as_deref()
-                .or(source.hostname.as_deref())
-                .or(Some(&source.id)),
+            display_name: Some(
+                source
+                    .owner_name
+                    .as_ref()
+                    .or(source.hostname.as_ref())
+                    .unwrap_or(&source.id)
+                    .clone(),
+            ),
             received: Some(source),
-            conflicts,
+            identity: origin.clone(),
         });
     }
-    targets
+    Ok(targets)
 }
 
 fn drain_targets(
@@ -269,33 +230,39 @@ fn drain_targets(
     stop: &semon_push::Stop,
     started: Instant,
 ) -> Result<(usize, bool), String> {
+    let mut targets = VecDeque::from(targets);
     let mut batches = 0;
-    for (position, target) in targets.into_iter().enumerate() {
-        let max_batches = args
-            .max_batches
-            .map(|limit| limit.get().saturating_sub(batches));
+    let mut first = true;
+    while let Some(mut target) = targets.pop_front() {
         let max_wall_time = args
             .max_wall_time
             .map(|limit| limit.saturating_sub(started.elapsed()));
-        if max_batches == Some(0) || (position > 0 && max_wall_time == Some(Duration::ZERO)) {
+        if args.max_batches.is_some_and(|limit| batches >= limit.get())
+            || (!first && max_wall_time == Some(Duration::ZERO))
+        {
             return Ok((batches, true));
         }
+        first = false;
         let index = semon_sessions::analytics_index_path(&target.options.cache);
         let machine = target.received.map_or("local", |source| source.id.as_str());
         let initialized =
-            semon_sessions::analytics::initialize_shared(&index, root, &target.conflicts, || {
-                stop.is_stopped()
-            })
-            .map_err(|error| format!("machine {machine}: {error}"))?;
+            semon_sessions::analytics::initialize_shared(&index, root, || stop.is_stopped())
+                .map_err(|error| format!("machine {machine}: {error}"))?;
+        let namespace = initialized.binding.namespace;
         if let Some(source) = target.received {
             source
                 .sync_analytics_facts()
                 .map_err(|error| format!("machine {machine} facts: {error}"))?;
+        } else {
+            target.identity.analytics_namespace = Some(namespace.clone());
         }
-        let mut config = AnalyticsWriterConfig::new(initialized.binding.namespace, index, root);
-        config.machine_display_name = target.display_name.map(str::to_owned);
+        let mut config = AnalyticsWriterConfig::new(namespace, index, root);
+        config.machine_display_name = target.display_name.clone();
+        config.origin_identity = Some(target.identity.clone());
         config.input_budget = args.input_budget;
-        config.max_batches = max_batches.and_then(NonZeroUsize::new);
+        // A bounded pass gives each origin one batch before returning to an
+        // unfinished origin. The global budget counts only input batches.
+        config.max_batches = args.max_batches.map(|_| NonZeroUsize::MIN);
         config.max_wall_time = args
             .max_wall_time
             .map(|limit| limit.saturating_sub(started.elapsed()));
@@ -312,7 +279,7 @@ fn drain_targets(
             .map_err(|error| format!("machine {machine}: {error}"))?
             .is_some()
         {
-            return Ok((batches, true));
+            targets.push_back(target);
         }
     }
     Ok((batches, false))

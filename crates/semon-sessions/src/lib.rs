@@ -206,7 +206,8 @@ mod union;
 mod viewer;
 pub use facts::{
     FACTS_VERSION, Facts, FactsSource, NativeName, RUN_VARIABLES, RepoId, ReportedModelUsage,
-    ReportedRunSnapshot, local_facts, local_facts_in, local_runtime_facts, read_facts, write_facts,
+    ReportedRunSnapshot, local_analytics_identity, local_facts, local_facts_in,
+    local_runtime_facts, read_facts, write_facts,
 };
 pub use harness::{HARNESS_ICONS, HARNESSES, HarnessDefinition, harness};
 pub use inputs::{Input, InputRoot, inputs, is_input_path};

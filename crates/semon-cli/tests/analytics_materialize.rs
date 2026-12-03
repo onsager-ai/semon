@@ -16,6 +16,7 @@ fn materialize(home: &fixture::Fixture) -> Output {
 
 fn materialize_with(home: &fixture::Fixture, arguments: &[&str]) -> Output {
     home.command(env!("CARGO_BIN_EXE_semon"))
+        .env("SEMON_HOST_ID_PATH", home.root.join("machine-id"))
         .args(["analytics", "materialize", "--all", "--proc-root"])
         .arg(home.root.join("empty-proc"))
         .arg("--cache")
@@ -28,6 +29,23 @@ fn materialize_with(home: &fixture::Fixture, arguments: &[&str]) -> Output {
 const OWNER_MACHINE: &str = "machine-aaaaaaaaaaaaaaaa";
 const HOST_MACHINE: &str = "machine-bbbbbbbbbbbbbbbb";
 const LOCAL_MIRROR: &str = "machine-cccccccccccccccc";
+const NEW_ENROLLMENT: &str = "machine-dddddddddddddddd";
+const LOCAL_HOST_ID: &str =
+    "host-id:36e593bd7b71bfcd0d3796c23b8e5cf47b9366f55925f9ed2678324efdeda747";
+
+fn facts_path(home: &fixture::Fixture, id: &str) -> PathBuf {
+    home.root
+        .join("received/machines")
+        .join(id)
+        .join("facts.json")
+}
+
+fn edit_facts(home: &fixture::Fixture, id: &str, edit: impl FnOnce(&mut serde_json::Value)) {
+    let path = facts_path(home, id);
+    let mut facts = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    edit(&mut facts);
+    fs::write(path, serde_json::to_vec(&facts).unwrap()).unwrap();
+}
 
 fn write_registry(home: &fixture::Fixture, owner: &str) {
     use serde_json::json;
@@ -50,6 +68,7 @@ fn write_registry(home: &fixture::Fixture, owner: &str) {
 fn receiver_fixture() -> fixture::Fixture {
     let home = fixture::Fixture::new();
     home.write("empty-proc/sys/kernel/hostname", b"fixture-local\n");
+    home.write("machine-id", b"11111111111111111111111111111111\n");
     write_registry(&home, "Named remote");
     let claude = "projects/fixture/00000000-0000-4000-8000-000000000001.jsonl";
     let codex = "sessions/2026/10/03/rollout-2026-10-03T07-49-53-00000000-0000-4000-8000-000000000002.jsonl";
@@ -79,6 +98,11 @@ fn receiver_fixture() -> fixture::Fixture {
             &serde_json::to_vec(&semon_sessions::Facts {
                 version: semon_sessions::FACTS_VERSION,
                 hostname: hostname.into(),
+                host_id: Some(match id {
+                    LOCAL_MIRROR => LOCAL_HOST_ID.to_owned(),
+                    OWNER_MACHINE => format!("host-id:{}", "a".repeat(64)),
+                    _ => format!("host-id:{}", "b".repeat(64)),
+                }),
                 ..Default::default()
             })
             .unwrap(),
@@ -112,10 +136,45 @@ fn assert_success(output: Output) -> String {
 }
 
 #[cfg(unix)]
-#[test]
-fn multi_machine_materialize_preserves_receiver_and_local_totals() {
-    use std::os::unix::fs::PermissionsExt;
+struct ReadOnlyReceiver(Vec<(PathBuf, fs::Permissions)>);
 
+#[cfg(unix)]
+impl ReadOnlyReceiver {
+    fn new(root: &Path, entries: &BTreeMap<PathBuf, Option<Vec<u8>>>) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+
+        let mut guard = Self(Vec::new());
+        for (path, mode) in entries
+            .iter()
+            .map(|(path, content)| {
+                (
+                    path.as_path(),
+                    if content.is_none() { 0o555 } else { 0o444 },
+                )
+            })
+            .chain(std::iter::once((root, 0o555)))
+        {
+            guard
+                .0
+                .push((path.to_owned(), fs::metadata(path).unwrap().permissions()));
+            fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+        }
+        guard
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ReadOnlyReceiver {
+    fn drop(&mut self) {
+        for (path, permissions) in self.0.iter().rev() {
+            fs::set_permissions(path, permissions.clone()).unwrap();
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn multi_machine_materialize_preserves_read_only_receiver_and_local_totals() {
     let home = receiver_fixture();
     let store = home.root.join("state/analytics-store");
     let receiver = home.root.join("received");
@@ -125,25 +184,17 @@ fn multi_machine_materialize_preserves_receiver_and_local_totals() {
         .unwrap();
     let before = live_rows(&store);
     let receiver_before = receiver_snapshot(&receiver);
-    for (path, content) in &receiver_before {
-        fs::set_permissions(
-            path,
-            fs::Permissions::from_mode(if content.is_none() { 0o555 } else { 0o444 }),
-        )
-        .unwrap();
+    let _permissions = ReadOnlyReceiver::new(&receiver, &receiver_before);
+    // On CI, the runner cannot write these files even if the code tries.
+    if unsafe { libc::geteuid() } != 0 {
+        let error = fs::OpenOptions::new()
+            .write(true)
+            .open(receiver.join("enrollment/registry.json"))
+            .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
     }
-    fs::set_permissions(&receiver, fs::Permissions::from_mode(0o555)).unwrap();
 
     let output = materialize_with(&home, &["--machines", "received"]);
-    fs::set_permissions(&receiver, fs::Permissions::from_mode(0o755)).unwrap();
-    // Restore directory permissions for registry edits and fixture cleanup.
-    // Leave file modes alone: chmod changes ctime, which the native ledger
-    // tracks to detect rewrites even when mtime and size are unchanged.
-    for (path, content) in &receiver_before {
-        if content.is_none() {
-            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
-        }
-    }
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         stderr.contains(&format!("skipping received machine {LOCAL_MIRROR}")),
@@ -204,23 +255,6 @@ fn multi_machine_materialize_preserves_receiver_and_local_totals() {
         prior_live
     );
     assert_eq!(receiver_snapshot(&receiver), receiver_before);
-
-    // Registry name changes update the dimension without rewriting session facts.
-    fs::set_permissions(
-        receiver.join("enrollment/registry.json"),
-        fs::Permissions::from_mode(0o644),
-    )
-    .unwrap();
-    write_registry(&home, "Renamed remote");
-    assert_success(materialize_with(&home, &["--machines", "received"]));
-    let renamed = live_rows(&store);
-    assert_eq!(renamed["dim_machine"].len(), 3);
-    assert!(renamed["dim_machine"].contains(&vec![remote_owner, "Renamed remote".into()]));
-    let manifest = semon_asi::read_manifest(&store).unwrap().unwrap();
-    assert_eq!(
-        semon_asi::read_live_map(&store, &manifest).unwrap(),
-        prior_live
-    );
 }
 
 #[test]
@@ -287,18 +321,275 @@ fn multi_machine_batch_limit_is_shared_and_resumable() {
     ];
     for count in 1..=4 {
         let stdout = assert_success(materialize_with(&home, &options));
-        assert!(
-            stdout.contains(if count < 4 {
-                "more_work=true"
-            } else {
-                "more_work=false"
-            }),
-            "{stdout}"
-        );
+        if count < 4 {
+            assert!(stdout.contains("more_work=true"), "{stdout}");
+        }
         assert_eq!(live_session_rows(&store).len(), count);
     }
     let stdout = assert_success(materialize_with(&home, &options));
     assert!(stdout.contains("more_work=false"), "{stdout}");
+}
+
+#[test]
+fn local_mirror_identity_survives_fqdn_and_case_differences() {
+    let home = receiver_fixture();
+    let store = home.root.join("state/analytics-store");
+    edit_facts(&home, OWNER_MACHINE, |facts| {
+        facts["hostname"] = "box.example.lan".into();
+    });
+    edit_facts(&home, LOCAL_MIRROR, |facts| {
+        facts["hostname"] = "box".into()
+    });
+    for hostname in ["box.example.lan", "BOX"] {
+        home.write("empty-proc/sys/kernel/hostname", hostname.as_bytes());
+        let output = materialize_with(&home, &["--machines", "received"]);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(&format!("skipping received machine {LOCAL_MIRROR}")));
+        assert_success(output);
+        assert_eq!(live_session_rows(&store).len(), 4);
+        assert!(
+            live_rows(&store)["dim_machine"]
+                .iter()
+                .any(|row| row[1] == hostname)
+        );
+    }
+    assert!(!store.join("received-indexes").join(LOCAL_MIRROR).exists());
+}
+
+#[test]
+fn local_mirror_identity_survives_host_rename() {
+    let home = receiver_fixture();
+    let store = home.root.join("state/analytics-store");
+    edit_facts(&home, LOCAL_MIRROR, |facts| {
+        facts["hostname"] = "alpha".into()
+    });
+    for hostname in ["alpha", "beta"] {
+        home.write("empty-proc/sys/kernel/hostname", hostname.as_bytes());
+        let output = materialize_with(&home, &["--machines", "received"]);
+        assert!(
+            String::from_utf8_lossy(&output.stderr)
+                .contains(&format!("skipping received machine {LOCAL_MIRROR}"))
+        );
+        assert_success(output);
+        assert_eq!(live_session_rows(&store).len(), 4);
+        assert!(
+            live_rows(&store)["dim_machine"]
+                .iter()
+                .any(|row| row[1] == hostname)
+        );
+    }
+    assert!(!store.join("received-indexes").join(LOCAL_MIRROR).exists());
+}
+
+#[test]
+fn received_analytics_requires_valid_facts_even_with_owner_name() {
+    for case in ["missing", "unreadable", "absent", "invalid"] {
+        let home = receiver_fixture();
+        let store = home.root.join("state/analytics-store");
+        let path = facts_path(&home, OWNER_MACHINE);
+        match case {
+            "missing" => fs::remove_file(path).unwrap(),
+            "unreadable" => fs::write(path, b"invalid json").unwrap(),
+            "absent" => edit_facts(&home, OWNER_MACHINE, |facts| {
+                facts.as_object_mut().unwrap().remove("host_id");
+            }),
+            _ => edit_facts(&home, OWNER_MACHINE, |facts| {
+                facts["host_id"] = "host-id:bad".into();
+                facts["analytics_namespace"] = "origin-invalid".into();
+            }),
+        }
+        let output = materialize_with(&home, &["--machines", "received", "--no-local"]);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains(&format!("skipping received machine {OWNER_MACHINE}")),
+            "{case}: {stderr}"
+        );
+        assert!(stderr.contains("facts.json"), "{case}: {stderr}");
+        assert_success(output);
+        let rows = live_rows(&store);
+        assert_eq!(rows["dim_machine"].len(), 2);
+        assert_eq!(rows["fact_session"].len(), 2);
+        assert!(!store.join("received-indexes").join(OWNER_MACHINE).exists());
+    }
+}
+
+#[test]
+fn duplicate_received_identity_is_refused_without_hostnames() {
+    let home = receiver_fixture();
+    edit_facts(&home, OWNER_MACHINE, |facts| {
+        facts.as_object_mut().unwrap().remove("hostname");
+    });
+    edit_facts(&home, HOST_MACHINE, |facts| {
+        facts["hostname"] = "".into();
+        facts["host_id"] = format!("host-id:{}", "a".repeat(64)).into();
+    });
+    let result = materialize_with(&home, &["--machines", "received", "--no-local"]);
+    assert!(!result.status.success());
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(
+        stderr.contains(OWNER_MACHINE) && stderr.contains(HOST_MACHINE),
+        "{stderr}"
+    );
+    assert!(stderr.contains("--exclude-machine"), "{stderr}");
+    assert!(!home.root.join("state").exists());
+}
+
+#[test]
+fn a_reenrolled_machine_cannot_publish_a_second_origin() {
+    let home = receiver_fixture();
+    let store = home.root.join("state/analytics-store");
+    assert_success(materialize_with(&home, &["--machines", "received"]));
+    let before = receiver_snapshot(&store.join("analytics"));
+    let registry = home.root.join("received/enrollment/registry.json");
+    let updated = fs::read_to_string(&registry)
+        .unwrap()
+        .replace(OWNER_MACHINE, NEW_ENROLLMENT);
+    fs::write(registry, updated).unwrap();
+    fs::rename(
+        home.root.join("received/machines").join(OWNER_MACHINE),
+        home.root.join("received/machines").join(NEW_ENROLLMENT),
+    )
+    .unwrap();
+    let result = materialize_with(&home, &["--machines", "received"]);
+    assert!(!result.status.success());
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(
+        stderr.contains(OWNER_MACHINE) && stderr.contains(NEW_ENROLLMENT),
+        "{stderr}"
+    );
+    assert!(stderr.contains("--exclude-machine"), "{stderr}");
+    assert_eq!(receiver_snapshot(&store.join("analytics")), before);
+    assert!(!store.join("received-indexes").join(NEW_ENROLLMENT).exists());
+}
+
+#[test]
+fn local_namespace_matches_even_an_existing_manifest_without_origin_identities() {
+    let home = receiver_fixture();
+    let store = home.root.join("state/analytics-store");
+    assert_success(materialize(&home));
+    let path = store.join("analytics/manifest.json");
+    let mut manifest: serde_json::Value =
+        serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(manifest["schema_version"], 9);
+    manifest
+        .as_object_mut()
+        .unwrap()
+        .remove("origin_identities")
+        .unwrap();
+    fs::write(&path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    let local = semon_sessions::read_analytics_namespace(&home.root.join("state"))
+        .unwrap()
+        .unwrap();
+    edit_facts(&home, LOCAL_MIRROR, |facts| {
+        facts.as_object_mut().unwrap().remove("host_id");
+        facts["analytics_namespace"] = local.clone().into();
+    });
+    let before = fs::read(&path).unwrap();
+    let result = materialize_with(&home, &["--machines", "received", "--no-local"]);
+    assert!(!result.status.success());
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(
+        stderr.contains(&local) && stderr.contains(LOCAL_MIRROR),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains(&format!("--exclude-machine {LOCAL_MIRROR}")),
+        "{stderr}"
+    );
+    assert_eq!(fs::read(&path).unwrap(), before);
+    assert_success(materialize_with(&home, &["--machines", "received"]));
+    assert_eq!(live_session_rows(&store).len(), 4);
+}
+
+#[test]
+fn shared_batches_give_each_origin_a_turn() {
+    let home = receiver_fixture();
+    let store = home.root.join("state/analytics-store");
+    let stdout = assert_success(materialize_with(
+        &home,
+        &[
+            "--machines",
+            "received",
+            "--exclude-machine",
+            HOST_MACHINE,
+            "--max-batches",
+            "2",
+            "--batch-sessions",
+            "1",
+            "--batch-steps",
+            "1",
+        ],
+    ));
+    assert!(
+        stdout.contains("partial batches=2 more_work=true"),
+        "{stdout}"
+    );
+    let rows = live_rows(&store);
+    assert_eq!(rows["fact_session"].len(), 2);
+    assert!(
+        rows["dim_machine"]
+            .iter()
+            .any(|row| row[1] == "fixture-local")
+    );
+    assert!(
+        rows["dim_machine"]
+            .iter()
+            .any(|row| row[1] == "Named remote")
+    );
+}
+
+#[test]
+fn a_rename_does_not_spend_the_next_origins_batch() {
+    let home = receiver_fixture();
+    let store = home.root.join("state/analytics-store");
+    assert_success(materialize_with(
+        &home,
+        &[
+            "--machines",
+            "received",
+            "--no-local",
+            "--exclude-machine",
+            HOST_MACHINE,
+            "--exclude-machine",
+            LOCAL_MIRROR,
+            "--max-batches",
+            "1",
+        ],
+    ));
+    let manifest = semon_asi::read_manifest(&store).unwrap().unwrap();
+    let prior_live = semon_asi::read_live_map(&store, &manifest).unwrap();
+    assert_eq!(prior_live.len(), 1);
+    write_registry(&home, "Renamed remote");
+
+    assert_success(materialize_with(
+        &home,
+        &[
+            "--machines",
+            "received",
+            "--no-local",
+            "--exclude-machine",
+            LOCAL_MIRROR,
+            "--max-batches",
+            "1",
+        ],
+    ));
+    let rows = live_rows(&store);
+    assert!(
+        rows["dim_machine"]
+            .iter()
+            .any(|row| row[1] == "Renamed remote")
+    );
+    assert!(
+        rows["dim_machine"]
+            .iter()
+            .any(|row| row[1] == "remote-host")
+    );
+    assert_eq!(rows["fact_session"].len(), 2);
+    let manifest = semon_asi::read_manifest(&store).unwrap().unwrap();
+    let live = semon_asi::read_live_map(&store, &manifest).unwrap();
+    for (uid, generation) in prior_live {
+        assert_eq!(live[&uid], generation);
+    }
 }
 
 #[test]

@@ -49,6 +49,7 @@ pub struct AnalyticsWriterConfig {
     /// Origin namespace. This is deliberately caller-supplied.
     pub namespace: String,
     pub machine_display_name: Option<String>,
+    pub origin_identity: Option<semon_asi::store::OriginIdentity>,
     /// Read-only native Event Index path.
     pub index_path: PathBuf,
     /// Root that contains `analytics.lock` and the `analytics/` directory.
@@ -75,6 +76,7 @@ impl AnalyticsWriterConfig {
         Self {
             namespace: namespace.into(),
             machine_display_name: None,
+            origin_identity: None,
             index_path: index_path.into(),
             store_root: store_root.into(),
             interval: DEFAULT_ANALYTICS_WRITER_INTERVAL,
@@ -677,11 +679,25 @@ impl Owner {
             )
             .to_string());
         }
+        // Check under the writer lock before store recovery can touch any files.
+        if let Some(origin) = &config.origin_identity
+            && let Some(manifest) =
+                semon_asi::read_manifest(&config.store_root).map_err(|error| error.to_string())?
+        {
+            manifest
+                .check_origin_identity(Some(&config.namespace), origin)
+                .map_err(|error| error.to_string())?;
+        }
         let mut store = Store::open_with_lock(self.lock, Arc::clone(&self.clock))
             .map_err(|error| format!("analytics writer refused: {error}"))?;
         if let Some(identity) = identity {
             store
                 .bind_origin(&identity.namespace, &identity.origin_incarnation)
+                .map_err(|error| error.to_string())?;
+        }
+        if let Some(identity) = &config.origin_identity {
+            store
+                .bind_machine_identity(&config.namespace, identity.clone())
                 .map_err(|error| error.to_string())?;
         }
         Ok((self.clock, store))
@@ -1147,8 +1163,6 @@ fn run<C, I>(
             Operation::Publish => {
                 #[cfg(test)]
                 publish_started(&shared);
-                let previous_generation =
-                    store.as_ref().expect("opened store").manifest().generation;
                 let result = (|| {
                     if input.is_none() {
                         input = Some(open_input(&config).map_err(PublishError::Input)?);
@@ -1183,7 +1197,7 @@ fn run<C, I>(
                 scheduler.publication_attempted(clock.now_ms(), config.interval);
                 match result {
                     Ok(progress) => {
-                        let committed = progress.generation != previous_generation;
+                        let committed = progress.committed_batch;
                         if committed {
                             lock(&shared.state).committed_batches += 1;
                         }

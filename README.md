@@ -347,9 +347,12 @@ To add the enrolled machines from a receiver, run
 `semon analytics materialize --machines DIR --cache PATH`. The writer reads
 the native homes under `DIR/machines/` and keeps each received Event Index and
 its producer identity under `analytics-store/received-indexes/<machine-id>/`.
-Choose a cache outside the receiver. A received copy whose enrollment owner name
-or facts hostname matches the local hostname is skipped. The writer also skips a
-received machine when it cannot distinguish it from the local host by name.
+Choose a cache outside the receiver. Each received machine needs a readable
+`facts.json` with a stable host ID or sender analytics namespace. Run
+`semon push` with a current sender to refresh missing identity. When local
+materialization is enabled, a received copy sharing either identifier with the
+local machine is skipped. Duplicate enrollments are refused, including when an
+earlier enrollment already published the same machine into the store.
 `--no-local` selects received machines only, and `--exclude-machine ID_OR_NAME`
 can be repeated to match enrollment IDs, owner names or facts hostnames.
 An exclusion affects the current drain. Published origins stay in the store.
@@ -372,7 +375,9 @@ attempts.
 
 For native one-shot runs, `--max-batches N` caps committed batches and
 `--max-wall-secs SECS` sets a soft wall-clock budget. Both take positive integers.
-These limits apply to the whole command, across selected machines.
+These limits apply to the whole command, across selected machines. With
+`--max-batches`, each selected machine gets one batch per round while budget
+remains. A display name update alone uses no batch.
 Budget checks follow publication and compaction. Native admission, setup, or one
 large batch can overrun the time budget. A partial run exits successfully with
 `more_work=true`. Run the same command again to finish the saved sweep.

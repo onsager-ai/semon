@@ -148,9 +148,5 @@ fn random_id(prefix: &str) -> Result<String, Error> {
 }
 
 fn valid(id: &str, prefix: &str) -> bool {
-    id.len() == prefix.len() + 64
-        && id.starts_with(prefix)
-        && id[prefix.len()..]
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
+    semon_asi::store::valid_identity(id, prefix)
 }

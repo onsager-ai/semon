@@ -1716,6 +1716,9 @@ fn run_materialize(mut args: MaterializeArgs) -> Result<(), String> {
         store_root.clone(),
     );
     config.machine_display_name = semon_sessions::observed_local_hostname(&options);
+    let mut identity = semon_sessions::local_analytics_identity(&options);
+    identity.analytics_namespace = Some(namespace.clone());
+    config.origin_identity = Some(identity);
     if let Some(sources) = args.managed_antigravity {
         let generation = owner.materialize_managed_antigravity(&config, &sources)?;
         println!("managed Antigravity materialized: namespace={namespace} generation={generation}");

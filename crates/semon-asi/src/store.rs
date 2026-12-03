@@ -101,6 +101,67 @@ pub struct FileEntry {
     pub dead: Option<u64>,
 }
 
+/// At least one validated, stable identifier for a machine.
+#[derive(Clone, Debug)]
+pub struct MachineIdentity {
+    analytics_namespace: Option<String>,
+    host_id: Option<String>,
+}
+
+impl MachineIdentity {
+    pub fn new(analytics_namespace: Option<&str>, host_id: Option<&str>) -> Option<Self> {
+        let analytics_namespace = analytics_namespace
+            .filter(|value| valid_identity(value, "origin-"))
+            .map(str::to_owned);
+        let host_id = host_id
+            .filter(|value| valid_identity(value, "host-id:"))
+            .map(str::to_owned);
+        (analytics_namespace.is_some() || host_id.is_some()).then_some(Self {
+            analytics_namespace,
+            host_id,
+        })
+    }
+
+    pub fn matches(&self, other: &Self) -> bool {
+        self.analytics_namespace.is_some() && self.analytics_namespace == other.analytics_namespace
+            || self.host_id.is_some() && self.host_id == other.host_id
+    }
+
+    pub fn received(self, enrollment_id: String) -> OriginIdentity {
+        OriginIdentity {
+            enrollment_id: Some(enrollment_id),
+            analytics_namespace: self.analytics_namespace,
+            host_id: self.host_id,
+        }
+    }
+}
+
+pub fn valid_identity(value: &str, prefix: &str) -> bool {
+    value.strip_prefix(prefix).is_some_and(|hex| {
+        hex.len() == 64
+            && hex
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
+    })
+}
+
+/// Machine identity observed by the producer of a published origin.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct OriginIdentity {
+    #[serde(default)]
+    pub enrollment_id: Option<String>,
+    #[serde(default)]
+    pub analytics_namespace: Option<String>,
+    #[serde(default)]
+    pub host_id: Option<String>,
+}
+
+impl OriginIdentity {
+    pub fn machine_identity(&self) -> Option<MachineIdentity> {
+        MachineIdentity::new(self.analytics_namespace.as_deref(), self.host_id.as_deref())
+    }
+}
+
 /// What readers see: the files, the live map and the checkpoints of one generation.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Manifest {
@@ -114,6 +175,9 @@ pub struct Manifest {
     pub checkpoints: BTreeMap<String, String>,
     /// Durable producer identities, independent of native index rebuilds.
     pub origin_incarnations: BTreeMap<String, String>,
+    /// Stable machine identifiers and receiver enrollments by published namespace.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub origin_identities: BTreeMap<String, OriginIdentity>,
     /// Last durable revision exported to `fact_label`.
     pub durable_revision: u64,
     /// Live sessions whose native source is gone, by `session_uid`.
@@ -132,6 +196,7 @@ impl Manifest {
             live_map: None,
             checkpoints: BTreeMap::new(),
             origin_incarnations: BTreeMap::new(),
+            origin_identities: BTreeMap::new(),
             durable_revision: 0,
             source_missing: BTreeMap::new(),
             unpublished: BTreeMap::new(),
@@ -140,6 +205,58 @@ impl Manifest {
 
     pub fn files_of<'a>(&'a self, table: &'a str) -> impl Iterator<Item = &'a FileEntry> {
         self.files.iter().filter(move |file| file.table == table)
+    }
+
+    /// Refuse a second origin for a machine already represented in the store.
+    /// The published key also serves as evidence for older local publications.
+    pub fn check_origin_identity(
+        &self,
+        namespace: Option<&str>,
+        incoming: &OriginIdentity,
+    ) -> Result<()> {
+        let Some(identity) = incoming.machine_identity() else {
+            return if incoming.enrollment_id.is_some() {
+                Err(Error::invalid(
+                    "received origin lacks a stable machine identity",
+                ))
+            } else {
+                Ok(())
+            };
+        };
+        let legacy_origins = self
+            .origin_incarnations
+            .keys()
+            .filter(|origin| !self.origin_identities.contains_key(*origin));
+        for origin in self.origin_identities.keys().chain(legacy_origins) {
+            let existing = self.origin_identities.get(origin);
+            let enrollment = existing.and_then(|entry| entry.enrollment_id.as_deref());
+            let matches = identity.analytics_namespace.as_deref() == Some(origin.as_str())
+                || existing
+                    .and_then(OriginIdentity::machine_identity)
+                    .is_some_and(|existing| identity.matches(&existing));
+            if !matches
+                || (enrollment == incoming.enrollment_id.as_deref()
+                    && (enrollment.is_some() || namespace == Some(origin.as_str())))
+            {
+                continue;
+            }
+            let message = match (enrollment, incoming.enrollment_id.as_deref()) {
+                (Some(old), Some(new)) => format!(
+                    "received enrollments {old} and {new} represent the same machine, already published as {origin}; retry with --exclude-machine {new}"
+                ),
+                (None, Some(id)) => format!(
+                    "received enrollment {id} matches existing local origin {origin}; retry with --exclude-machine {id}"
+                ),
+                (Some(id), None) => format!(
+                    "the local machine already has a different origin {origin} from received enrollment {id}; use a separate --cache to materialize the local copy"
+                ),
+                (None, None) => format!(
+                    "the local machine already has a different origin {origin}; use a separate --cache to materialize the local copy"
+                ),
+            };
+            return Err(Error::invalid(message));
+        }
+        Ok(())
     }
 }
 
@@ -258,6 +375,7 @@ pub struct Store<C: Clock = SystemClock> {
     pub(crate) clock: C,
     pub(crate) manifest: Manifest,
     pub(crate) live: HashMap<String, i64>,
+    origin_identity: Option<(String, OriginIdentity)>,
     #[cfg(test)]
     pub(crate) fault: Option<Fault>,
     _lock: LockGuard,
@@ -291,6 +409,7 @@ impl<C: Clock> Store<C> {
             clock,
             manifest,
             live,
+            origin_identity: None,
             #[cfg(test)]
             fault: None,
             _lock: lock.file,
@@ -317,6 +436,26 @@ impl<C: Clock> Store<C> {
 
     pub fn manifest(&self) -> &Manifest {
         &self.manifest
+    }
+
+    /// Stage machine evidence with the next publication of the bound producer.
+    pub fn bind_machine_identity(
+        &mut self,
+        namespace: &str,
+        identity: OriginIdentity,
+    ) -> Result<()> {
+        self.manifest
+            .check_origin_identity(Some(namespace), &identity)?;
+        self.origin_identity = Some((namespace.to_owned(), identity));
+        Ok(())
+    }
+
+    pub(crate) fn origin_identity_changed(&self) -> bool {
+        self.origin_identity
+            .as_ref()
+            .is_some_and(|(namespace, identity)| {
+                self.manifest.origin_identities.get(namespace) != Some(identity)
+            })
     }
 
     pub fn live_map(&self) -> &HashMap<String, i64> {
@@ -384,6 +523,12 @@ impl<C: Clock> Store<C> {
     /// Writes the files of the next generation and fsyncs them; the manifest still
     /// names the previous generation.
     pub(crate) fn stage(&self, update: &Update) -> Result<Staged> {
+        let mut origin_identities = self.manifest.origin_identities.clone();
+        if let Some((namespace, identity)) = &self.origin_identity {
+            self.manifest
+                .check_origin_identity(Some(namespace), identity)?;
+            origin_identities.insert(namespace.clone(), identity.clone());
+        }
         let touched: HashSet<&str> = update.touched_sessions.iter().map(String::as_str).collect();
         if update
             .removed_sessions
@@ -550,6 +695,7 @@ impl<C: Clock> Store<C> {
             live_map,
             checkpoints,
             origin_incarnations: self.manifest.origin_incarnations.clone(),
+            origin_identities,
             durable_revision: update.durable_revision,
             source_missing,
         };

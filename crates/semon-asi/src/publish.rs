@@ -52,6 +52,7 @@ impl<E: std::error::Error + 'static> std::error::Error for PublishError<E> {
 pub struct PublishProgress {
     pub generation: u64,
     pub complete: bool,
+    pub committed_batch: bool,
 }
 
 /// Publishes one coherent input batch as one store generation.
@@ -100,7 +101,10 @@ pub fn publish_cycle<C: Clock, I: AnalyticsInput>(
             .map_err(PublishError::Store)?;
         let durable_revision =
             crate::durable::append_export(store, &mut tables).map_err(PublishError::Store)?;
-        if tables.is_empty() && durable_revision == store.manifest().durable_revision {
+        if tables.is_empty()
+            && durable_revision == store.manifest().durable_revision
+            && !store.origin_identity_changed()
+        {
             store.manifest().generation
         } else {
             store
@@ -127,6 +131,7 @@ pub fn publish_cycle<C: Clock, I: AnalyticsInput>(
     Ok(PublishProgress {
         generation,
         complete,
+        committed_batch: !unchanged,
     })
 }
 
@@ -1181,7 +1186,8 @@ mod tests {
             first,
             PublishProgress {
                 generation: 2,
-                complete: false
+                complete: false,
+                committed_batch: true,
             }
         );
         assert!(store.manifest().source_missing.is_empty());
@@ -1193,7 +1199,8 @@ mod tests {
             last,
             PublishProgress {
                 generation: 3,
-                complete: true
+                complete: true,
+                committed_batch: true,
             }
         );
         assert_eq!(input.budgets, vec![budget, budget]);

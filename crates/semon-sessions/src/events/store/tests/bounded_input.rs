@@ -136,6 +136,7 @@ fn idle_chunk(store: &mut Store<TestClock>, input: &mut ObservedInput, budget: I
         PublishProgress {
             generation,
             complete: true,
+            committed_batch: false,
         }
     );
     assert!(input.last.as_ref().unwrap().changes.is_empty());
