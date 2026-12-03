@@ -10,7 +10,8 @@ use crate::{
     error::{Error, Result},
     input::{
         Activity, AdmittedSession, AntigravityTranscriptKind, ContextBand, Price, PriceUnit,
-        RateKind, Step, Trigger, UNKNOWN_REPO_KEY, UsageOwner, WasteKind, encode_component,
+        RateKind, Step, StepCoverage, Trigger, UNKNOWN_REPO_KEY, UsageCoverage, UsageOwner,
+        WasteKind, encode_component,
     },
     schema::{self, Type},
 };
@@ -312,14 +313,16 @@ fn session_row(session: &AdmittedSession) -> Result<Row> {
         .iter()
         .filter(|step| step.usage_owner == UsageOwner::Exclusive)
         .collect();
+    let has_responses = session.step_coverage == StepCoverage::Response;
     let token = |select: fn(&Step) -> u64| -> Result<Cell> {
-        int_u64(sum_u64(exclusive.iter().copied().map(select))?)
+        if has_responses {
+            int_u64(sum_u64(exclusive.iter().copied().map(select))?)
+        } else {
+            Ok(int_opt(None))
+        }
     };
     let priced = sum_float(exclusive.iter().filter_map(|step| step.cost.usd_est));
-    // Copilot session facts have no priced step evidence. The empty sum is
-    // not an estimate of the session's cost.
-    let all_priced = (session.session.harness != "copilot" || !exclusive.is_empty())
-        && exclusive.iter().all(|step| step.cost.usd_est.is_some());
+    let all_priced = has_responses && exclusive.iter().all(|step| step.cost.usd_est.is_some());
     let model_ms = complete_sum(session.steps.iter().map(|step| step.model_ms))?;
     let reasoning_tokens =
         complete_sum(exclusive.iter().map(|step| step.billing.reasoning_tokens))?;
@@ -354,7 +357,10 @@ fn session_row(session: &AdmittedSession) -> Result<Row> {
             "cache_write_1h_tokens",
             token(|step| step.billing.cache_write_1h_tokens)?,
         ),
-        ("reasoning_tokens", int_opt_u64(reasoning_tokens)?),
+        (
+            "reasoning_tokens",
+            int_opt_u64(reasoning_tokens.filter(|_| has_responses))?,
+        ),
         (
             "web_search_requests",
             token(|step| step.billing.web_search_requests)?,
@@ -362,10 +368,25 @@ fn session_row(session: &AdmittedSession) -> Result<Row> {
         ("usd_est", float(all_priced.then_some(priced))),
         ("reported_usd", float(session.session.reported_usd)),
         ("wall_ms", int_opt_u64(wall_ms)?),
-        ("model_ms", int_opt_u64(model_ms)?),
+        ("model_ms", int_opt_u64(model_ms.filter(|_| has_responses))?),
         ("step_count", int_u64(session.steps.len() as u64)?),
         ("failure_count", int_u64(failure_count as u64)?),
-        ("usage_complete", boolean(Some(session.usage_complete))),
+        (
+            "step_coverage",
+            text(match session.step_coverage {
+                StepCoverage::Response => "response",
+                StepCoverage::None => "none",
+            }),
+        ),
+        (
+            "usage_coverage",
+            text(match session.usage_coverage {
+                UsageCoverage::Response => "response",
+                UsageCoverage::Snapshot => "snapshot",
+                UsageCoverage::Partial => "partial",
+                UsageCoverage::None => "none",
+            }),
+        ),
         ("source_status", text("complete")),
         ("computation_status", text("current")),
         (
@@ -842,6 +863,7 @@ mod tests {
     };
 
     fn session(steps: Vec<Step>) -> AdmittedSession {
+        let has_steps = !steps.is_empty();
         AdmittedSession {
             session_uid: "machine/codex/session".into(),
             source_witness: SourceWitness {
@@ -879,7 +901,16 @@ mod tests {
             managed_antigravity: None,
             steps,
             compactions: Vec::new(),
-            usage_complete: true,
+            step_coverage: if has_steps {
+                StepCoverage::Response
+            } else {
+                StepCoverage::None
+            },
+            usage_coverage: if has_steps {
+                UsageCoverage::Response
+            } else {
+                UsageCoverage::None
+            },
             prices: vec![Price {
                 price_version: "historical-price".into(),
                 provider: "openai".into(),

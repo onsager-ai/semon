@@ -6272,26 +6272,42 @@ pub(crate) fn warehouse_has_codex_usage(
     native_usage::normalized(connection, path, ledger)
 }
 
-/// Require the native session.start identity written by qualified Copilot admission.
-pub(crate) fn warehouse_copilot_session(
+/// Verify the committed Copilot start and read the latest usage marker, if any.
+pub(crate) fn warehouse_copilot_coverage(
     connection: &Connection,
     source: i64,
     path: &str,
     expected: &Ledger,
     native_id: &str,
-) -> rusqlite::Result<bool> {
+) -> rusqlite::Result<Option<crate::UsageCoverage>> {
     if expected.offset == 0
         || ledger_row(connection, path)?.is_none_or(|(_, ledger)| &ledger != expected)
     {
-        return Ok(false);
+        return Ok(None);
     }
-    connection
+    let offset = i64::try_from(expected.offset).map_err(|_| rusqlite::Error::InvalidQuery)?;
+    let coverage: Option<String> = connection
         .prepare_cached(
-            "SELECT EXISTS(SELECT 1 FROM fact_session_observation
-         WHERE source=?1 AND kind='session-id' AND pos=0 AND block=0
-           AND native_id=?2)",
+            "SELECT coalesce((
+                 SELECT u.coverage FROM fact_usage_observation u
+                 WHERE u.source=s.source AND u.kind='cumulative_snapshot' AND u.scope='session'
+                   AND u.item=0 AND u.pos>=0 AND u.pos<?2
+                 ORDER BY u.pos DESC LIMIT 1
+             ), 'none')
+             FROM fact_session_observation s
+             WHERE s.source=?1 AND s.kind='session-id' AND s.pos=0
+               AND s.block=0 AND s.native_id=?3
+             LIMIT 1",
         )?
-        .query_row(params![source, native_id], |row| row.get(0))
+        .query_row(params![source, offset, native_id], |row| row.get(0))
+        .optional()?;
+    match coverage.as_deref() {
+        Some("snapshot") => Ok(Some(crate::UsageCoverage::Snapshot)),
+        Some("partial") => Ok(Some(crate::UsageCoverage::Partial)),
+        Some("none") => Ok(Some(crate::UsageCoverage::None)),
+        None => Ok(None),
+        Some(_) => Err(rusqlite::Error::InvalidQuery),
+    }
 }
 
 /// Activity needs normalized metadata only. Never load body rows, transcript
