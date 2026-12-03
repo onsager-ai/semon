@@ -728,6 +728,19 @@ class MagpieDigestTests(unittest.TestCase):
         self.assertEqual(usage["rows"], [first, second])
         self.assertFalse(usage["truncated"])
 
+    def test_magpie_pagination_keeps_distinct_rows_with_empty_response_id(self):
+        first = gateway_call(stamp="2026-12-02T14:10:00Z", response_id="", access="api")
+        second = gateway_call(stamp="2026-12-02T14:10:00Z", response_id="", access="subscription")
+        replies = [{"total": 2, "rows": [first]}, {"total": 2, "rows": [second]}]
+        with (patch.object(Path, "read_text", return_value="X-Test: fake"),
+              patch.object(digest, "MAGPIE_PAGE_SIZE", 1),
+              patch.object(digest, "IDLE_PROBES", ()),
+              patch.object(digest.MAGPIE_OPENER, "open", side_effect=[
+                  io.BytesIO(json.dumps(reply).encode()) for reply in replies])):
+            usage = digest.read_magpie(TODAY, GENERATED)
+        self.assertEqual(usage["rows"], [first, second])
+        self.assertFalse(usage["truncated"])
+
     def test_magpie_route_timestamp_is_canonicalized_before_rendering(self):
         gateway = gateway_call(stamp="2026-12-02\n08:00:00Z")
         report = readout([], magpie=magpie_day([gateway]))

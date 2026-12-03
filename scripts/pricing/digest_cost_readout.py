@@ -598,7 +598,7 @@ def read_magpie(today, now, url=MAGPIE_URL, header_file=None, *, disabled=False)
                 raise ValueError
             for row in rows:
                 response_id = row.get("response_id")
-                if response_id is None:
+                if not (isinstance(response_id, str) and response_id.strip()):
                     # Without a response ID, only an identical raw row is a
                     # safe duplicate. Keep fields such as access and agent in
                     # the key so distinct calls cannot disappear across pages.
