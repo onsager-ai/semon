@@ -662,15 +662,61 @@ pub fn read_manifest(root: &Path) -> Result<Option<Manifest>> {
 
 /// Qualify local custody read-only, before any writer recovery.
 pub fn qualify_local_store(root: &Path, namespace: Option<&str>) -> Result<()> {
+    qualify_store(root, |manifest, live| {
+        let namespace =
+            namespace.ok_or_else(|| Error::invalid("published state without local identity"))?;
+        if live
+            .keys()
+            .any(|uid| !uid.starts_with(&format!("{namespace}/")))
+            || manifest.checkpoints.keys().any(|key| key != namespace)
+            || manifest
+                .origin_incarnations
+                .keys()
+                .any(|key| key != namespace)
+        {
+            return Err(Error::invalid("store is not owned by the local namespace"));
+        }
+        Ok(())
+    })
+    .map(drop)
+}
+
+/// Qualify a shared store against the producer identities held by its cache.
+pub fn qualify_shared_store(
+    root: &Path,
+    identities: &BTreeMap<String, String>,
+) -> Result<Option<Manifest>> {
+    qualify_store(root, |manifest, live| {
+        let bound = &manifest.origin_incarnations;
+        if bound
+            .iter()
+            .any(|(namespace, incarnation)| identities.get(namespace) != Some(incarnation))
+            || manifest
+                .checkpoints
+                .keys()
+                .any(|key| !bound.contains_key(key))
+            || live.keys().any(|uid| {
+                uid.split_once('/')
+                    .is_none_or(|(namespace, _)| !bound.contains_key(namespace))
+            })
+        {
+            return Err(Error::invalid("store contains an unbound producer"));
+        }
+        Ok(())
+    })
+}
+
+fn qualify_store(
+    root: &Path,
+    check_ownership: impl FnOnce(&Manifest, &HashMap<String, i64>) -> Result<()>,
+) -> Result<Option<Manifest>> {
     let Some(manifest) = read_manifest(root)? else {
         let analytics = root.join(ANALYTICS_DIR);
         if analytics.exists() && fs::read_dir(analytics)?.next().is_some() {
             return Err(Error::invalid("unpublished store without a manifest"));
         }
-        return Ok(());
+        return Ok(None);
     };
-    let namespace =
-        namespace.ok_or_else(|| Error::invalid("published state without local identity"))?;
     let analytics = root.join(ANALYTICS_DIR);
     for relative in manifest
         .files
@@ -706,19 +752,9 @@ pub fn qualify_local_store(root: &Path, namespace: Option<&str>) -> Result<()> {
         }
     }
     let live = read_live_map(root, &manifest)?;
-    if live
-        .keys()
-        .any(|uid| !uid.starts_with(&format!("{namespace}/")))
-        || manifest.checkpoints.keys().any(|key| key != namespace)
-        || manifest
-            .origin_incarnations
-            .keys()
-            .any(|key| key != namespace)
-    {
-        return Err(Error::invalid("store is not owned by the local namespace"));
-    }
+    check_ownership(&manifest, &live)?;
     crate::provenance::validate(&root.join(ANALYTICS_DIR), &manifest, &live)?;
-    Ok(())
+    Ok(Some(manifest))
 }
 
 /// The live map a manifest names: `session_uid -> _gen`.

@@ -981,6 +981,7 @@ fn session_input(
     };
     Ok(Session {
         machine: namespace.into(),
+        machine_display_name: None,
         harness: row.harness.clone(),
         native_session_id: native_session_identity(row)?.1,
         role: match row.kind.as_str() {

@@ -174,6 +174,7 @@ pub(crate) fn admit_namespace(
 pub struct WarehouseAnalyticsInput {
     connection: Connection,
     namespace: String,
+    machine_display_name: Option<String>,
     storage_namespace: Namespace,
     incarnation: String,
     revision: i64,
@@ -301,6 +302,7 @@ impl WarehouseAnalyticsInput {
         Ok(Some(Self {
             connection,
             namespace: namespace.into(),
+            machine_display_name: None,
             storage_namespace,
             incarnation,
             revision,
@@ -314,6 +316,11 @@ impl WarehouseAnalyticsInput {
             repo_cache: RefCell::new(BTreeMap::new()),
             bounded_drain: false,
         }))
+    }
+
+    pub(crate) fn with_machine_display_name(mut self, name: Option<String>) -> Self {
+        self.machine_display_name = name;
+        self
     }
 
     pub(crate) fn with_historical_prices(mut self, prices: Option<Arc<HistoricalPrices>>) -> Self {
@@ -460,6 +467,10 @@ fn inventory_key(ceiling: i64, position: &str) -> String {
 
 impl AnalyticsInput for WarehouseAnalyticsInput {
     type Error = rusqlite::Error;
+
+    fn machine_display_name(&self) -> Option<&str> {
+        self.machine_display_name.as_deref()
+    }
 
     fn read_admitted(
         &mut self,
@@ -792,6 +803,7 @@ impl WarehouseAnalyticsInput {
             .flatten();
         let session = Session {
             machine: self.namespace.clone(),
+            machine_display_name: self.machine_display_name.clone(),
             harness: owner.harness.clone(),
             native_session_id: owner.native_id.clone(),
             role: if owner.guardian {

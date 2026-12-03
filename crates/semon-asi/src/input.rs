@@ -65,6 +65,10 @@ impl Default for InputBudget {
 pub trait AnalyticsInput {
     type Error;
 
+    fn machine_display_name(&self) -> Option<&str> {
+        None
+    }
+
     fn read_admitted(
         &mut self,
         checkpoint: Option<&str>,
@@ -280,6 +284,7 @@ pub struct Coverage {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Session {
     pub machine: String,
+    pub machine_display_name: Option<String>,
     pub harness: String,
     pub native_session_id: String,
     pub role: Role,

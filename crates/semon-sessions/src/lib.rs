@@ -28,6 +28,7 @@ mod t3_telemetry;
 pub use managed_antigravity::{
     AntigravityTranscriptSource, EXECUTED_MODEL_WRITER, ManagedAntigravitySources,
 };
+pub use model::observed_local_hostname;
 pub use semon_asi::InputBudget;
 mod causal_trace;
 pub mod origin_projection;
@@ -214,7 +215,7 @@ pub use query::{
     ACTIVITY_REFUSAL_REASONS, CatalogReaderFactory, DEFAULT_WINDOW, Query, QueryError, QueryTool,
     query_tools, validate_query_call,
 };
-pub use received::{ReceivedMachines, is_machine_name};
+pub use received::{ReceivedAnalyticsSource, ReceivedMachines, is_machine_name};
 pub use refresh::RefreshPool;
 pub use union::{
     AccountLink, AccountMenu, AccountWorkspace, AdminLink, Extras, LinkMethod, Refresh, ViewerCore,

@@ -67,6 +67,31 @@ pub struct ReceivedMachines {
     state: PathBuf,
 }
 
+/// Native analytics input resolved from one enrolled receiver directory.
+pub struct ReceivedAnalyticsSource {
+    pub id: String,
+    pub owner_name: Option<String>,
+    pub hostname: Option<String>,
+    pub options: Options,
+    facts: Facts,
+}
+
+impl ReceivedAnalyticsSource {
+    /// Publish the recorded inputs to the derived index's private facts path.
+    /// Call while holding the analytics writer lock for this cache.
+    pub fn sync_analytics_facts(&self) -> io::Result<()> {
+        let path = self
+            .options
+            .facts
+            .as_deref()
+            .expect("received analytics facts path");
+        if read_facts(path).is_ok_and(|old| old == self.facts) {
+            return Ok(());
+        }
+        crate::write_facts(path, &self.facts)
+    }
+}
+
 /// A `facts.json` as one pass saw it, without reading it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum FactsSeen {
@@ -120,6 +145,61 @@ impl ReceivedMachines {
     /// The directory the machines are under: `<dir>/machines/`.
     pub fn dir(&self) -> &Path {
         &self.dir
+    }
+
+    /// Resolve native homes and snapshot facts without publishing a reader copy.
+    pub fn analytics_sources(&self, indexes: &Path) -> io::Result<Vec<ReceivedAnalyticsSource>> {
+        for directory in ["machines", "enrollment"] {
+            let path = self.dir.join(directory);
+            match fs::symlink_metadata(&path) {
+                Ok(metadata) if metadata.is_dir() => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+                Ok(_) => {
+                    return Err(io::Error::other(format!(
+                        "{} is not a real directory",
+                        path.display()
+                    )));
+                }
+            }
+        }
+        let mut sources = Vec::new();
+        for (name, seen) in self.scan(&mut BTreeSet::new())? {
+            let Some(seen) = seen else { continue };
+            let root = self.dir.join("machines").join(&name);
+            let facts = if matches!(seen.facts, FactsSeen::File(..)) {
+                read_facts(&root.join("facts.json"))
+                    .ok()
+                    .filter(|facts| facts.version == FACTS_VERSION)
+            } else {
+                None
+            };
+            let hostname = facts
+                .as_ref()
+                .map(|facts| facts.hostname.trim())
+                .filter(|name| is_hostname(name))
+                .map(str::to_owned);
+            let options = self.options_at(&name, &seen, &indexes.join(&seen.machine.id));
+            let observed = facts.unwrap_or_default();
+            // Keep only the recorded inputs used by native warehouse admission
+            // and projection. Runtime data stays with the receiver.
+            let facts = Facts {
+                version: FACTS_VERSION,
+                hostname: hostname.clone().unwrap_or_else(|| seen.machine.id.clone()),
+                codex_rollouts: observed.codex_rollouts,
+                codex_provisional_rollouts: observed.codex_provisional_rollouts,
+                repo_ids: observed.repo_ids,
+                ..Facts::default()
+            };
+            sources.push(ReceivedAnalyticsSource {
+                id: seen.machine.id,
+                owner_name: seen.machine.owner_name,
+                hostname,
+                options,
+                facts,
+            });
+        }
+        Ok(sources)
     }
 
     /// Read only the typed cards in current received facts. No receiver Index
@@ -231,8 +311,11 @@ impl ReceivedMachines {
     /// behind a link), and its cache and facts under this reader's own
     /// directory. `proc_root` and `claude_json` are never read with facts.
     pub(crate) fn options(&self, name: &str, seen: &Seen) -> Options {
+        self.options_at(name, seen, &self.state.join(&seen.machine.id))
+    }
+
+    fn options_at(&self, name: &str, seen: &Seen, state: &Path) -> Options {
         let root = self.dir.join("machines").join(name);
-        let state = self.state.join(&seen.machine.id);
         // Never created: a home that can't be read reads as empty.
         let nowhere = state.join("none");
         Options {
