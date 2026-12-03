@@ -90,7 +90,7 @@ THREAD_LOOKUPS = r"""thread_lookup AS (
  FROM fact_antigravity_run a JOIN thread_lookup th ON th.thread_id = a.thread_id
  LEFT JOIN thread_lookup root ON root.machine_key = th.machine_key AND root.thread_id = th.root_thread_id
  QUALIFY row_number() OVER (PARTITION BY a.session_uid, a.run_id
-                            ORDER BY a.started_at DESC NULLS LAST, a.thread_id) = 1
+                            ORDER BY a.started_at DESC NULLS LAST, a.thread_id, th.machine_key) = 1
 )
 """
 
@@ -378,7 +378,7 @@ def analytics_manifest_path(cache=None):
     return Path(state_home) / "semon" / "analytics-store" / "analytics" / "manifest.json"
 
 
-def parse_warehouse_cursor(value):
+def parse_warehouse_cursor(value, *, is_after=False):
     """Summarize an origin warehouse cursor without retaining its private suffix."""
     if not isinstance(value, str):
         return None
@@ -390,7 +390,7 @@ def parse_warehouse_cursor(value):
         return None
     through = int(descending.group(1))
     if descending.group(2) == "~":
-        return {"ordinal": through, "direction": "descending", "through": through}
+        return {"ordinal": 0 if is_after else through, "direction": "descending", "through": through}
     inv_pos = int(descending.group(2))
     remaining = (2**63 - 1) - inv_pos
     return {"ordinal": max(0, through - remaining), "direction": "descending", "through": through}
@@ -423,7 +423,7 @@ def read_analytics_manifest(path):
             phase = cursor.get("phase")
             if phase not in ("inventory", "incremental", "replay", "warehouse_delta"):
                 continue
-            after = parse_warehouse_cursor(cursor.get("after"))
+            after = parse_warehouse_cursor(cursor.get("after"), is_after=True)
             through = parse_warehouse_cursor(cursor.get("through"))
             after_ordinal = after["ordinal"] if after else None
             through_ordinal = through["ordinal"] if through else None
@@ -431,7 +431,7 @@ def read_analytics_manifest(path):
             if phase == "inventory" and through_ordinal:
                 completed = after_ordinal
                 if completed is not None:
-                    backfill_pct = max(0, min(100, round(100.0 * completed / through_ordinal)))
+                    backfill_pct = max(0, min(99, math.floor(100.0 * completed / through_ordinal)))
             snapshot = cursor.get("snapshot")
             cursor_summary = {
                 "phase": phase,
@@ -513,8 +513,8 @@ def source_freshness(source_row, manifest, now, threshold_minutes=DEFAULT_STALE_
                         "status": status, "cause": cause}
     backfill_pct = (cursor.get("backfill_pct") if cursor and cursor.get("phase") == "inventory"
                     else None)
-    window_label = (f"partial: backfill {backfill_pct}% done"
-                    if backfill_pct is not None and backfill_pct < 100 else None)
+    window_label = ("partial: backfill progress unknown" if backfill_pct is None else
+                    f"partial: backfill {backfill_pct}% done") if cursor and cursor.get("phase") == "inventory" else None
     return {"sources": result, "stale_threshold_minutes": threshold_minutes,
             "backfill_pct": backfill_pct, "window_coverage_label": window_label,
             "stale_sources": stale_sources, "as_of_utc": utc_string(now),

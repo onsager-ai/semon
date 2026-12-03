@@ -99,6 +99,8 @@ class DigestCostReadoutTests(unittest.TestCase):
         self.assertNotIn("nullif", sql.lower())
         self.assertIn("PARTITION BY r.native_session_id", sql)
         self.assertIn("PARTITION BY a.session_uid, a.run_id", sql)
+        anti_qualify = sql.split("), anti_thread_lookup AS (", 1)[1].split("\n)", 1)[0]
+        self.assertIn("ORDER BY a.started_at DESC NULLS LAST, a.thread_id, th.machine_key", anti_qualify)
         self.assertIn("QUALIFY row_number()", sql)
         self.assertIn("LEFT JOIN step_thread_lookup thread ON thread.native_session_id = s.native_session_id", sql)
         self.assertIn("LEFT JOIN anti_thread_lookup thread ON thread.session_uid = t.session_uid AND thread.run_id = t.run_id", sql)
@@ -192,25 +194,38 @@ class DigestCostReadoutTests(unittest.TestCase):
             cursor = descending["warehouse_cursor_phase"]
             self.assertEqual(cursor["through_ordinal"], 4992)
             self.assertEqual(cursor["after_ordinal"], 1443)
-            self.assertEqual(cursor["backfill_pct"], 29)
+            self.assertEqual(cursor["backfill_pct"], 28)
+            at_start = manifest("warehouse-source-desc/00000000000000004992/~",
+                                "warehouse-source-desc/00000000000000004992/~")
+            self.assertEqual(at_start["warehouse_cursor_phase"]["backfill_pct"], 0)
+            self.assertEqual(at_start["warehouse_cursor_phase"]["after_ordinal"], 0)
+            self.assertEqual(at_start["warehouse_cursor_phase"]["through_ordinal"], 4992)
+            at_start_report = readout([step(usd_est=100)], manifest=at_start)
+            self.assertEqual(at_start_report["freshness"]["window_coverage_label"],
+                             "partial: backfill 0% done")
+            near_complete = manifest("warehouse-source-desc/00000000000000004992/09223372036854775787",
+                                     "warehouse-source-desc/00000000000000004992/~")
+            self.assertEqual(near_complete["warehouse_cursor_phase"]["backfill_pct"], 99)
+            self.assertEqual(readout([], manifest=near_complete)["freshness"]["window_coverage_label"],
+                             "partial: backfill 99% done")
             ascending = manifest("warehouse-source/00000000000000000336",
                                  "warehouse-source/00000000000000000500/price-v1")
             self.assertEqual(ascending["warehouse_cursor_phase"]["after_ordinal"], 336)
             self.assertEqual(ascending["warehouse_cursor_phase"]["through_ordinal"], 500)
             self.assertEqual(ascending["warehouse_cursor_phase"]["backfill_pct"], 67)
             report = readout([step(usd_est=100)], manifest=descending)
-            self.assertEqual(report["freshness"]["backfill_pct"], 29)
-            self.assertEqual(report["freshness"]["window_coverage_label"], "partial: backfill 29% done")
+            self.assertEqual(report["freshness"]["backfill_pct"], 28)
+            self.assertEqual(report["freshness"]["window_coverage_label"], "partial: backfill 28% done")
             output = io.StringIO()
             with redirect_stdout(output):
                 digest.render_markdown(report)
             rendered = output.getvalue()
-            self.assertGreaterEqual(rendered.count("partial: backfill 29% done"), 7)
+            self.assertGreaterEqual(rendered.count("partial: backfill 28% done"), 7)
             for line in rendered.splitlines():
                 if any(marker in line for marker in ("Previous 7 days", "Kiro cache_unknown", "Prior 7-day average",
                                                      "Month-to-date", "Token burn proxy", "Previous 7-day daily average")):
-                    self.assertIn("partial: backfill 29% done", line)
-            self.assertIn("partial: backfill 29% done", report["eod_projection"]["note"])
+                    self.assertIn("partial: backfill 28% done", line)
+            self.assertIn("partial: backfill 28% done", report["eod_projection"]["note"])
             incremental = manifest("warehouse-source-desc/00000000000000004992/09223372036854772258",
                                    "warehouse-source-desc/00000000000000004992/~", phase="incremental")
             incremental_report = readout([step(usd_est=100), anti(usd_est=150)], manifest=incremental)
@@ -221,6 +236,23 @@ class DigestCostReadoutTests(unittest.TestCase):
                 digest.render_markdown(incremental_report)
             self.assertNotIn("partial: backfill", output.getvalue())
             self.assertNotIn("partial: backfill", incremental_report["eod_projection"]["note"])
+
+            for after, through in ((None, "warehouse-source-desc/00000000000000004992/~"),
+                                   ("bad-cursor", "warehouse-source-desc/00000000000000004992/~"),
+                                   ("warehouse-source-desc/00000000000000004992/~",
+                                    "warehouse-source-desc/00000000000000000000/~")):
+                unknown = manifest(after, through)
+                unknown_report = readout([step(usd_est=100), anti(usd_est=150)], manifest=unknown)
+                self.assertIsNone(unknown_report["freshness"]["backfill_pct"])
+                self.assertEqual(unknown_report["freshness"]["window_coverage_label"],
+                                 "partial: backfill progress unknown")
+                output = io.StringIO()
+                with redirect_stdout(output):
+                    digest.render_markdown(unknown_report)
+                rendered = output.getvalue()
+                self.assertIn("Previous 7 days", rendered)
+                self.assertIn("Month-to-date", rendered)
+                self.assertGreaterEqual(rendered.count("(partial: backfill progress unknown)"), 2)
 
     def test_manifest_metadata_and_markdown_do_not_leak_paths_or_checkpoint_ids(self):
         with TemporaryDirectory(prefix="private-manifest-path-") as temp:
