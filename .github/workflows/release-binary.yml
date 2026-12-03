@@ -13,18 +13,15 @@ on:
       # Keep in sync with the /manage inputs in should-run-expensive-ci.py.
       - 'ui/**'
       - 'crates/semon-push/**'
-      - 'crates/semon-sessions/src/viewer*'
-      - crates/semon-sessions/src/lib.rs
-      - 'crates/semon-sessions/src/query/**'
-      - crates/semon-sessions/src/union.rs
-      - crates/semon-sessions/src/origin_projection.rs
-      - crates/semon-sessions/Cargo.toml
+      - 'crates/semon-sessions/**'
+      - 'vendor/tiny_http/**'
       - crates/semon-cli/src/main.rs
       - crates/semon-cli/Cargo.toml
       - Cargo.toml
       - Cargo.lock
       - tests/ui/manage-dashboard.mjs
       - tests/ui/lib.mjs
+      - tests/ui/launch-options.mjs
       - tests/ui/fixtures/manage-snapshot.json
       - tests/ui/package.json
       - tests/ui/package-lock.json
@@ -32,6 +29,9 @@ on:
       - .github/scripts/verify-manage-deploy.sh
       - .github/scripts/should-run-expensive-ci.py
       - .github/workflows/release-binary.yml
+      - '!ui/**/*.md'
+      - '!crates/**/*.md'
+      - '!vendor/tiny_http/**/*.md'
   workflow_dispatch:
 
 permissions:
@@ -41,6 +41,9 @@ jobs:
   classify:
     name: Classify /manage changes
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
     outputs:
       run_manage: ${{ steps.classify.outputs.run_manage }}
     steps:
@@ -52,8 +55,14 @@ jobs:
       - name: Classify changed paths
         id: classify
         env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          GITHUB_TOKEN: ${{ github.event_name == 'push' && github.token || '' }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_API_URL: ${{ github.api_url }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+          MANAGE_WORKFLOW_FILE: release-binary.yml
+          MANAGE_VERIFY_JOB: Verify /manage with Duhem
         run: python3 .github/scripts/should-run-expensive-ci.py
       - name: Test the classifier
         run: python3 .github/scripts/test-should-run-expensive-ci.py

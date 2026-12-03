@@ -23,8 +23,11 @@ trap 'exit 143' TERM
 
 mkdir -p "$scratch"/{home,config,state}
 # Keep the browser's HOME so Playwright can find the installed Chromium.
-HOME="$scratch/home" XDG_CONFIG_HOME="$scratch/config" XDG_STATE_HOME="$scratch/state" \
-  SEMON_PRICING_REFRESH=off "$bin" receive --dir "$scratch/recv" --listen 127.0.0.1:0 \
+run_staged() {
+  HOME="$scratch/home" XDG_CONFIG_HOME="$scratch/config" XDG_STATE_HOME="$scratch/state" \
+    SEMON_PRICING_REFRESH=off exec "$bin" "$@"
+}
+run_staged receive --dir "$scratch/recv" --listen 127.0.0.1:0 \
   >"$scratch/receive.log" 2>&1 &
 receiver_pid=$!
 
@@ -42,20 +45,23 @@ if [[ -z "$url" ]]; then
 fi
 
 assert_snapshot_write_denied() {
+  local credential=$1
+  shift
   local status
   status=$(curl --silent --show-error --max-time 5 --output /dev/null --write-out '%{http_code}' \
     --header 'Content-Type: application/json' --data-binary @tests/ui/fixtures/manage-snapshot.json \
     "$@" "$url/v1/manage/snapshot")
-  if [[ "$status" != 401 && "$status" != 403 ]]; then
-    printf 'Expected snapshot write to be denied, got HTTP %s\n' "$status" >&2
+  if [[ "$status" != 401 ]]; then
+    printf 'Expected HTTP 401 for a snapshot write with %s, got HTTP %s\n' "$credential" "$status" >&2
     return 1
   fi
 }
-assert_snapshot_write_denied
-assert_snapshot_write_denied --header 'Authorization: Bearer invalid-snapshot-token'
+SEMON_TOKEN=$(run_staged token --dir "$scratch/recv")
+SEMON_MANAGE_TOKEN=$(run_staged token --dir "$scratch/recv" --snapshot)
+assert_snapshot_write_denied 'no token'
+assert_snapshot_write_denied 'an invalid token' --header 'Authorization: Bearer invalid-snapshot-token'
+assert_snapshot_write_denied 'a read-only token' --header "Authorization: Bearer $SEMON_TOKEN"
 
-SEMON_TOKEN=$("$bin" token --dir "$scratch/recv")
-SEMON_MANAGE_TOKEN=$("$bin" token --dir "$scratch/recv" --snapshot)
 SEMON_BASE=$url
 SEMON_UI_OUT=${SEMON_UI_OUT:-$scratch/out}
 mkdir -p "$SEMON_UI_OUT"

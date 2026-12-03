@@ -1,14 +1,39 @@
+import ast
 from contextlib import chdir
 import importlib.util
+from io import BytesIO
+import json
+import os
+import re
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
+from urllib.error import URLError
+from urllib.response import addinfourl
 
 SCRIPT = Path(__file__).with_name("should-run-expensive-ci.py")
 SPEC = importlib.util.spec_from_file_location("ci_classifier", SCRIPT)
 CLASSIFIER = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(CLASSIFIER)
+
+API = "https://api.github.example"
+ACTIONS = f"{API}/repos/onsager-ai/semon/actions"
+RUNS = f"{ACTIONS}/workflows/release-binary.yml/runs?branch=main&status=success&per_page=30"
+VERIFY_JOB = "Verify /manage with Duhem"
+GITHUB_ENV = {
+    "GITHUB_API_URL": API,
+    "GITHUB_REPOSITORY": "onsager-ai/semon",
+    "GITHUB_REF_NAME": "main",
+    "GITHUB_TOKEN": "mock-token",
+    "MANAGE_WORKFLOW_FILE": "release-binary.yml",
+    "MANAGE_VERIFY_JOB": VERIFY_JOB,
+}
+
+
+def workflow_run(sha, run_id=1, event="push"):
+    return {"head_sha": sha, "id": run_id, "event": event}
 
 
 class ClassifierTests(unittest.TestCase):
@@ -44,6 +69,42 @@ class ClassifierTests(unittest.TestCase):
         with chdir(self.repo):
             return CLASSIFIER.classify(event, self.base if base is None else base, head)
 
+    def mock_actions(self, runs, job_conclusions):
+        responses = {RUNS: {"workflow_runs": runs}}
+        for run_id, conclusion in job_conclusions.items():
+            responses[f"{ACTIONS}/runs/{run_id}/jobs?per_page=100"] = {
+                "jobs": [
+                    {"name": "Publish release binary", "conclusion": "success"},
+                    {"name": VERIFY_JOB, "conclusion": conclusion},
+                ],
+            }
+
+        def respond(request, *, timeout):
+            self.assertEqual(timeout, 15)
+            self.assertEqual(request.get_header("Authorization"), "Bearer mock-token")
+            self.assertEqual(request.get_header("Accept"), "application/vnd.github+json")
+            payload = responses[request.full_url]
+            return addinfourl(BytesIO(json.dumps(payload).encode()), {}, request.full_url)
+
+        return patch.object(CLASSIFIER, "urlopen", side_effect=respond)
+
+    def manage_change_then_docs(self):
+        (self.repo / "Cargo.lock").write_text("manage input\n")
+        predecessor = self.commit("change a manage input")
+        (self.repo / "README.md").write_text("documentation\n")
+        head = self.commit("change only docs")
+        return predecessor, head
+
+    def test_no_duplicate_test_method_names(self):
+        tree = ast.parse(Path(__file__).read_text())
+        for node in tree.body:
+            if isinstance(node, ast.ClassDef):
+                names = [
+                    item.name for item in node.body
+                    if isinstance(item, ast.FunctionDef) and item.name.startswith("test_")
+                ]
+                self.assertCountEqual(names, set(names), node.name)
+
     def test_docs_only_and_mixed_changes(self):
         (self.repo / "guide name\nwith newline.md").write_text("docs\n")
         (self.repo / "docs").mkdir()
@@ -78,7 +139,6 @@ class ClassifierTests(unittest.TestCase):
 
     def test_events_and_empty_diff_run_expensive_suites(self):
         self.assertTrue(self.classify()[0])
-        self.assertTrue(self.classify("push")[0])
         self.assertTrue(self.classify("workflow_dispatch")[0])
 
     def test_viewer_tiers(self):
@@ -117,16 +177,20 @@ class ClassifierTests(unittest.TestCase):
             b"crates/semon-sessions/src/viewer.css",
             b"crates/semon-sessions/src/viewer.generated.js",
             b"crates/semon-sessions/src/lib.rs",
+            b"crates/semon-sessions/src/shell.rs",
+            b"crates/semon-sessions/src/select.css",
             b"crates/semon-sessions/src/query/catalog.rs",
             b"crates/semon-sessions/src/union.rs",
             b"crates/semon-sessions/src/origin_projection.rs",
             b"crates/semon-sessions/Cargo.toml",
             b"crates/semon-cli/src/main.rs",
             b"crates/semon-cli/Cargo.toml",
+            b"vendor/tiny_http/src/lib.rs",
             b"Cargo.toml",
             b"Cargo.lock",
             b"tests/ui/manage-dashboard.mjs",
             b"tests/ui/lib.mjs",
+            b"tests/ui/launch-options.mjs",
             b"tests/ui/fixtures/manage-snapshot.json",
             b"tests/ui/package.json",
             b"tests/ui/package-lock.json",
@@ -136,7 +200,7 @@ class ClassifierTests(unittest.TestCase):
             b".github/workflows/release-binary.yml",
         ):
             with self.subTest(path=path):
-                self.assertTrue(CLASSIFIER.run_manage([b"docs/guide.md", path]))
+                self.assertTrue(CLASSIFIER.is_manage_path(path))
 
     def test_manage_ignores_unrelated_inputs(self):
         for path in (
@@ -145,29 +209,77 @@ class ClassifierTests(unittest.TestCase):
             b"crates/semon-asi/src/schema.rs",
             b".duhem/native-homes/duhem.yml",
             b"ui/README.md",
+            b"crates/semon-sessions/src/query/README.md",
+            b"vendor/tiny_http/SEMON-PATCH.md",
             b"tests/ui/navigation.mjs",
         ):
             with self.subTest(path=path):
-                self.assertFalse(CLASSIFIER.run_manage([path]))
+                self.assertFalse(CLASSIFIER.is_manage_path(path))
 
-    def test_manage_pr_and_push_use_their_respective_bases(self):
-        (self.repo / "Cargo.lock").write_text("manage input\n")
-        before = self.commit("change a manage input")
-        (self.repo / "README.md").write_text("documentation\n")
-        self.commit("change only docs")
-        self.assertTrue(self.classify()[2])
-        self.assertFalse(self.classify(base=before)[2])
-        self.assertTrue(self.classify("push")[2])
-        self.assertFalse(self.classify("push", base=before)[2])
-        self.assertTrue(self.classify("workflow_dispatch", base=before)[2])
+    def test_manage_pr_workflow_paths_match_classifier(self):
+        workflow = SCRIPT.parent.parent / "workflows" / "release-binary.yml"
+        pr_section = workflow.read_text().split("  pull_request:\n    paths:\n", 1)[1]
+        paths_block = pr_section.split("\n  workflow_dispatch:", 1)[0]
+        paths = re.findall(r"^      - '?([^'\n]+)'?$", paths_block, re.MULTILINE)
+        inclusions = [path.decode() + "**" for path in CLASSIFIER.MANAGE_PREFIXES]
+        inclusions.extend(path.decode() for path in CLASSIFIER.MANAGE_PATHS)
+        # GitHub path filters apply exclusions in order after inclusions.
+        self.assertCountEqual(paths[:-3], inclusions)
+        self.assertCountEqual(paths[-3:], ["!ui/**/*.md", "!crates/**/*.md", "!vendor/tiny_http/**/*.md"])
 
-    def test_manage_push_without_a_usable_diff_runs_gate(self):
-        for base in ("", "0" * 40, "1" * 40, self.base):
-            with self.subTest(base=base):
-                self.assertTrue(self.classify("push", base=base)[2])
-        self.assertTrue(self.classify()[2])
+    def test_manage_pr_uses_pr_base_and_never_queries_actions(self):
+        predecessor, _ = self.manage_change_then_docs()
+        with patch.object(CLASSIFIER, "urlopen") as api:
+            self.assertTrue(self.classify()[2])
+            self.assertFalse(self.classify(base=predecessor)[2])
+        api.assert_not_called()
 
-    def test_manage_push_compares_both_tips_when_they_diverge(self):
+    def test_manage_docs_push_after_failed_or_pending_predecessor(self):
+        predecessor, _ = self.manage_change_then_docs()
+        # GitHub omits failed and pending runs from the success-filtered listing.
+        for status in ("failure", "in_progress"):
+            with self.subTest(predecessor=status), patch.dict(os.environ, GITHUB_ENV), self.mock_actions(
+                [workflow_run(self.base)], {1: "success"}
+            ):
+                self.assertEqual(self.classify("push", base=predecessor), (True, "full", True))
+
+    def test_manage_docs_push_after_green_predecessor(self):
+        predecessor, head = self.manage_change_then_docs()
+        runs = [workflow_run(head, 3), workflow_run(predecessor, 2, "workflow_dispatch"), workflow_run(self.base)]
+        with patch.dict(os.environ, GITHUB_ENV), self.mock_actions(runs, {3: "skipped", 2: "success"}):
+            self.assertEqual(self.classify("push", base=predecessor), (True, "full", False))
+
+    def test_manage_push_with_verified_head_or_empty_diff_skips_gate(self):
+        head = self.commit_empty()
+        for verified in (head, self.base):
+            with self.subTest(verified=verified), patch.dict(os.environ, GITHUB_ENV), self.mock_actions(
+                [workflow_run(verified)], {1: "success"}
+            ):
+                self.assertFalse(self.classify("push")[2])
+
+    def commit_empty(self):
+        subprocess.run(["git", "-C", str(self.repo), "commit", "--allow-empty", "-qm", "empty"], check=True)
+        return subprocess.check_output(["git", "-C", str(self.repo), "rev-parse", "HEAD"], text=True).strip()
+
+    def test_manage_push_with_no_verified_ancestor_runs_gate(self):
+        self.manage_change_then_docs()
+        with patch.dict(os.environ, GITHUB_ENV), self.mock_actions([], {}):
+            self.assertTrue(self.classify("push")[2])
+
+    def test_manage_push_with_api_error_runs_gate(self):
+        self.manage_change_then_docs()
+        with patch.dict(os.environ, GITHUB_ENV), patch.object(CLASSIFIER, "urlopen", side_effect=URLError("unavailable")):
+            self.assertTrue(self.classify("push")[2])
+
+    def test_manage_push_rejects_insecure_or_incomplete_api_settings(self):
+        for invalid in ({"GITHUB_API_URL": "http://api.github.example"}, {"GITHUB_TOKEN": ""}):
+            with self.subTest(invalid=invalid), patch.dict(os.environ, GITHUB_ENV | invalid), patch.object(
+                CLASSIFIER, "urlopen"
+            ) as api:
+                self.assertTrue(self.classify("push")[2])
+                api.assert_not_called()
+
+    def test_manage_push_ignores_verified_non_ancestor(self):
         (self.repo / "Cargo.lock").write_text("manage input\n")
         previous_tip = self.commit("add a manage input")
         subprocess.run(
@@ -177,8 +289,15 @@ class ClassifierTests(unittest.TestCase):
         )
         (self.repo / "README.md").write_text("documentation\n")
         self.commit("change only docs")
-        self.assertFalse(self.classify(base=previous_tip)[2])
-        self.assertTrue(self.classify("push", base=previous_tip)[2])
+        with patch.dict(os.environ, GITHUB_ENV), self.mock_actions([workflow_run(previous_tip)], {}) as api:
+            self.assertTrue(self.classify("push", base=previous_tip)[2])
+            api.assert_called_once()
+
+    def test_manage_manual_dispatch_runs_gate_without_querying_actions(self):
+        predecessor, _ = self.manage_change_then_docs()
+        with patch.dict(os.environ, GITHUB_ENV), patch.object(CLASSIFIER, "urlopen") as api:
+            self.assertTrue(self.classify("workflow_dispatch", base=predecessor)[2])
+        api.assert_not_called()
 
     def test_classifier_failure_propagates(self):
         with self.assertRaises(subprocess.CalledProcessError):
