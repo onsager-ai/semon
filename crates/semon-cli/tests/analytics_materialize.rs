@@ -656,8 +656,8 @@ fn received_analytics_requires_valid_facts_even_with_owner_name() {
         ));
         let before = semon_asi::read_manifest(&store).unwrap().unwrap();
         let expected_name = if case == "invalid" {
-            write_registry(&home, Some("/private/machine/path"));
-            "owner-host"
+            write_registry(&home, Some("Office/East"));
+            "unknown"
         } else {
             "Named remote"
         };
@@ -668,6 +668,7 @@ fn received_analytics_requires_valid_facts_even_with_owner_name() {
                 facts.as_object_mut().unwrap().remove("host_id");
             }),
             _ => edit_facts(&home, OWNER_MACHINE, |facts| {
+                facts["hostname"] = "macbook".into();
                 facts["host_id"] = "host-id:bad".into();
                 facts["analytics_namespace"] = "origin-invalid".into();
             }),
@@ -689,6 +690,11 @@ fn received_analytics_requires_valid_facts_even_with_owner_name() {
         assert_eq!(
             status["skipped_machines"],
             serde_json::json!([expected_name]),
+            "{case}"
+        );
+        assert_eq!(
+            status["skipped_entries"],
+            serde_json::json!([{"label": expected_name, "origins": []}]),
             "{case}"
         );
         let after = semon_asi::read_manifest(&store).unwrap().unwrap();
@@ -902,6 +908,82 @@ fn a_reenrolled_machine_cannot_publish_a_second_origin() {
         assert_eq!(live[&uid], generation);
     }
     assert!(!store.join("received-indexes").join(NEW_ENROLLMENT).exists());
+}
+
+#[test]
+fn a_published_sender_can_enrich_its_identity_before_an_unpublished_claimant() {
+    let home = receiver_fixture();
+    let store = home.root.join("state/analytics-store");
+    let args = [
+        "--machines",
+        "received",
+        "--no-local",
+        "--exclude-machine",
+        LOCAL_MIRROR,
+        "--max-batches",
+        "1",
+    ];
+    assert_success(materialize_with(
+        &home,
+        &[args.as_slice(), &["--exclude-machine", HOST_MACHINE]].concat(),
+    ));
+    let before = semon_asi::read_manifest(&store).unwrap().unwrap();
+    let (key, identity) = before.origin_identities.first_key_value().unwrap();
+    assert_eq!(identity.enrollment_id.as_deref(), Some(OWNER_MACHINE));
+    assert!(identity.host_id.is_some());
+    assert!(identity.analytics_namespace.is_none());
+    assert_eq!(live_session_rows(&store).len(), 1);
+
+    // Use a sender namespace distinct from the receiver's published origin key.
+    let namespace = format!("origin-{}", "a".repeat(64));
+    assert_ne!(key, &namespace);
+    for id in [OWNER_MACHINE, HOST_MACHINE] {
+        edit_facts(&home, id, |facts| {
+            facts["analytics_namespace"] = namespace.clone().into();
+        });
+    }
+    // Rotation would give HOST_MACHINE the first batch if it were admitted.
+    semon_asi::store::WriterLock::acquire(&store)
+        .unwrap()
+        .write_received_rotation(OWNER_MACHINE)
+        .unwrap();
+    assert_success(materialize_with(&home, &args));
+    let status = received_status(&store);
+    assert_eq!(
+        status["skipped_machines"],
+        serde_json::json!(["remote-host"])
+    );
+    assert_eq!(
+        status["skipped_entries"],
+        serde_json::json!([{"label": "remote-host", "origins": []}])
+    );
+    let manifest = semon_asi::read_manifest(&store).unwrap().unwrap();
+    assert_eq!(manifest.origin_identities.len(), 1);
+    assert_eq!(
+        manifest.origin_identities[key]
+            .analytics_namespace
+            .as_deref(),
+        Some(namespace.as_str())
+    );
+    assert!(!store.join("received-indexes").join(HOST_MACHINE).exists());
+
+    let original_id = "00000000-0000-4000-8000-000000000001";
+    let new_id = "00000000-0000-4000-8000-000000000003";
+    let transcript = fs::read_to_string(
+        home.claude
+            .join(format!("projects/fixture/{original_id}.jsonl")),
+    )
+    .unwrap();
+    home.write(
+        &format!("received/machines/{OWNER_MACHINE}/claude/projects/fixture/{new_id}.jsonl"),
+        transcript.replace(original_id, new_id).as_bytes(),
+    );
+    assert_success(materialize_with(&home, &args));
+    assert_eq!(live_session_rows(&store).len(), 2);
+    assert_eq!(
+        received_status(&store)["skipped_entries"],
+        status["skipped_entries"]
+    );
 }
 
 #[test]

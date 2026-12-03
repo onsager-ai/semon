@@ -8,7 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use semon_asi::store::{OriginIdentity, WriterLock};
+use semon_asi::store::{MachineIdentity, OriginIdentity, WriterLock};
 use semon_sessions::{AnalyticsWriterConfig, Options, ReceivedAnalyticsSource, ReceivedMachines};
 
 use crate::{MaterializeArgs, drain_warehouse, interrupt};
@@ -166,19 +166,27 @@ impl<'a> Target<'a> {
 
 type SkippedReceived = Vec<(String, String)>;
 
+fn received_display_label(source: &ReceivedAnalyticsSource) -> &str {
+    source
+        .owner_name
+        .as_deref()
+        .or(source.hostname.as_deref())
+        .unwrap_or(&source.id)
+}
+
 fn skip_received(
     source: &ReceivedAnalyticsSource,
     reason: &str,
     skipped: &mut SkippedReceived,
     warned: &mut BTreeSet<String>,
 ) {
-    // Owner labels are free text and may be shared by multiple enrollments.
-    let label = [source.owner_name.as_ref(), source.hostname.as_ref()]
-        .into_iter()
-        .flatten()
-        .find(|name| !name.contains(['/', '\\']))
-        .unwrap_or(&source.id);
-    skipped.push((source.id.clone(), label.clone()));
+    let raw = received_display_label(source);
+    let label = if raw.contains(['/', '\\']) {
+        "unknown"
+    } else {
+        raw
+    };
+    skipped.push((source.id.clone(), label.to_owned()));
     if warned.insert(format!("{}:{reason}", source.id)) {
         eprintln!(
             "semon analytics materialize: skipping received machine {} because {reason}",
@@ -281,14 +289,7 @@ fn targets_for_pass<'a>(
         }
         let target = Target {
             options: &source.options,
-            display_name: Some(
-                source
-                    .owner_name
-                    .as_ref()
-                    .or(source.hostname.as_ref())
-                    .unwrap_or(&source.id)
-                    .clone(),
-            ),
+            display_name: Some(received_display_label(source).to_owned()),
             received: Some(source),
             identity: origin.clone(),
         };
@@ -298,7 +299,34 @@ fn targets_for_pass<'a>(
             candidates.push((source, identity, target));
         }
     }
-    // Cross-check only unpublished enrollments that passed admission. Either
+    // A published target may have gained an identifier since the last manifest.
+    // Refuse its unpublished duplicates before they can block other claimants.
+    let mut conflicts_with_published =
+        |source: &ReceivedAnalyticsSource, identity: &MachineIdentity| {
+            let Some(target) = targets.iter().find(|target| {
+                target.received.is_some()
+                    && target
+                        .identity
+                        .machine_identity()
+                        .is_some_and(|published| identity.matches(&published))
+            }) else {
+                return false;
+            };
+            skip_received(
+                source,
+                &format!(
+                    "enrollment {} already owns a published origin with that stable machine identity",
+                    target.key()
+                ),
+                &mut skipped,
+                warned,
+            );
+            true
+        };
+    mirrors.retain(|(source, identity)| !conflicts_with_published(source, identity));
+    candidates.retain(|(source, identity, _)| !conflicts_with_published(source, identity));
+
+    // Cross-check the remaining unpublished enrollments. Either
     // claimant could be a clone, so refuse both until the operator excludes one.
     for (source, identity) in &mirrors {
         if let Some((other, ..)) = candidates.iter().find(|(other, other_identity, _)| {
