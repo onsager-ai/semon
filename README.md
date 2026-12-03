@@ -353,6 +353,12 @@ Choose a cache outside the receiver. Each received machine needs a readable
 materialization is enabled, a received copy sharing either identifier with the
 local machine is skipped. Duplicate enrollments are refused, including when an
 earlier enrollment already published the same machine into the store.
+An enrollment that reports a change to an already published identifier is
+refused. The materialize summary reports `skipped=N` for machines whose facts
+lack usable identity. `analytics-store/analytics/received-status.json` records
+that count and the skipped names for the digest cost readout, even when the
+analytics generation stays the same. Exclusions and local mirrors do not add
+to the count.
 `--no-local` selects received machines only, and `--exclude-machine ID_OR_NAME`
 can be repeated to match enrollment IDs, owner names or facts hostnames.
 An exclusion affects the current drain. Published origins stay in the store.

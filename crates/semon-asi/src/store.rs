@@ -37,6 +37,8 @@ const ANALYTICS_DIR: &str = "analytics";
 const LOCK_FILE: &str = "analytics.lock";
 const MANIFEST_FILE: &str = "manifest.json";
 const MANIFEST_TMP: &str = "manifest.json.tmp";
+const RECEIVED_STATUS_FILE: &str = "received-status.json";
+const RECEIVED_STATUS_TMP: &str = "received-status.json.tmp";
 const LIVE_DIR: &str = "live";
 
 /// A file leaves the store this long after the first generation that no longer names it.
@@ -207,13 +209,32 @@ impl Manifest {
         self.files.iter().filter(move |file| file.table == table)
     }
 
-    /// Refuse a second origin for a machine already represented in the store.
+    /// Preserve published machine identity and refuse a second origin for the same machine.
     /// The published key also serves as evidence for older local publications.
     pub fn check_origin_identity(
         &self,
         namespace: Option<&str>,
         incoming: &OriginIdentity,
     ) -> Result<()> {
+        for (origin, existing) in &self.origin_identities {
+            let enrollment = existing.enrollment_id.as_deref();
+            if (namespace == Some(origin.as_str())
+                || enrollment.is_some() && enrollment == incoming.enrollment_id.as_deref())
+                && (existing.host_id.is_some() && existing.host_id != incoming.host_id
+                    || existing.analytics_namespace.is_some()
+                        && existing.analytics_namespace != incoming.analytics_namespace)
+            {
+                let enrollment = incoming
+                    .enrollment_id
+                    .as_deref()
+                    .or(enrollment)
+                    .map(|id| format!(" for received enrollment {id}"))
+                    .unwrap_or_default();
+                return Err(Error::invalid(format!(
+                    "machine identity changed for published origin {origin}{enrollment}"
+                )));
+            }
+        }
         let Some(identity) = incoming.machine_identity() else {
             return if incoming.enrollment_id.is_some() {
                 Err(Error::invalid(
@@ -353,6 +374,29 @@ impl WriterLock {
             root: root.to_path_buf(),
             file,
         })
+    }
+
+    /// Publish receiver coverage independently of the current analytics generation.
+    pub fn write_received_status(&self, skipped_machines: &[String]) -> Result<()> {
+        let analytics = self.root.join(ANALYTICS_DIR);
+        create_durable_dir(&analytics)?;
+        let temporary = analytics.join(RECEIVED_STATUS_TMP);
+        match fs::remove_file(&temporary) {
+            Ok(()) => {}
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        let now = chrono::DateTime::<chrono::Utc>::from(SystemTime::now());
+        let status = serde_json::json!({
+            "skipped_count": skipped_machines.len(),
+            "skipped_machines": skipped_machines,
+            "updated_at_utc": now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        });
+        let mut file = File::create_new(&temporary)?;
+        file.write_all(&serde_json::to_vec(&status)?)?;
+        file.sync_all()?;
+        fs::rename(&temporary, analytics.join(RECEIVED_STATUS_FILE))?;
+        sync_dir(&analytics)
     }
 }
 
@@ -858,8 +902,17 @@ fn qualify_store(
 ) -> Result<Option<Manifest>> {
     let Some(manifest) = read_manifest(root)? else {
         let analytics = root.join(ANALYTICS_DIR);
-        if analytics.exists() && fs::read_dir(analytics)?.next().is_some() {
-            return Err(Error::invalid("unpublished store without a manifest"));
+        if analytics.exists() {
+            for entry in fs::read_dir(analytics)? {
+                let entry = entry?;
+                if !matches!(
+                    entry.file_name().to_str(),
+                    Some(RECEIVED_STATUS_FILE | RECEIVED_STATUS_TMP)
+                ) || !entry.file_type()?.is_file()
+                {
+                    return Err(Error::invalid("unpublished store without a manifest"));
+                }
+            }
         }
         return Ok(None);
     };
@@ -1061,6 +1114,68 @@ mod tests {
             files.push((table.to_owned(), fs::read(path).unwrap()));
         }
         files
+    }
+
+    #[test]
+    fn published_origin_identity_can_be_enriched_but_cannot_change() {
+        let namespace = format!("origin-{}", "1".repeat(64));
+        let sender_namespace = format!("origin-{}", "2".repeat(64));
+        let identity = OriginIdentity {
+            enrollment_id: Some("machine-aaaaaaaaaaaaaaaa".to_owned()),
+            analytics_namespace: None,
+            host_id: Some(format!("host-id:{}", "a".repeat(64))),
+        };
+        let mut manifest = Manifest::empty();
+        manifest
+            .origin_identities
+            .insert(namespace.clone(), identity.clone());
+        for key in [None, Some(namespace.as_str())] {
+            assert!(manifest.check_origin_identity(key, &identity).is_ok());
+            for host_id in [None, Some(format!("host-id:{}", "b".repeat(64)))] {
+                let changed = OriginIdentity {
+                    host_id,
+                    ..identity.clone()
+                };
+                let error = manifest
+                    .check_origin_identity(key, &changed)
+                    .unwrap_err()
+                    .to_string();
+                assert!(error.contains("identity changed"), "{error}");
+                assert!(error.contains("machine-aaaaaaaaaaaaaaaa"), "{error}");
+                assert!(error.contains(&namespace), "{error}");
+            }
+        }
+
+        let enriched = OriginIdentity {
+            analytics_namespace: Some(sender_namespace),
+            ..identity.clone()
+        };
+        assert!(manifest.check_origin_identity(None, &enriched).is_ok());
+        manifest
+            .origin_identities
+            .insert(namespace.clone(), enriched.clone());
+        for changed in [
+            identity,
+            OriginIdentity {
+                analytics_namespace: Some(format!("origin-{}", "3".repeat(64))),
+                ..enriched.clone()
+            },
+            OriginIdentity {
+                host_id: None,
+                ..enriched.clone()
+            },
+            OriginIdentity {
+                enrollment_id: None,
+                host_id: None,
+                ..enriched
+            },
+        ] {
+            let error = manifest
+                .check_origin_identity(Some(&namespace), &changed)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("identity changed"), "{error}");
+        }
     }
 
     #[test]

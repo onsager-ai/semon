@@ -254,6 +254,71 @@ class DigestCostReadoutTests(unittest.TestCase):
                 self.assertIn("Month-to-date", rendered)
                 self.assertGreaterEqual(rendered.count("(partial: backfill progress unknown)"), 2)
 
+    def test_skipped_received_machines_mark_today_and_window_coverage(self):
+        with TemporaryDirectory() as temp:
+            path = Path(temp) / "manifest.json"
+            sidecar = path.with_name("received-status.json")
+            for phase, after, backfill in (
+                ("incremental", None, None),
+                ("inventory", "warehouse-source/00000000000000000336", "backfill 67% done"),
+                ("inventory", None, "backfill progress unknown"),
+            ):
+                path.write_text(json.dumps({"checkpoints": {"origin-private": {"cursor": {
+                    "phase": phase, "after": after, "through": "warehouse-source/00000000000000000500",
+                }}}}))
+                for count in (0, 1, 2):
+                    with self.subTest(phase=phase, after=after, count=count):
+                        names = ["hp-code-1", "t3-sg"][:count]
+                        sidecar.write_text(json.dumps({"skipped_count": count, "skipped_machines": names}))
+                        manifest = digest.read_analytics_manifest(path)
+                        report = readout([step(usd_est=100)], manifest=manifest)
+                        freshness = report["freshness"]
+                        skipped = f"{count} machine(s) skipped" if count else None
+                        today_label = f"partial: {skipped}" if skipped else None
+                        causes = [cause for cause in (backfill, skipped) if cause]
+                        window_label = "partial: " + "; ".join(causes) if causes else None
+                        self.assertEqual(freshness["skipped_machines_count"], count)
+                        self.assertEqual(freshness["skipped_machines"], names)
+                        self.assertEqual(freshness["today_coverage_label"], today_label)
+                        self.assertEqual(freshness["window_coverage_label"], window_label)
+                        output = io.StringIO()
+                        with redirect_stdout(output):
+                            digest.render_markdown(report)
+                        rendered = output.getvalue()
+                        if count:
+                            self.assertIn(today_label, json.dumps(report))
+                            self.assertIn(f"Today ({today_label})", rendered)
+                            self.assertIn(f"Today so far ({today_label})", rendered)
+                            self.assertIn(window_label, report["eod_projection"]["note"])
+                            self.assertIn(window_label, readout([], manifest=manifest)["eod_projection"]["note"])
+                            for line in rendered.splitlines():
+                                if any(marker in line for marker in (
+                                    "Previous 7 days", "Kiro cache_unknown", "Prior 7-day average",
+                                    "Month-to-date", "Token burn proxy", "Previous 7-day daily average",
+                                )):
+                                    self.assertIn(window_label, line)
+                        else:
+                            self.assertNotIn("machine(s) skipped", rendered)
+                            self.assertNotIn("machine(s) skipped", json.dumps(report))
+
+    def test_received_status_is_independent_of_manifest_and_invalid_status_is_ignored(self):
+        with TemporaryDirectory() as temp:
+            path = Path(temp) / "manifest.json"
+            sidecar = path.with_name("received-status.json")
+            sidecar.write_text(json.dumps({"skipped_count": 1, "skipped_machines": ["hp-code-1"]}))
+            summary = digest.read_analytics_manifest(path)
+            self.assertIsNone(summary["generation"])
+            self.assertEqual(summary["skipped_machines_count"], 1)
+            self.assertEqual(summary["skipped_machines"], ["hp-code-1"])
+            for invalid in ("{", "[]", '{"skipped_count": true, "skipped_machines": ["hp-code-1"]}',
+                            '{"skipped_count": 2, "skipped_machines": ["hp-code-1"]}',
+                            json.dumps({"skipped_count": 1, "skipped_machines": [temp]})):
+                with self.subTest(invalid=invalid):
+                    sidecar.write_text(invalid)
+                    summary = digest.read_analytics_manifest(path)
+                    self.assertEqual(summary["skipped_machines_count"], 0)
+                    self.assertEqual(summary["skipped_machines"], [])
+
     def test_manifest_metadata_and_markdown_do_not_leak_paths_or_checkpoint_ids(self):
         with TemporaryDirectory(prefix="private-manifest-path-") as temp:
             path = Path(temp) / "manifest.json"
@@ -684,7 +749,8 @@ class DigestCostReadoutTests(unittest.TestCase):
             corrupt_path = Path(temp) / "corrupt.json"
             corrupt_path.write_text("{")
             corrupt = digest.read_analytics_manifest(corrupt_path)
-        expected = {"manifest_mtime_utc": None, "generation": None, "warehouse_cursor_phase": None}
+        expected = {"manifest_mtime_utc": None, "generation": None, "warehouse_cursor_phase": None,
+                    "skipped_machines_count": 0, "skipped_machines": []}
         self.assertEqual(missing, expected)
         self.assertEqual(corrupt, expected)
 

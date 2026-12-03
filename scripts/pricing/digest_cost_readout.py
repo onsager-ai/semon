@@ -396,16 +396,35 @@ def parse_warehouse_cursor(value, *, is_after=False):
     return {"ordinal": max(0, through - remaining), "direction": "descending", "through": through}
 
 
+def read_received_status(path):
+    try:
+        status = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return 0, []
+    if isinstance(status, dict):
+        count = status.get("skipped_count")
+        names = status.get("skipped_machines")
+        if (type(count) is int and isinstance(names, list) and count == len(names)
+                and all(isinstance(name, str) and name.strip() and "/" not in name and "\\" not in name
+                        for name in names)):
+            return count, names
+    return 0, []
+
+
 def read_analytics_manifest(path):
     """Read only non-sensitive manifest metadata; unavailable/corrupt data is optional."""
+    summary = {"manifest_mtime_utc": None, "generation": None, "warehouse_cursor_phase": None,
+               "skipped_machines_count": 0, "skipped_machines": []}
     try:
         manifest_path = Path(path)
+        count, names = read_received_status(manifest_path.with_name("received-status.json"))
+        summary.update(skipped_machines_count=count, skipped_machines=names)
         payload = json.loads(manifest_path.read_text())
         mtime = datetime.fromtimestamp(manifest_path.stat().st_mtime, timezone.utc)
     except (OSError, ValueError, TypeError):
-        return {"manifest_mtime_utc": None, "generation": None, "warehouse_cursor_phase": None}
+        return summary
     if not isinstance(payload, dict):
-        return {"manifest_mtime_utc": None, "generation": None, "warehouse_cursor_phase": None}
+        return summary
     cursor_summary = None
     checkpoints = payload.get("checkpoints", {})
     if isinstance(checkpoints, dict):
@@ -444,7 +463,7 @@ def read_analytics_manifest(path):
     generation = payload.get("generation")
     if not isinstance(generation, int) or isinstance(generation, bool):
         generation = None
-    return {"manifest_mtime_utc": utc_string(mtime), "generation": generation,
+    return {**summary, "manifest_mtime_utc": utc_string(mtime), "generation": generation,
             "warehouse_cursor_phase": cursor_summary}
 
 
@@ -511,12 +530,23 @@ def source_freshness(source_row, manifest, now, threshold_minutes=DEFAULT_STALE_
             stale_sources.append(name)
         result[name] = {"last_ingest_utc": utc_string(observed), "age_minutes": age,
                         "status": status, "cause": cause}
-    backfill_pct = (cursor.get("backfill_pct") if cursor and cursor.get("phase") == "inventory"
-                    else None)
-    window_label = ("partial: backfill progress unknown" if backfill_pct is None else
-                    f"partial: backfill {backfill_pct}% done") if cursor and cursor.get("phase") == "inventory" else None
+    backfill_pct = None
+    window_causes = []
+    if cursor and cursor.get("phase") == "inventory":
+        backfill_pct = cursor.get("backfill_pct")
+        window_causes.append("backfill progress unknown" if backfill_pct is None else
+                             f"backfill {backfill_pct}% done")
+    skipped_count = manifest.get("skipped_machines_count", 0)
+    today_label = None
+    if skipped_count:
+        skipped_cause = f"{skipped_count} machine(s) skipped"
+        today_label = f"partial: {skipped_cause}"
+        window_causes.append(skipped_cause)
+    window_label = "partial: " + "; ".join(window_causes) if window_causes else None
     return {"sources": result, "stale_threshold_minutes": threshold_minutes,
             "backfill_pct": backfill_pct, "window_coverage_label": window_label,
+            "today_coverage_label": today_label, "skipped_machines_count": skipped_count,
+            "skipped_machines": manifest.get("skipped_machines", []),
             "stale_sources": stale_sources, "as_of_utc": utc_string(now),
             "manifest_mtime_utc": manifest.get("manifest_mtime_utc"),
             "generation": manifest.get("generation"),
@@ -959,7 +989,7 @@ def cost_readout(groups, meta_row, today, *, snapshot, generated=None,
                                  stale_threshold_minutes)
     coverage_label = freshness["window_coverage_label"]
     eod = project_eod(fraction_ts, fraction, today_steps, all_today, week_steps, all_week)
-    if coverage_label and fraction is not None:
+    if coverage_label and (fraction is not None or freshness["today_coverage_label"]):
         eod["note"] += f" ({coverage_label})"
     return {
         "schema": "semon-digest-cost/v1", "generated_at_utc": utc_string(generated),
@@ -1011,14 +1041,16 @@ def render_markdown(report):
         print(f"- {label}: {stamp_text} · {detail}")
     coverage_label = freshness.get("window_coverage_label")
     partial = f" ({coverage_label})" if coverage_label else ""
+    today_label = freshness.get("today_coverage_label")
+    today_partial = f" ({today_label})" if today_label else ""
     for label, period in (("Today", coverage), ("Previous 7 days", coverage["prev_7d"])):
-        suffix = partial if label == "Previous 7 days" else ""
+        suffix = today_partial if label == "Today" else partial
         print(f"{label}{suffix} · {period['total_tokens']:,} tokens · {period['priced_pct']:.2f}% priced "
               f"({period['exact_pct']:.2f}% exact, {period['proxy_pct']:.2f}% proxy, "
               f"{period['range_pct']:.2f}% range)")
     views = report["antigravity_views"]
     headline = views["digest_headline_view"]
-    print(f"Today so far · {usd_estimate(headline['today_cash_burn'])} cash-burn estimate "
+    print(f"Today so far{today_partial} · {usd_estimate(headline['today_cash_burn'])} cash-burn estimate "
           f"(metered steps + Antigravity plan allocation) · "
           f"{usd_estimate(headline['today_combined_list_equivalent'])} total list-equivalent")
     projection = report["eod_projection"]

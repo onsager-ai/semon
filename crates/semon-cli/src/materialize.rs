@@ -8,7 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use semon_asi::store::{MachineIdentity, OriginIdentity};
+use semon_asi::store::{MachineIdentity, OriginIdentity, WriterLock};
 use semon_sessions::{AnalyticsWriterConfig, Options, ReceivedAnalyticsSource, ReceivedMachines};
 
 use crate::{MaterializeArgs, drain_warehouse, interrupt};
@@ -74,17 +74,27 @@ pub(crate) fn run_received(args: MaterializeArgs, received: ReceivedArgs) -> Res
             let sources = machines
                 .analytics_sources(&root.join("received-indexes"))
                 .map_err(|error| format!("--machines {}: {error}", machines.dir().display()))?;
-            let targets = targets_for_pass(&sources, &received, &options, &root, &mut warned)?;
+            let (targets, skipped) =
+                targets_for_pass(&sources, &received, &options, &root, &mut warned)?;
             let (batches, more_work) = drain_targets(targets, &args, &root, &stop, started)?;
+            WriterLock::acquire(&root)
+                .and_then(|lock| lock.write_received_status(&skipped))
+                .map_err(|error| format!("writing received-status.json: {error}"))?;
             if first {
                 let progress = if more_work {
                     format!("partial batches={batches} more_work=true")
                 } else {
                     "idle more_work=false".to_owned()
                 };
+                let names = if skipped.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({})", skipped.join(", "))
+                };
                 println!(
-                    "analytics materialized: store={} status={progress}",
-                    root.display()
+                    "analytics materialized: store={} status={progress} skipped={}{names}",
+                    root.display(),
+                    skipped.len()
                 );
                 first = false;
             }
@@ -138,7 +148,7 @@ fn targets_for_pass<'a>(
     local: &'a Options,
     root: &Path,
     warned: &mut BTreeSet<String>,
-) -> Result<Vec<Target<'a>>, String> {
+) -> Result<(Vec<Target<'a>>, Vec<String>), String> {
     let manifest =
         semon_sessions::analytics::qualify_shared(root).map_err(|error| error.to_string())?;
     let local_origin =
@@ -147,6 +157,7 @@ fn targets_for_pass<'a>(
         .as_ref()
         .and_then(OriginIdentity::machine_identity);
     let mut targets = Vec::new();
+    let mut skipped = Vec::new();
     if let Some(identity) = local_origin {
         if let Some(manifest) = &manifest {
             manifest
@@ -174,6 +185,14 @@ fn targets_for_pass<'a>(
             .as_ref()
             .and_then(|origin| origin.machine_identity().map(|identity| (origin, identity)))
         else {
+            // Owner labels are free text. Share only names in coverage metadata.
+            let display_name = source
+                .owner_name
+                .as_ref()
+                .filter(|name| !name.contains(['/', '\\']))
+                .or(source.hostname.as_ref())
+                .unwrap_or(&source.id);
+            skipped.push(display_name.clone());
             if warned.insert(format!("facts:{}", source.id)) {
                 eprintln!(
                     "semon analytics materialize: skipping received machine {} because facts.json is missing, unreadable, or lacks a valid stable machine identity; refresh it with semon push",
@@ -182,15 +201,25 @@ fn targets_for_pass<'a>(
             }
             continue;
         };
+        let local_copy = local_identity
+            .as_ref()
+            .is_some_and(|local| local.matches(&identity));
+        if let Some(manifest) = &manifest
+            && (!local_copy
+                || manifest.origin_identities.values().any(|published| {
+                    published.enrollment_id.as_deref() == Some(source.id.as_str())
+                }))
+        {
+            manifest
+                .check_origin_identity(None, origin)
+                .map_err(|error| error.to_string())?;
+        }
         if let Some((other, _)) = seen.iter().find(|(_, other)| identity.matches(other)) {
             return Err(format!(
                 "received enrollments {other} and {} represent the same machine; retry with --exclude-machine <ID> for one copy",
                 source.id
             ));
         }
-        let local_copy = local_identity
-            .as_ref()
-            .is_some_and(|local| local.matches(&identity));
         seen.push((&source.id, identity));
         if local_copy {
             if warned.insert(format!("mirror:{}", source.id)) {
@@ -200,11 +229,6 @@ fn targets_for_pass<'a>(
                 );
             }
             continue;
-        }
-        if let Some(manifest) = &manifest {
-            manifest
-                .check_origin_identity(None, origin)
-                .map_err(|error| error.to_string())?;
         }
         targets.push(Target {
             options: &source.options,
@@ -220,7 +244,7 @@ fn targets_for_pass<'a>(
             identity: origin.clone(),
         });
     }
-    Ok(targets)
+    Ok((targets, skipped))
 }
 
 fn drain_targets(
