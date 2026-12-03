@@ -46,7 +46,9 @@ DEFAULT_PLAN_USD = 250.0
 ANTI_TURNS = r"""
  SELECT CAST(strftime(t.started_at, '%Y%m%d') AS INTEGER) AS date_key,
         t.started_at,
-        s.repo_key, coalesce(t.executed_model, t.selected_model, 'unknown') AS model_key,
+        CASE WHEN s.repo_key = 'unknown' THEN coalesce(thread.repo_key, s.repo_key) ELSE s.repo_key END AS repo_key,
+        CASE WHEN s.repo_key = 'unknown' THEN thread.workspace_root ELSE NULL END AS workspace_root,
+        coalesce(t.executed_model, t.selected_model, 'unknown') AS model_key,
         t.executed_model IS NOT NULL AS has_executed_model, t.usd_est IS NOT NULL AS is_priced,
         greatest(0, coalesce(t.input_tokens, 0) - coalesce(t.cached_input_tokens, 0)
                     - coalesce(t.cache_creation_tokens, 0)) AS input_tokens,
@@ -55,13 +57,49 @@ ANTI_TURNS = r"""
         coalesce(t.cache_creation_tokens, 0) AS cache_write_tokens,
         t.usd_est
  FROM fact_turn t JOIN dim_session s USING (session_uid)
+ LEFT JOIN anti_thread_lookup thread ON thread.session_uid = t.session_uid AND thread.run_id = t.run_id
  WHERE s.harness_key = 'antigravity' AND t.run_id IS NOT NULL
    AND t.started_at >= CAST(? AS TIMESTAMPTZ) AND t.started_at < CAST(? AS TIMESTAMPTZ)
 """
 
+THREAD_LOOKUPS = r"""thread_lookup AS (
+ SELECT th.machine_key, th.thread_id, th.root_thread_id, th.repo_key, th.workspace_root
+ FROM dim_t3_thread th
+), step_thread_lookup AS (
+ SELECT r.native_session_id,
+        CASE
+          WHEN th.repo_key IS NOT NULL AND th.repo_key <> 'unknown' THEN th.repo_key
+          WHEN root.repo_key IS NOT NULL AND root.repo_key <> 'unknown' THEN root.repo_key
+          ELSE 'unknown'
+        END AS repo_key,
+        coalesce(root.workspace_root, th.workspace_root) AS workspace_root
+ FROM fact_t3_run r JOIN thread_lookup th ON th.machine_key = r.machine_key AND th.thread_id = r.thread_id
+ LEFT JOIN thread_lookup root ON root.machine_key = th.machine_key AND root.thread_id = th.root_thread_id
+ WHERE r.native_session_id IS NOT NULL
+ QUALIFY row_number() OVER (PARTITION BY r.native_session_id
+                            ORDER BY r.completed_at DESC NULLS LAST,
+                            r.requested_at DESC, r.run_id) = 1
+), anti_thread_lookup AS (
+ SELECT a.session_uid, a.run_id,
+        CASE
+          WHEN th.repo_key IS NOT NULL AND th.repo_key <> 'unknown' THEN th.repo_key
+          WHEN root.repo_key IS NOT NULL AND root.repo_key <> 'unknown' THEN root.repo_key
+          ELSE 'unknown'
+        END AS repo_key,
+        coalesce(root.workspace_root, th.workspace_root) AS workspace_root
+ FROM fact_antigravity_run a JOIN thread_lookup th ON th.thread_id = a.thread_id
+ LEFT JOIN thread_lookup root ON root.machine_key = th.machine_key AND root.thread_id = th.root_thread_id
+ QUALIFY row_number() OVER (PARTITION BY a.session_uid, a.run_id
+                            ORDER BY a.started_at DESC NULLS LAST, a.thread_id, th.machine_key) = 1
+)
+"""
+
 SQL = rf"""
-WITH period_steps AS (
- SELECT f.date_key, f.repo_key, s.harness_key, f.model_key, f.cache_unknown,
+WITH {THREAD_LOOKUPS}, period_steps AS (
+ SELECT f.date_key,
+        CASE WHEN f.repo_key = 'unknown' THEN coalesce(thread.repo_key, f.repo_key) ELSE f.repo_key END AS repo_key,
+        CASE WHEN f.repo_key = 'unknown' THEN thread.workspace_root ELSE NULL END AS workspace_root,
+        s.harness_key, f.model_key, f.cache_unknown,
         f.usd_est IS NOT NULL AS is_priced,
         CASE
           WHEN f.prompt_size_tokens > 272000 THEN 272000
@@ -71,10 +109,11 @@ WITH period_steps AS (
         f.input_tokens, f.output_tokens, f.cache_read_tokens,
         f.cache_write_5m_tokens, f.cache_write_1h_tokens, f.usd_est
  FROM fact_step f JOIN dim_session s USING (session_uid)
+ LEFT JOIN step_thread_lookup thread ON thread.native_session_id = s.native_session_id
  WHERE f.usage_owner = 'exclusive' AND s.harness_key IN ('claude', 'codex')
    AND f.date_key BETWEEN CAST(? AS INTEGER) AND CAST(? AS INTEGER)
 ), step_groups AS (
- SELECT date_key, repo_key, harness_key, model_key, cache_unknown, is_priced, context_threshold,
+ SELECT date_key, repo_key, workspace_root, harness_key, model_key, cache_unknown, is_priced, context_threshold,
         sum(input_tokens) AS input_tokens, sum(output_tokens) AS output_tokens,
         sum(cache_read_tokens) AS cache_read_tokens,
         sum(cache_write_5m_tokens) AS cache_write_5m_tokens,
@@ -85,7 +124,7 @@ WITH period_steps AS (
         sum(usd_est) AS usd_est
  FROM period_steps GROUP BY ALL
 ), anti_turns AS ({ANTI_TURNS}), anti_groups AS (
- SELECT date_key, repo_key, model_key, has_executed_model, is_priced,
+ SELECT date_key, repo_key, workspace_root, model_key, has_executed_model, is_priced,
         sum(input_tokens) AS input_tokens, sum(output_tokens) AS output_tokens,
         sum(cache_read_tokens) AS cache_read_tokens, sum(cache_write_tokens) AS cache_write_tokens,
         sum(input_tokens + output_tokens + cache_read_tokens + cache_write_tokens) AS total_tokens,
@@ -181,8 +220,11 @@ def date_key(day):
     return int(day.strftime("%Y%m%d"))
 
 
-def lane(repo_key):
+def lane(repo_key, workspace_root=None):
     if repo_key == "unknown":
+        if isinstance(workspace_root, str) and re.search(
+                r"(?:^|/)\.t3/scratch/[^/]*research-pm[^/]*(?:/|$)", workspace_root):
+            return "hayek"
         return "unknown"
     for owner in ("github.com/onsager-ai/", "github.com/tikazyq/"):
         if repo_key.startswith(owner):
@@ -336,6 +378,24 @@ def analytics_manifest_path(cache=None):
     return Path(state_home) / "semon" / "analytics-store" / "analytics" / "manifest.json"
 
 
+def parse_warehouse_cursor(value, *, is_after=False):
+    """Summarize an origin warehouse cursor without retaining its private suffix."""
+    if not isinstance(value, str):
+        return None
+    ascending = re.match(r"^warehouse-source/(\d+)(?:/|$)", value)
+    if ascending:
+        return {"ordinal": int(ascending.group(1)), "direction": "ascending"}
+    descending = re.match(r"^warehouse-source-desc/(\d+)/(~|\d+)$", value)
+    if not descending:
+        return None
+    through = int(descending.group(1))
+    if descending.group(2) == "~":
+        return {"ordinal": 0 if is_after else through, "direction": "descending", "through": through}
+    inv_pos = int(descending.group(2))
+    remaining = (2**63 - 1) - inv_pos
+    return {"ordinal": max(0, through - remaining), "direction": "descending", "through": through}
+
+
 def read_analytics_manifest(path):
     """Read only non-sensitive manifest metadata; unavailable/corrupt data is optional."""
     try:
@@ -363,16 +423,22 @@ def read_analytics_manifest(path):
             phase = cursor.get("phase")
             if phase not in ("inventory", "incremental", "replay", "warehouse_delta"):
                 continue
-            after = cursor.get("after")
-            ordinal_match = re.search(r"^warehouse-source/(\d+)(?:/|$)", after) if isinstance(after, str) else None
-            through = cursor.get("through")
-            through_match = re.search(r"^warehouse-source/(\d+)(?:/|$)", through) if isinstance(through, str) else None
+            after = parse_warehouse_cursor(cursor.get("after"), is_after=True)
+            through = parse_warehouse_cursor(cursor.get("through"))
+            after_ordinal = after["ordinal"] if after else None
+            through_ordinal = through["ordinal"] if through else None
+            backfill_pct = None
+            if phase == "inventory" and through_ordinal:
+                completed = after_ordinal
+                if completed is not None:
+                    backfill_pct = max(0, min(99, math.floor(100.0 * completed / through_ordinal)))
             snapshot = cursor.get("snapshot")
             cursor_summary = {
                 "phase": phase,
                 "snapshot": snapshot if isinstance(snapshot, int) and not isinstance(snapshot, bool) else None,
-                "after_ordinal": int(ordinal_match.group(1)) if ordinal_match else None,
-                "through_ordinal": int(through_match.group(1)) if through_match else None,
+                "after_ordinal": after_ordinal,
+                "through_ordinal": through_ordinal,
+                "backfill_pct": backfill_pct,
             }
             break
     generation = payload.get("generation")
@@ -445,7 +511,12 @@ def source_freshness(source_row, manifest, now, threshold_minutes=DEFAULT_STALE_
             stale_sources.append(name)
         result[name] = {"last_ingest_utc": utc_string(observed), "age_minutes": age,
                         "status": status, "cause": cause}
+    backfill_pct = (cursor.get("backfill_pct") if cursor and cursor.get("phase") == "inventory"
+                    else None)
+    window_label = ("partial: backfill progress unknown" if backfill_pct is None else
+                    f"partial: backfill {backfill_pct}% done") if cursor and cursor.get("phase") == "inventory" else None
     return {"sources": result, "stale_threshold_minutes": threshold_minutes,
+            "backfill_pct": backfill_pct, "window_coverage_label": window_label,
             "stale_sources": stale_sources, "as_of_utc": utc_string(now),
             "manifest_mtime_utc": manifest.get("manifest_mtime_utc"),
             "generation": manifest.get("generation"),
@@ -820,6 +891,7 @@ def cost_readout(groups, meta_row, today, *, snapshot, generated=None,
         if row["model_key"] != "<synthetic>" and not re.fullmatch(
                 r"[A-Za-z0-9_][A-Za-z0-9_.:-]*", resolve_model(row["model_key"])):
             row["model_key"] = "unknown"
+        row["lane"] = lane(row["repo_key"], row.pop("workspace_root", None))
         apply_price(row)
         current, prior = (today_anti, week_anti) if kind == "antigravity" else (today_steps, week_steps)
         if row["date_key"] == today_key:
@@ -832,7 +904,7 @@ def cost_readout(groups, meta_row, today, *, snapshot, generated=None,
     model_today, model_week = defaultdict(list), defaultdict(list)
     for items, lanes, models in ((all_today, lane_today, model_today), (all_week, lane_week, model_week)):
         for row in items:
-            lanes[lane(row["repo_key"])].append(row)
+            lanes[row["lane"]].append(row)
             models[(row["harness_key"], row["model_key"], bool(row.get("cache_unknown")))].append(row)
 
     def token_fields(items):
@@ -862,7 +934,7 @@ def cost_readout(groups, meta_row, today, *, snapshot, generated=None,
     top = []
     aggregate = defaultdict(list)
     for row in all_today:
-        aggregate[(lane(row["repo_key"]), row["harness_key"], row["model_key"])].append(row)
+        aggregate[(row["lane"], row["harness_key"], row["model_key"])].append(row)
     for (ln, harness, model), items in aggregate.items():
         estimates = cost_fields(items)
         unpriced = unpriced_causes(items)
@@ -883,6 +955,12 @@ def cost_readout(groups, meta_row, today, *, snapshot, generated=None,
     fraction_ts = today_fact_ts if today_steps else anti_report_ts if today_anti else None
     fraction = elapsed_fraction(fraction_ts, today) if fraction_ts else None
     prior_coverage = pricing_coverage(all_week)
+    freshness = source_freshness(source_freshness_row, analytics_manifest, generated,
+                                 stale_threshold_minutes)
+    coverage_label = freshness["window_coverage_label"]
+    eod = project_eod(fraction_ts, fraction, today_steps, all_today, week_steps, all_week)
+    if coverage_label and fraction is not None:
+        eod["note"] += f" ({coverage_label})"
     return {
         "schema": "semon-digest-cost/v1", "generated_at_utc": utc_string(generated),
         "date_utc": today.isoformat(), "prev_7d_start_utc": start.isoformat(), "prev_7d_end_utc": end.isoformat(),
@@ -890,8 +968,7 @@ def cost_readout(groups, meta_row, today, *, snapshot, generated=None,
                       "fact_step_lag_minutes": lag, "antigravity_max_ts_utc": anti_ts,
                       "dim_repo_known_pct": repo_known_pct,
                       "target_date_fact_step_max_ts_utc": today_fact_ts,
-                      **source_freshness(source_freshness_row, analytics_manifest, generated,
-                                        stale_threshold_minutes)},
+                      **freshness},
         "by_lane": by_lane, "by_harness_model": by_model,
         "pricing_coverage": {**pricing_coverage(all_today),
                              "fact_step_priced_pct": pricing_coverage(today_steps)["priced_pct"],
@@ -901,7 +978,7 @@ def cost_readout(groups, meta_row, today, *, snapshot, generated=None,
         "top_drivers_today": top[:3],
         "antigravity_views": antigravity_views(today, fraction, monthly_plan_usd, anti_totals["mtd_tokens"],
                                              today_anti, week_anti, cost_fields(today_steps), cost_fields(all_today)),
-        "eod_projection": project_eod(fraction_ts, fraction, today_steps, all_today, week_steps, all_week),
+        "eod_projection": eod,
         "antigravity_quota": {**quota_events(today, generated, ag_log_glob),
                               **quota_usage_fields(agy_usage_data or {
                                   "fetched_at_utc": None, "groups": [], "source": "unavailable",
@@ -932,8 +1009,11 @@ def render_markdown(report):
         else:
             detail = f"MISSING · {source['cause']}"
         print(f"- {label}: {stamp_text} · {detail}")
+    coverage_label = freshness.get("window_coverage_label")
+    partial = f" ({coverage_label})" if coverage_label else ""
     for label, period in (("Today", coverage), ("Previous 7 days", coverage["prev_7d"])):
-        print(f"{label} · {period['total_tokens']:,} tokens · {period['priced_pct']:.2f}% priced "
+        suffix = partial if label == "Previous 7 days" else ""
+        print(f"{label}{suffix} · {period['total_tokens']:,} tokens · {period['priced_pct']:.2f}% priced "
               f"({period['exact_pct']:.2f}% exact, {period['proxy_pct']:.2f}% proxy, "
               f"{period['range_pct']:.2f}% range)")
     views = report["antigravity_views"]
@@ -953,23 +1033,23 @@ def render_markdown(report):
         else:
             low, high = bounds
             periods.append(f"{usd(low)}–{usd(high)}{unit} ({usd(midpoint)}{unit} midpoint)")
-    print(f"Kiro cache_unknown (excluded from ratio): today {periods[0]} · prev 7d {periods[1]}.")
+    print(f"Kiro cache_unknown (excluded from ratio): today {periods[0]} · prev 7d {periods[1]}{partial}.")
 
     listed, plan = views["list_equivalent"], views["plan_amortized"]
     print("\n### Antigravity\n")
     print(f"| Gemini API list-equivalent | {plan['plan_name']} plan-amortized |")
     print("| --- | --- |")
     print(f"| Today {usd_estimate(listed['today'])} | Today {usd(plan['today_prorated_usd'])} |")
-    print(f"| Prior 7-day average {usd_estimate(listed['prev_7d_daily_avg'])}/day | "
-          f"{usd(plan['daily_prorated_usd'])}/day ({usd(plan['monthly_plan_usd'])}/mo, {plan['basis']}) |")
-    print(f"| {listed['cause']} | Month-to-date {usd(plan['usd_per_1m_tokens_mtd'])}/1M tokens |")
+    print(f"| Prior 7-day average {usd_estimate(listed['prev_7d_daily_avg'])}/day{partial} | "
+          f"{usd(plan['daily_prorated_usd'])}/day ({usd(plan['monthly_plan_usd'])}/mo, {plan['basis']}){partial} |")
+    print(f"| {listed['cause']} | Month-to-date {usd(plan['usd_per_1m_tokens_mtd'])}/1M tokens{partial} |")
     quota = report["antigravity_quota"]
     print(f"\nQuota hits today {quota['ag_limit_hits_24h']} · latest cap {quota['ag_cap_kind']}")
     if quota["ag_last_limit_hit_utc"]:
         print(f"Last hit {quota['ag_last_limit_hit_utc']} · reset {quota['ag_reported_reset_at_utc']}")
     print(f"Next known weekly reset {quota['next_known_weekly_reset_utc'] or 'unavailable'}")
     print(f"Token burn proxy · {quota['burn_proxy_5h_tokens']:,} in 5h · {quota['burn_proxy_7d_tokens']:,} in 7d "
-          f"(as of {quota['burn_proxy_as_of_utc'] or 'unavailable'})")
+          f"(as of {quota['burn_proxy_as_of_utc'] or 'unavailable'}){partial}")
     weekly_reset = quota["gemini_weekly_reset_utc"]
     five_hour_reset = quota["gemini_5h_reset_utc"]
     if quota["ag_quota_pct"] is None:
@@ -1000,7 +1080,7 @@ def render_markdown(report):
         drivers.append(f"{row['label']}{qualifier} · {estimate}")
     print("\nTop drivers: " + ("; ".join(drivers) or "none"))
     average_tokens = sum(row["prev_7d_daily_avg"]["tokens"] for row in report["by_lane"])
-    print(f"Previous 7-day daily average: {average_tokens:,.0f} tokens")
+    print(f"Previous 7-day daily average: {average_tokens:,.0f} tokens{partial}")
 
 
 def plan_price(value):

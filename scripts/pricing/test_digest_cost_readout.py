@@ -87,6 +87,56 @@ def agy_fixture():
 
 
 class DigestCostReadoutTests(unittest.TestCase):
+    def test_scratch_workspace_attribution_and_repo_precedence(self):
+        scratch = "/home/user/.t3/scratch/2026-11-26-research-pm-ccd22446"
+        self.assertEqual(digest.lane("unknown", workspace_root=scratch), "hayek")
+        self.assertEqual(digest.lane(SEMON_REPO, workspace_root=scratch), "semon")
+        self.assertEqual(digest.lane("unknown", workspace_root="/home/user/.t3/scratch/other"),
+                         "unknown")
+
+    def test_t3_lookup_sql_collapses_before_fact_joins_and_redacts_workspace(self):
+        sql = digest.SQL
+        self.assertNotIn("nullif", sql.lower())
+        self.assertIn("PARTITION BY r.native_session_id", sql)
+        self.assertIn("PARTITION BY a.session_uid, a.run_id", sql)
+        anti_qualify = sql.split("), anti_thread_lookup AS (", 1)[1].split("\n)", 1)[0]
+        self.assertIn("ORDER BY a.started_at DESC NULLS LAST, a.thread_id, th.machine_key", anti_qualify)
+        self.assertIn("QUALIFY row_number()", sql)
+        self.assertIn("LEFT JOIN step_thread_lookup thread ON thread.native_session_id = s.native_session_id", sql)
+        self.assertIn("LEFT JOIN anti_thread_lookup thread ON thread.session_uid = t.session_uid AND thread.run_id = t.run_id", sql)
+        self.assertNotIn(" || ", sql)
+        self.assertIn("WHEN th.repo_key IS NOT NULL AND th.repo_key <> 'unknown' THEN th.repo_key", sql)
+        self.assertIn("th.machine_key = r.machine_key AND th.thread_id = r.thread_id", sql)
+        self.assertIn("root.machine_key = th.machine_key AND root.thread_id = th.root_thread_id", sql)
+        self.assertIn("FROM fact_antigravity_run a JOIN thread_lookup th ON th.thread_id = a.thread_id", sql)
+        self.assertNotIn("thread.machine_key = s.machine_key", sql)
+        self.assertNotIn("th.machine_key = ds.machine_key", sql)
+        self.assertNotIn("JOIN dim_session ds ON ds.session_uid = a.session_uid", sql)
+        expression = ("SELECT CASE WHEN ? IS NOT NULL AND ? <> 'unknown' THEN ? "
+                      "WHEN ? IS NOT NULL AND ? <> 'unknown' THEN ? ELSE 'unknown' END")
+        with sqlite3.connect(":memory:") as db:
+            self.assertEqual(db.execute(expression, ("known-child", "known-child", "known-child",
+                                                       "unknown", "unknown", "unknown")).fetchone()[0], "known-child")
+            self.assertEqual(db.execute(expression, ("unknown", "unknown", "unknown",
+                                                       "known-root", "known-root", "known-root")).fetchone()[0], "known-root")
+        private_path = "/home/user/.t3/scratch/2026-11-26-research-pm-private"
+        report = readout([step(repo_key="unknown", workspace_root=private_path, usd_est=0.14)])
+        encoded = json.dumps(report)
+        output = io.StringIO()
+        with redirect_stdout(output):
+            digest.render_markdown(report)
+        for rendered in (encoded, output.getvalue()):
+            self.assertNotIn("/home/", rendered)
+            self.assertNotIn("/.t3/scratch/", rendered)
+
+    def test_hayek_scratch_spend_is_in_hayek_lane(self):
+        private_path = "/home/user/.t3/scratch/2026-11-26-research-pm-ccd22446"
+        report = readout([step(repo_key="unknown", workspace_root=private_path, usd_est=0.14)])
+        hayek, = report["by_lane"]
+        self.assertEqual(hayek["lane"], "hayek")
+        self.assertEqual(hayek["usd_est"], 0.14)
+        self.assertEqual(report["pricing_coverage"]["total_tokens"], 160)
+
     def test_all_sources_fresh_and_stale_threshold_boundary(self):
         report = readout([])
         freshness = report["freshness"]
@@ -132,6 +182,78 @@ class DigestCostReadoutTests(unittest.TestCase):
         self.assertEqual(missing["status"], "missing")
         self.assertEqual(missing["cause"], "no ingested rows in analytics store")
 
+    def test_warehouse_cursor_parsing_and_backfill_label(self):
+        with TemporaryDirectory() as temp:
+            path = Path(temp) / "manifest.json"
+            def manifest(after, through, phase="inventory"):
+                path.write_text(json.dumps({"checkpoints": {"origin-private": {"cursor": {
+                    "phase": phase, "after": after, "through": through}}}}))
+                return digest.read_analytics_manifest(path)
+            descending = manifest("warehouse-source-desc/00000000000000004992/09223372036854772258",
+                                  "warehouse-source-desc/00000000000000004992/~")
+            cursor = descending["warehouse_cursor_phase"]
+            self.assertEqual(cursor["through_ordinal"], 4992)
+            self.assertEqual(cursor["after_ordinal"], 1443)
+            self.assertEqual(cursor["backfill_pct"], 28)
+            at_start = manifest("warehouse-source-desc/00000000000000004992/~",
+                                "warehouse-source-desc/00000000000000004992/~")
+            self.assertEqual(at_start["warehouse_cursor_phase"]["backfill_pct"], 0)
+            self.assertEqual(at_start["warehouse_cursor_phase"]["after_ordinal"], 0)
+            self.assertEqual(at_start["warehouse_cursor_phase"]["through_ordinal"], 4992)
+            at_start_report = readout([step(usd_est=100)], manifest=at_start)
+            self.assertEqual(at_start_report["freshness"]["window_coverage_label"],
+                             "partial: backfill 0% done")
+            near_complete = manifest("warehouse-source-desc/00000000000000004992/09223372036854775787",
+                                     "warehouse-source-desc/00000000000000004992/~")
+            self.assertEqual(near_complete["warehouse_cursor_phase"]["backfill_pct"], 99)
+            self.assertEqual(readout([], manifest=near_complete)["freshness"]["window_coverage_label"],
+                             "partial: backfill 99% done")
+            ascending = manifest("warehouse-source/00000000000000000336",
+                                 "warehouse-source/00000000000000000500/price-v1")
+            self.assertEqual(ascending["warehouse_cursor_phase"]["after_ordinal"], 336)
+            self.assertEqual(ascending["warehouse_cursor_phase"]["through_ordinal"], 500)
+            self.assertEqual(ascending["warehouse_cursor_phase"]["backfill_pct"], 67)
+            report = readout([step(usd_est=100)], manifest=descending)
+            self.assertEqual(report["freshness"]["backfill_pct"], 28)
+            self.assertEqual(report["freshness"]["window_coverage_label"], "partial: backfill 28% done")
+            output = io.StringIO()
+            with redirect_stdout(output):
+                digest.render_markdown(report)
+            rendered = output.getvalue()
+            self.assertGreaterEqual(rendered.count("partial: backfill 28% done"), 7)
+            for line in rendered.splitlines():
+                if any(marker in line for marker in ("Previous 7 days", "Kiro cache_unknown", "Prior 7-day average",
+                                                     "Month-to-date", "Token burn proxy", "Previous 7-day daily average")):
+                    self.assertIn("partial: backfill 28% done", line)
+            self.assertIn("partial: backfill 28% done", report["eod_projection"]["note"])
+            incremental = manifest("warehouse-source-desc/00000000000000004992/09223372036854772258",
+                                   "warehouse-source-desc/00000000000000004992/~", phase="incremental")
+            incremental_report = readout([step(usd_est=100), anti(usd_est=150)], manifest=incremental)
+            self.assertIsNone(incremental_report["freshness"]["backfill_pct"])
+            self.assertIsNone(incremental_report["freshness"]["window_coverage_label"])
+            output = io.StringIO()
+            with redirect_stdout(output):
+                digest.render_markdown(incremental_report)
+            self.assertNotIn("partial: backfill", output.getvalue())
+            self.assertNotIn("partial: backfill", incremental_report["eod_projection"]["note"])
+
+            for after, through in ((None, "warehouse-source-desc/00000000000000004992/~"),
+                                   ("bad-cursor", "warehouse-source-desc/00000000000000004992/~"),
+                                   ("warehouse-source-desc/00000000000000004992/~",
+                                    "warehouse-source-desc/00000000000000000000/~")):
+                unknown = manifest(after, through)
+                unknown_report = readout([step(usd_est=100), anti(usd_est=150)], manifest=unknown)
+                self.assertIsNone(unknown_report["freshness"]["backfill_pct"])
+                self.assertEqual(unknown_report["freshness"]["window_coverage_label"],
+                                 "partial: backfill progress unknown")
+                output = io.StringIO()
+                with redirect_stdout(output):
+                    digest.render_markdown(unknown_report)
+                rendered = output.getvalue()
+                self.assertIn("Previous 7 days", rendered)
+                self.assertIn("Month-to-date", rendered)
+                self.assertGreaterEqual(rendered.count("(partial: backfill progress unknown)"), 2)
+
     def test_manifest_metadata_and_markdown_do_not_leak_paths_or_checkpoint_ids(self):
         with TemporaryDirectory(prefix="private-manifest-path-") as temp:
             path = Path(temp) / "manifest.json"
@@ -142,7 +264,8 @@ class DigestCostReadoutTests(unittest.TestCase):
             manifest = digest.read_analytics_manifest(path)
             self.assertEqual(manifest["generation"], 9)
             self.assertEqual(manifest["warehouse_cursor_phase"], {
-                "phase": "inventory", "snapshot": 8, "after_ordinal": 336, "through_ordinal": 500})
+                "phase": "inventory", "snapshot": 8, "after_ordinal": 336, "through_ordinal": 500,
+                "backfill_pct": 67})
             report = readout([], source_data={**SOURCE_FRESH,
                 "claude_last_ingest_utc": "2026-12-02T10:00:00Z"}, manifest=manifest)
             output = io.StringIO()
@@ -405,6 +528,7 @@ class DigestCostReadoutTests(unittest.TestCase):
             db.create_function("greatest", -1, max)
             db.executescript("""
                 CREATE TABLE dim_session (session_uid, repo_key, harness_key);
+                CREATE TABLE anti_thread_lookup (session_uid, run_id, repo_key, workspace_root);
                 CREATE TABLE fact_turn (
                     session_uid, started_at, run_id, executed_model, selected_model,
                     input_tokens, output_tokens, cached_input_tokens, cache_creation_tokens,
@@ -425,10 +549,10 @@ class DigestCostReadoutTests(unittest.TestCase):
             """)
             rows = db.execute(sql, ("2026-12-02T00:00:00Z", "2026-12-03T00:00:00Z")).fetchall()
         self.assertCountEqual(rows, [
-            (20261202, "unknown", "executed", 1, 1, 60, 20, 30, 10, 120, 1.0),
-            (20261202, "unknown", "executed", 0, 1, 5, 0, 0, 0, 5, 0.2),
-            (20261202, "unknown", "executed", 0, 0, 7, 0, 0, 0, 7, None),
-            (20261202, "unknown", "unknown", 0, 0, 0, 0, 2, 3, 5, None),
+            (20261202, "unknown", None, "executed", 1, 1, 60, 20, 30, 10, 120, 1.0),
+            (20261202, "unknown", None, "executed", 0, 1, 5, 0, 0, 0, 5, 0.2),
+            (20261202, "unknown", None, "executed", 0, 0, 7, 0, 0, 0, 7, None),
+            (20261202, "unknown", None, "unknown", 0, 0, 0, 0, 2, 3, 5, None),
         ])
 
     def test_meta_sql_weights_todays_exclusive_steps_and_preserves_global_timestamps(self):
