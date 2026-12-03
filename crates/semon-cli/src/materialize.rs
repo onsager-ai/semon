@@ -194,6 +194,15 @@ fn targets_for_pass<'a>(
     root: &Path,
     warned: &mut BTreeSet<String>,
 ) -> Result<(Vec<Target<'a>>, SkippedReceived), String> {
+    let active_sources: Vec<_> = sources
+        .iter()
+        .filter(|source| {
+            !received
+                .exclude
+                .iter()
+                .any(|name| matches_name(source, name))
+        })
+        .collect();
     let manifest =
         semon_sessions::analytics::qualify_shared(root).map_err(|error| error.to_string())?;
     let local_origin =
@@ -226,14 +235,7 @@ fn targets_for_pass<'a>(
         });
     }
     let mut candidates = Vec::new();
-    for source in sources {
-        if received
-            .exclude
-            .iter()
-            .any(|name| matches_name(source, name))
-        {
-            continue;
-        }
+    for &source in &active_sources {
         let Some((origin, identity)) = source
             .origin_identity
             .as_ref()
@@ -278,8 +280,8 @@ fn targets_for_pass<'a>(
             continue;
         }
         if local_mirror {
-            // A namespace claimed by a remote sender still needs a refusal.
-            if let Some(other) = sources.iter().find(|other| {
+            // A namespace claimed by an active remote sender still needs a refusal.
+            if let Some(other) = active_sources.iter().find(|other| {
                 other.id != source.id
                     && other
                         .origin_identity

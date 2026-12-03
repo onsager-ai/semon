@@ -535,6 +535,35 @@ fn separate_cache_self_mirror_stays_benign_after_local_namespace_is_created() {
 }
 
 #[test]
+fn excluded_remote_namespace_claim_does_not_refuse_separate_cache_self_mirror() {
+    let home = receiver_fixture();
+    assert_success(materialize(&home));
+    let sender_namespace = semon_sessions::read_analytics_namespace(&home.root.join("state"))
+        .unwrap()
+        .unwrap();
+    for id in [LOCAL_MIRROR, OWNER_MACHINE] {
+        edit_facts(&home, id, |facts| {
+            facts["analytics_namespace"] = serde_json::json!(sender_namespace);
+        });
+    }
+
+    let output = materialize_at(
+        &home,
+        "receiver-state/index.json",
+        &["--machines", "received", "--exclude-machine", OWNER_MACHINE],
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains(&format!(
+        "skipping received machine {LOCAL_MIRROR} because its stable identity matches the local machine"
+    )), "{stderr}");
+    assert_success(output);
+    let status = received_status(&home.root.join("receiver-state/analytics-store"));
+    assert_eq!(status["skipped_count"], 0);
+    assert_eq!(status["skipped_machines"], serde_json::json!([]));
+    assert_eq!(status["skipped_entries"], serde_json::json!([]));
+}
+
+#[test]
 fn a_copy_of_the_local_namespace_with_a_different_host_is_refused() {
     let home = receiver_fixture();
     let store = home.root.join("state/analytics-store");

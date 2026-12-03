@@ -742,13 +742,15 @@ class MagpieDigestTests(unittest.TestCase):
             path.with_name("received-status.json").write_text(
                 json.dumps(received_status([("new-label", [origin])]))
             )
-            report = readout([], manifest=digest.read_analytics_manifest(path), magpie=magpie_day(),
-                             machines=[(origin, "old-label", FACT_TS, FACT_TS, FACT_TS)])
+            manifest = digest.read_analytics_manifest(path)
+        machines = [(origin, "old-label", FACT_TS, FACT_TS, FACT_TS)]
+        report = readout([], manifest=manifest, machines=machines, magpie=magpie_day())
         by_host = report["reconciliation"]["by_host"]
         self.assertEqual([(label, row["machine_key"]) for label, row in by_host.items()
                           if row["status"] == "coverage_unknown"], [("old-label", origin)])
-        self.assertNotIn("new-label", by_host)
+        self.assertEqual(set(by_host), {"old-label"})
         freshness = report["freshness"]
+        self.assertEqual({row["host"] for row in freshness["harnesses"]}, {"old-label"})
         self.assertEqual(freshness["skipped_machines_count"], 1)
         self.assertEqual(freshness["skipped_machines"], ["new-label"])
         self.assertCountEqual(
@@ -756,6 +758,22 @@ class MagpieDigestTests(unittest.TestCase):
              if row["status"] == "coverage_unknown"],
             [("old-label", origin, harness) for harness in ("antigravity", "claude", "codex")],
         )
+
+        report = readout([], manifest=manifest, machines=machines,
+                         magpie=magpie_day([gateway_call(host="new-label")]))
+        by_host = report["reconciliation"]["by_host"]
+        self.assertEqual(set(by_host), {"old-label", "new-label"})
+        new_host = by_host["new-label"]
+        self.assertIsNone(new_host.get("machine_key"))
+        self.assertEqual(new_host["gateway_harness_calls"], 1)
+        self.assertEqual(new_host["status"], "coverage_unknown")
+        self.assertEqual(new_host["cause"], "warehouse coverage is unavailable for this host")
+        old_host = by_host["old-label"]
+        self.assertEqual(old_host["machine_key"], origin)
+        self.assertEqual(old_host["gateway_harness_calls"], 0)
+        self.assertEqual(old_host["status"], "coverage_unknown")
+        self.assertEqual(old_host["cause"], "machine was skipped in warehouse materialization")
+        self.assertEqual({row["host"] for row in report["freshness"]["harnesses"]}, {"old-label"})
 
     def test_skipped_machine_without_dim_row_is_reported_with_or_without_gateway_calls(self):
         label = "mac-mini"
