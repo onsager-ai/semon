@@ -11,7 +11,7 @@ import subprocess
 from tempfile import TemporaryDirectory
 import time
 import unittest
-from unittest.mock import Mock, call, patch
+from unittest.mock import ANY, Mock, call, patch
 from urllib.parse import parse_qs, urlsplit
 
 from scripts.pricing import digest_cost_readout as digest
@@ -93,9 +93,9 @@ def gateway_call(provider="codex", host="hp-code-2", stamp="2026-12-02T14:10:00Z
     return {"t": stamp, "provider": provider, "callerKeyName": host, "access": "subscription", **fields}
 
 
-def magpie_response(body, *, status=200, headers=()):
+def magpie_response(body, *, status=200, headers=(), content_length=None):
     wire = (f"HTTP/1.1 {status} Fixture\r\n"
-            f"Content-Length: {len(body)}\r\n"
+            f"Content-Length: {len(body) if content_length is None else content_length}\r\n"
             + "".join(f"{name}: {value}\r\n" for name, value in headers)
             + "\r\n").encode("ascii") + body
     response = http.client.HTTPResponse(Mock(makefile=Mock(return_value=io.BytesIO(wire))))
@@ -103,8 +103,8 @@ def magpie_response(body, *, status=200, headers=()):
     return response
 
 
-def mock_magpie(*replies):
-    connection = Mock(spec=http.client.HTTPSConnection, sock=None)
+def mock_magpie(*replies, host="onsager-magpie.fly.dev", port=443):
+    connection = Mock(spec=http.client.HTTPSConnection, sock=None, host=host, port=port)
     connection.getresponse.side_effect = (
         magpie_response(json.dumps(reply).encode()) if isinstance(reply, dict) else reply
         for reply in replies
@@ -988,7 +988,8 @@ class MagpieDigestTests(unittest.TestCase):
     def test_magpie_rejects_non_https_and_an_alternate_default_credential_origin(self):
         with patch.object(Path, "read_text") as read, patch.object(digest, "magpie_connection") as fetch:
             for url in ("http://onsager-magpie.fly.dev/private", "ftp://onsager-magpie.fly.dev/private",
-                        "https://user:secret@onsager-magpie.fly.dev/private"):
+                        "https://user:secret@onsager-magpie.fly.dev/private",
+                        "https://[::1]:bad/private"):
                 with self.subTest(url=url):
                     data = digest.read_magpie(TODAY, GENERATED, url, header_file="explicit")
                     self.assertEqual(data["cause"],
@@ -1007,23 +1008,41 @@ class MagpieDigestTests(unittest.TestCase):
     def test_magpie_reads_credentials_for_canonical_or_explicit_origin(self):
         for url, header_file in (("https://onsager-magpie.fly.dev:443/usage", None),
                                  ("https://other.example/usage", Path("explicit"))):
+            endpoint = urlsplit(url)
             with (self.subTest(url=url),
                   patch.object(Path, "read_text", return_value="X-Test: fake", autospec=True) as read,
-                  mock_magpie({"rows": [], "total": 0}, *({"rows": []} for _ in digest.IDLE_PROBES)) as connect):
+                  mock_magpie({"rows": [], "total": 0}, *({"rows": []} for _ in digest.IDLE_PROBES),
+                              host=endpoint.hostname) as connect):
                 data = digest.read_magpie(TODAY, GENERATED, url, header_file)
                 self.assertIsNone(data["cause"])
                 read.assert_called_once_with((header_file or digest.MAGPIE_HEADER_FILE).expanduser(), encoding="utf-8")
-                connect.assert_called_once_with(urlsplit(url))
+                connect.assert_called_once_with(endpoint, ("https", endpoint.hostname, 443))
                 self.assertEqual(connect.return_value.request.call_args.kwargs["headers"]["X-Test"], "fake")
+
+    def test_magpie_uses_explicit_default_port_for_ipv6(self):
+        for host in ("::1", "2001:db8::1"):
+            with self.subTest(host=host), patch.object(http.client, "HTTPSConnection") as connect:
+                conn = connect.return_value
+                conn.sock = None
+                conn.getresponse.return_value = magpie_response(b'{"rows":[],"total":0}')
+                digest.magpie_page(f"https://[{host}]/v1/magpie/usage/requests", ("X-Test", "fake"))
+                connect.assert_called_once_with(host, 443, timeout=15, context=ANY)
+
+    def test_magpie_rejects_a_connection_for_another_origin(self):
+        for host, port in (("other.example", 443), ("onsager-magpie.fly.dev", 8443)):
+            with self.subTest(host=host, port=port), mock_magpie(host=host, port=port) as connect:
+                conn = connect.return_value
+                with self.assertRaisesRegex(ValueError, "Magpie connection does not match endpoint origin"):
+                    digest.magpie_page(digest.MAGPIE_URL, ("X-Test", "fake"), conn=conn)
+                conn.request.assert_not_called()
 
     def test_magpie_never_follows_a_redirect_with_credentials(self):
         for target in ("https://other.example/usage", "http://onsager-magpie.fly.dev/usage"):
             with (self.subTest(target=target),
-                  mock_magpie(magpie_response(b"", status=302, headers=[("Location", target)])) as connect):
-                with self.assertRaises(ValueError):
-                    digest.magpie_page(digest.MAGPIE_URL, ("X-Test", "fake"))
-                connect.assert_called_once_with(urlsplit(digest.MAGPIE_URL))
+                  mock_magpie(magpie_response(b"redirect", status=302, headers=[("Location", target)])) as connect):
                 conn = connect.return_value
+                with self.assertRaises(ValueError):
+                    digest.magpie_page(digest.MAGPIE_URL, ("X-Test", "fake"), conn=conn)
                 conn.request.assert_called_once_with(
                     "GET", "/v1/magpie/usage/requests?via=through",
                     headers={"X-Test": "fake", "Accept-Encoding": "gzip", "Connection": "keep-alive"})
@@ -1041,7 +1060,7 @@ class MagpieDigestTests(unittest.TestCase):
                 conn.sock = None
                 conn.getresponse.return_value = magpie_response(payload, headers=[("Content-Encoding", encoding)])
                 pages.append(digest.magpie_page(url, header, period="today"))
-                connect.assert_called_once_with("magpie.example", 8443, timeout=15)
+                connect.assert_called_once_with("magpie.example", 8443, timeout=15, context=ANY)
                 conn.request.assert_called_once_with(
                     "GET", "/usage?via=through&period=today",
                     headers={"Authorization": "Bearer fixture-token",
@@ -1049,6 +1068,21 @@ class MagpieDigestTests(unittest.TestCase):
                 conn.close.assert_called_once_with()
         self.assertIn("_raw_digest", pages[0]["rows"][0])
         self.assertEqual(pages, [pages[0]] * 3)
+
+    def test_magpie_rejects_invalid_content_length_and_closes_connection(self):
+        body = b'{"rows":[],"total":0}'
+        for length in ("100", "-1", "+20", "invalid"):
+            with (self.subTest(length=length),
+                  mock_magpie(magpie_response(body, content_length=length)) as connect):
+                conn = connect.return_value
+                with self.assertRaises(ValueError):
+                    digest.magpie_page(digest.MAGPIE_URL, ("X-Test", "fake"), conn=conn)
+                conn.close.assert_called_once_with()
+
+        with (patch.object(Path, "read_text", return_value="X-Test: fake"),
+              mock_magpie(magpie_response(body, content_length=100))):
+            usage = digest.read_magpie(TODAY, GENERATED)
+        self.assertEqual(usage["cause"], "Magpie daily usage request failed")
 
     def test_magpie_rejects_invalid_or_oversized_bodies(self):
         body = b'{"rows":[],"total":0}'
@@ -1145,7 +1179,7 @@ class MagpieDigestTests(unittest.TestCase):
         self.assertFalse(usage["truncated"])
         self.assertEqual(usage["rows"], [latest, earlier])
         self.assertNotIn("callerKeyName", usage["probes"]["kiro"])
-        connect.assert_called_once_with(urlsplit(digest.MAGPIE_URL))
+        connect.assert_called_once_with(urlsplit(digest.MAGPIE_URL), ("https", "onsager-magpie.fly.dev", 443))
         conn = connect.return_value
         conn.close.assert_called_once_with()
         queries = [parse_qs(urlsplit(request.args[1]).query) for request in conn.request.call_args_list]

@@ -15,6 +15,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import ssl
 import stat
 import subprocess
 import tempfile
@@ -567,21 +568,25 @@ def magpie_endpoint(url):
     endpoint = urlsplit(url)
     if endpoint.scheme != "https" or not endpoint.hostname or endpoint.username is not None:
         raise ValueError
-    origin = (endpoint.scheme, endpoint.hostname, 443 if endpoint.port is None else endpoint.port)
+    port = endpoint.port
+    origin = (endpoint.scheme, endpoint.hostname, 443 if port is None else port)
     return endpoint, origin
 
 
-def magpie_connection(endpoint):
-    return http.client.HTTPSConnection(endpoint.hostname, endpoint.port, timeout=15)
+def magpie_connection(endpoint, origin):
+    return http.client.HTTPSConnection(endpoint.hostname, origin[2], timeout=15,
+                                       context=ssl.create_default_context())
 
 
 def magpie_page(url, header, *, conn=None, **params):
-    endpoint, _ = magpie_endpoint(url)
+    endpoint, origin = magpie_endpoint(url)
     path = (endpoint.path or "/") + "?" + urlencode({"via": "through", **params})
     headers = {header[0]: header[1], "Accept-Encoding": "gzip", "Connection": "keep-alive"}
     owned = conn is None
     if owned:
-        conn = magpie_connection(endpoint)
+        conn = magpie_connection(endpoint, origin)
+    elif (getattr(conn, "host", None), getattr(conn, "port", None)) != origin[1:]:
+        raise ValueError("Magpie connection does not match endpoint origin")
     reused_socket = conn.sock is not None
     try:
         try:
@@ -599,9 +604,19 @@ def magpie_page(url, header, *, conn=None, **params):
                 raise ValueError
             raw = response.read(MAGPIE_MAX_BODY_BYTES + 1)
             if len(raw) > MAGPIE_MAX_BODY_BYTES:
-                conn.close()
+                raise ValueError
+            content_length = response.getheader("Content-Length")
+            if content_length is not None and not response.chunked:
+                declared_length = content_length.strip()
+                if not re.fullmatch(r"[0-9]+", declared_length) or len(raw) != int(declared_length):
+                    raise ValueError
+            if response.length not in (None, 0) or not response.isclosed():
                 raise ValueError
             encoding = (response.getheader("Content-Encoding") or "").strip().lower()
+    except (ValueError, http.client.IncompleteRead):
+        if not owned:
+            conn.close()
+        raise
     finally:
         if owned:
             conn.close()
@@ -682,8 +697,9 @@ def read_magpie(today, now, url=MAGPIE_URL, header_file=None, *, disabled=False)
     offset = 0
     total_0 = prev_total = None
     collected_digests = []
-    conn = magpie_connection(endpoint)
+    conn = None
     try:
+        conn = magpie_connection(endpoint, origin)
         for _ in range(MAGPIE_MAX_PAGES):
             page = magpie_page(url, (name, value), conn=conn, period="today",
                                limit=MAGPIE_PAGE_SIZE, offset=offset)
@@ -734,7 +750,8 @@ def read_magpie(today, now, url=MAGPIE_URL, header_file=None, *, disabled=False)
         data["rows"].clear()
         data["cause"] = "Magpie daily usage request failed"
     finally:
-        conn.close()
+        if conn is not None:
+            conn.close()
     return data
 
 
