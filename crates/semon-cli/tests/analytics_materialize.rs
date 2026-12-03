@@ -136,12 +136,13 @@ fn multi_machine_materialize_preserves_receiver_and_local_totals() {
 
     let output = materialize_with(&home, &["--machines", "received"]);
     fs::set_permissions(&receiver, fs::Permissions::from_mode(0o755)).unwrap();
+    // Restore directory permissions for registry edits and fixture cleanup.
+    // Leave file modes alone: chmod changes ctime, which the native ledger
+    // tracks to detect rewrites even when mtime and size are unchanged.
     for (path, content) in &receiver_before {
-        fs::set_permissions(
-            path,
-            fs::Permissions::from_mode(if content.is_none() { 0o755 } else { 0o644 }),
-        )
-        .unwrap();
+        if content.is_none() {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
     }
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
@@ -192,19 +193,24 @@ fn multi_machine_materialize_preserves_receiver_and_local_totals() {
             .values()
             .all(|id| id.starts_with("producer-"))
     );
+    let prior_live = semon_asi::read_live_map(&store, &manifest).unwrap();
     assert_success(materialize_with(&home, &["--machines", "received"]));
     assert_eq!(live_rows(&store), rows);
+    let unchanged = semon_asi::read_manifest(&store).unwrap().unwrap();
+    assert_eq!(unchanged.generation, manifest.generation);
+    assert_eq!(unchanged.origin_incarnations, manifest.origin_incarnations);
     assert_eq!(
-        semon_asi::read_manifest(&store)
-            .unwrap()
-            .unwrap()
-            .origin_incarnations,
-        manifest.origin_incarnations
+        semon_asi::read_live_map(&store, &unchanged).unwrap(),
+        prior_live
     );
     assert_eq!(receiver_snapshot(&receiver), receiver_before);
 
     // Registry name changes update the dimension without rewriting session facts.
-    let prior_live = semon_asi::read_live_map(&store, &manifest).unwrap();
+    fs::set_permissions(
+        receiver.join("enrollment/registry.json"),
+        fs::Permissions::from_mode(0o644),
+    )
+    .unwrap();
     write_registry(&home, "Renamed remote");
     assert_success(materialize_with(&home, &["--machines", "received"]));
     let renamed = live_rows(&store);
