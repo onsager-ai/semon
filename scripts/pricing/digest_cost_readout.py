@@ -969,12 +969,13 @@ def host_harness_freshness(machines, cursors, skipped, sources, local_host, gate
             status, cause = "coverage_unknown", (
                 inventory_cause(cursor) if cursor.get("phase") == "inventory" else
                 "multiple machine origins share display_name; callerKeyName is ambiguous")
+        # Ingest within the freshness threshold is sufficient across UTC midnight and
+        # regardless of Magpie coverage or calls awaiting hourly materialization.
+        # With older or missing ingest, use Magpie and its flush grace for metered harnesses.
         elif stamp is not None and age <= threshold:
             status, cause = "fresh", "recent warehouse ingest"
             if cursor.get("phase") == "inventory":
                 cause += f"; {inventory_cause(cursor)}"
-            if latest and latest > stamp and now - latest <= FLUSH_GRACE:
-                cause += "; latest gateway call within 10m flush grace"
         elif cursor.get("phase") == "inventory":
             status, cause = "coverage_unknown", inventory_cause(cursor)
         elif stamp is None and harness not in METERED_HARNESSES:

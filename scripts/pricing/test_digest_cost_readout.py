@@ -754,6 +754,22 @@ class MagpieDigestTests(unittest.TestCase):
         unavailable = status("2026-12-02T12:00:00Z", [], magpie_day([], cause="Magpie daily usage request failed"))
         self.assertEqual(unavailable["status"], "coverage_unknown")
 
+    def test_recent_warehouse_ingest_is_fresh_despite_gateway_gap(self):
+        for ingest, generated, overdue_call in (
+            ("2026-12-01T23:55:00Z", datetime(2026, 12, 2, 0, 15, tzinfo=timezone.utc),
+             "2026-12-02T00:01:00Z"),
+            ("2026-12-02T13:30:00Z", GENERATED, "2026-12-02T14:10:00Z"),
+        ):
+            with self.subTest(ingest=ingest):
+                recent_call = digest.utc_string(generated - timedelta(minutes=5))
+                calls = [gateway_call(stamp=stamp) for stamp in (overdue_call, recent_call)]
+                machines = [("origin-local", "hp-code-2", None, ingest)]
+                report = readout([], machines=machines, generated=generated, magpie=magpie_day(calls))
+                codex = next(row for row in report["freshness"]["harnesses"] if row["harness"] == "codex")
+                self.assertEqual((codex["status"], codex["cause"]), ("fresh", "recent warehouse ingest"))
+                counts = report["reconciliation"]["by_host"]["hp-code-2"]
+                self.assertEqual((counts["status"], counts["gap_calls"], counts["matched_calls"]), ("gap", 2, 0))
+
     def test_cross_host_notes_survive_equal_counts_and_flush_grace(self):
         hosts = ("hp-code-1", "hp-code-2")
         machines = [(host, host, None, FACT_TS) for host in hosts]
