@@ -18,6 +18,7 @@ import socket
 import stat
 import subprocess
 import tempfile
+import unicodedata
 from urllib.parse import unquote, urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
@@ -498,13 +499,18 @@ def report_label(value):
     return "unknown"
 
 
-def host_label(value):
+def normalize_host_label(value) -> str | None:
     if not isinstance(value, str):
-        return "unknown"
-    value = " ".join(re.sub(r"[\x00-\x1f\x7f]", " ", value).split())
-    if not value or "/" in value or "\\" in value or len(value) > 120:
-        return "unknown"
-    return value
+        return None
+    cleaned = "".join(" " if unicodedata.category(ch).startswith("C") else ch for ch in value)
+    label = " ".join(cleaned.split())
+    if not label or "/" in label or "\\" in label or len(label) > 120:
+        return None
+    return label
+
+
+def host_label(value) -> str:
+    return normalize_host_label(value) or "unknown"
 
 
 def magpie_endpoint(url):
@@ -524,17 +530,11 @@ def magpie_page(url, header, **params):
     if not isinstance(payload, dict) or not isinstance(payload.get("rows"), list):
         raise ValueError
     fields = ("t", "provider", "access", "callerKeyName", "agent", "native_session", "session", "response_id")
-    header_parts = {header[0], header[1], header[1].split()[-1]}
     rows = []
     for record in payload["rows"]:
         if not isinstance(record, dict) or not parse_utc(record.get("t")):
             raise ValueError
         row = {key: record[key] for key in fields if isinstance(record.get(key), str)}
-        for key in ("provider", "callerKeyName"):
-            if row.get(key) in header_parts:
-                row.pop(key)
-        if "callerKeyName" in row:
-            row["callerKeyName"] = host_label(row["callerKeyName"])
         rows.append(row)
     return {"rows": rows, "total": payload.get("total")}
 
@@ -561,6 +561,26 @@ def read_magpie(today, now, url=MAGPIE_URL, header_file=None, *, disabled=False)
     except (OSError, ValueError):
         return {**data, "cause": "Magpie header file missing, unreadable, or invalid"}
 
+    collapsed_value = " ".join(value.split())
+    token = value.split()[-1]
+    secrets = {value, collapsed_value}
+    if len(token) >= 6:
+        secrets.add(token)
+    exact_matches = {name, token}
+
+    def sanitize_labels(row):
+        for field in ("provider", "callerKeyName"):
+            raw = row.get(field)
+            if raw is None:
+                continue
+            label = normalize_host_label(raw)
+            if any(candidate in exact_matches or any(secret in candidate for secret in secrets)
+                   for candidate in (raw, label) if candidate is not None):
+                row.pop(field)
+            elif field == "callerKeyName":
+                row[field] = label or "unknown"
+        return row
+
     # Keep the first page's total. Calls can arrive during pagination and shift
     # rows across offsets. Trim that overlap to retain the initial day's rows.
     offset = 0
@@ -583,7 +603,7 @@ def read_magpie(today, now, url=MAGPIE_URL, header_file=None, *, disabled=False)
                     "t", "callerKeyName", "provider", "response_id", "native_session", "session"))
                 if identity not in seen_calls:
                     seen_calls.add(identity)
-                    data["rows"].append(row)
+                    data["rows"].append(sanitize_labels(row))
             offset += len(rows)
             if not rows or (type(page["total"]) is int and offset >= page["total"]):
                 break
@@ -600,7 +620,7 @@ def read_magpie(today, now, url=MAGPIE_URL, header_file=None, *, disabled=False)
                 continue
             try:
                 rows = magpie_page(url, (name, value), provider=provider, limit=1)["rows"]
-                data["probes"][provider] = rows[0] if rows else None
+                data["probes"][provider] = sanitize_labels(rows[0]) if rows else None
             except (OSError, ValueError, HTTPException):
                 # An unavailable probe affects only that route's last call.
                 continue
@@ -645,8 +665,8 @@ def read_received_status(path):
         count = status.get("skipped_count")
         names = status.get("skipped_machines")
         if type(count) is int and isinstance(names, list) and count == len(names):
-            clean_names = [host_label(name) for name in names]
-            if all(name != "unknown" for name in clean_names):
+            clean_names = [normalize_host_label(name) for name in names]
+            if all(name is not None for name in clean_names):
                 return count, clean_names
     return 0, []
 
@@ -1017,11 +1037,19 @@ def day_attribution(steps, anti, anti_last, machines, local_host, manifest, sour
 
     by_host = {}
     host_labels = host_machine_keys.keys() | gateway_counts.keys()
-    for host in host_labels:
+    reserved_labels = host_labels | skipped | {
+        host_label(row.get("callerKeyName")) for row in magpie["probes"].values() if row is not None
+    }
+    for host in sorted(host_labels):
         machine_keys = host_machine_keys[host]
         if len(machine_keys) > 1:
-            for key in machine_keys:
-                by_host[f"{host} ({key})"] = {
+            for key in sorted(machine_keys):
+                base = label = f"{host} ({key})"
+                suffix = 2
+                while label in reserved_labels or label in by_host:
+                    label = f"{base} #{suffix}"
+                    suffix += 1
+                by_host[label] = {
                     **warehouse_counts[key], "host": host, "machine_key": key,
                     "gateway_harness_calls": None, "gateway_non_harness_calls": None,
                 }

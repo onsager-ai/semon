@@ -393,6 +393,27 @@ class MagpieDigestTests(unittest.TestCase):
             self.assertEqual(origin["status"], "coverage_unknown")
             self.assertIn("caller-key reconciliation is ambiguous", origin["cause"])
 
+    def test_ambiguous_origins_keep_keys_distinct_from_literal_host_labels(self):
+        machines = [("origin-a", "New host", None, None),
+                    ("origin-b", "New host", None, None),
+                    ("origin-c", "New host (origin-a)", None, None)]
+        for reserve_suffixes in (False, True):
+            with self.subTest(reserve_suffixes=reserve_suffixes):
+                skipped = ["New host (origin-a) #2"] if reserve_suffixes else []
+                callers = [gateway_call(host="New host (origin-a) #3")] if reserve_suffixes else []
+                report = readout([], machines=machines, magpie=magpie_day(callers),
+                                 manifest={**FRESH_MANIFEST, "skipped_machines": skipped})
+                by_host = report["reconciliation"]["by_host"]
+                origin_a = "New host (origin-a) #4" if reserve_suffixes else "New host (origin-a) #2"
+                self.assertEqual({key: row["machine_key"] for key, row in by_host.items()
+                                  if "machine_key" in row}, {
+                    origin_a: "origin-a",
+                    "New host (origin-b)": "origin-b",
+                    "New host (origin-a)": "origin-c",
+                })
+                self.assertEqual(set(by_host), {origin_a, "New host (origin-b)", "New host (origin-a)",
+                                              *skipped, *(row["callerKeyName"] for row in callers)})
+
     def test_skipped_display_label_or_machine_key_overrides_recent_ingest(self):
         for skipped in ("hp-code-1", "origin-skipped"):
             with self.subTest(skipped=skipped), TemporaryDirectory() as tmp:
@@ -457,6 +478,16 @@ class MagpieDigestTests(unittest.TestCase):
         markdown = output.getvalue()
         self.assertIn("- Bad Host Name ·", markdown)
         self.assertNotIn("- Bad\nHost", markdown)
+
+    def test_c1_control_in_host_label_is_replaced_with_space(self):
+        host = "Host\u009bName"
+        self.assertEqual(digest.normalize_host_label(host), "Host Name")
+        report = readout([], magpie=magpie_day([gateway_call(host=host)]))
+        self.assertIn("Host Name", report["reconciliation"]["by_host"])
+        with redirect_stdout(io.StringIO()) as output:
+            digest.render_markdown(report)
+        self.assertIn("- Host Name ·", output.getvalue())
+        self.assertNotIn("\u009b", output.getvalue())
 
     def test_freshness_uses_recent_ingest_and_trailing_flush_grace(self):
         machines = [("origin-local", "hp-code-2", "2026-12-02T14:00:00Z", "2026-12-02T14:00:00Z")]
@@ -643,6 +674,46 @@ class MagpieDigestTests(unittest.TestCase):
         self.assertTrue(truncated["truncated"])
         self.assertEqual(truncated["cause"], "Magpie daily usage rows were truncated")
         self.assertEqual(truncated["probes"], {})
+
+    def test_magpie_caller_credentials_are_redacted_before_and_after_normalization(self):
+        credential = "fixture-token"
+        calls = [gateway_call(host=host) for host in (
+            "Bearer  fixture-token", "Bearer\nfixture-token", "host-fixture-token-suffix",
+        )]
+        idle = gateway_call("kiro", stamp="2026-12-01T02:48:00Z", host="Bearer\u009bfixture-token")
+        replies = [{"total": len(calls), "rows": calls}, {"rows": [idle]}, {"rows": []}, {"rows": []}]
+        with TemporaryDirectory() as temp:
+            secrets = Path(temp) / "magpie.hdr"
+            secrets.write_text(f"Authorization: Bearer {credential}\n")
+            with patch.object(digest.MAGPIE_OPENER, "open", side_effect=[
+                    io.BytesIO(json.dumps(reply).encode()) for reply in replies]):
+                usage = digest.read_magpie(TODAY, GENERATED, header_file=secrets)
+        self.assertEqual(len(usage["rows"]), len(calls))
+        for row in [*usage["rows"], usage["probes"]["kiro"]]:
+            self.assertNotIn("callerKeyName", row)
+        report = readout([], magpie=usage)
+        self.assertIn("unknown", report["reconciliation"]["by_host"])
+        with redirect_stdout(io.StringIO()) as output:
+            digest.render_markdown(report)
+        for rendered in (json.dumps(report), output.getvalue()):
+            self.assertNotIn(f"Bearer {credential}", rendered)
+            self.assertNotIn(credential, rendered)
+
+    def test_magpie_pagination_deduplicates_using_raw_caller_labels(self):
+        first = gateway_call(host="New host")
+        second = gateway_call(host="New  host")
+        replies = [{"total": 2, "rows": [first]}, {"total": 2, "rows": [second]}]
+        with (patch.object(Path, "read_text", return_value="X-Test: fake"),
+              patch.object(digest, "MAGPIE_PAGE_SIZE", 1),
+              patch.object(digest, "IDLE_PROBES", ()),
+              patch.object(digest.MAGPIE_OPENER, "open", side_effect=[
+                  io.BytesIO(json.dumps(reply).encode()) for reply in replies])):
+            usage = digest.read_magpie(TODAY, GENERATED)
+        self.assertEqual(usage["rows"], [first, first])
+        self.assertFalse(usage["truncated"])
+        self.assertIsNone(usage["cause"])
+        report = readout([], magpie=usage)
+        self.assertEqual(report["reconciliation"]["by_host"]["New host"]["gateway_harness_calls"], 2)
 
 
 class DigestCostReadoutTests(unittest.TestCase):
@@ -877,6 +948,20 @@ class DigestCostReadoutTests(unittest.TestCase):
                     summary = digest.read_analytics_manifest(path)
                     self.assertEqual(summary["skipped_machines_count"], 0)
                     self.assertEqual(summary["skipped_machines"], [])
+
+    def test_received_status_preserves_literal_unknown_skipped_host(self):
+        names = ["unknown", "New host"]
+        with TemporaryDirectory() as temp:
+            path = Path(temp) / "manifest.json"
+            path.with_name("received-status.json").write_text(
+                json.dumps({"skipped_count": len(names), "skipped_machines": names}))
+            manifest = digest.read_analytics_manifest(path)
+        report = readout([], manifest=manifest)
+        freshness = report["freshness"]
+        self.assertEqual(freshness["skipped_machines_count"], 2)
+        self.assertEqual(freshness["skipped_machines"], names)
+        self.assertEqual(freshness["today_coverage_label"], "partial: 2 machine(s) skipped")
+        self.assertEqual(freshness["window_coverage_label"], "partial: 2 machine(s) skipped")
 
     def test_manifest_metadata_and_markdown_do_not_leak_paths_or_checkpoint_ids(self):
         with TemporaryDirectory(prefix="private-manifest-path-") as temp:
