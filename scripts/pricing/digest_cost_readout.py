@@ -67,9 +67,9 @@ THREAD_LOOKUPS = r"""thread_lookup AS (
  FROM dim_t3_thread th
 ), step_thread_lookup AS (
  SELECT r.machine_key, r.native_session_id,
-        coalesce(root.repo_key, th.repo_key) AS repo_key,
+        coalesce(nullif(th.repo_key, 'unknown'), nullif(root.repo_key, 'unknown'), 'unknown') AS repo_key,
         coalesce(root.workspace_root, th.workspace_root) AS workspace_root
- FROM fact_t3_run r JOIN thread_lookup th ON th.thread_id = r.thread_id
+ FROM fact_t3_run r JOIN thread_lookup th ON th.machine_key = r.machine_key AND th.thread_id = r.thread_id
  LEFT JOIN thread_lookup root ON root.machine_key = th.machine_key AND root.thread_id = th.root_thread_id
  WHERE r.native_session_id IS NOT NULL
  QUALIFY row_number() OVER (PARTITION BY r.native_session_id
@@ -77,7 +77,7 @@ THREAD_LOOKUPS = r"""thread_lookup AS (
                             r.requested_at DESC, r.run_id) = 1
 ), anti_thread_lookup AS (
  SELECT a.session_uid, a.run_id,
-        coalesce(root.repo_key, th.repo_key) AS repo_key,
+        coalesce(nullif(th.repo_key, 'unknown'), nullif(root.repo_key, 'unknown'), 'unknown') AS repo_key,
         coalesce(root.workspace_root, th.workspace_root) AS workspace_root
  FROM fact_antigravity_run a JOIN thread_lookup th ON th.thread_id = a.thread_id
  LEFT JOIN thread_lookup root ON root.machine_key = th.machine_key AND root.thread_id = th.root_thread_id
@@ -370,6 +370,24 @@ def analytics_manifest_path(cache=None):
     return Path(state_home) / "semon" / "analytics-store" / "analytics" / "manifest.json"
 
 
+def parse_warehouse_cursor(value):
+    """Summarize an origin warehouse cursor without retaining its private suffix."""
+    if not isinstance(value, str):
+        return None
+    ascending = re.match(r"^warehouse-source/(\d+)(?:/|$)", value)
+    if ascending:
+        return {"ordinal": int(ascending.group(1)), "direction": "ascending"}
+    descending = re.match(r"^warehouse-source-desc/(\d+)/(~|\d+)$", value)
+    if not descending:
+        return None
+    through = int(descending.group(1))
+    if descending.group(2) == "~":
+        return {"ordinal": through, "direction": "descending", "through": through}
+    inv_pos = int(descending.group(2))
+    remaining = (2**63 - 1) - inv_pos
+    return {"ordinal": max(0, through - remaining), "direction": "descending", "through": through}
+
+
 def read_analytics_manifest(path):
     """Read only non-sensitive manifest metadata; unavailable/corrupt data is optional."""
     try:
@@ -397,16 +415,22 @@ def read_analytics_manifest(path):
             phase = cursor.get("phase")
             if phase not in ("inventory", "incremental", "replay", "warehouse_delta"):
                 continue
-            after = cursor.get("after")
-            ordinal_match = re.search(r"^warehouse-source/(\d+)(?:/|$)", after) if isinstance(after, str) else None
-            through = cursor.get("through")
-            through_match = re.search(r"^warehouse-source/(\d+)(?:/|$)", through) if isinstance(through, str) else None
+            after = parse_warehouse_cursor(cursor.get("after"))
+            through = parse_warehouse_cursor(cursor.get("through"))
+            after_ordinal = after["ordinal"] if after else None
+            through_ordinal = through["ordinal"] if through else None
+            backfill_pct = None
+            if phase == "inventory" and through_ordinal:
+                completed = after_ordinal
+                if completed is not None:
+                    backfill_pct = max(0, min(100, round(100.0 * completed / through_ordinal)))
             snapshot = cursor.get("snapshot")
             cursor_summary = {
                 "phase": phase,
                 "snapshot": snapshot if isinstance(snapshot, int) and not isinstance(snapshot, bool) else None,
-                "after_ordinal": int(ordinal_match.group(1)) if ordinal_match else None,
-                "through_ordinal": int(through_match.group(1)) if through_match else None,
+                "after_ordinal": after_ordinal,
+                "through_ordinal": through_ordinal,
+                "backfill_pct": backfill_pct,
             }
             break
     generation = payload.get("generation")
@@ -479,7 +503,12 @@ def source_freshness(source_row, manifest, now, threshold_minutes=DEFAULT_STALE_
             stale_sources.append(name)
         result[name] = {"last_ingest_utc": utc_string(observed), "age_minutes": age,
                         "status": status, "cause": cause}
+    backfill_pct = (cursor.get("backfill_pct") if cursor and cursor.get("phase") == "inventory"
+                    else None)
+    window_label = (f"partial: backfill {backfill_pct}% done"
+                    if backfill_pct is not None and backfill_pct < 100 else None)
     return {"sources": result, "stale_threshold_minutes": threshold_minutes,
+            "backfill_pct": backfill_pct, "window_coverage_label": window_label,
             "stale_sources": stale_sources, "as_of_utc": utc_string(now),
             "manifest_mtime_utc": manifest.get("manifest_mtime_utc"),
             "generation": manifest.get("generation"),
@@ -967,8 +996,11 @@ def render_markdown(report):
         else:
             detail = f"MISSING · {source['cause']}"
         print(f"- {label}: {stamp_text} · {detail}")
+    coverage_label = freshness.get("window_coverage_label")
+    partial = f" ({coverage_label})" if coverage_label else ""
     for label, period in (("Today", coverage), ("Previous 7 days", coverage["prev_7d"])):
-        print(f"{label} · {period['total_tokens']:,} tokens · {period['priced_pct']:.2f}% priced "
+        suffix = partial if label == "Previous 7 days" else ""
+        print(f"{label}{suffix} · {period['total_tokens']:,} tokens · {period['priced_pct']:.2f}% priced "
               f"({period['exact_pct']:.2f}% exact, {period['proxy_pct']:.2f}% proxy, "
               f"{period['range_pct']:.2f}% range)")
     views = report["antigravity_views"]
@@ -995,9 +1027,9 @@ def render_markdown(report):
     print(f"| Gemini API list-equivalent | {plan['plan_name']} plan-amortized |")
     print("| --- | --- |")
     print(f"| Today {usd_estimate(listed['today'])} | Today {usd(plan['today_prorated_usd'])} |")
-    print(f"| Prior 7-day average {usd_estimate(listed['prev_7d_daily_avg'])}/day | "
-          f"{usd(plan['daily_prorated_usd'])}/day ({usd(plan['monthly_plan_usd'])}/mo, {plan['basis']}) |")
-    print(f"| {listed['cause']} | Month-to-date {usd(plan['usd_per_1m_tokens_mtd'])}/1M tokens |")
+    print(f"| Prior 7-day average {usd_estimate(listed['prev_7d_daily_avg'])}/day{partial} | "
+          f"{usd(plan['daily_prorated_usd'])}/day ({usd(plan['monthly_plan_usd'])}/mo, {plan['basis']}){partial} |")
+    print(f"| {listed['cause']} | Month-to-date {usd(plan['usd_per_1m_tokens_mtd'])}/1M tokens{partial} |")
     quota = report["antigravity_quota"]
     print(f"\nQuota hits today {quota['ag_limit_hits_24h']} · latest cap {quota['ag_cap_kind']}")
     if quota["ag_last_limit_hit_utc"]:
@@ -1035,7 +1067,7 @@ def render_markdown(report):
         drivers.append(f"{row['label']}{qualifier} · {estimate}")
     print("\nTop drivers: " + ("; ".join(drivers) or "none"))
     average_tokens = sum(row["prev_7d_daily_avg"]["tokens"] for row in report["by_lane"])
-    print(f"Previous 7-day daily average: {average_tokens:,.0f} tokens")
+    print(f"Previous 7-day daily average: {average_tokens:,.0f} tokens{partial}")
 
 
 def plan_price(value):

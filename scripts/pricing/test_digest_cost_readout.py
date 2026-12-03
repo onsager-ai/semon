@@ -102,6 +102,12 @@ class DigestCostReadoutTests(unittest.TestCase):
         self.assertIn("LEFT JOIN step_thread_lookup thread ON thread.native_session_id = s.native_session_id", sql)
         self.assertIn("LEFT JOIN anti_thread_lookup thread ON thread.session_uid = t.session_uid AND thread.run_id = t.run_id", sql)
         self.assertNotIn(" || ", sql)
+        self.assertIn("coalesce(nullif(th.repo_key, 'unknown'), nullif(root.repo_key, 'unknown'), 'unknown') AS repo_key", sql)
+        self.assertIn("th.machine_key = r.machine_key AND th.thread_id = r.thread_id", sql)
+        expression = "SELECT coalesce(nullif(?, 'unknown'), nullif(?, 'unknown'), 'unknown')"
+        with sqlite3.connect(":memory:") as db:
+            self.assertEqual(db.execute(expression, ("known-child", "unknown")).fetchone()[0], "known-child")
+            self.assertEqual(db.execute(expression, ("unknown", "known-root")).fetchone()[0], "known-root")
         private_path = "/home/user/.t3/scratch/2026-11-26-research-pm-private"
         report = readout([step(repo_key="unknown", workspace_root=private_path, usd_est=0.14)])
         encoded = json.dumps(report)
@@ -165,6 +171,41 @@ class DigestCostReadoutTests(unittest.TestCase):
         self.assertEqual(missing["status"], "missing")
         self.assertEqual(missing["cause"], "no ingested rows in analytics store")
 
+    def test_warehouse_cursor_parsing_and_backfill_label(self):
+        with TemporaryDirectory() as temp:
+            path = Path(temp) / "manifest.json"
+            def manifest(after, through, phase="inventory"):
+                path.write_text(json.dumps({"checkpoints": {"origin-private": {"cursor": {
+                    "phase": phase, "after": after, "through": through}}}}))
+                return digest.read_analytics_manifest(path)
+            descending = manifest("warehouse-source-desc/00000000000000004992/09223372036854772258",
+                                  "warehouse-source-desc/00000000000000004992/~")
+            cursor = descending["warehouse_cursor_phase"]
+            self.assertEqual(cursor["through_ordinal"], 4992)
+            self.assertEqual(cursor["after_ordinal"], 1443)
+            self.assertEqual(cursor["backfill_pct"], 29)
+            ascending = manifest("warehouse-source/00000000000000000336",
+                                 "warehouse-source/00000000000000000500/price-v1")
+            self.assertEqual(ascending["warehouse_cursor_phase"]["after_ordinal"], 336)
+            self.assertEqual(ascending["warehouse_cursor_phase"]["through_ordinal"], 500)
+            self.assertEqual(ascending["warehouse_cursor_phase"]["backfill_pct"], 67)
+            report = readout([], manifest=descending)
+            self.assertEqual(report["freshness"]["backfill_pct"], 29)
+            self.assertEqual(report["freshness"]["window_coverage_label"], "partial: backfill 29% done")
+            output = io.StringIO()
+            with redirect_stdout(output):
+                digest.render_markdown(report)
+            self.assertGreaterEqual(output.getvalue().count("partial: backfill 29% done"), 3)
+            incremental = manifest("warehouse-source-desc/00000000000000004992/09223372036854772258",
+                                   "warehouse-source-desc/00000000000000004992/~", phase="incremental")
+            incremental_report = readout([], manifest=incremental)
+            self.assertIsNone(incremental_report["freshness"]["backfill_pct"])
+            self.assertIsNone(incremental_report["freshness"]["window_coverage_label"])
+            output = io.StringIO()
+            with redirect_stdout(output):
+                digest.render_markdown(incremental_report)
+            self.assertNotIn("partial: backfill", output.getvalue())
+
     def test_manifest_metadata_and_markdown_do_not_leak_paths_or_checkpoint_ids(self):
         with TemporaryDirectory(prefix="private-manifest-path-") as temp:
             path = Path(temp) / "manifest.json"
@@ -175,7 +216,8 @@ class DigestCostReadoutTests(unittest.TestCase):
             manifest = digest.read_analytics_manifest(path)
             self.assertEqual(manifest["generation"], 9)
             self.assertEqual(manifest["warehouse_cursor_phase"], {
-                "phase": "inventory", "snapshot": 8, "after_ordinal": 336, "through_ordinal": 500})
+                "phase": "inventory", "snapshot": 8, "after_ordinal": 336, "through_ordinal": 500,
+                "backfill_pct": 67})
             report = readout([], source_data={**SOURCE_FRESH,
                 "claude_last_ingest_utc": "2026-12-02T10:00:00Z"}, manifest=manifest)
             output = io.StringIO()
