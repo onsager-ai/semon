@@ -495,6 +495,7 @@ fn incremental_delta_resumes_across_snapshots_and_preserves_unaffected_sessions(
     )
     .unwrap();
     assert!(initial.complete);
+    assert!(initial.committed_batch);
     let idle = input
         .read_admitted(Some(&store.manifest().checkpoints[NAMESPACE]), BUDGET)
         .unwrap();
@@ -510,7 +511,9 @@ fn incremental_delta_resumes_across_snapshots_and_preserves_unaffected_sessions(
         publish_cycle(store, input, NAMESPACE, versions, BUDGET).unwrap()
     };
     let idle = publish(&mut store, &mut fixture.open());
-    assert_eq!(idle, initial);
+    assert_eq!(idle.generation, initial.generation);
+    assert!(idle.complete);
+    assert!(!idle.committed_batch);
 
     append(&first, "first", 2);
     append(&second, "second", 2);
