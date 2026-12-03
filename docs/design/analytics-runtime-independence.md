@@ -124,10 +124,20 @@ P4.1 stages a runtime-free native admission entry point and a warehouse input
 adapter. Each drain opens one SQLite read snapshot after admission and pages
 whole sessions with the existing input budgets. The snapshot pins membership,
 ledgers, prefixes and facts for the whole drain. Appends or replacements that
-commit after it opens appear on the next drain. A restart takes a fresh read snapshot. It can resume an interrupted inventory
-when the existing checkpoint still matches the Index incarnation, prefix
-revision and inventory bound. The adapter has no
-persisted change feed or checkpoint format of its own.
+commit after it opens appear on the next drain. A restart takes a fresh read
+snapshot. By default it resumes an interrupted inventory when the existing
+checkpoint still matches the Index incarnation, prefix revision and inventory
+bound.
+
+A one-shot run using `--max-batches` or `--max-wall-secs` can settle successfully
+after a committed batch and its compaction. An unfinished sweep continues
+without another native admission scan. If the Index has advanced, the remaining
+owners come from the current committed snapshot up to the saved source ceiling.
+Reconciliation uses the full current owner inventory so owners beyond that
+ceiling are not marked missing. The completed checkpoint records the revision
+at which the sweep started. A fresh sweep admits native logs and picks up
+changes behind the previous cursor and beyond its ceiling. The adapter uses the
+existing manifest checkpoint envelope throughout.
 
 The scan revisits the namespace on every drain. Measure that cost against the
 roughly 3,000 sessions on the six-hour hp-code-2 timer. A long read snapshot can

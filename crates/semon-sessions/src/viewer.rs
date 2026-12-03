@@ -154,6 +154,8 @@ struct LiveState {
     read_at: Option<Instant>,
     /// When the last rebuild of either started, as of the last check.
     built_at: Option<Instant>,
+    /// A worker has checked the Catalog. Demand alone can be passive interest.
+    catalog_checked: bool,
     /// Each kind's last refresh error, printed once; `None` after a
     /// refresh of it that worked. A failing tree never fails the model.
     error: [Option<String>; 2],
@@ -1157,6 +1159,7 @@ impl MachineView {
                     invalidated: false,
                     read_at: None,
                     built_at: None,
+                    catalog_checked: false,
                     error: [None, None],
                     failing_since: [None; 2],
                     unconfirmed: [false; 2],
@@ -1332,12 +1335,8 @@ impl MachineView {
     /// long, a read answers "rebuilds stalled" (500) at once. A closed view
     /// answers from what it has.
     fn note_read(&self, kind: Kind) -> io::Result<()> {
-        self.note_read_with(kind, true)
-    }
-
-    fn note_read_with(&self, kind: Kind, prepare: bool) -> io::Result<()> {
         let mut state = lock(&self.live.state);
-        self.note_read_state(&mut state, kind, prepare, Instant::now())
+        self.note_read_state(&mut state, kind, true, Instant::now())
     }
 
     fn note_read_state(
@@ -1397,21 +1396,37 @@ impl MachineView {
     /// all event indices just because this process has no shown model yet.
     pub(crate) fn note_catalog_read(&self) -> io::Result<()> {
         self.evidence.validate_configuration()?;
-        self.evidence.catalog_demand.store(true, Ordering::Relaxed);
-        self.note_read(Kind::Catalog)
+        let mut state = lock(&self.live.state);
+        self.demand_catalog_state(&mut state, true, Instant::now())
     }
 
     /// An already qualified persisted read needs updates after invalidation,
     /// without starting a cold producer merely because this owner is new.
     pub(crate) fn note_catalog_interest(&self) -> io::Result<()> {
         self.evidence.validate_configuration()?;
-        self.evidence.catalog_demand.store(true, Ordering::Relaxed);
         let pending = if self.evidence.storage.is_postgres() {
             true
         } else {
             crate::events::store::catalog_work_pending(&self.evidence.options)?
         };
-        self.note_read_with(Kind::Catalog, pending)
+        let mut state = lock(&self.live.state);
+        self.demand_catalog_state(&mut state, pending, Instant::now())
+    }
+
+    fn demand_catalog_state(
+        &self,
+        state: &mut LiveState,
+        prepare: bool,
+        now: Instant,
+    ) -> io::Result<()> {
+        self.evidence.catalog_demand.store(true, Ordering::Release);
+        if prepare && !state.catalog_checked && matches!(state.slot, Slot::Queued(_)) {
+            let at = state
+                .built_at
+                .map_or(now, |built| now.max(built + REBUILD_SPACING));
+            self.queue(state, at, false);
+        }
+        self.note_read_state(state, Kind::Catalog, prepare, now)
     }
 
     /// Wait for the first readable persisted Catalog publication, using the
@@ -1478,8 +1493,7 @@ impl MachineView {
                 {
                     self.set_pool_state(&mut state, pool);
                 }
-                self.evidence.catalog_demand.store(true, Ordering::Relaxed);
-                self.note_read_state(&mut state, Kind::Catalog, true, now)?;
+                self.demand_catalog_state(&mut state, true, now)?;
                 demanded = true;
             }
             let wait = deadline.saturating_duration_since(now);
@@ -1525,7 +1539,9 @@ impl MachineView {
             state.read_at = Some(Instant::now());
             let failing = others.as_ref().is_some_and(Result::is_err);
             let due = self.next_due(&state, started, built_at, failing);
-            self.queue(&mut state, due, true);
+            // Keep an earlier check if Catalog demand arrived during the tree build.
+            let exact = state.catalog_checked || !self.native_catalog_only();
+            self.queue(&mut state, due, exact);
         } else {
             state.invalidated |= invalidated;
         }
@@ -1683,12 +1699,11 @@ impl MachineView {
         }
         // Logs invalidated before this check starts, it sees.
         lock(&self.live.state).invalidated = false;
+        let had_catalog_demand = self.evidence.catalog_demand.load(Ordering::Acquire);
         let results: Vec<_> = [Kind::Catalog, Kind::Tree]
             .into_iter()
             .filter(|kind| {
-                self.is_shown(*kind)
-                    || (matches!(kind, Kind::Catalog)
-                        && self.evidence.catalog_demand.load(Ordering::Relaxed))
+                self.is_shown(*kind) || (matches!(kind, Kind::Catalog) && had_catalog_demand)
             })
             .map(|kind| {
                 let result = if matches!(kind, Kind::Catalog) && !self.is_shown(kind) {
@@ -1704,14 +1719,20 @@ impl MachineView {
         let built_at = work.built_at;
         drop(work);
         let mut state = lock(&self.live.state);
+        // Catalog demand and the next slot are committed under the same lock.
+        let newly_demanded =
+            !had_catalog_demand && self.evidence.catalog_demand.load(Ordering::Acquire);
         state.built_at = built_at;
         for (kind, result) in &results {
             state.record(*kind, result);
+            state.catalog_checked |= *kind == Kind::Catalog;
         }
         let failing = results.iter().any(|(_, result)| result.is_err());
         state.invalidated |= pending;
         let due = if pending && !failing {
             Instant::now()
+        } else if newly_demanded && !failing {
+            next_check(started, built_at)
         } else {
             self.next_due(&state, started, built_at, failing)
         };
@@ -7643,6 +7664,30 @@ mod tests {
         assert!(pool.threads() <= 1);
         assert!(pool.entries_for(&view) <= 1);
         view.close();
+    }
+
+    #[test]
+    fn initial_catalog_demand_pulls_forward_a_queued_tree_check() {
+        for prior_interest in [false, true] {
+            let fixture = lane_fixture();
+            let pool = RefreshPool::new(1);
+            let view = pooled(&fixture, Refresh::OnInvalidate, &pool);
+            lock(&view.live.state).safety_every = Duration::from_secs(60);
+            if prior_interest {
+                view.note_catalog_interest().unwrap();
+                assert_eq!(lock(&view.live.state).slot, Slot::Idle);
+            }
+            view.served_tree().unwrap();
+            assert!(matches!(
+                lock(&view.live.state).slot,
+                Slot::Queued(key) if key.0 > Instant::now() + Duration::from_secs(10)
+            ));
+            view.note_catalog_read().unwrap();
+            eventually("initial Catalog after serving the tree", || {
+                native_complete_publication(&view)
+            });
+            view.close();
+        }
     }
 
     #[test]
