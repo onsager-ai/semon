@@ -793,14 +793,17 @@ def billing_access(row):
 
 def host_harness_freshness(machines, cursors, skipped, sources, local_host, gateway_calls, magpie_cause,
                            now, threshold):
-    inputs = [(host, harness, parse_utc(stamp)) for _, host, *stamps in machines
+    name_counts = defaultdict(int)
+    for _, host, *_ in machines:
+        name_counts[host] += 1
+    inputs = [(key, host, harness, parse_utc(stamp)) for key, host, *stamps in machines
               for harness, stamp in zip(METERED_HARNESSES, stamps)]
-    inputs.extend((local_host, harness, parse_utc(sources[harness]["last_ingest_utc"]))
+    inputs.extend((None, local_host, harness, parse_utc(sources[harness]["last_ingest_utc"]))
                   for harness in ("antigravity", "t3"))
     result = []
-    for host, harness, stamp in sorted(inputs, key=lambda item: item[:2]):
+    for machine_key, host, harness, stamp in sorted(inputs, key=lambda item: (item[1], item[0] or "", item[2])):
         age = age_minutes(stamp, now)
-        cursor = cursors.get(host, {})
+        cursor = cursors.get(machine_key, {}) if machine_key is not None else {}
         calls = gateway_calls.get((host, harness), [])
         latest = newest(calls)
         newer_calls = [call for call in calls if stamp is None or call > stamp]
@@ -820,6 +823,8 @@ def host_harness_freshness(machines, cursors, skipped, sources, local_host, gate
             status, cause = "stale", sources[harness]["cause"]
         elif magpie_cause:
             status, cause = "coverage_unknown", magpie_cause
+        elif harness in METERED_HARNESSES and name_counts[host] > 1:
+            status, cause = "coverage_unknown", "multiple machine origins share display_name; callerKeyName is ambiguous"
         elif not newer_calls:
             status, cause = "quiet", "no newer gateway calls since last ingest"
         elif latest and now - latest <= FLUSH_GRACE and not any(
@@ -829,8 +834,11 @@ def host_harness_freshness(machines, cursors, skipped, sources, local_host, gate
             lag = (latest - stamp).total_seconds() / 60 if stamp and latest else None
             status, cause = "stale", (f"gateway calls lead warehouse ingest by up to {lag:.0f}m" if lag is not None
                                        else "gateway calls are missing from warehouse ingest")
-        result.append({"host": host, "harness": harness, "last_ingest_utc": utc_string(stamp),
-                       "age_minutes": age, "status": status, "cause": cause})
+        entry = {"host": host, "harness": harness, "last_ingest_utc": utc_string(stamp),
+                 "age_minutes": age, "status": status, "cause": cause}
+        if machine_key is not None:
+            entry["machine_key"] = machine_key
+        result.append(entry)
     return result
 
 
@@ -882,7 +890,13 @@ def day_attribution(steps, anti, anti_last, machines, local_host, manifest, sour
                     today, now, threshold, *, step_coverage_cause=None):
     cursors = (manifest or {}).get("origin_cursors", {})
     machines = [(key, report_label(host), *stamps) for key, host, *stamps in machines]
-    host_cursors = {host: cursors.get(key, {}) for key, host, *_ in machines}
+    host_cursors = {key: cursors.get(key, {}) for key, host, *_ in machines}
+    name_counts = defaultdict(int)
+    host_machine_keys = defaultdict(list)
+    for _, host, *_ in machines:
+        name_counts[host] += 1
+    for key, host, *_ in machines:
+        host_machine_keys[host].append(key)
     skipped = (manifest or {}).get("skipped_machines", [])
     magpie_cause = magpie["cause"]
     reconciliation_cause = step_coverage_cause or magpie_cause
@@ -951,12 +965,16 @@ def day_attribution(steps, anti, anti_last, machines, local_host, manifest, sour
 
     for host, counts in by_host.items():
         gap = counts["gateway_harness_calls"] - counts["harness_calls"]
-        cursor = host_cursors.get(host, {})
-        if reconciliation_cause:
+        machine_keys = host_machine_keys[host]
+        cursor = host_cursors.get(machine_keys[0], {}) if machine_keys else {}
+        if name_counts[host] > 1:
+            status, cause = "coverage_unknown", (
+                "multiple machine origins share display_name; caller-key reconciliation is ambiguous")
+        elif reconciliation_cause:
             status, cause = "coverage_unknown", reconciliation_cause
         elif cursor.get("phase") == "inventory":
             status, cause = "backfill_in_progress", inventory_cause(cursor)
-        elif host in skipped or host not in host_cursors:
+        elif any(key in skipped for key in machine_keys) or not machine_keys:
             status, cause = "coverage_unknown", "warehouse coverage is unavailable for this host"
         elif not gap:
             status, cause = "ok", "gateway and warehouse harness counts agree"
@@ -1332,7 +1350,7 @@ def cost_readout(groups, meta_row, today, *, snapshot, generated=None,
                  monthly_plan_usd=DEFAULT_PLAN_USD, ag_log_glob=None, agy_usage_data=None,
                  source_freshness_row=None, analytics_manifest=None,
                  stale_threshold_minutes=DEFAULT_STALE_THRESHOLD_MINUTES, machines=(),
-                 magpie=None, local_host=None, step_coverage_cause=None):
+                 magpie=None, local_host=None, step_coverage_cause=None, route_steps=None):
     generated = generated or datetime.now(timezone.utc)
     start = today - timedelta(days=7)
     end = today - timedelta(days=1)
@@ -1425,7 +1443,8 @@ def cost_readout(groups, meta_row, today, *, snapshot, generated=None,
     if magpie is None:
         magpie = {"rows": [], "probes": {}, "truncated": False, "cause": "Magpie lookup unavailable"}
     by_route, reconciliation, harnesses, routes = day_attribution(
-        today_steps, today_anti, parse_utc(anti_report_ts), machines,
+        [row for _, row in route_steps] if route_steps is not None else today_steps, today_anti,
+        parse_utc(anti_report_ts), machines,
         report_label(local_host or socket.gethostname()), analytics_manifest, freshness["sources"],
         magpie, today, generated, stale_threshold_minutes, step_coverage_cause=step_coverage_cause)
     coverage_label = freshness["window_coverage_label"]
@@ -1645,7 +1664,7 @@ def main():
         seven_days_ago = anchor - timedelta(days=7)
         totals_start = min(midnight(month_start), seven_days_ago)
         params = (
-            date_key(beginning), date_key(today - timedelta(days=1)),
+            date_key(beginning), date_key(today),
             utc_string(midnight(beginning)), utc_string(window_end),
             utc_string(totals_start), utc_string(window_end), utc_string(anchor), date_key(month_start),
             utc_string(anchor - timedelta(hours=5)), utc_string(seven_days_ago),
@@ -1655,12 +1674,13 @@ def main():
         usage = agy_usage(args.agy_usage_cache, args.agy_usage_ttl_seconds,
                           poll=not args.no_agy_poll, agy_bin=args.agy_bin,
                           thermal_gate_bin=args.thermal_gate_bin, no_thermal_gate=args.no_thermal_gate)
-        report = cost_readout(chain(response["rows"], steps), meta_row, today,
+        report = cost_readout(response["rows"], meta_row, today,
                               snapshot=response.get("snapshot"), monthly_plan_usd=args.antigravity_plan_usd,
                               ag_log_glob=args.ag_log_glob, agy_usage_data=usage,
                               source_freshness_row=source_freshness_row, analytics_manifest=manifest,
                               stale_threshold_minutes=args.stale_threshold_minutes,
-                              machines=machines, magpie=magpie, step_coverage_cause=step_coverage_cause)
+                              machines=machines, magpie=magpie, step_coverage_cause=step_coverage_cause,
+                              route_steps=steps)
     except (OSError, ValueError, subprocess.TimeoutExpired):
         parser.exit(1, "Semon cost digest unavailable: local analytics read failed\n")
     if args.format == "json":
