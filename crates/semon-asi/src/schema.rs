@@ -9,7 +9,7 @@ use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
 
 /// Bumped on any change to a table, column, type, class or enum set. A store whose
 /// manifest carries another version is refused (asi-store.md, Version bumps).
-pub const ASI_SCHEMA_VERSION: u32 = 8;
+pub const ASI_SCHEMA_VERSION: u32 = 9;
 
 /// Name of the generation column the writer appends to every file.
 pub const GEN_COLUMN: &str = "_gen";
@@ -281,6 +281,7 @@ pub(crate) const TARGET_TYPE: &[&str] =
 pub(crate) const ROLE: &[&str] = &["manager", "worker", "reviewer", "solo", "unknown"];
 pub(crate) const PARENT_METHOD: &[&str] = &["native", "workspace", "none"];
 pub(crate) const STATUS: &[&str] = &["active", "ended", "unknown"];
+pub(crate) const T3_THREAD_ROLE: &[&str] = &["top_level", "subagent"];
 pub(crate) const T3_WAIT_KIND: &[&str] = &["user_input", "approval", "unknown"];
 pub(crate) const T3_WAIT_STATUS: &[&str] =
     &["pending", "resolved", "expired", "cancelled", "unknown"];
@@ -955,6 +956,49 @@ pub static DIM_T3_SOURCE: Table = Table {
     ],
 };
 
+pub static DIM_T3_THREAD: Table = Table {
+    name: "dim_t3_thread",
+    grain: "One T3 thread per machine key and thread ID.",
+    kind: Kind::OriginSnapshot,
+    sort_time: None,
+    columns: &[
+        key("machine_key", "Hostname of the T3 SQLite origin."),
+        key("thread_id", "Origin-local T3 app thread ID."),
+        key("project_id", "Origin-local T3 project ID."),
+        key_opt(
+            "parent_thread_id",
+            "Origin-local parent thread ID recorded by T3.",
+        ),
+        key_opt(
+            "root_thread_id",
+            "Own thread ID for top-level threads, otherwise the root reached through subagent parents. Null for a broken chain or cycle.",
+        ),
+        label_opt(
+            "relationship_to_parent",
+            "Recorded T3 lineage relationship.",
+        ),
+        en(
+            "thread_role",
+            T3_THREAD_ROLE,
+            "Subagent if T3 records the subagent relationship or a parent without a relationship. Otherwise top level.",
+        ),
+        key(
+            "repo_key",
+            "Canonical remote Git origin resolved from the workspace root during local materialization. Unknown when unavailable or using recorded facts.",
+        ),
+        label_opt(
+            "project_title",
+            "T3 project title, null when the project is missing.",
+        ),
+        path_opt(
+            "workspace_root",
+            "T3 project workspace root, null when the project is missing.",
+        ),
+        ts("created_at", "Time T3 created the thread."),
+        ts("updated_at", "Time T3 last updated the thread."),
+    ],
+};
+
 pub static FACT_T3_OWNER_INTERACTION_HOUR: Table = Table {
     name: "fact_t3_owner_interaction_hour",
     grain: "One machine and UTC hour with observed owner interactions.",
@@ -1054,7 +1098,7 @@ pub static FACT_T3_RUN: Table = Table {
     ],
 };
 
-pub static TABLES: [&Table; 20] = [
+pub static TABLES: [&Table; 21] = [
     &FACT_STEP,
     &FACT_TOOL_CALL,
     &FACT_TURN,
@@ -1072,6 +1116,7 @@ pub static TABLES: [&Table; 20] = [
     &DIM_MODEL,
     &DIM_PRICE,
     &DIM_T3_SOURCE,
+    &DIM_T3_THREAD,
     &FACT_T3_OWNER_INTERACTION_HOUR,
     &FACT_T3_WAIT,
     &FACT_T3_RUN,
@@ -1108,6 +1153,7 @@ mod tests {
             "dim_model",
             "dim_price",
             "dim_t3_source",
+            "dim_t3_thread",
             "fact_t3_owner_interaction_hour",
             "fact_t3_wait",
             "fact_t3_run",
@@ -1246,6 +1292,9 @@ mod tests {
         assert_eq!(repo.column("repo_path").unwrap().class, Class::Path);
         assert!(repo.column("repo_path").unwrap().nullable);
         assert_eq!(repo.column("repo_key").unwrap().class, Class::Key);
+        let thread = table("dim_t3_thread").unwrap();
+        assert_eq!(thread.column("workspace_root").unwrap().class, Class::Path);
+        assert!(thread.column("title").is_none());
         for table in TABLES {
             for column in table.columns {
                 if column.name.contains("path") {

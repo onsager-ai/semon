@@ -1,4 +1,11 @@
 -- Synthetic T3 SQLite projection metadata. Every body and answer here is invented.
+CREATE TABLE projection_projects (
+    project_id TEXT PRIMARY KEY, title TEXT NOT NULL, workspace_root TEXT NOT NULL
+);
+CREATE TABLE orchestration_v2_projection_threads (
+    thread_id TEXT PRIMARY KEY, project_id TEXT NOT NULL, title TEXT NOT NULL,
+    created_at TEXT NOT NULL, updated_at TEXT NOT NULL, payload_json TEXT NOT NULL
+);
 CREATE TABLE orchestration_v2_projection_messages (
     message_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, role TEXT NOT NULL,
     created_at TEXT NOT NULL, payload_json TEXT NOT NULL, search_text TEXT
@@ -27,6 +34,19 @@ CREATE TABLE orchestration_v2_projection_provider_turns (
 CREATE TABLE orchestration_v2_projection_provider_threads (
     provider_thread_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, provider_instance_id TEXT, driver TEXT NOT NULL
 );
+
+INSERT INTO projection_projects VALUES
+    ('project-fixture', 'Fixture project', '/fixture/workspace');
+
+INSERT INTO orchestration_v2_projection_threads VALUES
+    ('thread-codex', 'project-fixture', 'PRIVATE_FIXTURE_BODY', '2026-11-30T20:00:00Z', '2026-12-01T03:00:00Z', '{"title":"PRIVATE_FIXTURE_BODY","lineage":{"rootThreadId":"thread-codex"}}'),
+    ('thread-claude', 'project-fixture', 'PRIVATE_FIXTURE_BODY', '2026-11-30T23:00:00Z', '2026-12-01T03:00:00Z', '{"lineage":{"parentThreadId":"thread-codex","relationshipToParent":"subagent","rootThreadId":"thread-codex"}}'),
+    ('thread-ag', 'project-fixture', 'PRIVATE_FIXTURE_BODY', '2026-12-01T00:22:00Z', '2026-12-01T03:00:00Z', '{"lineage":{"parentThreadId":"thread-claude","rootThreadId":"stale-root"}}'),
+    ('thread-custom', 'removed-project', 'PRIVATE_FIXTURE_BODY', '2026-12-01T02:30:00Z', '2026-12-01T03:00:00Z', '{}'),
+    ('thread-cycle-a', 'project-fixture', 'PRIVATE_FIXTURE_BODY', '2026-12-01T00:00:00Z', '2026-12-01T03:00:00Z', '{"lineage":{"parentThreadId":"thread-cycle-b"}}'),
+    ('thread-cycle-b', 'project-fixture', 'PRIVATE_FIXTURE_BODY', '2026-12-01T00:00:00Z', '2026-12-01T03:00:00Z', '{"lineage":{"parentThreadId":"thread-cycle-a"}}'),
+    ('thread-missing-parent', 'project-fixture', 'PRIVATE_FIXTURE_BODY', '2026-12-01T00:00:00Z', '2026-12-01T03:00:00Z', '{"lineage":{"parentThreadId":"removed-thread"}}'),
+    ('thread-role-only', 'project-fixture', 'PRIVATE_FIXTURE_BODY', '2026-12-01T00:00:00Z', '2026-12-01T03:00:00Z', '{"lineage":{"relationshipToParent":"subagent"}}');
 
 INSERT INTO orchestration_v2_projection_messages VALUES
     ('web', 'thread-codex', 'user', '2026-12-01T00:05:00.125Z', '{"createdBy":"user","creationSource":"web","text":"PRIVATE_FIXTURE_BODY"}', 'PRIVATE_FIXTURE_BODY'),

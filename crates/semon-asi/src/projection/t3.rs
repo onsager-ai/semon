@@ -1,17 +1,41 @@
 //! Typed T3 source observations and their origin-local ASI rows.
 
 use crate::schema::{
-    DIM_T3_SOURCE, FACT_T3_OWNER_INTERACTION_HOUR, FACT_T3_RUN, FACT_T3_WAIT, T3_RUN_STATUS,
-    T3_WAIT_KIND, T3_WAIT_STATUS, Table,
+    DIM_T3_SOURCE, DIM_T3_THREAD, FACT_T3_OWNER_INTERACTION_HOUR, FACT_T3_RUN, FACT_T3_WAIT,
+    T3_RUN_STATUS, T3_WAIT_KIND, T3_WAIT_STATUS, Table,
 };
 
 use super::{Cell, Row, boolean, date_key, int, row, text, time};
 
 #[derive(Debug, Default)]
 pub struct Snapshot {
+    pub threads: Vec<Thread>,
     pub interactions: Vec<InteractionHour>,
     pub waits: Vec<Wait>,
     pub runs: Vec<Run>,
+}
+
+#[derive(Debug)]
+pub struct Thread {
+    pub thread_id: String,
+    pub project_id: String,
+    pub parent_thread_id: Option<String>,
+    pub root_thread_id: Option<String>,
+    pub relationship_to_parent: Option<String>,
+    pub repo_key: String,
+    pub project_title: Option<String>,
+    pub workspace_root: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+impl Thread {
+    pub fn is_subagent(&self) -> bool {
+        match self.relationship_to_parent.as_deref() {
+            Some(relationship) => relationship == "subagent",
+            None => self.parent_thread_id.is_some(),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -57,7 +81,7 @@ pub(crate) fn project(
     machine: &str,
     snapshot: Snapshot,
     materialized_at: i64,
-) -> [(&'static Table, Vec<Row>); 4] {
+) -> [(&'static Table, Vec<Row>); 5] {
     let first_at = snapshot
         .interactions
         .iter()
@@ -84,6 +108,30 @@ pub(crate) fn project(
         ),
         ("materialized_at", time(Some(materialized_at))),
     ]);
+    let threads = snapshot.threads.into_iter().map(|thread| {
+        let role = if thread.is_subagent() {
+            "subagent"
+        } else {
+            "top_level"
+        };
+        row([
+            ("machine_key", text(machine)),
+            ("thread_id", Cell::Text(Some(thread.thread_id))),
+            ("project_id", Cell::Text(Some(thread.project_id))),
+            ("parent_thread_id", Cell::Text(thread.parent_thread_id)),
+            ("root_thread_id", Cell::Text(thread.root_thread_id)),
+            (
+                "relationship_to_parent",
+                Cell::Text(thread.relationship_to_parent),
+            ),
+            ("thread_role", text(role)),
+            ("repo_key", Cell::Text(Some(thread.repo_key))),
+            ("project_title", Cell::Text(thread.project_title)),
+            ("workspace_root", Cell::Text(thread.workspace_root)),
+            ("created_at", time(Some(thread.created_at))),
+            ("updated_at", time(Some(thread.updated_at))),
+        ])
+    });
     let interactions = snapshot.interactions.into_iter().map(|hour| {
         row([
             ("machine_key", text(machine)),
@@ -136,6 +184,7 @@ pub(crate) fn project(
     });
     [
         (&DIM_T3_SOURCE, vec![source]),
+        (&DIM_T3_THREAD, threads.collect()),
         (&FACT_T3_OWNER_INTERACTION_HOUR, interactions.collect()),
         (&FACT_T3_WAIT, waits.collect()),
         (&FACT_T3_RUN, runs.collect()),
@@ -152,4 +201,40 @@ fn category(value: &str, values: &[&str]) -> Cell {
 
 fn duration(start: Option<i64>, end: Option<i64>) -> Option<i64> {
     end?.checked_sub(start?).filter(|elapsed| *elapsed >= 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn thread_role_uses_explicit_subagent_relationship_even_without_a_parent() {
+        let snapshot = Snapshot {
+            threads: vec![Thread {
+                thread_id: "child".into(),
+                project_id: "project".into(),
+                parent_thread_id: None,
+                root_thread_id: None,
+                relationship_to_parent: Some("subagent".into()),
+                repo_key: "github.com/example/repo".into(),
+                project_title: None,
+                workspace_root: None,
+                created_at: 1000,
+                updated_at: 2000,
+            }],
+            ..Snapshot::default()
+        };
+        let tables = project("fixture", snapshot, 3000);
+        let (_, threads) = tables
+            .iter()
+            .find(|(table, _)| table.name == "dim_t3_thread")
+            .unwrap();
+        let thread = &threads[0];
+        assert_eq!(thread.get("thread_role"), Some(&text("subagent")));
+        assert_eq!(
+            thread.get("repo_key"),
+            Some(&text("github.com/example/repo"))
+        );
+        assert_eq!(thread.get("root_thread_id"), Some(&Cell::Text(None)));
+    }
 }
