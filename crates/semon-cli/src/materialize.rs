@@ -8,7 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use semon_asi::store::{MachineIdentity, OriginIdentity, WriterLock};
+use semon_asi::store::{OriginIdentity, WriterLock};
 use semon_sessions::{AnalyticsWriterConfig, Options, ReceivedAnalyticsSource, ReceivedMachines};
 
 use crate::{MaterializeArgs, drain_warehouse, interrupt};
@@ -194,15 +194,6 @@ fn targets_for_pass<'a>(
     root: &Path,
     warned: &mut BTreeSet<String>,
 ) -> Result<(Vec<Target<'a>>, SkippedReceived), String> {
-    let active_sources: Vec<_> = sources
-        .iter()
-        .filter(|source| {
-            !received
-                .exclude
-                .iter()
-                .any(|name| matches_name(source, name))
-        })
-        .collect();
     let manifest =
         semon_sessions::analytics::qualify_shared(root).map_err(|error| error.to_string())?;
     let local_origin =
@@ -210,12 +201,6 @@ fn targets_for_pass<'a>(
     let local_identity = local_origin
         .as_ref()
         .and_then(OriginIdentity::machine_identity);
-    // Separate caches on the same host have distinct analytics namespaces.
-    let mirrors_local = |identity: &MachineIdentity| {
-        local_identity
-            .as_ref()
-            .is_some_and(|local| local.matches(identity) && !local.host_conflicts(identity))
-    };
     let local_namespace = local_origin
         .as_ref()
         .and_then(|origin| origin.analytics_namespace.clone());
@@ -234,8 +219,16 @@ fn targets_for_pass<'a>(
             identity,
         });
     }
+    let mut mirrors = Vec::new();
     let mut candidates = Vec::new();
-    for &source in &active_sources {
+    for source in sources {
+        if received
+            .exclude
+            .iter()
+            .any(|name| matches_name(source, name))
+        {
+            continue;
+        }
         let Some((origin, identity)) = source
             .origin_identity
             .as_ref()
@@ -258,7 +251,10 @@ fn targets_for_pass<'a>(
         let local_claim = local_identity
             .as_ref()
             .is_some_and(|local| local.matches(&identity));
-        let local_mirror = !published && mirrors_local(&identity);
+        let host_id_conflict = local_identity
+            .as_ref()
+            .is_some_and(|local| local.host_conflicts(&identity));
+        let local_mirror = !published && local_claim && !host_id_conflict;
         if let Some(manifest) = &manifest {
             let check = if local_mirror {
                 manifest.check_local_mirror_identity(local_namespace.as_deref(), origin)
@@ -280,34 +276,7 @@ fn targets_for_pass<'a>(
             continue;
         }
         if local_mirror {
-            // A namespace claimed by an active remote sender still needs a refusal.
-            if let Some(other) = active_sources.iter().find(|other| {
-                other.id != source.id
-                    && other
-                        .origin_identity
-                        .as_ref()
-                        .and_then(OriginIdentity::machine_identity)
-                        .is_some_and(|other| {
-                            identity.shares_namespace(&other) && !mirrors_local(&other)
-                        })
-            }) {
-                skip_received(
-                    source,
-                    &format!(
-                        "enrollment {} claims the same analytics namespace",
-                        other.id
-                    ),
-                    &mut skipped,
-                    warned,
-                );
-                continue;
-            }
-            if warned.insert(format!("mirror:{}", source.id)) {
-                eprintln!(
-                    "semon analytics materialize: skipping received machine {} because its stable identity matches the local machine",
-                    source.id
-                );
-            }
+            mirrors.push((source, identity));
             continue;
         }
         let target = Target {
@@ -329,8 +298,28 @@ fn targets_for_pass<'a>(
             candidates.push((source, identity, target));
         }
     }
-    // When no published origin establishes ownership, either claimant could
-    // be a clone. Refuse both until the operator excludes one.
+    // Cross-check only unpublished enrollments that passed admission. Either
+    // claimant could be a clone, so refuse both until the operator excludes one.
+    for (source, identity) in &mirrors {
+        if let Some((other, ..)) = candidates.iter().find(|(other, other_identity, _)| {
+            other.id != source.id && identity.shares_namespace(other_identity)
+        }) {
+            skip_received(
+                source,
+                &format!(
+                    "enrollment {} claims the same analytics namespace",
+                    other.id
+                ),
+                &mut skipped,
+                warned,
+            );
+        } else if warned.insert(format!("mirror:{}", source.id)) {
+            eprintln!(
+                "semon analytics materialize: skipping received machine {} because its stable identity matches the local machine",
+                source.id
+            );
+        }
+    }
     for (source, identity, target) in &candidates {
         if let Some((other, ..)) = candidates.iter().find(|(other, other_identity, _)| {
             other.id != source.id && identity.matches(other_identity)
@@ -339,6 +328,20 @@ fn targets_for_pass<'a>(
                 source,
                 &format!(
                     "enrollment {} claims the same stable machine identity; retry with --exclude-machine <ID> for one copy",
+                    other.id
+                ),
+                &mut skipped,
+                warned,
+            );
+            continue;
+        }
+        if let Some((other, _)) = mirrors.iter().find(|(other, other_identity)| {
+            other.id != source.id && identity.shares_namespace(other_identity)
+        }) {
+            skip_received(
+                source,
+                &format!(
+                    "enrollment {} claims the same analytics namespace",
                     other.id
                 ),
                 &mut skipped,
