@@ -325,7 +325,6 @@ class MagpieDigestTests(unittest.TestCase):
         gateway = [
             gateway_call("kiro", session="same", response_id="resp_1"),
             gateway_call(native_session="same", response_id="resp_1"),
-            gateway_call(native_session="same", response_id="resp_1"),
             gateway_call("copilot", host="hp-code-1", native_session="differed", session="same",
                          response_id="msg_1", access="api"),
         ]
@@ -345,6 +344,47 @@ class MagpieDigestTests(unittest.TestCase):
         partial = readout(steps, magpie=magpie_day(gateway, truncated=True, cause="truncated"))
         self.assertTrue(partial["reconciliation"]["truncated"])
         self.assertIn("unmatched:codex", {row["route"] for row in partial["by_route"]})
+
+    def test_route_join_leaves_a_gateway_row_shared_by_two_origins_unmatched(self):
+        machines = [("origin-a", "hp-code-2", None, FACT_TS),
+                    ("origin-b", "hp-code-1", None, FACT_TS)]
+        gateway = gateway_call(native_session="shared", session="alias", response_id="resp_1")
+        for second_session in ("shared", "alias"):
+            with self.subTest(second_session=second_session):
+                steps = [step(machine_key="origin-a", host="hp-code-2", native_session_id="shared",
+                              step_uid="origin-a/resp_1", usd_est=0.25),
+                         step(machine_key="origin-b", host="hp-code-1", native_session_id=second_session,
+                              step_uid="origin-b/resp_1", usd_est=0.50)]
+                report = readout(steps, machines=machines, magpie=magpie_day([gateway]))
+                self.assertEqual(sum(row["total_tokens"] for row in report["by_lane"]), 320)
+                headline = report["antigravity_views"]["digest_headline_view"]["today_fact_step"]
+                self.assertEqual(headline["usd_est"], 0.75)
+                route, = report["by_route"]
+                self.assertEqual((route["route"], route["access"]), ("unmatched:codex", "unknown"))
+                self.assertEqual((route["calls"], route["tokens"], route["usd_est"]), (2, 320, 0.75))
+                by_host = report["reconciliation"]["by_host"]
+                for origin, host, *_ in machines:
+                    counts = by_host[host]
+                    self.assertEqual(counts["machine_key"], origin)
+                    self.assertEqual(counts["harness_calls"], 1)
+                    self.assertEqual(counts["matched_calls"], 0)
+                    self.assertIsNone(counts["gap_calls"])
+                    self.assertEqual(counts["status"], "coverage_unknown")
+                    self.assertEqual(counts["cause"], "ambiguous gateway match across multiple warehouse steps/origins")
+
+    def test_route_join_rejects_duplicate_gateway_keys_at_the_selected_precedence(self):
+        for identity in ("native_session", "session"):
+            with self.subTest(identity=identity):
+                gateway = [gateway_call(response_id="resp_1", **{identity: "shared"}) for _ in range(2)]
+                if identity == "native_session":
+                    gateway.append(gateway_call("kiro", session="shared", response_id="resp_1"))
+                report = readout([step(machine_key="origin-a", host="hp-code-2", native_session_id="shared",
+                                       step_uid="origin-a/resp_1", usd_est=0.25)], magpie=magpie_day(gateway))
+                self.assertEqual([row["route"] for row in report["by_route"]], ["unmatched:codex"])
+                counts = report["reconciliation"]["by_host"]["hp-code-2"]
+                self.assertEqual(counts["matched_calls"], 0)
+                self.assertEqual(counts["status"], "coverage_unknown")
+                self.assertEqual(counts["cause"], "multiple gateway rows share a session and response ID")
 
     def test_route_join_decodes_the_warehouse_response_id_once(self):
         report = readout(

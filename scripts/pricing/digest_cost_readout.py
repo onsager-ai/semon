@@ -1038,22 +1038,39 @@ def day_attribution(steps, anti, anti_last, machines, local_host, manifest, sour
         if response_id:
             for index, session in ((native, row.get("native_session")), (alternate, row.get("session"))):
                 if session:
-                    index.setdefault((session, response_id), idx)
+                    key = (session, response_id)
+                    index[key] = None if key in index else idx
+
+    step_candidates = []
+    gateway_match_count = defaultdict(int)
+    for step in steps:
+        response = unquote((step.get("step_uid") or "").rsplit("/", 1)[-1])
+        key = (step.get("native_session_id"), response)
+        # Preserve native identity precedence, including when that key is ambiguous.
+        index = native if key in native else alternate
+        idx = index.get(key)
+        cause = "multiple gateway rows share a session and response ID" if idx is None and key in index else None
+        step_candidates.append((idx, cause))
+        if idx is not None:
+            gateway_match_count[idx] += 1
 
     billed = defaultdict(list)
-    for step in steps:
+    ambiguous_origins = {}
+    for step, (idx, match_cause) in zip(steps, step_candidates):
         machine_key = step.get("machine_key")
         host = machine_hosts.get(machine_key, host_label(step.get("host")))
         keys = host_machine_keys[host]
         if machine_key is None and len(keys) == 1:
             machine_key = keys[0]
-        counts = warehouse_counts[machine_key if machine_key is not None else (host,)]
+        origin = machine_key if machine_key is not None else (host,)
+        counts = warehouse_counts[origin]
         counts["harness_calls"] += 1
-        response = unquote((step.get("step_uid") or "").rsplit("/", 1)[-1])
-        key = (step.get("native_session_id"), response)
-        idx = native.get(key, alternate.get(key))
-        if idx is None:
-            prefix = "unmatched" if magpie_cause else "direct"
+        if idx is not None and gateway_match_count[idx] > 1:
+            match_cause = "ambiguous gateway match across multiple warehouse steps/origins"
+        if match_cause:
+            ambiguous_origins.setdefault(origin, match_cause)
+        if idx is None or match_cause:
+            prefix = "unmatched" if magpie_cause or match_cause else "direct"
             route, access = f"{prefix}:{step['harness_key']}", "unknown"
         else:
             call = magpie["rows"][idx]
@@ -1110,6 +1127,7 @@ def day_attribution(steps, anti, anti_last, machines, local_host, manifest, sour
     for label, counts in by_host.items():
         host = counts["host"]
         machine_key = counts.get("machine_key")
+        match_cause = ambiguous_origins.get(machine_key if machine_key is not None else (host,))
         if step_coverage_cause:
             counts.update(harness_calls=None, matched_calls=None, unmatched_harness_calls=None)
         elif host in skipped_without_machine or (machine_key is None and host in skipped):
@@ -1121,9 +1139,12 @@ def day_attribution(steps, anti, anti_last, machines, local_host, manifest, sour
         warehouse_calls = counts["harness_calls"]
         ambiguous_label = len(host_machine_keys[host]) > 1
         gap = (gateway_harness_calls - warehouse_calls
-               if not ambiguous_label and gateway_harness_calls is not None and warehouse_calls is not None else None)
+               if not (ambiguous_label or match_cause) and gateway_harness_calls is not None
+               and warehouse_calls is not None else None)
         cursor = host_cursors.get(machine_key, {})
-        if len(host_machine_keys[host]) > 1:
+        if match_cause:
+            status, cause = "coverage_unknown", match_cause
+        elif ambiguous_label:
             status, cause = "coverage_unknown", (
                 "multiple machine origins share display_name; caller-key reconciliation is ambiguous")
         elif host in skipped_without_machine:
