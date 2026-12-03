@@ -407,6 +407,26 @@ class MagpieDigestTests(unittest.TestCase):
                 self.assertEqual([row["status"] for row in harnesses], ["coverage_unknown", "coverage_unknown"])
                 self.assertEqual(report["reconciliation"]["by_host"]["hp-code-1"]["status"], "coverage_unknown")
 
+    def test_skipped_machine_without_dim_row_is_reported_with_or_without_gateway_calls(self):
+        label = "newly-enrolled-host"
+        manifest = {**FRESH_MANIFEST, "skipped_machines": [label]}
+        cause = "machine was skipped in warehouse materialization"
+        for calls, expected_count in (([], 0), ([gateway_call(host=label)], 1)):
+            with self.subTest(gateway_calls=expected_count):
+                report = readout([], manifest=manifest, magpie=magpie_day(calls))
+                rows = [row for row in report["freshness"]["harnesses"] if row["host"] == label]
+                self.assertEqual({row["harness"] for row in rows}, {"claude", "codex"})
+                for row in rows:
+                    self.assertEqual(row["machine_key"], None)
+                    self.assertIsNone(row["last_ingest_utc"])
+                    self.assertIsNone(row["age_minutes"])
+                    self.assertEqual(row["status"], "coverage_unknown")
+                    self.assertEqual(row["cause"], cause)
+                host = report["reconciliation"]["by_host"][label]
+                self.assertEqual(host["status"], "coverage_unknown")
+                self.assertEqual(host["cause"], cause)
+                self.assertEqual(host["gateway_harness_calls"], expected_count)
+
     def test_freshness_uses_recent_ingest_and_trailing_flush_grace(self):
         machines = [("origin-local", "hp-code-2", "2026-12-02T14:00:00Z", "2026-12-02T14:00:00Z")]
         manifest = {**FRESH_MANIFEST, "origin_cursors": {"origin-local": {"phase": "incremental"}}}

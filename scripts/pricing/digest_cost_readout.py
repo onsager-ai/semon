@@ -826,6 +826,9 @@ def host_harness_freshness(machines, cursors, skipped, sources, local_host, gate
         name_counts[host] += 1
     inputs = [(key, host, harness, parse_utc(stamp)) for key, host, *stamps in machines
               for harness, stamp in zip(METERED_HARNESSES, stamps)]
+    known_labels = {value for key, host, *_ in machines for value in (key, host)}
+    inputs.extend((None, label, harness, None)
+                  for label in sorted(skipped - known_labels) for harness in METERED_HARNESSES)
     inputs.extend((None, local_host, harness, parse_utc(sources[harness]["last_ingest_utc"]))
                   for harness in ("antigravity", "t3"))
     result = []
@@ -866,7 +869,7 @@ def host_harness_freshness(machines, cursors, skipped, sources, local_host, gate
                                        else "gateway calls are missing from warehouse ingest")
         entry = {"host": host, "harness": harness, "last_ingest_utc": utc_string(stamp),
                  "age_minutes": age, "status": status, "cause": cause}
-        if machine_key is not None:
+        if machine_key is not None or (host in skipped and host not in known_labels):
             entry["machine_key"] = machine_key
         result.append(entry)
     return result
@@ -922,6 +925,8 @@ def day_attribution(steps, anti, anti_last, machines, local_host, manifest, sour
     skipped = set((manifest or {}).get("skipped_machines", []))
     skipped |= {key for key, host, *_ in machines if host in skipped}
     machines = [(key, report_label(host), *stamps) for key, host, *stamps in machines]
+    known_labels = {value for key, host, *_ in machines for value in (key, host)}
+    skipped_without_machine = skipped - known_labels
     host_cursors = {key: cursors.get(key, {}) for key, host, *_ in machines}
     host_machine_keys = defaultdict(list)
     machine_hosts = {key: host for key, host, *_ in machines}
@@ -1014,6 +1019,11 @@ def day_attribution(steps, anti, anti_last, machines, local_host, manifest, sour
             # A caller key with an ambiguous display label cannot be assigned to an origin.
             by_host[host] = {**warehouse_counts[(host,)], **gateway_counts[host], "host": host}
 
+    for host in skipped_without_machine:
+        by_host.setdefault(host, {
+            **warehouse_counts[(host,)], **gateway_counts[host], "host": host,
+        })
+
     for label, counts in by_host.items():
         host = counts["host"]
         machine_key = counts.get("machine_key")
@@ -1023,6 +1033,8 @@ def day_attribution(steps, anti, anti_last, machines, local_host, manifest, sour
         if len(host_machine_keys[host]) > 1:
             status, cause = "coverage_unknown", (
                 "multiple machine origins share display_name; caller-key reconciliation is ambiguous")
+        elif host in skipped_without_machine:
+            status, cause = "coverage_unknown", "machine was skipped in warehouse materialization"
         elif reconciliation_cause:
             status, cause = "coverage_unknown", reconciliation_cause
         elif host in skipped or machine_key in skipped or machine_key is None:
