@@ -949,7 +949,7 @@ def route_freshness(routes, probes, magpie_cause, anti_calls, anti_last, local_h
         latest, stamp = max(((parse_utc(row["t"]), row["t"]) for row in evidence), default=(None, None))
         age = age_minutes(latest, now)
         access = {billing_access(row) for row in evidence}
-        calls_today = len(calls)
+        calls_today = None if magpie_cause else len(calls)
         if magpie_cause:
             status, cause = "coverage_unknown", magpie_cause
         elif not calls and provider in IDLE_PROBES and provider not in probes:
@@ -1103,8 +1103,18 @@ def day_attribution(steps, anti, anti_last, machines, local_host, manifest, sour
     for label, counts in by_host.items():
         host = counts["host"]
         machine_key = counts.get("machine_key")
+        if step_coverage_cause:
+            counts.update(harness_calls=None, matched_calls=None, unmatched_harness_calls=None)
+        elif host in skipped_without_machine or (machine_key is None and host in skipped):
+            counts.update(harness_calls=None, matched_calls=None, unmatched_harness_calls=None)
+        if magpie_cause:
+            counts.update(gateway_harness_calls=None, gateway_non_harness_calls=None,
+                          matched_calls=None, unmatched_harness_calls=None)
         gateway_harness_calls = counts["gateway_harness_calls"]
-        gap = gateway_harness_calls - counts["harness_calls"] if gateway_harness_calls is not None else None
+        warehouse_calls = counts["harness_calls"]
+        ambiguous_label = len(host_machine_keys[host]) > 1
+        gap = (gateway_harness_calls - warehouse_calls
+               if not ambiguous_label and gateway_harness_calls is not None and warehouse_calls is not None else None)
         cursor = host_cursors.get(machine_key, {})
         if len(host_machine_keys[host]) > 1:
             status, cause = "coverage_unknown", (
@@ -1117,6 +1127,8 @@ def day_attribution(steps, anti, anti_last, machines, local_host, manifest, sour
             status, cause = "coverage_unknown", "warehouse coverage is unavailable for this host"
         elif cursor.get("phase") == "inventory":
             status, cause = "backfill_in_progress", inventory_cause(cursor)
+        elif gap is None:
+            status, cause = "coverage_unknown", "gateway or warehouse coverage is unavailable for this host"
         elif not gap:
             status, cause = "ok", "gateway and warehouse harness counts agree"
         elif 0 < gap <= len(recent_calls[host]):
@@ -1128,7 +1140,9 @@ def day_attribution(steps, anti, anti_last, machines, local_host, manifest, sour
             cause += f". {counts['cross_host_matches']} matched requests used a different caller key"
         if label == host and caller_key_matches[host]:
             cause += f". {caller_key_matches[host]} gateway calls matched another host's warehouse sessions"
-        counts.update(gap_calls=gap, unmatched_harness_calls=counts["harness_calls"] - counts["matched_calls"],
+        unmatched = (counts["harness_calls"] - counts["matched_calls"]
+                     if counts["harness_calls"] is not None and counts["matched_calls"] is not None else None)
+        counts.update(gap_calls=gap, unmatched_harness_calls=unmatched,
                       status=status, cause=cause)
 
     harnesses = host_harness_freshness(machines, host_cursors, skipped, sources, local_host,
@@ -1659,13 +1673,16 @@ def render_markdown(report):
     if reconciliation["cause"] and not reconciliation["by_host"]:
         print(reconciliation["cause"])
     for host, row in reconciliation["by_host"].items():
-        warehouse = f"{row['harness_calls']:,} warehouse calls"
+        count_text = lambda value: "unknown" if value is None else f"{value:,}"
+        warehouse = f"{count_text(row['harness_calls'])} warehouse calls"
         gateway = ""
         if row["gateway_harness_calls"] is not None:
-            warehouse = f"{row['harness_calls']:,} warehouse / {row['gateway_harness_calls']:,} gateway harness calls"
-            gateway = f"{row['gateway_non_harness_calls']:,} other gateway calls · gap {row['gap_calls']:+,} · "
-        print(f"- {host} · {warehouse} · {row['matched_calls']:,} matched · "
-              f"{row['unmatched_harness_calls']:,} unmatched warehouse calls · "
+            warehouse = (f"{count_text(row['harness_calls'])} warehouse / "
+                         f"{count_text(row['gateway_harness_calls'])} gateway harness calls")
+            gap = "unknown" if row["gap_calls"] is None else f"{row['gap_calls']:+,}"
+            gateway = f"{count_text(row['gateway_non_harness_calls'])} other gateway calls · gap {gap} · "
+        print(f"- {host} · {warehouse} · {count_text(row['matched_calls'])} matched · "
+              f"{count_text(row['unmatched_harness_calls'])} unmatched warehouse calls · "
               f"{gateway}{row['status']} · {row['cause']}")
     coverage_label = freshness.get("window_coverage_label")
     partial = f" ({coverage_label})" if coverage_label else ""

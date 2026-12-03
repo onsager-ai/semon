@@ -212,6 +212,20 @@ class MagpieDigestTests(unittest.TestCase):
         self.assertGreater(report["eod_projection"]["fact_step_non_kiro_projected_eod_usd_est"], 0.25)
         self.assertGreater(report["eod_projection"]["projected_eod_tokens"], 165)
         self.assertIn(cause, report["freshness"]["today_coverage_label"])
+        counts = report["reconciliation"]["by_host"]["hp-code-2"]
+        self.assertIsNone(counts["harness_calls"])
+        self.assertIsNone(counts["matched_calls"])
+        self.assertIsNone(counts["unmatched_harness_calls"])
+        self.assertIsNone(counts["gap_calls"])
+        self.assertEqual(counts["gateway_harness_calls"], 1)
+        self.assertEqual(counts["status"], "coverage_unknown")
+        rendered = io.StringIO()
+        with redirect_stdout(rendered):
+            digest.render_markdown(report)
+        self.assertIn("unknown warehouse", rendered.getvalue())
+        self.assertIn("gap unknown", rendered.getvalue())
+        self.assertNotIn("0 warehouse", rendered.getvalue())
+        self.assertNotIn("gap +1", rendered.getvalue())
 
     def test_cli_prices_proxy_and_range_route_steps(self):
         proxy = {"model_key": "onsager/codex/gpt-6.2-sol", "context_threshold": 272000,
@@ -600,6 +614,14 @@ class MagpieDigestTests(unittest.TestCase):
         self.assertEqual(report["by_route"][0]["route"], "unmatched:codex")
         self.assertEqual(report["reconciliation"]["by_host"]["hp-code-2"]["status"], "coverage_unknown")
         self.assertEqual(report["reconciliation"]["cause"], "Magpie daily usage request failed")
+        counts = report["reconciliation"]["by_host"]["hp-code-2"]
+        self.assertIsNone(counts["gateway_harness_calls"])
+        self.assertIsNone(counts["gap_calls"])
+        self.assertIsNone(counts["matched_calls"])
+        self.assertIsNone(counts["unmatched_harness_calls"])
+        self.assertEqual(counts["harness_calls"], 0)
+        self.assertTrue(all(route["calls_today"] is None for route in report["freshness"]["routes"]
+                            if route["route"].startswith("magpie:")))
         self.assertTrue(all(route["status"] == "coverage_unknown" for route in report["freshness"]["routes"]
                             if route["route"].startswith("magpie:")))
         harnesses = {r["harness"]: r for r in report["freshness"]["harnesses"]}
