@@ -760,7 +760,8 @@ class MagpieDigestTests(unittest.TestCase):
         rows = [step(host="hp-code-1", native_session_id="remote", step_uid="prefix/resp_1"),
                 step(host="hp-code-2", native_session_id="direct", step_uid="prefix/resp_2")]
         gateway = [gateway_call(native_session="remote", response_id="resp_1"),
-                   gateway_call(host="hp-code-1", native_session="pending", response_id="resp_3")]
+                   gateway_call(host="hp-code-1", stamp="2026-12-02T14:55:00Z",
+                                native_session="pending", response_id="resp_3")]
         recent = [gateway_call(host=host, stamp="2026-12-02T14:59:00Z",
                                native_session=host, response_id="resp_4") for host in hosts]
         for gap, calls in ((0, gateway), (1, gateway + recent)):
@@ -772,6 +773,41 @@ class MagpieDigestTests(unittest.TestCase):
                 self.assertIn("1 matched requests used a different caller key", counts["hp-code-1"]["cause"])
                 self.assertIn("1 gateway calls matched another host's warehouse sessions",
                               counts["hp-code-2"]["cause"])
+
+    def test_direct_step_cannot_mask_an_overdue_unmatched_gateway_call(self):
+        machines = [("origin-local", "hp-code-2", None, FACT_TS)]
+        rows = [step(host="hp-code-2", native_session_id="direct", step_uid="prefix/resp_1")]
+        overdue = gateway_call(native_session="gateway", response_id="resp_2")
+        recent = gateway_call(stamp="2026-12-02T14:55:00Z", native_session="gateway", response_id="resp_3")
+        for gap, calls in ((0, [overdue]), (1, [overdue, recent])):
+            with self.subTest(gap=gap):
+                report = readout(rows, machines=machines, magpie=magpie_day(calls))
+                counts = report["reconciliation"]["by_host"]["hp-code-2"]
+                self.assertEqual(counts["gap_calls"], gap)
+                self.assertEqual(counts["status"], "gap")
+                self.assertIn("1 unmatched gateway calls exceed the 10m flush grace", counts["cause"])
+
+    def test_unknown_harness_gateway_calls_affect_metered_freshness(self):
+        old = "2026-12-02T12:00:00Z"
+        machines = [("origin-local", "hp-code-2", old, old)]
+        for stamp, status, cause in (
+            ("2026-12-02T14:10:00Z", "coverage_unknown", "newer gateway calls lack harness identity"),
+            ("2026-12-02T14:55:00Z", "fresh", "latest gateway call is within the 10m flush grace"),
+        ):
+            with self.subTest(stamp=stamp):
+                calls = [gateway_call("openrouter", stamp=stamp)]
+                report = readout([], machines=machines, magpie=magpie_day(calls))
+                freshness = {(r["host"], r["harness"]): r for r in report["freshness"]["harnesses"]}
+                for harness in ("claude", "codex"):
+                    entry = freshness[("hp-code-2", harness)]
+                    self.assertEqual((entry["status"], entry["cause"]), (status, cause))
+
+        calls = [gateway_call("openrouter", native_session="matched", response_id="opaque-id")]
+        rows = [step(host="hp-code-2", native_session_id="matched", step_uid="prefix/opaque-id")]
+        report = readout(rows, machines=machines, magpie=magpie_day(calls))
+        freshness = {(r["host"], r["harness"]): r for r in report["freshness"]["harnesses"]}
+        self.assertEqual(freshness[("hp-code-2", "claude")]["status"], "quiet")
+        self.assertEqual(freshness[("hp-code-2", "codex")]["status"], "stale")
 
     def test_recent_ingest_during_inventory_is_fresh_but_coverage_is_partial(self):
         cursor = {"phase": "inventory", "backfill_pct": 37}

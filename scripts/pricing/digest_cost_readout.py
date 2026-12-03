@@ -960,6 +960,8 @@ def host_harness_freshness(machines, cursors, skipped, sources, local_host, gate
         calls = gateway_calls.get((host, harness), [])
         latest = newest(calls)
         newer_calls = [call for call in calls if stamp is None or call > stamp]
+        unknown_calls = gateway_calls.get((host, None), []) if harness in METERED_HARNESSES else []
+        newer_unknown = [call for call in unknown_calls if stamp is None or call > stamp]
         if host in skipped or machine_key in skipped:
             status, cause = "coverage_unknown", "machine was skipped in warehouse materialization"
         elif name_counts[host] > 1 and harness in METERED_HARNESSES:
@@ -980,8 +982,13 @@ def host_harness_freshness(machines, cursors, skipped, sources, local_host, gate
             status, cause = "stale", sources[harness]["cause"] or "last warehouse ingest exceeds the freshness threshold"
         elif magpie_cause:
             status, cause = "coverage_unknown", magpie_cause
-        elif not newer_calls:
+        elif not newer_calls and not newer_unknown:
             status, cause = "quiet", "no newer gateway calls since last ingest"
+        elif not newer_calls:
+            if all(now - call <= FLUSH_GRACE for call in newer_unknown):
+                status, cause = "fresh", "latest gateway call is within the 10m flush grace"
+            else:
+                status, cause = "coverage_unknown", "newer gateway calls lack harness identity"
         elif latest and now - latest <= FLUSH_GRACE and not any(
                 now - call > FLUSH_GRACE for call in newer_calls):
             status, cause = "fresh", "latest gateway call is within the 10m flush grace"
@@ -1070,6 +1077,7 @@ def day_attribution(steps, anti, anti_last, machines, local_host, manifest, sour
     native, alternate = {}, {}
     gateway_harnesses, unjoinable_harnesses = set(), set()
     recent_calls = defaultdict(set)
+    overdue_calls = defaultdict(set)
     caller_key_matches = defaultdict(int)
     gateway_calls = defaultdict(dict)
     for idx, row in enumerate(magpie["rows"]):
@@ -1090,6 +1098,8 @@ def day_attribution(steps, anti, anti_last, machines, local_host, manifest, sour
         gateway_calls[key][idx] = stamp
         if now - stamp <= FLUSH_GRACE:
             recent_calls[host].add(idx)
+        else:
+            overdue_calls[host].add(idx)
         if magpie_cause:
             continue
         sessions = [(index, session) for index, session in
@@ -1148,8 +1158,13 @@ def day_attribution(steps, anti, anti_last, machines, local_host, manifest, sour
             counts["matched_calls"] += 1
             caller = host_label(call.get("callerKeyName"))
             recent_calls[caller].discard(idx)
+            overdue_calls[caller].discard(idx)
+            harness = gateway_harness(call)
+            if caller != host or harness is None:
+                stamp = gateway_calls[(caller, harness)].pop(idx)
+                if caller == host:
+                    gateway_calls[(host, step["harness_key"])][idx] = stamp
             if caller != host:
-                gateway_calls[(caller, gateway_harness(call))].pop(idx, None)
                 counts["cross_host_matches"] += 1
                 caller_key_matches[caller] += 1
         billed[(route, access)].append((host, step))
@@ -1215,6 +1230,7 @@ def day_attribution(steps, anti, anti_last, machines, local_host, manifest, sour
                if not (ambiguous_label or match_cause) and gateway_harness_calls is not None
                and warehouse_calls is not None else None)
         cursor = host_cursors.get(machine_key, {})
+        overdue = len(overdue_calls[host])
         if match_cause:
             status, cause = "coverage_unknown", match_cause
         elif ambiguous_label:
@@ -1230,13 +1246,17 @@ def day_attribution(steps, anti, anti_last, machines, local_host, manifest, sour
             status, cause = "backfill_in_progress", inventory_cause(cursor)
         elif gap is None:
             status, cause = "coverage_unknown", "gateway or warehouse coverage is unavailable for this host"
-        elif not gap:
+        elif not gap and not overdue:
             status, cause = "ok", "gateway and warehouse harness counts agree"
-        elif 0 < gap <= len(recent_calls[host]):
+        elif not gap:
+            status, cause = "gap", f"{overdue} unmatched gateway calls exceed the 10m flush grace"
+        elif 0 < gap <= len(recent_calls[host]) and not overdue:
             status, cause = "ok", "gateway surplus fits unmatched calls within the 10m flush grace"
         else:
             direction = "more" if gap > 0 else "fewer"
             status, cause = "gap", f"gateway counted {abs(gap)} {direction} harness calls than the warehouse"
+            if 0 < gap <= len(recent_calls[host]) and overdue:
+                cause += f"; {overdue} unmatched gateway calls exceed the 10m flush grace"
         if counts["cross_host_matches"]:
             cause += f". {counts['cross_host_matches']} matched requests used a different caller key"
         if label == host and caller_key_matches[host]:
