@@ -597,10 +597,18 @@ def read_magpie(today, now, url=MAGPIE_URL, header_file=None, *, disabled=False)
             if any(parse_utc(row["t"]).date() != today for row in rows):
                 raise ValueError
             for row in rows:
-                # Keep full timestamp precision and the request identity. Python
-                # datetimes alone would collapse calls in the same microsecond.
-                identity = tuple(row.get(key) for key in (
-                    "t", "callerKeyName", "provider", "response_id", "native_session", "session"))
+                response_id = row.get("response_id")
+                if response_id is None:
+                    # Without a response ID, only an identical raw row is a
+                    # safe duplicate. Keep fields such as access and agent in
+                    # the key so distinct calls cannot disappear across pages.
+                    identity = ("row", json.dumps(row, sort_keys=True, separators=(",", ":"),
+                                                  ensure_ascii=True))
+                else:
+                    # Keep full timestamp precision and the request identity.
+                    # Python datetimes alone would collapse same-microsecond calls.
+                    identity = ("response", tuple(row.get(key) for key in (
+                        "t", "callerKeyName", "provider", "response_id", "native_session", "session")))
                 if identity not in seen_calls:
                     seen_calls.add(identity)
                     data["rows"].append(sanitize_labels(row))
@@ -932,7 +940,7 @@ def route_freshness(routes, probes, magpie_cause, anti_calls, anti_last, local_h
         result.append({"route": f"magpie:{provider}", "access": next(iter(access), "unknown")
                        if len(access) <= 1 else "mixed",
                        "hosts": sorted({host_label(row.get("callerKeyName")) for row in evidence}),
-                       "last_call_utc": stamp if stamp and stamp.endswith("Z") else utc_string(latest),
+                       "last_call_utc": utc_string(latest),
                        "age_minutes": age, "calls_today": calls_today,
                        "status": status, "cause": cause})
     anti_age = age_minutes(anti_last, now)
