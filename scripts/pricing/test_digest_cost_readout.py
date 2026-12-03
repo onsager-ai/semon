@@ -1,5 +1,6 @@
 from contextlib import closing, redirect_stdout
 from datetime import date, datetime, timedelta, timezone
+from email.message import Message
 import io
 import json
 from pathlib import Path
@@ -10,8 +11,10 @@ from tempfile import TemporaryDirectory
 import time
 import unittest
 from unittest.mock import patch
-from urllib.error import URLError
+from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, urlsplit
+from urllib.request import HTTPHandler, HTTPSHandler, build_opener
+from urllib.response import addinfourl
 
 from scripts.pricing import digest_cost_readout as digest
 
@@ -96,18 +99,67 @@ def magpie_day(rows=(), *, probes=None, cause=None, truncated=False):
     return {"rows": rows, "probes": probes or {}, "cause": cause, "truncated": truncated}
 
 
+def sql_step(uid):
+    return [uid, "hp-code-2", "codex", "private-session", "gpt-6.2-sol", SEMON_REPO,
+            None, False, 0, 100, 20, 30, 10, 5, 0.25]
+
+
 class MagpieDigestTests(unittest.TestCase):
     def test_daily_step_pages_keep_every_row_and_use_the_last_uid_as_cursor(self):
-        def sql_row(uid):
-            return [uid, "hp-code-2", "codex", "private-session", "gpt-6.2-sol", SEMON_REPO,
-                    None, False, 0, 100, 20, 30, 10, 5, 0.25]
-        pages = [{"rows": [sql_row("uid/resp_1"), sql_row("uid/resp_2")]}, {"rows": [sql_row("uid/resp_3")]}]
+        pages = [{"snapshot": "1", "rows": [sql_step("uid/resp_1"), sql_step("uid/resp_2")]},
+                 {"snapshot": "1", "rows": [sql_step("uid/resp_3")]}]
         with (patch.object(digest, "STEP_PAGE_SIZE", 2),
               patch.object(digest, "query", side_effect=pages) as query):
             rows = list(digest.today_steps("semon", 20261202))
         self.assertEqual([call.args[2] for call in query.call_args_list], [(20261202, ""), (20261202, "uid/resp_2")])
         self.assertEqual([row["step_uid"] for _, row in rows], ["uid/resp_1", "uid/resp_2", "uid/resp_3"])
         self.assertEqual(sum(row["total_tokens"] for _, row in rows), 495)
+
+    def test_step_pagination_retries_from_the_start_after_a_publish(self):
+        pages = [
+            {"snapshot": "1", "rows": []},
+            {"snapshot": "1", "rows": [sql_step("uid/discarded")]},
+            {"snapshot": "2", "rows": []},
+            {"snapshot": "2", "rows": []},
+            {"snapshot": "2", "rows": [sql_step("uid/resp_1")]},
+            {"snapshot": "2", "rows": [sql_step("uid/resp_2")]},
+            {"snapshot": "2", "rows": []},
+        ]
+        with (patch.object(digest, "STEP_PAGE_SIZE", 1),
+              patch.object(digest, "query", side_effect=pages) as query):
+            aggregate, steps, cause = digest.report_rows("semon", (), 20261202)
+        self.assertEqual(aggregate["snapshot"], "2")
+        self.assertIsNone(cause)
+        self.assertEqual([row["step_uid"] for _, row in steps], ["uid/resp_1", "uid/resp_2"])
+        self.assertEqual([call.args[2] for call in query.call_args_list], [
+            (), (20261202, ""), (20261202, "uid/discarded"),
+            (), (20261202, ""), (20261202, "uid/resp_1"), (20261202, "uid/resp_2"),
+        ])
+
+    def test_step_pagination_marks_coverage_unknown_after_three_inconsistent_attempts(self):
+        # The first attempt disagrees with its aggregate. Later attempts start
+        # on the aggregate snapshot but see a publish on the following page.
+        provisional_row = sql_step("uid/resp_1")
+        pages = [
+            {"snapshot": "1", "rows": []},
+            {"snapshot": "2", "rows": [provisional_row]},
+        ] + [
+            {"snapshot": "2", "rows": []},
+            {"snapshot": "2", "rows": [provisional_row]},
+            {"snapshot": "3", "rows": []},
+        ] * 2
+        with (patch.object(digest, "STEP_PAGE_SIZE", 1),
+              patch.object(digest, "query", side_effect=pages) as query):
+            aggregate, steps, cause = digest.report_rows("semon", (), 20261202)
+        self.assertEqual(query.call_count, 8)
+        self.assertEqual(steps, [])
+        report = readout(aggregate["rows"] + steps, magpie=magpie_day([gateway_call()]),
+                         step_coverage_cause=cause)
+        self.assertEqual(report["by_route"], [])
+        self.assertEqual(report["reconciliation"]["status"], "coverage_unknown")
+        self.assertEqual(report["reconciliation"]["by_host"]["hp-code-2"]["status"], "coverage_unknown")
+        self.assertEqual(report["reconciliation"]["cause"], "warehouse snapshot changed during step pagination")
+        self.assertIn(cause, report["freshness"]["today_coverage_label"])
 
     def test_manifest_keeps_all_origins_and_uses_lowest_active_backfill(self):
         def inventory(after):
@@ -158,6 +210,13 @@ class MagpieDigestTests(unittest.TestCase):
         partial = readout(steps, magpie=magpie_day(gateway, truncated=True, cause="truncated"))
         self.assertTrue(partial["reconciliation"]["truncated"])
         self.assertIn("unmatched:codex", {row["route"] for row in partial["by_route"]})
+
+    def test_route_join_decodes_the_warehouse_response_id_once(self):
+        report = readout(
+            [step(host="hp-code-2", native_session_id="session", step_uid="prefix/resp_%252F%2F")],
+            magpie=magpie_day([gateway_call(native_session="session", response_id="resp_%2F/")]),
+        )
+        self.assertEqual([row["route"] for row in report["by_route"]], ["magpie:codex"])
 
     def test_two_layer_freshness_and_per_host_reconciliation(self):
         old = "2026-12-02T10:00:00Z"
@@ -220,6 +279,15 @@ class MagpieDigestTests(unittest.TestCase):
         self.assertEqual(counts["hp-code-2"]["gateway_harness_calls"], 1)
         self.assertEqual(counts["hp-code-2"]["matched_calls"], 0)
 
+    def test_cross_host_match_does_not_make_the_caller_key_host_stale(self):
+        old = "2026-12-02T10:00:00Z"
+        machines = [("origin-local", "hp-code-2", old, old), ("origin-remote", "hp-code-1", old, FACT_TS)]
+        report = readout([step(host="hp-code-1", native_session_id="remote", step_uid="prefix/resp_1")],
+                         machines=machines,
+                         magpie=magpie_day([gateway_call(native_session="remote", response_id="resp_1")]))
+        freshness = {(r["host"], r["harness"]): r for r in report["freshness"]["harnesses"]}
+        self.assertEqual(freshness[("hp-code-2", "codex")]["status"], "quiet")
+
     def test_freshness_uses_recent_ingest_and_trailing_flush_grace(self):
         machines = [("origin-local", "hp-code-2", "2026-12-02T14:00:00Z", "2026-12-02T14:00:00Z")]
         manifest = {**FRESH_MANIFEST, "origin_cursors": {"origin-local": {"phase": "incremental"}}}
@@ -246,14 +314,49 @@ class MagpieDigestTests(unittest.TestCase):
         unavailable = status("2026-12-02T12:00:00Z", [], magpie_day([], cause="Magpie daily usage request failed"))
         self.assertEqual(unavailable["status"], "coverage_unknown")
 
-    def test_caller_host_notes_cross_host_warehouse_matches(self):
-        report = readout([step(host="hp-code-1", native_session_id="remote", step_uid="prefix/resp_1")],
-                         machines=[("origin-local", "hp-code-2", None, FACT_TS),
-                                   ("origin-remote", "hp-code-1", None, FACT_TS)],
-                         magpie=magpie_day([gateway_call(host="hp-code-2", native_session="remote",
-                                                        response_id="resp_1")]))
-        self.assertIn("1 gateway calls matched another host's warehouse sessions",
-                      report["reconciliation"]["by_host"]["hp-code-2"]["cause"])
+    def test_cross_host_notes_survive_equal_counts_and_flush_grace(self):
+        hosts = ("hp-code-1", "hp-code-2")
+        machines = [(host, host, None, FACT_TS) for host in hosts]
+        rows = [step(host="hp-code-1", native_session_id="remote", step_uid="prefix/resp_1"),
+                step(host="hp-code-2")]
+        gateway = [gateway_call(native_session="remote", response_id="resp_1"), gateway_call(host="hp-code-1")]
+        recent = [gateway_call(host=host, stamp="2026-12-02T14:59:00Z") for host in hosts]
+        for gap, calls in ((0, gateway), (1, gateway + recent)):
+            with self.subTest(gap=gap):
+                counts = readout(rows, machines=machines, magpie=magpie_day(calls))["reconciliation"]["by_host"]
+                for host in hosts:
+                    self.assertEqual(counts[host]["gap_calls"], gap)
+                    self.assertEqual(counts[host]["status"], "ok")
+                self.assertIn("1 matched requests used a different caller key", counts["hp-code-1"]["cause"])
+                self.assertIn("1 gateway calls matched another host's warehouse sessions",
+                              counts["hp-code-2"]["cause"])
+
+    def test_recent_ingest_during_inventory_is_fresh_but_coverage_is_partial(self):
+        cursor = {"phase": "inventory", "backfill_pct": 37}
+        manifest = {**FRESH_MANIFEST, "warehouse_cursor_phase": cursor, "origin_cursors": {"origin-local": cursor}}
+        machines = [("origin-local", "hp-code-2", None, "2026-12-02T14:40:00Z")]
+        report = readout([], machines=machines, manifest=manifest, magpie=magpie_day())
+        freshness = {(r["host"], r["harness"]): r for r in report["freshness"]["harnesses"]}
+        self.assertEqual(freshness[("hp-code-2", "codex")]["age_minutes"], 20)
+        self.assertEqual(freshness[("hp-code-2", "codex")]["status"], "fresh")
+        self.assertEqual(freshness[("hp-code-2", "claude")]["status"], "coverage_unknown")
+        self.assertEqual(report["freshness"]["window_coverage_label"], "partial: backfill 37% done")
+        self.assertEqual(report["reconciliation"]["by_host"]["hp-code-2"]["status"], "backfill_in_progress")
+
+    def test_same_day_idle_probe_reports_activity_with_unknown_count(self):
+        for stamp, status in (("2026-12-02T14:59:00Z", "fresh"), ("2026-12-02T10:00:00Z", "coverage_unknown")):
+            with self.subTest(stamp=stamp):
+                probe = gateway_call("kiro", stamp=stamp)
+                report = readout([], magpie=magpie_day(probes={"kiro": probe}))
+                routes = {row["route"]: row for row in report["freshness"]["routes"]}
+                kiro = routes["magpie:kiro"]
+                self.assertEqual(kiro["status"], status)
+                self.assertIsNone(kiro["calls_today"])
+                self.assertEqual(kiro["cause"], "gateway call landed on target date after daily pagination; count unknown")
+                output = io.StringIO()
+                with redirect_stdout(output):
+                    digest.render_markdown(report)
+                self.assertIn("call count unknown", output.getvalue())
 
     def test_unavailable_magpie_and_privacy(self):
         private_path = "/home/private/.t3/workspace"
@@ -261,7 +364,7 @@ class MagpieDigestTests(unittest.TestCase):
         with TemporaryDirectory() as temp:
             secrets = Path(temp) / "magpie.hdr"
             secrets.write_text(f"{header_name}: Bearer {credential}\n")
-            with patch.object(digest, "urlopen", side_effect=URLError(f"{private_path} {credential}")):
+            with patch.object(digest.MAGPIE_OPENER, "open", side_effect=URLError(f"{private_path} {credential}")):
                 unavailable = digest.read_magpie(TODAY, GENERATED, header_file=secrets)
         rows = [step(host=private_path, workspace_root=private_path, step_uid=private_path,
                      repo_key="unknown", native_session_id=credential)]
@@ -285,7 +388,7 @@ class MagpieDigestTests(unittest.TestCase):
                 self.assertNotIn(marker, rendered)
 
     def test_date_and_disabled_checks_do_not_read_header_or_call_network(self):
-        with patch.object(Path, "read_text") as read, patch.object(digest, "urlopen") as fetch:
+        with patch.object(Path, "read_text") as read, patch.object(digest.MAGPIE_OPENER, "open") as fetch:
             historical = digest.read_magpie(TODAY - timedelta(days=1), GENERATED)
             disabled = digest.read_magpie(TODAY, GENERATED, disabled=True)
         self.assertEqual(historical["cause"], "magpie period=today does not cover historical date")
@@ -295,6 +398,53 @@ class MagpieDigestTests(unittest.TestCase):
         with TemporaryDirectory() as temp:
             missing = digest.read_magpie(TODAY, GENERATED, header_file=Path(temp) / "missing")
         self.assertEqual(missing["cause"], "Magpie header file missing, unreadable, or invalid")
+
+    def test_magpie_rejects_non_https_and_an_alternate_default_credential_origin(self):
+        with patch.object(Path, "read_text") as read, patch.object(digest.MAGPIE_OPENER, "open") as fetch:
+            for url in ("http://onsager-magpie.fly.dev/private", "ftp://onsager-magpie.fly.dev/private",
+                        "https://user:secret@onsager-magpie.fly.dev/private"):
+                with self.subTest(url=url):
+                    data = digest.read_magpie(TODAY, GENERATED, url, header_file="explicit")
+                    self.assertEqual(data["cause"],
+                                     "Magpie URL must be a valid HTTPS endpoint without user information")
+            for url in ("https://other.example/private", "https://onsager-magpie.fly.dev:8443/private"):
+                with self.subTest(url=url):
+                    data = digest.read_magpie(TODAY, GENERATED, url)
+                    self.assertEqual(data["cause"],
+                                     "Magpie URL uses a different origin and requires --magpie-header-file")
+            read.assert_not_called()
+            fetch.assert_not_called()
+            with self.assertRaises(ValueError):
+                digest.magpie_page("http://onsager-magpie.fly.dev/private", ("X-Test", "fake"))
+            fetch.assert_not_called()
+
+    def test_magpie_reads_credentials_for_canonical_or_explicit_origin(self):
+        for url, header_file in (("https://onsager-magpie.fly.dev:443/usage", None),
+                                 ("https://other.example/usage", Path("explicit"))):
+            with (self.subTest(url=url),
+                  patch.object(Path, "read_text", return_value="X-Test: fake", autospec=True) as read,
+                  patch.object(digest, "magpie_page", return_value={"rows": [], "total": 0}) as fetch):
+                data = digest.read_magpie(TODAY, GENERATED, url, header_file)
+                self.assertIsNone(data["cause"])
+                read.assert_called_once_with((header_file or digest.MAGPIE_HEADER_FILE).expanduser(), encoding="utf-8")
+                self.assertEqual(fetch.call_args.args, (url, ("X-Test", "fake")))
+
+    def test_magpie_never_follows_a_redirect_with_credentials(self):
+        for target in ("https://other.example/usage", "http://onsager-magpie.fly.dev/usage"):
+            with self.subTest(target=target):
+                headers = Message()
+                headers["Location"] = target
+                response = addinfourl(io.BytesIO(), headers, digest.MAGPIE_URL, 302)
+                response.msg = "Found"
+                with (patch.object(HTTPSHandler, "https_open", return_value=response) as request,
+                      patch.object(HTTPHandler, "http_open", side_effect=AssertionError("unexpected HTTP")),
+                      patch.object(digest, "MAGPIE_OPENER", build_opener(digest.NoMagpieRedirects()))):
+                    with self.assertRaises(HTTPError) as error:
+                        digest.magpie_page(digest.MAGPIE_URL, ("X-Test", "fake"))
+                    error.exception.close()
+                self.assertEqual(error.exception.code, 302)
+                request.assert_called_once()
+                self.assertEqual(request.call_args.args[0].get_header("X-test"), "fake")
 
     def test_magpie_page_limit_overlap_idle_probes_and_sanitized_labels(self):
         latest = gateway_call()
@@ -306,11 +456,11 @@ class MagpieDigestTests(unittest.TestCase):
             secrets = Path(temp) / "magpie.hdr"
             secrets.write_text("X-Magpie-Test: Bearer secret-token\n")
             with (patch.object(digest, "MAGPIE_PAGE_SIZE", 1),
-                  patch.object(digest, "urlopen", side_effect=[io.BytesIO(json.dumps(reply).encode())
-                                                               for reply in replies]) as fetch):
+                  patch.object(digest.MAGPIE_OPENER, "open", side_effect=[
+                      io.BytesIO(json.dumps(reply).encode()) for reply in replies]) as fetch):
                 usage = digest.read_magpie(TODAY, GENERATED, header_file=secrets)
             with (patch.object(digest, "MAGPIE_PAGE_SIZE", 1), patch.object(digest, "MAGPIE_MAX_PAGES", 1),
-                  patch.object(digest, "urlopen", return_value=io.BytesIO(json.dumps(replies[0]).encode()))):
+                  patch.object(digest.MAGPIE_OPENER, "open", return_value=io.BytesIO(json.dumps(replies[0]).encode()))):
                 truncated = digest.read_magpie(TODAY, GENERATED, header_file=secrets)
         self.assertFalse(usage["truncated"])
         self.assertEqual(usage["rows"], [latest, earlier])
@@ -942,7 +1092,7 @@ class DigestCostReadoutTests(unittest.TestCase):
                     metered = ["private-step", "hp-code-2", "codex", "private-session", "gpt-6.2-sol",
                                "/home/private-repo", None, False, 0, 100, 20, 30, 10, 0, 5]
                     responses = [{"snapshot": "4160", "rows": [META]}, {"rows": [source_values]},
-                                 {"snapshot": "4159", "rows": rows}, {"rows": [metered]},
+                                 {"snapshot": "4159", "rows": rows}, {"snapshot": "4159", "rows": [metered]},
                                  {"rows": [["origin-a", "hp-code-2", None, FACT_TS]]}]
                     with (patch("sys.argv", argv), patch.dict("os.environ", {"SEMON_ANTIGRAVITY_PLAN_USD": "199"}),
                           patch.object(digest, "query", side_effect=responses) as query, redirect_stdout(output)):

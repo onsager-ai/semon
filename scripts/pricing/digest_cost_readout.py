@@ -18,8 +18,8 @@ import socket
 import stat
 import subprocess
 import tempfile
-from urllib.parse import urlencode, urlsplit
-from urllib.request import Request, urlopen
+from urllib.parse import unquote, urlencode, urlsplit
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 
 # USD per million tokens, in input, cache read, 5m write, 1h write, output order.
@@ -247,6 +247,18 @@ IDLE_PROBES = ("kiro", "openrouter", "grok")
 HARNESS_PROVIDERS = frozenset((*TRACKED_PROVIDERS, "anthropic", "openai", "claude"))
 
 
+class WarehouseSnapshotChanged(Exception):
+    pass
+
+
+class NoMagpieRedirects(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+MAGPIE_OPENER = build_opener(NoMagpieRedirects())
+
+
 def query(semon, sql, params, *, cache=None):
     command = [semon, "query", "sql", sql, "--timeout-ms", "5000", "--limit", "10000",
                "--params", json.dumps(list(params))]
@@ -263,14 +275,19 @@ def query(semon, sql, params, *, cache=None):
     return data
 
 
-def today_steps(semon, day_key, *, cache=None):
+def today_steps(semon, day_key, *, snapshot=None, cache=None):
     """Page the exclusive step grain under the SQL CLI's result size limits."""
     columns = ("step_uid", "host", "harness_key", "native_session_id", "model_key", "repo_key",
                "workspace_root", "cache_unknown", "context_threshold", "input_tokens", "output_tokens",
                "cache_read_tokens", "cache_write_5m_tokens", "cache_write_1h_tokens", "usd_est")
     after = ""
     while True:
-        rows = query(semon, TODAY_STEPS_SQL, (day_key, after), cache=cache)["rows"]
+        page = query(semon, TODAY_STEPS_SQL, (day_key, after), cache=cache)
+        page_snapshot = page.get("snapshot")
+        if page_snapshot is None or (snapshot is not None and snapshot != page_snapshot):
+            raise WarehouseSnapshotChanged
+        snapshot = page_snapshot
+        rows = page["rows"]
         for values in rows:
             row = dict(zip(columns, values))
             row["date_key"] = day_key
@@ -281,6 +298,17 @@ def today_steps(semon, day_key, *, cache=None):
         if len(rows) < STEP_PAGE_SIZE:
             return
         after = rows[-1][0]
+
+
+def report_rows(semon, params, day_key, *, cache=None):
+    for _ in range(3):
+        aggregate = query(semon, SQL, params, cache=cache)
+        try:
+            steps = list(today_steps(semon, day_key, snapshot=aggregate.get("snapshot"), cache=cache))
+        except WarehouseSnapshotChanged:
+            continue
+        return aggregate, steps, None
+    return aggregate, [], "warehouse snapshot changed during step pagination"
 
 
 def date_key(day):
@@ -442,13 +470,19 @@ def report_label(value):
     return "unknown"
 
 
-def magpie_page(url, header, **params):
+def magpie_endpoint(url):
     endpoint = urlsplit(url)
-    if endpoint.scheme not in ("http", "https") or not endpoint.hostname or endpoint.username is not None:
+    if endpoint.scheme != "https" or not endpoint.hostname or endpoint.username is not None:
         raise ValueError
+    origin = (endpoint.scheme, endpoint.hostname, 443 if endpoint.port is None else endpoint.port)
+    return endpoint, origin
+
+
+def magpie_page(url, header, **params):
+    endpoint, _ = magpie_endpoint(url)
     request = Request(endpoint._replace(query=urlencode({"via": "through", **params})).geturl())
     request.add_unredirected_header(*header)
-    with urlopen(request, timeout=15) as response:
+    with MAGPIE_OPENER.open(request, timeout=15) as response:
         payload = json.loads(response.read(2_000_000))
     if not isinstance(payload, dict) or not isinstance(payload.get("rows"), list):
         raise ValueError
@@ -466,12 +500,20 @@ def magpie_page(url, header, **params):
     return {"rows": rows, "total": payload.get("total")}
 
 
-def read_magpie(today, now, url=MAGPIE_URL, header_file=MAGPIE_HEADER_FILE, *, disabled=False):
+def read_magpie(today, now, url=MAGPIE_URL, header_file=None, *, disabled=False):
     data = {"rows": [], "probes": {}, "truncated": False, "total": None, "cause": None}
     if today != now.date():
         return {**data, "cause": "magpie period=today does not cover historical date"}
     if disabled:
         return {**data, "cause": "Magpie lookup disabled"}
+    try:
+        _, origin = magpie_endpoint(url)
+    except ValueError:
+        return {**data, "cause": "Magpie URL must be a valid HTTPS endpoint without user information"}
+    if header_file is None:
+        if origin != magpie_endpoint(MAGPIE_URL)[1]:
+            return {**data, "cause": "Magpie URL uses a different origin and requires --magpie-header-file"}
+        header_file = MAGPIE_HEADER_FILE
     try:
         name, value = Path(header_file).expanduser().read_text(encoding="utf-8").strip().split(":", 1)
         value = value.strip()
@@ -762,12 +804,14 @@ def host_harness_freshness(machines, cursors, skipped, sources, local_host, gate
         calls = gateway_calls.get((host, harness), [])
         latest = newest(calls)
         newer_calls = [call for call in calls if stamp is None or call > stamp]
-        if cursor.get("phase") == "inventory":
-            status, cause = "coverage_unknown", inventory_cause(cursor)
-        elif stamp is not None and age <= threshold:
+        if stamp is not None and age <= threshold:
             status, cause = "fresh", "recent warehouse ingest"
+            if cursor.get("phase") == "inventory":
+                cause += f"; {inventory_cause(cursor)}"
             if latest and latest > stamp and now - latest <= FLUSH_GRACE:
                 cause += "; latest gateway call within 10m flush grace"
+        elif cursor.get("phase") == "inventory":
+            status, cause = "coverage_unknown", inventory_cause(cursor)
         elif stamp is None and harness not in METERED_HARNESSES:
             status, cause = "coverage_unknown", "no ingested rows for this harness"
         elif host in skipped:
@@ -790,7 +834,7 @@ def host_harness_freshness(machines, cursors, skipped, sources, local_host, gate
     return result
 
 
-def route_freshness(routes, probes, magpie_cause, anti_calls, anti_last, local_host, now, threshold):
+def route_freshness(routes, probes, magpie_cause, anti_calls, anti_last, local_host, today, now, threshold):
     result = []
     for provider in sorted(set(TRACKED_PROVIDERS) | routes.keys()):
         calls = routes.get(provider, [])
@@ -798,10 +842,15 @@ def route_freshness(routes, probes, magpie_cause, anti_calls, anti_last, local_h
         latest, stamp = max(((parse_utc(row["t"]), row["t"]) for row in evidence), default=(None, None))
         age = age_minutes(latest, now)
         access = {billing_access(row) for row in evidence}
+        calls_today = len(calls)
         if magpie_cause:
             status, cause = "coverage_unknown", magpie_cause
         elif not calls and provider in IDLE_PROBES and provider not in probes:
             status, cause = "coverage_unknown", "Magpie last-call probe failed"
+        elif not calls and latest and latest.date() == today:
+            status = "fresh" if age <= threshold else "coverage_unknown"
+            calls_today = None
+            cause = "gateway call landed on target date after daily pagination; count unknown"
         elif not calls:
             status, cause = "quiet", "no gateway calls today"
         elif age <= threshold:
@@ -812,7 +861,7 @@ def route_freshness(routes, probes, magpie_cause, anti_calls, anti_last, local_h
                        if len(access) <= 1 else "mixed",
                        "hosts": sorted({report_label(row.get("callerKeyName")) for row in evidence}),
                        "last_call_utc": stamp if stamp and stamp.endswith("Z") else utc_string(latest),
-                       "age_minutes": age, "calls_today": len(calls),
+                       "age_minutes": age, "calls_today": calls_today,
                        "status": status, "cause": cause})
     anti_age = age_minutes(anti_last, now)
     if anti_age is None:
@@ -829,12 +878,14 @@ def route_freshness(routes, probes, magpie_cause, anti_calls, anti_last, local_h
     return result
 
 
-def day_attribution(steps, anti, anti_last, machines, local_host, manifest, sources, magpie, now, threshold):
+def day_attribution(steps, anti, anti_last, machines, local_host, manifest, sources, magpie,
+                    today, now, threshold, *, step_coverage_cause=None):
     cursors = (manifest or {}).get("origin_cursors", {})
     machines = [(key, report_label(host), *stamps) for key, host, *stamps in machines]
     host_cursors = {host: cursors.get(key, {}) for key, host, *_ in machines}
     skipped = (manifest or {}).get("skipped_machines", [])
     magpie_cause = magpie["cause"]
+    reconciliation_cause = step_coverage_cause or magpie_cause
     by_host = defaultdict(lambda: dict(harness_calls=0, gateway_harness_calls=0,
                                        gateway_non_harness_calls=0, matched_calls=0))
     for _, host, *_ in machines:
@@ -844,7 +895,7 @@ def day_attribution(steps, anti, anti_last, machines, local_host, manifest, sour
     recent_calls = defaultdict(set)
     cross_host_matches = defaultdict(int)
     caller_key_matches = defaultdict(int)
-    gateway_calls = defaultdict(list)
+    gateway_calls = defaultdict(dict)
     for idx, row in enumerate(magpie["rows"]):
         provider = report_label(row.get("provider"))
         host = report_label(row.get("callerKeyName"))
@@ -858,7 +909,7 @@ def day_attribution(steps, anti, anti_last, machines, local_host, manifest, sour
         gateway_routes[provider].append(row)
         stamp = parse_utc(row["t"])
         key = (host, harness)
-        gateway_calls[key].append(stamp)
+        gateway_calls[key][idx] = stamp
         if now - stamp <= FLUSH_GRACE:
             recent_calls[host].add(idx)
         if response_id:
@@ -870,7 +921,7 @@ def day_attribution(steps, anti, anti_last, machines, local_host, manifest, sour
     for step in steps:
         host = report_label(step.get("host"))
         by_host[host]["harness_calls"] += 1
-        response = (step.get("step_uid") or "").rsplit("/", 1)[-1]
+        response = unquote((step.get("step_uid") or "").rsplit("/", 1)[-1])
         key = (step.get("native_session_id"), response)
         idx = native.get(key, alternate.get(key))
         if idx is None:
@@ -883,6 +934,7 @@ def day_attribution(steps, anti, anti_last, machines, local_host, manifest, sour
             caller = report_label(call.get("callerKeyName"))
             recent_calls[caller].discard(idx)
             if caller != host:
+                gateway_calls[(caller, gateway_harness(call))].pop(idx, None)
                 cross_host_matches[host] += 1
                 caller_key_matches[caller] += 1
         billed[(route, access)].append((host, step))
@@ -900,8 +952,8 @@ def day_attribution(steps, anti, anti_last, machines, local_host, manifest, sour
     for host, counts in by_host.items():
         gap = counts["gateway_harness_calls"] - counts["harness_calls"]
         cursor = host_cursors.get(host, {})
-        if magpie_cause:
-            status, cause = "coverage_unknown", magpie_cause
+        if reconciliation_cause:
+            status, cause = "coverage_unknown", reconciliation_cause
         elif cursor.get("phase") == "inventory":
             status, cause = "backfill_in_progress", inventory_cause(cursor)
         elif host in skipped or host not in host_cursors:
@@ -913,19 +965,20 @@ def day_attribution(steps, anti, anti_last, machines, local_host, manifest, sour
         else:
             direction = "more" if gap > 0 else "fewer"
             status, cause = "gap", f"gateway counted {abs(gap)} {direction} harness calls than the warehouse"
-            if cross_host_matches[host]:
-                cause += f". {cross_host_matches[host]} matched requests used a different caller key"
+        if cross_host_matches[host]:
+            cause += f". {cross_host_matches[host]} matched requests used a different caller key"
         if caller_key_matches[host]:
             cause += f". {caller_key_matches[host]} gateway calls matched another host's warehouse sessions"
         counts.update(gap_calls=gap, unmatched_harness_calls=counts["harness_calls"] - counts["matched_calls"],
                       status=status, cause=cause)
 
-    harnesses = host_harness_freshness(machines, host_cursors, skipped, sources, local_host, gateway_calls,
-                                       magpie_cause, now, threshold)
+    harnesses = host_harness_freshness(machines, host_cursors, skipped, sources, local_host,
+                                       {key: calls.values() for key, calls in gateway_calls.items()},
+                                       reconciliation_cause, now, threshold)
     routes = route_freshness(gateway_routes, magpie["probes"], magpie_cause,
-                             sum(row.get("calls", 1) for row in anti), anti_last, local_host, now, threshold)
-    reconciliation = {"truncated": magpie["truncated"], "status": "coverage_unknown" if magpie_cause
-                      else "available", "cause": magpie_cause, "by_host": dict(sorted(by_host.items()))}
+                             sum(row.get("calls", 1) for row in anti), anti_last, local_host, today, now, threshold)
+    reconciliation = {"truncated": magpie["truncated"], "status": "coverage_unknown" if reconciliation_cause
+                      else "available", "cause": reconciliation_cause, "by_host": dict(sorted(by_host.items()))}
     return by_route, reconciliation, harnesses, routes
 
 
@@ -1279,7 +1332,7 @@ def cost_readout(groups, meta_row, today, *, snapshot, generated=None,
                  monthly_plan_usd=DEFAULT_PLAN_USD, ag_log_glob=None, agy_usage_data=None,
                  source_freshness_row=None, analytics_manifest=None,
                  stale_threshold_minutes=DEFAULT_STALE_THRESHOLD_MINUTES, machines=(),
-                 magpie=None, local_host=None):
+                 magpie=None, local_host=None, step_coverage_cause=None):
     generated = generated or datetime.now(timezone.utc)
     start = today - timedelta(days=7)
     end = today - timedelta(days=1)
@@ -1364,12 +1417,17 @@ def cost_readout(groups, meta_row, today, *, snapshot, generated=None,
     prior_coverage = pricing_coverage(all_week)
     freshness = source_freshness(source_freshness_row, analytics_manifest, generated,
                                  stale_threshold_minutes)
+    if step_coverage_cause:
+        today_label = freshness["today_coverage_label"]
+        freshness["today_coverage_label"] = (
+            f"{today_label}; {step_coverage_cause}" if today_label else f"partial: {step_coverage_cause}"
+        )
     if magpie is None:
         magpie = {"rows": [], "probes": {}, "truncated": False, "cause": "Magpie lookup unavailable"}
     by_route, reconciliation, harnesses, routes = day_attribution(
         today_steps, today_anti, parse_utc(anti_report_ts), machines,
         report_label(local_host or socket.gethostname()), analytics_manifest, freshness["sources"],
-        magpie, generated, stale_threshold_minutes)
+        magpie, today, generated, stale_threshold_minutes, step_coverage_cause=step_coverage_cause)
     coverage_label = freshness["window_coverage_label"]
     eod = project_eod(fraction_ts, fraction, today_steps, all_today, week_steps, all_week)
     if coverage_label and (fraction is not None or freshness["today_coverage_label"]):
@@ -1430,7 +1488,8 @@ def render_markdown(report):
     print("\n### Routes\n")
     for row in freshness["routes"]:
         stamp = row["last_call_utc"] or "no timestamp"
-        print(f"- {row['route']} ({row['access']}) · {row['calls_today']:,} calls · "
+        count = "call count unknown" if row["calls_today"] is None else f"{row['calls_today']:,} calls"
+        print(f"- {row['route']} ({row['access']}) · {count} · "
               f"{stamp} · {row['status']} · {row['cause']}")
     print("\n### Reconciliation\n")
     reconciliation = report["reconciliation"]
@@ -1546,8 +1605,8 @@ def main():
                         help="optional Semon analytics manifest used to explain warehouse staleness")
     parser.add_argument("--no-analytics-manifest", action="store_true",
                         help="skip optional analytics manifest metadata")
-    parser.add_argument("--magpie-url", default=MAGPIE_URL, help="Magpie read-only usage endpoint")
-    parser.add_argument("--magpie-header-file", type=Path, default=MAGPIE_HEADER_FILE,
+    parser.add_argument("--magpie-url", default=MAGPIE_URL, help="Magpie read-only HTTPS usage endpoint")
+    parser.add_argument("--magpie-header-file", type=Path,
                         help="file containing one Magpie authentication header")
     parser.add_argument("--no-magpie", action="store_true", help="skip Magpie network access")
     parser.add_argument("--stale-threshold-minutes", type=positive_float,
@@ -1591,8 +1650,7 @@ def main():
             utc_string(totals_start), utc_string(window_end), utc_string(anchor), date_key(month_start),
             utc_string(anchor - timedelta(hours=5)), utc_string(seven_days_ago),
         )
-        response = query(args.semon, SQL, params, cache=args.cache)
-        steps = list(today_steps(args.semon, date_key(today), cache=args.cache))
+        response, steps, step_coverage_cause = report_rows(args.semon, params, date_key(today), cache=args.cache)
         machines = query(args.semon, MACHINE_FRESHNESS_SQL, (), cache=args.cache)["rows"]
         usage = agy_usage(args.agy_usage_cache, args.agy_usage_ttl_seconds,
                           poll=not args.no_agy_poll, agy_bin=args.agy_bin,
@@ -1602,7 +1660,7 @@ def main():
                               ag_log_glob=args.ag_log_glob, agy_usage_data=usage,
                               source_freshness_row=source_freshness_row, analytics_manifest=manifest,
                               stale_threshold_minutes=args.stale_threshold_minutes,
-                              machines=machines, magpie=magpie)
+                              machines=machines, magpie=magpie, step_coverage_cause=step_coverage_cause)
     except (OSError, ValueError, subprocess.TimeoutExpired):
         parser.exit(1, "Semon cost digest unavailable: local analytics read failed\n")
     if args.format == "json":
