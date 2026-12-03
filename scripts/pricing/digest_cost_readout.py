@@ -1281,6 +1281,7 @@ def day_attribution(steps, anti, anti_last, machines, local_host, manifest, sour
     by_route.sort(key=lambda row: (-(row["usd_est"] or 0), row["route"], row["access"]))
 
     by_host = {}
+    unknown_warehouse_counts = dict(harness_calls=None, matched_calls=None, cross_host_matches=0)
     host_labels = host_machine_keys.keys() | gateway_counts.keys()
     reserved_labels = host_labels | skipped_without_machine | skipped_machine_keys | {
         host_label(row.get("callerKeyName")) for row in magpie["probes"].values() if row is not None
@@ -1304,11 +1305,13 @@ def day_attribution(steps, anti, anti_last, machines, local_host, manifest, sour
             by_host[host] = {**warehouse_counts[key], **gateway_counts[host], "host": host, "machine_key": key}
         elif host in gateway_counts or (host,) in warehouse_counts:
             # A caller key with an ambiguous display label cannot be assigned to an origin.
-            by_host[host] = {**warehouse_counts[(host,)], **gateway_counts[host], "host": host}
+            by_host[host] = {
+                **warehouse_counts.get((host,), unknown_warehouse_counts), **gateway_counts[host], "host": host,
+            }
 
     for host in skipped_without_machine:
         by_host.setdefault(host, {
-            **warehouse_counts[(host,)], **gateway_counts[host], "host": host,
+            **warehouse_counts.get((host,), unknown_warehouse_counts), **gateway_counts[host], "host": host,
         })
 
     for label, counts in by_host.items():
@@ -1326,8 +1329,8 @@ def day_attribution(steps, anti, anti_last, machines, local_host, manifest, sour
         warehouse_calls = counts["harness_calls"]
         ambiguous_label = len(host_machine_keys[host]) > 1 or host in skipped_label_conflicts
         gap = (gateway_harness_calls - warehouse_calls
-               if not (ambiguous_label or match_cause) and gateway_harness_calls is not None
-               and warehouse_calls is not None else None)
+               if machine_key is not None and not (ambiguous_label or match_cause)
+               and gateway_harness_calls is not None and warehouse_calls is not None else None)
         cursor = host_cursors.get(machine_key, {})
         overdue = len(overdue_calls[host])
         if is_skipped:

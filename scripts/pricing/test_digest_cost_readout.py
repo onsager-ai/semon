@@ -619,7 +619,7 @@ class MagpieDigestTests(unittest.TestCase):
         self.assertEqual(counts["hp-code-1"]["status"], "ok")
         self.assertEqual(counts["t3-sg"]["status"], "backfill_in_progress")
         self.assertEqual(counts["gateway-only"]["gateway_non_harness_calls"], 1)
-        self.assertEqual(counts["gateway-only"]["gap_calls"], 0)
+        self.assertIsNone(counts["gateway-only"]["gap_calls"])
 
     def test_a_shared_caller_key_keeps_the_match_on_its_warehouse_host(self):
         report = readout([step(host="hp-code-1", native_session_id="remote", step_uid="prefix/resp_1")],
@@ -666,7 +666,7 @@ class MagpieDigestTests(unittest.TestCase):
         self.assertIn("multiple machine origins", harnesses[("origin-incremental", "codex")]["cause"])
         by_host = report["reconciliation"]["by_host"]
         self.assertEqual(by_host["shared-label"]["gateway_harness_calls"], 3)
-        self.assertEqual(by_host["shared-label"]["harness_calls"], 0)
+        self.assertIsNone(by_host["shared-label"]["harness_calls"])
         for key, calls, matched in (("origin-inventory", 5, 2), ("origin-incremental", 2, 1)):
             origin = by_host[f"shared-label ({key})"]
             self.assertEqual(origin["machine_key"], key)
@@ -733,7 +733,7 @@ class MagpieDigestTests(unittest.TestCase):
                     self.assertEqual(by_origin[refused]["cause"], cause)
                     self.assertEqual([row["cause"] for row in freshness["harnesses"]
                                       if row.get("machine_key") == refused], [cause] * 3)
-                    self.assertEqual(by_origin[None]["harness_calls"], 0)
+                    self.assertIsNone(by_origin[None]["harness_calls"])
 
     def test_renamed_refused_origin_has_one_machine_with_unknown_coverage(self):
         origin = "origin-" + "a" * 64
@@ -766,8 +766,15 @@ class MagpieDigestTests(unittest.TestCase):
         new_host = by_host["new-label"]
         self.assertIsNone(new_host.get("machine_key"))
         self.assertEqual(new_host["gateway_harness_calls"], 1)
+        for key in ("gap_calls", "harness_calls", "matched_calls", "unmatched_harness_calls"):
+            self.assertIsNone(new_host[key])
         self.assertEqual(new_host["status"], "coverage_unknown")
         self.assertEqual(new_host["cause"], "warehouse coverage is unavailable for this host")
+        output = io.StringIO()
+        with redirect_stdout(output):
+            digest.render_markdown(report)
+        self.assertRegex(output.getvalue(),
+                         r"- new-label · unknown warehouse / 1 gateway harness calls · [^\n]*gap unknown ·")
         old_host = by_host["old-label"]
         self.assertEqual(old_host["machine_key"], origin)
         self.assertEqual(old_host["gateway_harness_calls"], 0)

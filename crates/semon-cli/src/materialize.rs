@@ -302,12 +302,12 @@ fn targets_for_pass<'a>(
     // claimant could be a clone, so refuse both until the operator excludes one.
     for (source, identity) in &mirrors {
         if let Some((other, ..)) = candidates.iter().find(|(other, other_identity, _)| {
-            other.id != source.id && identity.shares_namespace(other_identity)
+            other.id != source.id && identity.matches(other_identity)
         }) {
             skip_received(
                 source,
                 &format!(
-                    "enrollment {} claims the same analytics namespace",
+                    "enrollment {} claims the same stable machine identity; retry with --exclude-machine <ID> for one copy",
                     other.id
                 ),
                 &mut skipped,
@@ -336,12 +336,12 @@ fn targets_for_pass<'a>(
             continue;
         }
         if let Some((other, _)) = mirrors.iter().find(|(other, other_identity)| {
-            other.id != source.id && identity.shares_namespace(other_identity)
+            other.id != source.id && identity.matches(other_identity)
         }) {
             skip_received(
                 source,
                 &format!(
-                    "enrollment {} claims the same analytics namespace",
+                    "enrollment {} claims the same stable machine identity; retry with --exclude-machine <ID> for one copy",
                     other.id
                 ),
                 &mut skipped,

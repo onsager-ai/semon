@@ -1034,6 +1034,49 @@ fn unpublished_sender_and_local_mirror_with_the_same_namespace_are_refused() {
 }
 
 #[test]
+fn unpublished_sender_and_local_mirror_with_the_same_host_id_are_refused() {
+    let home = receiver_fixture();
+    fs::remove_file(home.root.join("machine-id")).unwrap();
+    let state = home.root.join("state");
+    let store = state.join("analytics-store");
+    assert_success(materialize(&home));
+    let local_namespace = semon_sessions::read_analytics_namespace(&state)
+        .unwrap()
+        .unwrap();
+    let host_id = format!("host-id:{}", "a".repeat(64));
+    let remote_namespace = format!("origin-{}", "a".repeat(64));
+    assert_ne!(local_namespace, remote_namespace);
+    for (id, namespace) in [
+        (LOCAL_MIRROR, &local_namespace),
+        (OWNER_MACHINE, &remote_namespace),
+    ] {
+        edit_facts(&home, id, |facts| {
+            facts["analytics_namespace"] = serde_json::json!(namespace);
+            facts["host_id"] = serde_json::json!(host_id);
+        });
+    }
+
+    assert_success(materialize_with(&home, &["--machines", "received"]));
+    let status = received_status(&store);
+    assert_eq!(status["skipped_count"], 2);
+    assert_eq!(
+        status["skipped_entries"],
+        serde_json::json!([
+            {"label": "Renamed local mirror", "origins": []},
+            {"label": "Named remote", "origins": []}
+        ])
+    );
+    let manifest = semon_asi::read_manifest(&store).unwrap().unwrap();
+    assert_eq!(manifest.origin_identities[&local_namespace].host_id, None);
+    assert!(
+        manifest
+            .origin_identities
+            .values()
+            .all(|identity| identity.host_id.as_deref() != Some(host_id.as_str()))
+    );
+}
+
+#[test]
 fn local_namespace_matches_even_an_existing_manifest_without_origin_identities() {
     let home = receiver_fixture();
     let store = home.root.join("state/analytics-store");
