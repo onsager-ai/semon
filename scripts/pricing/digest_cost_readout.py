@@ -585,7 +585,9 @@ def magpie_page(url, header, *, conn=None, **params):
     owned = conn is None
     if owned:
         conn = magpie_connection(endpoint, origin)
-    elif (getattr(conn, "host", None), getattr(conn, "port", None)) != origin[1:]:
+    elif not isinstance(conn, http.client.HTTPSConnection):
+        raise ValueError("Magpie requires an HTTPS connection")
+    elif (conn.host, conn.port) != origin[1:]:
         raise ValueError("Magpie connection does not match endpoint origin")
     reused_socket = conn.sock is not None
     try:
@@ -599,21 +601,41 @@ def magpie_page(url, header, *, conn=None, **params):
             conn.request("GET", path, headers=headers)
             response = conn.getresponse()
 
-        with response:
-            if response.status != 200:
-                raise ValueError
-            raw = response.read(MAGPIE_MAX_BODY_BYTES + 1)
-            if len(raw) > MAGPIE_MAX_BODY_BYTES:
-                raise ValueError
-            content_length = response.getheader("Content-Length")
-            if content_length is not None and not response.chunked:
-                declared_length = content_length.strip()
-                if not re.fullmatch(r"[0-9]+", declared_length) or len(raw) != int(declared_length):
+        try:
+            with response:
+                if response.status != 200:
                     raise ValueError
-            if response.length not in (None, 0) or not response.isclosed():
+                raw = response.read(MAGPIE_MAX_BODY_BYTES + 1)
+                if len(raw) > MAGPIE_MAX_BODY_BYTES:
+                    raise ValueError
+                content_length = response.getheader("Content-Length")
+                if content_length is not None and not response.chunked:
+                    declared_length = content_length.strip()
+                    if not re.fullmatch(r"[0-9]+", declared_length) or len(raw) != int(declared_length):
+                        raise ValueError
+                if response.length not in (None, 0) or not response.isclosed():
+                    raise ValueError
+                encoding = (response.getheader("Content-Encoding") or "").strip().lower()
+        except (OSError, http.client.HTTPException) as exc:
+            raise ValueError("Could not read Magpie response body") from exc
+
+        if encoding == "gzip":
+            decompressor = zlib.decompressobj(16 + zlib.MAX_WBITS)
+            body = decompressor.decompress(raw, MAGPIE_MAX_BODY_BYTES + 1)
+            # EOF confirms the trailer was checked within the output limit.
+            if (len(body) > MAGPIE_MAX_BODY_BYTES or decompressor.unconsumed_tail
+                    or not decompressor.eof or decompressor.unused_data):
                 raise ValueError
-            encoding = (response.getheader("Content-Encoding") or "").strip().lower()
-    except (ValueError, http.client.IncompleteRead):
+        elif encoding in ("", "identity"):
+            body = raw
+        else:
+            raise ValueError
+        payload = json.loads(body)
+    except (http.client.IncompleteRead, zlib.error) as exc:
+        if not owned:
+            conn.close()
+        raise ValueError from exc
+    except ValueError:
         if not owned:
             conn.close()
         raise
@@ -621,21 +643,6 @@ def magpie_page(url, header, *, conn=None, **params):
         if owned:
             conn.close()
 
-    if encoding == "gzip":
-        decompressor = zlib.decompressobj(16 + zlib.MAX_WBITS)
-        try:
-            body = decompressor.decompress(raw, MAGPIE_MAX_BODY_BYTES + 1)
-        except zlib.error as exc:
-            raise ValueError from exc
-        # EOF confirms the trailer was checked within the output limit.
-        if (len(body) > MAGPIE_MAX_BODY_BYTES or decompressor.unconsumed_tail
-                or not decompressor.eof or decompressor.unused_data):
-            raise ValueError
-    elif encoding in ("", "identity"):
-        body = raw
-    else:
-        raise ValueError
-    payload = json.loads(body)
     if not isinstance(payload, dict) or not isinstance(payload.get("rows"), list):
         raise ValueError
     fields = ("t", "provider", "access", "callerKeyName", "agent", "native_session", "session", "response_id")

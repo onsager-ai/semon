@@ -1036,6 +1036,13 @@ class MagpieDigestTests(unittest.TestCase):
                     digest.magpie_page(digest.MAGPIE_URL, ("X-Test", "fake"), conn=conn)
                 conn.request.assert_not_called()
 
+    def test_magpie_rejects_plain_http_connection_before_sending_credentials(self):
+        conn = http.client.HTTPConnection("onsager-magpie.fly.dev", 443)
+        with patch.object(conn, "request") as request:
+            with self.assertRaisesRegex(ValueError, "Magpie requires an HTTPS connection"):
+                digest.magpie_page(digest.MAGPIE_URL, ("X-Test", "fake"), conn=conn)
+            request.assert_not_called()
+
     def test_magpie_never_follows_a_redirect_with_credentials(self):
         for target in ("https://other.example/usage", "http://onsager-magpie.fly.dev/usage"):
             with (self.subTest(target=target),
@@ -1084,6 +1091,16 @@ class MagpieDigestTests(unittest.TestCase):
             usage = digest.read_magpie(TODAY, GENERATED)
         self.assertEqual(usage["cause"], "Magpie daily usage request failed")
 
+    def test_magpie_closes_connection_when_body_read_is_incomplete(self):
+        response = magpie_response(b"")
+        error = http.client.IncompleteRead(b"partial")
+        with patch.object(response, "read", side_effect=error), mock_magpie(response) as connect:
+            conn = connect.return_value
+            with self.assertRaises(ValueError) as exc:
+                digest.magpie_page(digest.MAGPIE_URL, ("X-Test", "fake"), conn=conn)
+            self.assertIs(exc.exception.__cause__, error)
+            conn.close.assert_called_once_with()
+
     def test_magpie_rejects_invalid_or_oversized_bodies(self):
         body = b'{"rows":[],"total":0}'
         limit = digest.MAGPIE_MAX_BODY_BYTES
@@ -1098,13 +1115,12 @@ class MagpieDigestTests(unittest.TestCase):
             ("trailing gzip data", "gzip", gzip.compress(body) + b"extra"),
             ("unsupported encoding", "br", body),
         ):
-            with (self.subTest(name=name), patch.object(Path, "read_text", return_value="X-Test: fake"),
+            with (self.subTest(name=name),
                   mock_magpie(magpie_response(payload, headers=[("Content-Encoding", encoding)])) as connect):
-                usage = digest.read_magpie(TODAY, GENERATED)
-                self.assertEqual(usage["cause"], "Magpie daily usage request failed")
-                self.assertEqual(usage["rows"], [])
-                connect.return_value.request.assert_called_once()
-                connect.return_value.close.assert_called()
+                conn = connect.return_value
+                with self.assertRaises(ValueError):
+                    digest.magpie_page(digest.MAGPIE_URL, ("X-Test", "fake"), conn=conn)
+                conn.close.assert_called_once_with()
         for encoding, payload in (("identity", at_limit), ("gzip", gzip.compress(at_limit))):
             with (self.subTest(encoding=encoding),
                   mock_magpie(magpie_response(payload, headers=[("Content-Encoding", encoding)]))):
