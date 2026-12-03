@@ -906,11 +906,11 @@ impl WarehouseAnalyticsInput {
             return self
                 .connection
                 .query_row(
-                    &format!(
-                        "SELECT d.native_id FROM dim_session d
-                         WHERE d.harness='codex' AND d.native_id=?2 AND d.native_id<>?3
-                           AND d.source=({CANONICAL_OWNER})"
-                    ),
+                    "SELECT d.native_id FROM dim_session d
+                     JOIN warehouse_current c USING(source)
+                     JOIN warehouse_source s ON s.source=d.source AND s.origin=?1
+                     WHERE d.harness='codex' AND d.native_id=?2 AND d.native_id<>?3
+                     LIMIT 1",
                     params![
                         self.storage_namespace.binding(),
                         owner.parent_id,

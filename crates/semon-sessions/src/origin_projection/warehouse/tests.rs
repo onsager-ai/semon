@@ -149,13 +149,12 @@ fn codex_move_paths(fixture: &Fixture) -> (PathBuf, PathBuf) {
     (live, archive.join(filename))
 }
 
-fn legacy_codex_move(fixture: &Fixture) -> (PathBuf, i64, i64) {
-    let (live, archive) = codex_move_paths(fixture);
+fn index_codex_move_duplicates(fixture: &Fixture, live: &Path, archive: &Path) -> (i64, i64) {
     // Index the archive first to reproduce the lower source ID observed after
     // rebuild. Two present paths must be admitted as separate sources.
-    fs::rename(&live, &archive).unwrap();
+    fs::rename(live, archive).unwrap();
     fixture.admit();
-    fs::hard_link(&archive, &live).unwrap();
+    fs::hard_link(archive, live).unwrap();
     fixture.admit();
     let (archive_source, live_source) = fixture
         .open()
@@ -164,7 +163,10 @@ fn legacy_codex_move(fixture: &Fixture) -> (PathBuf, i64, i64) {
             "SELECT archived.source,live.source
              FROM warehouse_current archived CROSS JOIN warehouse_current live
              JOIN files a ON a.path=archived.path JOIN files l ON l.path=live.path
-             WHERE archived.path=?1 AND live.path=?2 AND a.dev=l.dev AND a.ino=l.ino",
+             JOIN dim_session ad ON ad.source=archived.source
+             JOIN dim_session ld ON ld.source=live.source
+             WHERE archived.path=?1 AND live.path=?2 AND a.dev=l.dev AND a.ino=l.ino
+               AND ad.last_ts IS ld.last_ts",
             params![archive.to_str(), live.to_str()],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
@@ -173,6 +175,12 @@ fn legacy_codex_move(fixture: &Fixture) -> (PathBuf, i64, i64) {
     let tied = fixture.open().inventory(None, i64::MAX, 2).unwrap();
     assert_eq!(tied.len(), 1);
     assert_eq!(tied[0].source, live_source);
+    (archive_source, live_source)
+}
+
+fn legacy_codex_move(fixture: &Fixture) -> (PathBuf, i64, i64) {
+    let (live, archive) = codex_move_paths(fixture);
+    let (archive_source, live_source) = index_codex_move_duplicates(fixture, &live, &archive);
     fs::remove_file(live).unwrap();
     let mut file = OpenOptions::new().append(true).open(&archive).unwrap();
     writeln!(
@@ -343,6 +351,78 @@ fn delta_maps_both_moved_codex_sources_and_a_loser_only_change_to_one_owner() {
     );
     assert_eq!(store.live_map().len(), 1);
     assert!(store.live_map().contains_key(MOVED_CODEX_UID));
+}
+
+#[test]
+fn inventory_and_delta_project_one_codex_session_when_the_higher_source_path_vanishes() {
+    let fixture = Fixture::new("warehouse-moved-codex-tied");
+    fixture.admit();
+    let initial = fixture.open().read_admitted(None, BUDGET).unwrap();
+    assert!(initial.complete);
+
+    let (live, archive) = codex_move_paths(&fixture);
+    index_codex_move_duplicates(&fixture, &live, &archive);
+    fs::remove_file(&live).unwrap();
+
+    // Keep both indexed rows. The tie selects the higher source, whose path
+    // has vanished, and projection uses its committed ledger and facts.
+    let mut input = fixture.open();
+    for checkpoint in [None, Some(initial.checkpoint.as_str())] {
+        let batch = input.read_admitted(checkpoint, BUDGET).unwrap();
+        assert!(batch.complete);
+        assert!(matches!(
+            batch.changes.as_slice(),
+            [SessionChange::SourceRestored { .. }, SessionChange::Admitted(session)]
+                if session.session_uid == MOVED_CODEX_UID
+                    && session.source_witness.sources[0].local_path == live.to_str().unwrap()
+        ));
+        assert_eq!(
+            batch.reconciliation == Reconciliation::Incremental,
+            checkpoint.is_some()
+        );
+    }
+}
+
+#[test]
+fn inventory_resumes_from_a_7a50e7e2_checkpoint() {
+    let fixture = Fixture::new("warehouse-literal-inventory-checkpoint");
+    fixture.seed("older");
+    fixture.admit();
+    fixture.seed("newer");
+    fixture.admit();
+
+    let input = fixture.open();
+    let versions = input.versions();
+    // Keep the JSON field names and cursor spelling from 7a50e7e2 independent
+    // of the current encoder. The values bind it to this fixture's Index.
+    let checkpoint = format!(
+        r#"{{"namespace":"fixture","incarnation":"{incarnation}","cache_receipts":"{receipts}",
+             "warehouse_versions":{{"schema":{schema},"targets":{{"transform":{transform},"rules":{rules},"price":{price}}},"historical_prices":null}},
+             "cursor":{{"phase":"inventory","snapshot":{snapshot},"through":"warehouse-source-desc/{ceiling:020}/~",
+                        "after":"warehouse-source-desc/{ceiling:020}/{position:020}"}}}}"#,
+        incarnation = input.incarnation,
+        receipts = input.cache_unknown.fingerprint(),
+        schema = versions.schema,
+        transform = versions.targets.transform,
+        rules = versions.targets.rules,
+        price = serde_json::to_string(&versions.targets.price).unwrap(),
+        snapshot = input.revision,
+        ceiling = input.through,
+        position = i64::MAX - input.through,
+    );
+    drop(input);
+
+    let mut resumed =
+        WarehouseAnalyticsInput::open_resume(&fixture.options, NAMESPACE, None, Some(&checkpoint))
+            .unwrap()
+            .unwrap();
+    let batch = resumed.read_admitted(Some(&checkpoint), BUDGET).unwrap();
+    assert!(batch.complete);
+    assert!(matches!(
+        batch.changes.as_slice(),
+        [SessionChange::SourceRestored { .. }, SessionChange::Admitted(session)]
+            if session.session.native_session_id == "older"
+    ));
 }
 
 #[test]
@@ -585,6 +665,64 @@ fn incremental_parent_admission_revisits_an_unchanged_codex_child() {
             ("child".into(), Some("fixture/codex/parent".into())),
             ("parent".into(), None),
         ])
+    );
+}
+
+#[test]
+fn codex_parent_resolves_with_duplicate_current_sources_and_after_lineage_merge() {
+    let fixture = Fixture::new("codex-parent-duplicates-and-lineage");
+    let (live, archive) = codex_move_paths(&fixture);
+    let (archive_source, live_source) = index_codex_move_duplicates(&fixture, &live, &archive);
+    fixture.seed_codex("child", Some(MOVED_CODEX_ID), 0);
+    fixture.seed_codex("lineage-owner", None, 0);
+    fixture.admit();
+
+    let input = fixture.open();
+    let owners = input.inventory(None, input.through, 4).unwrap();
+    let child = owners
+        .iter()
+        .find(|owner| owner.native_id == "child")
+        .unwrap();
+    let lineage_owner = owners
+        .iter()
+        .find(|owner| owner.native_id == "lineage-owner")
+        .unwrap()
+        .source;
+    assert_eq!(
+        input.native_parent(child).unwrap().as_deref(),
+        Some(MOVED_CODEX_ID)
+    );
+    drop(input);
+
+    // Codex admission creates singleton groups. Set up the merged warehouse
+    // state directly and keep both native parent paths current.
+    let mut connection =
+        Connection::open(crate::analytics_index_path(&fixture.options.cache)).unwrap();
+    let tx = connection.transaction().unwrap();
+    assert_eq!(
+        tx.execute(
+            "UPDATE lineage_member SET component=?1 WHERE source IN (?2,?3)",
+            params![lineage_owner, archive_source, live_source],
+        )
+        .unwrap(),
+        2
+    );
+    tx.execute(
+        "DELETE FROM lineage_group WHERE id IN (?1,?2)",
+        params![archive_source, live_source],
+    )
+    .unwrap();
+    tx.execute(
+        "UPDATE lineage_group SET weight=3,minimum=?2 WHERE id=?1",
+        params![lineage_owner, archive_source],
+    )
+    .unwrap();
+    tx.commit().unwrap();
+
+    let input = fixture.open();
+    assert_eq!(
+        input.native_parent(child).unwrap().as_deref(),
+        Some(MOVED_CODEX_ID)
     );
 }
 
