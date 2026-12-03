@@ -67,21 +67,30 @@ THREAD_LOOKUPS = r"""thread_lookup AS (
  FROM dim_t3_thread th
 ), step_thread_lookup AS (
  SELECT r.machine_key, r.native_session_id,
-        coalesce(nullif(th.repo_key, 'unknown'), nullif(root.repo_key, 'unknown'), 'unknown') AS repo_key,
+        CASE
+          WHEN th.repo_key IS NOT NULL AND th.repo_key <> 'unknown' THEN th.repo_key
+          WHEN root.repo_key IS NOT NULL AND root.repo_key <> 'unknown' THEN root.repo_key
+          ELSE 'unknown'
+        END AS repo_key,
         coalesce(root.workspace_root, th.workspace_root) AS workspace_root
  FROM fact_t3_run r JOIN thread_lookup th ON th.machine_key = r.machine_key AND th.thread_id = r.thread_id
  LEFT JOIN thread_lookup root ON root.machine_key = th.machine_key AND root.thread_id = th.root_thread_id
  WHERE r.native_session_id IS NOT NULL
- QUALIFY row_number() OVER (PARTITION BY r.native_session_id
+ QUALIFY row_number() OVER (PARTITION BY r.machine_key, r.native_session_id
                             ORDER BY r.completed_at DESC NULLS LAST,
                             r.requested_at DESC, r.run_id) = 1
 ), anti_thread_lookup AS (
  SELECT a.session_uid, a.run_id,
-        coalesce(nullif(th.repo_key, 'unknown'), nullif(root.repo_key, 'unknown'), 'unknown') AS repo_key,
+        CASE
+          WHEN th.repo_key IS NOT NULL AND th.repo_key <> 'unknown' THEN th.repo_key
+          WHEN root.repo_key IS NOT NULL AND root.repo_key <> 'unknown' THEN root.repo_key
+          ELSE 'unknown'
+        END AS repo_key,
         coalesce(root.workspace_root, th.workspace_root) AS workspace_root
- FROM fact_antigravity_run a JOIN thread_lookup th ON th.thread_id = a.thread_id
+ FROM fact_antigravity_run a JOIN dim_session ds ON ds.session_uid = a.session_uid
+ JOIN thread_lookup th ON th.machine_key = ds.machine_key AND th.thread_id = a.thread_id
  LEFT JOIN thread_lookup root ON root.machine_key = th.machine_key AND root.thread_id = th.root_thread_id
- QUALIFY row_number() OVER (PARTITION BY a.session_uid, a.run_id
+ QUALIFY row_number() OVER (PARTITION BY ds.machine_key, a.session_uid, a.run_id
                             ORDER BY a.started_at DESC NULLS LAST, a.thread_id) = 1
 )
 """
@@ -101,7 +110,8 @@ WITH {THREAD_LOOKUPS}, period_steps AS (
         f.input_tokens, f.output_tokens, f.cache_read_tokens,
         f.cache_write_5m_tokens, f.cache_write_1h_tokens, f.usd_est
  FROM fact_step f JOIN dim_session s USING (session_uid)
- LEFT JOIN step_thread_lookup thread ON thread.native_session_id = s.native_session_id
+ LEFT JOIN step_thread_lookup thread ON thread.machine_key = s.machine_key
+                                      AND thread.native_session_id = s.native_session_id
  WHERE f.usage_owner = 'exclusive' AND s.harness_key IN ('claude', 'codex')
    AND f.date_key BETWEEN CAST(? AS INTEGER) AND CAST(? AS INTEGER)
 ), step_groups AS (
@@ -947,6 +957,12 @@ def cost_readout(groups, meta_row, today, *, snapshot, generated=None,
     fraction_ts = today_fact_ts if today_steps else anti_report_ts if today_anti else None
     fraction = elapsed_fraction(fraction_ts, today) if fraction_ts else None
     prior_coverage = pricing_coverage(all_week)
+    freshness = source_freshness(source_freshness_row, analytics_manifest, generated,
+                                 stale_threshold_minutes)
+    coverage_label = freshness["window_coverage_label"]
+    eod = project_eod(fraction_ts, fraction, today_steps, all_today, week_steps, all_week)
+    if coverage_label and fraction is not None:
+        eod["note"] += f" ({coverage_label})"
     return {
         "schema": "semon-digest-cost/v1", "generated_at_utc": utc_string(generated),
         "date_utc": today.isoformat(), "prev_7d_start_utc": start.isoformat(), "prev_7d_end_utc": end.isoformat(),
@@ -954,8 +970,7 @@ def cost_readout(groups, meta_row, today, *, snapshot, generated=None,
                       "fact_step_lag_minutes": lag, "antigravity_max_ts_utc": anti_ts,
                       "dim_repo_known_pct": repo_known_pct,
                       "target_date_fact_step_max_ts_utc": today_fact_ts,
-                      **source_freshness(source_freshness_row, analytics_manifest, generated,
-                                        stale_threshold_minutes)},
+                      **freshness},
         "by_lane": by_lane, "by_harness_model": by_model,
         "pricing_coverage": {**pricing_coverage(all_today),
                              "fact_step_priced_pct": pricing_coverage(today_steps)["priced_pct"],
@@ -965,7 +980,7 @@ def cost_readout(groups, meta_row, today, *, snapshot, generated=None,
         "top_drivers_today": top[:3],
         "antigravity_views": antigravity_views(today, fraction, monthly_plan_usd, anti_totals["mtd_tokens"],
                                              today_anti, week_anti, cost_fields(today_steps), cost_fields(all_today)),
-        "eod_projection": project_eod(fraction_ts, fraction, today_steps, all_today, week_steps, all_week),
+        "eod_projection": eod,
         "antigravity_quota": {**quota_events(today, generated, ag_log_glob),
                               **quota_usage_fields(agy_usage_data or {
                                   "fetched_at_utc": None, "groups": [], "source": "unavailable",
@@ -1020,7 +1035,7 @@ def render_markdown(report):
         else:
             low, high = bounds
             periods.append(f"{usd(low)}–{usd(high)}{unit} ({usd(midpoint)}{unit} midpoint)")
-    print(f"Kiro cache_unknown (excluded from ratio): today {periods[0]} · prev 7d {periods[1]}.")
+    print(f"Kiro cache_unknown (excluded from ratio): today {periods[0]} · prev 7d {periods[1]}{partial}.")
 
     listed, plan = views["list_equivalent"], views["plan_amortized"]
     print("\n### Antigravity\n")
@@ -1036,7 +1051,7 @@ def render_markdown(report):
         print(f"Last hit {quota['ag_last_limit_hit_utc']} · reset {quota['ag_reported_reset_at_utc']}")
     print(f"Next known weekly reset {quota['next_known_weekly_reset_utc'] or 'unavailable'}")
     print(f"Token burn proxy · {quota['burn_proxy_5h_tokens']:,} in 5h · {quota['burn_proxy_7d_tokens']:,} in 7d "
-          f"(as of {quota['burn_proxy_as_of_utc'] or 'unavailable'})")
+          f"(as of {quota['burn_proxy_as_of_utc'] or 'unavailable'}){partial}")
     weekly_reset = quota["gemini_weekly_reset_utc"]
     five_hour_reset = quota["gemini_5h_reset_utc"]
     if quota["ag_quota_pct"] is None:

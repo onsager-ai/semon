@@ -96,18 +96,25 @@ class DigestCostReadoutTests(unittest.TestCase):
 
     def test_t3_lookup_sql_collapses_before_fact_joins_and_redacts_workspace(self):
         sql = digest.SQL
-        self.assertIn("PARTITION BY r.native_session_id", sql)
-        self.assertIn("PARTITION BY a.session_uid, a.run_id", sql)
+        self.assertNotIn("nullif", sql.lower())
+        self.assertIn("PARTITION BY r.machine_key, r.native_session_id", sql)
+        self.assertIn("PARTITION BY ds.machine_key, a.session_uid, a.run_id", sql)
         self.assertIn("QUALIFY row_number()", sql)
-        self.assertIn("LEFT JOIN step_thread_lookup thread ON thread.native_session_id = s.native_session_id", sql)
+        self.assertIn("LEFT JOIN step_thread_lookup thread ON thread.machine_key = s.machine_key\n"
+                      "                                      AND thread.native_session_id = s.native_session_id", sql)
         self.assertIn("LEFT JOIN anti_thread_lookup thread ON thread.session_uid = t.session_uid AND thread.run_id = t.run_id", sql)
         self.assertNotIn(" || ", sql)
-        self.assertIn("coalesce(nullif(th.repo_key, 'unknown'), nullif(root.repo_key, 'unknown'), 'unknown') AS repo_key", sql)
+        self.assertIn("WHEN th.repo_key IS NOT NULL AND th.repo_key <> 'unknown' THEN th.repo_key", sql)
         self.assertIn("th.machine_key = r.machine_key AND th.thread_id = r.thread_id", sql)
-        expression = "SELECT coalesce(nullif(?, 'unknown'), nullif(?, 'unknown'), 'unknown')"
+        self.assertIn("JOIN dim_session ds ON ds.session_uid = a.session_uid", sql)
+        self.assertIn("th.machine_key = ds.machine_key AND th.thread_id = a.thread_id", sql)
+        expression = ("SELECT CASE WHEN ? IS NOT NULL AND ? <> 'unknown' THEN ? "
+                      "WHEN ? IS NOT NULL AND ? <> 'unknown' THEN ? ELSE 'unknown' END")
         with sqlite3.connect(":memory:") as db:
-            self.assertEqual(db.execute(expression, ("known-child", "unknown")).fetchone()[0], "known-child")
-            self.assertEqual(db.execute(expression, ("unknown", "known-root")).fetchone()[0], "known-root")
+            self.assertEqual(db.execute(expression, ("known-child", "known-child", "known-child",
+                                                       "unknown", "unknown", "unknown")).fetchone()[0], "known-child")
+            self.assertEqual(db.execute(expression, ("unknown", "unknown", "unknown",
+                                                       "known-root", "known-root", "known-root")).fetchone()[0], "known-root")
         private_path = "/home/user/.t3/scratch/2026-11-26-research-pm-private"
         report = readout([step(repo_key="unknown", workspace_root=private_path, usd_est=0.14)])
         encoded = json.dumps(report)
@@ -189,22 +196,29 @@ class DigestCostReadoutTests(unittest.TestCase):
             self.assertEqual(ascending["warehouse_cursor_phase"]["after_ordinal"], 336)
             self.assertEqual(ascending["warehouse_cursor_phase"]["through_ordinal"], 500)
             self.assertEqual(ascending["warehouse_cursor_phase"]["backfill_pct"], 67)
-            report = readout([], manifest=descending)
+            report = readout([step(usd_est=100)], manifest=descending)
             self.assertEqual(report["freshness"]["backfill_pct"], 29)
             self.assertEqual(report["freshness"]["window_coverage_label"], "partial: backfill 29% done")
             output = io.StringIO()
             with redirect_stdout(output):
                 digest.render_markdown(report)
-            self.assertGreaterEqual(output.getvalue().count("partial: backfill 29% done"), 3)
+            rendered = output.getvalue()
+            self.assertGreaterEqual(rendered.count("partial: backfill 29% done"), 7)
+            for line in rendered.splitlines():
+                if any(marker in line for marker in ("Previous 7 days", "Kiro cache_unknown", "Prior 7-day average",
+                                                     "Month-to-date", "Token burn proxy", "Previous 7-day daily average")):
+                    self.assertIn("partial: backfill 29% done", line)
+            self.assertIn("partial: backfill 29% done", report["eod_projection"]["note"])
             incremental = manifest("warehouse-source-desc/00000000000000004992/09223372036854772258",
                                    "warehouse-source-desc/00000000000000004992/~", phase="incremental")
-            incremental_report = readout([], manifest=incremental)
+            incremental_report = readout([step(usd_est=100), anti(usd_est=150)], manifest=incremental)
             self.assertIsNone(incremental_report["freshness"]["backfill_pct"])
             self.assertIsNone(incremental_report["freshness"]["window_coverage_label"])
             output = io.StringIO()
             with redirect_stdout(output):
                 digest.render_markdown(incremental_report)
             self.assertNotIn("partial: backfill", output.getvalue())
+            self.assertNotIn("partial: backfill", incremental_report["eod_projection"]["note"])
 
     def test_manifest_metadata_and_markdown_do_not_leak_paths_or_checkpoint_ids(self):
         with TemporaryDirectory(prefix="private-manifest-path-") as temp:
