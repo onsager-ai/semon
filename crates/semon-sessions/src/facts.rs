@@ -187,19 +187,23 @@ pub fn local_analytics_identity(options: &Options) -> semon_asi::store::OriginId
 }
 
 fn host_id() -> Option<String> {
-    let raw = if let Some(path) = env::var_os("SEMON_HOST_ID_PATH") {
-        fs::read_to_string(path)
-            .ok()
-            .and_then(|value| normalize_machine_id(&value))
-    } else {
-        os_machine_id()
-    }?;
     let mut hash = Sha256::new();
     hash.update(b"semon:analytics:host-id:v1\0");
-    hash.update(raw);
+    hash.update(read_machine_id()?);
     Some(format!("host-id:{:x}", hash.finalize()))
 }
 
+fn read_machine_id() -> Option<String> {
+    #[cfg(any(test, feature = "test-hooks"))]
+    if let Some(path) = env::var_os("SEMON_HOST_ID_PATH") {
+        return fs::read_to_string(path)
+            .ok()
+            .and_then(|value| normalize_machine_id(&value));
+    }
+    os_machine_id()
+}
+
+#[cfg(any(test, feature = "test-hooks", target_os = "linux", target_os = "macos"))]
 fn normalize_machine_id(value: &str) -> Option<String> {
     let hex = value.trim().replace('-', "").to_ascii_lowercase();
     (hex.len() == 32

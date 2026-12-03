@@ -8,7 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use semon_asi::store::{MachineIdentity, OriginIdentity, WriterLock};
+use semon_asi::store::{OriginIdentity, WriterLock};
 use semon_sessions::{AnalyticsWriterConfig, Options, ReceivedAnalyticsSource, ReceivedMachines};
 
 use crate::{MaterializeArgs, drain_warehouse, interrupt};
@@ -68,19 +68,33 @@ pub(crate) fn run_received(args: MaterializeArgs, received: ReceivedArgs) -> Res
     }
     let result = (|| {
         let mut warned = BTreeSet::new();
-        let mut first = true;
+        let mut last_skipped = None;
         loop {
             let started = Instant::now();
             let sources = machines
                 .analytics_sources(&root.join("received-indexes"))
                 .map_err(|error| format!("--machines {}: {error}", machines.dir().display()))?;
-            let (targets, skipped) =
+            let (targets, mut skipped) =
                 targets_for_pass(&sources, &received, &options, &root, &mut warned)?;
-            let (batches, more_work) = drain_targets(targets, &args, &root, &stop, started)?;
-            WriterLock::acquire(&root)
-                .and_then(|lock| lock.write_received_status(&skipped))
-                .map_err(|error| format!("writing received-status.json: {error}"))?;
-            if first {
+            let (batches, more_work, last_served) = drain_targets(
+                targets,
+                &args,
+                &root,
+                &stop,
+                started,
+                &mut skipped,
+                &mut warned,
+            )?;
+            {
+                let lock = WriterLock::acquire(&root).map_err(|error| error.to_string())?;
+                if let Some(key) = last_served {
+                    lock.write_received_rotation(key)
+                        .map_err(|error| format!("writing received rotation: {error}"))?;
+                }
+                lock.write_received_status(&skipped)
+                    .map_err(|error| format!("writing received-status.json: {error}"))?;
+            }
+            if last_skipped.as_ref() != Some(&skipped) {
                 let progress = if more_work {
                     format!("partial batches={batches} more_work=true")
                 } else {
@@ -96,7 +110,7 @@ pub(crate) fn run_received(args: MaterializeArgs, received: ReceivedArgs) -> Res
                     root.display(),
                     skipped.len()
                 );
-                first = false;
+                last_skipped = Some(skipped);
             }
             if !args.watch || stop.sleep(Duration::from_secs(2)) {
                 return Ok(());
@@ -142,6 +156,33 @@ struct Target<'a> {
     identity: OriginIdentity,
 }
 
+impl<'a> Target<'a> {
+    fn key(&self) -> &'a str {
+        self.received.map_or("local", |source| source.id.as_str())
+    }
+}
+
+fn skip_received(
+    source: &ReceivedAnalyticsSource,
+    reason: &str,
+    skipped: &mut Vec<String>,
+    warned: &mut BTreeSet<String>,
+) {
+    // Coverage reports carry labels only. Owner labels are free text.
+    let label = [source.owner_name.as_ref(), source.hostname.as_ref()]
+        .into_iter()
+        .flatten()
+        .find(|name| !name.contains(['/', '\\']))
+        .unwrap_or(&source.id);
+    skipped.push(label.clone());
+    if warned.insert(format!("{}:{reason}", source.id)) {
+        eprintln!(
+            "semon analytics materialize: skipping received machine {} because {reason}",
+            source.id
+        );
+    }
+}
+
 fn targets_for_pass<'a>(
     sources: &'a [ReceivedAnalyticsSource],
     received: &ReceivedArgs,
@@ -171,7 +212,7 @@ fn targets_for_pass<'a>(
             identity,
         });
     }
-    let mut seen: Vec<(&str, MachineIdentity)> = Vec::new();
+    let mut candidates = Vec::new();
     for source in sources {
         if received
             .exclude
@@ -185,20 +226,12 @@ fn targets_for_pass<'a>(
             .as_ref()
             .and_then(|origin| origin.machine_identity().map(|identity| (origin, identity)))
         else {
-            // Owner labels are free text. Share only names in coverage metadata.
-            let display_name = source
-                .owner_name
-                .as_ref()
-                .filter(|name| !name.contains(['/', '\\']))
-                .or(source.hostname.as_ref())
-                .unwrap_or(&source.id);
-            skipped.push(display_name.clone());
-            if warned.insert(format!("facts:{}", source.id)) {
-                eprintln!(
-                    "semon analytics materialize: skipping received machine {} because facts.json is missing, unreadable, or lacks a valid stable machine identity; refresh it with semon push",
-                    source.id
-                );
-            }
+            skip_received(
+                source,
+                "facts.json is missing, unreadable, or lacks a valid stable machine identity; refresh it with semon push",
+                &mut skipped,
+                warned,
+            );
             continue;
         };
         let local_copy = local_identity
@@ -209,19 +242,31 @@ fn targets_for_pass<'a>(
                 || manifest.origin_identities.values().any(|published| {
                     published.enrollment_id.as_deref() == Some(source.id.as_str())
                 }))
+            && let Err(error) = manifest.check_origin_identity(None, origin)
         {
-            manifest
-                .check_origin_identity(None, origin)
-                .map_err(|error| error.to_string())?;
+            skip_received(source, &error.to_string(), &mut skipped, warned);
+            continue;
         }
-        if let Some((other, _)) = seen.iter().find(|(_, other)| identity.matches(other)) {
-            return Err(format!(
-                "received enrollments {other} and {} represent the same machine; retry with --exclude-machine <ID> for one copy",
-                source.id
-            ));
+        candidates.push((source, origin, identity, local_copy));
+    }
+    // When no published origin establishes ownership, either claimant could
+    // be a clone. Refuse both until the operator excludes one.
+    for (source, origin, identity, local_copy) in &candidates {
+        if let Some((other, ..)) = candidates.iter().find(|(other, _, other_identity, _)| {
+            other.id != source.id && identity.matches(other_identity)
+        }) {
+            skip_received(
+                source,
+                &format!(
+                    "enrollment {} claims the same stable machine identity; retry with --exclude-machine <ID> for one copy",
+                    other.id
+                ),
+                &mut skipped,
+                warned,
+            );
+            continue;
         }
-        seen.push((&source.id, identity));
-        if local_copy {
+        if *local_copy {
             if warned.insert(format!("mirror:{}", source.id)) {
                 eprintln!(
                     "semon analytics materialize: skipping received machine {} because its stable identity matches the local machine",
@@ -241,22 +286,35 @@ fn targets_for_pass<'a>(
                     .clone(),
             ),
             received: Some(source),
-            identity: origin.clone(),
+            identity: (*origin).clone(),
         });
     }
     Ok((targets, skipped))
 }
 
-fn drain_targets(
-    targets: Vec<Target<'_>>,
+fn drain_targets<'a>(
+    mut targets: Vec<Target<'a>>,
     args: &MaterializeArgs,
     root: &Path,
     stop: &semon_push::Stop,
     started: Instant,
-) -> Result<(usize, bool), String> {
+    skipped: &mut Vec<String>,
+    warned: &mut BTreeSet<String>,
+) -> Result<(usize, bool, Option<&'a str>), String> {
+    let rotate = targets.len() > 1 && (args.max_batches.is_some() || args.max_wall_time.is_some());
+    if rotate {
+        targets.sort_unstable_by_key(Target::key);
+        if let Some(last_served) = semon_asi::store::read_received_rotation(root)
+            .map_err(|error| format!("reading received rotation: {error}"))?
+        {
+            let next = targets.partition_point(|target| target.key() <= last_served.as_str());
+            targets.rotate_left(next);
+        }
+    }
     let mut targets = VecDeque::from(targets);
     let mut batches = 0;
     let mut first = true;
+    let mut last_served = None;
     while let Some(mut target) = targets.pop_front() {
         let max_wall_time = args
             .max_wall_time
@@ -264,16 +322,26 @@ fn drain_targets(
         if args.max_batches.is_some_and(|limit| batches >= limit.get())
             || (!first && max_wall_time == Some(Duration::ZERO))
         {
-            return Ok((batches, true));
+            return Ok((batches, true, last_served));
         }
         first = false;
         let index = semon_sessions::analytics_index_path(&target.options.cache);
-        let machine = target.received.map_or("local", |source| source.id.as_str());
+        let machine = target.key();
         let initialized =
             semon_sessions::analytics::initialize_shared(&index, root, || stop.is_stopped())
                 .map_err(|error| format!("machine {machine}: {error}"))?;
         let namespace = initialized.binding.namespace;
         if let Some(source) = target.received {
+            // The preflight snapshot may predate another writer's publication.
+            // Check again with exclusive ownership before syncing facts.
+            if let Some(manifest) =
+                semon_asi::read_manifest(root).map_err(|error| error.to_string())?
+                && let Err(error) =
+                    manifest.check_origin_identity(Some(&namespace), &target.identity)
+            {
+                skip_received(source, &error.to_string(), skipped, warned);
+                continue;
+            }
             source
                 .sync_analytics_facts()
                 .map_err(|error| format!("machine {machine} facts: {error}"))?;
@@ -305,6 +373,9 @@ fn drain_targets(
         {
             targets.push_back(target);
         }
+        if rotate {
+            last_served = Some(machine);
+        }
     }
-    Ok((batches, false))
+    Ok((batches, false, None))
 }

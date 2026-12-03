@@ -39,6 +39,8 @@ const MANIFEST_FILE: &str = "manifest.json";
 const MANIFEST_TMP: &str = "manifest.json.tmp";
 const RECEIVED_STATUS_FILE: &str = "received-status.json";
 const RECEIVED_STATUS_TMP: &str = "received-status.json.tmp";
+const RECEIVED_ROTATION_FILE: &str = "received-rotation";
+const RECEIVED_ROTATION_TMP: &str = "received-rotation.tmp";
 const LIVE_DIR: &str = "live";
 
 /// A file leaves the store this long after the first generation that no longer names it.
@@ -378,25 +380,51 @@ impl WriterLock {
 
     /// Publish receiver coverage independently of the current analytics generation.
     pub fn write_received_status(&self, skipped_machines: &[String]) -> Result<()> {
-        let analytics = self.root.join(ANALYTICS_DIR);
-        create_durable_dir(&analytics)?;
-        let temporary = analytics.join(RECEIVED_STATUS_TMP);
-        match fs::remove_file(&temporary) {
-            Ok(()) => {}
-            Err(error) if error.kind() == ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
-        }
         let now = chrono::DateTime::<chrono::Utc>::from(SystemTime::now());
         let status = serde_json::json!({
             "skipped_count": skipped_machines.len(),
             "skipped_machines": skipped_machines,
             "updated_at_utc": now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
         });
+        self.write_receiver_metadata(
+            RECEIVED_STATUS_FILE,
+            RECEIVED_STATUS_TMP,
+            &serde_json::to_vec(&status)?,
+        )
+    }
+
+    /// Remember the last origin served before the shared budget ran out.
+    pub fn write_received_rotation(&self, last_served: &str) -> Result<()> {
+        self.write_receiver_metadata(
+            RECEIVED_ROTATION_FILE,
+            RECEIVED_ROTATION_TMP,
+            last_served.as_bytes(),
+        )
+    }
+
+    fn write_receiver_metadata(&self, name: &str, temp_name: &str, bytes: &[u8]) -> Result<()> {
+        let analytics = self.root.join(ANALYTICS_DIR);
+        create_durable_dir(&analytics)?;
+        let temporary = analytics.join(temp_name);
+        match fs::remove_file(&temporary) {
+            Ok(()) => {}
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
         let mut file = File::create_new(&temporary)?;
-        file.write_all(&serde_json::to_vec(&status)?)?;
+        file.write_all(bytes)?;
         file.sync_all()?;
-        fs::rename(&temporary, analytics.join(RECEIVED_STATUS_FILE))?;
+        fs::rename(&temporary, analytics.join(name))?;
         sync_dir(&analytics)
+    }
+}
+
+/// Read the last origin served by a partial multi-origin drain.
+pub fn read_received_rotation(root: &Path) -> Result<Option<String>> {
+    match fs::read_to_string(root.join(ANALYTICS_DIR).join(RECEIVED_ROTATION_FILE)) {
+        Ok(key) => Ok(Some(key)),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
     }
 }
 
@@ -905,7 +933,12 @@ fn qualify_store(
                 let entry = entry?;
                 if !matches!(
                     entry.file_name().to_str(),
-                    Some(RECEIVED_STATUS_FILE | RECEIVED_STATUS_TMP)
+                    Some(
+                        RECEIVED_STATUS_FILE
+                            | RECEIVED_STATUS_TMP
+                            | RECEIVED_ROTATION_FILE
+                            | RECEIVED_ROTATION_TMP
+                    )
                 ) || !entry.file_type()?.is_file()
                 {
                     return Err(Error::invalid("unpublished store without a manifest"));
@@ -1132,6 +1165,56 @@ mod tests {
         assert!(
             matches!(error, Error::Invalid(message) if message == "store is not owned by the local namespace")
         );
+    }
+
+    #[test]
+    fn machine_identity_requires_a_valid_stable_identifier() {
+        let namespace = format!("origin-{}", "a".repeat(64));
+        let host_id = format!("host-id:{}", "b".repeat(64));
+        let namespace_only = MachineIdentity::new(Some(&namespace), None).unwrap();
+        let host_only = MachineIdentity::new(None, Some(&host_id)).unwrap();
+        assert!(!namespace_only.matches(&host_only));
+        for invalid in [
+            None,
+            Some(""),
+            Some("host-id:bad"),
+            Some(namespace.as_str()),
+        ] {
+            assert!(MachineIdentity::new(None, invalid).is_none());
+            let identity = MachineIdentity::new(Some(&namespace), invalid).unwrap();
+            assert!(namespace_only.matches(&identity));
+            assert!(!host_only.matches(&identity));
+        }
+        let both = MachineIdentity::new(Some(&namespace), Some(&host_id)).unwrap();
+        assert!(namespace_only.matches(&both));
+        assert!(host_only.matches(&both));
+    }
+
+    #[test]
+    fn published_identity_rejects_reenrollment_and_sender_namespace_changes() {
+        let namespace = format!("origin-{}", "a".repeat(64));
+        let sender_namespace = format!("origin-{}", "b".repeat(64));
+        let identity = MachineIdentity::new(Some(&sender_namespace), None)
+            .unwrap()
+            .received("machine-aaaaaaaaaaaaaaaa".into());
+        let mut manifest = Manifest::empty();
+        manifest
+            .origin_identities
+            .insert(namespace, identity.clone());
+        let reenrolled = OriginIdentity {
+            enrollment_id: Some("machine-bbbbbbbbbbbbbbbb".into()),
+            ..identity.clone()
+        };
+        let error = manifest
+            .check_origin_identity(None, &reenrolled)
+            .unwrap_err();
+        assert!(error.to_string().contains("represent the same machine"));
+        let changed = OriginIdentity {
+            analytics_namespace: Some(format!("origin-{}", "c".repeat(64))),
+            ..identity
+        };
+        let error = manifest.check_origin_identity(None, &changed).unwrap_err();
+        assert!(error.to_string().contains("identity changed"));
     }
 
     #[test]
