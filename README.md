@@ -351,14 +351,20 @@ Choose a cache outside the receiver. Each received machine needs a readable
 `facts.json` with a stable host ID or sender analytics namespace. Run
 `semon push` with a current sender to refresh missing identity. When local
 materialization is enabled, a received copy sharing either identifier with the
-local machine is skipped. Duplicate enrollments are refused, including when an
-earlier enrollment already published the same machine into the store.
-An enrollment that reports a change to an already published identifier is
-refused. The materialize summary reports `skipped=N` for machines whose facts
-lack usable identity. `analytics-store/analytics/received-status.json` records
-that count and the skipped names for the digest cost readout, even when the
-analytics generation stays the same. Exclusions and local mirrors do not add
-to the count.
+local machine is skipped. A published origin keeps its claim if another
+enrollment reports the same identity. If multiple unpublished enrollments
+claim the same machine, all conflicting enrollments are refused. An enrollment
+that reports a change to an already published identifier is also refused.
+Healthy machines continue to materialize. A bounded multi-machine drain
+resumes after the last origin it served when the shared budget ran out.
+
+`dim_machine.display_name` carries hostnames and receiver registry `owner_name`
+labels into the analytics warehouse and its exports. The materialize summary
+reports `skipped=N` for received machines with missing, invalid, or conflicting
+identity. `analytics-store/analytics/received-status.json` records the count
+and pairs each skipped enrollment's display label with its published origin
+keys for the digest cost readout, even when the analytics generation stays the
+same. Exclusions and benign local mirrors do not add to the count.
 `--no-local` selects received machines only, and `--exclude-machine ID_OR_NAME`
 can be repeated to match enrollment IDs, owner names or facts hostnames.
 An exclusion affects the current drain. Published origins stay in the store.

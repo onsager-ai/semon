@@ -556,14 +556,6 @@ def host_label(value) -> str:
     return normalize_host_label(value) or "unknown"
 
 
-def matches_skipped(raw_host, machine_key, skipped_clean, skipped_raw):
-    return (
-        (machine_key is not None and (machine_key in skipped_raw or machine_key in skipped_clean))
-        or (isinstance(raw_host, str) and raw_host in skipped_raw)
-        or ((label := normalize_host_label(raw_host)) is not None and label in skipped_clean)
-    )
-
-
 def magpie_endpoint(url):
     endpoint = urlsplit(url)
     if endpoint.scheme != "https" or not endpoint.hostname or endpoint.username is not None:
@@ -801,26 +793,31 @@ def read_received_status(path):
     try:
         status = json.loads(path.read_text())
     except (OSError, ValueError):
-        return 0, [], []
-    if isinstance(status, dict):
-        count = status.get("skipped_count")
-        names = status.get("skipped_machines")
-        valid_count = count if type(count) is int and count >= 0 else 0
-        raw_names = [name for name in names if isinstance(name, str) and name] if isinstance(names, list) else []
-        clean_names = [label for name in raw_names if (label := normalize_host_label(name)) is not None]
-        return max(valid_count, len(clean_names)), clean_names, raw_names
-    return 0, [], []
+        return []
+    raw_entries = status.get("skipped_entries") if isinstance(status, dict) else None
+    if not isinstance(raw_entries, list):
+        return []
+    entries = []
+    for entry in raw_entries:
+        if not isinstance(entry, dict):
+            continue
+        origins = entry.get("origins")
+        origin_keys = [key for key in origins if isinstance(key, str)
+                       and re.fullmatch(r"origin-[0-9a-f]{64}", key)] if isinstance(origins, list) else []
+        entries.append({"label": normalize_host_label(entry.get("label")), "origins": origin_keys})
+    return entries
 
 
 def read_analytics_manifest(path):
-    """Read report metadata and keep raw skip labels for internal matching."""
+    """Read report metadata and receiver coverage."""
     summary = {"manifest_mtime_utc": None, "generation": None, "warehouse_cursor_phase": None,
                "origin_cursors": {},
-               "skipped_machines_count": 0, "skipped_machines": [], "_skipped_raw": []}
+               "skipped_machines_count": 0, "skipped_machines": [], "skipped_entries": []}
     try:
         manifest_path = Path(path)
-        count, names, raw_names = read_received_status(manifest_path.with_name("received-status.json"))
-        summary.update(skipped_machines_count=count, skipped_machines=names, _skipped_raw=raw_names)
+        entries = read_received_status(manifest_path.with_name("received-status.json"))
+        summary.update(skipped_machines_count=len(entries), skipped_entries=entries,
+                       skipped_machines=[entry["label"] for entry in entries if entry["label"] is not None])
         payload = json.loads(manifest_path.read_text())
         mtime = datetime.fromtimestamp(manifest_path.stat().st_mtime, timezone.utc)
     except (OSError, ValueError, TypeError):
@@ -1008,7 +1005,8 @@ def antigravity_origins(machines):
 
 
 def host_harness_freshness(machines, cursors, sources, gateway_calls, magpie_cause, today, now, threshold,
-                           *, skipped_machine_keys, skipped_without_machine, fallback, t3_sources):
+                           *, skipped_machine_keys, skipped_without_machine, skipped_label_conflicts,
+                           fallback, t3_sources):
     day_start = midnight(today)
     name_counts = defaultdict(int)
     for _, host, *_ in machines:
@@ -1028,10 +1026,11 @@ def host_harness_freshness(machines, cursors, sources, gateway_calls, magpie_cau
         inputs.append((fallback_key, fallback_host, "antigravity",
                        parse_utc(sources["antigravity"]["last_ingest_utc"]), fallback_skipped))
     if t3_sources:
-        inputs.extend((None, host_label(host), "t3", parse_utc(materialized or run), is_skipped)
-                      for host, materialized, run, is_skipped in t3_sources)
+        # T3 machine keys are hostnames from independent SQLite ingestion.
+        inputs.extend((None, host_label(host), "t3", parse_utc(materialized or run), False)
+                      for host, materialized, run in t3_sources)
     else:
-        inputs.append((None, fallback_host, "t3", parse_utc(sources["t3"]["last_ingest_utc"]), fallback_skipped))
+        inputs.append((None, fallback_host, "t3", parse_utc(sources["t3"]["last_ingest_utc"]), False))
     result = []
     for machine_key, host, harness, stamp, is_skipped in sorted(
             inputs, key=lambda item: (item[1], item[0] or "", item[2])):
@@ -1056,6 +1055,9 @@ def host_harness_freshness(machines, cursors, sources, gateway_calls, magpie_cau
         elif name_counts[host] > 1 and harness in METERED_HARNESSES:
             status, cause = "coverage_unknown", (
                 "multiple machine origins share display_name; callerKeyName is ambiguous")
+        elif host in skipped_label_conflicts and harness in METERED_HARNESSES:
+            status, cause = "coverage_unknown", (
+                "a skipped enrollment shares display_name; callerKeyName is ambiguous")
         elif stamp is None and harness not in METERED_HARNESSES:
             status, cause = "coverage_unknown", "no ingested rows for this harness"
         elif harness not in METERED_HARNESSES:
@@ -1133,31 +1135,36 @@ def day_attribution(steps, anti, anti_last, machines, local_host, manifest, sour
                     today, now, threshold, *, step_coverage_cause=None, t3_sources=None):
     manifest = manifest or {}
     cursors = manifest.get("origin_cursors", {})
-    skip_names = manifest.get("skipped_machines", [])
-    raw_skipped = {name for names in (manifest.get("_skipped_raw", []), skip_names)
-                   for name in names if isinstance(name, str) and name}
-    clean_skipped = {label for name in skip_names if (label := normalize_host_label(name)) is not None}
-    # Resolve skip membership before unrenderable labels become "unknown".
-    skipped_machine_keys = {key for key, host, *_ in machines
-                            if matches_skipped(host, key, clean_skipped, raw_skipped)}
-    known_labels = {value for key, host, *_ in machines for value in (key, normalize_host_label(host))}
-    skipped_without_machine = clean_skipped - known_labels
+    skipped_entries = manifest.get("skipped_entries", [])
+    skipped_machine_keys = {origin for entry in skipped_entries for origin in entry["origins"]}
+    raw_machine_hosts = {key: host for key, host, *_ in machines}
+    for step in steps:
+        if step.get("machine_key") is not None:
+            raw_machine_hosts.setdefault(step["machine_key"], step.get("host"))
+    known_labels = {value for key, host in raw_machine_hosts.items()
+                    for value in (key, normalize_host_label(host))}
+    skipped_without_machine = {
+        label for entry in skipped_entries
+        if raw_machine_hosts.keys().isdisjoint(entry["origins"])
+        if (label := normalize_host_label(entry["label"])) is not None and label not in known_labels
+    }
     fallback_key, raw_fallback_host = fallback_origin(machines, local_host)
-    fallback_skipped = matches_skipped(raw_fallback_host, fallback_key, clean_skipped, raw_skipped)
+    fallback_skipped = (fallback_key in skipped_machine_keys if fallback_key is not None
+                        else normalize_host_label(raw_fallback_host) in skipped_without_machine)
     fallback_host = (host_label(raw_fallback_host)
                      if raw_fallback_host is not None or fallback_key is not None else None)
-    t3_sources = [(host, materialized, run, matches_skipped(host, None, clean_skipped, raw_skipped))
-                  for host, materialized, run in t3_sources or ()]
     machines = [(key, host_label(host), *stamps) for key, host, *stamps in machines]
     anti_machine_hosts = {host for _, host, _ in antigravity_origins(machines)}
     host_cursors = {key: cursors.get(key, {}) for key, host, *_ in machines}
     host_machine_keys = defaultdict(list)
-    machine_hosts = {key: host for key, host, *_ in machines}
-    for step in steps:
-        if step.get("machine_key") is not None:
-            machine_hosts.setdefault(step["machine_key"], host_label(step.get("host")))
+    machine_hosts = {key: host_label(host) for key, host in raw_machine_hosts.items()}
     for key, host in machine_hosts.items():
         host_machine_keys[host].append(key)
+    skipped_label_conflicts = {
+        label for entry in skipped_entries
+        if (label := host_label(entry["label"])) in host_machine_keys
+        if not entry["origins"] or any(origin not in host_machine_keys[label] for origin in entry["origins"])
+    }
     magpie_cause = magpie["cause"] or (
         "Magpie daily usage rows were truncated" if magpie.get("truncated") else None
     )
@@ -1274,13 +1281,15 @@ def day_attribution(steps, anti, anti_last, machines, local_host, manifest, sour
     by_route.sort(key=lambda row: (-(row["usd_est"] or 0), row["route"], row["access"]))
 
     by_host = {}
+    unknown_warehouse_counts = dict(harness_calls=None, matched_calls=None, cross_host_matches=0)
     host_labels = host_machine_keys.keys() | gateway_counts.keys()
-    reserved_labels = host_labels | clean_skipped | skipped_machine_keys | {
+    reserved_labels = host_labels | skipped_without_machine | skipped_machine_keys | {
         host_label(row.get("callerKeyName")) for row in magpie["probes"].values() if row is not None
     }
     for host in sorted(host_labels):
         machine_keys = host_machine_keys[host]
-        if len(machine_keys) > 1:
+        ambiguous_label = len(machine_keys) > 1 or host in skipped_label_conflicts
+        if ambiguous_label:
             for key in sorted(machine_keys):
                 base = label = f"{host} ({key})"
                 suffix = 2
@@ -1291,23 +1300,25 @@ def day_attribution(steps, anti, anti_last, machines, local_host, manifest, sour
                     **warehouse_counts[key], "host": host, "machine_key": key,
                     "gateway_harness_calls": None, "gateway_non_harness_calls": None,
                 }
-        if len(machine_keys) == 1:
+        if len(machine_keys) == 1 and not ambiguous_label:
             key = machine_keys[0]
             by_host[host] = {**warehouse_counts[key], **gateway_counts[host], "host": host, "machine_key": key}
         elif host in gateway_counts or (host,) in warehouse_counts:
             # A caller key with an ambiguous display label cannot be assigned to an origin.
-            by_host[host] = {**warehouse_counts[(host,)], **gateway_counts[host], "host": host}
+            by_host[host] = {
+                **warehouse_counts.get((host,), unknown_warehouse_counts), **gateway_counts[host], "host": host,
+            }
 
     for host in skipped_without_machine:
         by_host.setdefault(host, {
-            **warehouse_counts[(host,)], **gateway_counts[host], "host": host,
+            **warehouse_counts.get((host,), unknown_warehouse_counts), **gateway_counts[host], "host": host,
         })
 
     for label, counts in by_host.items():
         host = counts["host"]
         machine_key = counts.get("machine_key")
         is_skipped = (machine_key in skipped_machine_keys if machine_key is not None
-                      else host in skipped_without_machine or (host != "unknown" and host in clean_skipped))
+                      else host in skipped_without_machine)
         match_cause = ambiguous_origins.get(machine_key if machine_key is not None else (host,))
         if step_coverage_cause or is_skipped:
             counts.update(harness_calls=None, matched_calls=None, unmatched_harness_calls=None)
@@ -1316,22 +1327,23 @@ def day_attribution(steps, anti, anti_last, machines, local_host, manifest, sour
                           matched_calls=None, unmatched_harness_calls=None)
         gateway_harness_calls = counts["gateway_harness_calls"]
         warehouse_calls = counts["harness_calls"]
-        ambiguous_label = len(host_machine_keys[host]) > 1
+        ambiguous_label = len(host_machine_keys[host]) > 1 or host in skipped_label_conflicts
         gap = (gateway_harness_calls - warehouse_calls
-               if not (ambiguous_label or match_cause) and gateway_harness_calls is not None
-               and warehouse_calls is not None else None)
+               if machine_key is not None and not (ambiguous_label or match_cause)
+               and gateway_harness_calls is not None and warehouse_calls is not None else None)
         cursor = host_cursors.get(machine_key, {})
         overdue = len(overdue_calls[host])
-        if match_cause:
+        if is_skipped:
+            status, cause = "coverage_unknown", "machine was skipped in warehouse materialization"
+        elif match_cause:
             status, cause = "coverage_unknown", match_cause
         elif ambiguous_label:
-            status, cause = "coverage_unknown", (
-                "multiple machine origins share display_name; caller-key reconciliation is ambiguous")
-        elif machine_key is None and host in skipped_without_machine:
-            status, cause = "coverage_unknown", "machine was skipped in warehouse materialization"
+            shared_label = ("multiple machine origins share display_name" if len(host_machine_keys[host]) > 1
+                            else "a skipped enrollment shares display_name")
+            status, cause = "coverage_unknown", f"{shared_label}; caller-key reconciliation is ambiguous"
         elif reconciliation_cause:
             status, cause = "coverage_unknown", reconciliation_cause
-        elif is_skipped or machine_key is None:
+        elif machine_key is None:
             status, cause = "coverage_unknown", "warehouse coverage is unavailable for this host"
         elif cursor.get("phase") == "inventory":
             status, cause = "backfill_in_progress", inventory_cause(cursor)
@@ -1364,6 +1376,7 @@ def day_attribution(steps, anti, anti_last, machines, local_host, manifest, sour
                                        reconciliation_cause, today, now, threshold,
                                        skipped_machine_keys=skipped_machine_keys,
                                        skipped_without_machine=skipped_without_machine,
+                                       skipped_label_conflicts=skipped_label_conflicts,
                                        fallback=(fallback_key, fallback_host, fallback_skipped), t3_sources=t3_sources)
     anti_hosts = sorted({host_label(row["host"]) for row in anti if row.get("host")} or anti_machine_hosts)
     if not anti_hosts and fallback_host is not None:
