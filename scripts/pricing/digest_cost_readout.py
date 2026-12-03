@@ -562,6 +562,14 @@ def host_label(value) -> str:
     return normalize_host_label(value) or "unknown"
 
 
+def matches_skipped(raw_host, machine_key, skipped_clean, skipped_raw):
+    return (
+        (machine_key is not None and (machine_key in skipped_raw or machine_key in skipped_clean))
+        or (isinstance(raw_host, str) and raw_host in skipped_raw)
+        or ((label := normalize_host_label(raw_host)) is not None and label in skipped_clean)
+    )
+
+
 def magpie_endpoint(url):
     endpoint = urlsplit(url)
     if endpoint.scheme != "https" or not endpoint.hostname or endpoint.username is not None:
@@ -915,10 +923,10 @@ def billing_access(row):
 
 def fallback_origin(machines, local_host):
     if local_host is not None:
-        return None, host_label(local_host)
+        return None, local_host
     if len(machines) == 1:
         key, host, *_ = machines[0]
-        return key, host_label(host)
+        return key, host
     return None, None
 
 
@@ -928,29 +936,34 @@ def antigravity_origins(machines):
             for stamp in antigravity if stamp is not None]
 
 
-def host_harness_freshness(machines, cursors, skipped, sources, local_host, gateway_calls, magpie_cause,
-                           today, now, threshold, *, t3_sources=None):
+def host_harness_freshness(machines, cursors, sources, gateway_calls, magpie_cause, today, now, threshold,
+                           *, skipped_machine_keys, skipped_without_machine, fallback, t3_sources):
     day_start = midnight(today)
     name_counts = defaultdict(int)
     for _, host, *_ in machines:
         name_counts[host] += 1
-    inputs = [(key, host, harness, parse_utc(stamp)) for key, host, *stamps in machines
+    inputs = [(key, host, harness, parse_utc(stamp), key in skipped_machine_keys)
+              for key, host, *stamps in machines
               for harness, stamp in zip(METERED_HARNESSES, stamps)]
-    known_labels = {value for key, host, *_ in machines for value in (key, host)}
-    inputs.extend((None, label, harness, None)
-                  for label in sorted(skipped - known_labels) for harness in METERED_HARNESSES)
-    fallback_key, fallback_host = fallback_origin(machines, local_host)
+    inputs.extend((None, label, harness, None, True)
+                  for label in skipped_without_machine for harness in METERED_HARNESSES)
+    fallback_key, fallback_host, fallback_skipped = fallback
+    fallback_host = fallback_host or "unknown"
     antigravity = antigravity_origins(machines)
-    if not antigravity:
-        antigravity = [(fallback_key, fallback_host or "unknown", sources["antigravity"]["last_ingest_utc"])]
-    inputs.extend((key, host, "antigravity", parse_utc(stamp)) for key, host, stamp in antigravity)
-    if t3_sources:
-        inputs.extend((None, host_label(host), "t3", parse_utc(materialized or run))
-                      for host, materialized, run in t3_sources)
+    if antigravity:
+        inputs.extend((key, host, "antigravity", parse_utc(stamp), key in skipped_machine_keys)
+                      for key, host, stamp in antigravity)
     else:
-        inputs.append((None, fallback_host or "unknown", "t3", parse_utc(sources["t3"]["last_ingest_utc"])))
+        inputs.append((fallback_key, fallback_host, "antigravity",
+                       parse_utc(sources["antigravity"]["last_ingest_utc"]), fallback_skipped))
+    if t3_sources:
+        inputs.extend((None, host_label(host), "t3", parse_utc(materialized or run), is_skipped)
+                      for host, materialized, run, is_skipped in t3_sources)
+    else:
+        inputs.append((None, fallback_host, "t3", parse_utc(sources["t3"]["last_ingest_utc"]), fallback_skipped))
     result = []
-    for machine_key, host, harness, stamp in sorted(inputs, key=lambda item: (item[1], item[0] or "", item[2])):
+    for machine_key, host, harness, stamp, is_skipped in sorted(
+            inputs, key=lambda item: (item[1], item[0] or "", item[2])):
         age = age_minutes(stamp, now)
         cursor = cursors.get(machine_key, {}) if machine_key is not None else {}
         calls = gateway_calls.get((host, harness), [])
@@ -958,7 +971,7 @@ def host_harness_freshness(machines, cursors, skipped, sources, local_host, gate
         newer_calls = [call for call in calls if stamp is None or call > stamp]
         unknown_calls = gateway_calls.get((host, None), []) if harness in METERED_HARNESSES else []
         newer_unknown = [call for call in unknown_calls if stamp is None or call > stamp]
-        if host in skipped or machine_key in skipped:
+        if is_skipped:
             status, cause = "coverage_unknown", "machine was skipped in warehouse materialization"
         # Ingest within the freshness threshold is sufficient across UTC midnight and
         # regardless of Magpie coverage or calls awaiting hourly materialization.
@@ -995,7 +1008,7 @@ def host_harness_freshness(machines, cursors, skipped, sources, local_host, gate
             status, cause = "coverage_unknown", "last warehouse ingest predates today's Magpie window"
         entry = {"host": host, "harness": harness, "last_ingest_utc": utc_string(stamp),
                  "age_minutes": age, "status": status, "cause": cause}
-        if machine_key is not None or (host in skipped and host not in known_labels):
+        if machine_key is not None or (is_skipped and harness in METERED_HARNESSES):
             entry["machine_key"] = machine_key
         result.append(entry)
     return result
@@ -1053,13 +1066,19 @@ def day_attribution(steps, anti, anti_last, machines, local_host, manifest, sour
     raw_skipped = {name for names in (manifest.get("_skipped_raw", []), skip_names)
                    for name in names if isinstance(name, str) and name}
     clean_skipped = {label for name in skip_names if (label := normalize_host_label(name)) is not None}
-    skipped = clean_skipped | {key for key, host, *_ in machines
-                               if host in raw_skipped or normalize_host_label(host) in clean_skipped}
-    machines = [(key, host_label(host), *stamps) for key, host, *stamps in machines]
-    _, fallback_host = fallback_origin(machines, local_host)
-    anti_machine_hosts = {host for _, host, _ in antigravity_origins(machines)}
-    known_labels = {value for key, host, *_ in machines for value in (key, host)}
+    # Resolve skip membership before unrenderable labels become "unknown".
+    skipped_machine_keys = {key for key, host, *_ in machines
+                            if matches_skipped(host, key, clean_skipped, raw_skipped)}
+    known_labels = {value for key, host, *_ in machines for value in (key, normalize_host_label(host))}
     skipped_without_machine = clean_skipped - known_labels
+    fallback_key, raw_fallback_host = fallback_origin(machines, local_host)
+    fallback_skipped = matches_skipped(raw_fallback_host, fallback_key, clean_skipped, raw_skipped)
+    fallback_host = (host_label(raw_fallback_host)
+                     if raw_fallback_host is not None or fallback_key is not None else None)
+    t3_sources = [(host, materialized, run, matches_skipped(host, None, clean_skipped, raw_skipped))
+                  for host, materialized, run in t3_sources or ()]
+    machines = [(key, host_label(host), *stamps) for key, host, *stamps in machines]
+    anti_machine_hosts = {host for _, host, _ in antigravity_origins(machines)}
     host_cursors = {key: cursors.get(key, {}) for key, host, *_ in machines}
     host_machine_keys = defaultdict(list)
     machine_hosts = {key: host for key, host, *_ in machines}
@@ -1185,7 +1204,7 @@ def day_attribution(steps, anti, anti_last, machines, local_host, manifest, sour
 
     by_host = {}
     host_labels = host_machine_keys.keys() | gateway_counts.keys()
-    reserved_labels = host_labels | skipped | {
+    reserved_labels = host_labels | clean_skipped | skipped_machine_keys | {
         host_label(row.get("callerKeyName")) for row in magpie["probes"].values() if row is not None
     }
     for host in sorted(host_labels):
@@ -1216,10 +1235,10 @@ def day_attribution(steps, anti, anti_last, machines, local_host, manifest, sour
     for label, counts in by_host.items():
         host = counts["host"]
         machine_key = counts.get("machine_key")
+        is_skipped = (machine_key in skipped_machine_keys if machine_key is not None
+                      else host in skipped_without_machine or (host != "unknown" and host in clean_skipped))
         match_cause = ambiguous_origins.get(machine_key if machine_key is not None else (host,))
-        if step_coverage_cause:
-            counts.update(harness_calls=None, matched_calls=None, unmatched_harness_calls=None)
-        elif host in skipped_without_machine or (machine_key is None and host in skipped):
+        if step_coverage_cause or is_skipped:
             counts.update(harness_calls=None, matched_calls=None, unmatched_harness_calls=None)
         if magpie_cause:
             counts.update(gateway_harness_calls=None, gateway_non_harness_calls=None,
@@ -1237,11 +1256,11 @@ def day_attribution(steps, anti, anti_last, machines, local_host, manifest, sour
         elif ambiguous_label:
             status, cause = "coverage_unknown", (
                 "multiple machine origins share display_name; caller-key reconciliation is ambiguous")
-        elif host in skipped_without_machine:
+        elif machine_key is None and host in skipped_without_machine:
             status, cause = "coverage_unknown", "machine was skipped in warehouse materialization"
         elif reconciliation_cause:
             status, cause = "coverage_unknown", reconciliation_cause
-        elif host in skipped or machine_key in skipped or machine_key is None:
+        elif is_skipped or machine_key is None:
             status, cause = "coverage_unknown", "warehouse coverage is unavailable for this host"
         elif cursor.get("phase") == "inventory":
             status, cause = "backfill_in_progress", inventory_cause(cursor)
@@ -1269,9 +1288,12 @@ def day_attribution(steps, anti, anti_last, machines, local_host, manifest, sour
         counts.update(gap_calls=gap, unmatched_harness_calls=unmatched,
                       status=status, cause=cause)
 
-    harnesses = host_harness_freshness(machines, host_cursors, skipped, sources, local_host,
+    harnesses = host_harness_freshness(machines, host_cursors, sources,
                                        {key: calls.values() for key, calls in gateway_calls.items()},
-                                       reconciliation_cause, today, now, threshold, t3_sources=t3_sources)
+                                       reconciliation_cause, today, now, threshold,
+                                       skipped_machine_keys=skipped_machine_keys,
+                                       skipped_without_machine=skipped_without_machine,
+                                       fallback=(fallback_key, fallback_host, fallback_skipped), t3_sources=t3_sources)
     anti_hosts = sorted({host_label(row["host"]) for row in anti if row.get("host")} or anti_machine_hosts)
     if not anti_hosts and fallback_host is not None:
         anti_hosts = [fallback_host]

@@ -1613,6 +1613,46 @@ class DigestCostReadoutTests(unittest.TestCase):
                     digest.render_markdown(report)
                 self.assertNotIn(label, output.getvalue())
 
+    def test_literal_unknown_skip_only_marks_the_matching_machine(self):
+        with TemporaryDirectory() as temp:
+            path = Path(temp) / "manifest.json"
+            path.with_name("received-status.json").write_text(json.dumps({
+                "skipped_count": 1, "skipped_machines": ["unknown"]}))
+            manifest = digest.read_analytics_manifest(path)
+        for label, status in (("Office: East", "fresh"), ("unknown", "coverage_unknown")):
+            with self.subTest(label=label):
+                report = readout([], manifest=manifest, magpie=magpie_day(),
+                                 machines=[("origin-office", label, FACT_TS, FACT_TS)])
+                harnesses = report["freshness"]["harnesses"]
+                self.assertEqual({
+                    row["harness"]: row["status"] for row in harnesses
+                    if row.get("machine_key") == "origin-office" and row["harness"] in ("claude", "codex")
+                }, {"claude": status, "codex": status})
+                self.assertEqual({row["harness"]: row["status"] for row in harnesses
+                                  if row["harness"] in ("antigravity", "t3")},
+                                 {"antigravity": status, "t3": status})
+                origin, = [row for row in report["reconciliation"]["by_host"].values()
+                           if row.get("machine_key") == "origin-office"]
+                self.assertEqual(origin["status"], "ok" if status == "fresh" else status)
+
+    def test_received_status_matches_redacted_t3_source(self):
+        label = "Office: East"
+        with TemporaryDirectory() as temp:
+            path = Path(temp) / "manifest.json"
+            path.with_name("received-status.json").write_text(json.dumps({
+                "skipped_count": 1, "skipped_machines": [label]}))
+            manifest = digest.read_analytics_manifest(path)
+        report = readout([], manifest=manifest, magpie=magpie_day(),
+                         t3_sources=[(label, FACT_TS, FACT_TS)])
+        row, = [row for row in report["freshness"]["harnesses"] if row["harness"] == "t3"]
+        self.assertEqual(row["host"], "unknown")
+        self.assertEqual(row["status"], "coverage_unknown")
+        self.assertEqual(row["cause"], "machine was skipped in warehouse materialization")
+        self.assertNotIn(label, json.dumps(report))
+        with redirect_stdout(io.StringIO()) as output:
+            digest.render_markdown(report)
+        self.assertNotIn(label, output.getvalue())
+
     def test_received_status_preserves_literal_unknown_skipped_host(self):
         names = ["unknown", "New host"]
         with TemporaryDirectory() as temp:
