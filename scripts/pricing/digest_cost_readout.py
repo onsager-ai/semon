@@ -181,7 +181,7 @@ ORDER BY f.step_uid LIMIT {STEP_PAGE_SIZE}
 MACHINE_FRESHNESS_SQL = r"""
 WITH latest AS (
  SELECT s.machine_key,
-        max(f.ts) FILTER (WHERE s.harness_key = 'claude') AS claude,
+        max(f.ts) FILTER (WHERE s.harness_key = 'claude' AND NOT f.cache_unknown) AS claude,
         max(f.ts) FILTER (WHERE s.harness_key = 'codex') AS codex
  FROM fact_step f JOIN dim_session s USING (session_uid)
  WHERE f.usage_owner = 'exclusive' AND s.harness_key IN ('claude', 'codex')
@@ -965,10 +965,6 @@ def host_harness_freshness(machines, cursors, skipped, sources, local_host, gate
         newer_unknown = [call for call in unknown_calls if stamp is None or call > stamp]
         if host in skipped or machine_key in skipped:
             status, cause = "coverage_unknown", "machine was skipped in warehouse materialization"
-        elif name_counts[host] > 1 and harness in METERED_HARNESSES:
-            status, cause = "coverage_unknown", (
-                inventory_cause(cursor) if cursor.get("phase") == "inventory" else
-                "multiple machine origins share display_name; callerKeyName is ambiguous")
         # Ingest within the freshness threshold is sufficient across UTC midnight and
         # regardless of Magpie coverage or calls awaiting hourly materialization.
         # With older or missing ingest, use Magpie and its flush grace for metered harnesses.
@@ -978,6 +974,9 @@ def host_harness_freshness(machines, cursors, skipped, sources, local_host, gate
                 cause += f"; {inventory_cause(cursor)}"
         elif cursor.get("phase") == "inventory":
             status, cause = "coverage_unknown", inventory_cause(cursor)
+        elif name_counts[host] > 1 and harness in METERED_HARNESSES:
+            status, cause = "coverage_unknown", (
+                "multiple machine origins share display_name; callerKeyName is ambiguous")
         elif stamp is None and harness not in METERED_HARNESSES:
             status, cause = "coverage_unknown", "no ingested rows for this harness"
         elif harness not in METERED_HARNESSES:
@@ -1247,6 +1246,8 @@ def day_attribution(steps, anti, anti_last, machines, local_host, manifest, sour
             status, cause = "coverage_unknown", "warehouse coverage is unavailable for this host"
         elif cursor.get("phase") == "inventory":
             status, cause = "backfill_in_progress", inventory_cause(cursor)
+            if overdue:
+                cause += f"; {overdue} unmatched gateway calls exceed the 10m flush grace"
         elif gap is None:
             status, cause = "coverage_unknown", "gateway or warehouse coverage is unavailable for this host"
         elif not gap and not overdue:

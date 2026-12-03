@@ -641,6 +641,22 @@ class MagpieDigestTests(unittest.TestCase):
             self.assertEqual(origin["status"], "coverage_unknown")
             self.assertIn("caller-key reconciliation is ambiguous", origin["cause"])
 
+    def test_recent_codex_ingest_is_fresh_for_both_origins_with_a_shared_label(self):
+        stamp = "2026-12-02T14:33:00Z"
+        machines = [("origin-inventory", "shared-label", None, stamp),
+                    ("origin-incremental", "shared-label", None, stamp)]
+        manifest = {**FRESH_MANIFEST, "origin_cursors": {
+            "origin-inventory": {"phase": "inventory", "backfill_pct": 37},
+            "origin-incremental": {"phase": "incremental"},
+        }}
+        report = readout([], machines=machines, manifest=manifest, magpie=magpie_day())
+        codex = {row["machine_key"]: (row["age_minutes"], row["status"], row["cause"])
+                 for row in report["freshness"]["harnesses"] if row["harness"] == "codex"}
+        self.assertEqual(codex, {
+            "origin-inventory": (27, "fresh", "recent warehouse ingest; inventory backfill 37% done"),
+            "origin-incremental": (27, "fresh", "recent warehouse ingest"),
+        })
+
     def test_ambiguous_origins_keep_keys_distinct_from_literal_host_labels(self):
         machines = [("origin-a", "New host", None, None),
                     ("origin-b", "New host", None, None),
@@ -802,6 +818,19 @@ class MagpieDigestTests(unittest.TestCase):
                 self.assertEqual(counts["gap_calls"], gap)
                 self.assertEqual(counts["status"], "gap")
                 self.assertIn("1 unmatched gateway calls exceed the 10m flush grace", counts["cause"])
+
+    def test_inventory_reports_overdue_gateway_call_with_zero_gap(self):
+        cursor = {"phase": "inventory", "backfill_pct": 37}
+        manifest = {**FRESH_MANIFEST, "origin_cursors": {"origin-local": cursor}}
+        machines = [("origin-local", "hp-code-2", None, FACT_TS)]
+        rows = [step(host="hp-code-2", native_session_id="direct", step_uid="prefix/resp_1")]
+        overdue = gateway_call(native_session="gateway", response_id="resp_2")
+        report = readout(rows, machines=machines, manifest=manifest, magpie=magpie_day([overdue]))
+        counts = report["reconciliation"]["by_host"]["hp-code-2"]
+        self.assertEqual(counts["gap_calls"], 0)
+        self.assertEqual(counts["status"], "backfill_in_progress")
+        self.assertEqual(counts["cause"], "inventory backfill 37% done; "
+                         "1 unmatched gateway calls exceed the 10m flush grace")
 
     def test_unknown_harness_gateway_calls_affect_metered_freshness(self):
         old = "2026-12-02T12:00:00Z"
@@ -1268,6 +1297,12 @@ class MagpieDigestTests(unittest.TestCase):
 
 
 class DigestCostReadoutTests(unittest.TestCase):
+    def test_claude_freshness_sql_excludes_kiro_at_both_scopes(self):
+        predicate = "s.harness_key = 'claude' AND NOT f.cache_unknown"
+        self.assertIn(f"max(f.ts) FILTER (WHERE {predicate}) AS claude,", digest.MACHINE_FRESHNESS_SQL)
+        self.assertIn(f"WHERE f.usage_owner = 'exclusive' AND {predicate}) AS VARCHAR)\n"
+                      "       AS claude_last_ingest_utc", digest.SOURCE_FRESHNESS_SQL)
+
     def test_scratch_workspace_attribution_and_repo_precedence(self):
         scratch = "/home/user/.t3/scratch/2026-11-26-research-pm-ccd22446"
         self.assertEqual(digest.lane("unknown", workspace_root=scratch), "hayek")
