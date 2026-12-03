@@ -342,8 +342,8 @@ tables.
   materialization preserve UIDs; removing it deliberately creates fresh identities
   without reconciliation.
 - **Cycle.** The caller selects an interval (2 s by default) and an input
-  budget. `publish_cycle` publishes one bounded chunk as one `Update` and
-  generation, then returns its generation and completion flag. The caller may
+  budget. `publish_cycle` commits one bounded chunk when there are changes and
+  returns the current generation and completion flag. The caller may
   drain further chunks immediately, yield between them, or stop and resume at
   the next tick; 2 s is neither a transaction deadline nor a promise to finish a
   cold inventory in one cycle. The existing local writer selects its budget via
@@ -353,8 +353,8 @@ tables.
   `min(usize::MAX, i64::MAX)`, validated before opening or creating state. One-shot
   materialization uses zero spacing between chunks and exits after the first
   fresh drain and its final bounded compaction; watch uses a minimum spacing
-  of 2 s between chunk attempts. If a new chain inherits a persisted unfinished
-  replay endpoint, it first finishes that replay and compaction, then runs one
+  of 2 s between chunk attempts. If a silver journal chain inherits a persisted
+  unfinished replay endpoint, it first finishes that replay and compaction, then runs one
   fresh drain whose endpoint is captured after the request registered. Completing
   the inherited endpoint alone never settles the new request. The adapter owns
   checkpoint inspection; semon-asi still treats checkpoints as opaque.
@@ -558,7 +558,23 @@ the step limit is returned whole, alone; otherwise the next session is deferred
 without advancing past its entry. `Pending`, `SourceMissing`, `SourceRestored`
 and `Removed` retain their existing admission and custody meanings.
 
-For a cold read or changed incarnation the SQLite adapter captures the current
+The warehouse adapter takes a SQLite read snapshot for a drain. A full sweep
+pages by descending warehouse source key under a fixed ceiling. Its final page
+reconciles against the full current UID inventory. A committed withdrawal or
+replacement invalidates the old sweep or delta so that reconciliation can mark
+missing sources while retaining their admitted facts.
+
+After inventory, the warehouse resumes from the last covered revision. It
+selects current owners affected by newer committed prefixes or metadata
+amendments, including lineage, shared Claude usage and native parent links.
+Partial batches persist the base revision, fixed endpoint and last visited
+owner. Revisions beyond that endpoint belong to the next drain. A change to
+the Index incarnation, cache receipts, pricing inputs or publication targets
+requires a new full sweep. A matching checkpoint at the current revision
+returns no session changes and reuses the published generation if the durable
+label outbox is also unchanged.
+
+For a cold read or changed incarnation the silver journal adapter captures the current
 maximum journal sequence **S** and maximum current inventory key **K**. It pages
 current Catalog union retained activity keys in binary key order, through K,
 using an exclusive last-key cursor. Each page reads the current complete evidence

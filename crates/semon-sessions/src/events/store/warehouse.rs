@@ -98,7 +98,7 @@ fn source(
     harness: &str,
     ledger: &str,
     append: bool,
-) -> rusqlite::Result<(i64, Option<i64>)> {
+) -> rusqlite::Result<(i64, Option<i64>, bool)> {
     let current = tx.prepare_cached(
         "SELECT s.source,s.harness,s.ledger FROM warehouse_current c JOIN warehouse_source s USING(source) WHERE c.path=?1",
     )?.query_row([path], |r| Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?))).optional()?;
@@ -110,7 +110,7 @@ fn source(
             tx.prepare_cached("UPDATE warehouse_source SET ledger=?1 WHERE source=?2")?
                 .execute(params![ledger, source])?;
         }
-        return Ok((*source, None));
+        return Ok((*source, None, old_ledger != ledger));
     }
     let retired = current.map(|(source, _, _)| source);
     let source = tx
@@ -127,10 +127,62 @@ fn source(
         )?;
     tx.prepare_cached("INSERT INTO warehouse_current(path,source) VALUES(?1,?2) ON CONFLICT(path) DO UPDATE SET source=excluded.source")?
         .execute(params![path,source])?;
-    Ok((source, retired))
+    Ok((source, retired, true))
 }
 
 pub(crate) const PREFIX_WINDOW_MS: i64 = 24 * 60 * 60 * 1_000;
+
+// Prefix receipts cannot be revised at the same byte offset. Use the same
+// clock for analytics-only metadata changes without changing those receipts.
+pub(crate) const ANALYTICS_REVISION: &str =
+    "max(coalesce((SELECT max(revision) FROM warehouse_prefix),0),
+         coalesce((SELECT CAST(value AS INTEGER) FROM meta WHERE key='warehouse_analytics_revision'),0))";
+
+fn next_revision(tx: &Transaction<'_>) -> rusqlite::Result<i64> {
+    tx.prepare_cached(&format!("SELECT {ANALYTICS_REVISION}"))?
+        .query_row([], |row| row.get::<_, i64>(0))?
+        .checked_add(1)
+        .ok_or(rusqlite::Error::InvalidQuery)
+}
+
+fn clear_amendment(tx: &Transaction<'_>, source: i64) -> rusqlite::Result<()> {
+    let key = format!("warehouse_analytics_source/{source}");
+    put(
+        tx,
+        "DELETE FROM meta WHERE key IN (?1,(SELECT value FROM meta WHERE key=?1))",
+        [key],
+    )
+}
+
+fn analytics_amendment(tx: &Transaction<'_>, source: i64) -> rusqlite::Result<()> {
+    let revision = next_revision(tx)?;
+    let key = format!("warehouse_analytics_change/{revision:020}");
+    clear_amendment(tx, source)?;
+    put(
+        tx,
+        "INSERT INTO meta VALUES('warehouse_analytics_revision',?1),
+                                (?2,?3),(?4,?2)
+         ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        params![
+            revision.to_string(),
+            key,
+            source.to_string(),
+            format!("warehouse_analytics_source/{source}")
+        ],
+    )
+}
+
+pub(super) fn analytics_invalidate(tx: &Transaction<'_>, source: i64) -> rusqlite::Result<()> {
+    let revision = next_revision(tx)?;
+    clear_amendment(tx, source)?;
+    put(
+        tx,
+        "INSERT INTO meta VALUES('warehouse_analytics_revision',?1),
+                                ('warehouse_analytics_invalidated_at',?1)
+         ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        [revision.to_string()],
+    )
+}
 
 fn write_prefix(tx: &Transaction<'_>, source: i64, pos: i64, ledger: &str) -> rusqlite::Result<()> {
     let now = crate::model::now_ms();
@@ -141,8 +193,8 @@ fn write_prefix(tx: &Transaction<'_>, source: i64, pos: i64, ledger: &str) -> ru
     )?;
     put(
         tx,
-        "INSERT INTO warehouse_prefix(source,pos,ledger,committed_at,superseded) VALUES(?1,?2,?3,?4,0)",
-        params![source, pos, ledger, now],
+        "INSERT INTO warehouse_prefix(revision,source,pos,ledger,committed_at,superseded) VALUES(?1,?2,?3,?4,?5,0)",
+        params![next_revision(tx)?, source, pos, ledger, now],
     )?;
     let cutoff = now.saturating_sub(PREFIX_WINDOW_MS);
     let mut expired = tx.prepare_cached(
@@ -268,13 +320,16 @@ pub(super) fn write(
     #[cfg(test)]
     let fact_started = SCALE_TIMING.with(|timing| timing.get().map(|_| std::time::Instant::now()));
     let encoded_ledger = json(ledger)?;
-    let (source, retired) = source(tx, path, batch.harness, &encoded_ledger, append)?;
+    let (source, retired, ledger_changed) =
+        source(tx, path, batch.harness, &encoded_ledger, append)?;
     let cursor: Option<(i64, i64)> = tx
         .prepare_cached("SELECT pos,sidecar_revision FROM maintenance_cursor WHERE source=?1")?
         .query_row([source], |row| Ok((row.get(0)?, row.get(1)?)))
         .optional()?;
     let (old_offset, sidecar_revision) = cursor.unwrap_or_default();
-    if cursor.is_none() || old_offset != int(ledger.offset) {
+    let prefix_changed = cursor.is_none() || old_offset != int(ledger.offset);
+    if prefix_changed {
+        clear_amendment(tx, source)?;
         write_prefix(tx, source, int(ledger.offset), &encoded_ledger)?;
     }
     let path = Path::new(path);
@@ -373,12 +428,15 @@ pub(super) fn write(
         batch.harness,
         header_kind.as_deref(),
     )?;
-    tx.prepare_cached(
+    let metadata_changed = tx.prepare_cached(
         "INSERT INTO maintenance_cursor(source,pos,sidecar_revision,eof_witness) VALUES(?1,?2,?3,?4)
          ON CONFLICT(source) DO UPDATE SET pos=excluded.pos,sidecar_revision=excluded.sidecar_revision,eof_witness=excluded.eof_witness
          WHERE maintenance_cursor.pos<>excluded.pos OR maintenance_cursor.sidecar_revision<>excluded.sidecar_revision
             OR maintenance_cursor.eof_witness IS NOT excluded.eof_witness",
     )?.execute(params![source,int(ledger.offset),sidecar_revision,eof_witness])?;
+    if !prefix_changed && (metadata_changed != 0 || ledger_changed) {
+        analytics_amendment(tx, source)?;
+    }
     measurements.record("warehouse_maintenance", started, 1);
     #[cfg(test)]
     if let Some((fact_ns, maintenance_started)) = fact_ns.zip(maintenance_started) {
@@ -913,6 +971,7 @@ pub(super) fn relocate(
             "UPDATE warehouse_source SET carrier=?2,ledger=?3 WHERE source=?1",
             params![source, path, json(ledger)?],
         )?;
+        analytics_amendment(tx, source)?;
     }
     Ok(())
 }
