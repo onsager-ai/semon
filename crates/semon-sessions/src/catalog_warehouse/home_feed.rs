@@ -71,7 +71,10 @@ fn read_source(
             position += 1;
             position <= 60
                 || row.position.last >= since
-                || matches!(runtime.get(&row.owner), Some(&("work" | "wait")))
+                || matches!(
+                    runtime.get(&row.owner).and_then(|runtime| runtime.state),
+                    Some("work" | "wait")
+                )
         });
         snapshot.enrich_with_status(&mut rows, &runtime, false)?;
         (
@@ -158,8 +161,7 @@ fn home_events(
     if row.parent.is_none()
         && row.presentation_kind != Some("Approval review")
         && !events.iter().any(|event| event["status"] == "wait")
-        && ((row.harness == "claude" && state == "idle")
-            || (row.harness == "codex" && state != "work"))
+        && matches!(state, "idle" | "done" | "err" | "off")
     {
         let result = db
             .query_row(

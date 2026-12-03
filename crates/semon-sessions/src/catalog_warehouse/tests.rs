@@ -2505,6 +2505,7 @@ fn warehouse_trace_copilot_pairs_the_terminal_and_prioritizes_abort() {
     };
     let interrupted = read("First");
     assert_eq!(interrupted["turns"][0]["end"]["why"], "interrupted");
+    assert_eq!(interrupted["turns"][0]["end"]["confidence"], "recorded");
     assert_eq!(interrupted["incomplete"], false);
     let unpaired = read("Second");
     assert_eq!(unpaired["turns"][0]["end"]["why"], "unavailable");
@@ -2514,6 +2515,178 @@ fn warehouse_trace_copilot_pairs_the_terminal_and_prioritizes_abort() {
     let replied = read("Second");
     assert_eq!(replied["turns"][0]["end"]["why"], "replied");
     assert_eq!(replied["incomplete"], false);
+}
+
+#[test]
+fn lineage_liveness_preserves_unavailable_member() {
+    use crate::turn_lifecycle::Liveness::{Running, Stopped, Unavailable};
+
+    let running = Running {
+        pid: Some(42),
+        activity: None,
+    };
+    for (first, second) in [(Stopped, Unavailable), (Unavailable, Stopped)] {
+        let mut runtime = RuntimeStatus::default();
+        runtime.observe_liveness(first);
+        assert_eq!(runtime.liveness(), first);
+        runtime.observe_liveness(second);
+        assert_eq!(runtime.liveness(), Unavailable);
+        runtime.observe_liveness(running);
+        runtime.observe_liveness(Unavailable);
+        assert_eq!(runtime.liveness(), running);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn warehouse_catalog_publishes_turn_outcome_separately_from_liveness() {
+    let mut fixture = Fixture::new("common-turn-status");
+    let claude = fixture.claude("claude-session", "Claude prompt");
+    let claude_reply = fs::metadata(&claude).unwrap().len();
+    append_native(
+        &claude,
+        json!({"type":"assistant","sessionId":"claude-session","uuid":"reply",
+            "timestamp":"2026-09-24T00:00:01Z",
+            "message":{"role":"assistant","content":[{"type":"text","text":"Claude answer"}]}}),
+    );
+    scan_file(&claude, "claude", &mut fixture.cache, &mut false).unwrap();
+
+    let codex = fixture.codex("codex-session");
+    let codex_start = fs::metadata(&codex).unwrap().len();
+    append_native(
+        &codex,
+        json!({"type":"event_msg","timestamp":"2026-09-24T00:00:01Z",
+            "payload":{"type":"task_started","turn_id":"codex-turn"}}),
+    );
+    scan_file(&codex, "codex", &mut fixture.cache, &mut false).unwrap();
+
+    let copilot_key = "01234567-89ab-4cde-8123-456789abcdef";
+    let copilot = fixture.copilot(copilot_key);
+    let copilot_start = fs::metadata(&copilot).unwrap().len();
+    append_native(
+        &copilot,
+        json!({"type":"assistant.turn_start","id":"turn-start","data":{"turnId":"0"}}),
+    );
+    scan_file(&copilot, "copilot", &mut fixture.cache, &mut false).unwrap();
+
+    let pids = fixture.options.claude_home.join("sessions");
+    fs::create_dir_all(&pids).unwrap();
+    fs::write(
+        pids.join("42.json"),
+        json!({"sessionId":"claude-session","procStart":777,"status":"waiting"}).to_string(),
+    )
+    .unwrap();
+    let stat = fixture.options.proc_root.join("42/stat");
+    fs::create_dir_all(stat.parent().unwrap()).unwrap();
+    let mut fields = vec!["0"; 20];
+    fields[19] = "777";
+    fs::write(&stat, format!("42 (fixture) {}\n", fields.join(" "))).unwrap();
+    let lock = fixture
+        .options
+        .codex_home
+        .join("thread-writer-locks/codex-session.lock");
+    fs::create_dir_all(lock.parent().unwrap()).unwrap();
+    fs::write(&lock, "").unwrap();
+    let (major, minor, inode) = crate::lock_identity(&lock).unwrap();
+    let locks = fixture.options.proc_root.join("locks");
+    fs::write(
+        &locks,
+        format!("1: FLOCK ADVISORY WRITE 42 {major:x}:{minor:x}:{inode} 0 EOF\n"),
+    )
+    .unwrap();
+
+    let paths = [&*claude, &*codex, &*copilot];
+    let details = |fixture: &Fixture, key| {
+        focused_metadata(&fixture.source(&paths), key)
+            .unwrap()
+            .unwrap()
+            .0
+            .details
+            .unwrap()
+    };
+    let claude_live = details(&fixture, "claude-session");
+    assert_eq!(claude_live["state"], "wait");
+    assert_eq!(
+        claude_live["liveness"],
+        json!({"kind":"running","activity":"waiting"})
+    );
+    assert_eq!(claude_live["last_turn_outcome"], "completed");
+    assert_eq!(claude_live["turn_lifecycle"]["kind"], "inferred_end");
+    assert_eq!(claude_live["turn_lifecycle"]["confidence"], "inferred");
+    assert_eq!(claude_live["turn_lifecycle"]["start_offset"], 0);
+    assert_eq!(claude_live["turn_lifecycle"]["offset"], claude_reply);
+
+    let codex_live = details(&fixture, "codex-session");
+    assert_eq!(codex_live["state"], "work");
+    assert_eq!(codex_live["liveness"]["kind"], "running");
+    assert_eq!(codex_live["last_turn_outcome"], "active");
+    assert_eq!(codex_live["turn_lifecycle"]["kind"], "start");
+    assert_eq!(codex_live["turn_lifecycle"]["start_offset"], codex_start);
+
+    let copilot_open = details(&fixture, copilot_key);
+    assert_eq!(copilot_open["state"], "off");
+    assert_eq!(copilot_open["liveness"]["kind"], "unavailable");
+    assert_eq!(copilot_open["last_turn_outcome"], "active");
+    assert_eq!(copilot_open["live_observation"], false);
+    let list = read_list(
+        &[fixture.source(&paths)],
+        "workspace",
+        &request("limit=10"),
+        None,
+    )
+    .unwrap();
+    for (key, expected) in [
+        ("claude-session", Some("wait")),
+        ("codex-session", Some("work")),
+        (copilot_key, None),
+    ] {
+        let row = list
+            .rows
+            .iter()
+            .find(|row| row.position.key == key)
+            .unwrap();
+        assert_eq!(row.status, expected);
+    }
+
+    append_native(
+        &codex,
+        json!({"type":"event_msg","timestamp":"2026-09-24T00:00:02Z",
+            "payload":{"type":"task_complete","turn_id":"codex-turn"}}),
+    );
+    scan_file(&codex, "codex", &mut fixture.cache, &mut false).unwrap();
+    append_native(
+        &copilot,
+        json!({"type":"assistant.turn_end","id":"turn-end","data":{"turnId":"0"}}),
+    );
+    scan_file(&copilot, "copilot", &mut fixture.cache, &mut false).unwrap();
+    let codex_live = details(&fixture, "codex-session");
+    assert_eq!(codex_live["state"], "idle");
+    assert_eq!(codex_live["last_turn_outcome"], "completed");
+    assert_eq!(codex_live["turn_lifecycle"]["kind"], "terminal");
+    assert_eq!(codex_live["turn_lifecycle"]["start_offset"], codex_start);
+    let copilot_done = details(&fixture, copilot_key);
+    assert_eq!(copilot_done["state"], "done");
+    assert_eq!(copilot_done["liveness"]["kind"], "unavailable");
+    assert_eq!(copilot_done["last_turn_outcome"], "completed");
+    assert_eq!(copilot_done["turn_lifecycle"]["confidence"], "recorded");
+    assert_eq!(
+        copilot_done["turn_lifecycle"]["start_offset"],
+        copilot_start
+    );
+
+    fs::write(&locks, "").unwrap();
+    fs::remove_file(&stat).unwrap();
+    fs::remove_dir(stat.parent().unwrap()).unwrap();
+    for key in ["claude-session", "codex-session"] {
+        let stopped = details(&fixture, key);
+        assert_eq!(stopped["liveness"]["kind"], "stopped");
+        assert_eq!(stopped["state"], "done");
+        assert_eq!(stopped["last_turn_outcome"], "completed");
+    }
+    fs::remove_file(&locks).unwrap();
+    let codex_unavailable = details(&fixture, "codex-session");
+    assert_eq!(codex_unavailable["liveness"]["kind"], "unavailable");
+    assert_eq!(codex_unavailable["last_turn_outcome"], "completed");
 }
 
 #[test]

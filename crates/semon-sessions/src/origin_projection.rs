@@ -131,6 +131,9 @@ impl AnalyticsInput for SqliteAnalyticsInput {
                     }) => (Some(snapshot), Some(after), Some(through), 0, current),
                     Some(Cursor::Replay { after, through }) => (None, None, None, after, through),
                     Some(Cursor::Incremental { after }) => (None, None, None, after, current),
+                    Some(Cursor::WarehouseDelta { .. }) => {
+                        return Err(rusqlite::Error::InvalidQuery);
+                    }
                     None => (Some(current), None, maximum_inventory_key(tx)?, 0, current),
                 };
                 let limit = i64::try_from(budget.max_sessions)
@@ -202,6 +205,7 @@ impl AnalyticsInput for SqliteAnalyticsInput {
                         namespace: namespace.clone(),
                         incarnation: incarnation.into(),
                         cache_receipts: cache_unknown.fingerprint().into(),
+                        warehouse_versions: None,
                         cursor: phase,
                     })?,
                     namespace,
@@ -432,7 +436,7 @@ fn prices(
     decode_prices(&snapshot, fingerprint)
 }
 
-fn decode_prices(snapshot: &str, fingerprint: &str) -> rusqlite::Result<Vec<Price>> {
+pub(crate) fn decode_prices(snapshot: &str, fingerprint: &str) -> rusqlite::Result<Vec<Price>> {
     let rates = crate::pricing::runtime::recorded_rates(snapshot, fingerprint)
         .map_err(|_| rusqlite::Error::InvalidQuery)?;
     rates
@@ -480,7 +484,17 @@ struct Checkpoint {
     namespace: String,
     incarnation: String,
     cache_receipts: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    warehouse_versions: Option<WarehouseVersions>,
     cursor: Cursor,
+}
+
+#[derive(PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WarehouseVersions {
+    schema: u32,
+    targets: semon_asi::Versions,
+    historical_prices: Option<String>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -497,6 +511,11 @@ enum Cursor {
     Replay {
         after: i64,
         through: i64,
+    },
+    WarehouseDelta {
+        base: i64,
+        through: i64,
+        after_owner: i64,
     },
 }
 
@@ -524,6 +543,11 @@ fn decode_checkpoint(value: &str) -> rusqlite::Result<Checkpoint> {
             } => *snapshot >= 0 && after < through,
             Cursor::Incremental { after } => *after >= 0,
             Cursor::Replay { after, through } => *after >= 0 && after < through,
+            Cursor::WarehouseDelta {
+                base,
+                through,
+                after_owner,
+            } => *base >= 0 && base < through && *after_owner > 0,
         }
     {
         return Err(rusqlite::Error::InvalidQuery);
@@ -558,6 +582,7 @@ fn validate_cursor(
         }
         Cursor::Incremental { after } => (*after, *after),
         Cursor::Replay { after, through } => (*after, *through),
+        Cursor::WarehouseDelta { .. } => return Err(rusqlite::Error::InvalidQuery),
     };
     for anchor in [sequence, endpoint] {
         if anchor > current

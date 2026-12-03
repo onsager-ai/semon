@@ -29,6 +29,10 @@ impl SeedInterval {
     }
 
     fn validate(&self, learned_at: i64) -> io::Result<()> {
+        self.validate_date(learned_at, false)
+    }
+
+    fn validate_date(&self, learned_at: i64, published_utc_day: bool) -> io::Result<()> {
         let (provider, model) = self.model_key();
         let context = || format!("provider {provider} model {model} at {}", self.valid_from);
         if (provider != GOOGLE && !REQUIRED_PROVIDERS.contains(&provider))
@@ -79,9 +83,11 @@ impl SeedInterval {
             })
             .and_then(|timestamp| chrono::DateTime::parse_from_rfc3339(timestamp).ok());
         if citation.is_none_or(|date| {
+            let at = date.timestamp_millis();
             date.offset().local_minus_utc() != 0
                 || date.timestamp_subsec_nanos() != 0
-                || date.timestamp_millis() != self.valid_from
+                || (at != self.valid_from
+                    && !(published_utc_day && at - at.rem_euclid(86_400_000) == self.valid_from))
         }) {
             return Err(invalid(format!(
                 "{}: invalid effective_date_source",
@@ -90,6 +96,73 @@ impl SeedInterval {
         }
         Ok(())
     }
+}
+
+/// Add reviewed published prices to the effective catalog. A later runtime
+/// observation can supersede the latest published interval. Keep the raw
+/// observation cache intact, including observations before published coverage.
+pub(super) fn add_bundled_google_history(table: &mut EffectiveTable) {
+    const BUNDLED_AT: i64 = 1_796_169_600_000; // 2026-12-02T00:00:00Z
+    static SEED: std::sync::OnceLock<Vec<SeedInterval>> = std::sync::OnceLock::new();
+    let seed = SEED.get_or_init(|| {
+        let mut rows: Vec<SeedInterval> =
+            serde_json::from_str(include_str!("google-history.json")).expect("bundled Google seed");
+        for row in &rows {
+            row.validate_date(BUNDLED_AT, true)
+                .expect("valid bundled Google rate and citation");
+        }
+        rows.sort_by(|a, b| {
+            (a.model_key(), a.selector, a.valid_from).cmp(&(
+                b.model_key(),
+                b.selector,
+                b.valid_from,
+            ))
+        });
+        rows
+    });
+    let models = table.history.entry(GOOGLE.into()).or_default();
+    for group in seed.chunk_by(|a, b| a.model == b.model && a.selector == b.selector) {
+        let first = &group[0];
+        let latest = &group[group.len() - 1];
+        let series = models.entry(first.model.clone()).or_default();
+        let index = series
+            .iter()
+            .position(|s| s.selector == first.selector)
+            .unwrap_or_else(|| {
+                series.push(Series {
+                    selector: first.selector,
+                    intervals: Vec::new(),
+                });
+                series.len() - 1
+            });
+        let intervals = &mut series[index].intervals;
+        let start = intervals.partition_point(|i| i.valid_from < first.valid_from);
+        let end = intervals.partition_point(|i| i.valid_from < latest.valid_from);
+        let cutoff = intervals.get(end).map_or(i64::MAX, |i| i.valid_from);
+        if let Some(prior) = intervals[..start].last_mut()
+            && prior.valid_to.is_none_or(|to| to > first.valid_from)
+        {
+            prior.valid_to = Some(first.valid_from);
+        }
+        intervals.splice(
+            start..end,
+            group.iter().filter_map(|entry| {
+                let to = entry.valid_to.min(cutoff);
+                (entry.valid_from < to).then(|| Interval {
+                    valid_from: entry.valid_from,
+                    valid_to: (to != i64::MAX).then_some(to),
+                    learned_at: BUNDLED_AT,
+                    effective_date_source: Some(entry.effective_date_source.clone()),
+                    amount: entry.amount,
+                    source: entry.source.clone(),
+                })
+            }),
+        );
+    }
+    table.validate().expect("valid bundled Google rate history");
+    table
+        .seal()
+        .expect("bundled Google rate history serializes");
 }
 
 /// Summary of a proposed or applied history import.
@@ -308,6 +381,37 @@ mod tests {
 
     fn typed(rows: Value) -> Vec<SeedInterval> {
         serde_json::from_value(rows).unwrap()
+    }
+
+    #[test]
+    fn bundled_argon_cutover_applies_with_a_saved_promo_observation() {
+        let id = "gemini-4-argon";
+        let cutover = 1_796_083_200_000_i64;
+        let mut catalog: Value =
+            serde_json::from_slice(include_bytes!("../fixtures/models-dev.json")).unwrap();
+        catalog[GOOGLE] = json!({
+            "id": GOOGLE,
+            "models": { (id): {"id": id, "cost": {"input": 2, "cache_read": 0.10, "output": 10}} }
+        });
+        let observe =
+            |at, catalog: &Value| adapt(&serde_json::to_vec(catalog).unwrap(), at as u64).unwrap();
+        let promo = observe(cutover - 100, &catalog);
+        let mut effective = promo.clone();
+        add_bundled_google_history(&mut effective);
+        let input =
+            |table: &EffectiveTable, at| table.execution_price(GOOGLE, id, at).unwrap().input;
+        assert_eq!(input(&effective, cutover - 101), Some(2.0));
+        assert_eq!(input(&effective, cutover - 1), Some(2.0));
+        assert_eq!(input(&effective, cutover), Some(4.0));
+
+        catalog[GOOGLE]["models"][id]["cost"]["input"] = json!(5);
+        let mut later = observe(cutover + 100, &catalog);
+        later.observe_rates(Some(&promo)).unwrap();
+        add_bundled_google_history(&mut later);
+        assert_eq!(input(&later, cutover - 1), Some(2.0));
+        assert_eq!(input(&later, cutover + 99), Some(4.0));
+        assert_eq!(input(&later, cutover + 100), Some(5.0));
+        assert!(recorded_rates(&recorded_snapshot(&later), &later.fingerprint).is_ok());
     }
 
     #[test]

@@ -1100,13 +1100,14 @@ impl PidFile {
         self.status.as_deref() == Some("waiting") || self.waiting_for.is_some()
     }
 
-    pub(crate) fn observed_state(&self) -> &'static str {
+    pub(crate) fn observed_activity(&self) -> crate::turn_lifecycle::Activity {
+        use crate::turn_lifecycle::Activity;
         if self.waiting() {
-            "wait"
+            Activity::Waiting
         } else if self.busy() {
-            "work"
+            Activity::Working
         } else {
-            "idle"
+            Activity::Idle
         }
     }
 }

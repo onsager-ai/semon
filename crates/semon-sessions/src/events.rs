@@ -103,7 +103,8 @@ pub(crate) fn set_claude_sidecar_hook(hook: impl FnOnce() + 'static) {
 /// v39: activity steps retain exact Codex call provenance for transcript anchors.
 /// v41: usage and compaction signals retain physical record ordinals for ASI anchors.
 /// v42: retain the next physical record ordinal for qualified Copilot sources.
-pub(crate) const CACHE_VERSION: u32 = 42;
+/// v43: publish anchored turn lifecycle facts across native harnesses.
+pub(crate) const CACHE_VERSION: u32 = 43;
 
 pub(crate) type FileRevision = (u64, u64, u64, [u8; 32], [u8; 32], Option<i128>);
 
@@ -3982,7 +3983,14 @@ fn parse(
             if harness == "codex"
                 && let Ok(record) = &record
             {
+                let had_turn = summary.codex_turn.last.is_some();
                 summary.codex_turn.observe(record, line_offset);
+                if let Some(batch) = &mut index.warehouse_observations
+                    && had_turn
+                    && summary.codex_turn.last.is_none()
+                {
+                    batch.push(line_offset, 0, Fact::TurnInvalidated);
+                }
                 if let Some(batch) = &mut index.warehouse_observations
                     && let Some(turn) = &summary.codex_turn.last
                     && turn.offset == line_offset
@@ -3990,13 +3998,16 @@ fn parse(
                     batch.push(
                         line_offset,
                         0,
-                        Fact::CodexTurn {
+                        Fact::Turn {
                             thread_id: turn.thread_id.clone(),
                             turn_id: turn.turn_id.clone(),
-                            phase: turn.phase.clone(),
+                            interaction_id: None,
+                            phase: turn.phase,
+                            start_offset: summary.codex_turn.start_offset,
+                            evidence_offset: None,
                         },
                     );
-                    if turn.phase == crate::codex_lifecycle::TurnPhase::Completed
+                    if turn.phase == crate::TurnPhase::Completed
                         && let Some(outcome) = field(&record["payload"], "last_agent_message")
                             .and_then(worker_outcome::Outcome::parse)
                     {
@@ -4108,6 +4119,7 @@ fn parse(
             }
             _ => {
                 index.warehouse_fact(line_offset, 0, || Fact::Gap);
+                invalidate_copilot_turn(index, line_offset);
                 gap(index, line_offset);
                 if let Some(event) = index
                     .events
@@ -7471,10 +7483,22 @@ pub(crate) fn codex(summary: &mut FileIndex, record: &Value, offset: u64) -> boo
     false
 }
 
+fn invalidate_copilot_turn(summary: &mut FileIndex, offset: u64) {
+    if summary
+        .copilot
+        .as_mut()
+        .and_then(|index| index.turn.take())
+        .is_some()
+    {
+        summary.warehouse_fact(offset, 0, || Fact::TurnInvalidated);
+    }
+}
+
 /// Native Copilot records preserve exact physical event and call identities.
 pub(crate) fn copilot(summary: &mut FileIndex, record: &Value, offset: u64) {
     let Some(identity) = field(record, "id").filter(|id| !id.is_empty()) else {
         summary.warehouse_fact(offset, 0, || Fact::Gap);
+        invalidate_copilot_turn(summary, offset);
         gap(summary, offset);
         return;
     };
@@ -7497,7 +7521,16 @@ pub(crate) fn copilot(summary: &mut FileIndex, record: &Value, offset: u64) {
         .insert(identity.to_owned())
     {
         summary.warehouse_fact(offset, 0, || Fact::Gap);
+        invalidate_copilot_turn(summary, offset);
         return;
+    }
+    if let Some(fact) = summary
+        .copilot
+        .as_mut()
+        .expect("initialized")
+        .observe_turn(record, offset)
+    {
+        summary.warehouse_fact(offset, 0, || fact);
     }
     let time = record_time(record);
     summary.warehouse_fact(offset, 0, || Fact::Record {

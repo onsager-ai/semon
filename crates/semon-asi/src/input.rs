@@ -198,6 +198,7 @@ pub struct ManagedTurn {
     pub timing: ManagedTiming,
     pub executed_model: Option<String>,
     pub usage: ManagedUsage,
+    pub usd_est: Option<f64>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

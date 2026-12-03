@@ -69,6 +69,17 @@ impl Fixture {
     }
 
     fn seed_codex(&self, id: &str, parent: Option<&str>, cache_write: u64) {
+        self.seed_codex_with_context(id, parent, cache_write, "/work/synthetic", None);
+    }
+
+    fn seed_codex_with_context(
+        &self,
+        id: &str,
+        parent: Option<&str>,
+        cache_write: u64,
+        cwd: &str,
+        branch: Option<&str>,
+    ) {
         let path = self
             .options
             .codex_home
@@ -76,7 +87,8 @@ impl Fixture {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         let records = [
             json!({"type":"session_meta", "timestamp":"2026-11-24T00:00:00Z", "payload":{
-                "id":id, "cwd":"/work/synthetic", "originator":"codex_exec",
+                "id":id, "cwd":cwd, "originator":"codex_exec",
+                "git":branch.map(|branch| json!({"branch":branch})),
                 "thread_source":if parent.is_some() { "subagent" } else { "user" },
                 "parent_thread_id":parent, "agent_path":parent.map(|_| "root/worker")
             }}),
@@ -125,6 +137,331 @@ fn append(path: &Path, id: &str, index: u32) {
     .unwrap();
 }
 
+#[test]
+fn bounded_inventory_keeps_its_cursor_and_ceiling_when_the_index_advances() {
+    let fixture = Fixture::new("bounded-index-advances");
+    let first = fixture.seed("first");
+    fixture.admit();
+    fixture.seed("second");
+    fixture.admit();
+    let mut input = fixture.open().with_bounded_drain(true);
+    let opening_revision = input.revision;
+    let opening_ceiling = input.through;
+    let partial = input.read_admitted(None, BUDGET).unwrap();
+    assert!(!partial.complete);
+    assert!(matches!(&partial.changes[..], [
+        SessionChange::SourceRestored { .. }, SessionChange::Admitted(session)
+    ] if session.session.native_session_id == "second"));
+    drop(input);
+
+    append(&first, "first", 2);
+    fixture.seed("third");
+    fixture.admit();
+    let mut resumed = fixture.open().with_bounded_drain(true);
+    assert!(resumed.revision > opening_revision);
+    assert!(resumed.through > opening_ceiling);
+    let final_batch = resumed
+        .read_admitted(Some(&partial.checkpoint), BUDGET)
+        .unwrap();
+    assert!(final_batch.complete);
+    assert!(matches!(&final_batch.changes[..], [
+        SessionChange::SourceRestored { .. }, SessionChange::Admitted(session)
+    ] if session.session.native_session_id == "first"));
+    assert!(matches!(
+        &final_batch.reconciliation,
+        Reconciliation::ReplaceNamespace { session_uids }
+            if session_uids.contains(&session_uid(NAMESPACE, &("claude".into(), "third".into())))
+    ));
+    assert!(matches!(
+        decode_checkpoint(&final_batch.checkpoint).unwrap().cursor,
+        Cursor::Incremental { after } if after == opening_revision
+    ));
+    let next = drain(&mut resumed);
+    assert_eq!(next.len(), 3);
+    assert_eq!(
+        next[&session_uid(NAMESPACE, &("claude".into(), "first".into()))]
+            .steps
+            .len(),
+        2
+    );
+}
+
+#[test]
+fn incremental_delta_resumes_across_snapshots_and_preserves_unaffected_sessions() {
+    let fixture = Fixture::new("incremental-resume");
+    let first = fixture.seed("first");
+    fixture.admit();
+    let second = fixture.seed("second");
+    fixture.seed("historical");
+    fixture.admit();
+    let mut store = Store::open(&fixture.root.join("warehouse-analytics")).unwrap();
+    let mut input = fixture.open();
+    let base = input.revision;
+    let versions = input.versions().targets;
+    let initial = publish_cycle(
+        &mut store,
+        &mut input,
+        NAMESPACE,
+        versions,
+        InputBudget::default(),
+    )
+    .unwrap();
+    assert!(initial.complete);
+    let idle = input
+        .read_admitted(Some(&store.manifest().checkpoints[NAMESPACE]), BUDGET)
+        .unwrap();
+    assert!(idle.complete);
+    assert!(idle.changes.is_empty());
+    assert_eq!(idle.reconciliation, Reconciliation::Incremental);
+    assert_eq!(idle.checkpoint, store.manifest().checkpoints[NAMESPACE]);
+    drop(input);
+
+    let original = store.live_map().clone();
+    let publish = |store: &mut Store, input: &mut WarehouseAnalyticsInput| {
+        let versions = input.versions().targets;
+        publish_cycle(store, input, NAMESPACE, versions, BUDGET).unwrap()
+    };
+    let idle = publish(&mut store, &mut fixture.open());
+    assert_eq!(idle, initial);
+
+    append(&first, "first", 2);
+    append(&second, "second", 2);
+    fixture.seed_codex("fresh", None, 0);
+    fixture.admit();
+    let mut input = fixture.open();
+    let endpoint = input.revision;
+    assert!(endpoint > base);
+    let partial = publish(&mut store, &mut input);
+    assert!(!partial.complete);
+    drop(input);
+    let first_uid = "fixture/claude/first";
+    let second_uid = "fixture/claude/second";
+    let historical_uid = "fixture/claude/historical";
+    let fresh_uid = "fixture/codex/fresh";
+    assert_ne!(store.live_map()[first_uid], original[first_uid]);
+    assert_eq!(store.live_map()[second_uid], original[second_uid]);
+    assert_eq!(store.live_map()[historical_uid], original[historical_uid]);
+    assert!(matches!(
+        decode_checkpoint(&store.manifest().checkpoints[NAMESPACE]).unwrap().cursor,
+        Cursor::WarehouseDelta { base: saved, through, .. } if saved == base && through == endpoint
+    ));
+
+    // A second append to an already visited source is beyond this endpoint.
+    append(&first, "first", 3);
+    fixture.admit();
+    let resume = |store: &Store| {
+        WarehouseAnalyticsInput::open_resume(
+            &fixture.options,
+            NAMESPACE,
+            None,
+            Some(&store.manifest().checkpoints[NAMESPACE]),
+        )
+        .unwrap()
+        .unwrap()
+    };
+    let mut input = resume(&store);
+    assert!(!publish(&mut store, &mut input).complete);
+    assert_ne!(store.live_map()[second_uid], original[second_uid]);
+    assert_eq!(store.live_map()[first_uid], partial.generation as i64);
+    drop(input);
+    let mut input = resume(&store);
+    assert!(publish(&mut store, &mut input).complete);
+    drop(input);
+    assert!(store.live_map().contains_key(fresh_uid));
+    assert!(matches!(
+        decode_checkpoint(&store.manifest().checkpoints[NAMESPACE]).unwrap().cursor,
+        Cursor::Incremental { after } if after == endpoint
+    ));
+
+    let mut input = fixture.open();
+    let batch = input
+        .read_admitted(Some(&store.manifest().checkpoints[NAMESPACE]), BUDGET)
+        .unwrap();
+    assert!(batch.complete);
+    assert!(matches!(
+        batch.changes.as_slice(),
+        [SessionChange::SourceRestored { .. }, SessionChange::Admitted(session)]
+            if session.session_uid == first_uid && session.steps.len() == 3
+    ));
+    assert!(publish(&mut store, &mut input).complete);
+    assert!(matches!(
+        decode_checkpoint(&store.manifest().checkpoints[NAMESPACE]).unwrap().cursor,
+        Cursor::Incremental { after } if after == input.revision
+    ));
+    assert_eq!(store.live_map().len(), 4);
+    assert_eq!(store.live_map()[historical_uid], original[historical_uid]);
+}
+
+#[test]
+fn invalid_incremental_checkpoint_restarts_inventory_at_newest_source() {
+    let fixture = Fixture::new("incremental-guards");
+    fixture.seed("older");
+    fixture.admit();
+    fixture.seed("newer");
+    fixture.admit();
+    let mut input = fixture.open();
+    let initial = input.read_admitted(None, InputBudget::default()).unwrap();
+    assert!(initial.complete);
+    for (path, value) in [
+        ("/namespace", json!("other")),
+        ("/incarnation", json!("00000000000000000000000000000000")),
+        ("/cache_receipts", json!("previous")),
+        ("/warehouse_versions/schema", json!(7)),
+        ("/warehouse_versions/targets/rules", json!(0)),
+        ("/warehouse_versions/targets/transform", json!(0)),
+        ("/warehouse_versions/targets/price", json!("previous")),
+        ("/warehouse_versions/historical_prices", json!("previous")),
+        ("/cursor/after", json!(input.revision + 1)),
+    ] {
+        let mut previous: serde_json::Value = serde_json::from_str(&initial.checkpoint).unwrap();
+        *previous.pointer_mut(path).unwrap() = value;
+        let batch = input
+            .read_admitted(Some(&previous.to_string()), BUDGET)
+            .unwrap();
+        assert!(!batch.complete, "{path}");
+        assert!(matches!(
+            decode_checkpoint(&batch.checkpoint).unwrap().cursor,
+            Cursor::Inventory { .. }
+        ));
+        assert!(
+            matches!(
+                batch.changes.as_slice(),
+                [SessionChange::SourceRestored { .. }, SessionChange::Admitted(session)]
+                    if session.session.native_session_id == "newer"
+            ),
+            "{path}"
+        );
+    }
+}
+
+#[test]
+fn incremental_parent_admission_revisits_an_unchanged_codex_child() {
+    let fixture = Fixture::new("incremental-parent");
+    fixture.seed_codex("child", Some("parent"), 0);
+    fixture.seed_codex("unrelated", None, 0);
+    fixture.admit();
+    let budget = InputBudget::default();
+    let initial = fixture.open().read_admitted(None, budget).unwrap();
+    assert!(initial.complete);
+    fixture.seed_codex("parent", None, 0);
+    fixture.admit();
+    let batch = fixture
+        .open()
+        .read_admitted(Some(&initial.checkpoint), budget)
+        .unwrap();
+    assert!(batch.complete);
+    let parents: BTreeMap<_, _> = batch
+        .changes
+        .into_iter()
+        .filter_map(|change| match change {
+            SessionChange::Admitted(session) => Some((
+                session.session.native_session_id,
+                session.session.parent_session_uid,
+            )),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        parents,
+        BTreeMap::from([
+            ("child".into(), Some("fixture/codex/parent".into())),
+            ("parent".into(), None),
+        ])
+    );
+}
+
+#[test]
+fn incremental_sidecar_admission_keeps_the_prefix_and_revisits_its_owner() {
+    let fixture = Fixture::new("incremental-sidecar");
+    let parent = fixture.seed("parent");
+    let child = parent
+        .parent()
+        .unwrap()
+        .join("parent/subagents/agent-child.jsonl");
+    fs::create_dir_all(child.parent().unwrap()).unwrap();
+    fs::write(&child, []).unwrap();
+    append(&child, "child", 2);
+    fixture.admit();
+    let prefix_revision = |input: &WarehouseAnalyticsInput| {
+        input
+            .connection
+            .query_row("SELECT max(revision) FROM warehouse_prefix", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .unwrap()
+    };
+    let mut input = fixture.open();
+    let prefix = prefix_revision(&input);
+    let initial = input.read_admitted(None, InputBudget::default()).unwrap();
+    drop(input);
+    fs::write(
+        child.with_extension("meta.json"),
+        json!({"gitBranch":"extra"}).to_string(),
+    )
+    .unwrap();
+    fixture.admit();
+
+    let mut input = fixture.open();
+    assert_eq!(prefix_revision(&input), prefix);
+    let batch = input
+        .read_admitted(Some(&initial.checkpoint), BUDGET)
+        .unwrap();
+    assert!(batch.complete);
+    assert_eq!(batch.reconciliation, Reconciliation::Incremental);
+    assert_ne!(batch.checkpoint, initial.checkpoint);
+    assert!(matches!(
+        batch.changes.as_slice(),
+        [SessionChange::SourceRestored { .. }, SessionChange::Admitted(session)]
+            if session.session_uid == "fixture/claude/child"
+    ));
+}
+
+#[test]
+fn missing_and_uninitialized_indexes_cannot_resume_a_saved_inventory() {
+    let fixture = Fixture::new("bounded-cold-index");
+    fixture.seed("first");
+    fixture.seed("second");
+    fixture.admit();
+    let partial = fixture.open().read_admitted(None, BUDGET).unwrap();
+    assert!(!partial.complete);
+
+    let mut options = fixture.options.clone();
+    options.cache = fixture.root.join("state/blank.json");
+    let resume = || {
+        WarehouseAnalyticsInput::open_resume(&options, NAMESPACE, None, Some(&partial.checkpoint))
+            .unwrap()
+    };
+    assert!(resume().is_none());
+    drop(Connection::open(crate::analytics_index_path(&options.cache)).unwrap());
+    assert!(resume().is_none());
+}
+
+#[test]
+fn expired_wall_budget_still_commits_one_batch() {
+    let fixture = Fixture::new("bounded-wall");
+    fixture.seed("first");
+    fixture.seed("second");
+    let index = crate::analytics_index_path(&fixture.options.cache);
+    let root = crate::analytics_store_root(&index).unwrap();
+    let initialized = crate::analytics::initialize(&index, None, || false).unwrap();
+    let mut config =
+        crate::AnalyticsWriterConfig::new(initialized.binding.namespace, index, root.clone());
+    config.input_budget = BUDGET;
+    config.max_wall_time = Some(Duration::ZERO);
+    fixture.admit();
+    let handle = initialized
+        .owner
+        .start_warehouse(config, fixture.options.clone())
+        .unwrap();
+    assert_eq!(
+        handle.publish_and_wait(),
+        crate::AnalyticsWriterStatus::Partial { batches: 1 }
+    );
+    handle.stop_and_join();
+    let manifest = semon_asi::read_manifest(&root).unwrap().unwrap();
+    assert_eq!(semon_asi::read_live_map(&root, &manifest).unwrap().len(), 1);
+}
+
 fn drain(
     input: &mut impl AnalyticsInput<Error = rusqlite::Error>,
 ) -> BTreeMap<String, semon_asi::AdmittedSession> {
@@ -165,6 +502,113 @@ fn logical_rows(
     rows.values()
         .map(|session| project(session).unwrap())
         .collect()
+}
+
+#[test]
+fn warehouse_repo_uses_local_git_metadata_and_caches_by_cwd() {
+    let fixture = Fixture::new("repo-origin");
+    fixture.admit();
+    let repo_dir = fixture.root.join("work/repo");
+    fs::create_dir_all(repo_dir.join(".git")).unwrap();
+    fs::write(
+        repo_dir.join(".git/config"),
+        "[remote \"origin\"]\n\turl = https://github.com/example/project.git\n",
+    )
+    .unwrap();
+    let cwd = repo_dir.to_string_lossy().into_owned();
+    let input = fixture.open();
+
+    let first = input.repo(Some(&cwd)).unwrap();
+    assert_eq!(first.key, "github.com/example/project");
+    assert_eq!(first.repo_id.as_deref(), Some("github.com/example/project"));
+    fs::remove_file(repo_dir.join(".git/config")).unwrap();
+    assert_eq!(input.repo(Some(&cwd)).unwrap(), first);
+}
+
+#[test]
+fn warehouse_admission_projects_repo_and_branch_only_for_git_cwds() {
+    use semon_asi::Cell;
+
+    let fixture = Fixture::new("repo-branch-projection");
+    let repo_dir = fixture.root.join("work/repo");
+    fs::create_dir_all(repo_dir.join(".git/refs/heads")).unwrap();
+    fs::write(
+        repo_dir.join(".git/config"),
+        "[remote \"origin\"]\n\turl = https://github.com/example/project.git\n",
+    )
+    .unwrap();
+    fs::write(repo_dir.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    fs::write(repo_dir.join(".git/refs/heads/main"), "0123456789abcdef\n").unwrap();
+    let repo_cwd = repo_dir.to_string_lossy().into_owned();
+    let non_git_cwd = fixture.root.join("scratch");
+    fs::create_dir_all(&non_git_cwd).unwrap();
+    let non_git_cwd = non_git_cwd.to_string_lossy().into_owned();
+
+    fixture.seed_codex_with_context("git-session", None, 0, &repo_cwd, Some("main"));
+    fixture.seed_codex_with_context("non-git-session", None, 0, &non_git_cwd, Some("topic"));
+    fixture.admit();
+
+    let rows = drain(&mut fixture.open());
+    let git_session = &rows["fixture/codex/git-session"];
+    assert_eq!(git_session.session.repo.key, "github.com/example/project");
+    assert_eq!(git_session.session.branch.as_deref(), Some("main"));
+    let git_projection = project(git_session).unwrap();
+    assert_eq!(
+        git_projection.tables["dim_repo"][0]["repo_key"],
+        Cell::Text(Some("github.com/example/project".into()))
+    );
+    assert!(
+        git_projection.tables["fact_step"].iter().all(|row| {
+            row["repo_key"] == Cell::Text(Some("github.com/example/project".into()))
+        })
+    );
+
+    let non_git_session = &rows["fixture/codex/non-git-session"];
+    assert_eq!(non_git_session.session.repo.key, UNKNOWN_REPO_KEY);
+    assert_eq!(non_git_session.session.branch, None);
+    let non_git_projection = project(non_git_session).unwrap();
+    assert_eq!(
+        non_git_projection.tables["dim_repo"][0]["repo_key"],
+        Cell::Text(Some(UNKNOWN_REPO_KEY.into()))
+    );
+    assert!(
+        non_git_projection.tables["fact_step"]
+            .iter()
+            .all(|row| { row["repo_key"] == Cell::Text(Some(UNKNOWN_REPO_KEY.into())) })
+    );
+}
+
+#[test]
+fn warehouse_repo_keeps_non_git_and_missing_cwd_unknown() {
+    let fixture = Fixture::new("repo-unknown");
+    fixture.admit();
+    let cwd = fixture.root.join("scratch");
+    fs::create_dir_all(&cwd).unwrap();
+    let input = fixture.open();
+
+    assert_eq!(
+        input.repo(Some(cwd.to_str().unwrap())).unwrap().key,
+        UNKNOWN_REPO_KEY
+    );
+    assert_eq!(input.repo(None).unwrap().key, UNKNOWN_REPO_KEY);
+}
+
+#[test]
+fn warehouse_repo_recorded_facts_do_not_inspect_local_git() {
+    let fixture = Fixture::new("repo-recorded");
+    fixture.admit();
+    let repo_dir = fixture.root.join("work/repo");
+    fs::create_dir_all(repo_dir.join(".git")).unwrap();
+    fs::write(
+        repo_dir.join(".git/config"),
+        "[remote \"origin\"]\n\turl = https://github.com/example/project.git\n",
+    )
+    .unwrap();
+    let cwd = repo_dir.to_string_lossy().into_owned();
+    let mut input = fixture.open();
+    input.machine = MachineFacts::Recorded(Box::default());
+
+    assert_eq!(input.repo(Some(&cwd)).unwrap().key, UNKNOWN_REPO_KEY);
 }
 
 #[test]
@@ -648,14 +1092,15 @@ fn claude_agent_without_sidecar_keeps_storage_parent() {
 #[test]
 fn watch_rescan_pins_a_drain_and_sees_next_append() {
     let fixture = Fixture::new("watch");
-    fixture.seed("a");
-    let path = fixture.seed("b");
+    let path = fixture.seed("a");
+    fixture.admit();
+    fixture.seed("b");
     fixture.admit();
     let mut input = fixture.open();
     let first = input.read_admitted(None, BUDGET).unwrap();
     assert!(!first.complete);
     assert_eq!(input.read_admitted(None, BUDGET).unwrap(), first);
-    append(&path, "b", 2);
+    append(&path, "a", 2);
     fixture.admit();
     let pinned = input
         .read_admitted(Some(&first.checkpoint), BUDGET)
@@ -670,11 +1115,11 @@ fn watch_rescan_pins_a_drain_and_sees_next_append() {
     };
     assert_eq!(
         (session.session_uid.as_str(), session.steps.len()),
-        ("fixture/claude/b", 1)
+        ("fixture/claude/a", 1)
     );
     drop(input);
     let updated = drain(&mut fixture.open());
-    assert_eq!(updated["fixture/claude/b"].steps.len(), 2);
+    assert_eq!(updated["fixture/claude/a"].steps.len(), 2);
 }
 
 #[test]
@@ -761,6 +1206,12 @@ fn next_inventory_reflects_replacement_and_committed_withdrawal() {
     fixture.admit();
     assert_eq!(drain(&mut fixture.open()).len(), 1);
     producer.retain(&BTreeSet::new(), &mut false);
+    let mut input = fixture.open();
+    assert!(matches!(
+        input.read_admitted(Some(&store.manifest().checkpoints[NAMESPACE]), BUDGET)
+            .unwrap().reconciliation,
+        Reconciliation::ReplaceNamespace { session_uids } if session_uids.is_empty()
+    ));
     publish(&mut store);
     assert!(store.live_map().contains_key(uid));
     assert!(store.manifest().source_missing.contains_key(uid));

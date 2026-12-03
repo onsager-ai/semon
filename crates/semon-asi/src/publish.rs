@@ -60,8 +60,9 @@ pub struct PublishProgress {
 /// not a claim that every retained session has those recorded versions. The
 /// transform target is always the current pure projection version. A
 /// `ReplaceNamespace` batch marks prior live sessions absent from its complete
-/// namespace UID inventory source-missing; it retains their facts. Each call
-/// publishes one chunk. The caller controls draining/yielding and the 2 s cadence.
+/// namespace UID inventory source-missing; it retains their facts. A complete,
+/// unchanged chunk reuses the current generation when the durable outbox is idle.
+/// The caller controls draining/yielding and the 2 s cadence.
 pub fn publish_cycle<C: Clock, I: AnalyticsInput>(
     store: &mut Store<C>,
     input: &mut I,
@@ -84,9 +85,36 @@ pub fn publish_cycle<C: Clock, I: AnalyticsInput>(
         )));
     }
     let complete = batch.complete;
-    let generation = update_for_batch(store, batch, versions, false)
-        .and_then(|update| store.publish(&update))
-        .map_err(PublishError::Store)?;
+    let unchanged = complete
+        && batch.changes.is_empty()
+        && matches!(
+            batch.reconciliation,
+            crate::input::Reconciliation::Incremental
+        )
+        && checkpoint == Some(batch.checkpoint.as_str())
+        && versions == store.manifest().versions;
+    let generation = if unchanged {
+        // Native input can be idle while the durable outbox still has labels.
+        let mut tables = Vec::new();
+        let durable_revision =
+            crate::durable::append_export(store, &mut tables).map_err(PublishError::Store)?;
+        if tables.is_empty() && durable_revision == store.manifest().durable_revision {
+            store.manifest().generation
+        } else {
+            store
+                .publish(&Update {
+                    tables,
+                    durable_revision,
+                    versions,
+                    ..Update::default()
+                })
+                .map_err(PublishError::Store)?
+        }
+    } else {
+        update_for_batch(store, batch, versions, false)
+            .and_then(|update| store.publish(&update))
+            .map_err(PublishError::Store)?
+    };
     Ok(PublishProgress {
         generation,
         complete,
@@ -1003,6 +1031,57 @@ mod tests {
         }
         assert_eq!(store.live_map().len(), observations.len());
         stored_rows(&store, &DIM_PRICE).unwrap()
+    }
+
+    #[test]
+    fn idle_incremental_input_publishes_only_when_labels_are_pending() {
+        use crate::durable::{Value, Writer};
+
+        let dir = tempfile::tempdir().unwrap();
+        let unchanged_batch = batch("inc:1", Reconciliation::Incremental, Vec::new());
+        let mut input = QueuedInput::new([
+            unchanged_batch.clone(),
+            unchanged_batch.clone(),
+            unchanged_batch,
+        ]);
+        let mut store = open(dir.path());
+        let initial_generation =
+            publish_cycle(&mut store, &mut input, NAMESPACE, versions()).unwrap();
+        assert_eq!(store.manifest().durable_revision, 0);
+        drop(store);
+
+        let mut writer = Writer::open(dir.path()).unwrap();
+        let revision = writer
+            .insert(
+                "label",
+                "label-1",
+                BTreeMap::from([
+                    ("target_type".into(), Value::Text("lane".into())),
+                    ("target_uid".into(), Value::Text("lane/test".into())),
+                    ("field".into(), Value::Text("activity".into())),
+                    ("value".into(), Value::Text("coding".into())),
+                    ("evidence_step_ids".into(), Value::Text("[]".into())),
+                    ("labeler".into(), Value::Text("model:test".into())),
+                    ("taxonomy_version".into(), Value::Integer(1)),
+                    ("created_at".into(), Value::Integer(1)),
+                ]),
+            )
+            .unwrap();
+        assert_eq!(revision, 1);
+        drop(writer);
+
+        let mut store = open(dir.path());
+        let generation = publish_cycle(&mut store, &mut input, NAMESPACE, versions()).unwrap();
+        assert_eq!(generation, initial_generation + 1);
+        assert_eq!(store.manifest().generation, generation);
+        assert_eq!(store.manifest().durable_revision, revision);
+        assert_eq!(store.manifest().checkpoints[NAMESPACE], "inc:1");
+        assert_eq!(store.manifest().files_of("fact_label").count(), 1);
+
+        let before = store.manifest().clone();
+        let idle_generation = publish_cycle(&mut store, &mut input, NAMESPACE, versions()).unwrap();
+        assert_eq!(idle_generation, generation);
+        assert_eq!(store.manifest(), &before);
     }
 
     #[test]

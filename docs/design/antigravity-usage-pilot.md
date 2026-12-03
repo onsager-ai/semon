@@ -63,7 +63,7 @@ can qualify independently.
 | Executed model | On a qualified writer, provider-turn `payload_json.model` is the reported main-agent execution model. Attribute it to a run only through that run's unique qualified turn. The shared `turnTokenUsage.models` array can identify reported execution only with verified provider provenance for that observation. An unqualified array, multiple models without allocation, or disagreement cannot establish one model for the counters. The deployed sample has neither field. The later ACP writer and shared schema are pinned in the source witness. |
 | Token usage | Observe T3 provider turn `turnTokenUsage` with `usageScope`, `usageStatus`, `inputTokens`, `outputTokens`, `cachedInputTokens`, `cacheCreationTokens`, `reasoningTokens` and `hasSubagents`. Input already includes cache reads and writes. Output already includes reasoning. Keep the subsets separate and never add them back to their parents. `main_agent` with `complete` describes the main agent's reported turn usage. `hasSubagents` supplies no child counters. |
 | Usage availability | Map omitted counters to null and preserve explicit zero and false. An explicit `unavailable` report preserves its scope and status with absent counters. Missing or conflicting usage stays unknown while the qualified completed turn still counts. Preserve status for partial reports and leave unsupported totals unknown. |
-| Reference price and estimated cost | The [runtime price importer](../runtime-pricing.md) admits standard Google reference rates. The managed T3 projection supplies aggregate turn usage and can separately report the latest executed model. It does not allocate that usage to a specific execution or qualify its service tier, so `fact_turn.usd_est` remains null. |
+| Reference price and estimated cost | `fact_turn.usd_est` estimates the aggregate main-agent usage at published standard Google Gemini API list rates for Gemini 4 Neon, Hydrogen and Argon. It uses the reported executed model when available and the linked run selection otherwise, with the rate in effect at turn end or, if missing, turn start. Pricing requires complete usage with input, cached input and output counters, consistent subsets and zero reported cache writes. Cached input is deducted from fresh input, and output already includes reasoning. The estimate assumes standard service and uses one reference model for the turn. Transcript steps retain null estimates. [Runtime price history](../runtime-pricing.md) |
 
 Peirce can group qualified turns by selected model if it labels that dimension
 as selected. Unknown values remain unknown in Semon and in consumers. A sum over
@@ -175,12 +175,16 @@ semon analytics materialize \
 The reader derives `antigravity-acp/brain/<conversation_id>/.system_generated/logs/transcript.jsonl`
 under that account. It checks the ACP cascade and a unique strong T3 reference
 before opening the regular file. It reads one bounded file prefix ending at
-the observed length. An incomplete record, repeated step index, or ambiguous
-binding refuses the refresh and preserves the previous generation. Use the same
-selector when refreshing the managed snapshot. That command still replaces
-the whole managed evidence cohort, so omitting the selector publishes ACP/T3
-evidence alone. The ordinary Index materializer has its own inventory and can
-refresh the same store independently.
+the observed length. Parallel steps can be appended in completion order. Every
+step index must be non-negative and unique across the file, and the reader
+returns retained observations sorted by index. An incomplete record, invalid
+step index, or ambiguous binding refuses the refresh and preserves the previous
+generation. Use the same selector when refreshing a single conversation. With only
+`--antigravity-transcript-account`, batch mode skips transcripts with missing
+files or ambiguous bindings and publishes qualified ACP/T3 evidence for the
+whole cohort. Omitting both transcript flags publishes ACP/T3 evidence alone.
+The ordinary Index materializer has its own inventory and can refresh the same
+store independently.
 
 `fact_antigravity_transcript_step` identifies observations by qualified native
 session UID and native step index. The November 30 transcript audit establishes
@@ -215,5 +219,5 @@ table. An older managed writer can replace the selected session generation
 with ACP/T3 evidence alone.
 
 The [synthetic transcript](../../tests/fixtures/compatibility/antigravity-acp-1.5.18/native-transcript.jsonl)
-uses the audited field names and counters, with fabricated content and extra
-records for zero, missing usage and an unfinished response.
+uses the audited field names and counters, with fabricated content and records
+for zero, missing usage, an unfinished response and parallel tool completions.
