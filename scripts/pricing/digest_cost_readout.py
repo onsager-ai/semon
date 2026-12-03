@@ -587,7 +587,7 @@ def magpie_page(url, header, *, conn=None, **params):
         conn = magpie_connection(endpoint, origin)
     elif not isinstance(conn, http.client.HTTPSConnection):
         raise ValueError("Magpie requires an HTTPS connection")
-    elif (conn.host, conn.port) != origin[1:]:
+    elif (conn.host, conn.port) != origin[1:] or getattr(conn, "_tunnel_host", None) is not None:
         raise ValueError("Magpie connection does not match endpoint origin")
     reused_socket = conn.sock is not None
     try:

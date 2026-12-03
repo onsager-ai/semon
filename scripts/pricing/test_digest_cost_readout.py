@@ -1043,6 +1043,14 @@ class MagpieDigestTests(unittest.TestCase):
                 digest.magpie_page(digest.MAGPIE_URL, ("X-Test", "fake"), conn=conn)
             request.assert_not_called()
 
+    def test_magpie_rejects_tunneled_https_connection_before_sending_credentials(self):
+        conn = http.client.HTTPSConnection("onsager-magpie.fly.dev", 443)
+        conn.set_tunnel("other.example", 443)
+        with patch.object(conn, "request") as request:
+            with self.assertRaisesRegex(ValueError, "Magpie connection does not match endpoint origin"):
+                digest.magpie_page(digest.MAGPIE_URL, ("X-Test", "fake"), conn=conn)
+            request.assert_not_called()
+
     def test_magpie_never_follows_a_redirect_with_credentials(self):
         for target in ("https://other.example/usage", "http://onsager-magpie.fly.dev/usage"):
             with (self.subTest(target=target),
