@@ -749,7 +749,7 @@ def billing_access(row):
     return row.get("access") if row.get("access") in ("subscription", "api") else "unknown"
 
 
-def host_harness_freshness(machines, cursors, skipped, sources, local_host, gateway_latest, magpie_cause,
+def host_harness_freshness(machines, cursors, skipped, sources, local_host, gateway_calls, magpie_cause,
                            now, threshold):
     inputs = [(host, harness, parse_utc(stamp)) for _, host, *stamps in machines
               for harness, stamp in zip(METERED_HARNESSES, stamps)]
@@ -759,29 +759,32 @@ def host_harness_freshness(machines, cursors, skipped, sources, local_host, gate
     for host, harness, stamp in sorted(inputs, key=lambda item: item[:2]):
         age = age_minutes(stamp, now)
         cursor = cursors.get(host, {})
-        latest = gateway_latest.get((host, harness))
+        calls = gateway_calls.get((host, harness), [])
+        latest = newest(calls)
+        newer_calls = [call for call in calls if stamp is None or call > stamp]
         if cursor.get("phase") == "inventory":
             status, cause = "coverage_unknown", inventory_cause(cursor)
+        elif stamp is not None and age <= threshold:
+            status, cause = "fresh", "recent warehouse ingest"
+            if latest and latest > stamp and now - latest <= FLUSH_GRACE:
+                cause += "; latest gateway call within 10m flush grace"
+        elif stamp is None and harness not in METERED_HARNESSES:
+            status, cause = "coverage_unknown", "no ingested rows for this harness"
         elif host in skipped:
             status, cause = "coverage_unknown", "machine was skipped in warehouse materialization"
-        elif stamp is None:
-            status, cause = "coverage_unknown", "no ingested rows for this harness"
-        elif latest and latest > stamp + FLUSH_GRACE:
-            if now - latest > FLUSH_GRACE:
-                lag = (latest - stamp).total_seconds() / 60
-                status, cause = "stale", f"latest gateway call leads warehouse ingest by {lag:.0f}m"
-            else:
-                status, cause = "coverage_unknown", "latest gateway call is within the 10m flush grace"
-        elif age <= threshold:
-            status, cause = "fresh", "recent warehouse ingest"
         elif harness not in METERED_HARNESSES:
             status, cause = "stale", sources[harness]["cause"]
         elif magpie_cause:
             status, cause = "coverage_unknown", magpie_cause
-        elif latest is None or latest <= stamp:
+        elif not newer_calls:
             status, cause = "quiet", "no newer gateway calls since last ingest"
+        elif latest and now - latest <= FLUSH_GRACE and not any(
+                now - call > FLUSH_GRACE for call in newer_calls):
+            status, cause = "fresh", "latest gateway call is within the 10m flush grace"
         else:
-            status, cause = "coverage_unknown", "gateway-to-ingest lag is within the 10m flush grace"
+            lag = (latest - stamp).total_seconds() / 60 if stamp and latest else None
+            status, cause = "stale", (f"gateway calls lead warehouse ingest by up to {lag:.0f}m" if lag is not None
+                                       else "gateway calls are missing from warehouse ingest")
         result.append({"host": host, "harness": harness, "last_ingest_utc": utc_string(stamp),
                        "age_minutes": age, "status": status, "cause": cause})
     return result
@@ -836,11 +839,12 @@ def day_attribution(steps, anti, anti_last, machines, local_host, manifest, sour
                                        gateway_non_harness_calls=0, matched_calls=0))
     for _, host, *_ in machines:
         by_host[host]
-    gateway_latest = {}
     gateway_routes = defaultdict(list)
     native, alternate = {}, {}
     recent_calls = defaultdict(set)
     cross_host_matches = defaultdict(int)
+    caller_key_matches = defaultdict(int)
+    gateway_calls = defaultdict(list)
     for idx, row in enumerate(magpie["rows"]):
         provider = report_label(row.get("provider"))
         host = report_label(row.get("callerKeyName"))
@@ -854,7 +858,7 @@ def day_attribution(steps, anti, anti_last, machines, local_host, manifest, sour
         gateway_routes[provider].append(row)
         stamp = parse_utc(row["t"])
         key = (host, harness)
-        gateway_latest[key] = newest((gateway_latest.get(key), stamp))
+        gateway_calls[key].append(stamp)
         if now - stamp <= FLUSH_GRACE:
             recent_calls[host].add(idx)
         if response_id:
@@ -880,6 +884,7 @@ def day_attribution(steps, anti, anti_last, machines, local_host, manifest, sour
             recent_calls[caller].discard(idx)
             if caller != host:
                 cross_host_matches[host] += 1
+                caller_key_matches[caller] += 1
         billed[(route, access)].append((host, step))
     if anti:
         billed[("google_ultra", "subscription")] = [(local_host, row) for row in anti]
@@ -910,10 +915,12 @@ def day_attribution(steps, anti, anti_last, machines, local_host, manifest, sour
             status, cause = "gap", f"gateway counted {abs(gap)} {direction} harness calls than the warehouse"
             if cross_host_matches[host]:
                 cause += f". {cross_host_matches[host]} matched requests used a different caller key"
+        if caller_key_matches[host]:
+            cause += f". {caller_key_matches[host]} gateway calls matched another host's warehouse sessions"
         counts.update(gap_calls=gap, unmatched_harness_calls=counts["harness_calls"] - counts["matched_calls"],
                       status=status, cause=cause)
 
-    harnesses = host_harness_freshness(machines, host_cursors, skipped, sources, local_host, gateway_latest,
+    harnesses = host_harness_freshness(machines, host_cursors, skipped, sources, local_host, gateway_calls,
                                        magpie_cause, now, threshold)
     routes = route_freshness(gateway_routes, magpie["probes"], magpie_cause,
                              sum(row.get("calls", 1) for row in anti), anti_last, local_host, now, threshold)

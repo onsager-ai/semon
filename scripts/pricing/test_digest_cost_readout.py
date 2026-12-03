@@ -185,8 +185,9 @@ class MagpieDigestTests(unittest.TestCase):
         self.assertEqual(freshness[("hp-code-2", "codex")]["status"], "stale")
         self.assertIn("250m", freshness[("hp-code-2", "codex")]["cause"])
         self.assertEqual(freshness[("hp-code-1", "claude")]["status"], "fresh")
-        self.assertEqual(freshness[("hp-code-1", "codex")]["status"], "coverage_unknown")
-        self.assertIn("10m", freshness[("hp-code-1", "codex")]["cause"])
+        self.assertEqual(freshness[("hp-code-1", "codex")]["status"], "fresh")
+        self.assertEqual(freshness[("hp-code-1", "codex")]["cause"],
+                         "latest gateway call is within the 10m flush grace")
         self.assertEqual(freshness[("t3-sg", "codex")]["cause"], "inventory backfill 37% done")
         routes = {r["route"]: r for r in report["freshness"]["routes"]}
         self.assertEqual(routes["magpie:kiro"]["status"], "quiet")
@@ -218,6 +219,41 @@ class MagpieDigestTests(unittest.TestCase):
         self.assertIn("different caller key", counts["hp-code-1"]["cause"])
         self.assertEqual(counts["hp-code-2"]["gateway_harness_calls"], 1)
         self.assertEqual(counts["hp-code-2"]["matched_calls"], 0)
+
+    def test_freshness_uses_recent_ingest_and_trailing_flush_grace(self):
+        machines = [("origin-local", "hp-code-2", "2026-12-02T14:00:00Z", "2026-12-02T14:00:00Z")]
+        manifest = {**FRESH_MANIFEST, "origin_cursors": {"origin-local": {"phase": "incremental"}}}
+        def status(stamp, calls, magpie=None):
+            machines_at_stamp = [("origin-local", "hp-code-2", stamp, stamp)]
+            report = readout([], machines=machines_at_stamp, manifest=manifest,
+                             generated=datetime(2026, 12, 2, 15, tzinfo=timezone.utc),
+                             magpie=magpie if magpie is not None else magpie_day(calls))
+            return {(row["host"], row["harness"]): row for row in report["freshness"]["harnesses"]}[
+                ("hp-code-2", "codex")]
+
+        recent = status("2026-12-02T13:00:00Z", [gateway_call(stamp="2026-12-02T14:59:00Z")])
+        self.assertEqual(recent["status"], "fresh")
+        grace = status("2026-12-02T12:00:00Z", [gateway_call(stamp="2026-12-02T14:57:00Z")])
+        self.assertEqual(grace["status"], "fresh")
+        self.assertEqual(grace["cause"], "latest gateway call is within the 10m flush grace")
+        mixed = status("2026-12-02T12:00:00Z", [gateway_call(stamp="2026-12-02T14:30:00Z"),
+                                                 gateway_call(stamp="2026-12-02T14:57:00Z")])
+        self.assertEqual(mixed["status"], "stale")
+        stale = status("2026-12-02T12:00:00Z", [gateway_call(stamp="2026-12-02T14:35:00Z")])
+        self.assertEqual(stale["status"], "stale")
+        quiet = status("2026-12-02T12:00:00Z", [])
+        self.assertEqual(quiet["status"], "quiet")
+        unavailable = status("2026-12-02T12:00:00Z", [], magpie_day([], cause="Magpie daily usage request failed"))
+        self.assertEqual(unavailable["status"], "coverage_unknown")
+
+    def test_caller_host_notes_cross_host_warehouse_matches(self):
+        report = readout([step(host="hp-code-1", native_session_id="remote", step_uid="prefix/resp_1")],
+                         machines=[("origin-local", "hp-code-2", None, FACT_TS),
+                                   ("origin-remote", "hp-code-1", None, FACT_TS)],
+                         magpie=magpie_day([gateway_call(host="hp-code-2", native_session="remote",
+                                                        response_id="resp_1")]))
+        self.assertIn("1 gateway calls matched another host's warehouse sessions",
+                      report["reconciliation"]["by_host"]["hp-code-2"]["cause"])
 
     def test_unavailable_magpie_and_privacy(self):
         private_path = "/home/private/.t3/workspace"
