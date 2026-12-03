@@ -350,6 +350,8 @@ def report_rows(semon, params, day_key, *, cache=None):
             steps = list(today_steps(semon, day_key, snapshot=snapshot, cache=cache))
         except WarehouseStepsTruncated:
             return aggregate, None, "warehouse step query exceeded response limit"
+        except (RuntimeError, ValueError, OSError, subprocess.SubprocessError):
+            return aggregate, None, "warehouse step query failed"
         except WarehouseSnapshotChanged:
             continue
         return aggregate, steps, None
@@ -1675,12 +1677,11 @@ def render_markdown(report):
     for host, row in reconciliation["by_host"].items():
         count_text = lambda value: "unknown" if value is None else f"{value:,}"
         warehouse = f"{count_text(row['harness_calls'])} warehouse calls"
-        gateway = ""
-        if row["gateway_harness_calls"] is not None:
-            warehouse = (f"{count_text(row['harness_calls'])} warehouse / "
-                         f"{count_text(row['gateway_harness_calls'])} gateway harness calls")
-            gap = "unknown" if row["gap_calls"] is None else f"{row['gap_calls']:+,}"
-            gateway = f"{count_text(row['gateway_non_harness_calls'])} other gateway calls · gap {gap} · "
+        warehouse = (f"{count_text(row['harness_calls'])} warehouse / "
+                     f"{count_text(row['gateway_harness_calls'])} gateway harness calls")
+        gap = "unknown" if row["gap_calls"] is None else f"{row['gap_calls']:+,}"
+        gateway = (f"{count_text(row['gateway_non_harness_calls'])} other gateway calls · "
+                   f"gap {gap} · ")
         print(f"- {host} · {warehouse} · {count_text(row['matched_calls'])} matched · "
               f"{count_text(row['unmatched_harness_calls'])} unmatched warehouse calls · "
               f"{gateway}{row['status']} · {row['cause']}")

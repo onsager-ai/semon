@@ -158,6 +158,30 @@ class MagpieDigestTests(unittest.TestCase):
         self.assertEqual(report["by_route"], [])
         self.assertEqual(report["reconciliation"]["cause"], cause)
 
+    def test_step_query_failure_preserves_aggregate_and_degrades_coverage(self):
+        aggregate = aggregate_response("1", [record("step", date_key=20261202, repo_key=SEMON_REPO,
+            harness_key="codex", model_key="gpt-6.2-sol", cache_unknown=False, context_threshold=0,
+            input_tokens=100, output_tokens=20, cache_read_tokens=30, cache_write_tokens=10,
+            total_tokens=160, usd_est=0.25)])
+        for failure in (RuntimeError("warehouse unavailable"),
+                        subprocess.TimeoutExpired("semon", 10)):
+            with self.subTest(failure=type(failure).__name__):
+                output = io.StringIO()
+                with (patch("sys.argv", ["digest", "--date", str(TODAY), "--no-agy-poll",
+                                          "--no-analytics-manifest", "--no-magpie", "--ag-log-glob", NO_LOGS]),
+                      patch.object(digest, "query", side_effect=[aggregate, failure]),
+                      redirect_stdout(output)):
+                    digest.main()
+                report = json.loads(output.getvalue())
+                self.assertEqual(report["by_harness_model"][0]["total_tokens"], 160)
+                self.assertEqual(report["by_harness_model"][0]["usd_est"], 0.25)
+                self.assertEqual(report["pricing_coverage"]["total_tokens"], 160)
+                self.assertEqual(report["reconciliation"]["status"], "coverage_unknown")
+                self.assertEqual(report["reconciliation"]["cause"], "warehouse step query failed")
+                self.assertTrue(all(row["status"] == "coverage_unknown"
+                                    for row in report["reconciliation"]["by_host"].values()))
+                self.assertEqual(report["by_route"][0]["route"], "unmatched:codex")
+
     def test_step_pagination_retries_from_the_start_after_a_publish(self):
         pages = [
             {"snapshot": "1", "rows": []},
@@ -630,6 +654,9 @@ class MagpieDigestTests(unittest.TestCase):
         output = io.StringIO()
         with redirect_stdout(output):
             digest.render_markdown(report)
+        self.assertIn("unknown gateway harness calls", output.getvalue())
+        self.assertIn("unknown other gateway calls", output.getvalue())
+        self.assertIn("gap unknown", output.getvalue())
         for heading in ("Harnesses", "Routes", "Reconciliation"):
             self.assertIn(f"### {heading}", output.getvalue())
         for rendered in (output.getvalue(), json.dumps(report)):
