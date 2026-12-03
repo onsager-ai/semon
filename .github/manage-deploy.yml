@@ -1,0 +1,18 @@
+verification: Semon /manage staged release binary
+
+criteria:
+  - id: manage-deploy
+    description: The staged receiver enforces /manage authentication, accepts authorized snapshots, and renders the dashboard on mobile.
+    checks:
+      - id: manage-dashboard
+        description: Check snapshot write authorization, snapshot ingest and readback, and the mobile dashboard against the staged receiver.
+        steps:
+          - id: verify
+            uses: cli/invoke
+            with:
+              command: [./.github/scripts/verify-manage-deploy.sh, target/release/semon]
+              env:
+                SEMON_UI_OUT: tests/ui/out/manage-deploy
+              timeout: 120s
+        assertions:
+          - $steps.verify.outputs.exit_code == 0

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Classify PR changes for the Rust CI gate and the Viewer UI tier."""
+"""Classify changes for Rust CI, Viewer UI, and the /manage deploy gate."""
 
 import os
 import subprocess
@@ -16,12 +16,41 @@ VIEWER_PREFIXES = (
     b"crates/semon-sessions/tests/viewer_server.rs",
 )
 
+MANAGE_PREFIXES = (
+    b"ui/",
+    b"crates/semon-push/",
+    b"crates/semon-sessions/src/viewer",
+    b"crates/semon-sessions/src/query/",
+)
+MANAGE_PATHS = {
+    b"crates/semon-sessions/src/lib.rs",
+    b"crates/semon-sessions/src/union.rs",
+    b"crates/semon-sessions/src/origin_projection.rs",
+    b"crates/semon-sessions/Cargo.toml",
+    b"crates/semon-cli/src/main.rs",
+    b"crates/semon-cli/Cargo.toml",
+    b"Cargo.toml",
+    b"Cargo.lock",
+    b"tests/ui/manage-dashboard.mjs",
+    b"tests/ui/lib.mjs",
+    b"tests/ui/fixtures/manage-snapshot.json",
+    b"tests/ui/package.json",
+    b"tests/ui/package-lock.json",
+    b".github/manage-deploy.yml",
+    b".github/scripts/verify-manage-deploy.sh",
+    b".github/scripts/should-run-expensive-ci.py",
+    b".github/workflows/release-binary.yml",
+}
 
-def changed_paths(base: str, head: str, repository: Path | None = None) -> list[bytes]:
+
+def changed_paths(
+    base: str, head: str, repository: Path | None = None, *, use_merge_base: bool = True
+) -> list[bytes]:
     prefix = ["git"] if repository is None else ["git", "-C", str(repository)]
-    merge_base = subprocess.run(
-        [*prefix, "merge-base", base, head], check=True, capture_output=True
-    ).stdout.strip()
+    if use_merge_base:
+        base = subprocess.run(
+            [*prefix, "merge-base", base, head], check=True, capture_output=True
+        ).stdout.decode("ascii").strip()
     result = subprocess.run(
         [
             *prefix,
@@ -29,7 +58,7 @@ def changed_paths(base: str, head: str, repository: Path | None = None) -> list[
             "--name-only",
             "--no-renames",
             "-z",
-            merge_base.decode("ascii"),
+            base,
             head,
             "--",
         ],
@@ -56,11 +85,26 @@ def viewer_tier(paths: list[bytes]) -> str:
     return "smoke"
 
 
-def classify(event: str, base: str, head: str) -> tuple[bool, str]:
-    if event != "pull_request":
-        return True, "full"
-    paths = changed_paths(base, head)
-    return run_expensive(paths), viewer_tier(paths)
+def run_manage(paths: list[bytes]) -> bool:
+    return not paths or any(
+        not is_docs(path) and (path in MANAGE_PATHS or path.startswith(MANAGE_PREFIXES))
+        for path in paths
+    )
+
+
+def classify(event: str, base: str, head: str) -> tuple[bool, str, bool]:
+    if event == "pull_request":
+        paths = changed_paths(base, head)
+        return run_expensive(paths), viewer_tier(paths), run_manage(paths)
+    if event == "push" and base and base.strip("0") and head:
+        try:
+            paths = changed_paths(base, head, use_merge_base=False)
+        except subprocess.CalledProcessError:
+            # The previous push tip may be unavailable, for example after a force push.
+            pass
+        else:
+            return True, "full", run_manage(paths)
+    return True, "full", True
 
 
 def should_run(event: str, base: str, head: str) -> bool:
@@ -68,7 +112,7 @@ def should_run(event: str, base: str, head: str) -> bool:
 
 
 def main() -> None:
-    expensive, tier = classify(
+    expensive, tier, manage = classify(
         os.environ["GITHUB_EVENT_NAME"],
         os.environ.get("BASE_SHA", ""),
         os.environ.get("HEAD_SHA", ""),
@@ -76,6 +120,7 @@ def main() -> None:
     with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
         output.write(f"run_expensive={'true' if expensive else 'false'}\n")
         output.write(f"viewer_tier={tier}\n")
+        output.write(f"run_manage={'true' if manage else 'false'}\n")
 
 
 if __name__ == "__main__":
