@@ -722,31 +722,26 @@ def read_received_status(path):
     try:
         status = json.loads(path.read_text())
     except (OSError, ValueError):
-        return 0, []
+        return 0, [], []
     if isinstance(status, dict):
         count = status.get("skipped_count")
         names = status.get("skipped_machines")
         valid_count = count if type(count) is int and count >= 0 else 0
-        clean_names = []
-        if isinstance(names, list):
-            for name in names:
-                normalized = normalize_host_label(name)
-                if normalized is not None:
-                    clean_names.append(normalized)
-        if valid_count or clean_names:
-            return max(valid_count, len(clean_names)), clean_names
-    return 0, []
+        raw_names = [name for name in names if isinstance(name, str) and name] if isinstance(names, list) else []
+        clean_names = [label for name in raw_names if (label := normalize_host_label(name)) is not None]
+        return max(valid_count, len(clean_names)), clean_names, raw_names
+    return 0, [], []
 
 
 def read_analytics_manifest(path):
-    """Read only non-sensitive manifest metadata; unavailable/corrupt data is optional."""
+    """Read report metadata and keep raw skip labels for internal matching."""
     summary = {"manifest_mtime_utc": None, "generation": None, "warehouse_cursor_phase": None,
                "origin_cursors": {},
-               "skipped_machines_count": 0, "skipped_machines": []}
+               "skipped_machines_count": 0, "skipped_machines": [], "_skipped_raw": []}
     try:
         manifest_path = Path(path)
-        count, names = read_received_status(manifest_path.with_name("received-status.json"))
-        summary.update(skipped_machines_count=count, skipped_machines=names)
+        count, names, raw_names = read_received_status(manifest_path.with_name("received-status.json"))
+        summary.update(skipped_machines_count=count, skipped_machines=names, _skipped_raw=raw_names)
         payload = json.loads(manifest_path.read_text())
         mtime = datetime.fromtimestamp(manifest_path.stat().st_mtime, timezone.utc)
     except (OSError, ValueError, TypeError):
@@ -1052,15 +1047,19 @@ def route_freshness(routes, probes, magpie_cause, anti_calls, anti_last, anti_ho
 
 def day_attribution(steps, anti, anti_last, machines, local_host, manifest, sources, magpie,
                     today, now, threshold, *, step_coverage_cause=None, t3_sources=None):
-    cursors = (manifest or {}).get("origin_cursors", {})
-    skipped = set((manifest or {}).get("skipped_machines", []))
-    skipped |= {key for key, host, *_ in machines if host in skipped}
-    skipped = {host_label(host) for host in skipped}
+    manifest = manifest or {}
+    cursors = manifest.get("origin_cursors", {})
+    skip_names = manifest.get("skipped_machines", [])
+    raw_skipped = {name for names in (manifest.get("_skipped_raw", []), skip_names)
+                   for name in names if isinstance(name, str) and name}
+    clean_skipped = {label for name in skip_names if (label := normalize_host_label(name)) is not None}
+    skipped = clean_skipped | {key for key, host, *_ in machines
+                               if host in raw_skipped or normalize_host_label(host) in clean_skipped}
     machines = [(key, host_label(host), *stamps) for key, host, *stamps in machines]
     _, fallback_host = fallback_origin(machines, local_host)
     anti_machine_hosts = {host for _, host, _ in antigravity_origins(machines)}
     known_labels = {value for key, host, *_ in machines for value in (key, host)}
-    skipped_without_machine = skipped - known_labels
+    skipped_without_machine = clean_skipped - known_labels
     host_cursors = {key: cursors.get(key, {}) for key, host, *_ in machines}
     host_machine_keys = defaultdict(list)
     machine_hosts = {key: host for key, host, *_ in machines}
@@ -1721,6 +1720,7 @@ def cost_readout(groups, meta_row, today, *, snapshot, generated=None,
         )
     if magpie is None:
         magpie = {"rows": [], "probes": {}, "truncated": False, "cause": "Magpie lookup unavailable"}
+    # Aggregate step groups lack per-step calls and hosts, so omit step routes, keep v1 totals, and report coverage_unknown.
     priced_steps = (today_steps if route_steps is None and step_coverage_cause is None else [])
     if route_steps is not None:
         for kind, payload in route_steps:
