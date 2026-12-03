@@ -158,6 +158,30 @@ class MagpieDigestTests(unittest.TestCase):
         self.assertEqual(report["by_route"], [])
         self.assertEqual(report["reconciliation"]["cause"], cause)
 
+    def test_step_query_failure_preserves_aggregate_and_degrades_coverage(self):
+        aggregate = aggregate_response("1", [record("step", date_key=20261202, repo_key=SEMON_REPO,
+            harness_key="codex", model_key="gpt-6.2-sol", cache_unknown=False, context_threshold=0,
+            input_tokens=100, output_tokens=20, cache_read_tokens=30, cache_write_tokens=10,
+            total_tokens=160, usd_est=0.25)])
+        for failure in (RuntimeError("warehouse unavailable"),
+                        subprocess.TimeoutExpired("semon", 10)):
+            with self.subTest(failure=type(failure).__name__):
+                output = io.StringIO()
+                with (patch("sys.argv", ["digest", "--date", str(TODAY), "--no-agy-poll",
+                                          "--no-analytics-manifest", "--no-magpie", "--ag-log-glob", NO_LOGS]),
+                      patch.object(digest, "query", side_effect=[aggregate, failure]),
+                      redirect_stdout(output)):
+                    digest.main()
+                report = json.loads(output.getvalue())
+                self.assertEqual(report["by_harness_model"][0]["total_tokens"], 160)
+                self.assertEqual(report["by_harness_model"][0]["usd_est"], 0.25)
+                self.assertEqual(report["pricing_coverage"]["total_tokens"], 160)
+                self.assertEqual(report["reconciliation"]["status"], "coverage_unknown")
+                self.assertEqual(report["reconciliation"]["cause"], "warehouse step query failed")
+                self.assertTrue(all(row["status"] == "coverage_unknown"
+                                    for row in report["reconciliation"]["by_host"].values()))
+                self.assertEqual(report["by_route"], [])
+
     def test_step_pagination_retries_from_the_start_after_a_publish(self):
         pages = [
             {"snapshot": "1", "rows": []},
@@ -630,6 +654,9 @@ class MagpieDigestTests(unittest.TestCase):
         output = io.StringIO()
         with redirect_stdout(output):
             digest.render_markdown(report)
+        self.assertIn("unknown gateway harness calls", output.getvalue())
+        self.assertIn("unknown other gateway calls", output.getvalue())
+        self.assertIn("gap unknown", output.getvalue())
         for heading in ("Harnesses", "Routes", "Reconciliation"):
             self.assertIn(f"### {heading}", output.getvalue())
         for rendered in (output.getvalue(), json.dumps(report)):
@@ -1058,26 +1085,36 @@ class DigestCostReadoutTests(unittest.TestCase):
     def test_received_status_keeps_valid_names_when_an_item_is_not_a_string(self):
         with TemporaryDirectory() as temp:
             path = Path(temp) / "manifest.json"
-            path.with_name("received-status.json").write_text(json.dumps({
+            sidecar = path.with_name("received-status.json")
+            sidecar.write_text(json.dumps({
                 "skipped_count": 2, "skipped_machines": [None, "hp-code-2"]}))
+            self.assertEqual(digest.read_received_status(sidecar), (2, ["hp-code-2"]))
             manifest = digest.read_analytics_manifest(path)
-        report = readout([step(usd_est=100)], manifest=manifest)
+        report = readout([], manifest=manifest, magpie=magpie_day(),
+                         machines=[("origin-a", "hp-code-2", FACT_TS, FACT_TS)])
         self.assertEqual(report["freshness"]["skipped_machines_count"], 2)
         self.assertEqual(report["freshness"]["skipped_machines"], ["hp-code-2"])
-        self.assertIn("hp-code-2", report["freshness"]["skipped_machines"])
+        harnesses = [row for row in report["freshness"]["harnesses"] if row.get("machine_key") == "origin-a"]
+        self.assertEqual([row["status"] for row in harnesses], ["coverage_unknown", "coverage_unknown"])
+        self.assertEqual(report["reconciliation"]["by_host"]["hp-code-2"]["status"], "coverage_unknown")
 
     def test_received_status_omits_unrenderable_name_without_marking_unknown_host(self):
         with TemporaryDirectory() as temp:
             path = Path(temp) / "manifest.json"
-            path.with_name("received-status.json").write_text(json.dumps({
+            sidecar = path.with_name("received-status.json")
+            sidecar.write_text(json.dumps({
                 "skipped_count": 1, "skipped_machines": ["/bad/path"]}))
+            self.assertEqual(digest.read_received_status(sidecar), (1, []))
             manifest = digest.read_analytics_manifest(path)
-        report = readout([], manifest=manifest)
+        report = readout([], manifest=manifest, magpie=magpie_day(),
+                         machines=[("origin-a", "unknown", FACT_TS, FACT_TS)])
         freshness = report["freshness"]
         self.assertEqual(freshness["skipped_machines_count"], 1)
         self.assertEqual(freshness["skipped_machines"], [])
         self.assertEqual(freshness["today_coverage_label"], "partial: 1 machine(s) skipped")
-        self.assertNotIn("unknown", freshness["skipped_machines"])
+        harnesses = [row for row in freshness["harnesses"] if row.get("machine_key") == "origin-a"]
+        self.assertEqual([row["status"] for row in harnesses], ["fresh", "fresh"])
+        self.assertEqual(report["reconciliation"]["by_host"]["unknown"]["status"], "ok")
 
     def test_received_status_preserves_literal_unknown_skipped_host(self):
         names = ["unknown", "New host"]
@@ -1093,29 +1130,20 @@ class DigestCostReadoutTests(unittest.TestCase):
         self.assertEqual(freshness["today_coverage_label"], "partial: 2 machine(s) skipped")
         self.assertEqual(freshness["window_coverage_label"], "partial: 2 machine(s) skipped")
 
-    def test_received_status_keeps_valid_names_when_an_item_is_not_a_string(self):
+    def test_received_status_preserves_long_fqdn_and_partial_coverage(self):
+        names = ["a" * 121 + ".example.com", "b" * 243 + ".example.com"]
+        self.assertEqual([len(name) for name in names], [133, 255])
         with TemporaryDirectory() as temp:
             path = Path(temp) / "manifest.json"
-            path.with_name("received-status.json").write_text(json.dumps({
-                "skipped_count": 2, "skipped_machines": [None, "hp-code-2"]}))
+            sidecar = path.with_name("received-status.json")
+            sidecar.write_text(json.dumps({"skipped_count": 2, "skipped_machines": names}))
+            self.assertEqual(digest.read_received_status(sidecar), (2, names))
             manifest = digest.read_analytics_manifest(path)
-        report = readout([step(usd_est=100)], manifest=manifest)
-        self.assertEqual(report["freshness"]["skipped_machines_count"], 2)
-        self.assertEqual(report["freshness"]["skipped_machines"], ["hp-code-2"])
-        self.assertIn("hp-code-2", report["freshness"]["skipped_machines"])
-
-    def test_received_status_omits_unrenderable_name_without_marking_unknown_host(self):
-        with TemporaryDirectory() as temp:
-            path = Path(temp) / "manifest.json"
-            path.with_name("received-status.json").write_text(json.dumps({
-                "skipped_count": 1, "skipped_machines": ["/bad/path"]}))
-            manifest = digest.read_analytics_manifest(path)
-        report = readout([], manifest=manifest)
-        freshness = report["freshness"]
-        self.assertEqual(freshness["skipped_machines_count"], 1)
-        self.assertEqual(freshness["skipped_machines"], [])
-        self.assertEqual(freshness["today_coverage_label"], "partial: 1 machine(s) skipped")
-        self.assertNotIn("unknown", freshness["skipped_machines"])
+        freshness = readout([], manifest=manifest)["freshness"]
+        self.assertEqual(freshness["skipped_machines_count"], 2)
+        self.assertEqual(freshness["skipped_machines"], names)
+        self.assertEqual(freshness["today_coverage_label"], "partial: 2 machine(s) skipped")
+        self.assertEqual(freshness["window_coverage_label"], "partial: 2 machine(s) skipped")
 
     def test_manifest_metadata_and_markdown_do_not_leak_paths_or_checkpoint_ids(self):
         with TemporaryDirectory(prefix="private-manifest-path-") as temp:
