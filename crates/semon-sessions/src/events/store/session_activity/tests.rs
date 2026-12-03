@@ -160,8 +160,10 @@ fn analytics_writer_publishes_fixture_rows_once_per_debounce_interval() {
     clock.advance(2_000);
     handle.wake_for_clock();
     handle.wait_for_publishes(4);
+    assert_eq!(handle.published(), 4);
     let manifest = semon_asi::read_manifest(&store_root).unwrap().unwrap();
-    assert_eq!(manifest.generation, 4);
+    assert_eq!(manifest.generation, first.generation);
+    assert_eq!(manifest.checkpoints, first.checkpoints);
     assert!(manifest.checkpoints.contains_key("fixture-machine"));
     assert!(
         !semon_asi::read_live_map(&store_root, &manifest)
@@ -270,18 +272,20 @@ fn analytics_writer_refuses_a_broken_existing_index_then_recovers_on_notify() {
         let _ = std::fs::remove_file(format!("{}{suffix}", index.display()));
     }
     std::fs::copy(&backup, &index).unwrap();
+    append_claude_step(&options, "after-index-restore");
+    let (rows, slots) = catalog_fixture_projection(&options);
+    let (mut cache, _) = opened(&index);
+    catalog_write(&mut cache, &rows, &slots, false, CatalogWriter::Auto).unwrap();
+    drop(cache);
+
     clock.advance(2_000);
     handle.notify();
     handle.wait_for_publishes(2);
-    handle.wait_for_input_attempts(3);
+    assert_eq!(handle.published(), 2);
     assert_eq!(handle.input_attempts(), 3);
-    assert!(
-        semon_asi::read_manifest(&store_root)
-            .unwrap()
-            .unwrap()
-            .generation
-            > before.generation
-    );
+    let after = semon_asi::read_manifest(&store_root).unwrap().unwrap();
+    assert_eq!(after.generation, before.generation + 1);
+    assert_ne!(after.checkpoints, before.checkpoints);
     handle.stop_and_join();
     std::fs::remove_dir_all(root).unwrap();
 }
@@ -375,6 +379,14 @@ fn analytics_writer_second_failed_reload_latches_after_one_notification() {
         b"corrupt synthetic parquet",
     )
     .unwrap();
+
+    // An idle cycle would reuse the generation without reading the dimension.
+    append_claude_step(&options, "before-dimension-refusal");
+    let (rows, slots) = catalog_fixture_projection(&options);
+    let (mut cache, _) = opened(&index);
+    catalog_write(&mut cache, &rows, &slots, false, CatalogWriter::Auto).unwrap();
+    drop(cache);
+
     clock.advance(2_000);
     handle.notify();
     // Publication refuses on the corrupt dimension, retaining Reload(Publish).
@@ -388,6 +400,7 @@ fn analytics_writer_second_failed_reload_latches_after_one_notification() {
     handle.notify();
     handle.wait_for_store_refusal(3);
     assert_eq!(handle.input_attempts(), 2);
+    assert_eq!(handle.published(), 1);
     assert_eq!(
         std::fs::read(&manifest_path).unwrap(),
         b"corrupt synthetic manifest"
