@@ -46,7 +46,9 @@ DEFAULT_PLAN_USD = 250.0
 ANTI_TURNS = r"""
  SELECT CAST(strftime(t.started_at, '%Y%m%d') AS INTEGER) AS date_key,
         t.started_at,
-        s.repo_key, coalesce(t.executed_model, t.selected_model, 'unknown') AS model_key,
+        CASE WHEN s.repo_key = 'unknown' THEN coalesce(thread.repo_key, s.repo_key) ELSE s.repo_key END AS repo_key,
+        CASE WHEN s.repo_key = 'unknown' THEN thread.workspace_root ELSE NULL END AS workspace_root,
+        coalesce(t.executed_model, t.selected_model, 'unknown') AS model_key,
         t.executed_model IS NOT NULL AS has_executed_model, t.usd_est IS NOT NULL AS is_priced,
         greatest(0, coalesce(t.input_tokens, 0) - coalesce(t.cached_input_tokens, 0)
                     - coalesce(t.cache_creation_tokens, 0)) AS input_tokens,
@@ -55,13 +57,41 @@ ANTI_TURNS = r"""
         coalesce(t.cache_creation_tokens, 0) AS cache_write_tokens,
         t.usd_est
  FROM fact_turn t JOIN dim_session s USING (session_uid)
+ LEFT JOIN anti_thread_lookup thread ON thread.session_uid = t.session_uid AND thread.run_id = t.run_id
  WHERE s.harness_key = 'antigravity' AND t.run_id IS NOT NULL
    AND t.started_at >= CAST(? AS TIMESTAMPTZ) AND t.started_at < CAST(? AS TIMESTAMPTZ)
 """
 
+THREAD_LOOKUPS = r"""thread_lookup AS (
+ SELECT th.machine_key, th.thread_id, th.root_thread_id, th.repo_key, th.workspace_root
+ FROM dim_t3_thread th
+), step_thread_lookup AS (
+ SELECT r.machine_key, r.native_session_id,
+        coalesce(root.repo_key, th.repo_key) AS repo_key,
+        coalesce(root.workspace_root, th.workspace_root) AS workspace_root
+ FROM fact_t3_run r JOIN thread_lookup th ON th.thread_id = r.thread_id
+ LEFT JOIN thread_lookup root ON root.machine_key = th.machine_key AND root.thread_id = th.root_thread_id
+ WHERE r.native_session_id IS NOT NULL
+ QUALIFY row_number() OVER (PARTITION BY r.native_session_id
+                            ORDER BY r.completed_at DESC NULLS LAST,
+                            r.requested_at DESC, r.run_id) = 1
+), anti_thread_lookup AS (
+ SELECT a.session_uid, a.run_id,
+        coalesce(root.repo_key, th.repo_key) AS repo_key,
+        coalesce(root.workspace_root, th.workspace_root) AS workspace_root
+ FROM fact_antigravity_run a JOIN thread_lookup th ON th.thread_id = a.thread_id
+ LEFT JOIN thread_lookup root ON root.machine_key = th.machine_key AND root.thread_id = th.root_thread_id
+ QUALIFY row_number() OVER (PARTITION BY a.session_uid, a.run_id
+                            ORDER BY a.started_at DESC NULLS LAST, a.thread_id) = 1
+)
+"""
+
 SQL = rf"""
-WITH period_steps AS (
- SELECT f.date_key, f.repo_key, s.harness_key, f.model_key, f.cache_unknown,
+WITH {THREAD_LOOKUPS}, period_steps AS (
+ SELECT f.date_key,
+        CASE WHEN f.repo_key = 'unknown' THEN coalesce(thread.repo_key, f.repo_key) ELSE f.repo_key END AS repo_key,
+        CASE WHEN f.repo_key = 'unknown' THEN thread.workspace_root ELSE NULL END AS workspace_root,
+        s.harness_key, f.model_key, f.cache_unknown,
         f.usd_est IS NOT NULL AS is_priced,
         CASE
           WHEN f.prompt_size_tokens > 272000 THEN 272000
@@ -71,10 +101,11 @@ WITH period_steps AS (
         f.input_tokens, f.output_tokens, f.cache_read_tokens,
         f.cache_write_5m_tokens, f.cache_write_1h_tokens, f.usd_est
  FROM fact_step f JOIN dim_session s USING (session_uid)
+ LEFT JOIN step_thread_lookup thread ON thread.native_session_id = s.native_session_id
  WHERE f.usage_owner = 'exclusive' AND s.harness_key IN ('claude', 'codex')
    AND f.date_key BETWEEN CAST(? AS INTEGER) AND CAST(? AS INTEGER)
 ), step_groups AS (
- SELECT date_key, repo_key, harness_key, model_key, cache_unknown, is_priced, context_threshold,
+ SELECT date_key, repo_key, workspace_root, harness_key, model_key, cache_unknown, is_priced, context_threshold,
         sum(input_tokens) AS input_tokens, sum(output_tokens) AS output_tokens,
         sum(cache_read_tokens) AS cache_read_tokens,
         sum(cache_write_5m_tokens) AS cache_write_5m_tokens,
@@ -85,7 +116,7 @@ WITH period_steps AS (
         sum(usd_est) AS usd_est
  FROM period_steps GROUP BY ALL
 ), anti_turns AS ({ANTI_TURNS}), anti_groups AS (
- SELECT date_key, repo_key, model_key, has_executed_model, is_priced,
+ SELECT date_key, repo_key, workspace_root, model_key, has_executed_model, is_priced,
         sum(input_tokens) AS input_tokens, sum(output_tokens) AS output_tokens,
         sum(cache_read_tokens) AS cache_read_tokens, sum(cache_write_tokens) AS cache_write_tokens,
         sum(input_tokens + output_tokens + cache_read_tokens + cache_write_tokens) AS total_tokens,
@@ -181,8 +212,11 @@ def date_key(day):
     return int(day.strftime("%Y%m%d"))
 
 
-def lane(repo_key):
+def lane(repo_key, workspace_root=None):
     if repo_key == "unknown":
+        if isinstance(workspace_root, str) and re.search(
+                r"(?:^|/)\.t3/scratch/[^/]*research-pm[^/]*(?:/|$)", workspace_root):
+            return "hayek"
         return "unknown"
     for owner in ("github.com/onsager-ai/", "github.com/tikazyq/"):
         if repo_key.startswith(owner):
@@ -820,6 +854,7 @@ def cost_readout(groups, meta_row, today, *, snapshot, generated=None,
         if row["model_key"] != "<synthetic>" and not re.fullmatch(
                 r"[A-Za-z0-9_][A-Za-z0-9_.:-]*", resolve_model(row["model_key"])):
             row["model_key"] = "unknown"
+        row["lane"] = lane(row["repo_key"], row.pop("workspace_root", None))
         apply_price(row)
         current, prior = (today_anti, week_anti) if kind == "antigravity" else (today_steps, week_steps)
         if row["date_key"] == today_key:
@@ -832,7 +867,7 @@ def cost_readout(groups, meta_row, today, *, snapshot, generated=None,
     model_today, model_week = defaultdict(list), defaultdict(list)
     for items, lanes, models in ((all_today, lane_today, model_today), (all_week, lane_week, model_week)):
         for row in items:
-            lanes[lane(row["repo_key"])].append(row)
+            lanes[row["lane"]].append(row)
             models[(row["harness_key"], row["model_key"], bool(row.get("cache_unknown")))].append(row)
 
     def token_fields(items):
@@ -862,7 +897,7 @@ def cost_readout(groups, meta_row, today, *, snapshot, generated=None,
     top = []
     aggregate = defaultdict(list)
     for row in all_today:
-        aggregate[(lane(row["repo_key"]), row["harness_key"], row["model_key"])].append(row)
+        aggregate[(row["lane"], row["harness_key"], row["model_key"])].append(row)
     for (ln, harness, model), items in aggregate.items():
         estimates = cost_fields(items)
         unpriced = unpriced_causes(items)

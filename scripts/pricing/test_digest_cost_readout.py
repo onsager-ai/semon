@@ -87,6 +87,39 @@ def agy_fixture():
 
 
 class DigestCostReadoutTests(unittest.TestCase):
+    def test_scratch_workspace_attribution_and_repo_precedence(self):
+        scratch = "/home/user/.t3/scratch/2026-11-26-research-pm-ccd22446"
+        self.assertEqual(digest.lane("unknown", workspace_root=scratch), "hayek")
+        self.assertEqual(digest.lane(SEMON_REPO, workspace_root=scratch), "semon")
+        self.assertEqual(digest.lane("unknown", workspace_root="/home/user/.t3/scratch/other"),
+                         "unknown")
+
+    def test_t3_lookup_sql_collapses_before_fact_joins_and_redacts_workspace(self):
+        sql = digest.SQL
+        self.assertIn("PARTITION BY r.native_session_id", sql)
+        self.assertIn("PARTITION BY a.session_uid, a.run_id", sql)
+        self.assertIn("QUALIFY row_number()", sql)
+        self.assertIn("LEFT JOIN step_thread_lookup thread ON thread.native_session_id = s.native_session_id", sql)
+        self.assertIn("LEFT JOIN anti_thread_lookup thread ON thread.session_uid = t.session_uid AND thread.run_id = t.run_id", sql)
+        self.assertNotIn(" || ", sql)
+        private_path = "/home/user/.t3/scratch/2026-11-26-research-pm-private"
+        report = readout([step(repo_key="unknown", workspace_root=private_path, usd_est=0.14)])
+        encoded = json.dumps(report)
+        output = io.StringIO()
+        with redirect_stdout(output):
+            digest.render_markdown(report)
+        for rendered in (encoded, output.getvalue()):
+            self.assertNotIn("/home/", rendered)
+            self.assertNotIn("/.t3/scratch/", rendered)
+
+    def test_hayek_scratch_spend_is_in_hayek_lane(self):
+        private_path = "/home/user/.t3/scratch/2026-11-26-research-pm-ccd22446"
+        report = readout([step(repo_key="unknown", workspace_root=private_path, usd_est=0.14)])
+        hayek, = report["by_lane"]
+        self.assertEqual(hayek["lane"], "hayek")
+        self.assertEqual(hayek["usd_est"], 0.14)
+        self.assertEqual(report["pricing_coverage"]["total_tokens"], 160)
+
     def test_all_sources_fresh_and_stale_threshold_boundary(self):
         report = readout([])
         freshness = report["freshness"]
@@ -405,6 +438,7 @@ class DigestCostReadoutTests(unittest.TestCase):
             db.create_function("greatest", -1, max)
             db.executescript("""
                 CREATE TABLE dim_session (session_uid, repo_key, harness_key);
+                CREATE TABLE anti_thread_lookup (session_uid, run_id, repo_key, workspace_root);
                 CREATE TABLE fact_turn (
                     session_uid, started_at, run_id, executed_model, selected_model,
                     input_tokens, output_tokens, cached_input_tokens, cache_creation_tokens,
@@ -425,10 +459,10 @@ class DigestCostReadoutTests(unittest.TestCase):
             """)
             rows = db.execute(sql, ("2026-12-02T00:00:00Z", "2026-12-03T00:00:00Z")).fetchall()
         self.assertCountEqual(rows, [
-            (20261202, "unknown", "executed", 1, 1, 60, 20, 30, 10, 120, 1.0),
-            (20261202, "unknown", "executed", 0, 1, 5, 0, 0, 0, 5, 0.2),
-            (20261202, "unknown", "executed", 0, 0, 7, 0, 0, 0, 7, None),
-            (20261202, "unknown", "unknown", 0, 0, 0, 0, 2, 3, 5, None),
+            (20261202, "unknown", None, "executed", 1, 1, 60, 20, 30, 10, 120, 1.0),
+            (20261202, "unknown", None, "executed", 0, 1, 5, 0, 0, 0, 5, 0.2),
+            (20261202, "unknown", None, "executed", 0, 0, 7, 0, 0, 0, 7, None),
+            (20261202, "unknown", None, "unknown", 0, 0, 0, 0, 2, 3, 5, None),
         ])
 
     def test_meta_sql_weights_todays_exclusive_steps_and_preserves_global_timestamps(self):
