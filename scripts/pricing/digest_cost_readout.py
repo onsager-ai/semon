@@ -498,6 +498,15 @@ def report_label(value):
     return "unknown"
 
 
+def host_label(value):
+    if not isinstance(value, str):
+        return "unknown"
+    value = " ".join(re.sub(r"[\x00-\x1f\x7f]", " ", value).split())
+    if not value or "/" in value or "\\" in value or len(value) > 120:
+        return "unknown"
+    return value
+
+
 def magpie_endpoint(url):
     endpoint = urlsplit(url)
     if endpoint.scheme != "https" or not endpoint.hostname or endpoint.username is not None:
@@ -524,6 +533,8 @@ def magpie_page(url, header, **params):
         for key in ("provider", "callerKeyName"):
             if row.get(key) in header_parts:
                 row.pop(key)
+        if "callerKeyName" in row:
+            row["callerKeyName"] = host_label(row["callerKeyName"])
         rows.append(row)
     return {"rows": rows, "total": payload.get("total")}
 
@@ -633,10 +644,10 @@ def read_received_status(path):
     if isinstance(status, dict):
         count = status.get("skipped_count")
         names = status.get("skipped_machines")
-        if (type(count) is int and isinstance(names, list) and count == len(names)
-                and all(isinstance(name, str) and name.strip() and "/" not in name and "\\" not in name
-                        for name in names)):
-            return count, names
+        if type(count) is int and isinstance(names, list) and count == len(names):
+            clean_names = [host_label(name) for name in names]
+            if all(name != "unknown" for name in clean_names):
+                return count, clean_names
     return 0, []
 
 
@@ -900,7 +911,7 @@ def route_freshness(routes, probes, magpie_cause, anti_calls, anti_last, local_h
             status, cause = "stale", "last gateway call today exceeds the freshness threshold"
         result.append({"route": f"magpie:{provider}", "access": next(iter(access), "unknown")
                        if len(access) <= 1 else "mixed",
-                       "hosts": sorted({report_label(row.get("callerKeyName")) for row in evidence}),
+                       "hosts": sorted({host_label(row.get("callerKeyName")) for row in evidence}),
                        "last_call_utc": stamp if stamp and stamp.endswith("Z") else utc_string(latest),
                        "age_minutes": age, "calls_today": calls_today,
                        "status": status, "cause": cause})
@@ -924,7 +935,9 @@ def day_attribution(steps, anti, anti_last, machines, local_host, manifest, sour
     cursors = (manifest or {}).get("origin_cursors", {})
     skipped = set((manifest or {}).get("skipped_machines", []))
     skipped |= {key for key, host, *_ in machines if host in skipped}
-    machines = [(key, report_label(host), *stamps) for key, host, *stamps in machines]
+    local_host = host_label(local_host)
+    skipped = {host_label(host) for host in skipped}
+    machines = [(key, host_label(host), *stamps) for key, host, *stamps in machines]
     known_labels = {value for key, host, *_ in machines for value in (key, host)}
     skipped_without_machine = skipped - known_labels
     host_cursors = {key: cursors.get(key, {}) for key, host, *_ in machines}
@@ -932,7 +945,7 @@ def day_attribution(steps, anti, anti_last, machines, local_host, manifest, sour
     machine_hosts = {key: host for key, host, *_ in machines}
     for step in steps:
         if step.get("machine_key") is not None:
-            machine_hosts.setdefault(step["machine_key"], report_label(step.get("host")))
+            machine_hosts.setdefault(step["machine_key"], host_label(step.get("host")))
     for key, host in machine_hosts.items():
         host_machine_keys[host].append(key)
     magpie_cause = magpie["cause"]
@@ -946,7 +959,7 @@ def day_attribution(steps, anti, anti_last, machines, local_host, manifest, sour
     gateway_calls = defaultdict(dict)
     for idx, row in enumerate(magpie["rows"]):
         provider = report_label(row.get("provider"))
-        host = report_label(row.get("callerKeyName"))
+        host = host_label(row.get("callerKeyName"))
         response_id = row.get("response_id")
         harness = gateway_harness(row)
         has_native_identity = row.get("native_session") and response_id
@@ -968,7 +981,7 @@ def day_attribution(steps, anti, anti_last, machines, local_host, manifest, sour
     billed = defaultdict(list)
     for step in steps:
         machine_key = step.get("machine_key")
-        host = machine_hosts.get(machine_key, report_label(step.get("host")))
+        host = machine_hosts.get(machine_key, host_label(step.get("host")))
         keys = host_machine_keys[host]
         if machine_key is None and len(keys) == 1:
             machine_key = keys[0]
@@ -984,7 +997,7 @@ def day_attribution(steps, anti, anti_last, machines, local_host, manifest, sour
             call = magpie["rows"][idx]
             route, access = "magpie:" + report_label(call.get("provider")), billing_access(call)
             counts["matched_calls"] += 1
-            caller = report_label(call.get("callerKeyName"))
+            caller = host_label(call.get("callerKeyName"))
             recent_calls[caller].discard(idx)
             if caller != host:
                 gateway_calls[(caller, gateway_harness(call))].pop(idx, None)
@@ -1513,7 +1526,7 @@ def cost_readout(groups, meta_row, today, *, snapshot, generated=None,
     by_route, reconciliation, harnesses, routes = day_attribution(
         priced_steps, today_anti,
         parse_utc(anti_report_ts), machines,
-        report_label(local_host or socket.gethostname()), analytics_manifest, freshness["sources"],
+        host_label(local_host or socket.gethostname()), analytics_manifest, freshness["sources"],
         magpie, today, generated, stale_threshold_minutes, step_coverage_cause=step_coverage_cause)
     coverage_label = freshness["window_coverage_label"]
     eod = project_eod(fraction_ts, fraction, today_steps, all_today, week_steps, all_week)

@@ -427,6 +427,37 @@ class MagpieDigestTests(unittest.TestCase):
                 self.assertEqual(host["cause"], cause)
                 self.assertEqual(host["gateway_harness_calls"], expected_count)
 
+    def test_free_text_host_labels_match_skipped_hosts_and_gateway(self):
+        manifest = {**FRESH_MANIFEST, "skipped_machines": ["New host"]}
+        report = readout([], manifest=manifest, magpie=magpie_day([gateway_call(host="New host")]))
+        by_host = report["reconciliation"]["by_host"]
+        self.assertEqual(by_host["New host"]["gateway_harness_calls"], 1)
+        self.assertEqual(by_host["New host"]["status"], "coverage_unknown")
+        self.assertNotIn("unknown", by_host)
+        host_rows = [row for row in report["freshness"]["harnesses"] if row["host"] == "New host"]
+        self.assertTrue(host_rows)
+        self.assertTrue(all(row["status"] == "coverage_unknown" for row in host_rows))
+
+    def test_free_text_skipped_label_does_not_duplicate_machine_row(self):
+        manifest = {**FRESH_MANIFEST, "skipped_machines": ["New host"]}
+        report = readout([], machines=[("origin-a", "New host", None, None)], manifest=manifest)
+        self.assertEqual([row["host"] for row in report["freshness"]["harnesses"]
+                          if row["host"] == "New host"],
+                         ["New host", "New host"])
+        self.assertEqual(list(report["reconciliation"]["by_host"]), ["New host"])
+
+    def test_multiline_host_labels_render_as_single_line(self):
+        bad = "Bad\nHost\r\nName"
+        manifest = {**FRESH_MANIFEST, "skipped_machines": [bad]}
+        report = readout([], manifest=manifest, magpie=magpie_day([gateway_call(host=bad)]))
+        self.assertIn("Bad Host Name", report["reconciliation"]["by_host"])
+        self.assertNotIn(bad, json.dumps(report))
+        with redirect_stdout(io.StringIO()) as output:
+            digest.render_markdown(report)
+        markdown = output.getvalue()
+        self.assertIn("- Bad Host Name ·", markdown)
+        self.assertNotIn("- Bad\nHost", markdown)
+
     def test_freshness_uses_recent_ingest_and_trailing_flush_grace(self):
         machines = [("origin-local", "hp-code-2", "2026-12-02T14:00:00Z", "2026-12-02T14:00:00Z")]
         manifest = {**FRESH_MANIFEST, "origin_cursors": {"origin-local": {"phase": "incremental"}}}
