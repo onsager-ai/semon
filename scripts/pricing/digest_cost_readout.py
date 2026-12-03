@@ -1162,7 +1162,7 @@ def day_attribution(steps, anti, anti_last, machines, local_host, manifest, sour
         host_machine_keys[host].append(key)
     skipped_label_conflicts = {
         label for entry in skipped_entries
-        if (label := normalize_host_label(entry["label"])) != "unknown" and label in host_machine_keys
+        if (label := host_label(entry["label"])) in host_machine_keys
         if not entry["origins"] or any(origin not in host_machine_keys[label] for origin in entry["origins"])
     }
     magpie_cause = magpie["cause"] or (

@@ -1893,7 +1893,7 @@ class DigestCostReadoutTests(unittest.TestCase):
         self.assertEqual(list(by_host), ["hp-code-2 (origin-a)"])
         self.assertEqual(by_host["hp-code-2 (origin-a)"]["status"], "coverage_unknown")
 
-    def test_received_status_omits_unrenderable_name_without_marking_unknown_host(self):
+    def test_received_status_omits_unrenderable_name_but_keeps_caller_ambiguity(self):
         with TemporaryDirectory() as temp:
             path = Path(temp) / "manifest.json"
             sidecar = path.with_name("received-status.json")
@@ -1908,7 +1908,9 @@ class DigestCostReadoutTests(unittest.TestCase):
         self.assertEqual(freshness["today_coverage_label"], "partial: 1 machine(s) skipped")
         harnesses = [row for row in freshness["harnesses"] if row.get("machine_key") == "origin-a"]
         self.assertEqual([row["status"] for row in harnesses], ["fresh"] * 3)
-        self.assertEqual(report["reconciliation"]["by_host"]["unknown"]["status"], "ok")
+        origin = report["reconciliation"]["by_host"]["unknown (origin-a)"]
+        self.assertEqual(origin["status"], "coverage_unknown")
+        self.assertEqual(origin["cause"], "a skipped enrollment shares display_name; caller-key reconciliation is ambiguous")
 
     def test_received_status_matches_exact_origin_with_redacted_display_name(self):
         label = "Office: East"
@@ -1928,9 +1930,12 @@ class DigestCostReadoutTests(unittest.TestCase):
                     row["harness"]: (row["status"], row["cause"]) for row in rows
                     if row.get("machine_key") == office_key and row["harness"] in ("claude", "codex")
                 }, {"claude": ("coverage_unknown", cause), "codex": ("coverage_unknown", cause)})
-                by_origin = {row["machine_key"]: row["status"]
-                             for row in report["reconciliation"]["by_host"].values()}
-                self.assertEqual(by_origin[office_key], "coverage_unknown")
+                by_host = report["reconciliation"]["by_host"]
+                office_label = f"unknown ({office_key})" if unknown in machines else "unknown"
+                self.assertEqual(by_host[office_label]["status"], "coverage_unknown")
+                self.assertEqual(by_host[office_label]["cause"], cause)
+                if unknown not in machines:
+                    self.assertEqual(by_host[office_label]["gateway_harness_calls"], 0)
                 if unknown in machines:
                     self.assertEqual({
                         row["harness"]: row["status"] for row in rows
@@ -1949,7 +1954,9 @@ class DigestCostReadoutTests(unittest.TestCase):
             manifest = digest.read_analytics_manifest(path)
         for label in ("Office: East", "unknown"):
             with self.subTest(label=label):
-                report = readout([], manifest=manifest, magpie=magpie_day(),
+                rows = [step(machine_key="origin-office", host=label,
+                             native_session_id="office", step_uid="step/resp_0")]
+                report = readout(rows, manifest=manifest, magpie=magpie_day(),
                                  machines=[("origin-office", label, FACT_TS, FACT_TS)])
                 harnesses = report["freshness"]["harnesses"]
                 self.assertEqual({
@@ -1961,7 +1968,39 @@ class DigestCostReadoutTests(unittest.TestCase):
                                  {"antigravity": "fresh", "t3": "fresh"})
                 origin, = [row for row in report["reconciliation"]["by_host"].values()
                            if row.get("machine_key") == "origin-office"]
-                self.assertEqual(origin["status"], "ok")
+                self.assertEqual(origin["harness_calls"], 1)
+                self.assertEqual(origin["matched_calls"], 0)
+                self.assertEqual(origin["status"], "coverage_unknown")
+                self.assertEqual(origin["cause"],
+                                 "a skipped enrollment shares display_name; caller-key reconciliation is ambiguous")
+
+    def test_refused_unknown_enrollment_leaves_gateway_calls_unassigned(self):
+        healthy = "origin-" + "a" * 64
+        refused = "origin-" + "b" * 64
+        manifest = {**FRESH_MANIFEST, "skipped_entries": [{"label": "unknown", "origins": [refused]}]}
+        machines = [(healthy, "unknown", FACT_TS, "2026-12-02T10:00:00Z")]
+        rows = [step(machine_key=healthy, host="unknown", native_session_id="healthy", step_uid="step/resp_0")]
+        calls = [
+            gateway_call(host="unknown", stamp="2026-12-02T09:00:00Z",
+                         native_session="healthy", response_id="resp_0"),
+            gateway_call(host="unknown", native_session="refused", response_id="resp_1"),
+        ]
+        report = readout(rows, machines=machines, manifest=manifest, magpie=magpie_day(calls))
+        by_host = report["reconciliation"]["by_host"]
+        origin = next(row for row in by_host.values() if row.get("machine_key") == healthy)
+        self.assertEqual(origin["harness_calls"], 1)
+        self.assertEqual(origin["matched_calls"], 1)
+        self.assertIsNone(origin["gateway_harness_calls"])
+        self.assertIsNone(origin["gap_calls"])
+        self.assertEqual(origin["status"], "coverage_unknown")
+        codex = next(row for row in report["freshness"]["harnesses"]
+                     if row.get("machine_key") == healthy and row["harness"] == "codex")
+        self.assertEqual(codex["status"], "coverage_unknown")
+        caller = by_host["unknown"]
+        self.assertIsNone(caller.get("machine_key"))
+        self.assertEqual(caller["gateway_harness_calls"], 2)
+        self.assertIsNone(caller["harness_calls"])
+        self.assertIsNone(caller["gap_calls"])
 
     def test_received_status_does_not_mark_a_redacted_t3_source(self):
         label = "Office: East"
