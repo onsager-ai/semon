@@ -341,9 +341,18 @@ class MagpieDigestTests(unittest.TestCase):
         self.assertAlmostEqual(sum(row["usd_est"] for row in metered),
                                result["antigravity_views"]["digest_headline_view"]["today_fact_step"]["usd_est"],
                                places=9)
-        partial = readout(steps, magpie=magpie_day(gateway, truncated=True, cause="truncated"))
-        self.assertTrue(partial["reconciliation"]["truncated"])
-        self.assertIn("unmatched:codex", {row["route"] for row in partial["by_route"]})
+        for cause in ("truncated", None):
+            with self.subTest(cause=cause):
+                partial = readout([*steps, anti(calls=3, usd_est=12)],
+                                  magpie=magpie_day(gateway, truncated=True, cause=cause))
+                self.assertTrue(partial["reconciliation"]["truncated"])
+                self.assertEqual(partial["reconciliation"]["status"], "coverage_unknown")
+                self.assertEqual(partial["reconciliation"]["cause"],
+                                 cause or "Magpie daily usage rows were truncated")
+                routes = {row["route"]: row for row in partial["by_route"]}
+                self.assertEqual(set(routes), {"google_ultra", "unmatched:codex", "unmatched:claude"})
+                self.assertEqual(routes["google_ultra"]["access"], "subscription")
+                self.assertEqual(routes["google_ultra"]["calls"], 3)
 
     def test_route_join_leaves_a_gateway_row_shared_by_two_origins_unmatched(self):
         machines = [("origin-a", "hp-code-2", None, FACT_TS),
@@ -780,6 +789,36 @@ class MagpieDigestTests(unittest.TestCase):
         self.assertTrue(truncated["truncated"])
         self.assertEqual(truncated["cause"], "Magpie daily usage rows were truncated")
         self.assertEqual(truncated["probes"], {})
+
+    def test_magpie_page_cap_leaves_apparently_unique_warehouse_step_unmatched(self):
+        gateway = gateway_call(host="hp-code-1", native_session="shared", response_id="resp_1")
+        replies = [{"total": 2, "rows": [gateway]}, {"total": 2, "rows": [gateway]}]
+        with (patch.object(Path, "read_text", return_value="X-Test: fake"),
+              patch.object(digest, "MAGPIE_PAGE_SIZE", 1),
+              patch.object(digest, "MAGPIE_MAX_PAGES", 1),
+              patch.object(digest.MAGPIE_OPENER, "open", side_effect=[
+                  io.BytesIO(json.dumps(reply).encode()) for reply in replies]) as fetch):
+            usage = digest.read_magpie(TODAY, GENERATED)
+        fetch.assert_called_once()
+        self.assertEqual(usage["rows"], [gateway])
+
+        report = readout([step(host="hp-code-2", native_session_id="shared",
+                               step_uid="prefix/resp_1", usd_est=0.25)], magpie=usage)
+        route, = report["by_route"]
+        self.assertEqual((route["route"], route["access"]), ("unmatched:codex", "unknown"))
+        self.assertEqual((route["calls"], route["tokens"], route["usd_est"]), (1, 160, 0.25))
+
+        reconciliation = report["reconciliation"]
+        self.assertTrue(reconciliation["truncated"])
+        self.assertEqual(reconciliation["status"], "coverage_unknown")
+        self.assertEqual(reconciliation["cause"], "Magpie daily usage rows were truncated")
+        for counts in reconciliation["by_host"].values():
+            self.assertEqual(counts["status"], "coverage_unknown")
+            self.assertEqual(counts["cause"], reconciliation["cause"])
+            self.assertEqual(counts["cross_host_matches"], 0)
+            for field in ("gateway_harness_calls", "gateway_non_harness_calls", "matched_calls",
+                          "unmatched_harness_calls", "gap_calls"):
+                self.assertIsNone(counts[field])
 
     def test_magpie_same_page_access_variants_leave_warehouse_step_unmatched(self):
         first = gateway_call(native_session="shared", session="alias", response_id="resp_1")

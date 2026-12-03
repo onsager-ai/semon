@@ -1012,7 +1012,9 @@ def day_attribution(steps, anti, anti_last, machines, local_host, manifest, sour
             machine_hosts.setdefault(step["machine_key"], host_label(step.get("host")))
     for key, host in machine_hosts.items():
         host_machine_keys[host].append(key)
-    magpie_cause = magpie["cause"]
+    magpie_cause = magpie["cause"] or (
+        "Magpie daily usage rows were truncated" if magpie.get("truncated") else None
+    )
     reconciliation_cause = step_coverage_cause or magpie_cause
     gateway_counts = defaultdict(lambda: dict(gateway_harness_calls=0, gateway_non_harness_calls=0))
     warehouse_counts = defaultdict(lambda: dict(harness_calls=0, matched_calls=0, cross_host_matches=0))
@@ -1037,7 +1039,7 @@ def day_attribution(steps, anti, anti_last, machines, local_host, manifest, sour
         gateway_calls[key][idx] = stamp
         if now - stamp <= FLUSH_GRACE:
             recent_calls[host].add(idx)
-        if response_id:
+        if response_id and not magpie_cause:
             for index, session in ((native, row.get("native_session")), (alternate, row.get("session"))):
                 if session:
                     key = (session, response_id)
