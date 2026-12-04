@@ -3161,7 +3161,7 @@ fn migration_command_refuses_overlapping_store_roots() {
     let fixture = fixture::Fixture::new();
     let store = fixture.root.join("store");
     fs::create_dir(&store).unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_semon"))
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_semon"))
         .args(["analytics", "migrate-v9-to-v10", "--from"])
         .arg(&store)
         .arg("--to")

@@ -62,10 +62,16 @@ fn append_claude_step(options: &crate::Options, suffix: &str) {
 
 fn live_fact_rows(root: &std::path::Path, manifest: &semon_asi::Manifest) -> Vec<String> {
     let live = semon_asi::read_live_map(root, manifest).unwrap();
+    let partitions = semon_asi::store::read_partitions(root, manifest).unwrap();
     let mut rows = Vec::new();
     for file in manifest
-        .files
+        .global_files
         .iter()
+        .chain(
+            partitions
+                .values()
+                .flat_map(|partition| partition.files.iter()),
+        )
         .filter(|file| file.table.starts_with("fact_"))
     {
         let path = root.join("analytics").join(&file.path);
@@ -255,9 +261,15 @@ fn analytics_writer_restart_resumes_from_the_checkpoint_with_only_the_delta() {
     let after = semon_asi::read_manifest(&store_root).unwrap().unwrap();
     assert_ne!(after.checkpoints, before.checkpoints);
     assert_eq!(after.generation, before.generation + 1);
+    let partitions = semon_asi::store::read_partitions(&store_root, &after).unwrap();
     let delta = after
-        .files
+        .global_files
         .iter()
+        .chain(
+            partitions
+                .values()
+                .flat_map(|partition| partition.files.iter()),
+        )
         .find(|file| file.generation == after.generation && file.table == "fact_session")
         .unwrap();
     assert_eq!(delta.rows, 1, "only the changed session is republished");
@@ -414,9 +426,15 @@ fn analytics_writer_second_failed_reload_latches_after_one_notification() {
     handle.wait_for_publishes(1);
     handle.wait_for_idle_wait();
     let manifest = semon_asi::read_manifest(&store_root).unwrap().unwrap();
+    let partitions = semon_asi::store::read_partitions(&store_root, &manifest).unwrap();
     let dimension = manifest
-        .files
+        .global_files
         .iter()
+        .chain(
+            partitions
+                .values()
+                .flat_map(|partition| partition.files.iter()),
+        )
         .find(|file| file.table == "dim_session")
         .unwrap();
     std::fs::write(
