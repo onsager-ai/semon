@@ -90,9 +90,27 @@ fn task_and_communication_reports_join_three_body_free_hosts() {
         started_at: Some(opened - 2 * minute),
         completed_at: Some(opened + 50 * minute),
     };
+    let spend_run = Run {
+        run_id: "spend-run".into(),
+        thread_id: "spend-worker".into(),
+        ordinal: 1,
+        provider: "codex".into(),
+        provider_instance_id: None,
+        native_session_id: Some("00000000-0000-4000-8000-000000000002".into()),
+        status: "completed".into(),
+        selected_model: None,
+        executed_model: None,
+        requested_at: opened - 10 * minute,
+        started_at: Some(opened - 10 * minute),
+        completed_at: Some(opened - 5 * minute),
+    };
     let local = Snapshot {
-        threads: vec![thread("manager", None), thread("worker", None)],
-        runs: vec![run],
+        threads: vec![
+            thread("manager", None),
+            thread("worker", None),
+            thread("spend-worker", Some("manager")),
+        ],
+        runs: vec![run, spend_run],
         wb_messages: vec![
             task,
             message(
