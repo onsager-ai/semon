@@ -11,15 +11,47 @@ use std::{
 
 use semon_asi::store::{MachineIdentity, OriginIdentity, WriterLock};
 use semon_asi::{Clock, SystemClock};
-use semon_push::{receiver::MAX_BODY_BYTES, wire::T3TelemetryPush};
+use semon_push::{
+    Stop,
+    receiver::{MAX_BODY_BYTES, WAKE_FILE, WakeSignal},
+    wire::T3TelemetryPush,
+};
 use semon_sessions::analytics_writer::{RetirementDeadline, RetirementSchedule};
 use semon_sessions::{
     AnalyticsWriterConfig, Options, ReceivedAnalyticsSource, ReceivedMachines,
     WarehouseAnalyticsInput,
 };
 
-use crate::{MaterializeArgs, drain_warehouse, interrupt, publish_materialization};
+use crate::{
+    MaterializeArgs, drain_warehouse, interrupt, publish_materialization, sd_notify::Notifier,
+    thermal::Thermal,
+};
 
+pub(crate) struct WatchOptions {
+    pub debounce: Duration,
+    pub poll: Duration,
+    pub t3_interval: Duration,
+    pub antigravity_interval: Duration,
+    pub thermal_sensor: Option<PathBuf>,
+    pub thermal_pause_c: i32,
+    pub thermal_resume_c: i32,
+}
+
+impl Default for WatchOptions {
+    fn default() -> Self {
+        Self {
+            debounce: Duration::from_secs(60),
+            poll: Duration::from_secs(300),
+            t3_interval: Duration::from_secs(900),
+            antigravity_interval: Duration::from_secs(1800),
+            thermal_sensor: None,
+            thermal_pause_c: 75,
+            thermal_resume_c: 65,
+        }
+    }
+}
+
+#[derive(Clone, Default)]
 pub(crate) struct ReceivedArgs {
     pub dir: PathBuf,
     pub no_local: bool,
@@ -34,7 +66,10 @@ fn matches_name(source: &ReceivedAnalyticsSource, name: &str) -> bool {
             .any(|alias| alias.trim().eq_ignore_ascii_case(name))
 }
 
-pub(crate) fn run_received(args: MaterializeArgs, received: ReceivedArgs) -> Result<(), String> {
+pub(crate) fn run_received(
+    args: MaterializeArgs,
+    received: Option<ReceivedArgs>,
+) -> Result<(), String> {
     let mut options = Options {
         since: args.home.window.unwrap_or(semon_sessions::DEFAULT_WINDOW),
         ..args.home.options.clone()
@@ -45,9 +80,53 @@ pub(crate) fn run_received(args: MaterializeArgs, received: ReceivedArgs) -> Res
         .parent()
         .ok_or("--cache requires a file path")?;
     let root = local_state.join("analytics-store");
+    let machines = received
+        .as_ref()
+        .map(|received| open_machines(received, &options, &root, &args))
+        .transpose()?;
+    let run = Materialization {
+        args: &args,
+        selection: received.unwrap_or_default(),
+        local: options,
+        root,
+        machines,
+    };
+    let stop = Stop::new();
+    if let Some(options) = &args.watch {
+        interrupt::stop_on_signal(&stop);
+        let mut progress = WatchProgress {
+            notifier: Notifier::new(),
+            thermal: Thermal::new(
+                options.thermal_sensor.as_deref(),
+                options.thermal_pause_c,
+                options.thermal_resume_c,
+            ),
+        };
+        progress.notifier.ready("ready");
+        let result = run.supervise(options, &stop, &mut progress);
+        if stop.is_stopped() || interrupt::received() {
+            progress.notifier.stopping();
+            eprintln!("semon analytics materialize: stopped");
+            return Ok(());
+        }
+        result
+    } else if let Some(path) = &args.t3_db {
+        run.materialize_received_t3(path, false, &stop, None)
+    } else {
+        run.sessions(&stop, None, None, &mut BTreeSet::new(), &mut None)?;
+        Ok(())
+    }
+}
+
+fn open_machines(
+    received: &ReceivedArgs,
+    options: &Options,
+    root: &Path,
+    args: &MaterializeArgs,
+) -> Result<ReceivedMachines, String> {
     let receiver = fs::canonicalize(&received.dir)
         .map_err(|error| format!("--machines {}: {error}", received.dir.display()))?;
-    outside_receiver(&root, &receiver)?;
+    outside_receiver(root, &receiver)?;
     if !received.no_local {
         // Local admission can compact or archive its source logs.
         for home in [
@@ -67,134 +146,325 @@ pub(crate) fn run_received(args: MaterializeArgs, received: ReceivedArgs) -> Res
             outside_receiver(facts, &receiver)?;
         }
     }
-    let machines = ReceivedMachines::new(receiver, &options);
-    if let Some(path) = &args.t3_db {
-        return materialize_received_t3(path, received, &options, &root, &machines, args.lock_wait);
+    if args.watch.is_some() && !received.no_local {
+        // Read-only SQLite can still create shared-memory sidecars.
+        if let Some(path) = &args.t3_db {
+            outside_receiver(path, &receiver)?;
+        }
+        if let Some(sources) = &args.managed_antigravity {
+            outside_receiver(&sources.conversations, &receiver)?;
+            if let Some(transcript) = &sources.transcript {
+                outside_receiver(&transcript.account_root, &receiver)?;
+            }
+        }
+    }
+    Ok(ReceivedMachines::new(receiver, options))
+}
+
+struct WatchProgress {
+    notifier: Notifier,
+    thermal: Thermal,
+}
+
+impl WatchProgress {
+    fn before_work(&mut self, stop: &Stop, status: &str) {
+        if !stop.is_stopped() {
+            self.notifier.watchdog_force(status);
+            self.thermal.wait_if_hot(stop, &mut self.notifier);
+        }
+    }
+}
+
+struct Debounce {
+    last: Option<(u64, u64)>,
+    due: Option<Duration>,
+}
+
+impl Debounce {
+    fn observe(&mut self, stamp: (u64, u64), now: Duration, delay: Duration) {
+        if self.last.replace(stamp) != Some(stamp) {
+            self.due.get_or_insert(now.saturating_add(delay));
+        }
     }
 
-    let stop = semon_push::Stop::new();
-    if args.watch {
-        interrupt::stop_on_signal(&stop);
+    fn is_due(&self, now: Duration) -> bool {
+        self.due.is_some_and(|due| now >= due)
     }
-    let result = (|| {
+}
+
+fn read_wake(path: &Path) -> Option<WakeSignal> {
+    let file = semon_sessions::open_read_only_input(path).ok()?;
+    let mut bytes = Vec::new();
+    file.take(129).read_to_end(&mut bytes).ok()?;
+    if bytes.len() > 128 {
+        return None;
+    }
+    serde_json::from_slice(&bytes).ok()
+}
+
+struct Materialization<'a> {
+    args: &'a MaterializeArgs,
+    selection: ReceivedArgs,
+    local: Options,
+    root: PathBuf,
+    machines: Option<ReceivedMachines>,
+}
+
+type PassStatus = (usize, bool, SkippedReceived);
+
+impl Materialization<'_> {
+    fn sources(&self) -> Result<Vec<ReceivedAnalyticsSource>, String> {
+        match &self.machines {
+            Some(machines) => machines
+                .analytics_sources()
+                .map_err(|error| format!("--machines {}: {error}", machines.dir().display())),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    fn supervise(
+        &self,
+        options: &WatchOptions,
+        stop: &Stop,
+        progress: &mut WatchProgress,
+    ) -> Result<(), String> {
+        let started = Instant::now();
+        let wake_path = self
+            .machines
+            .as_ref()
+            .map(|machines| machines.dir().join(WAKE_FILE));
+        let baseline = wake_path.as_deref().and_then(read_wake);
+        let mut sessions = Debounce {
+            last: baseline.map(|signal| (signal.epoch, signal.sessions)),
+            due: None,
+        };
+        let mut t3 = Debounce {
+            last: baseline.map(|signal| (signal.epoch, signal.t3)),
+            due: None,
+        };
+        let observe_wake = |sessions: &mut Debounce, t3: &mut Debounce| {
+            if let Some(signal) = wake_path.as_deref().and_then(read_wake) {
+                let now = started.elapsed();
+                sessions.observe((signal.epoch, signal.sessions), now, options.debounce);
+                t3.observe((signal.epoch, signal.t3), now, options.debounce);
+            }
+        };
+        let (mut next_sessions, mut next_t3, mut next_antigravity) =
+            (Duration::ZERO, Duration::ZERO, Duration::ZERO);
+        let mut more_work = false;
+        let retirement = RetirementDeadline::new(SystemClock.now_ms());
         let mut warned = BTreeSet::new();
         let mut last_status = None;
-        // Each target gets a new writer, but they all publish to the same store.
-        let retirement = args
-            .watch
-            .then(|| RetirementDeadline::new(SystemClock.now_ms()));
-        loop {
-            let started = Instant::now();
-            let sources = machines
-                .analytics_sources()
-                .map_err(|error| format!("--machines {}: {error}", machines.dir().display()))?;
-            let (targets, mut skipped) =
-                targets_for_pass(&sources, &received, &options, &root, &mut warned)?;
-            let (batches, more_work, last_served) = drain_targets(
-                targets,
-                DrainOptions {
-                    args: &args,
-                    root: &root,
-                    stop: &stop,
-                    started,
-                    retirement: retirement.as_ref(),
-                },
-                &mut skipped,
-                &mut warned,
-            )?;
-            retire_received_if_due(&root, &stop, retirement.as_ref());
-            {
-                let lock =
-                    WriterLock::acquire_with_wait(&root, args.lock_wait).map_err(|error| {
-                        if matches!(error, semon_asi::Error::WriterBusy) {
-                            semon_sessions::analytics::Error {
-                                kind: semon_sessions::analytics::ErrorKind::WriterBusy,
-                                stage: semon_sessions::analytics::Stage::Ownership,
-                            }
-                            .to_string()
-                        } else {
-                            error.to_string()
-                        }
-                    })?;
-                let write_metadata = |lock: &WriterLock| {
-                    if let Some(key) = last_served {
-                        lock.write_received_rotation(key)
-                            .map_err(|error| format!("writing received rotation: {error}"))?;
-                    }
-                    lock.write_received_status(&skipped)
-                        .map_err(|error| format!("writing received-status.json: {error}"))
-                };
-                let time_left = || {
-                    !stop.is_stopped()
-                        && args
-                            .max_wall_time
-                            .is_none_or(|limit| started.elapsed() < limit)
-                };
-                // Retire before writing receiver metadata so it can use the
-                // freed space, even when no origin was selected.
-                if !args.watch
-                    && time_left()
-                    && semon_asi::read_manifest(&root)
-                        .map_err(|error| error.to_string())?
-                        .is_some()
-                {
-                    let mut store = semon_asi::Store::open_with_lock(lock, semon_asi::SystemClock)
-                        .map_err(|error| format!("analytics writer refused: {error}"))?;
-                    if time_left() {
-                        store
-                            .retire()
-                            .map_err(|error| format!("analytics retirement: {error}"))?;
-                    }
-                    write_metadata(store.writer_lock())?;
-                    if time_left() {
-                        store
-                            .compact(&semon_asi::CompactionPolicy::default())
-                            .map_err(|error| format!("analytics compaction: {error}"))?;
-                    }
-                } else {
-                    write_metadata(&lock)?;
+
+        while !stop.is_stopped() {
+            progress.notifier.watchdog("checking inputs");
+            observe_wake(&mut sessions, &mut t3);
+            let now = started.elapsed();
+            let sessions_due = now >= next_sessions || sessions.is_due(now);
+            if sessions_due || more_work {
+                if sessions_due {
+                    sessions.due = None;
                 }
+                progress.before_work(stop, "materializing sessions");
+                if stop.is_stopped() {
+                    break;
+                }
+                more_work = self.sessions(
+                    stop,
+                    Some(&retirement),
+                    Some(progress),
+                    &mut warned,
+                    &mut last_status,
+                )?;
+                progress.notifier.watchdog_force("sessions finished");
+                next_sessions = started.elapsed().saturating_add(options.poll);
+                // The pass only covers inputs discovered before or during it.
+                // A newer notification gets its own window.
+                observe_wake(&mut sessions, &mut t3);
             }
-            let status = (batches, more_work, skipped);
-            if last_status.as_ref() != Some(&status) {
-                let progress = if more_work {
-                    format!("partial batches={batches} more_work=true")
-                } else if batches > 0 {
-                    format!("complete batches={batches} more_work=false")
-                } else {
-                    "idle more_work=false".to_owned()
-                };
-                let skipped = &status.2;
-                let names = if skipped.is_empty() {
-                    String::new()
-                } else {
-                    let labels: Vec<_> = skipped.iter().map(|(_, label)| label.as_str()).collect();
-                    format!(" ({})", labels.join(", "))
-                };
-                println!(
-                    "analytics materialized: store={} status={progress} skipped={}{names}",
-                    root.display(),
-                    skipped.len()
-                );
-                last_status = Some(status);
+
+            let now = started.elapsed();
+            if let Some(path) = &self.args.t3_db
+                && (now >= next_t3 || t3.is_due(now))
+            {
+                let received_only = now < next_t3;
+                t3.due = None;
+                progress.before_work(stop, "materializing T3 telemetry");
+                if stop.is_stopped() {
+                    break;
+                }
+                self.materialize_received_t3(path, received_only, stop, Some(progress))?;
+                if !received_only {
+                    next_t3 = started.elapsed().saturating_add(options.t3_interval);
+                }
+                observe_wake(&mut sessions, &mut t3);
             }
-            if !args.watch || stop.sleep(Duration::from_secs(2)) {
-                return Ok(());
+
+            if let Some(sources) = &self.args.managed_antigravity
+                && !self.selection.no_local
+                && started.elapsed() >= next_antigravity
+            {
+                progress.before_work(stop, "materializing managed Antigravity");
+                if stop.is_stopped() {
+                    break;
+                }
+                self.materialize_antigravity(sources, stop)?;
+                progress
+                    .notifier
+                    .watchdog_force("managed Antigravity finished");
+                next_antigravity = started
+                    .elapsed()
+                    .saturating_add(options.antigravity_interval);
+                observe_wake(&mut sessions, &mut t3);
+            }
+
+            let now = started.elapsed();
+            let ready =
+                more_work || sessions.is_due(now) || (self.args.t3_db.is_some() && t3.is_due(now));
+            if !ready && stop.sleep(Duration::from_secs(1)) {
+                break;
             }
         }
-    })();
-    if args.watch {
-        if stop.is_stopped() {
-            eprintln!("semon analytics materialize: stopped");
-        }
-        if interrupt::received()
-            && let Err(error) = &result
-        {
-            eprintln!("semon: {error}");
-        }
-        interrupt::raise_received();
+        Ok(())
     }
-    result
+
+    fn sessions(
+        &self,
+        stop: &Stop,
+        retirement: Option<&RetirementDeadline>,
+        progress: Option<&mut WatchProgress>,
+        warned: &mut BTreeSet<String>,
+        last_status: &mut Option<PassStatus>,
+    ) -> Result<bool, String> {
+        let Self {
+            args,
+            root,
+            local,
+            selection,
+            ..
+        } = self;
+        let started = Instant::now();
+        let sources = self.sources()?;
+        let (targets, mut skipped) = targets_for_pass(&sources, selection, local, root, warned)?;
+        let (batches, more_work, last_served) = drain_targets(
+            targets,
+            DrainOptions {
+                args,
+                root,
+                stop,
+                started,
+                retirement,
+                progress,
+            },
+            &mut skipped,
+            warned,
+        )?;
+        if stop.is_stopped() {
+            return Ok(false);
+        }
+        retire_received_if_due(root, stop, retirement);
+        if self.machines.is_some() {
+            let lock = WriterLock::acquire_with_wait(root, args.lock_wait).map_err(|error| {
+                if matches!(error, semon_asi::Error::WriterBusy) {
+                    semon_sessions::analytics::Error {
+                        kind: semon_sessions::analytics::ErrorKind::WriterBusy,
+                        stage: semon_sessions::analytics::Stage::Ownership,
+                    }
+                    .to_string()
+                } else {
+                    error.to_string()
+                }
+            })?;
+            let write_metadata = |lock: &WriterLock| {
+                if let Some(key) = last_served {
+                    lock.write_received_rotation(key)
+                        .map_err(|error| format!("writing received rotation: {error}"))?;
+                }
+                lock.write_received_status(&skipped)
+                    .map_err(|error| format!("writing received-status.json: {error}"))
+            };
+            let time_left = || {
+                !stop.is_stopped()
+                    && args
+                        .max_wall_time
+                        .is_none_or(|limit| started.elapsed() < limit)
+            };
+            // Retire before writing receiver metadata so it can use the
+            // freed space, even when no origin was selected.
+            if args.watch.is_none()
+                && time_left()
+                && semon_asi::read_manifest(root)
+                    .map_err(|error| error.to_string())?
+                    .is_some()
+            {
+                let mut store = semon_asi::Store::open_with_lock(lock, semon_asi::SystemClock)
+                    .map_err(|error| format!("analytics writer refused: {error}"))?;
+                if time_left() {
+                    store
+                        .retire()
+                        .map_err(|error| format!("analytics retirement: {error}"))?;
+                }
+                write_metadata(store.writer_lock())?;
+                if time_left() {
+                    store
+                        .compact(&semon_asi::CompactionPolicy::default())
+                        .map_err(|error| format!("analytics compaction: {error}"))?;
+                }
+            } else {
+                write_metadata(&lock)?;
+            }
+        }
+        let status = (batches, more_work, skipped);
+        if last_status.as_ref() != Some(&status) {
+            let progress = if more_work {
+                format!("partial batches={batches} more_work=true")
+            } else if batches > 0 {
+                format!("complete batches={batches} more_work=false")
+            } else {
+                "idle more_work=false".to_owned()
+            };
+            let skipped = &status.2;
+            let names = if skipped.is_empty() {
+                String::new()
+            } else {
+                let labels: Vec<_> = skipped.iter().map(|(_, label)| label.as_str()).collect();
+                format!(" ({})", labels.join(", "))
+            };
+            println!(
+                "analytics materialized: store={} status={progress} skipped={}{names}",
+                root.display(),
+                skipped.len()
+            );
+            *last_status = Some(status);
+        }
+        Ok(more_work)
+    }
+
+    fn materialize_antigravity(
+        &self,
+        sources: &semon_sessions::ManagedAntigravitySources,
+        stop: &Stop,
+    ) -> Result<(), String> {
+        let index = semon_sessions::analytics_index_path(&self.local.cache);
+        let initialized = semon_sessions::analytics::initialize_shared(
+            &index,
+            &self.root,
+            self.args.lock_wait,
+            || stop.is_stopped(),
+        )
+        .map_err(|error| format!("managed Antigravity: {error}"))?;
+        let namespace = initialized.binding.namespace;
+        let mut config = AnalyticsWriterConfig::new(namespace.clone(), index, &self.root);
+        config.machine_display_name = semon_sessions::observed_local_hostname(&self.local);
+        let mut identity = semon_sessions::local_analytics_identity(&self.local);
+        identity.analytics_namespace = Some(namespace.clone());
+        config.origin_identity = Some(identity);
+        let generation = initialized
+            .owner
+            .materialize_managed_antigravity(&config, sources)?;
+        println!("managed Antigravity materialized: namespace={namespace} generation={generation}");
+        Ok(())
+    }
 }
 
 fn retire_received_if_due(
@@ -256,94 +526,112 @@ impl<'a> Target<'a> {
 
 type SkippedReceived = Vec<(String, String)>;
 
-fn materialize_received_t3(
-    local_db: &Path,
-    received: ReceivedArgs,
-    local: &Options,
-    root: &Path,
-    machines: &ReceivedMachines,
-    lock_wait: Duration,
-) -> Result<(), String> {
-    let sources = machines
-        .analytics_sources()
-        .map_err(|error| format!("--machines {}: {error}", machines.dir().display()))?;
-    let mut warned = BTreeSet::new();
-    let no_local = received.no_local;
-    // Check local identity for mirrors even if local publication is disabled.
-    let received = ReceivedArgs {
-        no_local: false,
-        ..received
-    };
-    let (targets, mut skipped) = targets_for_pass(&sources, &received, local, root, &mut warned)?;
-    let local_hostname = semon_sessions::observed_local_hostname(local);
-    let local_key = local_hostname.as_deref().unwrap_or("localhost");
-    let mut label_counts = BTreeMap::from([(local_key, 1)]);
-    for source in targets.iter().filter_map(|target| target.received) {
-        *label_counts
-            .entry(received_display_label(source))
-            .or_default() += 1;
-    }
-    for mut target in targets {
-        let key = target.key();
-        let snapshot = if let Some(source) = target.received {
-            let label = received_display_label(source);
-            if label_counts[label] > 1 {
-                skip_received(
-                    source,
-                    "its display label is shared by another T3 source",
-                    &mut skipped,
-                    &mut warned,
-                );
-                continue;
+impl Materialization<'_> {
+    fn materialize_received_t3(
+        &self,
+        local_db: &Path,
+        received_only: bool,
+        stop: &Stop,
+        mut progress: Option<&mut WatchProgress>,
+    ) -> Result<(), String> {
+        let local = &self.local;
+        let root = &self.root;
+        let sources = self.sources()?;
+        let mut warned = BTreeSet::new();
+        let no_local = self.selection.no_local || received_only;
+        // Check local identity for mirrors even if local publication is disabled.
+        let received = ReceivedArgs {
+            no_local: false,
+            ..self.selection.clone()
+        };
+        let (targets, mut skipped) =
+            targets_for_pass(&sources, &received, local, root, &mut warned)?;
+        let local_hostname = semon_sessions::observed_local_hostname(local);
+        let local_key = local_hostname.as_deref().unwrap_or("localhost");
+        let mut label_counts = BTreeMap::from([(local_key, 1)]);
+        for source in targets.iter().filter_map(|target| target.received) {
+            *label_counts
+                .entry(received_display_label(source))
+                .or_default() += 1;
+        }
+        for mut target in targets
+            .into_iter()
+            .filter(|target| !no_local || target.received.is_some())
+        {
+            let key = target.key();
+            if let Some(progress) = progress.as_deref_mut() {
+                progress.before_work(stop, &format!("materializing T3 telemetry machine={key}"));
             }
-            match read_received_t3(source) {
-                Ok(Some(payload)) => Some((label, payload.snapshot)),
-                Ok(None) => continue,
-                Err(error) => {
+            if stop.is_stopped() {
+                break;
+            }
+            let snapshot = if let Some(source) = target.received {
+                let label = received_display_label(source);
+                if label_counts[label] > 1 {
                     skip_received(
                         source,
-                        &format!("invalid T3 telemetry: {error}"),
+                        "its display label is shared by another T3 source",
                         &mut skipped,
                         &mut warned,
                     );
                     continue;
                 }
-            }
-        } else if no_local {
-            continue;
-        } else {
-            None
-        };
+                match read_received_t3(source) {
+                    Ok(Some(payload)) => Some((label, payload.snapshot)),
+                    Ok(None) => continue,
+                    Err(error) => {
+                        skip_received(
+                            source,
+                            &format!("invalid T3 telemetry: {error}"),
+                            &mut skipped,
+                            &mut warned,
+                        );
+                        continue;
+                    }
+                }
+            } else {
+                None
+            };
 
-        let index = semon_sessions::analytics_index_path(&target.options.cache);
-        let initialized =
-            semon_sessions::analytics::initialize_shared(&index, root, lock_wait, || false)
-                .map_err(|error| format!("machine {key}: {error}"))?;
-        let namespace = initialized.binding.namespace;
-        if let Some(source) = target.received {
-            if let Some(manifest) =
-                semon_asi::read_manifest(root).map_err(|error| error.to_string())?
-                && let Err(error) =
-                    manifest.check_origin_identity(Some(&namespace), &target.identity)
-            {
-                skip_received(source, &error.to_string(), &mut skipped, &mut warned);
-                continue;
+            let index = semon_sessions::analytics_index_path(&target.options.cache);
+            let initialized = semon_sessions::analytics::initialize_shared(
+                &index,
+                root,
+                self.args.lock_wait,
+                || stop.is_stopped(),
+            )
+            .map_err(|error| format!("machine {key}: {error}"))?;
+            let namespace = initialized.binding.namespace;
+            if let Some(source) = target.received {
+                if let Some(manifest) =
+                    semon_asi::read_manifest(root).map_err(|error| error.to_string())?
+                    && let Err(error) =
+                        manifest.check_origin_identity(Some(&namespace), &target.identity)
+                {
+                    skip_received(source, &error.to_string(), &mut skipped, &mut warned);
+                    continue;
+                }
+            } else {
+                target.identity.analytics_namespace = Some(namespace.clone());
             }
-        } else {
-            target.identity.analytics_namespace = Some(namespace.clone());
+            let mut config = AnalyticsWriterConfig::new(namespace, index, root);
+            config.origin_identity = Some(target.identity);
+            let generation = match snapshot {
+                Some((label, snapshot)) => initialized
+                    .owner
+                    .materialize_t3_snapshot(&config, label, snapshot),
+                None => initialized.owner.materialize_t3(&config, local, local_db),
+            }
+            .map_err(|error| format!("machine {key}: {error}"))?;
+            println!("T3 telemetry materialized: machine={key} generation={generation}");
+            if let Some(progress) = progress.as_deref_mut() {
+                progress
+                    .notifier
+                    .watchdog_force(&format!("T3 telemetry finished machine={key}"));
+            }
         }
-        let mut config = AnalyticsWriterConfig::new(namespace, index, root);
-        config.origin_identity = Some(target.identity);
-        let generation = match snapshot {
-            Some((label, snapshot)) => initialized
-                .owner
-                .materialize_t3_snapshot(&config, label, snapshot),
-            None => initialized.owner.materialize_t3(&config, local, local_db),
-        }
-        .map_err(|error| format!("machine {key}: {error}"))?;
-        println!("T3 telemetry materialized: machine={key} generation={generation}");
+        Ok(())
     }
-    Ok(())
 }
 
 #[cfg(feature = "asi-query")]
@@ -645,6 +933,7 @@ struct DrainOptions<'a> {
     stop: &'a semon_push::Stop,
     started: Instant,
     retirement: Option<&'a RetirementDeadline>,
+    progress: Option<&'a mut WatchProgress>,
 }
 
 fn drain_targets<'a>(
@@ -659,8 +948,14 @@ fn drain_targets<'a>(
         stop,
         started,
         retirement,
+        mut progress,
     } = options;
-    let rotate = targets.len() > 1 && (args.max_batches.is_some() || args.max_wall_time.is_some());
+    let max_batches = if args.watch.is_some() {
+        Some(NonZeroUsize::MIN)
+    } else {
+        args.max_batches
+    };
+    let rotate = targets.len() > 1 && (max_batches.is_some() || args.max_wall_time.is_some());
     if rotate {
         targets.sort_unstable_by_key(Target::key);
         if let Some(last_served) = semon_asi::store::read_received_rotation(root)
@@ -685,11 +980,10 @@ fn drain_targets<'a>(
             targets = std::mem::take(&mut repricing);
         }
         let mut target = targets.pop_front().expect("nonempty phase queue");
-        retire_received_if_due(root, stop, retirement);
         let max_wall_time = args
             .max_wall_time
             .map(|limit| limit.saturating_sub(started.elapsed()));
-        if args.max_batches.is_some_and(|limit| batches >= limit.get())
+        if max_batches.is_some_and(|limit| batches >= limit.get())
             || (!first && max_wall_time == Some(Duration::ZERO))
         {
             return Ok((batches, true, last_served));
@@ -697,6 +991,13 @@ fn drain_targets<'a>(
         first = false;
         let index = semon_sessions::analytics_index_path(&target.options.cache);
         let machine = target.key();
+        if let Some(progress) = progress.as_deref_mut() {
+            progress.before_work(stop, &format!("materializing sessions machine={machine}"));
+        }
+        if stop.is_stopped() {
+            break;
+        }
+        retire_received_if_due(root, stop, retirement);
         let initialized =
             semon_sessions::analytics::initialize_shared(&index, root, args.lock_wait, || {
                 stop.is_stopped()
@@ -728,16 +1029,14 @@ fn drain_targets<'a>(
         config.live_only = live_only;
         // A bounded pass gives each origin one batch before returning to an
         // unfinished origin. The global budget counts only input batches.
-        config.max_batches = args.max_batches.map(|_| NonZeroUsize::MIN);
+        config.max_batches = max_batches.map(|_| NonZeroUsize::MIN);
         config.max_wall_time = args
             .max_wall_time
             .map(|limit| limit.saturating_sub(started.elapsed()));
-        if let Some(deadline) = retirement {
-            config.retirement = RetirementSchedule::ReceiverWatch(deadline.clone());
-        } else {
-            config.interval = Duration::ZERO;
-            config.retirement = RetirementSchedule::BeforeCompaction;
-        }
+        config.interval = Duration::ZERO;
+        config.retirement = retirement.map_or(RetirementSchedule::BeforeCompaction, |deadline| {
+            RetirementSchedule::ReceiverWatch(deadline.clone())
+        });
         let writer = initialized
             .owner
             .start_warehouse(config, target.options.clone())?;
@@ -768,4 +1067,28 @@ fn drain_targets<'a>(
         }
     }
     Ok((batches, false, None))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn debounce_uses_the_first_observation_and_tracks_a_new_receiver_epoch() {
+        let mut debounce = Debounce {
+            last: None,
+            due: None,
+        };
+        let delay = Duration::from_secs(60);
+        debounce.observe((1, 1), Duration::from_secs(1), delay);
+        debounce.observe((1, 2), Duration::from_secs(59), delay);
+        assert!(!debounce.is_due(Duration::from_secs(60)));
+        assert!(debounce.is_due(Duration::from_secs(61)));
+
+        debounce.due = None;
+        debounce.observe((1, 2), Duration::from_secs(62), delay);
+        assert_eq!(debounce.due, None);
+        debounce.observe((2, 2), Duration::from_secs(63), delay);
+        assert_eq!(debounce.due, Some(Duration::from_secs(123)));
+    }
 }

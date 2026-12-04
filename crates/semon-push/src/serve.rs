@@ -30,7 +30,7 @@ use serde_json::{Value, json};
 mod auth;
 use auth::Authenticator;
 
-use crate::receiver::{DEFAULT_MAX_BYTES, Endpoint, MAX_BODY_BYTES, Receiver};
+use crate::receiver::{DEFAULT_MAX_BYTES, Endpoint, MAX_BODY_BYTES, Receiver, WakeWriter};
 
 /// Where `semon receive` listens unless told otherwise.
 pub const DEFAULT_LISTEN: &str = "127.0.0.1:8735";
@@ -146,6 +146,7 @@ struct Admission {
 
 struct Shared {
     receiver: Receiver,
+    wake: WakeWriter,
     tokens: Authenticator,
     limits: Limits,
     admission: Mutex<Admission>,
@@ -301,6 +302,7 @@ impl Server {
     pub fn run(self) -> Result<(), String> {
         let shared = Arc::new(Shared {
             receiver: self.receiver,
+            wake: WakeWriter::new(),
             tokens: self.tokens,
             limits: self.limits,
             admission: Mutex::new(Admission::default()),
@@ -1017,6 +1019,13 @@ fn answer(shared: &Shared, slot: &mut Slot, connection: &mut Connection, head: &
         Err(_) => return Next::Close,
     };
     let reply = shared.receiver.handle(&machine, endpoint, &body);
+    if reply.status == 200 {
+        match endpoint {
+            Endpoint::Append | Endpoint::Facts => shared.wake.bump_sessions(shared.receiver.dir()),
+            Endpoint::T3Telemetry => shared.wake.bump_t3(shared.receiver.dir()),
+            Endpoint::Status => {}
+        }
+    }
     if let Some(viewer) = &shared.viewer {
         viewer.record_push_storage(
             &machine,
@@ -1048,6 +1057,109 @@ fn answer(shared: &Shared, slot: &mut Slot, connection: &mut Connection, head: &
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_successful_pushes_advance_the_wake_file() {
+        use crate::{
+            receiver::{WAKE_FILE, WakeSignal},
+            simple_pair,
+            wire::{Append, T3_TELEMETRY_VERSION, T3TelemetryPush, base64_encode, head_sha256},
+        };
+
+        let dir = std::env::temp_dir().join(format!("semon-serve-wake-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut options = ServeOptions::new(&dir);
+        options.listen.set_port(0);
+        let server = Server::bind(&options).unwrap();
+        let now = simple_pair::now().unwrap();
+        let (code, _) = simple_pair::issue(&dir, now).unwrap();
+        let pair = serde_json::to_vec(&simple_pair::Request {
+            version: 1,
+            code: crate::pairing::display_code(&code).expose().into(),
+            machine_id: "machine-aaaaaaaaaaaaaaaa".into(),
+            hostname: "fixture".into(),
+        })
+        .unwrap();
+        let token = simple_pair::pair(&dir, &pair, now).unwrap().token;
+        let address = server.local_addr().unwrap();
+        let shared = Arc::new(Shared {
+            receiver: server.receiver,
+            wake: WakeWriter::new(),
+            tokens: server.tokens,
+            limits: server.limits,
+            admission: Mutex::new(Admission::default()),
+            viewer: None,
+        });
+        let post = |route: &str, body: &str| {
+            thread::scope(|scope| {
+                scope.spawn(|| {
+                    let (socket, peer) = server.listener.accept().unwrap();
+                    let mut slot = Slot::admit(&shared, peer.ip()).unwrap();
+                    serve_connection(&mut slot, socket, Instant::now());
+                });
+                let mut stream = TcpStream::connect(address).unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(10)))
+                    .unwrap();
+                write!(
+                    stream,
+                    "POST /v1/push/{route} HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {token}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+                stream.shutdown(Shutdown::Write).unwrap();
+                let mut reply = String::new();
+                stream.read_to_string(&mut reply).unwrap();
+                reply.lines().next().unwrap().to_owned()
+            })
+        };
+        let wake = dir.join(WAKE_FILE);
+        let append = serde_json::to_string(&Append {
+            redactor_version: crate::redact::VERSION,
+            relocation: None,
+            root: "claude".into(),
+            path: "projects/-work/test.jsonl".into(),
+            offset: 0,
+            head_sha256: head_sha256(b"{}\n"),
+            bytes: base64_encode(b"{}\n"),
+            replace: false,
+            generation: None,
+        })
+        .unwrap();
+        let telemetry = serde_json::to_string(&T3TelemetryPush {
+            version: T3_TELEMETRY_VERSION,
+            observed_at_ms: 1,
+            snapshot: Default::default(),
+        })
+        .unwrap();
+        assert!(post("append", "{").starts_with("HTTP/1.1 400 "));
+        assert!(!wake.exists());
+        assert!(post("append", &append).starts_with("HTTP/1.1 200 "));
+        let before = std::fs::read(&wake).unwrap();
+        let initial: WakeSignal = serde_json::from_slice(&before).unwrap();
+        assert_eq!((initial.sessions, initial.t3), (1, 0));
+        assert!(post("append", &append).starts_with("HTTP/1.1 409 "));
+        assert!(post("t3-telemetry", "{").starts_with("HTTP/1.1 400 "));
+        assert_eq!(std::fs::read(&wake).unwrap(), before);
+        assert!(post("t3-telemetry", &telemetry).starts_with("HTTP/1.1 200 "));
+        let next: WakeSignal = serde_json::from_slice(&std::fs::read(&wake).unwrap()).unwrap();
+        assert_eq!(next, WakeSignal { t3: 1, ..initial });
+
+        // Failure to create the temporary wake file leaves the HTTP ack intact.
+        std::fs::create_dir(dir.join(".materialize.wake.tmp")).unwrap();
+        assert!(
+            post(
+                "facts",
+                &serde_json::to_string(&semon_sessions::Facts::default()).unwrap()
+            )
+            .starts_with("HTTP/1.1 200 ")
+        );
+        assert_eq!(
+            serde_json::from_slice::<WakeSignal>(&std::fs::read(&wake).unwrap()).unwrap(),
+            next,
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn a_head_is_parsed_strictly() {

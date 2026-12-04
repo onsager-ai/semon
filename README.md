@@ -509,9 +509,7 @@ and `--batch-steps N` limits admitted steps (default 8192). Both limits must be
 positive integers no greater than `min(usize::MAX, i64::MAX)` for the build
 (9223372036854775807 on a 64-bit build); a session exceeding the step budget
 stays whole. By default, one-shot runs drain chunks immediately from a single
-committed Index snapshot. Later commits appear on the next drain. Watch admits
-native logs again on each pass and uses a minimum spacing of 2 s between chunk
-attempts.
+committed Index snapshot. Later commits appear on the next drain.
 
 For native one-shot runs, `--max-batches N` caps committed batches and
 `--max-wall-secs SECS` sets a soft wall-clock budget. Both take positive integers.
@@ -541,15 +539,49 @@ chain and three-failure budget, suspending and restoring the entire publication
 chain. Its retries can add failures to the overall wait; they neither spend nor
 reset the publication budget. Terminal refusal, NoWriter, owning-waiter
 cancellation and shutdown drop the chain. The next chain starts at zero.
-Each request waits for the last selected chunk and its compaction. `--watch` exits
-on admission or publication failure and cancels its wait on SIGINT/SIGTERM before
-joining the writer and re-raising the signal.
+Each request waits for the last selected chunk and its compaction.
 
 ```sh
 semon analytics materialize --all
 semon analytics materialize --all --batch-sessions 16 --batch-steps 4096 --max-wall-secs 480
 semon analytics materialize --watch --since 7d
 ```
+
+In watch mode, the writer runs a bounded session pass on startup and follows up
+immediately while work remains. It polls for local or missed input changes every
+`--poll-secs` (default 300). With `--machines DIR`, it also reads
+`DIR/materialize.wake` once per idle second. Only `semon receive` writes this
+file. It publishes an advisory JSON record with the receiver's process-start
+epoch and separate counters for successful session/facts and T3 pushes. The
+first change opens a fixed `--debounce-secs` window (default 60). Further pushes
+coalesce into that window, and pushes during a pass can open a fresh window.
+The periodic scan covers missing or unreadable wake records.
+
+Add `--t3-db PATH` to project T3 telemetry in the same process at startup and
+every `--t3-interval-secs` (default 900). A T3 wake only projects received
+snapshots. Add the managed Antigravity source flags to publish that metadata at
+startup and every `--antigravity-interval-secs` (default 1800). `--no-local`
+skips local T3 and managed Antigravity. The legs run in sequence and release
+the shared writer lock between passes.
+
+For Linux supervision, use one systemd writer service for the store. Set the
+paths for the receiver, local state and optional sources in `ExecStart`.
+
+```ini
+[Service]
+Type=notify
+ExecStart=/usr/local/bin/semon analytics materialize --watch --machines /path/to/receiver --cache /path/to/state/index.json --thermal-sensor auto
+Restart=always
+WatchdogSec=180s
+```
+
+The supervisor sends watchdog notifications from the work loop and exits
+successfully after SIGINT or SIGTERM. An admission or publication failure
+exits with an error. `--thermal-sensor` accepts a millidegree sensor path or
+`auto` for Linux package sensor discovery. With a sensor configured, the writer
+pauses work at `--thermal-pause-c` (default 75 °C) or on a read failure and
+resumes at or below `--thermal-resume-c` (default 65 °C). It continues sending
+watchdog notifications while paused.
 
 `semon analytics coverage` reads one already-published analytics snapshot without
 starting the writer or taking its lock. It groups live `fact_session` rows by their

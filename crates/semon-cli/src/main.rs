@@ -23,6 +23,8 @@ mod analytics_tasks;
 mod lane_health;
 mod materialize;
 mod push_service;
+mod sd_notify;
+mod thermal;
 
 const ANALYTICS_NAMESPACE_FILE: &str = "analytics-namespace";
 const DURABLE_VALUES_LIMIT: usize = 256 * 1024;
@@ -210,7 +212,7 @@ enum AsiFormat {
 /// Explicit analytics publication from native Event Indexes or a managed source.
 struct MaterializeArgs {
     home: HomeArgs,
-    watch: bool,
+    watch: Option<Box<materialize::WatchOptions>>,
     input_budget: semon_sessions::InputBudget,
     max_batches: Option<NonZeroUsize>,
     max_wall_time: Option<Duration>,
@@ -559,6 +561,9 @@ fn parse_materialize_args(
 ) -> Result<MaterializeArgs, String> {
     let mut home = HomeArgs::default();
     let mut watch = false;
+    let mut watch_options = materialize::WatchOptions::default();
+    let mut watch_flag = None;
+    let mut thermal_threshold = false;
     let mut input_budget = semon_sessions::InputBudget::default();
     let (mut max_batches, mut max_wall_time) = (None, None);
     let mut lock_wait = Duration::ZERO;
@@ -581,6 +586,48 @@ fn parse_materialize_args(
         }
         match argument.as_str() {
             "--watch" => watch = true,
+            "--debounce-secs"
+            | "--poll-secs"
+            | "--t3-interval-secs"
+            | "--antigravity-interval-secs" => {
+                let allow_zero = argument == "--debounce-secs";
+                let secs = value()?
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|secs| allow_zero || *secs > 0)
+                    .ok_or_else(|| {
+                        let range = if allow_zero {
+                            "non-negative"
+                        } else {
+                            "positive"
+                        };
+                        format!("{argument} requires a {range} integer")
+                    })?;
+                let interval = Duration::from_secs(secs);
+                match argument.as_str() {
+                    "--debounce-secs" => watch_options.debounce = interval,
+                    "--poll-secs" => watch_options.poll = interval,
+                    "--t3-interval-secs" => watch_options.t3_interval = interval,
+                    _ => watch_options.antigravity_interval = interval,
+                }
+                watch_flag = Some(argument);
+            }
+            "--thermal-sensor" => {
+                watch_options.thermal_sensor = Some(value()?.into());
+                watch_flag = Some(argument);
+            }
+            "--thermal-pause-c" | "--thermal-resume-c" => {
+                let degrees = value()?
+                    .parse::<i32>()
+                    .map_err(|_| format!("{argument} requires integer degrees Celsius"))?;
+                if argument == "--thermal-pause-c" {
+                    watch_options.thermal_pause_c = degrees;
+                } else {
+                    watch_options.thermal_resume_c = degrees;
+                }
+                thermal_threshold = true;
+                watch_flag = Some(argument);
+            }
             "--machines" if machines.is_none() => machines = Some(PathBuf::from(value()?)),
             "--machines" => return Err("--machines may only be specified once".into()),
             "--no-local" => no_local = true,
@@ -654,7 +701,16 @@ fn parse_materialize_args(
         }
     }
     home.check()?;
-    if machines.is_some() && conversations.is_some() {
+    if !watch && let Some(flag) = watch_flag {
+        return Err(format!("{flag} requires --watch"));
+    }
+    if thermal_threshold && watch_options.thermal_sensor.is_none() {
+        return Err("--thermal-pause-c and --thermal-resume-c require --thermal-sensor".into());
+    }
+    if watch_options.thermal_resume_c >= watch_options.thermal_pause_c {
+        return Err("--thermal-resume-c must be less than --thermal-pause-c".into());
+    }
+    if !watch && machines.is_some() && conversations.is_some() {
         return Err("--machines is exclusive with --antigravity-conversations".into());
     }
     if machines.is_none() && no_local {
@@ -688,33 +744,30 @@ fn parse_materialize_args(
         ),
     };
     let (managed_antigravity, t3_db) = match (conversations, t3_db) {
-        (Some(conversations), Some(t3_db)) if !provider_instances.is_empty() && !watch => (
+        (Some(conversations), Some(t3_db)) if !provider_instances.is_empty() => (
             Some(semon_sessions::ManagedAntigravitySources {
                 conversations,
-                t3_db,
+                t3_db: t3_db.clone(),
                 provider_instances,
                 executed_model_writer,
                 transcript,
             }),
-            None,
+            watch.then_some(t3_db),
         ),
         (None, t3_db)
             if provider_instances.is_empty() && !executed_model_writer && transcript.is_none() =>
         {
-            if watch && t3_db.is_some() {
-                return Err("--t3-db requires one-shot materialization".into());
-            }
             (None, t3_db)
         }
         _ => {
             return Err(
-                "managed Antigravity materialization requires --antigravity-conversations DIR, --t3-db PATH and at least one --t3-provider-instance ID, in one-shot mode".into(),
+                "managed Antigravity materialization requires --antigravity-conversations DIR, --t3-db PATH and at least one --t3-provider-instance ID".into(),
             );
         }
     };
     Ok(MaterializeArgs {
         home,
-        watch,
+        watch: watch.then(|| Box::new(watch_options)),
         input_budget,
         max_batches,
         max_wall_time,
@@ -1630,7 +1683,7 @@ fn should_start_pricing_refresh(command: &Command) -> bool {
         command,
         Command::Receive(ReceiveArgs::Serve { .. })
             | Command::Mcp(_)
-            | Command::Materialize(MaterializeArgs { watch: true, .. })
+            | Command::Materialize(MaterializeArgs { watch: Some(_), .. })
             | Command::Sessions(SessionsArgs { serve: true, .. })
             | Command::Sessions(SessionsArgs { watch: true, .. })
     )
@@ -2033,7 +2086,8 @@ fn publish_materialization(
 /// Admit native sources and materialize the committed warehouse into the
 /// local Analytics Store.
 fn run_materialize(mut args: MaterializeArgs) -> Result<(), String> {
-    if let Some(received) = args.received.take() {
+    if args.watch.is_some() || args.received.is_some() {
+        let received = args.received.take();
         return materialize::run_received(args, received);
     }
     let options = semon_sessions::Options {
@@ -2078,12 +2132,8 @@ fn run_materialize(mut args: MaterializeArgs) -> Result<(), String> {
     config.max_batches = args.max_batches;
     config.max_wall_time = args.max_wall_time;
     let bounded = config.max_batches.is_some() || config.max_wall_time.is_some();
-    // One-shot materialization drains bounded chunks immediately. Watch keeps
-    // the default spacing so each continuation yields to native discovery.
-    if !args.watch {
-        config.interval = std::time::Duration::ZERO;
-        config.retirement = semon_sessions::analytics_writer::RetirementSchedule::BeforeCompaction;
-    }
+    config.interval = Duration::ZERO;
+    config.retirement = semon_sessions::analytics_writer::RetirementSchedule::BeforeCompaction;
     let started = Instant::now();
     let writer = owner.start_warehouse(config, options.clone())?;
 
@@ -2099,42 +2149,18 @@ fn run_materialize(mut args: MaterializeArgs) -> Result<(), String> {
             store_root.display()
         );
     };
-    if !args.watch {
-        let batches = drain_warehouse(&writer, &options, "local", &stop)?;
-        if !stop.is_stopped()
-            && args
-                .max_wall_time
-                .is_none_or(|limit| started.elapsed() < limit)
-        {
-            writer.retire_and_join()?;
-        } else {
-            writer.stop_and_join();
-        }
-        report(batches);
-        return Ok(());
-    }
-
-    interrupt::stop_on_signal(&stop);
-    let result = (|| {
-        report(drain_warehouse(&writer, &options, "local", &stop)?);
-        while !stop.sleep(std::time::Duration::from_secs(2)) {
-            semon_sessions::admit_warehouse(&options, || stop.is_stopped())
-                .map_err(|error| format!("Index admission: {error}"))?;
-            let _ = publish_materialization(&writer, &stop)?;
-        }
-        Ok(())
-    })();
-    writer.stop_and_join();
-    if stop.is_stopped() {
-        eprintln!("semon analytics materialize: stopped");
-    }
-    if interrupt::received()
-        && let Err(error) = &result
+    let batches = drain_warehouse(&writer, &options, "local", &stop)?;
+    if !stop.is_stopped()
+        && args
+            .max_wall_time
+            .is_none_or(|limit| started.elapsed() < limit)
     {
-        eprintln!("semon: {error}");
+        writer.retire_and_join()?;
+    } else {
+        writer.stop_and_join();
     }
-    interrupt::raise_received();
-    result
+    report(batches);
+    Ok(())
 }
 
 fn drain_warehouse(
@@ -3195,7 +3221,11 @@ fn analytics_usage() -> String {
      Both drain limits accept positive integers. The writer checks them after each batch and compaction and prints more_work=true if the sweep is unfinished.\n\
      New and changed sessions publish newest first. With --machines, all selected origins drain live work before repricing starts.\n\
      Repricing resumes from a separate cursor after native admission on each pass. Bounded continuations of a cold inventory or ordinary live delta can resume a pinned endpoint without another admission.\n\
-     --watch uses a minimum spacing of 2 s between chunk attempts; failures exit visibly. Ctrl-C/SIGTERM stops the wait.\n\
+     --watch runs bounded session passes on startup, while work remains, and every --poll-secs N (default 300). Ctrl-C/SIGTERM exits cleanly.\n\
+     With --machines, receiver notifications open a fixed --debounce-secs N window (default 60, 0 allowed).\n\
+     In watch mode, --t3-db PATH adds T3 projection on startup and every --t3-interval-secs N (default 900). A T3 push wakes the received projection only.\n\
+     The managed Antigravity source flags can be added to that same watch process for startup and --antigravity-interval-secs N (default 1800) projection. --no-local skips it.\n\
+     --thermal-sensor PATH|auto pauses work when hot or unreadable. --thermal-pause-c C (default 75) and --thermal-resume-c C (default 65) require a sensor and resume below pause.\n\
      \n\
      Usage: semon analytics materialize --t3-db PATH [--machines DIR [--no-local] [--exclude-machine NAME ...]] [--lock-wait-secs SECS] [--cache PATH]\n\
      Publishes local and optionally received T3 metadata for hourly owner interactions, historical waits, and runs.\n\
@@ -3353,10 +3383,10 @@ mod tests {
                 analytics: AnalyticsSettings::default(),
             })
         };
-        let materialize = |watch| {
+        let materialize = |watch: bool| {
             Command::Materialize(MaterializeArgs {
                 home: HomeArgs::default(),
-                watch,
+                watch: watch.then(|| Box::new(materialize::WatchOptions::default())),
                 input_budget: semon_sessions::InputBudget {
                     max_sessions: 1,
                     max_steps: 1,
@@ -3440,7 +3470,7 @@ mod tests {
             .map(str::to_owned),
         )
         .unwrap();
-        assert!(args.watch);
+        assert!(args.watch.is_some());
         let received = args.received.unwrap();
         assert!(received.no_local);
         assert_eq!(received.dir, PathBuf::from("dir"));
@@ -3493,7 +3523,7 @@ mod tests {
                 options,
                 ..Default::default()
             },
-            watch: false,
+            watch: None,
             input_budget: semon_sessions::InputBudget {
                 max_sessions: 16,
                 max_steps: 4096,
