@@ -718,11 +718,11 @@ impl Owner {
 
 fn maintain_snapshot(store: &mut LocalStore, policy: &CompactionPolicy) -> Result<u64, String> {
     store
-        .compact(policy)
-        .map_err(|error| format!("analytics compaction: {error}"))?;
-    store
         .retire()
         .map_err(|error| format!("analytics retirement: {error}"))?;
+    store
+        .compact(policy)
+        .map_err(|error| format!("analytics compaction: {error}"))?;
     Ok(store.manifest().generation)
 }
 
@@ -938,7 +938,7 @@ impl Scheduler {
                 let chain = self.active.as_mut().expect("active publication chain");
                 chain.drain_complete = complete;
                 chain.batches += usize::from(committed);
-                chain.operation = Operation::Compact;
+                chain.operation = Operation::Retire;
                 chain.retry_at = None;
                 ChainEffect::Progress(chain.captured_generation)
             }
@@ -974,8 +974,12 @@ impl Scheduler {
                         chain.operation = Operation::Publish;
                     }
                     Operation::Retire => {
-                        self.active = self.suspended.take();
                         self.next_retirement = now.saturating_add(duration_ms(RETIREMENT_CADENCE));
+                        if chain.kind == ChainKind::Publication {
+                            chain.operation = Operation::Compact;
+                        } else {
+                            self.active = self.suspended.take();
+                        }
                     }
                     Operation::Publish => unreachable!("publication carries completion"),
                 }
@@ -1768,13 +1772,31 @@ mod tests {
                     committed: true,
                 },
                 expected_active: Some(Chain {
-                    operation: Operation::Compact,
+                    operation: Operation::Retire,
                     retry_at: None,
                     batches: 1,
                     ..failed.clone()
                 }),
                 expected_suspended: None,
                 effect: ChainEffect::Progress(1),
+            },
+            Case {
+                name: "publication retires before compaction",
+                active: Some(Chain {
+                    operation: Operation::Retire,
+                    drain_complete: true,
+                    ..failed.clone()
+                }),
+                suspended: None,
+                event: ChainEvent::Succeeded(Operation::Retire),
+                expected_active: Some(Chain {
+                    operation: Operation::Compact,
+                    retry_at: None,
+                    drain_complete: true,
+                    ..failed.clone()
+                }),
+                expected_suspended: None,
+                effect: ChainEffect::Idle,
             },
             Case {
                 name: "partial compaction continues same chain",

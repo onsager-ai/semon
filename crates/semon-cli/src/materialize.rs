@@ -111,13 +111,13 @@ pub(crate) fn run_received(args: MaterializeArgs, received: ReceivedArgs) -> Res
                         .map_err(|error| format!("analytics writer refused: {error}"))?;
                     if time_left() {
                         store
-                            .compact(&semon_asi::CompactionPolicy::default())
-                            .map_err(|error| format!("analytics compaction: {error}"))?;
+                            .retire()
+                            .map_err(|error| format!("analytics retirement: {error}"))?;
                     }
                     if time_left() {
                         store
-                            .retire()
-                            .map_err(|error| format!("analytics retirement: {error}"))?;
+                            .compact(&semon_asi::CompactionPolicy::default())
+                            .map_err(|error| format!("analytics compaction: {error}"))?;
                     }
                 }
             }
