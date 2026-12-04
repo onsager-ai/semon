@@ -924,11 +924,24 @@ impl<C: Clock> Store<C> {
         if due.is_empty() && !self.manifest.unpublished.values().any(Option::is_none) {
             return Ok(due);
         }
+        let mut parents = BTreeSet::new();
         for path in &due {
-            match fs::remove_file(self.analytics.join(path)) {
+            let target = self.analytics.join(path);
+            if let Some(parent) = target.parent() {
+                parents.insert(parent.to_path_buf());
+            }
+            match fs::remove_file(&target) {
                 Ok(()) => {}
                 Err(error) if error.kind() == ErrorKind::NotFound => {}
                 Err(error) => return Err(error.into()),
+            }
+        }
+        for parent in parents {
+            match sync_dir(&parent) {
+                Ok(()) => {}
+                Err(Error::Io(error))
+                    if error.kind() == ErrorKind::NotFound && !parent.exists() => {}
+                Err(error) => return Err(error),
             }
         }
         let mut manifest = self.manifest.clone();
