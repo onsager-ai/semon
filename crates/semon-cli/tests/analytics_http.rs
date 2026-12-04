@@ -1267,7 +1267,7 @@ fn checkpoints_serve_shared_and_local_metadata_with_read_auth() {
                     row["host"].as_str().unwrap(),
                     row["source"].as_str().unwrap(),
                 )
-            };
+            }
             key(&pair[0]) < key(&pair[1])
         }));
         assert!(
