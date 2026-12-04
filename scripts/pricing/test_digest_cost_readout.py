@@ -2199,6 +2199,15 @@ class DigestCostReadoutTests(unittest.TestCase):
         digest.apply_price(priced)
         self.assertEqual(priced["usd_range"], [55 / 1_000_000, 100 / 1_000_000])
 
+    def test_recorded_gateway_estimate_keeps_proxy_label(self):
+        report = readout([
+            step(model_key="onsager/codex/gpt-6.2-sol", usd_est=0.25),
+            step(model_key="gpt-6.2-sol", usd_est=0.5),
+        ])
+        methods = report["pricing_coverage"]["by_method"]
+        self.assertEqual(methods["proxy:gpt-6.2-sol"]["usd_est"], 0.25)
+        self.assertEqual(methods["exact"]["usd_est"], 0.5)
+
     def test_unknown_rates_are_reported_without_overstating_fact_step_coverage(self):
         report = readout([anti(), step(model_key="onsager/codex/gpt-unknown"),
                           step(model_key="other", usd_est=0.25)])
@@ -2287,7 +2296,7 @@ class DigestCostReadoutTests(unittest.TestCase):
             digest.render_markdown(report)
         lines = output.getvalue().splitlines()
         headline = lines.index(projection["note"])
-        self.assertIn("$200.00 vs $100.00/day 7d baseline (2.00×, matches budget-alerts)", lines[headline])
+        self.assertIn("$200.00 vs $100.00/day 7d baseline (2.00×)", lines[headline])
         self.assertEqual(lines[headline + 1],
                          "Kiro cache_unknown (excluded from ratio): today $0.20–$4.00 ($2.10 midpoint) "
                          "· prev 7d $20.00–$400.00/day ($210.00/day midpoint).")

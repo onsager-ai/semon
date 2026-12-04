@@ -27,9 +27,11 @@ renamed in its directory before it becomes active.
 
 Native `anthropic` and `openai` catalogs are required, with at least two
 explicitly priced models per provider. For plain IDs, Claude usage selects
-Anthropic and Codex selects OpenAI. Their routed IDs use the final segment and
-accept exact IDs and the existing dated/bracketed aliases. The match must
-belong to exactly one provider. Newly listed IDs do not require a release.
+Anthropic and Codex selects OpenAI. Routed IDs normally use the final segment
+and accept exact IDs and the existing dated/bracketed aliases. The match must
+belong to exactly one provider. An `onsager/codex/<model>` route requires the
+exact bare OpenAI ID and a sourced interval covering the step. It uses that
+rate as a proxy. Newly listed IDs do not require a release.
 Nonnumeric, negative or
 nonfinite values in mapped fields and invalid context boundaries reject the
 entire v1 update with provider/model/field context. Unknown cost keys and
@@ -123,8 +125,10 @@ requires evidence for that exact rate and a recorded source for the date. The
 HTTP refresher uses first observations exclusively. Without execution
 time or a covering interval the list cost is unknown, including for a zero-token
 step. Its unused components still cost zero. Known component amounts
-and token coverage remain available for partially priced steps. Gateway-only
-identities retain their separate billing semantics.
+and token coverage remain available for partially priced steps. When
+`cache_unknown` is true, the step estimate and all its cost components are
+unknown. The digest can display a range from all-cached and all-uncached
+bounds using the known token counts.
 
 The cache is independent of the Index. Refresh holds a cross-process file lock
 from cache read through atomic publication. A corrupt history blocks refresh
@@ -133,6 +137,12 @@ same durable history without adding observations. A previous current-price
 cache supplies no interval history. An ASI pricing snapshot records the
 valuation fingerprint and projects the individual intervals into `dim_price`;
 `valid_from` distinguishes separate intervals of the same rate selector.
+For `onsager/codex/<model>`, `dim_price` also publishes the mapped interval
+with the full gateway ID and `provider = 'proxy:openai'`. `fact_step` retains
+the gateway ID and the valuation fingerprint. The digest counts the recorded
+amount as a proxy. A change to the lookup rules advances the valuation
+fingerprint independently of the cache checksum. Repricing republishes
+eligible retained steps and price intervals through normal materialization.
 
 ### Backfill rates with dated models.dev evidence
 
@@ -164,18 +174,21 @@ before importing it. The importer checks the citation's shape, path and date
 offline. Under the refresh lock, it caps each interval at that selector's first
 live observation, or at the cache's last refresh for a selector with no live
 observations. It rejects intervals starting at or after the cap and conflicting
-overlaps. Existing observations keep their original values and dates.
+overlaps. A seed with the same source citation and rate can extend a previously
+backfilled interval into a gap before that cap. The extended interval records
+when the later evidence was imported. Live observations keep their original
+values and dates.
 
 ```bash
 XDG_STATE_HOME="$stage_xdg_state" "$semon" pricing backfill-history --input "$seed" --dry-run
 XDG_STATE_HOME="$stage_xdg_state" "$semon" pricing backfill-history --input "$seed"
 ```
 
-Both commands print JSON with counts of intervals added, selectors touched and
+Both commands print JSON with counts of intervals added or extended, selectors touched and
 preserved live observations, plus the old and proposed or applied valuation
 fingerprints. Dry run leaves the history bytes intact. The fingerprint includes
 when Semon learns the intervals, so applying later can produce a different
-fingerprint from dry run. Applying the same seed again adds zero intervals.
+fingerprint from dry run. Reapplying the same seed makes no changes.
 
 Before promoting the staged history, run materialization with an isolated
 Index and native inputs, with `XDG_STATE_HOME` pointing at the staged state and

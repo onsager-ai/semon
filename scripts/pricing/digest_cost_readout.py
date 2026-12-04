@@ -423,7 +423,8 @@ def apply_price(row):
     model = resolve_model(row["model_key"])
     estimate = row["usd_est"]
     if estimate is not None:
-        row["method"] = f"proxy:{model}" if anti and not row["has_executed_model"] else "exact"
+        proxy = row["model_key"].startswith("onsager/codex/") or (anti and not row["has_executed_model"])
+        row["method"] = f"proxy:{model}" if proxy else "exact"
         return
 
     cache_unknown = row.get("cache_unknown", False)
@@ -1415,7 +1416,7 @@ def usd_estimate(fields):
 def project_eod(ts, fraction, today_steps, today_all, week_steps, week_all):
     today_non_kiro = [row for row in today_steps if not row["cache_unknown"]]
     week_non_kiro = [row for row in week_steps if not row["cache_unknown"]]
-    # On fact_step, "exact" means the catalog supplied usd_est, as in budget-alerts.
+    # Keep the direct-rate projection separate from gateway and digest proxies.
     today_exact = cost_fields(row for row in today_non_kiro if row["method"] == "exact")["usd_est"]
     week_exact_daily = cost_fields(
         (row for row in week_non_kiro if row["method"] == "exact"), 7)["usd_est"]
@@ -1439,7 +1440,7 @@ def project_eod(ts, fraction, today_steps, today_all, week_steps, week_all):
         note = (f"At {parse_utc(ts):%H:%M}Z ({fraction:.1%} of day), exact metered steps project to "
                 f"{usd(exact_projected)} vs {usd(week_exact_daily)}/day 7d baseline")
         if exact_ratio is not None:
-            note += f" ({exact_ratio:.2f}×, matches budget-alerts)"
+            note += f" ({exact_ratio:.2f}×)"
         note += (f" · All non-Kiro metered steps incl. gateway proxies {usd(non_kiro_projected)} "
                  f"vs {usd(non_kiro_daily)}/day")
         if non_kiro_ratio is not None:

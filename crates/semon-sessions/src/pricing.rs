@@ -13,7 +13,7 @@ pub use runtime::{
     BackfillStats, backfill_history, initialize, initialize_default, start_default_refresh,
     start_refresh,
 };
-pub(crate) use runtime::{EffectiveTable, gateway_billing_only, snapshot};
+pub(crate) use runtime::{EffectiveTable, snapshot};
 
 use serde::{Deserialize, Serialize};
 
@@ -512,8 +512,7 @@ impl CostBuild {
         let mut entry_usd = 0.0;
         let has_rate = categories.iter().any(|(_, _, rate)| rate.is_some())
             || price.and_then(|p| p.web_search_per_1k).is_some();
-        let mut has_unpriced =
-            !has_rate || timestamp.is_none() || runtime::gateway_billing_only(model);
+        let mut has_unpriced = !has_rate || timestamp.is_none();
         let model_cost = self.models.entry(model.to_owned()).or_default();
         for (kind, tokens, rate) in categories {
             add_tokens(&mut model_cost.tokens, kind, tokens);
@@ -838,10 +837,15 @@ mod tests {
     }
 
     #[test]
-    fn gateway_billing_only_models_have_unknown_list_cost() {
-        let model = "onsager/codex/gpt-6.1-sol";
+    fn unknown_gateway_models_have_unknown_list_cost() {
+        let rates = std::sync::Arc::new(
+            runtime::adapt(include_bytes!("pricing/fixtures/models-dev.json"), 0).unwrap(),
+        );
+        let model = "onsager/codex/unknown-model";
         for (input, output) in [(100, 20), (0, 0)] {
-            let cost = calculate_cost(&[usage(model, input, output, 0, 0, 0)], &[]);
+            let mut cost = CostBuild::with_table(rates.clone());
+            cost.message(&usage(model, input, output, 0, 0, 0));
+            let cost = cost.finish();
             assert_eq!(cost.usd, None);
             assert_eq!(cost.by_model[model].usd, None);
             assert_eq!(cost.unpriced_models, [model]);
