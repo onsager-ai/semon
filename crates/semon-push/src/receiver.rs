@@ -1420,6 +1420,74 @@ mod tests {
         assert_eq!(reopened.used_bytes("laptop"), later.len() as u64);
     }
 
+    #[test]
+    fn t3_telemetry_validates_new_metadata_and_its_row_caps() {
+        use semon_asi::projection::t3::{MAX_WB_MESSAGES, Snapshot};
+
+        let (_dir, receiver) = receiver();
+        let endpoint = Endpoint::from_path("/v1/push/t3-telemetry").unwrap();
+        let post = |snapshot| {
+            let payload = T3TelemetryPush {
+                version: crate::wire::T3_TELEMETRY_VERSION,
+                observed_at_ms: 1,
+                snapshot,
+            };
+            receiver
+                .handle("laptop", endpoint, &serde_json::to_vec(&payload).unwrap())
+                .status
+        };
+        let mut valid = json!({
+            "message_id":"message", "thread_id":"thread", "observed_at":1, "kind":"task"
+        });
+        let snapshot = |rows| Snapshot {
+            wb_messages: rows,
+            ..Snapshot::default()
+        };
+        assert_eq!(
+            post(snapshot(vec![
+                serde_json::from_value(valid.clone()).unwrap()
+            ])),
+            200
+        );
+        assert_eq!(
+            post(snapshot(vec![
+                serde_json::from_value(valid.clone()).unwrap();
+                MAX_WB_MESSAGES + 1
+            ])),
+            400
+        );
+        for (key, value) in [
+            ("message_id", json!("")),
+            ("thread_id", json!("a".repeat(161))),
+            ("sender_thread_id", json!("a\nb")),
+            ("kind", json!("Invalid")),
+        ] {
+            let old = valid.as_object_mut().unwrap().insert(key.into(), value);
+            assert_eq!(
+                post(snapshot(vec![
+                    serde_json::from_value(valid.clone()).unwrap()
+                ])),
+                400
+            );
+            if let Some(old) = old {
+                valid[key] = old;
+            } else {
+                valid.as_object_mut().unwrap().remove(key);
+            }
+        }
+        let invalid = json!({
+            "threads":[], "interactions":[], "waits":[], "runs":[],
+            "eta_extracts":[{"message_id":"x","thread_id":"y","observed_at":0,
+                "method":"absolute_utc","confidence":"certain"}]
+        });
+        assert_eq!(post(serde_json::from_value(invalid).unwrap()), 400);
+        let invalid = json!({
+            "threads":[], "interactions":[], "waits":[], "runs":[],
+            "prompt_triage":[{"observed_at":0,"action":"drop"}]
+        });
+        assert_eq!(post(serde_json::from_value(invalid).unwrap()), 400);
+    }
+
     #[cfg(unix)]
     #[test]
     fn t3_telemetry_refuses_symlinks_and_directories() {

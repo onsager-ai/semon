@@ -29,6 +29,26 @@ use semon_asi::{
 use crate::SqliteAnalyticsInput;
 use crate::{Options, WarehouseAnalyticsInput, events::session_activity::ACTIVITY_RULES_VERSION};
 
+fn write_local_t3_snapshot(root: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+
+    let mut file = tempfile::Builder::new()
+        .prefix(".local-t3-telemetry-")
+        .tempfile_in(root)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.as_file()
+            .set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    file.write_all(bytes)?;
+    file.as_file().sync_all()?;
+    file.persist(root.join("local-t3-telemetry.json"))?;
+    #[cfg(unix)]
+    std::fs::File::open(root)?.sync_all()?;
+    Ok(())
+}
+
 type ReplayCheck = fn(Option<&str>) -> rusqlite::Result<bool>;
 type LocalStore = Store<Arc<semon_asi::SystemClock>>;
 
@@ -719,7 +739,15 @@ impl Owner {
         let snapshot =
             crate::read_t3_telemetry(path, home.as_deref().map(Path::new), use_local_git)
                 .map_err(|error| error.to_string())?;
-        self.materialize_t3_snapshot(config, &machine, snapshot)
+        let bytes = serde_json::to_vec(&snapshot).map_err(|error| error.to_string())?;
+        if bytes.len() > 6 * 1024 * 1024 {
+            return Err("local T3 telemetry snapshot exceeds 6 MiB".into());
+        }
+        let (_, mut store) = self.bind(config)?;
+        let generation = Self::publish_t3(&mut store, config, &machine, snapshot)?;
+        write_local_t3_snapshot(&config.store_root, &bytes)
+            .map_err(|error| format!("local T3 telemetry snapshot: {error}"))?;
+        Ok(generation)
     }
 
     /// Publish one machine's T3 projection without opening its native database.
@@ -730,13 +758,22 @@ impl Owner {
         snapshot: semon_asi::projection::t3::Snapshot,
     ) -> Result<u64, String> {
         let (_, mut store) = self.bind(config)?;
+        Self::publish_t3(&mut store, config, machine_key, snapshot)
+    }
+
+    fn publish_t3(
+        store: &mut LocalStore,
+        config: &AnalyticsWriterConfig,
+        machine_key: &str,
+        snapshot: semon_asi::projection::t3::Snapshot,
+    ) -> Result<u64, String> {
         let previous_generation = store.manifest().generation;
         let enrollment = config
             .origin_identity
             .as_ref()
             .and_then(|identity| identity.enrollment_id.as_deref());
         let generation = semon_asi::publish::publish_t3_snapshot(
-            &mut store,
+            store,
             machine_key,
             enrollment,
             snapshot,
@@ -746,7 +783,7 @@ impl Owner {
         if generation == previous_generation {
             return Ok(generation);
         }
-        maintain_snapshot(&mut store, &config.compaction_policy)
+        maintain_snapshot(store, &config.compaction_policy)
     }
 
     fn bind(

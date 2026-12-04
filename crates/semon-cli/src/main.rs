@@ -64,6 +64,11 @@ enum Command {
         dry_run: bool,
     },
     Coverage(CoverageArgs),
+    EvalExtractor {
+        t3_db: PathBuf,
+        ids: PathBuf,
+        json: bool,
+    },
     AnalyticsReport(AnalyticsReportArgs),
     Export(ExportArgs),
     DurableAdd {
@@ -485,6 +490,7 @@ fn parse_analytics_args(mut arguments: impl Iterator<Item = String>) -> Result<C
     match arguments.next().as_deref() {
         Some("materialize") => parse_materialize_args(arguments).map(Command::Materialize),
         Some("coverage") => parse_coverage_args(arguments).map(Command::Coverage),
+        Some("eval-extractor") => parse_eval_extractor_args(arguments),
         Some("spend") => parse_analytics_report_args(AnalyticsReport::Spend, arguments),
         Some("completeness") => {
             parse_analytics_report_args(AnalyticsReport::Completeness, arguments)
@@ -493,6 +499,43 @@ fn parse_analytics_args(mut arguments: impl Iterator<Item = String>) -> Result<C
         Some("reset") => parse_reset_args(arguments).map(Command::Reset),
         _ => Err(analytics_usage()),
     }
+}
+
+fn parse_eval_extractor_args(
+    mut arguments: impl Iterator<Item = String>,
+) -> Result<Command, String> {
+    let mut extractor = None;
+    let mut t3_db = None;
+    let mut ids = None;
+    let mut json = false;
+    while let Some(argument) = arguments.next() {
+        let mut value = || {
+            arguments
+                .next()
+                .filter(|value| !value.starts_with("--"))
+                .ok_or_else(|| format!("{argument} requires a value"))
+        };
+        match argument.as_str() {
+            "--extractor" => extractor = Some(value()?),
+            "--t3-db" => t3_db = Some(value()?.into()),
+            "--ids" => ids = Some(value()?.into()),
+            "--json" => json = true,
+            "--help" | "-h" => return Err(analytics_usage()),
+            _ => {
+                return Err(format!(
+                    "unknown analytics eval-extractor argument: {argument}"
+                ));
+            }
+        }
+    }
+    if extractor.as_deref() != Some("eta") {
+        return Err("analytics eval-extractor requires --extractor eta".into());
+    }
+    Ok(Command::EvalExtractor {
+        t3_db: t3_db.ok_or("analytics eval-extractor requires --t3-db PATH")?,
+        ids: ids.ok_or("analytics eval-extractor requires --ids FILE")?,
+        json,
+    })
 }
 
 fn parse_materialize_args(
@@ -1520,6 +1563,18 @@ fn run(command: Command) -> Result<(), String> {
     // Read-only reports use the published ASI snapshot without pricing initialization.
     let command = match command {
         Command::Coverage(args) => return run_coverage(args),
+        Command::EvalExtractor { t3_db, ids, json } => {
+            let result =
+                semon_sessions::eval_extractor(&t3_db, &ids).map_err(|error| error.to_string())?;
+            let result = if json {
+                serde_json::to_string(&result)
+            } else {
+                serde_json::to_string_pretty(&result)
+            }
+            .map_err(|error| error.to_string())?;
+            println!("{result}");
+            return Ok(());
+        }
         Command::AnalyticsReport(args) => return run_analytics_report(args),
         Command::Export(args) => return run_export(args),
         Command::Reset(args) => return run_reset(args),
@@ -1601,6 +1656,7 @@ fn run(command: Command) -> Result<(), String> {
         }
         Command::Materialize(args) => run_materialize(args),
         Command::Coverage(_)
+        | Command::EvalExtractor { .. }
         | Command::AnalyticsReport(_)
         | Command::Export(_)
         | Command::Reset(_)
@@ -3070,6 +3126,7 @@ fn analytics_usage() -> String {
      Publishes one origin-local managed Antigravity metadata snapshot. Pass the complete set of provider instances for the snapshot.\n\
      \n\
      Usage: semon analytics coverage [--cache PATH] [--codex-home DIR] [--json]\n\
+     Usage: semon analytics eval-extractor --extractor eta --t3-db PATH --ids FILE [--json]\n\
      Reports one published live-row snapshot and checks for compressed rollouts in the local Codex home.\n\n\
      Usage: semon analytics spend [--json] [--cache PATH] [--machines DIR] [--lane-map PATH]\n\
      Usage: semon analytics completeness [--json] [--cache PATH] [--machines DIR]\n\
@@ -3115,6 +3172,7 @@ fn usage() -> String {
          Batch limits default to 64 sessions and 8192 steps; an oversize session stays whole. Limits are positive and at most min(usize::MAX, i64::MAX).\n\
          \n\
          Usage: semon analytics coverage [--cache PATH] [--codex-home DIR] [--json]\n\
+     Usage: semon analytics eval-extractor --extractor eta --t3-db PATH --ids FILE [--json]\n\
          Reports one published live-row snapshot and checks for compressed rollouts in the local Codex home.\n\
          \n\
          Usage: semon analytics export DESTINATION [--cache PATH]\n\

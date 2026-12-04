@@ -226,11 +226,14 @@ An authenticated origin can replace its T3 telemetry with a version 1 snapshot.
 
 `observed_at_ms` is the UTC Unix timestamp in milliseconds when the sender
 prepared the upload. The snapshot includes thread and run metadata, hourly
-interaction counts, and wait status. It carries no message, question, answer,
-or secret values. Unknown fields, unsupported versions, and empty thread,
-request, or run IDs are rejected with **400**. The 6 MiB body limit, machine
-quota, and custody rules also apply. Success is **200** with `{}` after the
-receiver atomically replaces `DIR/machines/<machine-id>/t3-telemetry.json`.
+interaction counts, and wait status. It can also include up to 12,000
+`wb_messages`, 12,000 `eta_extracts`, and 5,000 `prompt_triage` rows. These
+contain structured footer, forecast, and triage metadata derived at the
+origin. It carries no message, question, answer, or secret values. The three
+metadata arrays may be omitted. Unknown fields, unsupported versions, invalid
+metadata, and empty thread, request, or run IDs are rejected with **400**.
+The 6 MiB body limit, machine quota, and custody rules also apply. Success is
+**200** with `{}` after the receiver atomically replaces `DIR/machines/<machine-id>/t3-telemetry.json`.
 
 `semon push --t3-db PATH` (or `SEMON_T3_DB`) reads the native SQLite projection
 once at the end of a one-shot push or every five minutes with `--watch`. It
@@ -243,6 +246,16 @@ received snapshots into the same analytics store. It uses the local hostname
 and each received machine's display name, hostname, or enrollment ID as
 `machine_key`. The receiver's facts establish machine identity so a local
 mirror is skipped. Unchanged snapshots retain their current Parquet rows.
+
+Local `semon analytics materialize --t3-db PATH` also writes a private,
+body-free `local-t3-telemetry.json` at the analytics store root. The new
+metadata does not enter the five T3 Parquet tables or advance their
+checkpoint. Local materialization refuses snapshots above 6 MiB.
+
+`semon analytics eval-extractor --extractor eta --t3-db PATH --ids FILE --json`
+reports ETA predictions and missing IDs without emitting message text. Supply
+one T3 message ID per line in a regular file up to 1 MiB and 10,000 IDs. Blank
+lines and lines starting with `#` are ignored.
 
 ## How the client uses it
 

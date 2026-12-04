@@ -60,6 +60,13 @@ INSERT INTO orchestration_v2_projection_messages VALUES
     ('mcp', 'thread-codex', 'user', '2026-11-01T00:00:00Z', '{"createdBy":"user","creationSource":"mcp"}', NULL),
     ('assistant', 'thread-codex', 'assistant', '2026-11-01T00:00:00Z', '{"createdBy":"user","creationSource":"web"}', NULL);
 
+INSERT INTO orchestration_v2_projection_messages VALUES
+    ('wb-task', 'thread-codex', 'user', '2026-12-01T08:00:00Z', '{"createdBy":"agent","senderThreadId":"sql-sender","linkedSender":{"threadId":"linked-sender"},"text":"[T3 Code: the agent in T3 thread \"preamble-sender\" sent this message, not the user.]\n\nPRIVATE_FIXTURE_BODY ETA: 2026-12-01T08:40Z (in 20m)\n\n-- WB_MSG kind=task id=wb:1 from=env/footer-sender sent=2026-12-01T08:00Z eta=2026-12-01T08:40Z goal=weekly-1"}', NULL),
+    ('wb-result', 'thread-codex', 'user', '2026-12-01T09:00:00Z', '{"linkedSender":{"threadId":"linked-sender"}}', 'PRIVATE_FIXTURE_BODY' || char(10) || '-- WB_MSG kind=result id=wb:2 re=wb:1 goal=ignored'),
+    ('wb-notification', 'thread-codex', 'user', '2026-12-01T09:02:00Z', '{"notification":{},"text":"PRIVATE_FIXTURE_BODY\n-- WB_MSG kind=status id=wb:3"}', NULL),
+    ('wb-delegated', 'thread-codex', 'user', '2026-12-01T09:03:00Z', '{"delegatedCompletion":{},"text":"PRIVATE_FIXTURE_BODY\n-- WB_MSG kind=status id=wb:4"}', NULL),
+    ('wb-fenced', 'thread-codex', 'user', '2026-12-01T09:04:00Z', '{"text":"```text\nPRIVATE_FIXTURE_BODY\n-- WB_MSG kind=task id=wb:5"}', NULL);
+
 INSERT INTO orchestration_v2_projection_runtime_requests VALUES
     ('input-answered', 'thread-codex', 'node-a', 'turn-codex', 'user_input', 'resolved', '2026-11-30T23:50:00Z', '2026-12-01T01:15:00Z', '{"questions":[{"text":"PRIVATE_FIXTURE_BODY"}],"answers":{"q":"PRIVATE_FIXTURE_BODY"}}'),
     ('input-expired', 'thread-codex', 'node-b', NULL, 'user_input', 'expired', '2026-12-01T00:10:00Z', '2026-12-01T00:20:00Z', '{"answers":{}}'),
