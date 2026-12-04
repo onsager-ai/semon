@@ -20,6 +20,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::{
+    ProgressControl,
     origin_projection::decode_prices,
     pricing::{self, EffectiveTable, runtime::recorded_snapshot},
     t3_telemetry::{open_source, source_error},
@@ -56,10 +57,18 @@ struct Owner {
 }
 
 impl ManagedAntigravitySources {
-    pub(crate) fn read(&self, origin: &str) -> io::Result<Vec<AdmittedSession>> {
-        let mut native = read_native(&self.conversations)?;
+    pub(crate) fn read_with_control(
+        &self,
+        origin: &str,
+        control: &ProgressControl,
+    ) -> io::Result<Vec<AdmittedSession>> {
+        control.check()?;
+        let mut native = read_native(&self.conversations, control)?;
         let t3 = open_source(&self.t3_db).map_err(|e| source_error("T3 projections", e))?;
-        self.link(&t3, &mut native)
+        control
+            .install_sqlite_progress(&t3)
+            .map_err(|error| source_error("T3 projections", error))?;
+        self.link(&t3, &mut native, control)
             .map_err(|e| source_error("T3 projections", e))?;
         if let Some(source) = &self.transcript {
             source.validate_account_root()?;
@@ -71,6 +80,7 @@ impl ManagedAntigravitySources {
                     .collect(),
             };
             for id in selected {
+                control.check()?;
                 let Some(session) = native.get_mut(&id) else {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
@@ -97,7 +107,7 @@ impl ManagedAntigravitySources {
                         "transcript requires one strong binding to the authorized Antigravity provider instance",
                     ));
                 }
-                match source.read(&id) {
+                match source.read_with_control(&id, control) {
                     Ok(steps) => session.transcript_steps = steps,
                     Err(error)
                         if source.conversation_id.is_none()
@@ -123,21 +133,24 @@ impl ManagedAntigravitySources {
                     )
             })
             .collect();
-        Ok(native
+        native
             .into_iter()
             .map(|(cascade, evidence)| {
-                self.session(origin, cascade, evidence, &table, &google_rates)
+                control.check()?;
+                Ok(self.session(origin, cascade, evidence, &table, &google_rates))
             })
-            .collect())
+            .collect()
     }
 
     fn link(
         &self,
         db: &Connection,
         native: &mut BTreeMap<String, NativeSession>,
+        control: &ProgressControl,
     ) -> rusqlite::Result<()> {
         let mut providers = BTreeSet::new();
         for instance in &self.provider_instances {
+            control.check_sqlite()?;
             providers.extend(read(
                 db,
                 "SELECT DISTINCT provider_thread_id FROM orchestration_v2_projection_provider_threads
@@ -147,6 +160,7 @@ impl ManagedAntigravitySources {
             )?);
         }
         for provider in providers {
+            control.check_sqlite()?;
             let rows = read(
                 db,
                 "SELECT thread_id, provider_thread_id, provider_instance_id, driver,
@@ -212,7 +226,7 @@ impl ManagedAntigravitySources {
                     selected_model: agreed(threads.iter().map(|row| row.2.clone())).flatten(),
                 });
             }
-            self.link_runs(db, owner, native)?;
+            self.link_runs(db, owner, native, control)?;
         }
         Ok(())
     }
@@ -222,6 +236,7 @@ impl ManagedAntigravitySources {
         db: &Connection,
         provider: &Owner,
         native: &mut BTreeMap<String, NativeSession>,
+        control: &ProgressControl,
     ) -> rusqlite::Result<()> {
         let run_ids = read(
             db,
@@ -231,6 +246,7 @@ impl ManagedAntigravitySources {
             |row| row.get::<_, String>(0),
         )?;
         for run_id in run_ids {
+            control.check_sqlite()?;
             let runs = read(
                 db,
                 "SELECT thread_id, provider_thread_id, provider_instance_id, status,
@@ -564,9 +580,13 @@ fn completed_attempts(
     Ok(attempts)
 }
 
-fn read_native(directory: &Path) -> io::Result<BTreeMap<String, NativeSession>> {
+fn read_native(
+    directory: &Path,
+    control: &ProgressControl,
+) -> io::Result<BTreeMap<String, NativeSession>> {
     let mut sessions = BTreeMap::new();
     for entry in fs::read_dir(directory)? {
+        control.check()?;
         let entry = entry?;
         let path = entry.path();
         if path.extension().and_then(|ext| ext.to_str()) != Some("db")
@@ -739,6 +759,31 @@ fn timing(rows: impl Iterator<Item = (Option<Instant>, Option<Instant>)> + Clone
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stopped_progress_refuses_before_opening_sources() {
+        let sources = ManagedAntigravitySources {
+            conversations: PathBuf::new(),
+            t3_db: PathBuf::new(),
+            provider_instances: BTreeSet::new(),
+            executed_model_writer: false,
+            transcript: None,
+        };
+        let control = ProgressControl {
+            stop: Some(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
+                true,
+            ))),
+            on_progress: None,
+        };
+        assert_eq!(
+            sources
+                .read_with_control("fixture", &control)
+                .err()
+                .unwrap()
+                .kind(),
+            io::ErrorKind::Interrupted
+        );
+    }
 
     fn complete_usage() -> ManagedUsage {
         ManagedUsage {

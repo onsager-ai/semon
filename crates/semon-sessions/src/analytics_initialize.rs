@@ -62,6 +62,9 @@ impl Error {
     pub(crate) fn store(error: semon_asi::Error, stage: Stage) -> Self {
         let kind = match error {
             semon_asi::Error::WriterBusy => ErrorKind::WriterBusy,
+            semon_asi::Error::Io(ref error) if error.kind() == std::io::ErrorKind::Interrupted => {
+                ErrorKind::Cancelled
+            }
             semon_asi::Error::Io(_) => ErrorKind::Io,
             semon_asi::Error::Invalid(ref message)
                 if message.starts_with("analytics schema version") =>
@@ -186,7 +189,7 @@ fn initialize_at(
     directory
         .create(state)
         .map_err(|_| Error::new(ErrorKind::Io, Stage::Ownership))?;
-    let owner = Owner::acquire_qualified(root, lock_wait)
+    let owner = Owner::acquire_qualified_until(root, lock_wait, &cancelled)
         .map_err(|error| Error::store(error, Stage::Ownership))?;
     check_cancelled(&cancelled, Stage::Ownership)?;
     let (identity, incarnation) = qualify(index, state, root, expected, shared_namespace)?;

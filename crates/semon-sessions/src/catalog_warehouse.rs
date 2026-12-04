@@ -2086,7 +2086,7 @@ pub(crate) fn native_query(
                     .is_some_and(matches)),
             }
         },
-        || crate::selected_read::check().is_err(),
+        crate::selected_read::check,
     )?;
     // Admission may have atomically switched the active Index during recovery.
     let path = EventCache::path(&options.cache);

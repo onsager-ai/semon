@@ -9,7 +9,7 @@ use semon_asi::{
 };
 use serde_json::{Value, json};
 
-use crate::analytics_api::{read_lanes, read_regular_file, unavailable};
+use crate::analytics_api::{read_lanes, unavailable};
 
 pub(crate) const DAY_MS: i64 = 86_400_000;
 
@@ -26,19 +26,18 @@ pub(crate) fn normalize(host: &str) -> String {
     host.trim().to_lowercase()
 }
 
-pub(crate) fn load(
+pub(crate) fn load_window(
     root: &Path,
     cache: &Path,
     machines: Option<&Path>,
     manifest: &Manifest,
+    since_ms: i64,
+    through_ms: i64,
 ) -> Result<BTreeMap<String, Snapshot>, Value> {
     let mut snapshots = BTreeMap::new();
-    let local = read_regular_file(
-        &root.join("local-t3-telemetry.json"),
-        semon_push::receiver::MAX_BODY_BYTES as u64,
-    )
-    .ok()
-    .and_then(|bytes| serde_json::from_slice::<Snapshot>(&bytes).ok());
+    let local =
+        semon_sessions::t3_sidecar::load_local_t3_sidecar_window(root, since_ms, through_ms)
+            .map_err(|_| unavailable("t3_telemetry"))?;
     if let Some(local) = local {
         snapshots.insert(local_host(), local);
     }

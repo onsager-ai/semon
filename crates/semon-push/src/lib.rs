@@ -735,6 +735,12 @@ impl Client {
         let snapshot = read
             .ok_or(Failure::Stopped)?
             .map_err(|error| Failure::Remote(error.to_string()))?;
+        // Leave space for the version and timestamp in the wire envelope.
+        let snapshot = semon_sessions::t3_sidecar::trim_snapshot_to_bytes(
+            snapshot,
+            receiver::MAX_BODY_BYTES - 128,
+        )
+        .map_err(|error| Failure::Remote(error.to_string()))?;
         let snapshot_json =
             serde_json::to_vec(&snapshot).map_err(|error| Failure::Remote(error.to_string()))?;
         let digest = sha256_hex(&snapshot_json);

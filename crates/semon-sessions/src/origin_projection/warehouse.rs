@@ -12,7 +12,7 @@ use semon_asi::historical_prices::HistoricalPrices;
 use sha2::{Digest, Sha256};
 
 use crate::{
-    IndexRecovery, Options,
+    IndexRecovery, Options, ProgressControl,
     events::session_activity::{ActivityStepId, Usage},
     events::{self, FileIndex, Ledger, store},
     facts::{MachineFacts, RepoId},
@@ -41,6 +41,31 @@ pub fn admit_warehouse_for(
     source_key: &str,
     cancelled: impl Fn() -> bool,
 ) -> io::Result<()> {
+    admit_for(options, source_key, || {
+        if cancelled() {
+            Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "Index admission cancelled",
+            ))
+        } else {
+            Ok(())
+        }
+    })
+}
+
+pub fn admit_warehouse_for_with_control(
+    options: &Options,
+    source_key: &str,
+    control: &ProgressControl,
+) -> io::Result<()> {
+    admit_for(options, source_key, || control.check())
+}
+
+fn admit_for(
+    options: &Options,
+    source_key: &str,
+    check: impl Fn() -> io::Result<()>,
+) -> io::Result<()> {
     let options = Options {
         index_recovery: IndexRecovery::Refuse,
         ..options.clone()
@@ -53,7 +78,7 @@ pub fn admit_warehouse_for(
         false,
         false,
         |_, _| Ok(true),
-        cancelled,
+        check,
     )
     .map(|_| ())
 }
@@ -65,7 +90,7 @@ pub(crate) fn admit_namespace(
     include_claude_parent: bool,
     defer_sidecar_changes: bool,
     include: impl Fn(&crate::Input, &std::path::Path) -> io::Result<bool>,
-    cancelled: impl Fn() -> bool,
+    check: impl Fn() -> io::Result<()>,
 ) -> io::Result<BTreeSet<String>> {
     let machine = match &options.facts {
         Some(path) => {
@@ -105,12 +130,7 @@ pub(crate) fn admit_namespace(
     let mut skipped = BTreeSet::new();
     let mut seen = BTreeSet::new();
     loop {
-        if cancelled() {
-            return Err(io::Error::new(
-                io::ErrorKind::Interrupted,
-                "Index admission cancelled",
-            ));
-        }
+        check()?;
         let page = discovery.next(options, 64, 512)?;
         for input in page.inputs {
             let path = input.full_path(options);
@@ -156,6 +176,7 @@ pub(crate) fn admit_namespace(
                 None
             };
             for path in std::iter::once(path).chain(parent) {
+                check()?;
                 let key = path.to_string_lossy().into_owned();
                 if seen.contains(&key) {
                     continue;
@@ -176,7 +197,9 @@ pub(crate) fn admit_namespace(
                     cache = Some(sqlite::open_index(options, namespace).map_err(io::Error::other)?);
                 }
                 let cache = cache.as_mut().expect("opened admission writer");
-                match scan_file(&path, harness, cache, &mut false) {
+                let scanned = scan_file(&path, harness, cache, &mut false);
+                check()?;
+                match scanned {
                     Ok(_) => {
                         cache.committed_rebuild_ledger(&path)?;
                         if options.facts.is_none() {
@@ -212,6 +235,7 @@ pub(crate) fn admit_namespace(
 /// One inventory or delta over a stable SQLite read snapshot. Open a fresh
 /// input for each drain. A bounded drain keeps its endpoint across invocations.
 pub struct WarehouseAnalyticsInput {
+    control: ProgressControl,
     connection: Connection,
     namespace: String,
     machine_display_name: Option<String>,
@@ -269,18 +293,51 @@ impl WarehouseAnalyticsInput {
         namespace: impl Into<String>,
         storage_namespace: &str,
     ) -> rusqlite::Result<Self> {
-        let index = events::EventCache::path(&options.cache);
-        Self::open_snapshot(&index, options, namespace, storage_namespace)?.ok_or_else(|| {
-            rusqlite::Error::InvalidParameterName("session index is not initialized".to_owned())
-        })
+        Self::open_for_with_control(
+            options,
+            namespace,
+            storage_namespace,
+            ProgressControl::default(),
+        )
     }
 
+    pub(crate) fn open_for_with_control(
+        options: &Options,
+        namespace: impl Into<String>,
+        storage_namespace: &str,
+        control: ProgressControl,
+    ) -> rusqlite::Result<Self> {
+        let index = events::EventCache::path(&options.cache);
+        Self::open_snapshot(&index, options, namespace, storage_namespace, control)?.ok_or_else(
+            || rusqlite::Error::InvalidParameterName("session index is not initialized".to_owned()),
+        )
+    }
+
+    #[cfg(test)]
     pub(crate) fn open_resume_for(
         options: &Options,
         namespace: &str,
         storage_namespace: &str,
         prices: Option<Arc<HistoricalPrices>>,
         checkpoint: Option<&str>,
+    ) -> rusqlite::Result<Option<Self>> {
+        Self::open_resume_for_with_control(
+            options,
+            namespace,
+            storage_namespace,
+            prices,
+            checkpoint,
+            ProgressControl::default(),
+        )
+    }
+
+    pub(crate) fn open_resume_for_with_control(
+        options: &Options,
+        namespace: &str,
+        storage_namespace: &str,
+        prices: Option<Arc<HistoricalPrices>>,
+        checkpoint: Option<&str>,
+        control: ProgressControl,
     ) -> rusqlite::Result<Option<Self>> {
         let Some(saved) = checkpoint.map(decode_checkpoint).transpose()? else {
             return Ok(None);
@@ -296,16 +353,17 @@ impl WarehouseAnalyticsInput {
             return Ok(None);
         }
         let index = events::EventCache::path(&options.cache);
-        let input = match Self::open_snapshot(&index, options, namespace, storage_namespace) {
-            Err(error)
-                if error.sqlite_error_code() == Some(rusqlite::ErrorCode::CannotOpen)
-                    && std::fs::symlink_metadata(&index)
-                        .is_err_and(|error| error.kind() == io::ErrorKind::NotFound) =>
-            {
-                return Ok(None);
-            }
-            result => result?,
-        };
+        let input =
+            match Self::open_snapshot(&index, options, namespace, storage_namespace, control) {
+                Err(error)
+                    if error.sqlite_error_code() == Some(rusqlite::ErrorCode::CannotOpen)
+                        && std::fs::symlink_metadata(&index)
+                            .is_err_and(|error| error.kind() == io::ErrorKind::NotFound) =>
+                {
+                    return Ok(None);
+                }
+                result => result?,
+            };
         let Some(input) = input else {
             return Ok(None);
         };
@@ -324,6 +382,7 @@ impl WarehouseAnalyticsInput {
         options: &Options,
         namespace: impl Into<String>,
         storage_namespace: &str,
+        control: ProgressControl,
     ) -> rusqlite::Result<Option<Self>> {
         // Facts JSON and its authority are published under one fence. Release
         // the fence before opening the Index, as native admission does. A
@@ -343,6 +402,7 @@ impl WarehouseAnalyticsInput {
                 | OpenFlags::SQLITE_OPEN_NO_MUTEX
                 | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )?;
+        control.install_sqlite_progress(&connection)?;
         connection.busy_timeout(store::BUSY_TIMEOUT)?;
         let storage_namespace =
             Namespace::new(storage_namespace).map_err(|_| rusqlite::Error::InvalidQuery)?;
@@ -369,6 +429,7 @@ impl WarehouseAnalyticsInput {
                 MachineFacts::Recorded(Box::new(facts))
             });
         Ok(Some(Self {
+            control,
             connection,
             namespace: namespace.into(),
             machine_display_name: None,
@@ -691,6 +752,7 @@ impl AnalyticsInput for WarehouseAnalyticsInput {
         let mut visited = 0;
         let mut steps = 0usize;
         for owner in owners.iter().take(budget.max_sessions) {
+            self.control.check_sqlite()?;
             let uid = owner.uid(&self.namespace);
             match self.read_session(owner, uid.clone())? {
                 Some(session) => {
@@ -723,6 +785,7 @@ impl AnalyticsInput for WarehouseAnalyticsInput {
             loop {
                 // Include owners added beyond the pinned ceiling. Delta
                 // publication owns changes made after the pinned revision.
+                self.control.check_sqlite()?;
                 let owners = self.inventory(before, self.through, 64)?;
                 let Some(last) = owners.last() else { break };
                 before = Some(last.source);

@@ -19,6 +19,79 @@ use semon_asi::{
 };
 use serde_json::{Value, json};
 
+#[test]
+fn t3_reports_read_daily_shards_and_retain_old_open_tasks() {
+    let home = fixture::Fixture::new();
+    let cache = home.root.join("state/index.json");
+    let root = home.root.join("state/analytics-store");
+    let path = home.root.join("t3.sqlite");
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch(include_str!(
+        "../../../tests/fixtures/compatibility/t3-telemetry.sql"
+    ))
+    .unwrap();
+    db.execute_batch(
+        "DELETE FROM orchestration_v2_projection_messages;
+         DELETE FROM orchestration_v2_projection_runtime_requests;",
+    )
+    .unwrap();
+    let now = SystemClock.now_ms();
+    let insert = |id: &str, days: i64, footer: &str| {
+        let at = DateTime::<Utc>::from_timestamp_millis(now - days * DAY_MS - 60_000)
+            .unwrap()
+            .to_rfc3339();
+        db.execute(
+            "INSERT INTO orchestration_v2_projection_messages VALUES
+                 (?1, 'thread-codex', 'user', ?2, '{}', ?3)",
+            rusqlite::params![id, at, footer],
+        )
+        .unwrap();
+    };
+    for days in 0..120 {
+        insert(&format!("status-{days}"), days, "-- WB_MSG kind=status");
+    }
+    insert("open", 100, "-- WB_MSG kind=task id=fixture:open");
+    insert("closed", 81, "-- WB_MSG kind=task id=fixture:closed");
+    insert("result", 80, "-- WB_MSG kind=result re=fixture:closed");
+    drop(db);
+
+    successful(
+        home.command(SEMON)
+            .args(["analytics", "materialize", "--all", "--cache"])
+            .arg(&cache)
+            .arg("--t3-db")
+            .arg(&path)
+            .env(
+                "AGENT_WORKBENCH_STATE_HOME",
+                home.root.join("fixture-state"),
+            )
+            .env("SEMON_PRICING_REFRESH", "off")
+            .output()
+            .unwrap(),
+    );
+    let hot = std::fs::read(root.join("local-t3-telemetry.json")).unwrap();
+    assert!(hot.len() <= 4_500_000);
+    let hot: Snapshot = serde_json::from_slice(&hot).unwrap();
+    assert!(hot.wb_messages.iter().any(|row| row.message_id == "open"));
+    assert!(!hot.wb_messages.iter().any(|row| row.message_id == "closed"));
+
+    let (receiver, cookie) = Receiver::start_local(&home, &cache);
+    let get = |path| {
+        let reply =
+            receiver.request_with_headers("GET", path, &receiver.address, [cookie.as_str()]);
+        assert_eq!(reply.status, 200, "{}", reply.body);
+        reply.body
+    };
+    let communication = get("/api/analytics/communication?days=60");
+    assert_eq!(communication["summary"]["current"]["messages"], 60);
+    assert_eq!(communication["summary"]["prior"]["messages"], 63);
+    let report = get("/api/analytics/tasks?days=90");
+    let tasks = report["tasks"].as_array().unwrap();
+    assert_eq!(tasks.len(), 2);
+    assert_eq!(tasks[0]["status"], "done");
+    assert_eq!(tasks[1]["status"], "open");
+}
+
 // Exercises the same query worker, snapshot loader and auth entry points as the Viewer.
 #[test]
 fn task_and_communication_reports_join_three_body_free_hosts() {
