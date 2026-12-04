@@ -169,6 +169,7 @@ pub(super) fn add_bundled_google_history(table: &mut EffectiveTable) {
 #[derive(Debug, Serialize)]
 pub struct BackfillStats {
     intervals_added: usize,
+    intervals_extended: usize,
     selectors_touched: usize,
     old_valuation_fingerprint: String,
     new_valuation_fingerprint: String,
@@ -193,9 +194,9 @@ pub(crate) fn backfill_at(path: &Path, input: &Path, dry_run: bool) -> io::Resul
     )
     .map_err(|_| invalid("invalid backfill observation time"))?;
     let stats = merge(&mut table, seed, learned_at)?;
-    if !dry_run && stats.intervals_added > 0 {
+    if !dry_run && stats.selectors_touched > 0 {
         persist(path, &table)?;
-    } else if dry_run && stats.intervals_added > 0 {
+    } else if dry_run && stats.selectors_touched > 0 {
         super::encode_cache(&table)?;
     }
     Ok(stats)
@@ -208,6 +209,7 @@ fn merge(
 ) -> io::Result<BackfillStats> {
     let mut stats = BackfillStats {
         intervals_added: 0,
+        intervals_extended: 0,
         selectors_touched: 0,
         old_valuation_fingerprint: table.fingerprint.clone(),
         new_valuation_fingerprint: String::new(),
@@ -270,25 +272,45 @@ fn merge(
                     )));
                 }
                 match intervals.binary_search_by_key(&entry.valid_from, |i| i.valid_from) {
-                    Ok(n) if matches_seed(&intervals[n], entry, end) => continue,
+                    Ok(n) if matches_seed(&intervals[n], entry) => {
+                        let interval = &intervals[n];
+                        if interval.valid_to == Some(end) {
+                            continue;
+                        }
+                        if interval.valid_to.is_none_or(|old_end| old_end > end)
+                            || intervals
+                                .get(n + 1)
+                                .is_some_and(|next| end > next.valid_from)
+                        {
+                            return Err(invalid(format!(
+                                "provider {provider} model {model}: conflicting interval for {selector:?}"
+                            )));
+                        }
+                        let interval = &mut intervals[n];
+                        interval.valid_to = Some(end);
+                        interval.learned_at = learned_at;
+                        stats.intervals_extended += 1;
+                    }
                     Ok(_) => {
                         return Err(invalid(format!(
                             "provider {provider} model {model}: conflicting interval for {selector:?}"
                         )));
                     }
-                    Err(n) => intervals.insert(
-                        n,
-                        Interval {
-                            valid_from: entry.valid_from,
-                            valid_to: Some(end),
-                            learned_at,
-                            effective_date_source: Some(entry.effective_date_source.clone()),
-                            amount: entry.amount,
-                            source: entry.source.clone(),
-                        },
-                    ),
+                    Err(n) => {
+                        intervals.insert(
+                            n,
+                            Interval {
+                                valid_from: entry.valid_from,
+                                valid_to: Some(end),
+                                learned_at,
+                                effective_date_source: Some(entry.effective_date_source.clone()),
+                                amount: entry.amount,
+                                source: entry.source.clone(),
+                            },
+                        );
+                        stats.intervals_added += 1;
+                    }
                 }
-                stats.intervals_added += 1;
                 touched = true;
             }
             if touched {
@@ -306,9 +328,8 @@ fn merge(
     Ok(stats)
 }
 
-fn matches_seed(interval: &Interval, seed: &SeedInterval, end: i64) -> bool {
+fn matches_seed(interval: &Interval, seed: &SeedInterval) -> bool {
     interval.valid_from < interval.learned_at
-        && interval.valid_to == Some(end)
         && interval.amount == seed.amount
         && interval.source == seed.source
         && interval.effective_date_source.as_deref() == Some(seed.effective_date_source.as_str())
@@ -505,6 +526,116 @@ mod tests {
         let observed = table.execution_price("anthropic", MODEL, FETCHED).unwrap();
         assert_eq!(observed.cache_write_5m, None);
         assert_eq!(observed.cache_write_1h, None);
+    }
+
+    #[test]
+    fn backfill_extends_dated_long_context_cache_rates_to_first_live_observation() {
+        let mut table = live_table();
+        let ranges = [
+            ("cache_write5m", Kind::CacheWrite5m, 0.625),
+            ("cache_write1h", Kind::CacheWrite1h, 1.0),
+        ];
+        let mut rates = crate::pricing::history::Rates::new();
+        let seeds: Vec<_> = ranges
+            .iter()
+            .map(|&(name, kind, amount)| {
+                rates.insert(
+                    Selector {
+                        fast: false,
+                        threshold: Some(100_000),
+                        kind,
+                    },
+                    (amount, "models_dev_v2".into()),
+                );
+                let mut row = seed();
+                row["selector"] = json!({"fast": false, "threshold": 100_000, "kind": name});
+                row["amount"] = json!(amount);
+                row["source"] = json!("models_dev_v2");
+                row["valid_to"] = json!(OBSERVED);
+                row
+            })
+            .collect();
+        let series = table
+            .history
+            .get_mut("anthropic")
+            .unwrap()
+            .get_mut(MODEL)
+            .unwrap();
+        let mut boundary = Vec::new();
+        crate::pricing::history::observe(
+            &mut boundary,
+            [(
+                Selector {
+                    fast: false,
+                    threshold: Some(100_000),
+                    kind: Kind::Boundary,
+                },
+                (100_000.0, "models_dev".into()),
+            )]
+            .into(),
+            OBSERVED,
+        );
+        let mut ttls = Vec::new();
+        crate::pricing::history::observe(&mut ttls, rates, FETCHED);
+        series.extend(boundary);
+        series.extend(ttls);
+        merge(&mut table, typed(json!(seeds)), FETCHED + 1).unwrap();
+
+        let cost = |table: EffectiveTable, at| {
+            let mut cost = crate::pricing::CostBuild::with_table(std::sync::Arc::new(table));
+            cost.observe(
+                "anthropic",
+                Some(MODEL),
+                &crate::events::BillingUsage {
+                    cache_write_5m: 100_001,
+                    cache_write_1h: 1,
+                    prompt_size: 100_002,
+                    timestamp: Some(at),
+                    ..Default::default()
+                },
+            );
+            cost.finish_step().list
+        };
+        assert_eq!(cost(table.clone(), OBSERVED), None);
+        let expected = cost(table.clone(), FETCHED).unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "semon-backfill-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed),
+        ));
+        let path = dir.join(CACHE_FILE);
+        let input = dir.join("seed.json");
+        persist(&path, &table).unwrap();
+        let before = fs::read(&path).unwrap();
+        let extended: Vec<_> = seeds
+            .into_iter()
+            .map(|mut row| {
+                row["valid_to"] = json!(FETCHED + 1);
+                row
+            })
+            .collect();
+        fs::write(&input, json!(extended).to_string()).unwrap();
+        let preview = backfill_at(&path, &input, true).unwrap();
+        assert_eq!(preview.intervals_extended, 2);
+        assert_eq!(fs::read(&path).unwrap(), before);
+
+        let applied = backfill_at(&path, &input, false).unwrap();
+        assert_eq!(applied.intervals_added, 0);
+        assert_eq!(applied.intervals_extended, 2);
+        assert_ne!(
+            applied.old_valuation_fingerprint,
+            applied.new_valuation_fingerprint
+        );
+        let saved = read_cache(&path).unwrap();
+        assert_eq!(cost(saved.clone(), OBSERVED), Some(expected));
+        assert_eq!(cost(saved, FETCHED), Some(expected));
+        assert_eq!(
+            backfill_at(&path, &input, false)
+                .unwrap()
+                .intervals_extended,
+            0
+        );
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

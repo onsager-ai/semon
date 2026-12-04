@@ -579,8 +579,9 @@ fn write_fact(
                              cost: &str|
              -> rusqlite::Result<()> {
                 let provenance = if cost == "list_priced"
-                    && model.is_none_or(crate::pricing::gateway_billing_only)
-                {
+                    && model.is_none_or(|id| {
+                        id.starts_with(crate::pricing::runtime::CODEX_GATEWAY_PREFIX)
+                    }) {
                     "unknown"
                 } else {
                     cost

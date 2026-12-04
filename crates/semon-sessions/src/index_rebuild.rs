@@ -1386,6 +1386,8 @@ mod tests {
 
     #[test]
     fn rebuilt_codex_costs_use_persisted_execution_time_history() {
+        use crate::pricing::runtime::{CACHE_FILE, adapt, persist};
+
         // Pricing initialization is process-wide. Give this real rebuild a
         // private process so parallel tests never see its reference data.
         const CHILD: &str = "SEMON_TEST_REBUILD_RATE_HISTORY";
@@ -1398,16 +1400,8 @@ mod tests {
             return;
         }
         let (stage, options) = fixture();
-        let table = crate::pricing::runtime::adapt(
-            include_bytes!("pricing/fixtures/models-dev.json"),
-            2_000,
-        )
-        .unwrap();
-        fs::write(
-            stage.0.join("models-dev-rate-history.json"),
-            crate::pricing::runtime::recorded_snapshot(&table),
-        )
-        .unwrap();
+        let table = adapt(include_bytes!("pricing/fixtures/models-dev.json"), 2_000).unwrap();
+        persist(&stage.0.join(CACHE_FILE), &table).unwrap();
         crate::pricing::initialize(&stage.0);
         let path = options.codex_home.join("sessions/rollout-priced.jsonl");
         fs::create_dir_all(path.parent().unwrap()).unwrap();

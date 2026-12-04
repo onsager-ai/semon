@@ -1107,7 +1107,7 @@ fn magpie_receipts_clear_list_prices_and_change_warehouse_evidence() {
 
 #[test]
 fn rate_backfill_changes_list_estimates_without_reporting_a_charge() {
-    use crate::pricing::runtime::{adapt, backfill_at, recorded_snapshot};
+    use crate::pricing::runtime::{CACHE_FILE, adapt, backfill_at, persist, read_cache};
     use semon_asi::Cell;
 
     let fixture = Fixture::new("rate-backfill");
@@ -1124,8 +1124,8 @@ fn rate_backfill_changes_list_estimates_without_reporting_a_charge() {
         observed as u64,
     )
     .unwrap();
-    let path = fixture.root.join("models-dev-rate-history.json");
-    fs::write(&path, recorded_snapshot(&table)).unwrap();
+    let path = fixture.root.join(CACHE_FILE);
+    persist(&path, &table).unwrap();
     let mut baseline = fixture.open();
     baseline.cache_unknown = CacheUnknown::default();
     baseline.table = Arc::new(table);
@@ -1149,7 +1149,7 @@ fn rate_backfill_changes_list_estimates_without_reporting_a_charge() {
 
     let mut reader = fixture.open();
     reader.cache_unknown = CacheUnknown::default();
-    reader.table = Arc::new(serde_json::from_slice(&fs::read(&path).unwrap()).unwrap());
+    reader.table = Arc::new(read_cache(&path).unwrap());
     let after = drain(&mut reader);
     assert!(
         after[uid].steps[0]

@@ -23,9 +23,14 @@ const MAX_BODY: u64 = 16 * 1024 * 1024;
 const INTERVAL: u64 = 6 * 60 * 60;
 const RETRY: u64 = 30 * 60;
 const CACHE_VERSION: u32 = 2;
-const CACHE_FILE: &str = "models-dev-rate-history.json";
+// The on-disk checksum protects the rate data independently of lookup rules.
+// Version 6 is the checksum namespace already used by the v2 cache.
+const CACHE_FINGERPRINT_VERSION: u32 = 6;
+pub(crate) const CACHE_FILE: &str = "models-dev-rate-history.json";
 const REQUIRED_PROVIDERS: [&str; 2] = ["anthropic", "openai"];
 pub(super) const GOOGLE: &str = "google";
+pub(crate) const CODEX_GATEWAY_PREFIX: &str = "onsager/codex/";
+const CODEX_GATEWAY_PRICE_PROVIDER: &str = "proxy:openai";
 const MAX_INDEXES: usize = 64;
 const INDEX_RETIRE_AFTER: Duration = Duration::from_secs(30 * 60);
 const WORKER_FALLBACK_WAKE: Duration = Duration::from_secs(5 * 60);
@@ -80,9 +85,10 @@ pub(crate) fn recorded_rates(
 ) -> Result<Vec<RecordedRate>, serde_json::Error> {
     let table: EffectiveTable = serde_json::from_str(snapshot)?;
     table.validate().map_err(serde_json::Error::io)?;
-    let mut fingerprinted = table.clone();
-    fingerprinted.seal().map_err(serde_json::Error::io)?;
-    if fingerprinted.fingerprint != table.fingerprint || table.fingerprint != expected {
+    let fingerprint = table
+        .fingerprint_for(LOOKUP_RULES_VERSION)
+        .map_err(serde_json::Error::io)?;
+    if fingerprint != table.fingerprint || table.fingerprint != expected {
         return Err(serde_json::Error::io(invalid(
             "pricing snapshot fingerprint mismatch",
         )));
@@ -97,7 +103,7 @@ pub(crate) fn recorded_rates(
                 }
                 for i in &s.intervals {
                     let web = selector.kind == Kind::WebSearch;
-                    rates.push(RecordedRate {
+                    let rate = RecordedRate {
                         fingerprint: table.fingerprint.clone(),
                         provider: provider.clone(),
                         model: model.clone(),
@@ -115,7 +121,15 @@ pub(crate) fn recorded_rates(
                         learned_at: i.learned_at,
                         valid_from: i.valid_from,
                         valid_to: i.valid_to,
-                    });
+                    };
+                    if provider == "openai" && !model.contains('/') {
+                        rates.push(RecordedRate {
+                            provider: CODEX_GATEWAY_PRICE_PROVIDER.into(),
+                            model: format!("{CODEX_GATEWAY_PREFIX}{model}"),
+                            ..rate.clone()
+                        });
+                    }
+                    rates.push(rate);
                 }
             }
         }
@@ -175,19 +189,11 @@ fn observed_rates(row: &Row) -> io::Result<Rates> {
     Ok(result)
 }
 
-// Bump when lookup rules for recorded catalogs change. Google is a separate
-// exact namespace and first appears in newly observed catalog fingerprints.
-const LOOKUP_RULES_VERSION: u32 = 6;
-
-pub(crate) fn gateway_billing_only(id: &str) -> bool {
-    id.starts_with("onsager/codex/gpt-6")
-}
+// Bump when lookup rules for recorded catalogs change.
+const LOOKUP_RULES_VERSION: u32 = 7;
 
 impl EffectiveTable {
     pub(crate) fn execution_price(&self, provider: &str, id: &str, at: i64) -> Option<Price> {
-        if gateway_billing_only(id) {
-            return None;
-        }
         if provider == GOOGLE || id.starts_with("google/") {
             if provider != GOOGLE {
                 return None;
@@ -197,6 +203,16 @@ impl EffectiveTable {
                 .history
                 .get(GOOGLE)?
                 .get(id)
+                .and_then(|series| history::price_at(series, at));
+        }
+        if let Some(model) = id.strip_prefix(CODEX_GATEWAY_PREFIX) {
+            if model.contains('/') {
+                return None;
+            }
+            return self
+                .history
+                .get("openai")?
+                .get(model)
                 .and_then(|series| history::price_at(series, at));
         }
         let routed = id.rsplit_once('/');
@@ -271,6 +287,11 @@ impl EffectiveTable {
     }
 
     fn seal(&mut self) -> io::Result<()> {
+        self.fingerprint = self.fingerprint_for(LOOKUP_RULES_VERSION)?;
+        Ok(())
+    }
+
+    fn fingerprint_for(&self, version: u32) -> io::Result<String> {
         // BTreeMap ordering makes the digest independent of upstream object order
         // and fetch time. Include provenance as well as all effective rates,
         // but not the last successful supplement fetch timestamp.
@@ -280,15 +301,14 @@ impl EffectiveTable {
                 row.v2_fetched_at = None;
             }
         }
-        self.fingerprint = format!(
+        Ok(format!(
             "{:x}",
             Sha256::digest(serde_json::to_vec(&(
-                LOOKUP_RULES_VERSION,
+                version,
                 fingerprint_rows,
                 &self.history
             ))?)
-        );
-        Ok(())
+        ))
     }
 
     fn validate(&self) -> io::Result<()> {
@@ -1247,26 +1267,27 @@ fn read_pricing_file<T: serde::de::DeserializeOwned>(path: &Path) -> io::Result<
     Ok(serde_json::from_slice(&body)?)
 }
 
-fn read_cache(path: &Path) -> io::Result<EffectiveTable> {
-    let table: EffectiveTable = read_pricing_file(path)?;
+pub(crate) fn read_cache(path: &Path) -> io::Result<EffectiveTable> {
+    let mut table: EffectiveTable = read_pricing_file(path)?;
     table.validate()?;
-    let mut verified = table.clone();
-    verified.seal()?;
-    if verified.fingerprint != table.fingerprint {
+    if table.fingerprint_for(CACHE_FINGERPRINT_VERSION)? != table.fingerprint {
         return Err(invalid("pricing fingerprint mismatch"));
     }
+    table.seal()?;
     Ok(table)
 }
 
 fn encode_cache(table: &EffectiveTable) -> io::Result<Vec<u8>> {
-    let bytes = serde_json::to_vec(table)?;
+    let mut cache = table.clone();
+    cache.fingerprint = table.fingerprint_for(CACHE_FINGERPRINT_VERSION)?;
+    let bytes = serde_json::to_vec(&cache)?;
     if bytes.len() as u64 > MAX_BODY {
         return Err(invalid("normalized pricing cache too large"));
     }
     Ok(bytes)
 }
 
-fn persist(path: &Path, table: &EffectiveTable) -> io::Result<()> {
+pub(crate) fn persist(path: &Path, table: &EffectiveTable) -> io::Result<()> {
     let parent = path
         .parent()
         .ok_or_else(|| invalid("missing pricing cache directory"))?;
@@ -1583,6 +1604,159 @@ mod tests {
     }
     fn table(value: Value) -> EffectiveTable {
         adapt(&serde_json::to_vec(&value).unwrap(), 10).unwrap()
+    }
+
+    #[test]
+    fn gateway_codex_uses_dated_openai_rates_and_records_them_as_proxy() {
+        let mut catalog = fixture();
+        let models = [
+            ("gpt-6.2-sol", 2.0, 10.0, 0.1),
+            ("gpt-6.2-astra", 8.0, 40.0, 0.4),
+            ("gpt-6-luna", 0.1, 0.5, 0.01),
+        ];
+        for (id, input, output, cache_read) in models {
+            catalog["openai"]["models"][id] = serde_json::json!({
+                "id": id, "cost": {"input": input, "output": output, "cache_read": cache_read}
+            });
+        }
+        // The gateway namespace selects OpenAI even when another provider
+        // lists the same bare ID.
+        catalog["anthropic"]["models"]["gpt-6.2-sol"] = serde_json::json!({
+            "id": "gpt-6.2-sol", "cost": {"input": 99, "output": 99}
+        });
+        let table = Arc::new(table(catalog));
+        let recorded = recorded_rates(&recorded_snapshot(&table), &table.fingerprint).unwrap();
+        for (id, input, output, cache_read) in models {
+            let gateway = format!("onsager/codex/{id}");
+            assert!(table.execution_price("openai", &gateway, 9).is_none());
+            assert_eq!(
+                table.execution_price("anthropic", &gateway, 10),
+                table.execution_price("openai", id, 10)
+            );
+            for (kind, expected) in [
+                ("input", input),
+                ("output", output),
+                ("cache_read", cache_read),
+            ] {
+                let direct = recorded
+                    .iter()
+                    .find(|rate| rate.provider == "openai" && rate.model == id && rate.kind == kind)
+                    .unwrap();
+                let proxy = recorded
+                    .iter()
+                    .find(|rate| rate.model == gateway && rate.kind == kind)
+                    .unwrap();
+                assert_eq!(proxy.provider, "proxy:openai");
+                assert_eq!(proxy.usd_per_unit, expected);
+                assert_eq!(proxy.valid_from, direct.valid_from);
+                assert_eq!(proxy.valid_to, direct.valid_to);
+            }
+            let mut billing = BillingUsage {
+                input: 100,
+                output: 20,
+                cache_read: 30,
+                timestamp: Some(10),
+                ..Default::default()
+            };
+            let mut cost = CostBuild::with_table(table.clone());
+            cost.observe("anthropic", Some(&gateway), &billing);
+            let expected = (100.0 * input + 20.0 * output + 30.0 * cache_read) / 1_000_000.0;
+            assert!((cost.finish_step().list.unwrap() - expected).abs() < 1e-12);
+
+            billing.cache_unknown = true;
+            let mut unknown = CostBuild::with_table(table.clone());
+            unknown.observe("anthropic", Some(&gateway), &billing);
+            assert_eq!(unknown.finish_step(), Default::default());
+        }
+        for id in [
+            "unknown-model",
+            "claude-haiku-5-5",
+            "nested/gpt-6.2-sol",
+            "gpt-6.2-sol[1m]",
+        ] {
+            assert!(
+                table
+                    .execution_price("openai", &format!("onsager/codex/{id}"), 10)
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn unchanged_rate_cache_gets_a_new_valuation_fingerprint() {
+        let path = path();
+        let mut previous = table(fixture());
+        previous.fingerprint = previous.fingerprint_for(6).unwrap();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        // Before lookup rules v7, the valuation fingerprint was also the disk checksum.
+        let before = serde_json::to_vec(&previous).unwrap();
+        fs::write(&path, &before).unwrap();
+
+        let current = read_cache(&path).unwrap();
+        assert_eq!(current.fetched_at, previous.fetched_at);
+        assert_ne!(current.fingerprint, previous.fingerprint);
+        let gateway = "onsager/codex/gpt-6-luna";
+        let dated = current.execution_price("openai", gateway, 10).unwrap();
+        assert_eq!(dated.input, Some(0.1));
+        assert!(current.execution_price("openai", gateway, 9).is_none());
+        assert_eq!(fs::read(&path).unwrap(), before);
+
+        let mut catalog = fixture();
+        catalog["openai"]["models"]["gpt-6-luna"]["cost"]["input"] = 0.3.into();
+        let refreshed =
+            refresh(&path, &Offline(Ok(serde_json::to_vec(&catalog).unwrap()))).unwrap();
+        let reloaded = read_cache(&path).unwrap();
+        assert_eq!(reloaded.fingerprint, refreshed.fingerprint);
+        assert_eq!(reloaded.execution_price("openai", gateway, 10), Some(dated));
+        assert_eq!(
+            reloaded
+                .execution_price("openai", gateway, refreshed.fetched_at as i64)
+                .unwrap()
+                .input,
+            Some(0.3)
+        );
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn legacy_current_price_file_allows_a_fresh_rate_history() {
+        let scratch = path();
+        let dir = scratch.parent().unwrap();
+        let legacy = dir.join("models-dev-pricing.json");
+        let path = dir.join(CACHE_FILE);
+        fs::create_dir_all(dir).unwrap();
+        let mut previous = serde_json::to_value(table(fixture())).unwrap();
+        previous["version"] = 1.into();
+        previous.as_object_mut().unwrap().remove("history");
+        let before = serde_json::to_vec(&previous).unwrap();
+        fs::write(&legacy, &before).unwrap();
+
+        // Offline startup only checks for the dated cache.
+        assert_eq!(
+            read_cache(&path).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        let gateway = "onsager/codex/gpt-6-luna";
+        assert!(bundled().execution_price("openai", gateway, 10).is_none());
+
+        let first = refresh(&path, &Offline(Ok(FIXTURE.to_vec()))).unwrap();
+        let restored = read_cache(&path).unwrap();
+        let observed_at = first.fetched_at as i64;
+        assert_eq!(restored.fingerprint, first.fingerprint);
+        assert!(
+            restored
+                .execution_price("openai", gateway, observed_at - 1)
+                .is_none()
+        );
+        assert_eq!(
+            restored
+                .execution_price("openai", gateway, observed_at)
+                .unwrap()
+                .input,
+            Some(0.1)
+        );
+        assert_eq!(fs::read(&legacy).unwrap(), before);
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
     #[test]
