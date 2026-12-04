@@ -1,8 +1,9 @@
 //! Native analytics publication over local and enrolled receiver sources.
 
 use std::{
-    collections::{BTreeSet, VecDeque},
-    fs, io,
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    fs,
+    io::{self, Read},
     num::NonZeroUsize,
     path::{Path, PathBuf},
     time::{Duration, Instant},
@@ -10,6 +11,7 @@ use std::{
 
 use semon_asi::store::{MachineIdentity, OriginIdentity, WriterLock};
 use semon_asi::{Clock, SystemClock};
+use semon_push::{receiver::MAX_BODY_BYTES, wire::T3TelemetryPush};
 use semon_sessions::analytics_writer::{RetirementDeadline, RetirementSchedule};
 use semon_sessions::{AnalyticsWriterConfig, Options, ReceivedAnalyticsSource, ReceivedMachines};
 
@@ -63,6 +65,9 @@ pub(crate) fn run_received(args: MaterializeArgs, received: ReceivedArgs) -> Res
         }
     }
     let machines = ReceivedMachines::new(receiver, &options);
+    if let Some(path) = &args.t3_db {
+        return materialize_received_t3(path, received, &options, &root, &machines);
+    }
 
     let stop = semon_push::Stop::new();
     if args.watch {
@@ -232,6 +237,117 @@ impl<'a> Target<'a> {
 }
 
 type SkippedReceived = Vec<(String, String)>;
+
+fn materialize_received_t3(
+    local_db: &Path,
+    received: ReceivedArgs,
+    local: &Options,
+    root: &Path,
+    machines: &ReceivedMachines,
+) -> Result<(), String> {
+    let sources = machines
+        .analytics_sources()
+        .map_err(|error| format!("--machines {}: {error}", machines.dir().display()))?;
+    let mut warned = BTreeSet::new();
+    let no_local = received.no_local;
+    // Check local identity for mirrors even if local publication is disabled.
+    let received = ReceivedArgs {
+        no_local: false,
+        ..received
+    };
+    let (targets, mut skipped) = targets_for_pass(&sources, &received, local, root, &mut warned)?;
+    let local_hostname = semon_sessions::observed_local_hostname(local);
+    let local_key = local_hostname.as_deref().unwrap_or("localhost");
+    let mut label_counts = BTreeMap::from([(local_key, 1)]);
+    for source in targets.iter().filter_map(|target| target.received) {
+        *label_counts
+            .entry(received_display_label(source))
+            .or_default() += 1;
+    }
+    for mut target in targets {
+        let key = target.key();
+        let snapshot = if let Some(source) = target.received {
+            let label = received_display_label(source);
+            if label_counts[label] > 1 {
+                skip_received(
+                    source,
+                    "its display label is shared by another T3 source",
+                    &mut skipped,
+                    &mut warned,
+                );
+                continue;
+            }
+            match read_received_t3(source) {
+                Ok(Some(payload)) => Some((label, payload.snapshot)),
+                Ok(None) => continue,
+                Err(error) => {
+                    skip_received(
+                        source,
+                        &format!("invalid T3 telemetry: {error}"),
+                        &mut skipped,
+                        &mut warned,
+                    );
+                    continue;
+                }
+            }
+        } else if no_local {
+            continue;
+        } else {
+            None
+        };
+
+        let index = semon_sessions::analytics_index_path(&target.options.cache);
+        let initialized = semon_sessions::analytics::initialize_shared(&index, root, || false)
+            .map_err(|error| format!("machine {key}: {error}"))?;
+        let namespace = initialized.binding.namespace;
+        if let Some(source) = target.received {
+            if let Some(manifest) =
+                semon_asi::read_manifest(root).map_err(|error| error.to_string())?
+                && let Err(error) =
+                    manifest.check_origin_identity(Some(&namespace), &target.identity)
+            {
+                skip_received(source, &error.to_string(), &mut skipped, &mut warned);
+                continue;
+            }
+        } else {
+            target.identity.analytics_namespace = Some(namespace.clone());
+        }
+        let mut config = AnalyticsWriterConfig::new(namespace, index, root);
+        config.origin_identity = Some(target.identity);
+        let generation = match snapshot {
+            Some((label, snapshot)) => initialized
+                .owner
+                .materialize_t3_snapshot(&config, label, snapshot),
+            None => initialized.owner.materialize_t3(&config, local, local_db),
+        }
+        .map_err(|error| format!("machine {key}: {error}"))?;
+        println!("T3 telemetry materialized: machine={key} generation={generation}");
+    }
+    Ok(())
+}
+
+fn read_received_t3(source: &ReceivedAnalyticsSource) -> Result<Option<T3TelemetryPush>, String> {
+    let path = source.t3_telemetry_path();
+    let file = match semon_sessions::open_read_only_input(&path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.to_string()),
+    };
+    if file.metadata().map_err(|error| error.to_string())?.len() > MAX_BODY_BYTES as u64 {
+        return Err("file exceeds 6 MiB".into());
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_BODY_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| error.to_string())?;
+    if bytes.len() > MAX_BODY_BYTES {
+        return Err("file exceeds 6 MiB".into());
+    }
+    let payload: T3TelemetryPush =
+        serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
+    payload.validate()?;
+    Ok(Some(payload))
+}
 
 fn received_display_label(source: &ReceivedAnalyticsSource) -> &str {
     source

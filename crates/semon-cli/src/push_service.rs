@@ -42,15 +42,20 @@ impl Service {
             state: env::var_os("XDG_STATE_HOME")
                 .filter(|v| !v.is_empty())
                 .map(PathBuf::from),
-            native_environment: ["CLAUDE_CONFIG_DIR", "CODEX_HOME", "COPILOT_HOME"]
-                .into_iter()
-                .filter_map(|key| {
-                    env::var(key)
-                        .ok()
-                        .filter(|v| !v.is_empty())
-                        .map(|value| (key.into(), value))
-                })
-                .collect(),
+            native_environment: [
+                "CLAUDE_CONFIG_DIR",
+                "CODEX_HOME",
+                "COPILOT_HOME",
+                "SEMON_T3_DB",
+            ]
+            .into_iter()
+            .filter_map(|key| {
+                env::var(key)
+                    .ok()
+                    .filter(|v| !v.is_empty())
+                    .map(|value| (key.into(), value))
+            })
+            .collect(),
             // SAFETY: getuid has no preconditions.
             uid: unsafe { libc::getuid() },
         })

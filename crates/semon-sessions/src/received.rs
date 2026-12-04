@@ -78,6 +78,10 @@ pub struct ReceivedAnalyticsSource {
 }
 
 impl ReceivedAnalyticsSource {
+    pub fn t3_telemetry_path(&self) -> PathBuf {
+        self.incoming_root.join("t3-telemetry.json")
+    }
+
     /// Publish current receiver facts to the shared index's facts path.
     /// Call while holding the analytics writer lock for this cache.
     pub fn sync_analytics_facts(&self) -> io::Result<()> {

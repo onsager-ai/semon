@@ -49,13 +49,15 @@ use serde_json::{Value, json};
 
 use crate::wire::{
     Append, CHUNK_BYTES, HEAD_BYTES, MAX_STATUS_TARGETS, RECEIVER_REBUILDING, Status,
-    base64_decode, is_generation, sha256_hex,
+    T3TelemetryPush, base64_decode, is_generation, sha256_hex,
 };
 
 /// Where each machine's copy lives under the receiver's directory.
 pub const MACHINES_DIR: &str = "machines";
 /// A machine's facts, in its directory.
 pub const FACTS_FILE: &str = "facts.json";
+/// A machine's latest T3 metadata snapshot.
+pub const T3_TELEMETRY_FILE: &str = "t3-telemetry.json";
 /// Beside each machine's copy: what each pushed file's bytes were
 /// redacted with, one small file per pushed file.
 const VERSIONS_DIR: &str = "redactor-versions";
@@ -68,13 +70,15 @@ pub const DEFAULT_MAX_BYTES: u64 = 20 * 1024 * 1024 * 1024;
 
 static NEXT_TEMPORARY: AtomicU64 = AtomicU64::new(0);
 
-/// The two requests of the protocol.
+/// The push protocol request routes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Endpoint {
     /// `POST <url>/v1/push/append`
     Append,
     /// `POST <url>/v1/push/facts`
     Facts,
+    /// `POST <url>/v1/push/t3-telemetry`
+    T3Telemetry,
     /// Optional partial observation; never commits full facts.
     Status,
 }
@@ -85,6 +89,7 @@ impl Endpoint {
         match path {
             "/v1/push/append" => Some(Self::Append),
             "/v1/push/facts" => Some(Self::Facts),
+            "/v1/push/t3-telemetry" => Some(Self::T3Telemetry),
             "/v1/push/status" => Some(Self::Status),
             _ => None,
         }
@@ -315,6 +320,12 @@ impl Receiver {
             Endpoint::Status => match serde_json::from_slice::<Status>(body) {
                 Ok(status) => self.status(machine, &status),
                 Err(error) => Reply::error(400, format!("the body is not status: {error}")),
+            },
+            Endpoint::T3Telemetry => match serde_json::from_slice::<T3TelemetryPush>(body) {
+                Ok(payload) => self
+                    .try_t3_telemetry(machine, &payload)
+                    .unwrap_or_else(Refusal::reply),
+                Err(error) => Reply::error(400, format!("the body is not T3 telemetry: {error}")),
             },
             Endpoint::Facts => match serde_json::from_slice::<Facts>(body) {
                 Ok(facts) => self.facts(machine, &facts),
@@ -812,6 +823,43 @@ impl Receiver {
         })
     }
 
+    fn try_t3_telemetry(&self, machine: &str, payload: &T3TelemetryPush) -> Result<Reply, Refusal> {
+        let _write = self.custody.admit_write().ok_or(Refusal::Rebuilding)?;
+        check_machine(machine)?;
+        payload
+            .validate()
+            .map_err(|error| Refusal::Invalid(error.into()))?;
+        let bytes =
+            serde_json::to_vec(payload).map_err(|error| Refusal::Invalid(error.to_string()))?;
+        if bytes.len() > MAX_BODY_BYTES {
+            return Err(Refusal::TooLarge(format!(
+                "T3 telemetry is over the {MAX_BODY_BYTES}-byte limit"
+            )));
+        }
+        self.locks
+            .with(&format!("{machine}/{T3_TELEMETRY_FILE}"), || {
+                let dir = self.directories(&[MACHINES_DIR, machine])?;
+                let old = match fs::symlink_metadata(dir.join(T3_TELEMETRY_FILE)) {
+                    Ok(meta) if meta.is_file() => meta.len(),
+                    Ok(_) => {
+                        return Err(Refusal::Invalid(format!(
+                            "{T3_TELEMETRY_FILE} is not a regular file"
+                        )));
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => 0,
+                    Err(error) => return Err(error.into()),
+                };
+                let new = bytes.len() as u64;
+                self.counted(
+                    machine,
+                    new.saturating_sub(old),
+                    old.saturating_sub(new),
+                    || replace_file(&dir, T3_TELEMETRY_FILE, &bytes),
+                )?;
+                Ok(Reply::new(200, json!({})))
+            })
+    }
+
     fn write_facts(&self, machine: &str, bytes: &[u8]) -> Result<Reply, Refusal> {
         let dir = self.directories(&[MACHINES_DIR, machine])?;
         match fs::symlink_metadata(dir.join(FACTS_FILE)) {
@@ -1170,6 +1218,7 @@ fn measure(machines: &Path) -> HashMap<String, u64> {
             "claude",
             "codex",
             FACTS_FILE,
+            T3_TELEMETRY_FILE,
             "status.json",
             "sync-generations",
         ]
@@ -1310,6 +1359,89 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let receiver = Receiver::new(&dir).unwrap();
         (Dir(dir), receiver)
+    }
+
+    #[test]
+    fn t3_telemetry_replaces_a_bounded_machine_snapshot() {
+        use crate::wire::T3_TELEMETRY_VERSION;
+
+        let payload = T3TelemetryPush {
+            version: T3_TELEMETRY_VERSION,
+            observed_at_ms: 1,
+            snapshot: Default::default(),
+        };
+        let body = serde_json::to_vec(&payload).unwrap();
+        let (dir, receiver) = receiver();
+        let receiver = receiver.with_max_bytes(body.len() as u64);
+        let endpoint = Endpoint::from_path("/v1/push/t3-telemetry").unwrap();
+        let post = |body: &[u8]| receiver.handle("laptop", endpoint, body);
+        let reply = post(&body);
+        assert_eq!(reply, Reply::new(200, json!({})));
+        let path = receiver.machine_dir("laptop").join(T3_TELEMETRY_FILE);
+        let mut old = fs::File::open(&path).unwrap();
+        let later = serde_json::to_vec(&T3TelemetryPush {
+            observed_at_ms: 2,
+            ..payload
+        })
+        .unwrap();
+        assert_eq!(post(&later).status, 200);
+        assert_eq!(fs::read(&path).unwrap(), later);
+        let mut old_body = Vec::new();
+        old.read_to_end(&mut old_body).unwrap();
+        assert_eq!(old_body, body);
+
+        let mut value = serde_json::from_slice::<Value>(&body).unwrap();
+        value["observed_at_ms"] = json!(123);
+        assert_eq!(post(&serde_json::to_vec(&value).unwrap()).status, 507);
+        value["version"] = json!(2);
+        assert_eq!(post(&serde_json::to_vec(&value).unwrap()).status, 400);
+        value["version"] = json!(T3_TELEMETRY_VERSION);
+        value["unexpected"] = json!(true);
+        assert_eq!(post(&serde_json::to_vec(&value).unwrap()).status, 400);
+        value.as_object_mut().unwrap().remove("unexpected");
+        value["snapshot"]["messages"] = json!(["fixture text"]);
+        assert_eq!(post(&serde_json::to_vec(&value).unwrap()).status, 400);
+        value["snapshot"]
+            .as_object_mut()
+            .unwrap()
+            .remove("messages");
+        value["snapshot"]["waits"] = json!([{
+            "request_id": "", "thread_id": "thread-1", "run_id": null,
+            "kind": "user_input", "status": "pending", "has_answers": false,
+            "issued_at": 1, "resolved_at": null
+        }]);
+        assert_eq!(post(&serde_json::to_vec(&value).unwrap()).status, 400);
+        assert_eq!(post(&vec![b' '; MAX_BODY_BYTES + 1]).status, 413);
+        assert_eq!(fs::read(&path).unwrap(), later);
+        assert_eq!(receiver.used_bytes("laptop"), later.len() as u64);
+        drop(receiver);
+
+        let reopened = Receiver::new(&dir.0).unwrap();
+        assert_eq!(reopened.used_bytes("laptop"), later.len() as u64);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn t3_telemetry_refuses_symlinks_and_directories() {
+        let (dir, receiver) = receiver();
+        let path = receiver.machine_dir("laptop").join(T3_TELEMETRY_FILE);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let target = dir.0.join("unrelated");
+        fs::write(&target, b"keep").unwrap();
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        let body = serde_json::to_vec(&T3TelemetryPush {
+            version: crate::wire::T3_TELEMETRY_VERSION,
+            observed_at_ms: 1,
+            snapshot: Default::default(),
+        })
+        .unwrap();
+        let post = || receiver.handle("laptop", Endpoint::T3Telemetry, &body);
+        assert_eq!(post().status, 400);
+        assert!(fs::symlink_metadata(&path).unwrap().is_symlink());
+        assert_eq!(fs::read(&target).unwrap(), b"keep");
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        assert_eq!(post().status, 400);
     }
 
     #[test]

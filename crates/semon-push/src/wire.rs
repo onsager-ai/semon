@@ -55,6 +55,43 @@ pub struct Length {
     pub head_sha256: Option<String>,
 }
 
+pub const T3_TELEMETRY_VERSION: u32 = 1;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct T3TelemetryPush {
+    pub version: u32,
+    pub observed_at_ms: i64,
+    pub snapshot: semon_asi::projection::t3::Snapshot,
+}
+
+impl T3TelemetryPush {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.version != T3_TELEMETRY_VERSION {
+            return Err("unsupported T3 telemetry version");
+        }
+        if self
+            .snapshot
+            .threads
+            .iter()
+            .any(|thread| thread.thread_id.is_empty())
+            || self.snapshot.waits.iter().any(|wait| {
+                wait.thread_id.is_empty()
+                    || wait.request_id.is_empty()
+                    || wait.run_id.as_ref().is_some_and(String::is_empty)
+            })
+            || self
+                .snapshot
+                .runs
+                .iter()
+                .any(|run| run.thread_id.is_empty() || run.run_id.is_empty())
+        {
+            return Err("T3 telemetry contains an empty thread, request, or run ID");
+        }
+        Ok(())
+    }
+}
+
 /// Optional partial-sync observation, separate from authoritative full facts.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Status {

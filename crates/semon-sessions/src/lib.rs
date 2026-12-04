@@ -29,6 +29,16 @@ pub use managed_antigravity::{
     AntigravityTranscriptSource, EXECUTED_MODEL_WRITER, ManagedAntigravitySources,
 };
 pub use model::observed_local_hostname;
+
+/// Read the metadata-only T3 projection from one native SQLite snapshot.
+pub fn read_t3_telemetry(
+    path: &Path,
+    home: Option<&Path>,
+    use_local_git: bool,
+) -> io::Result<semon_asi::projection::t3::Snapshot> {
+    t3_telemetry::read(path, home, use_local_git)
+}
+
 pub use semon_asi::InputBudget;
 mod causal_trace;
 pub mod origin_projection;

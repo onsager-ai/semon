@@ -173,6 +173,13 @@ impl OriginIdentity {
     }
 }
 
+/// A T3 publication's input and the receiver enrollment that owns its machine key.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct T3SnapshotCheckpoint {
+    pub enrollment_id: Option<String>,
+    pub sha256: String,
+}
+
 /// What readers see: the files, the live map and the checkpoints of one generation.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Manifest {
@@ -189,6 +196,9 @@ pub struct Manifest {
     /// Stable machine identifiers and receiver enrollments by published namespace.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub origin_identities: BTreeMap<String, OriginIdentity>,
+    /// The T3 snapshots published under each machine key.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub t3_snapshots: BTreeMap<String, T3SnapshotCheckpoint>,
     /// Last durable revision exported to `fact_label`.
     pub durable_revision: u64,
     /// Live sessions whose native source is gone, by `session_uid`.
@@ -210,6 +220,7 @@ impl Manifest {
             checkpoints: BTreeMap::new(),
             origin_incarnations: BTreeMap::new(),
             origin_identities: BTreeMap::new(),
+            t3_snapshots: BTreeMap::new(),
             durable_revision: 0,
             source_missing: BTreeMap::new(),
             unpublished: BTreeMap::new(),
@@ -334,6 +345,8 @@ pub struct Update {
     pub source_missing: BTreeMap<String, SourceMissing>,
     /// Sessions whose source is back.
     pub source_restored: Vec<String>,
+    /// The T3 machine checkpoint to commit with its replacement rows.
+    pub t3_snapshot: Option<(String, T3SnapshotCheckpoint)>,
     /// Checkpoints to set, keyed by namespace; others are kept.
     pub checkpoints: BTreeMap<String, String>,
     pub durable_revision: u64,
@@ -812,6 +825,8 @@ impl<C: Clock> Store<C> {
 
         let mut checkpoints = self.manifest.checkpoints.clone();
         checkpoints.extend(update.checkpoints.clone());
+        let mut t3_snapshots = self.manifest.t3_snapshots.clone();
+        t3_snapshots.extend(update.t3_snapshot.clone());
         let dropped = self.dropped_paths(&files, live_map.as_deref());
         let manifest = Manifest {
             generation,
@@ -823,6 +838,7 @@ impl<C: Clock> Store<C> {
             checkpoints,
             origin_incarnations: self.manifest.origin_incarnations.clone(),
             origin_identities,
+            t3_snapshots,
             durable_revision: update.durable_revision,
             source_missing,
         };
