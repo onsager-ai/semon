@@ -255,7 +255,7 @@ struct PushArgs {
 enum ReceiveArgs {
     Serve {
         options: semon_push::serve::ServeOptions,
-        public_url: Option<String>,
+        public_urls: Vec<String>,
         include_local: bool,
         analytics: AnalyticsSettings,
     },
@@ -1350,7 +1350,7 @@ fn parse_receive_args(arguments: impl Iterator<Item = String>) -> Result<Receive
             Ok(ReceiveArgs::Machines { dir })
         };
     }
-    let mut public_url = None;
+    let mut public_urls = Vec::new();
     let mut include_local = false;
     let mut analytics = AnalyticsSettings::default();
     let mut dir = None;
@@ -1366,7 +1366,12 @@ fn parse_receive_args(arguments: impl Iterator<Item = String>) -> Result<Receive
             "--dir" => dir = Some(PathBuf::from(value()?)),
             "--listen" => listen = value()?,
             "--max-bytes" => max_bytes = parse_size(&value()?)?,
-            "--public-url" => public_url = Some(semon_push::read_token::public_origin(&value()?)?),
+            "--public-url" => {
+                let origin = semon_push::read_token::public_origin(&value()?)?;
+                if !public_urls.contains(&origin) {
+                    public_urls.push(origin);
+                }
+            }
             "--include-local" => include_local = true,
             "--cache" => analytics.cache = Some(value()?.into()),
             "--lane-map" => analytics.lane_map = Some(value()?.into()),
@@ -1386,7 +1391,7 @@ fn parse_receive_args(arguments: impl Iterator<Item = String>) -> Result<Receive
     };
     Ok(ReceiveArgs::Serve {
         options,
-        public_url,
+        public_urls,
         include_local,
         analytics,
     })
@@ -1427,15 +1432,18 @@ fn run_receive(args: ReceiveArgs) -> Result<(), String> {
         ReceiveArgs::Name { dir, id, name } => receive_owner::name(&dir, &id, name.as_deref()),
         ReceiveArgs::Serve {
             options,
-            public_url,
+            public_urls,
             include_local,
             analytics,
         } => {
             #[cfg(not(feature = "asi-query"))]
             let _ = (&analytics.lane_map, &analytics.pilot_events);
             let server = semon_push::serve::Server::bind(&options)?;
-            semon_push::read_token::configure(&options.dir, public_url.as_deref())
-                .map_err(|e| e.to_string())?;
+            semon_push::read_token::configure(
+                &options.dir,
+                public_urls.first().map(String::as_str),
+            )
+            .map_err(|e| e.to_string())?;
             let mut local = semon_sessions::Options {
                 index_recovery: semon_sessions::IndexRecovery::Local,
                 ..Default::default()
@@ -1466,7 +1474,7 @@ fn run_receive(args: ReceiveArgs) -> Result<(), String> {
                     listen: options.listen.to_string(),
                 },
                 server.local_addr().map_err(|e| e.to_string())?.port(),
-                public_url,
+                public_urls,
                 std::sync::Arc::new(semon_push::read_token::Access(options.dir.clone())),
             );
             #[cfg(feature = "asi-query")]
@@ -3084,7 +3092,7 @@ fn usage() -> String {
         .chain(["proc"])
         .collect::<Vec<_>>()
         .join(",");
-    format!("Usage: semon receive --dir DIR [--listen ADDR] [--public-url https://HOST] [--max-bytes SIZE] [--include-local] [--cache PATH] [--lane-map PATH] [--pilot-events PATH]\n\
+    format!("Usage: semon receive --dir DIR [--listen ADDR] [--public-url https://HOST]... [--max-bytes SIZE] [--include-local] [--cache PATH] [--lane-map PATH] [--pilot-events PATH]\n\
          Usage: semon pair --dir DIR\n\
          Usage: semon pair URL CODE\n\
          Usage: semon unpair [MACHINE_ID --dir DIR]\n\
@@ -3216,7 +3224,7 @@ mod tests {
 
         let receive = Command::Receive(ReceiveArgs::Serve {
             options: semon_push::serve::ServeOptions::new(PathBuf::new()),
-            public_url: None,
+            public_urls: Vec::new(),
             include_local: false,
             analytics: AnalyticsSettings::default(),
         });
@@ -3553,6 +3561,10 @@ mod tests {
             "127.0.0.1:8736",
             "--public-url",
             "https://viewer.example",
+            "--public-url",
+            "https://tailnet.example:8737",
+            "--public-url",
+            "https://viewer.example",
             "--max-bytes",
             "5G",
             "--cache",
@@ -3562,7 +3574,7 @@ mod tests {
         ];
         let ReceiveArgs::Serve {
             options,
-            public_url,
+            public_urls,
             include_local,
             analytics,
         } = parse_receive_args(args.map(str::to_owned).into_iter()).unwrap()
@@ -3572,7 +3584,10 @@ mod tests {
         assert!(include_local);
         assert_eq!(options.dir, Path::new("/unused"));
         assert_eq!(options.listen.to_string(), "127.0.0.1:8736");
-        assert_eq!(public_url.as_deref(), Some("https://viewer.example"));
+        assert_eq!(
+            public_urls,
+            ["https://viewer.example", "https://tailnet.example:8737"]
+        );
         assert_eq!(options.max_bytes, 5u64 << 30);
         assert_eq!(
             analytics.cache.as_deref(),
