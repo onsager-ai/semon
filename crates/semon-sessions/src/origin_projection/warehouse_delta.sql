@@ -44,16 +44,16 @@ WITH RECURSIVE changed(source) AS (
     WHERE d.harness='claude'
 ), canonical(owner) AS (
     -- A changed source may have lost the native-identity ranking. Resolve
-    -- its winner before deduplicating and applying the ascending cursor.
+    -- its winner before deduplicating and applying the activity cursor.
     SELECT DISTINCT ({canonical_owner}) FROM candidates k
     CROSS JOIN dim_session d ON d.source=k.owner
     CROSS JOIN warehouse_source s ON s.source=k.owner AND s.origin=?1
 )
 SELECT d.source,d.harness,d.native_id,d.lineage,d.parent_id,
-       coalesce(json_extract(header.metadata,'$.guardian_review'),0)
+       coalesce(json_extract(header.metadata,'$.guardian_review'),0),coalesce(d.last_ts,0)
 FROM canonical k
 CROSS JOIN dim_session d ON d.source=k.owner
 LEFT JOIN fact_session_observation header ON header.source=d.source
     AND header.pos=-1 AND header.block=0 AND header.kind='header' AND header.occurrence=0
-WHERE k.owner>?6
-ORDER BY k.owner LIMIT ?7
+WHERE ?6 IS NULL OR (coalesce(d.last_ts,0),k.owner)<(?6,?7)
+ORDER BY coalesce(d.last_ts,0) DESC,k.owner DESC LIMIT ?8

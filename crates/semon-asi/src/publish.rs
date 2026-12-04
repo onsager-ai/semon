@@ -81,7 +81,12 @@ pub fn publish_cycle<C: Clock, I: AnalyticsInput>(
         .get(namespace)
         .map(String::as_str);
     let batch = input
-        .read_admitted(checkpoint, budget)
+        .read_for_publication(
+            checkpoint,
+            budget,
+            store.manifest().generation,
+            store.live_map(),
+        )
         .map_err(PublishError::Input)?;
     if batch.namespace != namespace {
         return Err(PublishError::Store(Error::invalid(
@@ -89,12 +94,13 @@ pub fn publish_cycle<C: Clock, I: AnalyticsInput>(
         )));
     }
     let complete = batch.complete;
+    let incremental = matches!(
+        batch.reconciliation,
+        crate::input::Reconciliation::Incremental
+    );
+    let committed_batch = !batch.changes.is_empty() || !incremental;
     let unchanged = complete
-        && batch.changes.is_empty()
-        && matches!(
-            batch.reconciliation,
-            crate::input::Reconciliation::Incremental
-        )
+        && !committed_batch
         && checkpoint == Some(batch.checkpoint.as_str())
         && versions == store.manifest().versions;
     let generation = if unchanged {
@@ -134,7 +140,7 @@ pub fn publish_cycle<C: Clock, I: AnalyticsInput>(
     Ok(PublishProgress {
         generation,
         complete,
-        committed_batch: !unchanged,
+        committed_batch,
     })
 }
 

@@ -201,6 +201,7 @@ struct MaterializeArgs {
     input_budget: semon_sessions::InputBudget,
     max_batches: Option<NonZeroUsize>,
     max_wall_time: Option<Duration>,
+    lock_wait: Duration,
     managed_antigravity: Option<semon_sessions::ManagedAntigravitySources>,
     t3_db: Option<PathBuf>,
     received: Option<materialize::ReceivedArgs>,
@@ -501,6 +502,7 @@ fn parse_materialize_args(
     let mut watch = false;
     let mut input_budget = semon_sessions::InputBudget::default();
     let (mut max_batches, mut max_wall_time) = (None, None);
+    let mut lock_wait = Duration::ZERO;
     let (mut conversations, mut t3_db) = (None, None);
     let mut machines = None;
     let mut no_local = false;
@@ -569,6 +571,13 @@ fn parse_materialize_args(
                     value()?
                         .parse()
                         .map_err(|_| "--max-batches requires a positive integer")?,
+                );
+            }
+            "--lock-wait-secs" => {
+                lock_wait = Duration::from_secs(
+                    value()?
+                        .parse()
+                        .map_err(|_| "--lock-wait-secs requires a non-negative integer")?,
                 );
             }
             "--max-wall-secs" => {
@@ -650,6 +659,7 @@ fn parse_materialize_args(
         input_budget,
         max_batches,
         max_wall_time,
+        lock_wait,
         managed_antigravity,
         t3_db,
         received: machines.map(|dir| materialize::ReceivedArgs {
@@ -1896,7 +1906,10 @@ fn run_materialize(mut args: MaterializeArgs) -> Result<(), String> {
             index_path.display()
         )
     })?;
-    let initialized = semon_sessions::analytics::initialize(&index_path, None, || false)
+    let initialized =
+        semon_sessions::analytics::initialize_with_wait(&index_path, None, args.lock_wait, || {
+            false
+        })
         .map_err(|error| error.to_string())?;
     println!("{}", initialized.disposition.message());
     let namespace = initialized.binding.namespace;
@@ -3026,7 +3039,7 @@ fn native_home_options() -> String {
 fn analytics_usage() -> String {
     let home_options = native_home_options();
     format!(
-        "Usage: semon analytics materialize [--watch | [--max-batches N] [--max-wall-secs SECS]] [--batch-sessions N] [--batch-steps N] [--machines DIR [--no-local] [--exclude-machine ID_OR_NAME]...] [--since DURATION | --all] {home_options} [--claude-json PATH] [--proc-root PATH] [--cache PATH] [--facts FILE]\n\
+        "Usage: semon analytics materialize [--watch | [--max-batches N] [--max-wall-secs SECS]] [--lock-wait-secs SECS] [--batch-sessions N] [--batch-steps N] [--machines DIR [--no-local] [--exclude-machine ID_OR_NAME]...] [--since DURATION | --all] {home_options} [--claude-json PATH] [--proc-root PATH] [--cache PATH] [--facts FILE]\n\
      Admits native logs to each selected Event Index, then materializes the committed warehouses.\n\
      --machines DIR adds enrolled machines from DIR/machines/ to the same Analytics Store. It skips received copies of this host by owner name or hostname.\n\
      --no-local leaves the local Event Index alone. Repeat --exclude-machine to skip received machines by ID, owner name or hostname. Both flags require --machines.\n\
@@ -3036,14 +3049,16 @@ fn analytics_usage() -> String {
      By default, one-shot drains one committed warehouse snapshot per machine. Later commits belong to the next drain.\n\
      --max-batches N caps the number of committed batches in a one-shot run.\n\
      --max-wall-secs SECS is a soft budget, including native admission. Admission and the first batch always finish.\n\
-     Both limits accept positive integers. The writer checks them after each batch and compaction and prints more_work=true if the sweep is unfinished.\n\
-     Bounded continuations skip native admission, keep the original source ceiling, and read remaining owners from the current Index. The next sweep picks up later sources and changes behind the cursor.\n\
+     --lock-wait-secs SECS waits for an active analytics writer to release the lock. The default is 0 (fail immediately).\n\
+     Both drain limits accept positive integers. The writer checks them after each batch and compaction and prints more_work=true if the sweep is unfinished.\n\
+     New and changed sessions publish newest first. With --machines, all selected origins drain live work before repricing starts.\n\
+     Repricing resumes from a separate cursor after native admission on each pass. Bounded continuations of a cold inventory or ordinary live delta can resume a pinned endpoint without another admission.\n\
      --watch uses a minimum spacing of 2 s between chunk attempts; failures exit visibly. Ctrl-C/SIGTERM stops the wait.\n\
      \n\
-     Usage: semon analytics materialize --t3-db PATH [--machines DIR [--no-local] [--exclude-machine NAME ...]] [--cache PATH]\n\
+     Usage: semon analytics materialize --t3-db PATH [--machines DIR [--no-local] [--exclude-machine NAME ...]] [--lock-wait-secs SECS] [--cache PATH]\n\
      Publishes local and optionally received T3 metadata for hourly owner interactions, historical waits, and runs.\n\
      \n\
-     Usage: semon analytics materialize --antigravity-conversations DIR --t3-db PATH --t3-provider-instance ID [--t3-provider-instance ID ...] [--t3-executed-model-writer SHA] [--antigravity-transcript-account DIR [--antigravity-transcript-conversation ID]] [--cache PATH]\n\
+     Usage: semon analytics materialize --antigravity-conversations DIR --t3-db PATH --t3-provider-instance ID [--t3-provider-instance ID ...] [--t3-executed-model-writer SHA] [--antigravity-transcript-account DIR [--antigravity-transcript-conversation ID]] [--lock-wait-secs SECS] [--cache PATH]\n\
      Publishes one origin-local managed Antigravity metadata snapshot. Pass the complete set of provider instances for the snapshot.\n\
      \n\
      Usage: semon analytics coverage [--cache PATH] [--codex-home DIR] [--json]\n\
@@ -3087,7 +3102,7 @@ fn usage() -> String {
          Usage: semon query TOOL [ARGUMENTS] [--json] [--since DURATION | --all] [home options as for sessions, and --machine DIR]\n\
          The agent read surface over native session evidence. `semon query` alone lists each tool's arguments.\n\
          \n\
-         Usage: semon analytics materialize [--watch | [--max-batches N] [--max-wall-secs SECS]] [--batch-sessions N] [--batch-steps N] [--machines DIR [--no-local] [--exclude-machine ID_OR_NAME]...] [--since DURATION | --all] [home options as for sessions]\n\
+         Usage: semon analytics materialize [--watch | [--max-batches N] [--max-wall-secs SECS]] [--lock-wait-secs SECS] [--batch-sessions N] [--batch-steps N] [--machines DIR [--no-local] [--exclude-machine ID_OR_NAME]...] [--since DURATION | --all] [home options as for sessions]\n\
          Explicitly admits native logs and materializes analytics from the selected Event Index warehouses. Nothing starts this writer by default.\n\
          Batch limits default to 64 sessions and 8192 steps; an oversize session stays whole. Limits are positive and at most min(usize::MAX, i64::MAX).\n\
          \n\
@@ -3192,6 +3207,7 @@ mod tests {
                 },
                 max_batches: None,
                 max_wall_time: None,
+                lock_wait: Duration::ZERO,
                 managed_antigravity: None,
                 t3_db: None,
                 received: None,
@@ -3328,6 +3344,7 @@ mod tests {
             },
             max_batches: None,
             max_wall_time: None,
+            lock_wait: Duration::ZERO,
             managed_antigravity: None,
             t3_db: None,
             received: None,

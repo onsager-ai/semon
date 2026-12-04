@@ -101,6 +101,8 @@ pub struct AnalyticsWriterConfig {
     pub max_batches: Option<NonZeroUsize>,
     /// Soft wall-clock budget checked after a batch and its compaction.
     pub max_wall_time: Option<Duration>,
+    /// A shared-store pass drains every origin's live work before repricing.
+    pub live_only: bool,
     /// Bounded policy used for one compaction attempt after each publication.
     pub compaction_policy: CompactionPolicy,
     pub retirement: RetirementSchedule,
@@ -123,6 +125,7 @@ impl AnalyticsWriterConfig {
             input_budget: InputBudget::default(),
             max_batches: None,
             max_wall_time: None,
+            live_only: false,
             compaction_policy: CompactionPolicy::default(),
             retirement: RetirementSchedule::Periodic,
         }
@@ -554,9 +557,9 @@ pub struct Owner {
 }
 
 impl Owner {
-    pub(crate) fn acquire_qualified(root: &Path) -> semon_asi::Result<Self> {
+    pub(crate) fn acquire_qualified(root: &Path, lock_wait: Duration) -> semon_asi::Result<Self> {
         Ok(Self {
-            lock: WriterLock::acquire(root)?,
+            lock: WriterLock::acquire_with_wait(root, lock_wait)?,
             clock: Arc::new(semon_asi::SystemClock),
         })
     }
@@ -644,7 +647,11 @@ impl Owner {
                     .map(String::as_str),
             )
             .map_err(|error| format!("analytics drain resume: {error}"))?
-            .map(|input| input.with_machine_display_name(config.machine_display_name.clone()))
+            .map(|input| {
+                input
+                    .with_machine_display_name(config.machine_display_name.clone())
+                    .with_live_only(config.live_only)
+            })
         } else {
             None
         };
@@ -667,6 +674,7 @@ impl Owner {
                         .with_machine_display_name(config.machine_display_name.clone())
                         .with_historical_prices(historical_prices.clone())
                         .with_bounded_drain(bounded)
+                        .with_live_only(config.live_only)
                 })
             },
             |_| Ok(false),

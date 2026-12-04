@@ -13,9 +13,12 @@ use semon_asi::store::{MachineIdentity, OriginIdentity, WriterLock};
 use semon_asi::{Clock, SystemClock};
 use semon_push::{receiver::MAX_BODY_BYTES, wire::T3TelemetryPush};
 use semon_sessions::analytics_writer::{RetirementDeadline, RetirementSchedule};
-use semon_sessions::{AnalyticsWriterConfig, Options, ReceivedAnalyticsSource, ReceivedMachines};
+use semon_sessions::{
+    AnalyticsWriterConfig, Options, ReceivedAnalyticsSource, ReceivedMachines,
+    WarehouseAnalyticsInput,
+};
 
-use crate::{MaterializeArgs, drain_warehouse, interrupt};
+use crate::{MaterializeArgs, drain_warehouse, interrupt, publish_materialization};
 
 pub(crate) struct ReceivedArgs {
     pub dir: PathBuf,
@@ -66,7 +69,7 @@ pub(crate) fn run_received(args: MaterializeArgs, received: ReceivedArgs) -> Res
     }
     let machines = ReceivedMachines::new(receiver, &options);
     if let Some(path) = &args.t3_db {
-        return materialize_received_t3(path, received, &options, &root, &machines);
+        return materialize_received_t3(path, received, &options, &root, &machines, args.lock_wait);
     }
 
     let stop = semon_push::Stop::new();
@@ -101,7 +104,18 @@ pub(crate) fn run_received(args: MaterializeArgs, received: ReceivedArgs) -> Res
             )?;
             retire_received_if_due(&root, &stop, retirement.as_ref());
             {
-                let lock = WriterLock::acquire(&root).map_err(|error| error.to_string())?;
+                let lock =
+                    WriterLock::acquire_with_wait(&root, args.lock_wait).map_err(|error| {
+                        if matches!(error, semon_asi::Error::WriterBusy) {
+                            semon_sessions::analytics::Error {
+                                kind: semon_sessions::analytics::ErrorKind::WriterBusy,
+                                stage: semon_sessions::analytics::Stage::Ownership,
+                            }
+                            .to_string()
+                        } else {
+                            error.to_string()
+                        }
+                    })?;
                 let write_metadata = |lock: &WriterLock| {
                     if let Some(key) = last_served {
                         lock.write_received_rotation(key)
@@ -244,6 +258,7 @@ fn materialize_received_t3(
     local: &Options,
     root: &Path,
     machines: &ReceivedMachines,
+    lock_wait: Duration,
 ) -> Result<(), String> {
     let sources = machines
         .analytics_sources()
@@ -297,8 +312,9 @@ fn materialize_received_t3(
         };
 
         let index = semon_sessions::analytics_index_path(&target.options.cache);
-        let initialized = semon_sessions::analytics::initialize_shared(&index, root, || false)
-            .map_err(|error| format!("machine {key}: {error}"))?;
+        let initialized =
+            semon_sessions::analytics::initialize_shared(&index, root, lock_wait, || false)
+                .map_err(|error| format!("machine {key}: {error}"))?;
         let namespace = initialized.binding.namespace;
         if let Some(source) = target.received {
             if let Some(manifest) =
@@ -597,10 +613,20 @@ fn drain_targets<'a>(
         }
     }
     let mut targets = VecDeque::from(targets);
+    let mut repricing = VecDeque::new();
     let mut batches = 0;
     let mut first = true;
     let mut last_served = None;
-    while let Some(mut target) = targets.pop_front() {
+    let mut live_only = true;
+    loop {
+        if targets.is_empty() {
+            if repricing.is_empty() {
+                break;
+            }
+            live_only = false;
+            targets = std::mem::take(&mut repricing);
+        }
+        let mut target = targets.pop_front().expect("nonempty phase queue");
         retire_received_if_due(root, stop, retirement);
         let max_wall_time = args
             .max_wall_time
@@ -614,8 +640,10 @@ fn drain_targets<'a>(
         let index = semon_sessions::analytics_index_path(&target.options.cache);
         let machine = target.key();
         let initialized =
-            semon_sessions::analytics::initialize_shared(&index, root, || stop.is_stopped())
-                .map_err(|error| format!("machine {machine}: {error}"))?;
+            semon_sessions::analytics::initialize_shared(&index, root, args.lock_wait, || {
+                stop.is_stopped()
+            })
+            .map_err(|error| format!("machine {machine}: {error}"))?;
         let namespace = initialized.binding.namespace;
         if let Some(source) = target.received {
             // The preflight snapshot may predate another writer's publication.
@@ -634,11 +662,12 @@ fn drain_targets<'a>(
         } else {
             target.identity.analytics_namespace = Some(namespace.clone());
         }
-        let mut config = AnalyticsWriterConfig::new(namespace, index, root);
+        let mut config = AnalyticsWriterConfig::new(namespace.clone(), index, root);
         config.storage_namespace = machine.to_owned();
         config.machine_display_name = target.display_name.clone();
         config.origin_identity = Some(target.identity.clone());
         config.input_budget = args.input_budget;
+        config.live_only = live_only;
         // A bounded pass gives each origin one batch before returning to an
         // unfinished origin. The global budget counts only input batches.
         config.max_batches = args.max_batches.map(|_| NonZeroUsize::MIN);
@@ -654,14 +683,27 @@ fn drain_targets<'a>(
         let writer = initialized
             .owner
             .start_warehouse(config, target.options.clone())?;
-        let result = drain_warehouse(&writer, target.options, machine, stop);
-        batches += writer.committed_batches();
+        let result = if live_only {
+            drain_warehouse(&writer, target.options, machine, stop)
+        } else {
+            publish_materialization(&writer, stop)
+        };
+        let committed = writer.committed_batches();
+        batches += committed;
         writer.stop_and_join();
         if result
             .map_err(|error| format!("machine {machine}: {error}"))?
             .is_some()
         {
             targets.push_back(target);
+        } else if live_only
+            && let Some(manifest) =
+                semon_asi::read_manifest(root).map_err(|error| error.to_string())?
+            && let Some(checkpoint) = manifest.checkpoints.get(&namespace)
+            && WarehouseAnalyticsInput::repricing_pending(checkpoint)
+                .map_err(|error| format!("machine {machine} checkpoint: {error}"))?
+        {
+            repricing.push_back(target);
         }
         if rotate {
             last_served = Some(machine);

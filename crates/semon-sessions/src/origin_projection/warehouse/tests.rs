@@ -281,7 +281,8 @@ fn warehouse_only_admission_reuses_a_moved_codex_source() {
 fn inventory_publishes_a_moved_codex_session_once_and_resumes_its_descending_cursor() {
     let fixture = Fixture::new("warehouse-moved-codex-inventory");
     let (archive, archive_source, _) = legacy_codex_move(&fixture);
-    fixture.seed("newest");
+    let newest = fixture.seed("newest");
+    append(&newest, "newest", 3);
     fixture.admit();
     let mut input = fixture.open();
     let sessions = drain(&mut input);
@@ -319,7 +320,7 @@ fn inventory_publishes_a_moved_codex_session_once_and_resumes_its_descending_cur
     let checkpoint = &paged.manifest().checkpoints[NAMESPACE];
     assert!(matches!(
         decode_checkpoint(checkpoint).unwrap().cursor,
-        Cursor::Inventory { snapshot, through, after }
+        Cursor::Inventory { snapshot, through, after, .. }
             if snapshot == input.revision
                 && through == format!("warehouse-source-desc/{ceiling:020}/~")
                 && after == format!("warehouse-source-desc/{ceiling:020}/{:020}", i64::MAX - ceiling)
@@ -403,7 +404,7 @@ fn delta_maps_both_moved_codex_sources_and_a_loser_only_change_to_one_owner() {
         )
         .unwrap();
     let mut input = fixture.open();
-    let owners = input.delta(revision - 1, revision, 0, 2).unwrap();
+    let owners = input.delta(revision - 1, revision, None, 2).unwrap();
     assert_eq!(owners.len(), 1);
     assert_eq!(owners[0].source, archive_source);
     assert!(
@@ -518,10 +519,10 @@ fn bounded_inventory_keeps_its_cursor_and_ceiling_when_the_index_advances() {
     let final_batch = resumed
         .read_admitted(Some(&partial.checkpoint), BUDGET)
         .unwrap();
-    assert!(final_batch.complete);
-    assert!(matches!(&final_batch.changes[..], [
-        SessionChange::SourceRestored { .. }, SessionChange::Admitted(session)
-    ] if session.session.native_session_id == "first"));
+    assert!(!final_batch.complete);
+    // The changed owner now sorts before the saved activity cursor and is
+    // picked up by the delta after the pinned inventory completes.
+    assert!(final_batch.changes.is_empty());
     assert!(matches!(
         &final_batch.reconciliation,
         Reconciliation::ReplaceNamespace { session_uids }
@@ -582,7 +583,7 @@ fn incremental_delta_resumes_across_snapshots_and_preserves_unaffected_sessions(
     assert!(idle.complete);
     assert!(!idle.committed_batch);
 
-    append(&first, "first", 2);
+    append(&first, "first", 3);
     append(&second, "second", 2);
     fixture.seed_codex("fresh", None, 0);
     fixture.admit();
@@ -605,7 +606,7 @@ fn incremental_delta_resumes_across_snapshots_and_preserves_unaffected_sessions(
     ));
 
     // A second append to an already visited source is beyond this endpoint.
-    append(&first, "first", 3);
+    append(&first, "first", 4);
     fixture.admit();
     let resume = |store: &Store| {
         WarehouseAnalyticsInput::open_resume_for(
@@ -624,7 +625,7 @@ fn incremental_delta_resumes_across_snapshots_and_preserves_unaffected_sessions(
     assert_eq!(store.live_map()[first_uid], partial.generation as i64);
     drop(input);
     let mut input = resume(&store);
-    assert!(publish(&mut store, &mut input).complete);
+    assert!(!publish(&mut store, &mut input).complete);
     drop(input);
     assert!(store.live_map().contains_key(fresh_uid));
     assert!(matches!(
@@ -652,7 +653,7 @@ fn incremental_delta_resumes_across_snapshots_and_preserves_unaffected_sessions(
 }
 
 #[test]
-fn invalid_incremental_checkpoint_restarts_inventory_at_newest_source() {
+fn invalid_checkpoint_restarts_inventory_and_version_change_starts_repricing() {
     let fixture = Fixture::new("incremental-guards");
     fixture.seed("older");
     fixture.admit();
@@ -674,14 +675,25 @@ fn invalid_incremental_checkpoint_restarts_inventory_at_newest_source() {
     ] {
         let mut previous: serde_json::Value = serde_json::from_str(&initial.checkpoint).unwrap();
         *previous.pointer_mut(path).unwrap() = value;
+        let version_only =
+            path.starts_with("/warehouse_versions/") && path != "/warehouse_versions/schema";
         let batch = input
             .read_admitted(Some(&previous.to_string()), BUDGET)
             .unwrap();
         assert!(!batch.complete, "{path}");
-        assert!(matches!(
-            decode_checkpoint(&batch.checkpoint).unwrap().cursor,
-            Cursor::Inventory { .. }
-        ));
+        let checkpoint = decode_checkpoint(&batch.checkpoint).unwrap();
+        if version_only {
+            assert!(checkpoint.repricing.is_some(), "{path}");
+            assert!(
+                matches!(checkpoint.cursor, Cursor::Incremental { .. }),
+                "{path}"
+            );
+        } else {
+            assert!(
+                matches!(checkpoint.cursor, Cursor::Inventory { .. }),
+                "{path}"
+            );
+        }
         assert!(
             matches!(
                 batch.changes.as_slice(),
