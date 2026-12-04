@@ -10,7 +10,14 @@ use std::{
     time::Duration,
 };
 
-use serde_json::Value;
+use chrono::{DateTime, Days, Utc};
+use semon_asi::{
+    Clock, Store, SystemClock,
+    projection::t3::{InteractionHour, Snapshot, Wait},
+    publish::publish_t3_snapshot,
+    schema::ASI_SCHEMA_VERSION,
+};
+use serde_json::{Value, json};
 
 #[path = "../../../tests/support/native_home_cli.rs"]
 mod fixture;
@@ -58,7 +65,50 @@ impl Receiver {
         }
     }
 
+    fn start_local(home: &fixture::Fixture, cache: &Path) -> (Self, String) {
+        let child = home
+            .command(SEMON)
+            .args(["--serve", "--listen", "127.0.0.1:0", "--cache"])
+            .arg(cache)
+            .env("SEMON_PRICING_REFRESH", "off")
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut server = Self {
+            child,
+            address: String::new(),
+        };
+        let stdout = server.child.stdout.take().unwrap();
+        let (send, receive) = mpsc::channel();
+        thread::spawn(move || {
+            let _ = send.send(BufReader::new(stdout).lines().next());
+        });
+        let url = receive
+            .recv_timeout(Duration::from_secs(30))
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let (address, token) = url
+            .strip_prefix("http://")
+            .unwrap()
+            .split_once("/?t=")
+            .unwrap();
+        server.address = address.to_owned();
+        (server, format!("Cookie: semon_session={token}"))
+    }
+
     fn request(&self, method: &str, path: &str, host: &str, token: Option<&str>) -> HttpReply {
+        let auth = token.map(|token| format!("Authorization: Bearer {token}"));
+        self.request_with_headers(method, path, host, auth.as_deref().into_iter())
+    }
+
+    fn request_with_headers<'a>(
+        &self,
+        method: &str,
+        path: &str,
+        host: &str,
+        headers: impl IntoIterator<Item = &'a str>,
+    ) -> HttpReply {
         let mut connection = TcpStream::connect(&self.address).unwrap();
         connection
             .set_read_timeout(Some(Duration::from_secs(20)))
@@ -70,8 +120,8 @@ impl Receiver {
             body.len(),
         )
         .unwrap();
-        if let Some(token) = token {
-            write!(connection, "Authorization: Bearer {token}\r\n").unwrap();
+        for header in headers {
+            write!(connection, "{header}\r\n").unwrap();
         }
         write!(connection, "\r\n{body}").unwrap();
         let mut response = Vec::new();
@@ -80,7 +130,9 @@ impl Receiver {
         let headers = String::from_utf8(response[..separator].to_vec()).unwrap();
         let status = headers.split_whitespace().nth(1).unwrap().parse().unwrap();
         let body = &response[separator + 4..];
-        let body = if headers
+        let body = if body.is_empty() {
+            Value::Null
+        } else if headers
             .lines()
             .any(|line| line.eq_ignore_ascii_case("transfer-encoding: chunked"))
         {
@@ -304,4 +356,246 @@ fn receiver_admits_only_read_bearers_and_picks_up_a_published_snapshot() {
             403
         );
     }
+}
+
+const OWNER_INTERACTIONS: &str = "/api/analytics/owner-interactions";
+const HOUR_MS: i64 = 3_600_000;
+const DAY_MS: i64 = 24 * HOUR_MS;
+
+fn hour_label(ms: i64) -> String {
+    DateTime::from_timestamp_millis(ms)
+        .unwrap()
+        .format("%Y-%m-%dT%H")
+        .to_string()
+}
+
+#[test]
+fn owner_interactions_reports_three_v9_hosts_and_filters_a_utc_window() {
+    let home = fixture::Fixture::new();
+    let cache = home.root.join("state/index.json");
+    let dir = home.root.join("receiver");
+    successful(
+        home.command(SEMON)
+            .args(["analytics", "materialize", "--all", "--proc-root"])
+            .arg(home.root.join("empty-proc"))
+            .arg("--cache")
+            .arg(&cache)
+            .env("SEMON_PRICING_REFRESH", "off")
+            .output()
+            .unwrap(),
+    );
+
+    let now = SystemClock.now_ms();
+    let floor_hour = now - now.rem_euclid(HOUR_MS);
+    let first = floor_hour - 3 * HOUR_MS;
+    let old = first - 40 * DAY_MS;
+    let wait = |kind: &str, issued_at| Wait {
+        request_id: kind.to_owned(),
+        thread_id: "fixture-thread".into(),
+        run_id: None,
+        kind: kind.to_owned(),
+        status: "resolved".into(),
+        has_answers: kind == "user_input",
+        issued_at,
+        resolved_at: Some(issued_at + 2),
+    };
+    let mut store = Store::open(&home.root.join("state/analytics-store")).unwrap();
+    let versions = store.manifest().versions.clone();
+    let interaction = |hour_start| InteractionHour {
+        hour_start,
+        first_at: hour_start + 100,
+        latest_at: hour_start + 100,
+        typed_messages: 3,
+        user_input_issued: 9,
+        user_input_answered: 1,
+        secret_prompts: 2,
+        secret_saved: 1,
+    };
+    for (host, snapshot) in [
+        (
+            "alpha",
+            Snapshot {
+                interactions: vec![interaction(first)],
+                waits: vec![
+                    wait("approval", first + 101),
+                    wait("user_input", first + 102),
+                    wait("unknown", first + 103),
+                ],
+                ..Snapshot::default()
+            },
+        ),
+        (
+            "beta",
+            Snapshot {
+                interactions: vec![interaction(old), interaction(first)],
+                ..Snapshot::default()
+            },
+        ),
+        ("empty", Snapshot::default()),
+    ] {
+        publish_t3_snapshot(&mut store, host, None, snapshot, versions.clone()).unwrap();
+    }
+    let manifest = store.manifest();
+    assert_eq!(ASI_SCHEMA_VERSION, 9);
+    assert_eq!(manifest.schema_version, ASI_SCHEMA_VERSION);
+    let snapshot = format!("gen-{}", manifest.generation);
+    drop(store);
+
+    let receiver = Receiver::start(&home, &dir, &cache);
+    let token_output = successful(
+        home.command(SEMON)
+            .args(["token", "--dir"])
+            .arg(&dir)
+            .output()
+            .unwrap(),
+    );
+    let credentials = String::from_utf8(token_output).unwrap();
+    let token = credentials
+        .lines()
+        .find_map(|line| line.split_once("?t=").map(|(_, token)| token))
+        .unwrap();
+    let host = &receiver.address;
+    let all = format!("{OWNER_INTERACTIONS}?days=35");
+    assert_eq!(receiver.request("GET", &all, host, None).status, 403);
+    for query in ["days=0", "days=91", "days=7&days=8", "extra=1"] {
+        let invalid = receiver.request(
+            "GET",
+            &format!("{OWNER_INTERACTIONS}?{query}"),
+            host,
+            Some(token),
+        );
+        assert_eq!(invalid.status, 400, "{query} {}", invalid.body);
+    }
+    let bootstrap = receiver.request("GET", &format!("/?t={token}"), host, None);
+    assert_eq!(bootstrap.status, 303);
+    let cookie = bootstrap
+        .headers
+        .lines()
+        .find_map(|line| {
+            let (name, value) = line.split_once(": ")?;
+            name.eq_ignore_ascii_case("set-cookie")
+                .then(|| value.split(';').next().unwrap())
+        })
+        .unwrap();
+    let cookie_header = format!("Cookie: {cookie}");
+    let reply = receiver.request_with_headers("GET", &all, host, [cookie_header.as_str()]);
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    let report = reply.body;
+    assert_eq!(report["schema"], "semon-owner-interactions/v1");
+    assert_eq!(report["windowDays"], 35);
+    assert_eq!(report["asiSnapshot"], snapshot);
+    let sources = report["sources"].as_array().unwrap();
+    let hosts = report["hosts"].as_array().unwrap();
+    for (rows, expected) in [
+        (sources, ["alpha", "beta", "empty"]),
+        (hosts, ["alpha", "beta", "empty"]),
+    ] {
+        assert_eq!(
+            rows.iter()
+                .map(|row| row["hostId"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            expected
+        );
+    }
+    let generated = DateTime::parse_from_rfc3339(report["generatedAt"].as_str().unwrap()).unwrap();
+    let current = generated.timestamp_millis() - generated.timestamp_millis().rem_euclid(HOUR_MS);
+    let hours = hosts[0]["hours"].as_array().unwrap();
+    let labels: Vec<_> = (first..=current)
+        .step_by(HOUR_MS as usize)
+        .map(hour_label)
+        .collect();
+    assert_eq!(
+        hours
+            .iter()
+            .map(|hour| hour["hourUtc"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        labels
+    );
+    assert_eq!(
+        hours[0],
+        json!({
+            "hourUtc": hour_label(first),
+            "typedMessages": 3, "cardAnswers": 1, "cardPrompts": 2,
+            "secretPrompts": 2, "secretSaved": 1
+        })
+    );
+    assert_eq!(
+        hours[1],
+        json!({
+            "hourUtc": hour_label(first + HOUR_MS),
+            "typedMessages": 0, "cardAnswers": 0, "cardPrompts": 0,
+            "secretPrompts": 0, "secretSaved": 0
+        })
+    );
+    assert_eq!(hosts[0]["days"][0]["cardPrompts"], 2);
+    assert!(sources[2]["coverageStartAt"].is_null());
+    assert_eq!(hosts[2]["hours"], json!([]));
+
+    let filtered = receiver.request(
+        "GET",
+        &format!("{OWNER_INTERACTIONS}?days=7&host=beta"),
+        host,
+        Some(token),
+    );
+    assert_eq!(filtered.status, 200, "{}", filtered.body);
+    let filtered = filtered.body;
+    assert_eq!(filtered["windowDays"], 7);
+    assert_eq!(filtered["sources"], json!([sources[1]]));
+    assert_eq!(filtered["hosts"].as_array().unwrap().len(), 1);
+    let beta = &filtered["hosts"][0];
+    assert_eq!(beta["hostId"], "beta");
+    assert_eq!(beta["days"].as_array().unwrap().len(), 2);
+    assert_eq!(beta["days"][0]["day"], &hour_label(old)[..10]);
+    assert_eq!(beta["days"][0]["cardPrompts"], 9);
+    assert_eq!(beta["days"][1]["cardPrompts"], 9);
+    let generated = DateTime::parse_from_rfc3339(filtered["generatedAt"].as_str().unwrap())
+        .unwrap()
+        .with_timezone(&Utc);
+    let start = generated
+        .date_naive()
+        .checked_sub_days(Days::new(6))
+        .unwrap();
+    let hours = beta["hours"].as_array().unwrap();
+    assert_eq!(hours[0]["hourUtc"], format!("{start}T00"));
+    assert_eq!(
+        hours.last().unwrap()["hourUtc"],
+        generated.format("%Y-%m-%dT%H").to_string()
+    );
+    assert!(
+        hours
+            .iter()
+            .any(|hour| hour["hourUtc"] == hour_label(first) && hour["cardPrompts"] == 9)
+    );
+
+    let unknown = receiver.request(
+        "GET",
+        &format!("{OWNER_INTERACTIONS}?host=unknown"),
+        host,
+        Some(token),
+    );
+    assert_eq!(unknown.status, 200, "{}", unknown.body);
+    assert_eq!(unknown.body["windowDays"], 35);
+    assert_eq!(unknown.body["sources"], json!([]));
+    assert_eq!(unknown.body["hosts"], json!([]));
+
+    let (local, cookie) = Receiver::start_local(&home, &cache);
+    let host = &local.address;
+    let route = format!("{OWNER_INTERACTIONS}?days=1&host=alpha");
+    assert_eq!(local.request("GET", &route, host, None).status, 403);
+    assert_eq!(
+        local
+            .request_with_headers(
+                "GET",
+                &route,
+                host,
+                [cookie.as_str(), "Origin: https://other.example"]
+            )
+            .status,
+        403
+    );
+    let origin = format!("Origin: http://{host}");
+    let reply = local.request_with_headers("GET", &route, host, [cookie.as_str(), origin.as_str()]);
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    assert_eq!(reply.body["sources"], json!([sources[0]]));
+    assert_eq!(reply.body["windowDays"], 1);
 }

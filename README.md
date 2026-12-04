@@ -87,6 +87,17 @@ lists the latest published timestamp and lag in minutes (rounded to two decimal
 places) for Claude, Codex, Antigravity, Kiro, and T3 under `sources`. Both
 fields are null when the source has no timestamp.
 
+`GET /api/analytics/owner-interactions` reports per-host T3 owner interaction
+counts from the published ASI snapshot. On `semon receive`, use a read Bearer
+token or a Viewer session cookie. On local `semon --serve`, use the Viewer
+session cookie from the same origin. The optional `host` argument selects one
+T3 machine key. The `days` argument accepts 1 through 90 and defaults to 35.
+It limits the hourly series to that many UTC calendar days, including today.
+Each host's hourly series starts at its first covered hour within that window
+and includes zero-count hours through the current UTC hour. Daily counts cover
+the full observed history. Card prompt counts use user-input and approval waits
+when present in the bucket and fall back to the issued user-input count otherwise.
+
 Spend reports metered exact cost, metered cost including proxy estimates, and
 Antigravity API list-equivalent cost. Subscription cash is outside those
 amounts. It uses published `dim_price` rates for fallback estimates, measures

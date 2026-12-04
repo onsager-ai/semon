@@ -10,6 +10,8 @@ use std::{
 #[cfg(feature = "asi-query")]
 mod analytics_api;
 #[cfg(feature = "asi-query")]
+mod analytics_owner_interactions;
+#[cfg(feature = "asi-query")]
 mod lane_health;
 mod materialize;
 mod push_service;
@@ -2272,7 +2274,19 @@ fn serve_sessions(options: semon_sessions::ServeOptions) -> io::Result<()> {
             remote,
             received_cards: None,
         };
-        semon_sessions::serve_with_asi(options, std::sync::Arc::new(asi))
+        let reports = analytics_api::Reports::new(
+            AnalyticsSettings {
+                cache: Some(options.sessions.cache.clone()),
+                ..Default::default()
+            },
+            None,
+        )
+        .map_err(io::Error::other)?;
+        semon_sessions::serve_with_asi(
+            options,
+            std::sync::Arc::new(asi),
+            std::sync::Arc::new(reports),
+        )
     }
     #[cfg(not(feature = "asi-query"))]
     semon_sessions::serve(options)

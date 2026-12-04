@@ -401,6 +401,7 @@ pub trait ViewerAsi: Send + Sync {
 pub trait ViewerAnalytics: Send + Sync {
     fn spend(&self) -> Result<Value, Value>;
     fn completeness(&self) -> Result<Value, Value>;
+    fn owner_interactions(&self, days: u32, host: Option<&str>) -> Result<Value, Value>;
 }
 
 /// Headers the viewer sends on every response, whatever its status. A server
@@ -521,14 +522,18 @@ fn random_token() -> io::Result<String> {
 pub fn serve(options: ServeOptions) -> io::Result<()> {
     let address = listen_addr(&options.listen)?;
     let server = Server::http(address).map_err(io::Error::other)?;
-    serve_server(options, server, None)
+    serve_server(options, server, None, None)
 }
 
-/// Serves the loopback Viewer with a host-bound ASI worker surface.
-pub fn serve_with_asi(options: ServeOptions, asi: Arc<dyn ViewerAsi>) -> io::Result<()> {
+/// Serves the loopback Viewer with host-bound ASI queries and analytics reports.
+pub fn serve_with_asi(
+    options: ServeOptions,
+    asi: Arc<dyn ViewerAsi>,
+    analytics: Arc<dyn ViewerAnalytics>,
+) -> io::Result<()> {
     let address = listen_addr(&options.listen)?;
     let server = Server::http(address).map_err(io::Error::other)?;
-    serve_server(options, server, Some(asi))
+    serve_server(options, server, Some(asi), Some(analytics))
 }
 
 /// Serves on an already bound loopback listener. Binding to port zero lets
@@ -538,13 +543,14 @@ pub fn serve_listener(options: ServeOptions, listener: std::net::TcpListener) ->
         return Err(invalid_input("the viewer listener must be loopback"));
     }
     let server = Server::from_listener(listener, None).map_err(io::Error::other)?;
-    serve_server(options, server, None)
+    serve_server(options, server, None, None)
 }
 
 fn serve_server(
     options: ServeOptions,
     server: Server,
     asi: Option<Arc<dyn ViewerAsi>>,
+    analytics: Option<Arc<dyn ViewerAnalytics>>,
 ) -> io::Result<()> {
     let port = server
         .server_addr()
@@ -565,7 +571,7 @@ fn serve_server(
         token,
         port,
         asi,
-        analytics: None,
+        analytics,
         receive: None,
         public_origin: None,
         storage_refusals: Mutex::default(),
@@ -743,7 +749,7 @@ fn post_authorized(request: &Request, token: &str, port: u16) -> bool {
         && post_cookie_authorized(request, token, port)
 }
 
-fn asi_schema_authorized(request: &Request, token: &str, port: u16) -> bool {
+fn get_cookie_authorized(request: &Request, token: &str, port: u16) -> bool {
     let headers = request.headers();
     // Reuse the existing cookie/Host GET admission without its URL bootstrap.
     // A browser's same-origin GET normally has no Origin header.
@@ -809,6 +815,31 @@ fn asi_reply(result: Result<Value, Value>) -> ViewerReply {
 }
 
 const ASI_BODY_LIMIT: usize = 512 * 1024;
+const OWNER_INTERACTIONS_PATH: &str = "/api/analytics/owner-interactions";
+
+fn owner_interaction_params(query: &str) -> Option<(u32, Option<String>)> {
+    let mut days = None;
+    let mut host = None;
+    if !query.is_empty() {
+        for part in query.split('&') {
+            let (key, value) = part.split_once('=')?;
+            let value = decoded(value)?;
+            match decoded(key)?.as_str() {
+                "days" if days.is_none() && value.bytes().all(|byte| byte.is_ascii_digit()) => {
+                    days = Some(
+                        value
+                            .parse::<u32>()
+                            .ok()
+                            .filter(|days| (1..=90).contains(days))?,
+                    );
+                }
+                "host" if host.is_none() && !value.is_empty() => host = Some(value),
+                _ => return None,
+            }
+        }
+    }
+    Some((days.unwrap_or(35), host))
+}
 
 fn asi_body_length(request: &Request) -> Option<usize> {
     if request
@@ -839,7 +870,7 @@ impl Viewer {
             true
         } else if schema && request.method() == &Method::Get {
             // GET reuses cookie/Host admission, with an optional same-origin Origin.
-            asi_schema_authorized(&request, &self.token, self.port)
+            get_cookie_authorized(&request, &self.token, self.port)
         } else {
             request.method() == &Method::Post && post_authorized(&request, &self.token, self.port)
         };
@@ -928,27 +959,47 @@ impl Viewer {
                 405,
                 asi_error("not_allowed", "Method not allowed", "method"),
             )
-        } else if !query.is_empty() {
-            json_reply(
-                400,
-                asi_error(
-                    "invalid_argument",
-                    "URL arguments are not accepted",
-                    "request",
-                ),
-            )
         } else {
-            asi_reply(match &self.analytics {
-                Some(analytics) if path == "/api/analytics/spend" => analytics.spend(),
-                Some(analytics) => analytics.completeness(),
-                None => Err(asi_error(
-                    "capability_unavailable",
-                    "Analytics worker unavailable",
-                    "asi-query",
-                )),
-            })
+            asi_reply(self.analytics_report(path, query))
         };
         respond(request, reply, None);
+    }
+
+    fn analytics_report(&self, path: &str, query: &str) -> Result<Value, Value> {
+        let unavailable = || {
+            asi_error(
+                "capability_unavailable",
+                "Analytics worker unavailable",
+                "asi-query",
+            )
+        };
+        if path == OWNER_INTERACTIONS_PATH {
+            let (days, host) = owner_interaction_params(query).ok_or_else(|| {
+                asi_error(
+                    "invalid_argument",
+                    "Invalid owner interaction arguments",
+                    "request",
+                )
+            })?;
+            return self
+                .analytics
+                .as_ref()
+                .ok_or_else(unavailable)?
+                .owner_interactions(days, host.as_deref());
+        }
+        if !query.is_empty() {
+            return Err(asi_error(
+                "invalid_argument",
+                "URL arguments are not accepted",
+                "request",
+            ));
+        }
+        let analytics = self.analytics.as_ref().ok_or_else(unavailable)?;
+        if path == "/api/analytics/spend" {
+            analytics.spend()
+        } else {
+            analytics.completeness()
+        }
     }
 
     fn handle(&self, mut request: Request) {
@@ -959,7 +1010,8 @@ impl Viewer {
             let analytics = path.starts_with("/api/analytics/");
             if analytics
                 && (query.split('&').any(credential_parameter)
-                    || request_header(&request, "Authorization").is_none())
+                    || (path != OWNER_INTERACTIONS_PATH
+                        && request_header(&request, "Authorization").is_none()))
             {
                 respond(
                     request,
@@ -1006,10 +1058,27 @@ impl Viewer {
                 }
                 Some(None) => {}
             }
-            if matches!(path, "/api/analytics/spend" | "/api/analytics/completeness") {
+            if matches!(
+                path,
+                "/api/analytics/spend" | "/api/analytics/completeness" | OWNER_INTERACTIONS_PATH
+            ) {
                 self.handle_analytics(request, path, query);
                 return;
             }
+        }
+        if path == OWNER_INTERACTIONS_PATH {
+            if query.split('&').any(credential_parameter)
+                || !get_cookie_authorized(&request, &self.token, self.port)
+            {
+                respond(
+                    request,
+                    json_reply(403, asi_error("not_allowed", "Forbidden", "authorization")),
+                    None,
+                );
+            } else {
+                self.handle_analytics(request, path, query);
+            }
+            return;
         }
         if let Some(access) = &self.receive {
             if path == "/api/viewer/manage" {
@@ -2030,6 +2099,33 @@ mod tests {
     use crate::{events::EventCache, native_evidence::Stamp, tx};
 
     static NEXT: AtomicU64 = AtomicU64::new(0);
+
+    #[test]
+    fn owner_interaction_arguments_are_bounded_and_unique() {
+        assert_eq!(owner_interaction_params(""), Some((35, None)));
+        assert_eq!(owner_interaction_params("days=1"), Some((1, None)));
+        assert_eq!(
+            owner_interaction_params("host=hp%2Dcode%2D1&days=90"),
+            Some((90, Some("hp-code-1".to_owned())))
+        );
+        for query in [
+            "days=0",
+            "days=91",
+            "days=-1",
+            "days=%2B1",
+            "days=1.5",
+            "days=999999999999",
+            "days",
+            "host=",
+            "host=%ZZ",
+            "extra=1",
+            "days=1&%64ays=2",
+            "host=one&host=two",
+            "days=1&",
+        ] {
+            assert_eq!(owner_interaction_params(query), None, "{query}");
+        }
+    }
 
     /// A view's test hooks, seen from any thread (a background rebuild runs
     /// on a refresh pool's).
