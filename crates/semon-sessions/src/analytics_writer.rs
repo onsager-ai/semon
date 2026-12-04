@@ -2655,7 +2655,27 @@ mod tests {
             scheduler.operation_due(now, true, true, 1),
             Some(Operation::Compact)
         );
-        assert_eq!(scheduler.deadline(true, true), Some(now + 600_000));
+        scheduler.transition(ChainEvent::Endpoint { inherited: false }, now);
+        scheduler.transition(
+            ChainEvent::Published {
+                complete: true,
+                committed: false,
+            },
+            now,
+        );
+        assert_eq!(
+            scheduler.operation_due(now, true, true, 1),
+            Some(Operation::Compact)
+        );
+        scheduler.transition(ChainEvent::Succeeded(Operation::Compact), now);
+        assert_eq!(scheduler.operation_due(now, false, true, 1), None);
+        assert_eq!(
+            scheduler
+                .retirement_deadline
+                .as_ref()
+                .map(RetirementDeadline::next),
+            Some(now + 600_000)
+        );
     }
 
     #[test]
