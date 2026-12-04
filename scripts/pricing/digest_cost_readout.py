@@ -4,6 +4,7 @@
 import argparse
 from calendar import monthrange
 from collections import defaultdict
+from contextlib import closing
 from datetime import date, datetime, timedelta, timezone
 from glob import iglob
 import hashlib
@@ -15,9 +16,12 @@ import os
 from pathlib import Path
 import re
 import shutil
+import socket
+import sqlite3
 import ssl
 import stat
 import subprocess
+import sys
 import tempfile
 import unicodedata
 from urllib.parse import unquote, urlencode, urlsplit
@@ -50,10 +54,23 @@ MILLION = 1_000_000
 DEFAULT_PLAN_USD = 250.0
 STEP_PAGE_SIZE = 500
 DEFAULT_PEERS_FILE = Path("~/.agents/skills/workbench-personal/peers.md")
+ASI_QUERY_REQUEST_BYTES = 128 * 1024
 
 # Coase works from an AWB checkout while its Repository entry lists its
 # review queue. The Git origin alone cannot distinguish Coase from AWB.
 SHARED_REPOS = frozenset({"github.com/onsager-ai/agent-workbench"})
+PEER_LANE_KEYS = {
+    "AWB · Harness": "agent-workbench",
+    "Crawlab · Commercial": "crawlab",
+    "Deming · Fleet": "infra",
+    "Duhem · QA": "duhem",
+    "Hayek · Research": "hayek",
+    "Kirzner · Growth": "kirzner",
+    "Ostrom · Control Plane": "ostrom",
+    "Perrow · Infra Operator": "perrow",
+    "Semon · Telemetry": "semon",
+    "Tolmap · Code Maps": "tolmap",
+}
 
 # Keep the report and the month-to-date denominator on the same token definition.
 ANTI_TURNS = r"""
@@ -61,7 +78,7 @@ ANTI_TURNS = r"""
         t.started_at,
         coalesce(m.display_name, s.machine_key) AS host,
         CASE WHEN s.repo_key = 'unknown' THEN coalesce(thread.repo_key, s.repo_key) ELSE s.repo_key END AS repo_key,
-        thread.workspace_root,
+        coalesce(thread.workspace_root, native.cwd) AS workspace_root,
         coalesce(t.executed_model, t.selected_model, 'unknown') AS model_key,
         t.executed_model IS NOT NULL AS has_executed_model, t.usd_est IS NOT NULL AS is_priced,
         greatest(0, coalesce(t.input_tokens, 0) - coalesce(t.cached_input_tokens, 0)
@@ -73,6 +90,8 @@ ANTI_TURNS = r"""
  FROM fact_turn t JOIN dim_session s USING (session_uid)
  LEFT JOIN dim_machine m ON m.machine_key = s.machine_key
  LEFT JOIN anti_thread_lookup thread ON thread.session_uid = t.session_uid AND thread.run_id = t.run_id
+ LEFT JOIN native_cwd_lookup native ON native.host = m.display_name
+      AND native.harness = s.harness_key AND native.native_id = s.native_session_id
  WHERE s.harness_key = 'antigravity' AND t.run_id IS NOT NULL
    AND t.started_at >= {start} AND t.started_at < {end}
 """
@@ -122,7 +141,7 @@ period_steps AS (
  SELECT f.date_key,
         m.display_name AS host,
         CASE WHEN f.repo_key = 'unknown' THEN coalesce(thread.repo_key, f.repo_key) ELSE f.repo_key END AS repo_key,
-        thread.workspace_root,
+        coalesce(thread.workspace_root, native.cwd) AS workspace_root,
         s.harness_key, f.model_key, f.cache_unknown,
         f.usd_est IS NOT NULL AS is_priced,
         {STEP_CONTEXT} AS context_threshold,
@@ -132,6 +151,8 @@ period_steps AS (
  LEFT JOIN dim_machine m ON m.machine_key = s.machine_key
  LEFT JOIN step_thread_lookup thread ON thread.machine_key = m.display_name
       AND thread.native_session_id = s.native_session_id AND s.harness_key = 'codex'
+ LEFT JOIN native_cwd_lookup native ON native.host = m.display_name
+      AND native.harness = s.harness_key AND native.native_id = s.native_session_id
  WHERE f.usage_owner = 'exclusive' AND s.harness_key IN ('claude', 'codex')
    AND f.date_key BETWEEN CAST(? AS INTEGER) AND CAST(? AS INTEGER)
 ), step_groups AS (
@@ -274,6 +295,12 @@ SELECT
 # even the fallback after a pagination retry uses matching timestamps and totals.
 SQL = rf"""
 WITH {THREAD_LOOKUPS}, report_meta AS ({META_SQL}),
+     native_cwd_groups AS (
+       SELECT unnest(CAST(? AS STRUCT(host VARCHAR, harness VARCHAR, cwd VARCHAR, ids VARCHAR[])[])) AS entry
+     ), native_cwd_lookup AS (
+       SELECT entry.host AS host, entry.harness AS harness, entry.cwd AS cwd, unnest(entry.ids) AS native_id
+       FROM native_cwd_groups
+     ),
      source_freshness AS ({SOURCE_FRESHNESS_SQL}), machine_freshness AS ({MACHINE_FRESHNESS_SQL}),
      t3_freshness AS ({T3_FRESHNESS_SQL}),
      {AGGREGATE_SQL}
@@ -415,9 +442,65 @@ def read_peer_lanes(path):
                 if match:
                     repos["github.com/" + match[1].lower()].add(name)
     return (
-        {key: names[0] if len(names) == 1 else "unattributed" for key, names in projects.items()},
-        {key: next(iter(names)) for key, names in repos.items() if len(names) == 1 and key not in SHARED_REPOS},
+        {key: PEER_LANE_KEYS.get(names[0], names[0]) if len(names) == 1 else "unattributed"
+         for key, names in projects.items()},
+        {key: PEER_LANE_KEYS.get(name, name) for key, names in repos.items()
+         if len(names) == 1 and key not in SHARED_REPOS for name in names},
     )
+
+
+def native_index_path(state_dir, cache):
+    stem = Path(cache).expanduser() if cache else state_dir / "sessions-index"
+    if stem.is_dir():
+        stem = stem / "sessions-index"
+    stem = stem.with_suffix("")
+    rebuilt = sorted(stem.parent.glob(f"{stem.name}.rebuilt-*.sqlite3"))
+    if len(rebuilt) == 1:
+        return rebuilt[0]
+    return stem.parent / f"{stem.name}.sqlite3"
+
+
+def native_workspace_groups(projects, received_dir, local_index, start_ms, end_ms):
+    """Read only registered cwd candidates and discard conflicting native identities."""
+    indexes = defaultdict(list)
+    if local_index.is_file():
+        indexes[socket.gethostname()].append(local_index)
+    for index in received_dir.glob("*/sessions-index.sqlite3"):
+        try:
+            host = json.loads(index.with_name("facts.json").read_text(encoding="utf-8"))["hostname"]
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+        if isinstance(host, str) and host:
+            indexes[host].append(index)
+    result = []
+    for host, paths in indexes.items():
+        roots = sorted(cwd for project_host, cwd in projects if project_host == host)
+        if not roots or len(paths) != 1:
+            continue
+        placeholders = ", ".join("?" for _ in roots)
+        sql = f"""
+            SELECT DISTINCT d.harness, d.native_id, f.cwd
+            FROM files f JOIN dim_session d ON d.source = f.file_id
+            WHERE f.cwd IN ({placeholders})
+              AND (d.last_ts IS NULL OR d.last_ts >= ?)
+              AND (d.first_ts IS NULL OR d.first_ts < ?)
+              AND NOT EXISTS (
+                  SELECT 1 FROM dim_session other JOIN files source ON source.file_id = other.source
+                  WHERE other.native_id = d.native_id AND other.harness = d.harness
+                    AND source.cwd <> '' AND source.cwd <> f.cwd
+              )
+        """
+        groups = defaultdict(list)
+        try:
+            with closing(sqlite3.connect(paths[0].absolute().as_uri() + "?mode=ro", uri=True)) as db:
+                for harness, native_id, cwd in db.execute(sql, (*roots, start_ms, end_ms)):
+                    groups[harness, cwd].append(native_id)
+        except sqlite3.OperationalError:
+            # Received indexes are republished independently of the warehouse.
+            continue
+        result.extend({"host": host, "harness": harness, "cwd": cwd, "ids": ids}
+                      for (harness, cwd), ids in groups.items())
+    return result
 
 
 def lane(repo_key, host, workspace_root, peer_lanes):
@@ -2057,6 +2140,8 @@ def main():
     parser.add_argument("--cache", help="origin-local ASI cache passed to semon query sql")
     parser.add_argument("--peers-file", type=Path, default=DEFAULT_PEERS_FILE,
                         help="Manager peer registry for lane attribution")
+    parser.add_argument("--received-indexes-dir", type=Path, help="override the received native indexes directory")
+    parser.add_argument("--local-index-db", type=Path, help="override the local native SQLite index")
     parser.add_argument("--analytics-manifest", type=Path,
                         help="optional Semon analytics manifest used to explain warehouse staleness")
     parser.add_argument("--no-analytics-manifest", action="store_true",
@@ -2084,13 +2169,27 @@ def main():
     window_end = midnight(today + timedelta(days=1))
     month_start = today.replace(day=1)
     try:
+        default_manifest = analytics_manifest_path(args.cache)
+        store_dir = default_manifest.parent.parent
+        peer_lanes = read_peer_lanes(args.peers_file)
+        native_cwds = native_workspace_groups(
+            peer_lanes[0],
+            args.received_indexes_dir or store_dir / "received-indexes",
+            args.local_index_db or native_index_path(store_dir.parent, args.cache),
+            int(midnight(beginning).timestamp() * 1000), int(window_end.timestamp() * 1000),
+        )
         window_end_utc = utc_string(window_end)
         params = (
-            date_key(today), window_end_utc,
+            date_key(today), window_end_utc, json.dumps(native_cwds, separators=(",", ":")),
             date_key(beginning), date_key(today),
             utc_string(midnight(beginning)), window_end_utc,
             window_end_utc, window_end_utc, utc_string(midnight(month_start)), date_key(month_start),
         )
+        # Keep the digest available if the native candidates alone exhaust ASI's request budget.
+        request = {"query": SQL, "params": params, "limit": 10000, "timeout_ms": 5000, "max_bytes": 1048576}
+        if len(json.dumps(request, ensure_ascii=False).encode("utf-8")) > ASI_QUERY_REQUEST_BYTES:
+            print("Semon cost digest: native cwd attribution exceeds the ASI query size limit", file=sys.stderr)
+            params = (*params[:2], "[]", *params[3:])
         response, steps, step_coverage_cause = report_rows(args.semon, params, date_key(today), cache=args.cache)
         groups, machines, t3_sources = [], [], []
         meta_row, source_freshness_row = None, None
@@ -2120,7 +2219,7 @@ def main():
             magpie = read_magpie(today, datetime.now(timezone.utc), args.magpie_url,
                                  args.magpie_header_file, disabled=args.no_magpie)
         manifest_path = (args.analytics_manifest if args.analytics_manifest is not None
-                         else analytics_manifest_path(args.cache))
+                         else default_manifest)
         manifest = None if args.no_analytics_manifest else read_analytics_manifest(manifest_path)
         usage = agy_usage(args.agy_usage_cache, args.agy_usage_ttl_seconds,
                           poll=not args.no_agy_poll, agy_bin=args.agy_bin,
@@ -2131,7 +2230,7 @@ def main():
                               source_freshness_row=source_freshness_row, analytics_manifest=manifest,
                               stale_threshold_minutes=args.stale_threshold_minutes,
                               machines=machines, magpie=magpie, step_coverage_cause=step_coverage_cause,
-                              route_steps=steps, t3_sources=t3_sources, peer_lanes=read_peer_lanes(args.peers_file))
+                              route_steps=steps, t3_sources=t3_sources, peer_lanes=peer_lanes)
     except (OSError, ValueError, subprocess.TimeoutExpired):
         parser.exit(1, "Semon cost digest unavailable: local analytics read failed\n")
     if args.format == "json":
