@@ -1,4 +1,4 @@
-//! Coverage reporting over synthetic published analytics only.
+//! Coverage reporting over synthetic published analytics and local Codex files.
 
 #[path = "../../../tests/support/native_home_cli.rs"]
 mod fixture;
@@ -127,6 +127,7 @@ fn coverage_reads_the_published_live_rows_in_text_and_json() {
     assert!(text.contains("PUBLISHED live-row coverage"));
     assert!(text.contains("writer TARGETS:"));
     assert!(text.contains("source-missing UIDs: 0"));
+    assert!(!text.contains(".jsonl.zst"));
     assert_eq!(recursive_listing(&state), before_coverage);
 
     let json = coverage(&home, true);
@@ -139,6 +140,12 @@ fn coverage_reads_the_published_live_rows_in_text_and_json() {
     let report: Value = serde_json::from_slice(&json.stdout).unwrap();
     assert_eq!(report["scope"], "PUBLISHED live-row coverage");
     assert_eq!(report["source_missing_uids"], 0);
+    assert!(report.get("compressed_codex_rollouts").is_none());
+    assert!(
+        report
+            .get("compressed_codex_rollout_scan_limit_reached")
+            .is_none()
+    );
     let groups = report["groups"].as_array().unwrap();
     assert_eq!(
         groups
@@ -150,6 +157,48 @@ fn coverage_reads_the_published_live_rows_in_text_and_json() {
     assert!(groups.iter().all(|group| {
         group["step_count"].as_u64().unwrap() >= group["exclusive_step_count"].as_u64().unwrap()
     }));
+}
+
+#[test]
+fn coverage_warns_about_local_compressed_codex_rollouts_in_text_and_json() {
+    let home = fixture::Fixture::new();
+    assert!(materialize(&home).status.success());
+    for path in [
+        "configured-codex/sessions/2026/12/rollout-active.jsonl.zst",
+        "configured-codex/archived_sessions/rollout-old.jsonl.zst",
+        "configured-codex/archived_sessions/old.jsonl.seal/part.jsonl.zst",
+    ] {
+        home.write(path, b"invalid archive contents");
+    }
+
+    let text = coverage(&home, false);
+    assert!(
+        text.status.success(),
+        "{}",
+        String::from_utf8_lossy(&text.stderr)
+    );
+    let text = String::from_utf8(text.stdout).unwrap();
+    assert!(text.contains("Warning: found 2 compressed Codex rollout(s) (.jsonl.zst)"));
+
+    let output = coverage(&home, true);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let json: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(json["compressed_codex_rollouts"]["count"], 2);
+    assert!(
+        json["compressed_codex_rollouts"]["latest_mtime_utc"]
+            .as_str()
+            .unwrap()
+            .ends_with("+00:00")
+    );
+    assert!(
+        json.get("compressed_codex_rollout_scan_limit_reached")
+            .is_none()
+    );
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("rollout-active"));
 }
 
 #[test]

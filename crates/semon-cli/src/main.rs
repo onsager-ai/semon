@@ -203,7 +203,7 @@ struct MaterializeArgs {
 
 /// Read-only coverage over the currently published local analytics snapshot.
 struct CoverageArgs {
-    cache: PathBuf,
+    options: semon_sessions::Options,
     json: bool,
 }
 
@@ -628,17 +628,23 @@ fn parse_materialize_args(
 fn parse_coverage_args(
     mut arguments: impl Iterator<Item = String>,
 ) -> Result<CoverageArgs, String> {
-    let mut cache = semon_sessions::Options::default().cache;
+    let mut options = semon_sessions::Options::default();
     let mut json = false;
     while let Some(argument) = arguments.next() {
         match argument.as_str() {
-            "--cache" => cache = arguments.next().ok_or("--cache requires a value")?.into(),
+            "--cache" => options.cache = arguments.next().ok_or("--cache requires a value")?.into(),
+            "--codex-home" => {
+                options.codex_home = arguments
+                    .next()
+                    .ok_or("--codex-home requires a value")?
+                    .into();
+            }
             "--json" => json = true,
             "-h" | "--help" => return Err(analytics_usage()),
             _ => return Err(format!("unknown analytics coverage argument: {argument}")),
         }
     }
-    Ok(CoverageArgs { cache, json })
+    Ok(CoverageArgs { options, json })
 }
 
 fn parse_export_args(mut arguments: impl Iterator<Item = String>) -> Result<ExportArgs, String> {
@@ -1594,7 +1600,7 @@ fn analytics_store_paths(
 }
 
 fn run_coverage(args: CoverageArgs) -> Result<(), String> {
-    let index_path = semon_sessions::analytics_index_path(&args.cache);
+    let index_path = semon_sessions::analytics_index_path(&args.options.cache);
     let store_root = semon_sessions::analytics_store_root(&index_path).ok_or_else(|| {
         format!(
             "analytics coverage requires an Event Index path with a parent: {}",
@@ -1610,13 +1616,38 @@ fn run_coverage(args: CoverageArgs) -> Result<(), String> {
     let report = semon_asi::coverage::read(&store_root)
         .map_err(|error| format!("analytics coverage: {error}"))?
         .ok_or_else(|| format!("no analytics store at {}", store_root.display()))?;
+    let scan = semon_sessions::scan_compressed_codex_rollouts(&args.options).map_err(|error| {
+        format!("analytics coverage could not scan local Codex rollouts: {error}")
+    })?;
+    let latest = scan.latest_mtime.map(|mtime| mtime.to_rfc3339());
     if args.json {
-        println!(
-            "{}",
-            serde_json::to_string(&report).map_err(|error| error.to_string())?
-        );
+        let mut json = serde_json::to_value(&report).map_err(|error| error.to_string())?;
+        if scan.count > 0 {
+            json["compressed_codex_rollouts"] = serde_json::json!({
+                "count": scan.count,
+                "latest_mtime_utc": latest,
+            });
+        }
+        if scan.limit_reached {
+            json["compressed_codex_rollout_scan_limit_reached"] = true.into();
+        }
+        println!("{json}");
     } else {
         print_coverage(&report);
+        if scan.count > 0 {
+            println!(
+                "Warning: found {} compressed Codex rollout(s) (.jsonl.zst) that the local index skips.",
+                scan.count
+            );
+            if let Some(latest) = latest {
+                println!("Newest compressed Codex rollout mtime: {latest}");
+            }
+        }
+        if scan.limit_reached {
+            println!(
+                "Local Codex rollout scan reached its entry limit. Additional files may exist."
+            );
+        }
     }
     Ok(())
 }
@@ -2851,8 +2882,8 @@ fn analytics_usage() -> String {
      Usage: semon analytics materialize --antigravity-conversations DIR --t3-db PATH --t3-provider-instance ID [--t3-provider-instance ID ...] [--t3-executed-model-writer SHA] [--antigravity-transcript-account DIR [--antigravity-transcript-conversation ID]] [--cache PATH]\n\
      Publishes one origin-local managed Antigravity metadata snapshot. Pass the complete set of provider instances for the snapshot.\n\
      \n\
-     Usage: semon analytics coverage [--cache PATH] [--json]\n\
-     Reports one PUBLISHED live-row snapshot. Native pending/failed/frozen derivation state is not part of this report.\n\n\
+     Usage: semon analytics coverage [--cache PATH] [--codex-home DIR] [--json]\n\
+     Reports one published live-row snapshot and checks for compressed rollouts in the local Codex home.\n\n\
      Usage: semon analytics export DESTINATION [--cache PATH]\n\
      Copies one verified local analytics snapshot into an empty destination.\n\n\
      Usage: semon analytics reset --confirm NAMESPACE (--verified-export DIR | --without-export) [--new-namespace] [--cache PATH]\n\
@@ -2893,8 +2924,8 @@ fn usage() -> String {
          Explicitly admits native logs and materializes analytics from the selected Event Index warehouses. Nothing starts this writer by default.\n\
          Batch limits default to 64 sessions and 8192 steps; an oversize session stays whole. Limits are positive and at most min(usize::MAX, i64::MAX).\n\
          \n\
-         Usage: semon analytics coverage [--cache PATH] [--json]\n\
-         Read-only coverage from one published live-row analytics snapshot. It does not report native pending/failed/frozen derivation state.\n\
+         Usage: semon analytics coverage [--cache PATH] [--codex-home DIR] [--json]\n\
+         Reports one published live-row snapshot and checks for compressed rollouts in the local Codex home.\n\
          \n\
          Usage: semon analytics export DESTINATION [--cache PATH]\n\
          Copies one verified local analytics snapshot into an empty destination.\n\n\

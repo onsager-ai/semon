@@ -440,6 +440,15 @@ Like the writer, it refuses a symlinked state or store directory and a store wit
 `analytics-namespace`. It holds the live map in memory, as the writer does, so its memory
 grows with the number of live sessions.
 
+Coverage also checks the local Codex home (`CODEX_HOME`, default `~/.codex`,
+or `--codex-home DIR`). If it finds `.jsonl.zst` files under `sessions/` or
+`archived_sessions/`, which the local index skips, text output warns and JSON
+includes `compressed_codex_rollouts` with the count and newest available
+modification time in UTC. The scan checks up to 16,384 entries in each root
+and uses the native input depth limit of 12 path components. JSON includes
+`compressed_codex_rollout_scan_limit_reached` when the entry limit is reached,
+so monitoring can distinguish a partial scan from a complete one.
+
 ```sh
 semon analytics coverage
 semon analytics coverage --json
