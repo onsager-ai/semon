@@ -82,7 +82,7 @@ fn task_and_communication_reports_join_three_body_free_hosts() {
         ordinal: 1,
         provider: "codex".into(),
         provider_instance_id: None,
-        native_session_id: Some("00000000-0000-4000-8000-000000000002".into()),
+        native_session_id: None,
         status: "completed".into(),
         selected_model: None,
         executed_model: None,
