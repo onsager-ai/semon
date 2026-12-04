@@ -8,6 +8,8 @@ use std::{
 };
 
 #[cfg(feature = "asi-query")]
+mod analytics_api;
+#[cfg(feature = "asi-query")]
 mod lane_health;
 mod materialize;
 mod push_service;
@@ -60,6 +62,7 @@ enum Command {
         dry_run: bool,
     },
     Coverage(CoverageArgs),
+    AnalyticsReport(AnalyticsReportArgs),
     Export(ExportArgs),
     DurableAdd {
         table: String,
@@ -201,6 +204,25 @@ struct MaterializeArgs {
     received: Option<materialize::ReceivedArgs>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AnalyticsReport {
+    Spend,
+    Completeness,
+}
+
+struct AnalyticsReportArgs {
+    report: AnalyticsReport,
+    settings: AnalyticsSettings,
+    machines: Option<PathBuf>,
+    json: bool,
+}
+
+#[derive(Default)]
+struct AnalyticsSettings {
+    cache: Option<PathBuf>,
+    lane_map: Option<PathBuf>,
+}
+
 /// Read-only coverage over the currently published local analytics snapshot.
 struct CoverageArgs {
     options: semon_sessions::Options,
@@ -231,6 +253,7 @@ enum ReceiveArgs {
         options: semon_push::serve::ServeOptions,
         public_url: Option<String>,
         include_local: bool,
+        analytics: AnalyticsSettings,
     },
     Machines {
         dir: PathBuf,
@@ -453,6 +476,10 @@ fn parse_analytics_args(mut arguments: impl Iterator<Item = String>) -> Result<C
     match arguments.next().as_deref() {
         Some("materialize") => parse_materialize_args(arguments).map(Command::Materialize),
         Some("coverage") => parse_coverage_args(arguments).map(Command::Coverage),
+        Some("spend") => parse_analytics_report_args(AnalyticsReport::Spend, arguments),
+        Some("completeness") => {
+            parse_analytics_report_args(AnalyticsReport::Completeness, arguments)
+        }
         Some("export") => parse_export_args(arguments).map(Command::Export),
         Some("reset") => parse_reset_args(arguments).map(Command::Reset),
         _ => Err(analytics_usage()),
@@ -623,6 +650,65 @@ fn parse_materialize_args(
             exclude,
         }),
     })
+}
+
+fn parse_analytics_report_args(
+    report: AnalyticsReport,
+    mut arguments: impl Iterator<Item = String>,
+) -> Result<Command, String> {
+    let mut settings = AnalyticsSettings::default();
+    let mut machines = None;
+    let mut json = false;
+    while let Some(argument) = arguments.next() {
+        let mut path = || {
+            arguments
+                .next()
+                .map(PathBuf::from)
+                .ok_or_else(|| format!("{argument} requires a value"))
+        };
+        match argument.as_str() {
+            "--cache" => settings.cache = Some(path()?),
+            "--machines" => machines = Some(path()?),
+            "--lane-map" if report == AnalyticsReport::Spend => settings.lane_map = Some(path()?),
+            "--json" => json = true,
+            "-h" | "--help" => return Err(analytics_usage()),
+            _ => return Err(format!("unknown analytics report argument: {argument}")),
+        }
+    }
+    Ok(Command::AnalyticsReport(AnalyticsReportArgs {
+        report,
+        settings,
+        machines,
+        json,
+    }))
+}
+
+fn run_analytics_report(args: AnalyticsReportArgs) -> Result<(), String> {
+    let AnalyticsReportArgs {
+        report,
+        settings,
+        machines,
+        json,
+    } = args;
+    #[cfg(not(feature = "asi-query"))]
+    {
+        let _ = (report, settings, machines, json);
+        Err("analytics reports require a build with asi-query".into())
+    }
+    #[cfg(feature = "asi-query")]
+    {
+        let backend = analytics_api::Reports::new(settings, machines)?;
+        let result = backend.report(report).map_err(|error| error.to_string())?;
+        if json {
+            println!("{result}");
+        } else {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&result).map_err(|error| error.to_string())?
+            );
+        }
+        Ok(())
+    }
 }
 
 fn parse_coverage_args(
@@ -1237,6 +1323,7 @@ fn parse_receive_args(arguments: impl Iterator<Item = String>) -> Result<Receive
     }
     let mut public_url = None;
     let mut include_local = false;
+    let mut analytics = AnalyticsSettings::default();
     let mut dir = None;
     let mut listen = semon_push::serve::DEFAULT_LISTEN.to_owned();
     let mut max_bytes = semon_push::receiver::DEFAULT_MAX_BYTES;
@@ -1252,6 +1339,8 @@ fn parse_receive_args(arguments: impl Iterator<Item = String>) -> Result<Receive
             "--max-bytes" => max_bytes = parse_size(&value()?)?,
             "--public-url" => public_url = Some(semon_push::read_token::public_origin(&value()?)?),
             "--include-local" => include_local = true,
+            "--cache" => analytics.cache = Some(value()?.into()),
+            "--lane-map" => analytics.lane_map = Some(value()?.into()),
             "-h" | "--help" => return Err(usage()),
             _ => return Err(format!("unknown receive argument: {argument}")),
         }
@@ -1269,6 +1358,7 @@ fn parse_receive_args(arguments: impl Iterator<Item = String>) -> Result<Receive
         options,
         public_url,
         include_local,
+        analytics,
     })
 }
 
@@ -1309,14 +1399,20 @@ fn run_receive(args: ReceiveArgs) -> Result<(), String> {
             options,
             public_url,
             include_local,
+            analytics,
         } => {
+            #[cfg(not(feature = "asi-query"))]
+            let _ = &analytics.lane_map;
             let server = semon_push::serve::Server::bind(&options)?;
             semon_push::read_token::configure(&options.dir, public_url.as_deref())
                 .map_err(|e| e.to_string())?;
-            let local = semon_sessions::Options {
+            let mut local = semon_sessions::Options {
                 index_recovery: semon_sessions::IndexRecovery::Local,
                 ..Default::default()
             };
+            if let Some(cache) = &analytics.cache {
+                local.cache.clone_from(cache);
+            }
             let received = semon_sessions::Options {
                 index_recovery: semon_sessions::IndexRecovery::Received {
                     root: options.dir.clone(),
@@ -1343,6 +1439,11 @@ fn run_receive(args: ReceiveArgs) -> Result<(), String> {
                 public_url,
                 std::sync::Arc::new(semon_push::read_token::Access(options.dir.clone())),
             );
+            #[cfg(feature = "asi-query")]
+            let viewer = viewer.with_analytics(std::sync::Arc::new(analytics_api::Reports::new(
+                analytics,
+                Some(options.dir.clone()),
+            )?));
             let server = server.with_viewer(viewer)?;
             let address = server
                 .local_addr()
@@ -1378,10 +1479,10 @@ fn should_start_pricing_refresh(command: &Command) -> bool {
 }
 
 fn run(command: Command) -> Result<(), String> {
-    // Coverage deliberately bypasses process-wide pricing initialization: it is a
-    // read-only report over an already published ASI snapshot.
+    // Read-only reports use the published ASI snapshot without pricing initialization.
     let command = match command {
         Command::Coverage(args) => return run_coverage(args),
+        Command::AnalyticsReport(args) => return run_analytics_report(args),
         Command::Export(args) => return run_export(args),
         Command::Reset(args) => return run_reset(args),
         Command::BackfillPricing { input, dry_run } => {
@@ -1462,6 +1563,7 @@ fn run(command: Command) -> Result<(), String> {
         }
         Command::Materialize(args) => run_materialize(args),
         Command::Coverage(_)
+        | Command::AnalyticsReport(_)
         | Command::Export(_)
         | Command::Reset(_)
         | Command::BackfillPricing { .. }
@@ -1607,11 +1709,8 @@ fn run_coverage(args: CoverageArgs) -> Result<(), String> {
             index_path.display()
         )
     })?;
-    if store_root.join("received-indexes").exists() {
-        semon_sessions::analytics::qualify_shared(&store_root)
-            .map_err(|error| format!("analytics coverage: {error}"))?;
-    } else {
-        admit_coverage_store(&index_path, &store_root)?;
+    if admit_report_store(&index_path, &store_root)?.is_none() {
+        return Err(format!("no analytics store at {}", store_root.display()));
     }
     let report = semon_asi::coverage::read(&store_root)
         .map_err(|error| format!("analytics coverage: {error}"))?
@@ -1656,6 +1755,19 @@ fn run_coverage(args: CoverageArgs) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+fn admit_report_store(
+    index_path: &Path,
+    store_root: &Path,
+) -> Result<Option<semon_asi::Manifest>, String> {
+    if store_root.join("received-indexes").exists() {
+        semon_sessions::analytics::qualify_shared(store_root)
+            .map_err(|error| format!("analytics coverage: {error}"))
+    } else {
+        admit_coverage_store(index_path, store_root)?;
+        semon_asi::read_manifest(store_root).map_err(|error| format!("analytics coverage: {error}"))
+    }
 }
 
 /// Coverage applies the writer's admission rules without taking its lock: the
@@ -2891,6 +3003,9 @@ fn analytics_usage() -> String {
      \n\
      Usage: semon analytics coverage [--cache PATH] [--codex-home DIR] [--json]\n\
      Reports one published live-row snapshot and checks for compressed rollouts in the local Codex home.\n\n\
+     Usage: semon analytics spend [--json] [--cache PATH] [--machines DIR] [--lane-map PATH]\n\
+     Usage: semon analytics completeness [--json] [--cache PATH] [--machines DIR]\n\
+     Read curated reports from one published snapshot (requires asi-query). SEMON_LANE_MAP supplies the default lane map.\n\
      Usage: semon analytics export DESTINATION [--cache PATH]\n\
      Copies one verified local analytics snapshot into an empty destination.\n\n\
      Usage: semon analytics reset --confirm NAMESPACE (--verified-export DIR | --without-export) [--new-namespace] [--cache PATH]\n\
@@ -2909,7 +3024,7 @@ fn usage() -> String {
         .chain(["proc"])
         .collect::<Vec<_>>()
         .join(",");
-    format!("Usage: semon receive --dir DIR [--listen ADDR] [--public-url https://HOST] [--max-bytes SIZE] [--include-local]\n\
+    format!("Usage: semon receive --dir DIR [--listen ADDR] [--public-url https://HOST] [--max-bytes SIZE] [--include-local] [--cache PATH] [--lane-map PATH]\n\
          Usage: semon pair --dir DIR\n\
          Usage: semon pair URL CODE\n\
          Usage: semon unpair [MACHINE_ID --dir DIR]\n\
@@ -3040,6 +3155,7 @@ mod tests {
             options: semon_push::serve::ServeOptions::new(PathBuf::new()),
             public_url: None,
             include_local: false,
+            analytics: AnalyticsSettings::default(),
         });
         let machines = Command::Receive(ReceiveArgs::Machines {
             dir: PathBuf::new(),
@@ -3379,11 +3495,16 @@ mod tests {
             "https://viewer.example",
             "--max-bytes",
             "5G",
+            "--cache",
+            "/state/index.json",
+            "--lane-map",
+            "/state/lanes.json",
         ];
         let ReceiveArgs::Serve {
             options,
             public_url,
             include_local,
+            analytics,
         } = parse_receive_args(args.map(str::to_owned).into_iter()).unwrap()
         else {
             panic!("expected receiver service options");
@@ -3393,6 +3514,14 @@ mod tests {
         assert_eq!(options.listen.to_string(), "127.0.0.1:8736");
         assert_eq!(public_url.as_deref(), Some("https://viewer.example"));
         assert_eq!(options.max_bytes, 5u64 << 30);
+        assert_eq!(
+            analytics.cache.as_deref(),
+            Some(Path::new("/state/index.json"))
+        );
+        assert_eq!(
+            analytics.lane_map.as_deref(),
+            Some(Path::new("/state/lanes.json"))
+        );
     }
 
     #[test]

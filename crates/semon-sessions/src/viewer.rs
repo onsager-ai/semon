@@ -238,6 +238,7 @@ pub struct Viewer {
     token: String,
     port: u16,
     asi: Option<Arc<dyn ViewerAsi>>,
+    analytics: Option<Arc<dyn ViewerAnalytics>>,
     receive: Option<Arc<dyn ViewerAccess>>,
     public_origin: Option<String>,
     // Latest storage refusal per authenticated machine; never written to the full volume.
@@ -274,10 +275,16 @@ impl Viewer {
             token: String::new(),
             port,
             asi: None,
+            analytics: None,
             receive: Some(access),
             public_origin,
             storage_refusals: Mutex::default(),
         }
+    }
+
+    pub fn with_analytics(mut self, analytics: Arc<dyn ViewerAnalytics>) -> Self {
+        self.analytics = Some(analytics);
+        self
     }
 
     fn receive_auth(&self, request: &Request, query: &str) -> Option<Option<String>> {
@@ -318,7 +325,7 @@ impl Viewer {
         }
         let credentials: Vec<_> = query
             .split('&')
-            .filter(|part| decoded(part.split('=').next().unwrap_or("")).as_deref() == Some("t"))
+            .filter(|part| credential_parameter(part))
             .collect();
         if !credentials.is_empty() {
             if request.method() != &Method::Get || credentials.len() != 1 {
@@ -388,6 +395,12 @@ impl Viewer {
 /// HTTP arguments cannot select its store, index, executable or access mode.
 pub trait ViewerAsi: Send + Sync {
     fn call(&self, tool: &str, arguments: &Value) -> Result<Value, Value>;
+}
+
+/// Curated analytics reports supplied by the receiver host.
+pub trait ViewerAnalytics: Send + Sync {
+    fn spend(&self) -> Result<Value, Value>;
+    fn completeness(&self) -> Result<Value, Value>;
 }
 
 /// Headers the viewer sends on every response, whatever its status. A server
@@ -552,6 +565,7 @@ fn serve_server(
         token,
         port,
         asi,
+        analytics: None,
         receive: None,
         public_origin: None,
         storage_refusals: Mutex::default(),
@@ -670,6 +684,11 @@ pub(crate) fn decoded(value: &str) -> Option<String> {
         }
     }
     String::from_utf8(result).ok()
+}
+
+fn credential_parameter(part: &str) -> bool {
+    let name = part.split_once('=').map_or(part, |(name, _)| name);
+    decoded(name).as_deref() == Some("t")
 }
 
 pub(crate) fn query_value<'a>(query: &'a str, key: &str) -> Option<&'a str> {
@@ -903,11 +922,52 @@ impl Viewer {
         respond(request, reply, None);
     }
 
+    fn handle_analytics(&self, request: Request, path: &str, query: &str) {
+        let reply = if request.method() != &Method::Get {
+            json_reply(
+                405,
+                asi_error("not_allowed", "Method not allowed", "method"),
+            )
+        } else if !query.is_empty() {
+            json_reply(
+                400,
+                asi_error(
+                    "invalid_argument",
+                    "URL arguments are not accepted",
+                    "request",
+                ),
+            )
+        } else {
+            asi_reply(match &self.analytics {
+                Some(analytics) if path == "/api/analytics/spend" => analytics.spend(),
+                Some(analytics) => analytics.completeness(),
+                None => Err(asi_error(
+                    "capability_unavailable",
+                    "Analytics worker unavailable",
+                    "asi-query",
+                )),
+            })
+        };
+        respond(request, reply, None);
+    }
+
     fn handle(&self, mut request: Request) {
         let url = request.url().to_owned();
         let (path, query) = url.split_once('?').unwrap_or((&url, ""));
         let native_redirect = path.starts_with("/session/by-native/");
         if self.receive.is_some() {
+            let analytics = path.starts_with("/api/analytics/");
+            if analytics
+                && (query.split('&').any(credential_parameter)
+                    || request_header(&request, "Authorization").is_none())
+            {
+                respond(
+                    request,
+                    json_reply(403, asi_error("not_allowed", "Forbidden", "authorization")),
+                    None,
+                );
+                return;
+            }
             match self.receive_auth(&request, query) {
                 None => {
                     respond(
@@ -945,6 +1005,10 @@ impl Viewer {
                     return;
                 }
                 Some(None) => {}
+            }
+            if matches!(path, "/api/analytics/spend" | "/api/analytics/completeness") {
+                self.handle_analytics(request, path, query);
+                return;
             }
         }
         if let Some(access) = &self.receive {
@@ -1033,10 +1097,7 @@ impl Viewer {
         // Credentials are transport-only; reject duplicate or invalid URL tokens.
         let credentials: Vec<_> = query
             .split('&')
-            .filter(|part| {
-                let name = part.split_once('=').map_or(*part, |(name, _)| name);
-                decoded(name).as_deref() == Some("t")
-            })
+            .filter(|part| credential_parameter(part))
             .collect();
         if self.receive.is_none()
             && !credentials.is_empty()
@@ -2142,6 +2203,7 @@ mod tests {
             receive: Some(Arc::new(TestAccess)),
             public_origin: None,
             asi: None,
+            analytics: None,
             storage_refusals: Mutex::default(),
         };
         let response = receiver_http(&server, &viewer, request);
@@ -2177,6 +2239,7 @@ mod tests {
             token: "0123456789abcdef0123456789abcdef".into(),
             port,
             asi: None,
+            analytics: None,
             receive: None,
             public_origin: None,
             storage_refusals: Mutex::default(),
@@ -2321,6 +2384,7 @@ mod tests {
             receive: Some(Arc::new(TestAccess)),
             public_origin: None,
             asi: None,
+            analytics: None,
             storage_refusals: Mutex::default(),
         };
         let admit = || {
@@ -2452,6 +2516,7 @@ mod tests {
             receive: Some(Arc::new(TestAccess)),
             public_origin: None,
             asi: None,
+            analytics: None,
             storage_refusals: Mutex::default(),
         };
         let sources = [(&alpha, "a"), (&bravo, "b")].map(|(fixture, key)| crate::OverviewSource {
@@ -2609,6 +2674,7 @@ mod tests {
             receive: Some(Arc::new(TestAccess)),
             public_origin: None,
             asi: None,
+            analytics: None,
             storage_refusals: Mutex::default(),
         };
         let (warmed, warm_ready) = mpsc::channel();

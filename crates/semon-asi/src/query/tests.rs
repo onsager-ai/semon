@@ -531,3 +531,141 @@ fn parent_kills_stuck_worker_and_survives_worker_death() {
         assert!(before.elapsed() < Duration::from_secs(10));
     }
 }
+
+#[test]
+fn curated_analytics_prices_and_compares_published_usage_grains() {
+    let (_dir, _store, _scratch, db, manifest) = fixture();
+    db.execute_batch(
+        "CREATE OR REPLACE VIEW dim_machine AS SELECT 'origin-f' AS machine_key, 'Owner Label' AS display_name;
+         CREATE OR REPLACE VIEW dim_session AS
+         SELECT *, 'origin-f' AS machine_key
+         FROM (VALUES
+            ('cx','codex','native-cx','github.com/acme/app'),
+            ('aux','codex','native-aux','github.com/acme/aux'),
+            ('cl','claude','native-cl','github.com/acme/tools'),
+            ('ag','antigravity','native-ag','github.com/acme/ag')
+         ) v(session_uid, harness_key, native_session_id, repo_key);
+         CREATE OR REPLACE VIEW dim_t3_thread AS
+         SELECT 'Build.Example' AS machine_key, 'thread' AS thread_id, 'thread' AS root_thread_id,
+                'github.com/acme/app' AS repo_key, '/work/~main' AS workspace_root,
+                TIMESTAMPTZ '2026-12-02 00:09:00+00' AS updated_at;
+         CREATE OR REPLACE VIEW fact_t3_run AS
+         SELECT 'Build.Example' AS machine_key, 'thread' AS thread_id,
+                TIMESTAMPTZ '2026-12-02 00:09:00+00' AS requested_at, *
+         FROM (VALUES ('codex','native-cx','run'), ('claude',NULL,'run-cl'), ('kiro',NULL,'run-k'))
+         v(provider,native_session_id,run_id);
+         CREATE OR REPLACE VIEW fact_step AS
+         SELECT step_uid, session_uid, model_key, CAST(ts AS TIMESTAMPTZ) AS ts,
+                cache_unknown, input_tokens, CAST(usd_est AS DOUBLE) AS usd_est, repo_key,
+                usage_owner, 'v1' AS price_version, input_tokens AS prompt_size_tokens,
+                NULL::VARCHAR AS speed, NULL::VARCHAR AS service_tier,
+                0 AS output_tokens, 0 AS cache_read_tokens, 0 AS cache_write_5m_tokens,
+                0 AS cache_write_1h_tokens, 0 AS web_search_requests
+         FROM (VALUES
+            ('direct','cx','gpt-example','2026-12-02T00:09:00Z',false,100,2,'github.com/acme/app','exclusive'),
+            ('gateway','cx','onsager/codex/gpt-example','2026-12-02T00:10:00Z',false,100,3,'github.com/acme/app','exclusive'),
+            ('auto','aux','group/auto-claude-example','2026-12-02T01:00:00Z',false,1000000,NULL,'github.com/acme/aux','exclusive'),
+            ('midpoint','cl','onsager/auto/claude-example','2026-12-02T02:00:00Z',true,1000000,NULL,'github.com/acme/tools','exclusive'),
+            ('copied','cl','claude-example','2026-12-02T02:00:00Z',false,1000000,99,'github.com/acme/tools','copied'),
+            ('before','cx','gpt-example','2026-12-01T11:00:00Z',false,100,7,'github.com/acme/app','exclusive'),
+            ('after','cx','gpt-example','2026-12-01T13:00:00Z',false,100,9,'github.com/acme/app','exclusive')
+         ) v(step_uid,session_uid,model_key,ts,cache_unknown,input_tokens,usd_est,repo_key,usage_owner);
+         CREATE OR REPLACE VIEW fact_turn AS
+         SELECT turn_uid, 'ag' AS session_uid, 'thread' AS thread_id, run_id,
+                TIMESTAMPTZ '2026-12-02 03:00:00+00' AS started_at,
+                'gemini-example' AS executed_model, NULL::VARCHAR AS selected_model, usd_est,
+                1000000 AS input_tokens, 0 AS output_tokens, 0 AS cached_input_tokens,
+                0 AS cache_creation_tokens
+         FROM (VALUES ('observed','r1',5.0), ('fallback','r2',NULL), ('unlinked',NULL,99.0))
+              v(turn_uid,run_id,usd_est);
+         CREATE OR REPLACE VIEW dim_price AS
+         SELECT model, rate_kind, usd_per_unit,
+                'v1' AS price_version, 'source' AS provider, 'mtok' AS unit,
+                NULL::BIGINT AS threshold_tokens, NULL::VARCHAR AS speed,
+                NULL::VARCHAR AS service_tier, CAST(valid_to AS TIMESTAMPTZ) AS valid_to,
+                TIMESTAMPTZ '2026-11-01 00:00:00+00' AS valid_from,
+                TIMESTAMPTZ '2026-11-01 00:00:00+00' AS learned_at
+         FROM (VALUES ('claude-example','input',4.0,NULL),
+                      ('claude-example','cache_read',2.0,NULL),
+                      ('claude-example','input',99.0,'2026-12-01T00:00:00Z'),
+                      ('gemini-example','input',6.0,NULL))
+              v(model,rate_kind,usd_per_unit,valid_to);",
+    )
+    .unwrap();
+
+    let run = |now_ms: i64, spend: u8| {
+        let mut request = Request::new(concat!(
+            include_str!("../../../semon-cli/src/analytics_spend.sql"),
+            include_str!("../../../semon-cli/src/analytics_completeness.sql")
+        ));
+        request.params = vec![
+            json!(now_ms),
+            json!(r#"{"origin-f":"build.example"}"#),
+            json!(
+                r#"{"projects":{"build.example:/work/~main":"project lane"},"repos":{"github.com/acme/app":"repo override","github.com/acme/tools":"repo lane","aux":"slug lane"}}"#
+            ),
+            json!(spend),
+            json!("2026-12-02T11:00:00Z"),
+        ];
+        engine::execute_snapshot(&db, &manifest, &request, Instant::now())
+            .unwrap()
+            .rows
+            .into_iter()
+            .map(|row| {
+                let value: Value = serde_json::from_str(row[1].as_str().unwrap()).unwrap();
+                (row[0].as_str().unwrap().to_owned(), value)
+            })
+            .collect::<Vec<_>>()
+    };
+
+    let rows = run(1_796_212_800_000, 1);
+    let find = |section: &str, field: &str, label: &str| {
+        rows.iter()
+            .find(|(key, v)| key == section && v[field] == label)
+            .map(|(_, value)| value)
+            .unwrap()
+    };
+    let today = find("cost", "label", "today");
+    assert_eq!(today["exact_usd"], 2.0);
+    assert_eq!(today["metered_exact_plus_proxy_usd"], 12.0);
+    assert_eq!(today["antigravity_list_usd"], 11.0);
+    assert_eq!(today["exact_plus_proxy_usd"], 23.0);
+    assert_eq!(today["priced_steps"], 4);
+    assert_eq!(
+        find("cost", "label", "same_time_yesterday")["exact_usd"],
+        7.0
+    );
+    for (lane, usd) in [
+        ("project lane", 5.0),
+        ("repo lane", 3.0),
+        ("slug lane", 4.0),
+        ("unattributed", 11.0),
+    ] {
+        assert_eq!(find("cost", "label", lane)["exact_plus_proxy_usd"], usd);
+    }
+    let claude = find("host_provider", "provider", "claude");
+    assert_eq!(claude["host"], "build.example");
+    assert_eq!(claude["silent_over_24h_with_t3_runs"], true);
+    let kiro = find("host_provider", "provider", "kiro");
+    assert_eq!(kiro["semon_steps_24h"], 1);
+    assert_eq!(kiro["silent_over_24h_with_t3_runs"], false);
+    let quota = &rows.iter().find(|(key, _)| key == "quota").unwrap().1;
+    assert_eq!(quota["stale"], false);
+    assert_eq!(quota["burn_proxy_5h_tokens"], 2_000_000);
+
+    let earlier = run(1_796_170_199_000, 1);
+    let freshness = &earlier
+        .iter()
+        .find(|(key, _)| key == "freshness")
+        .unwrap()
+        .1;
+    assert!(freshness["elapsed_day_fraction"].is_null());
+    let completeness = run(1_796_212_800_001, 0);
+    let price = &completeness
+        .iter()
+        .find(|(key, value)| key == "cost" && value["label"] == "24h")
+        .unwrap()
+        .1;
+    assert_eq!(price["priced_steps"], 5);
+    assert_eq!(price["unpriced_tokens"], 0);
+}

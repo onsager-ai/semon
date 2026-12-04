@@ -1,0 +1,248 @@
+#![cfg(feature = "asi-query")]
+
+use std::{
+    io::{BufRead, BufReader, Read, Write},
+    net::TcpStream,
+    path::Path,
+    process::{Child, Output, Stdio},
+    sync::mpsc,
+    thread,
+    time::Duration,
+};
+
+use serde_json::Value;
+
+#[path = "../../../tests/support/native_home_cli.rs"]
+mod fixture;
+
+const SEMON: &str = env!("CARGO_BIN_EXE_semon");
+const PUBLIC_HOST: &str = "semon.onsager.ai";
+
+struct Receiver {
+    child: Child,
+    address: String,
+}
+
+impl Receiver {
+    fn start(home: &fixture::Fixture, dir: &Path, cache: &Path) -> Self {
+        let mut child = home
+            .command(SEMON)
+            .args(["receive", "--listen", "127.0.0.1:0", "--dir"])
+            .arg(dir)
+            .arg("--cache")
+            .arg(cache)
+            .args(["--public-url", "https://semon.onsager.ai"])
+            .env("SEMON_PRICING_REFRESH", "off")
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stderr = child.stderr.take().unwrap();
+        let mut receiver = Self {
+            child,
+            address: String::new(),
+        };
+        let (send, lines) = mpsc::channel();
+        thread::spawn(move || {
+            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                eprintln!("{line}");
+                let _ = send.send(line);
+            }
+        });
+        loop {
+            let line = lines.recv_timeout(Duration::from_secs(30)).unwrap();
+            if let Some(address) = line.strip_prefix("semon receive: listening on http://") {
+                receiver.address = address.split_once(',').unwrap().0.to_owned();
+                return receiver;
+            }
+        }
+    }
+
+    fn request(&self, method: &str, path: &str, host: &str, token: Option<&str>) -> HttpReply {
+        let mut connection = TcpStream::connect(&self.address).unwrap();
+        connection
+            .set_read_timeout(Some(Duration::from_secs(20)))
+            .unwrap();
+        let body = if method == "POST" { "{}" } else { "" };
+        write!(
+            connection,
+            "{method} {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n",
+            body.len(),
+        )
+        .unwrap();
+        if let Some(token) = token {
+            write!(connection, "Authorization: Bearer {token}\r\n").unwrap();
+        }
+        write!(connection, "\r\n{body}").unwrap();
+        let mut response = Vec::new();
+        connection.read_to_end(&mut response).unwrap();
+        let separator = response.windows(4).position(|b| b == b"\r\n\r\n").unwrap();
+        let headers = String::from_utf8(response[..separator].to_vec()).unwrap();
+        let status = headers.split_whitespace().nth(1).unwrap().parse().unwrap();
+        let body = &response[separator + 4..];
+        let body = if headers
+            .lines()
+            .any(|line| line.eq_ignore_ascii_case("transfer-encoding: chunked"))
+        {
+            serde_json::from_reader(chunked_transfer::Decoder::new(body)).unwrap()
+        } else {
+            serde_json::from_slice(body).unwrap()
+        };
+        HttpReply {
+            status,
+            headers,
+            body,
+        }
+    }
+}
+
+impl Drop for Receiver {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+struct HttpReply {
+    status: u16,
+    headers: String,
+    body: Value,
+}
+
+fn successful(output: Output) -> Vec<u8> {
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    output.stdout
+}
+
+fn stable_report(mut value: Value) -> Value {
+    value.as_object_mut().unwrap().remove("generated_at_utc");
+    for field in ["completeness", "freshness"] {
+        if let Some(object) = value.get_mut(field).and_then(Value::as_object_mut) {
+            object.remove("generated_at_utc");
+        }
+    }
+    value
+}
+
+#[test]
+fn receiver_admits_only_read_bearers_and_picks_up_a_published_snapshot() {
+    let home = fixture::Fixture::new();
+    let cache = home.root.join("analytics-state/index.json");
+    let dir = home.root.join("receiver");
+    let receiver = Receiver::start(&home, &dir, &cache);
+    let token_command = |arguments: &[&str]| {
+        successful(
+            home.command(SEMON)
+                .args(["token", "--dir"])
+                .arg(&dir)
+                .args(arguments)
+                .output()
+                .unwrap(),
+        )
+    };
+    let tokens = String::from_utf8(token_command(&[])).unwrap();
+    let read_token = tokens
+        .lines()
+        .find_map(|line| line.split_once("?t=").map(|(_, token)| token))
+        .unwrap();
+    let snapshot_token = String::from_utf8(token_command(&["--snapshot"])).unwrap();
+    let credential = Some(read_token);
+    let local = &receiver.address;
+
+    for report in ["spend", "completeness"] {
+        let path = format!("/api/analytics/{report}");
+        for token in [None, Some(snapshot_token.trim())] {
+            assert_eq!(receiver.request("GET", &path, local, token).status, 403);
+        }
+        let missing = receiver.request("GET", &path, local, credential);
+        assert_eq!(missing.status, 503);
+        assert_eq!(missing.body["error"]["code"], "capability_unavailable");
+        for key in ["t", "%74"] {
+            let url = format!("{path}?{key}={read_token}");
+            let refused = receiver.request("GET", &url, local, credential);
+            assert_eq!(refused.status, 403);
+            assert!(!refused.headers.to_ascii_lowercase().contains("set-cookie"));
+            assert_eq!(receiver.request("GET", &url, local, None).status, 403);
+        }
+        assert_eq!(
+            receiver
+                .request("GET", &format!("{path}?extra=1"), local, credential)
+                .status,
+            400
+        );
+        assert_eq!(
+            receiver.request("POST", &path, local, credential).status,
+            405
+        );
+    }
+
+    successful(
+        home.command(SEMON)
+            .args(["analytics", "materialize", "--all", "--proc-root"])
+            .arg(home.root.join("empty-proc"))
+            .arg("--cache")
+            .arg(&cache)
+            .arg("--machines")
+            .arg(&dir)
+            .output()
+            .unwrap(),
+    );
+
+    for report in ["spend", "completeness"] {
+        let path = format!("/api/analytics/{report}");
+        let cli: Value = serde_json::from_slice(&successful(
+            home.command(SEMON)
+                .args(["analytics", report, "--json", "--cache"])
+                .arg(&cache)
+                .arg("--machines")
+                .arg(&dir)
+                .output()
+                .unwrap(),
+        ))
+        .unwrap();
+        assert_eq!(cli["schema"], format!("semon-analytics-{report}/v1"));
+        for host in [local.as_str(), PUBLIC_HOST] {
+            let reply = receiver.request("GET", &path, host, credential);
+            assert_eq!(reply.status, 200, "{}", reply.body);
+            assert!(
+                reply
+                    .headers
+                    .lines()
+                    .any(|line| line.eq_ignore_ascii_case("cache-control: no-store"))
+            );
+            assert_eq!(stable_report(reply.body), stable_report(cli.clone()));
+        }
+    }
+
+    for (method, path) in [
+        ("GET", "/api/asi/schema"),
+        ("POST", "/api/asi/sql"),
+        ("POST", "/api/asi/search"),
+        ("POST", "/api/asi/view"),
+    ] {
+        let reply = receiver.request(method, path, local, credential);
+        assert_eq!(reply.status, 503);
+        assert_eq!(reply.body["error"]["code"], "capability_unavailable");
+    }
+
+    let tokens = String::from_utf8(token_command(&["--list"])).unwrap();
+    let id = tokens
+        .lines()
+        .find(|line| line.ends_with("\tread"))
+        .unwrap()
+        .split('\t')
+        .next()
+        .unwrap();
+    token_command(&["--revoke", id]);
+    for report in ["spend", "completeness"] {
+        let path = format!("/api/analytics/{report}");
+        assert_eq!(
+            receiver.request("GET", &path, local, credential).status,
+            403
+        );
+    }
+}
