@@ -9,6 +9,7 @@ use std::{
 };
 
 use semon_asi::store::{MachineIdentity, OriginIdentity, WriterLock};
+use semon_sessions::analytics_writer::{RETIREMENT_CADENCE, RetirementSchedule};
 use semon_sessions::{AnalyticsWriterConfig, Options, ReceivedAnalyticsSource, ReceivedMachines};
 
 use crate::{MaterializeArgs, drain_warehouse, interrupt};
@@ -69,6 +70,7 @@ pub(crate) fn run_received(args: MaterializeArgs, received: ReceivedArgs) -> Res
     let result = (|| {
         let mut warned = BTreeSet::new();
         let mut last_skipped = None;
+        let mut next_retirement = Instant::now() + RETIREMENT_CADENCE;
         loop {
             let started = Instant::now();
             let sources = machines
@@ -85,6 +87,14 @@ pub(crate) fn run_received(args: MaterializeArgs, received: ReceivedArgs) -> Res
                 &mut skipped,
                 &mut warned,
             )?;
+            // The store is shared by all targets, whose writers are recreated
+            // each pass. Keep the watch deadline across passes and origins.
+            if args.watch && !stop.is_stopped() && Instant::now() >= next_retirement {
+                if let Err(error) = retire_received_store(&root) {
+                    eprintln!("analytics retirement: {error}");
+                }
+                next_retirement = Instant::now() + RETIREMENT_CADENCE;
+            }
             {
                 let lock = WriterLock::acquire(&root).map_err(|error| error.to_string())?;
                 let write_metadata = |lock: &WriterLock| {
@@ -162,6 +172,15 @@ pub(crate) fn run_received(args: MaterializeArgs, received: ReceivedArgs) -> Res
         interrupt::raise_received();
     }
     result
+}
+
+fn retire_received_store(root: &Path) -> semon_asi::Result<()> {
+    let lock = WriterLock::acquire(root)?;
+    if semon_asi::read_manifest(root)?.is_some() {
+        let mut store = semon_asi::Store::open_with_lock(lock, semon_asi::SystemClock)?;
+        store.retire()?;
+    }
+    Ok(())
 }
 
 fn outside_receiver(path: &Path, receiver: &Path) -> Result<(), String> {
@@ -480,8 +499,11 @@ fn drain_targets<'a>(
         config.max_wall_time = args
             .max_wall_time
             .map(|limit| limit.saturating_sub(started.elapsed()));
-        if !args.watch {
+        if args.watch {
+            config.retirement = RetirementSchedule::ReceiverWatch;
+        } else {
             config.interval = Duration::ZERO;
+            config.retirement = RetirementSchedule::BeforeCompaction;
         }
         let writer = initialized
             .owner

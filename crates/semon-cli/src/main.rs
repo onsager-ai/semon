@@ -1737,6 +1737,7 @@ fn run_materialize(mut args: MaterializeArgs) -> Result<(), String> {
     // the default spacing so each continuation yields to native discovery.
     if !args.watch {
         config.interval = std::time::Duration::ZERO;
+        config.retirement = semon_sessions::analytics_writer::RetirementSchedule::BeforeCompaction;
     }
     let started = Instant::now();
     let writer = owner.start_warehouse(config, options.clone())?;
