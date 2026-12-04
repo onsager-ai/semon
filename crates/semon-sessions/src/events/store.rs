@@ -274,7 +274,7 @@ pub(crate) const SCHEMA_VERSION: i64 = 66;
 
 /// How long a write waits for another process's transaction. Tests wait
 /// less, so the busy paths they drive stay quick.
-const BUSY_TIMEOUT: Duration = if cfg!(test) {
+pub(crate) const BUSY_TIMEOUT: Duration = if cfg!(test) {
     Duration::from_secs(1)
 } else {
     Duration::from_secs(5)
@@ -803,24 +803,33 @@ pub(super) fn open_scoped(path: &Path) -> Result<(Box<dyn IndexStore>, Loaded), 
 }
 
 /// Create only the current cold native index; no source discovery or recovery.
-pub(crate) fn initialize_analytics_index(path: &Path) -> Result<String, String> {
+pub(crate) fn initialize_analytics_index(
+    path: &Path,
+    expected_namespace: &str,
+) -> Result<String, String> {
     drop(open_scoped(path)?);
-    analytics_index_incarnation(path).map_err(|error| error.to_string())
+    analytics_index_incarnation(path, expected_namespace).map_err(|error| error.to_string())
 }
 
-pub(crate) fn analytics_index_incarnation(path: &Path) -> Result<String, crate::analytics::Error> {
+pub(crate) fn analytics_index_incarnation(
+    path: &Path,
+    expected_namespace: &str,
+) -> Result<String, crate::analytics::Error> {
     use crate::analytics::{Error, ErrorKind, Stage};
     let db = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )
     .map_err(|_| Error::new(ErrorKind::InconsistentState, Stage::Index))?;
-    qualified_analytics_incarnation(&db)
+    db.busy_timeout(BUSY_TIMEOUT)
+        .map_err(|_| Error::new(ErrorKind::InconsistentState, Stage::Index))?;
+    qualified_analytics_incarnation(&db, expected_namespace)
 }
 
 /// Qualify an already-open snapshot without reopening or initializing the store.
 pub(crate) fn qualified_analytics_incarnation(
     db: &Connection,
+    expected_namespace: &str,
 ) -> Result<String, crate::analytics::Error> {
     use crate::analytics::{Error, ErrorKind, Stage};
     match qualify_producer(db) {
@@ -835,7 +844,7 @@ pub(crate) fn qualified_analytics_incarnation(
     if !crate::storage::sqlite::index_stamp_current(stamp.as_deref()) {
         return Err(Error::new(ErrorKind::UnsupportedState, Stage::Index));
     }
-    if bound.is_some_and(|bound| bound != "local") {
+    if bound.is_some_and(|bound| bound != expected_namespace) {
         return Err(Error::new(ErrorKind::BindingMismatch, Stage::Index));
     }
     let incarnation: String = db
@@ -10669,7 +10678,7 @@ mod tests {
         // Received machines sit under it: nothing above them.
         assert_eq!(
             tightened(
-                &state.join("received/abc/machine/sessions-index.sqlite3"),
+                &state.join("analytics-store/received-indexes/machine-aaaaaaaaaaaaaaaa/sessions-index.sqlite3"),
                 state
             ),
             None

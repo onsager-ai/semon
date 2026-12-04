@@ -91,7 +91,9 @@ pub fn analytics_index_path(cache: &Path) -> PathBuf {
     events::EventCache::path(cache)
 }
 pub use causal_trace::session_causal_trace;
-pub use origin_projection::{SqliteAnalyticsInput, WarehouseAnalyticsInput, admit_warehouse};
+pub use origin_projection::{
+    SqliteAnalyticsInput, WarehouseAnalyticsInput, admit_warehouse, admit_warehouse_for,
+};
 pub use overview::{
     OverviewSource, overview_source_key, session_home_details_with_mode, session_overview_reply,
 };
@@ -456,6 +458,13 @@ pub(crate) fn warn_record_too_large(path: &Path) {
 /// file (the same device and inode, from the opened file's own metadata):
 /// otherwise `InvalidInput`. A larger file is `FileTooLarge`.
 pub(crate) fn read_regular_at_most(path: &Path, max: u64) -> io::Result<Vec<u8>> {
+    read_regular_at_most_with_metadata(path, max).map(|(bytes, _)| bytes)
+}
+
+pub(crate) fn read_regular_at_most_with_metadata(
+    path: &Path,
+    max: u64,
+) -> io::Result<(Vec<u8>, fs::Metadata)> {
     use std::io::Read;
     let linked = fs::symlink_metadata(path)?;
     if !linked.is_file() {
@@ -480,7 +489,7 @@ pub(crate) fn read_regular_at_most(path: &Path, max: u64) -> io::Result<Vec<u8>>
     if bytes.len() as u64 > max {
         return Err(io::ErrorKind::FileTooLarge.into());
     }
-    Ok(bytes)
+    Ok((bytes, opened))
 }
 
 fn file_list(root: &Path, output: &mut Vec<PathBuf>, suffix: &str) -> io::Result<()> {

@@ -78,7 +78,7 @@ pub(crate) fn run_received(args: MaterializeArgs, received: ReceivedArgs) -> Res
         loop {
             let started = Instant::now();
             let sources = machines
-                .analytics_sources(&root.join("received-indexes"))
+                .analytics_sources()
                 .map_err(|error| format!("--machines {}: {error}", machines.dir().display()))?;
             let (targets, mut skipped) =
                 targets_for_pass(&sources, &received, &options, &root, &mut warned)?;
@@ -519,6 +519,7 @@ fn drain_targets<'a>(
             target.identity.analytics_namespace = Some(namespace.clone());
         }
         let mut config = AnalyticsWriterConfig::new(namespace, index, root);
+        config.storage_namespace = machine.to_owned();
         config.machine_display_name = target.display_name.clone();
         config.origin_identity = Some(target.identity.clone());
         config.input_budget = args.input_budget;
@@ -537,7 +538,7 @@ fn drain_targets<'a>(
         let writer = initialized
             .owner
             .start_warehouse(config, target.options.clone())?;
-        let result = drain_warehouse(&writer, target.options, stop);
+        let result = drain_warehouse(&writer, target.options, machine, stop);
         batches += writer.committed_batches();
         writer.stop_and_join();
         if result

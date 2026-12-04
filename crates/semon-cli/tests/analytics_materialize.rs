@@ -144,6 +144,124 @@ fn received_status(store: &Path) -> serde_json::Value {
     serde_json::from_slice(&status).unwrap()
 }
 
+#[test]
+fn viewer_and_materializer_adopt_the_same_received_index_in_both_orders() {
+    const SESSION: &str = "00000000-0000-4000-8000-000000000002";
+    const ROLLOUT: &str = "sessions/2026/10/03/rollout-2026-10-03T07-49-53-00000000-0000-4000-8000-000000000002.jsonl";
+
+    for viewer_first in [true, false] {
+        let home = receiver_fixture();
+        let incoming = facts_path(&home, HOST_MACHINE);
+        let mut facts: semon_sessions::Facts =
+            serde_json::from_slice(&fs::read(&incoming).unwrap()).unwrap();
+        facts.hostname = " remote-host ".into();
+        facts.home = Some("/fixture/remote".into());
+        facts.proc_starts.insert(42, 100);
+        facts.codex_locks.insert(SESSION.into(), 42);
+        facts.process_ancestors.insert(42, vec![1]);
+        facts.codex_rollouts = Some([ROLLOUT.to_owned()].into());
+        facts
+            .repos
+            .insert("/fixture/remote/work".into(), Some("work".into()));
+        facts.analytics_namespace = Some(format!("origin-{}", "b".repeat(64)));
+        semon_sessions::write_facts(&incoming, &facts).unwrap();
+        facts.hostname = "remote-host".into();
+
+        let options = semon_sessions::Options {
+            cache: home.root.join("state/index.json"),
+            all: true,
+            ..Default::default()
+        };
+        let state = home
+            .root
+            .join("state/analytics-store/received-indexes")
+            .join(HOST_MACHINE);
+        let index_path = state.join("sessions-index.sqlite3");
+        let observe_index = || {
+            let copy: semon_sessions::Facts =
+                serde_json::from_slice(&fs::read(state.join("facts.json")).unwrap()).unwrap();
+            assert_eq!(copy, facts);
+            assert!(!home.root.join("state/received").exists());
+
+            let db = rusqlite::Connection::open_with_flags(
+                &index_path,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )
+            .unwrap();
+            let meta = |key: &str| {
+                db.query_row("SELECT value FROM meta WHERE key=?1", [key], |row| {
+                    row.get::<_, String>(0)
+                })
+                .unwrap()
+            };
+            assert_eq!(meta("storage_namespace"), HOST_MACHINE);
+            let origins: Vec<String> = db
+                .prepare("SELECT DISTINCT origin FROM warehouse_source")
+                .unwrap()
+                .query_map([], |row| row.get(0))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            assert_eq!(origins, [HOST_MACHINE]);
+            meta("incarnation")
+        };
+        let open_viewer = || {
+            let received =
+                semon_sessions::ReceivedMachines::new(home.root.join("received"), &options);
+            let core = semon_sessions::ViewerCore::with_received(vec![], received);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            let query = format!("machine={HOST_MACHINE}");
+            loop {
+                let reply = core.respond("GET", "/api/sessions", &query, None);
+                assert!(
+                    matches!(reply.status, 200 | 503),
+                    "{}",
+                    String::from_utf8_lossy(&reply.body),
+                );
+                if reply.status == 200
+                    && serde_json::from_slice::<serde_json::Value>(&reply.body).unwrap()["items"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|item| item["key"] == SESSION)
+                {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "{}",
+                    String::from_utf8_lossy(&reply.body)
+                );
+                std::thread::park_timeout(std::time::Duration::from_millis(10));
+            }
+            core.close();
+            observe_index()
+        };
+        let materialize = || {
+            assert_success(materialize_with(
+                &home,
+                &["--machines", "received", "--no-local"],
+            ));
+            observe_index()
+        };
+
+        let incarnation = if viewer_first {
+            open_viewer()
+        } else {
+            materialize()
+        };
+        let adopted = if viewer_first {
+            materialize()
+        } else {
+            open_viewer()
+        };
+        assert_eq!(adopted, incarnation);
+        if viewer_first {
+            assert_eq!(open_viewer(), incarnation);
+        }
+    }
+}
+
 #[cfg(unix)]
 struct ReadOnlyReceiver(Vec<(PathBuf, fs::Permissions)>);
 

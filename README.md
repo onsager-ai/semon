@@ -83,6 +83,9 @@ cargo run --locked -p semon-cli --bin semon -- sessions --serve
 
 The CLI, Viewer and Query share the native Session Event Index (`sessions-index.sqlite3`, owner-only, WAL). It records source identity, generations, indexed byte proofs, metadata and relationships. Links come from ids and markers the logs record: `toolUseId`, `msg_id`, `session_id`, `continued-in`, `bridgeSessionId`, `Semon-Parent`, `Semon-Handoff` and Codex `parent_thread_id`. When a handoff's other end is absent, its native stub remains queryable. Warm Claude/Codex trees use indexed summary and lineage evidence without decoding event or signal rows; changed sources use the incremental parser. Copilot trees still require those rows. Transcript and entry reads verify and read selected native source bytes. Retained native history keeps its original source generation and integrity proofs. Session handoffs named relay remain supported.
 
+For received machines, native readers and analytics materialization share one
+Event Index per machine, bound to that machine's canonical ID.
+
 If a host encounters an unsupported Session Event Index, it rebuilds automatically
 from the configured Claude and Codex roots and verified archive and receiver
 custody records. The Viewer reports rebuild progress while history is unavailable.
@@ -272,7 +275,7 @@ semon sessions --json --machines ~/semon-machines               # the tree, each
 
 Every session keeps its canonical machine ID and source path; each machine answers for its own transcripts. Equal owner-set names group display only; no histories are merged or linked. The viewer follows DIR while it runs: the stat pass that already decides whether to rebuild also looks at `DIR/machines/`, so a machine received after the viewer started appears on the next poll, and one removed goes away. Only directories named with `a-z`, `0-9` and `-` (1 to 63 of them) are machines; any other entry is ignored, with a warning. A machine whose `facts.json` is missing or can't be read is still shown, offline and named after its directory, with a warning on stderr; it comes online when its facts arrive. `semon push --watch` rewrites a machine's facts every 10 seconds, so facts over two minutes old make it offline since they were written, with nothing running. A received hostname that can't name a machine (empty, over 253 bytes, or holding whitespace, a control character or `~`) gives way to the directory's name. Each origin generates `machine-<8 hex Unix seconds><8 secure random hex>` once, stored as a private single line in `$XDG_CONFIG_HOME/semon/machine-id` (fallback `~/.config/semon/machine-id`). `pair` sends that ID during pairing; malformed identity files are refused unchanged. Receiver directories and enrollment replacement use that ID. The paired hostname supplies a new record's starting display name; an existing ID retains its name. The terminal reports the paired ID/name and whether it replaced an enrollment, with an audit entry. Different IDs sharing a name remain separate sources, grouped for display. Unified session addressing and removal of the existing same-ID drop are deferred to PR1b; proven-duplicate accounting and the receiver-wide cap are PR1c. Received machines are read with the same rules as this one's homes: the model indexes every log, and the tree takes `--since` and `--all`.
 
-DIR is only read. Nothing is written there, and no symbolic link is followed out of a machine's directory: a machine directory, a home (`claude/`, `codex/` or their `projects/` and `sessions/`), a `facts.json` or a log file that is a link is ignored. What the viewer keeps for each received machine (its metadata cache and the facts it serves) goes beside `--cache`, under `received/`.
+DIR is read-only. A machine directory, a home (`claude/`, `codex/` or their `projects/` and `sessions/`), a `facts.json` or a log file that is a link is ignored. The Viewer and native CLI/MCP readers share each received machine's Event Index and normalized facts with the materializer under `analytics-store/received-indexes/<machine-id>/`, beside the `--cache` file.
 
 `--machines` changes nothing about who can reach the viewer: it listens only on `127.0.0.1`, and requires the token URL (then its cookie) and an exact local Host header. Open the printed URL on that machine.
 
@@ -356,8 +359,9 @@ unchanged. Admission scans the configured native homes in full. `--since` and
 
 To add the enrolled machines from a receiver, run
 `semon analytics materialize --machines DIR --cache PATH`. The writer reads
-the native homes under `DIR/machines/` and keeps each received Event Index and
-its producer identity under `analytics-store/received-indexes/<machine-id>/`.
+the native homes under `DIR/machines/`. Use the same state directory as the
+Viewer to reuse each Event Index and its normalized facts. The materializer
+keeps each analytics producer identity alongside that index.
 Choose a cache outside the receiver. Each received machine needs a readable
 `facts.json` with a stable host ID or sender analytics namespace. Run
 `semon push` with a current sender to refresh missing identity. When local

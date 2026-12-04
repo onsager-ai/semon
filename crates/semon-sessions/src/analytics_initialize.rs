@@ -116,7 +116,7 @@ pub fn initialize(
     cancelled: impl Fn() -> bool,
 ) -> Result<Initialized, Error> {
     let root = index_state(index)?.join("analytics-store");
-    initialize_at(index, &root, expected, false, cancelled)
+    initialize_at(index, &root, expected, None, cancelled)
 }
 
 /// Admit one native index into a shared store, qualifying custody again under the writer lock.
@@ -125,7 +125,20 @@ pub fn initialize_shared(
     root: &Path,
     cancelled: impl Fn() -> bool,
 ) -> Result<Initialized, Error> {
-    initialize_at(index, root, None, true, cancelled)
+    let state = index_state(index)?;
+    let storage_namespace = if state == index_state(root)? {
+        "local"
+    } else if state.parent() == Some(root.join("received-indexes").as_path())
+        && let Some(id) = state
+            .file_name()
+            .and_then(|name| name.to_str())
+            .filter(|id| crate::machine_id::valid(id))
+    {
+        id
+    } else {
+        return Err(Error::new(ErrorKind::InconsistentState, Stage::Preflight));
+    };
+    initialize_at(index, root, None, Some(storage_namespace), cancelled)
 }
 
 fn index_state(index: &Path) -> Result<&Path, Error> {
@@ -139,12 +152,12 @@ fn initialize_at(
     index: &Path,
     root: &Path,
     expected: Option<&Binding>,
-    shared: bool,
+    shared_namespace: Option<&str>,
     cancelled: impl Fn() -> bool,
 ) -> Result<Initialized, Error> {
     let state = index_state(index)?;
     check_cancelled(&cancelled, Stage::Preflight)?;
-    qualify(index, state, root, expected, shared)?;
+    qualify(index, state, root, expected, shared_namespace)?;
     let mut directory = fs::DirBuilder::new();
     directory.recursive(true);
     #[cfg(unix)]
@@ -158,7 +171,7 @@ fn initialize_at(
     let owner =
         Owner::acquire_qualified(root).map_err(|error| Error::store(error, Stage::Ownership))?;
     check_cancelled(&cancelled, Stage::Ownership)?;
-    let (identity, incarnation) = qualify(index, state, root, expected, shared)?;
+    let (identity, incarnation) = qualify(index, state, root, expected, shared_namespace)?;
     let created = identity.is_none() || incarnation.is_none() || !root.join("analytics").exists();
     // Install identity first: a crash before cold index creation leaves an
     // explicit partial binding that the next admission refuses.
@@ -169,7 +182,7 @@ fn initialize_at(
     // The native index owns cold schema/incarnation creation.
     let incarnation = match incarnation {
         Some(incarnation) => incarnation,
-        None => store::initialize_analytics_index(index)
+        None => store::initialize_analytics_index(index, shared_namespace.unwrap_or("local"))
             .map_err(|_| Error::new(ErrorKind::Io, Stage::Index))?,
     };
     check_cancelled(&cancelled, Stage::Index)?;
@@ -191,7 +204,7 @@ fn initialize_at(
 pub fn read_binding(index: &Path) -> Result<Option<Binding>, Error> {
     let state = index_state(index)?;
     let (identity, incarnation) =
-        qualify(index, state, &state.join("analytics-store"), None, false)?;
+        qualify(index, state, &state.join("analytics-store"), None, None)?;
     Ok(identity
         .zip(incarnation)
         .map(|(identity, incarnation)| identity.binding(incarnation)))
@@ -210,7 +223,7 @@ fn qualify(
     state: &Path,
     root: &Path,
     expected: Option<&Binding>,
-    shared: bool,
+    shared_namespace: Option<&str>,
 ) -> Result<(Option<analytics_namespace::Identity>, Option<String>), Error> {
     safe_ancestors(state)?;
     qualify_store_paths(root)?;
@@ -228,21 +241,17 @@ fn qualify(
             }
         }
     }
-    let identity = if shared {
-        let local_state = index_state(root)?;
-        let received_id = state.file_name().and_then(|name| name.to_str());
-        let is_received = state.parent() == Some(root.join("received-indexes").as_path())
-            && received_id.is_some_and(crate::machine_id::valid);
-        if state != local_state && !is_received {
-            return Err(Error::new(ErrorKind::InconsistentState, Stage::Preflight));
-        }
+    let identity = if shared_namespace.is_some() {
         qualify_shared(root)?;
         analytics_namespace::read_file(state)?
     } else {
         analytics_namespace::read_identity(state)?
     };
     let incarnation = if index.exists() {
-        Some(store::analytics_index_incarnation(index)?)
+        Some(store::analytics_index_incarnation(
+            index,
+            shared_namespace.unwrap_or("local"),
+        )?)
     } else {
         None
     };
@@ -258,7 +267,7 @@ fn qualify(
             return Err(Error::new(ErrorKind::BindingMismatch, Stage::Preflight));
         }
     }
-    if !shared {
+    if shared_namespace.is_none() {
         semon_asi::qualify_local_store(
             root,
             identity
@@ -394,7 +403,7 @@ mod tests {
         let root = root();
         fs::create_dir_all(&root).unwrap();
         let index = root.join("sessions-index.sqlite3");
-        let incarnation = store::initialize_analytics_index(&index).unwrap();
+        let incarnation = store::initialize_analytics_index(&index, "local").unwrap();
         let before = fs::read(&index).unwrap();
         let expected = Binding {
             namespace: "wrong".into(),

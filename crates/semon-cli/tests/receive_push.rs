@@ -574,15 +574,8 @@ fn push_watch_ships_through_rebuilds_on_both_hosts_and_viewer_serves_history() {
     assert_eq!(seeded.status, 200, "{seeded:?}");
     drop(raw);
 
-    let identity = fs::canonicalize(&receiver).unwrap();
-    let route_hash = identity
-        .to_string_lossy()
-        .bytes()
-        .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
-            (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
-        });
     let received_cache = fixture.path(&format!(
-        "receiver-state/semon/received/{route_hash:016x}/{MACHINE}/sessions-index.json"
+        "receiver-state/semon/analytics-store/received-indexes/{MACHINE}/sessions-index.json"
     ));
     let origin_cache = fixture.path("state/index.json");
     let received_before = refuse(&received_cache);
