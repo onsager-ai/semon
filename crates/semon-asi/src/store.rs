@@ -415,9 +415,6 @@ impl WriterLock {
                         return Err(Error::WriterBusy);
                     }
                     std::thread::sleep(remaining.min(Duration::from_millis(100)));
-                    if started.elapsed() >= wait {
-                        return Err(Error::WriterBusy);
-                    }
                 }
                 result => return result,
             }
