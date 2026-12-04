@@ -75,13 +75,28 @@ impl Daemon {
     }
 
     fn wait_for(&self, expected: &str) {
-        let until = Instant::now() + Duration::from_secs(30);
+        self.wait_until(expected, Instant::now() + Duration::from_secs(30));
+    }
+
+    fn wait_until(&self, expected: &str, until: Instant) {
         while let Some(message) = self.receive(until) {
             if message == expected {
                 return;
             }
         }
         panic!("missing {expected:?}\n{}", self.output());
+    }
+
+    fn assert_sessions_idle(&self) {
+        let until = Instant::now() + Duration::from_secs(3);
+        while let Some(message) = self.receive(until) {
+            assert_ne!(
+                message,
+                SESSIONS,
+                "unexpected session pass\n{}",
+                self.output()
+            );
+        }
     }
 
     fn output(&self) -> String {
@@ -120,7 +135,7 @@ fn receiver(home: &fixture::Fixture, machines: serde_json::Value) -> PathBuf {
     home.root.join("received")
 }
 
-fn command(home: &fixture::Fixture, receiver: &Path) -> Command {
+fn watch_command(home: &fixture::Fixture) -> Command {
     let mut command = home.command(env!("CARGO_BIN_EXE_semon"));
     command
         .args([
@@ -132,9 +147,13 @@ fn command(home: &fixture::Fixture, receiver: &Path) -> Command {
         ])
         .arg(home.root.join("empty-proc"))
         .arg("--cache")
-        .arg(home.root.join("state/index.json"))
-        .arg("--machines")
-        .arg(receiver);
+        .arg(home.root.join("state/index.json"));
+    command
+}
+
+fn command(home: &fixture::Fixture, receiver: &Path) -> Command {
+    let mut command = watch_command(home);
+    command.arg("--machines").arg(receiver);
     command
 }
 
@@ -151,6 +170,98 @@ fn signal(dir: &Path, sessions: u64, t3: u64) {
     )
     .unwrap();
     fs::rename(temporary, dir.join(WAKE_FILE)).unwrap();
+}
+
+const LOCAL_CODEX_SESSION: &str = "00000000-0000-4000-8000-000000000003";
+
+fn write_codex_rollout(home: &fixture::Fixture) {
+    let relative = format!(
+        "configured-codex/sessions/2026/12/04/rollout-2026-12-04T07-49-53-{LOCAL_CODEX_SESSION}.jsonl"
+    );
+    let rollout = include_str!(
+        "../../../tests/fixtures/compatibility/codex-0.159.0-alpha.3/initial-rollout.jsonl"
+    )
+    .replace("native-codex-compat", LOCAL_CODEX_SESSION)
+    .replace("2026-10-03", "2026-12-04")
+    .replace("1791013793", "1796370593");
+    home.write(&relative, rollout.as_bytes());
+}
+
+#[test]
+fn local_watcher_wakes_on_jsonl_and_zst_without_wake_file_and_stays_idle() {
+    let home = fixture::Fixture::new();
+    let mut command = watch_command(&home);
+    command.args([
+        "--poll-secs",
+        "300",
+        "--debounce-secs",
+        "1",
+        "--local-scan-secs",
+        "1",
+    ]);
+    let daemon = Daemon::start(command, &home.root);
+    daemon.wait_for("READY=1\nSTATUS=ready");
+    daemon.wait_for(SESSIONS_FINISHED);
+
+    let store = home.root.join("state/analytics-store");
+    let initial = semon_asi::read_manifest(&store)
+        .unwrap()
+        .unwrap()
+        .generation;
+    daemon.assert_sessions_idle();
+    assert_eq!(
+        initial,
+        semon_asi::read_manifest(&store)
+            .unwrap()
+            .unwrap()
+            .generation
+    );
+
+    write_codex_rollout(&home);
+    let until = Instant::now() + Duration::from_secs(8);
+    daemon.wait_until(SESSIONS, until);
+    daemon.wait_until(SESSIONS_FINISHED, until);
+    let manifest = semon_asi::read_manifest(&store).unwrap().unwrap();
+    assert!(manifest.generation > initial);
+    assert!(
+        semon_asi::read_live_map(&store, &manifest)
+            .unwrap()
+            .keys()
+            .any(|key| key.ends_with(&format!("/codex/{LOCAL_CODEX_SESSION}")))
+    );
+
+    // A Zstandard frame containing one JSONL line. Only the wake is under test.
+    home.write(
+        "configured-codex/archived_sessions/rollout.jsonl.zst",
+        b"\x28\xb5\x2f\xfd\x20\x03\x19\x00\x00{}\n",
+    );
+    let until = Instant::now() + Duration::from_secs(8);
+    daemon.wait_until(SESSIONS, until);
+    daemon.wait_until(SESSIONS_FINISHED, until);
+    daemon.assert_sessions_idle();
+    daemon.terminate();
+}
+
+#[test]
+fn no_local_skips_local_watcher() {
+    let home = fixture::Fixture::new();
+    let receiver = receiver(&home, serde_json::json!([]));
+    let mut command = command(&home, &receiver);
+    command.args([
+        "--no-local",
+        "--poll-secs",
+        "300",
+        "--debounce-secs",
+        "0",
+        "--local-scan-secs",
+        "1",
+    ]);
+    let daemon = Daemon::start(command, &home.root);
+    daemon.wait_for("READY=1\nSTATUS=ready");
+    daemon.wait_for(SESSIONS_FINISHED);
+    write_codex_rollout(&home);
+    daemon.assert_sessions_idle();
+    daemon.terminate();
 }
 
 #[test]

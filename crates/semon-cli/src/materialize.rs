@@ -6,7 +6,7 @@ use std::{
     io::{self, Read},
     num::NonZeroUsize,
     path::{Path, PathBuf},
-    time::{Duration, Instant},
+    time::{Duration, Instant, UNIX_EPOCH},
 };
 
 use semon_asi::store::{MachineIdentity, OriginIdentity, WriterLock};
@@ -18,7 +18,7 @@ use semon_push::{
 };
 use semon_sessions::analytics_writer::{RetirementDeadline, RetirementSchedule};
 use semon_sessions::{
-    AnalyticsWriterConfig, Options, ReceivedAnalyticsSource, ReceivedMachines,
+    AnalyticsWriterConfig, InputRoot, Options, ReceivedAnalyticsSource, ReceivedMachines,
     WarehouseAnalyticsInput,
 };
 
@@ -30,6 +30,7 @@ use crate::{
 pub(crate) struct WatchOptions {
     pub debounce: Duration,
     pub poll: Duration,
+    pub local_scan: Duration,
     pub t3_interval: Duration,
     pub antigravity_interval: Duration,
     pub thermal_sensor: Option<PathBuf>,
@@ -42,6 +43,7 @@ impl Default for WatchOptions {
         Self {
             debounce: Duration::from_secs(60),
             poll: Duration::from_secs(300),
+            local_scan: Duration::from_secs(5),
             t3_interval: Duration::from_secs(900),
             antigravity_interval: Duration::from_secs(1800),
             thermal_sensor: None,
@@ -184,12 +186,207 @@ impl Debounce {
     fn observe(&mut self, stamp: (u64, u64), now: Duration, delay: Duration) {
         let previous = self.last.replace(stamp);
         if stamp.1 > 0 && previous != Some(stamp) {
-            self.due.get_or_insert(now.saturating_add(delay));
+            self.arm(now, delay);
         }
+    }
+
+    fn arm(&mut self, now: Duration, delay: Duration) {
+        self.due.get_or_insert(now.saturating_add(delay));
     }
 
     fn is_due(&self, now: Duration) -> bool {
         self.due.is_some_and(|due| now >= due)
+    }
+}
+
+const LOCAL_SCAN_MAX_ENTRIES: usize = 65_536;
+const LOCAL_SCAN_MAX_DEPTH: usize = 12;
+
+#[derive(PartialEq, Eq)]
+struct FileStamp {
+    size: u64,
+    modified_ns: u128,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    changed_ns: i128,
+}
+
+impl FileStamp {
+    fn read(entry: &fs::DirEntry) -> io::Result<Option<Self>> {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+
+        let metadata = entry.metadata()?;
+        if !metadata.is_file() {
+            return Ok(None);
+        }
+        let modified_ns = metadata.modified()?.duration_since(UNIX_EPOCH).map_or_else(
+            |error| 0_u128.wrapping_sub(error.duration().as_nanos()),
+            |duration| duration.as_nanos(),
+        );
+        Ok(Some(Self {
+            size: metadata.len(),
+            modified_ns,
+            #[cfg(unix)]
+            dev: metadata.dev(),
+            #[cfg(unix)]
+            ino: metadata.ino(),
+            #[cfg(unix)]
+            changed_ns: i128::from(metadata.ctime()) * 1_000_000_000
+                + i128::from(metadata.ctime_nsec()),
+        }))
+    }
+}
+
+type LocalSnapshot = BTreeMap<(u8, String), FileStamp>;
+
+struct LocalWatch<'a> {
+    options: &'a Options,
+    snapshot: LocalSnapshot,
+}
+
+impl<'a> LocalWatch<'a> {
+    fn new(options: &'a Options) -> Self {
+        Self {
+            options,
+            snapshot: LocalSnapshot::new(),
+        }
+    }
+
+    fn refresh_baseline(&mut self, warned: &mut BTreeSet<String>) {
+        self.snapshot = scan_local_inputs(self.options, warned);
+    }
+
+    fn observe(
+        &mut self,
+        debounce: &mut Debounce,
+        now: Duration,
+        delay: Duration,
+        warned: &mut BTreeSet<String>,
+    ) {
+        let snapshot = scan_local_inputs(self.options, warned);
+        if self.snapshot != snapshot {
+            debounce.arm(now, delay);
+        }
+        self.snapshot = snapshot;
+    }
+}
+
+fn is_watched_local_path(root: InputRoot, rel: &str) -> bool {
+    let name = root.as_str();
+    semon_sessions::is_input_path(name, rel)
+        || rel.strip_suffix(".zst").is_some_and(|plain| {
+            plain.ends_with(".jsonl") && semon_sessions::is_input_path(name, plain)
+        })
+}
+
+fn scan_local_inputs(options: &Options, warned: &mut BTreeSet<String>) -> LocalSnapshot {
+    let mut scan = LocalScan {
+        snapshot: LocalSnapshot::new(),
+        remaining: LOCAL_SCAN_MAX_ENTRIES,
+        warned,
+    };
+    let roots: [(InputRoot, &[&str]); 3] = [
+        (InputRoot::Claude, &["projects"]),
+        (InputRoot::Codex, &["sessions", "archived_sessions"]),
+        (InputRoot::Copilot, &["session-state"]),
+    ];
+    'roots: for (root, subdirs) in roots {
+        let home = root.home(options).components().as_path();
+        if !scan.check_dir(home) {
+            continue;
+        }
+        for &subdir in subdirs {
+            let path = home.join(subdir);
+            if scan.check_dir(&path) {
+                // The top subdirectory is the first path component.
+                scan.walk(root, &path, subdir, 2);
+            }
+            if scan.remaining == 0 {
+                if scan.warned.insert("local-watch:entry-limit".to_owned()) {
+                    eprintln!("local input watch reached its {LOCAL_SCAN_MAX_ENTRIES} entry limit");
+                }
+                break 'roots;
+            }
+        }
+    }
+    scan.snapshot
+}
+
+struct LocalScan<'a> {
+    snapshot: LocalSnapshot,
+    remaining: usize,
+    warned: &'a mut BTreeSet<String>,
+}
+
+impl LocalScan<'_> {
+    fn warn(&mut self, path: &Path, reason: impl std::fmt::Display) {
+        if self
+            .warned
+            .insert(format!("local-watch:{}", path.display()))
+        {
+            eprintln!("local input watch skipped {}: {reason}", path.display());
+        }
+    }
+
+    fn io_error(&mut self, path: &Path, error: io::Error) {
+        if error.kind() != io::ErrorKind::NotFound {
+            self.warn(path, error);
+        }
+    }
+
+    fn check_dir(&mut self, path: &Path) -> bool {
+        match fs::symlink_metadata(path) {
+            Ok(metadata) if metadata.is_dir() => return true,
+            Ok(metadata) if metadata.file_type().is_symlink() => self.warn(path, "symlink"),
+            Ok(_) => self.warn(path, "expected a directory"),
+            Err(error) => self.io_error(path, error),
+        }
+        false
+    }
+
+    fn walk(&mut self, root: InputRoot, dir: &Path, prefix: &str, depth: usize) {
+        let mut entries = match fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(error) => return self.io_error(dir, error),
+        };
+        while self.remaining > 0 {
+            let Some(entry) = entries.next() else {
+                break;
+            };
+            self.remaining -= 1;
+            let (kind, entry) = match entry.and_then(|entry| Ok((entry.file_type()?, entry))) {
+                Ok(found) => found,
+                Err(error) => {
+                    self.io_error(dir, error);
+                    continue;
+                }
+            };
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            if kind.is_dir() && depth < LOCAL_SCAN_MAX_DEPTH && !name.ends_with(".seal") {
+                let rel = format!("{prefix}/{name}");
+                if self.remaining > 0 {
+                    self.walk(root, &entry.path(), &rel, depth + 1);
+                }
+            } else if kind.is_file() {
+                let rel = format!("{prefix}/{name}");
+                if is_watched_local_path(root, &rel) {
+                    match FileStamp::read(&entry) {
+                        Ok(Some(stamp)) => {
+                            self.snapshot.insert((root as u8, rel), stamp);
+                        }
+                        Ok(None) => {}
+                        Err(error) => self.io_error(&entry.path(), error),
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -253,6 +450,8 @@ impl Materialization<'_> {
         let (mut next_sessions, mut next_t3, mut next_antigravity) =
             (Duration::ZERO, Duration::ZERO, Duration::ZERO);
         let mut more_work = false;
+        let mut local_watch = (!self.selection.no_local).then(|| LocalWatch::new(&self.local));
+        let mut next_local_scan = Duration::ZERO;
         let retirement = RetirementDeadline::new(SystemClock.now_ms());
         let mut warned = BTreeSet::new();
         let mut last_status = None;
@@ -260,6 +459,15 @@ impl Materialization<'_> {
         while !stop.is_stopped() {
             progress.notifier.watchdog("checking inputs");
             observe_wake(&mut sessions, &mut t3);
+            let now = started.elapsed();
+            if !more_work
+                && now < next_sessions
+                && now >= next_local_scan
+                && let Some(watch) = &mut local_watch
+            {
+                watch.observe(&mut sessions, now, options.debounce, &mut warned);
+                next_local_scan = started.elapsed().saturating_add(options.local_scan);
+            }
             let now = started.elapsed();
             let sessions_due = now >= next_sessions || sessions.is_due(now);
             if sessions_due || more_work {
@@ -270,6 +478,10 @@ impl Materialization<'_> {
                 if stop.is_stopped() {
                     break;
                 }
+                // Keep this baseline until all batches in the sweep finish.
+                if !more_work && let Some(watch) = &mut local_watch {
+                    watch.refresh_baseline(&mut warned);
+                }
                 more_work = self.sessions(
                     stop,
                     Some(&retirement),
@@ -277,6 +489,18 @@ impl Materialization<'_> {
                     &mut warned,
                     &mut last_status,
                 )?;
+                if !more_work
+                    && !stop.is_stopped()
+                    && let Some(watch) = &mut local_watch
+                {
+                    watch.observe(
+                        &mut sessions,
+                        started.elapsed(),
+                        options.debounce,
+                        &mut warned,
+                    );
+                    next_local_scan = started.elapsed().saturating_add(options.local_scan);
+                }
                 progress.notifier.watchdog_force("sessions finished");
                 next_sessions = started.elapsed().saturating_add(options.poll);
                 // The pass only covers inputs discovered before or during it.
@@ -1073,6 +1297,153 @@ fn drain_targets<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn local_options(directory: &Path) -> Options {
+        Options {
+            claude_home: directory.join("claude"),
+            codex_home: directory.join("codex"),
+            copilot_home: directory.join("copilot"),
+            ..Options::default()
+        }
+    }
+
+    fn write_local_file(home: &Path, rel: &str) -> PathBuf {
+        let path = home.join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, b"{}\n").unwrap();
+        path
+    }
+
+    #[test]
+    fn local_watch_detects_new_appended_rotated_zst_and_sidecar_changes() {
+        use std::io::Write;
+
+        let directory = tempfile::tempdir().unwrap();
+        let options = local_options(directory.path());
+        let mut watch = LocalWatch::new(&options);
+        let mut warned = BTreeSet::new();
+        let mut debounce = Debounce {
+            last: None,
+            due: None,
+        };
+        watch.refresh_baseline(&mut warned);
+        let mut check_change = |changed| {
+            debounce.due = None;
+            watch.observe(&mut debounce, Duration::ZERO, Duration::ZERO, &mut warned);
+            assert_eq!(debounce.is_due(Duration::ZERO), changed);
+        };
+
+        for rel in [
+            "sessions/2026/12/rollout.jsonl",
+            "archived_sessions/rollout.jsonl",
+        ] {
+            let log = write_local_file(&options.codex_home, rel);
+            check_change(true);
+            fs::OpenOptions::new()
+                .append(true)
+                .open(&log)
+                .unwrap()
+                .write_all(b"{}\n")
+                .unwrap();
+            check_change(true);
+            fs::rename(log, options.codex_home.join(format!("{rel}.zst"))).unwrap();
+            check_change(true);
+        }
+        let sidecar = write_local_file(
+            &options.claude_home,
+            "projects/project/session/subagents/agent-a.meta.json",
+        );
+        check_change(true);
+        fs::write(sidecar, b"{\"agentType\":\"reviewer\"}\n").unwrap();
+        check_change(true);
+        write_local_file(&options.copilot_home, "session-state/session/events.jsonl");
+        check_change(true);
+
+        for rel in [
+            "sessions/rollout.jsonl.seal/segment.jsonl.zst",
+            "sessions/.jsonl.zst",
+            "sessions/notes.txt",
+        ] {
+            write_local_file(&options.codex_home, rel);
+        }
+        let pid = write_local_file(&options.claude_home, "sessions/123.json");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            symlink(&pid, options.codex_home.join("sessions/link.jsonl")).unwrap();
+            write_local_file(directory.path(), "outside/rollout.jsonl");
+            symlink(
+                directory.path().join("outside"),
+                options.codex_home.join("sessions/link-dir"),
+            )
+            .unwrap();
+        }
+        check_change(false);
+        fs::remove_file(pid).unwrap();
+        check_change(false);
+    }
+
+    #[test]
+    fn local_watch_debounce_is_non_starving_and_quiet_when_unchanged() {
+        let directory = tempfile::tempdir().unwrap();
+        let options = local_options(directory.path());
+        let mut watch = LocalWatch::new(&options);
+        let mut warned = BTreeSet::new();
+        let mut debounce = Debounce {
+            last: None,
+            due: None,
+        };
+        let delay = Duration::from_secs(5);
+        let log = write_local_file(&options.codex_home, "sessions/rollout.jsonl");
+        watch.refresh_baseline(&mut warned);
+        watch.observe(&mut debounce, Duration::ZERO, delay, &mut warned);
+        assert_eq!(debounce.due, None);
+
+        fs::write(&log, b"{\"new\":true}\n").unwrap();
+        watch.observe(&mut debounce, Duration::from_secs(1), delay, &mut warned);
+        fs::write(&log, b"{\"new\":false}\n").unwrap();
+        watch.observe(&mut debounce, Duration::from_secs(5), delay, &mut warned);
+        assert!(!debounce.is_due(Duration::from_secs(5)));
+        assert!(debounce.is_due(Duration::from_secs(6)));
+
+        debounce.due = None;
+        watch.observe(&mut debounce, Duration::from_secs(10), delay, &mut warned);
+        assert_eq!(debounce.due, None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_watch_fails_open_with_single_warning_on_unreadable_dir() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let options = local_options(directory.path());
+        write_local_file(&options.codex_home, "sessions/hidden/rollout.jsonl");
+        let blocked = options.codex_home.join("sessions/hidden");
+        let original = fs::metadata(&blocked).unwrap().permissions();
+        fs::set_permissions(&blocked, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::read_dir(&blocked).is_ok() {
+            // Privileged test users can read directories with no permission bits.
+            fs::set_permissions(&blocked, original).unwrap();
+            return;
+        }
+
+        let mut watch = LocalWatch::new(&options);
+        let mut warned = BTreeSet::new();
+        let mut debounce = Debounce {
+            last: None,
+            due: None,
+        };
+        watch.refresh_baseline(&mut warned);
+        let initial_warnings = warned.len();
+        write_local_file(&options.codex_home, "archived_sessions/rollout.jsonl");
+        watch.observe(&mut debounce, Duration::ZERO, Duration::ZERO, &mut warned);
+        fs::set_permissions(&blocked, original).unwrap();
+
+        assert_eq!(initial_warnings, 1);
+        assert_eq!(warned.len(), 1);
+        assert!(debounce.is_due(Duration::ZERO));
+    }
 
     #[test]
     fn debounce_uses_the_first_observation_and_tracks_a_new_receiver_epoch() {

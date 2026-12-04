@@ -590,6 +590,7 @@ fn parse_materialize_args(
             "--watch" => watch = true,
             "--debounce-secs"
             | "--poll-secs"
+            | "--local-scan-secs"
             | "--t3-interval-secs"
             | "--antigravity-interval-secs" => {
                 let allow_zero = argument == "--debounce-secs";
@@ -609,6 +610,7 @@ fn parse_materialize_args(
                 match argument.as_str() {
                     "--debounce-secs" => watch_options.debounce = interval,
                     "--poll-secs" => watch_options.poll = interval,
+                    "--local-scan-secs" => watch_options.local_scan = interval,
                     "--t3-interval-secs" => watch_options.t3_interval = interval,
                     _ => watch_options.antigravity_interval = interval,
                 }
@@ -3244,7 +3246,8 @@ fn analytics_usage() -> String {
      New and changed sessions publish newest first. With --machines, all selected origins drain live work before repricing starts.\n\
      Repricing resumes from a separate cursor after native admission on each pass. Bounded continuations of a cold inventory or ordinary live delta can resume a pinned endpoint without another admission.\n\
      --watch runs bounded session passes on startup, while work remains, and every --poll-secs N (default 300). Ctrl-C/SIGTERM exits cleanly.\n\
-     With --machines, receiver notifications open a fixed --debounce-secs N window (default 60, 0 allowed).\n\
+     --local-scan-secs N checks configured local session files for changes (default 5, skipped with --no-local). Compressed .jsonl.zst changes can trigger a pass.\n\
+     Local changes and receiver notifications open a fixed --debounce-secs N window (default 60, 0 allowed).\n\
      In watch mode, --t3-db PATH adds T3 projection on startup and every --t3-interval-secs N (default 900). A T3 push wakes the received projection only.\n\
      The managed Antigravity source flags can be added to that same watch process for startup and --antigravity-interval-secs N (default 1800) projection. --no-local skips it.\n\
      --thermal-sensor PATH|auto pauses work when hot or unreadable. --thermal-pause-c C (default 75) and --thermal-resume-c C (default 65) require a sensor and resume below pause.\n\
@@ -3460,6 +3463,8 @@ mod tests {
                 "0",
                 "--poll-secs",
                 "2",
+                "--local-scan-secs",
+                "6",
                 "--t3-interval-secs",
                 "3",
                 "--antigravity-interval-secs",
@@ -3478,6 +3483,7 @@ mod tests {
         let watch = args.watch.unwrap();
         assert_eq!(watch.debounce, Duration::ZERO);
         assert_eq!(watch.poll, Duration::from_secs(2));
+        assert_eq!(watch.local_scan, Duration::from_secs(6));
         assert_eq!(watch.t3_interval, Duration::from_secs(3));
         assert_eq!(watch.antigravity_interval, Duration::from_secs(4));
         assert_eq!(watch.thermal_sensor, Some(PathBuf::from("auto")));
