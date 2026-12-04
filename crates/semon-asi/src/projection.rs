@@ -626,7 +626,9 @@ fn deduplicate_dimensions(output: &mut ProjectedSession) -> Result<()> {
 
 /// A model ID shared by providers has no single provider at dimension grain.
 pub(crate) fn collapse_model_provider(existing: &mut Row, incoming: &Row) -> bool {
-    if existing.get("provider") == incoming.get("provider") {
+    if existing.get("model") != incoming.get("model")
+        || existing.get("provider") == incoming.get("provider")
+    {
         return false;
     }
     existing.insert("provider", Cell::Text(None));
@@ -882,6 +884,28 @@ mod tests {
         AdmittedSession, BillingUsage, Coverage, Model, ParentMethod, RecordedCost,
         RecordedVersions, Repo, Role, Session, SourceWitness, Status, Step, UsageOwner,
     };
+
+    #[test]
+    fn model_provider_collapse_rejects_different_model_names() {
+        let mut existing: Row = [
+            ("model", Cell::Text(Some("model-a".into()))),
+            ("provider", Cell::Text(Some("provider-a".into()))),
+        ]
+        .into_iter()
+        .collect();
+        let incoming: Row = [
+            ("model", Cell::Text(Some("model-b".into()))),
+            ("provider", Cell::Text(Some("provider-b".into()))),
+        ]
+        .into_iter()
+        .collect();
+
+        assert!(!collapse_model_provider(&mut existing, &incoming));
+        assert_eq!(
+            existing.get("provider"),
+            Some(&Cell::Text(Some("provider-a".into())))
+        );
+    }
 
     fn session(steps: Vec<Step>) -> AdmittedSession {
         let has_steps = !steps.is_empty();

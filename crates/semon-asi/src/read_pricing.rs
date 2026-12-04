@@ -168,7 +168,7 @@ macro_rules! step_cost_sql {
     FROM rates
 ), list_cost AS (
     SELECT *,
-        CASE WHEN usage_known AND as_of IS NOT NULL AND has_rate AND NOT long_missing
+        CASE WHEN usage_known AND as_of IS NOT NULL AND has_rate
                   AND (NOT cache_unknown OR input_tokens > 0 OR cache_read_tokens > 0
                        OR cache_write_5m_tokens > 0 OR cache_write_1h_tokens > 0
                        OR output_tokens > 0 OR web_search_requests > 0)

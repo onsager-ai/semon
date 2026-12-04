@@ -78,7 +78,8 @@ fn catalog() -> EffectiveTable {
         ("anthropic", "routed-20260101"),
         ("openai", "boundary-20260101"),
     ] {
-        v1[provider]["models"][id] = json!({"id": id, "cost": {"input": 1, "output": 2}});
+        v1[provider]["models"][id] =
+            json!({"id": id, "cost": {"input": 1, "output": 2, "cache_read": 0.1}});
     }
     for id in ["boundary", "sentinel"] {
         v1["openai"]["models"][id] = json!({
