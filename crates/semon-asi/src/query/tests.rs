@@ -571,7 +571,7 @@ fn curated_analytics_prices_and_compares_published_usage_grains() {
             ('after','cx','gpt-example','2026-12-01T13:00:00Z',false,100,9,'github.com/acme/app','exclusive')
          ) v(step_uid,session_uid,model_key,ts,cache_unknown,input_tokens,usd_est,repo_key,usage_owner);
          CREATE OR REPLACE VIEW fact_turn AS
-         SELECT turn_uid, 'ag' AS session_uid, 'thread' AS thread_id, run_id,
+         SELECT turn_uid, 'ag' AS session_uid, 'thread-ag' AS thread_id, run_id,
                 CASE WHEN run_id IS NULL THEN TIMESTAMPTZ '2026-12-02 04:00:00+00'
                      ELSE TIMESTAMPTZ '2026-12-02 03:00:00+00' END AS started_at,
                 'gemini-example' AS executed_model, NULL::VARCHAR AS selected_model, usd_est,
