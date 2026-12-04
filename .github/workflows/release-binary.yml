@@ -148,7 +148,10 @@ jobs:
   verify-manage:
     name: Verify /manage with Duhem
     needs: [classify, build]
-    if: needs.classify.outputs.run_manage == 'true'
+    if: >-
+      !cancelled() && needs.classify.result == 'success' &&
+      needs.build.result == 'success' &&
+      needs.classify.outputs.run_manage == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
