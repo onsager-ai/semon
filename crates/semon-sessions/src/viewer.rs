@@ -6218,6 +6218,7 @@ mod tests {
             "stale",
             "twin",
             "unrecorded",
+            "mirror",
         ]
         .iter()
         .position(|candidate| *candidate == name)
