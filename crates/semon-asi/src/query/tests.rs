@@ -559,7 +559,8 @@ fn curated_analytics_prices_and_compares_published_usage_grains() {
                 cache_unknown, input_tokens, CAST(usd_est AS DOUBLE) AS usd_est, repo_key,
                 usage_owner, 'v1' AS price_version, input_tokens AS prompt_size_tokens,
                 NULL::VARCHAR AS speed, NULL::VARCHAR AS service_tier,
-                0 AS output_tokens, 0 AS cache_read_tokens, 0 AS cache_write_5m_tokens,
+                CASE WHEN step_uid = 'partial' THEN 1 ELSE 0 END AS output_tokens,
+                0 AS cache_read_tokens, 0 AS cache_write_5m_tokens,
                 0 AS cache_write_1h_tokens, 0 AS web_search_requests
          FROM (VALUES
             ('direct','cx','gpt-example','2026-12-02T00:09:00Z',false,100,2,'github.com/acme/app','exclusive'),
@@ -568,6 +569,7 @@ fn curated_analytics_prices_and_compares_published_usage_grains() {
             ('midpoint','cl','onsager/auto/claude-example','2026-12-02T02:00:00Z',true,1000000,NULL,'github.com/acme/tools','exclusive'),
             ('copied','cl','claude-example','2026-12-02T01:30:15Z',false,1000000,99,'github.com/acme/tools','copied'),
             ('before','cx','gpt-example','2026-12-01T11:00:00Z',false,100,7,'github.com/acme/app','exclusive'),
+            ('partial','cl','claude-example','2026-12-01T11:00:00Z',false,100,NULL,'github.com/acme/tools','exclusive'),
             ('after','cx','gpt-example','2026-12-01T13:00:00Z',false,100,9,'github.com/acme/app','exclusive')
          ) v(step_uid,session_uid,model_key,ts,cache_unknown,input_tokens,usd_est,repo_key,usage_owner);
          CREATE OR REPLACE VIEW fact_turn AS
@@ -641,6 +643,10 @@ fn curated_analytics_prices_and_compares_published_usage_grains() {
         find("cost", "label", "same_time_yesterday")["exact_usd"],
         7.0
     );
+    let yesterday = find("cost", "label", "2026-12-01");
+    assert_eq!(yesterday["exact_plus_proxy_usd"], 16.0);
+    assert_eq!(yesterday["unpriced_steps"], 1);
+    assert_eq!(yesterday["unpriced_tokens"], 101);
     for (lane, usd) in [
         ("project lane", 5.0),
         ("repo lane", 3.0),
@@ -669,6 +675,20 @@ fn curated_analytics_prices_and_compares_published_usage_grains() {
         .unwrap()
         .1;
     assert!(freshness["elapsed_day_fraction"].is_null());
+    let later = run(1_796_212_800_000 + 91 * 86_400_000_i64, 1);
+    let costs: Vec<_> = later.iter().filter(|(key, _)| key == "cost").collect();
+    assert_eq!(costs.len(), 6);
+    for (_, row) in costs {
+        assert_eq!(row["section"], "period");
+        assert_eq!(row["total_tokens"], 0);
+        assert_eq!(row["priced_steps"], 0);
+        assert_eq!(row["unpriced_steps"], 0);
+    }
+    let later_report = |section: &str| &later.iter().find(|(key, _)| key == section).unwrap().1;
+    let freshness = later_report("freshness");
+    assert_eq!(freshness["latest_step_utc"], "2026-12-02T02:00:00.000Z");
+    assert_eq!(freshness["latest_turn_utc"], "2026-12-02T03:00:00.000Z");
+    assert_eq!(later_report("quota")["burn_proxy_5h_turns"], 0);
     let completeness = run(1_796_212_800_001, 0);
     let price = &completeness
         .iter()
