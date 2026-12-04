@@ -467,7 +467,7 @@ fn seed_unpublished_dimensions(root: &Path) -> (String, String) {
     store.publish(&update).unwrap();
     let mut manifest = store.manifest().clone();
     *manifest.unpublished.get_mut(&due).unwrap() =
-        SystemClock.now_ms() - semon_asi::RETIREMENT_DELAY_MS;
+        Some(SystemClock.now_ms() - semon_asi::RETIREMENT_DELAY_MS);
     fs::write(
         store.analytics_dir().join("manifest.json"),
         serde_json::to_vec(&manifest).unwrap(),
