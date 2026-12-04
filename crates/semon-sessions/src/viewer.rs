@@ -6453,6 +6453,14 @@ mod tests {
             let catalog: Value =
                 serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap();
             assert_eq!(catalog["items"][0]["key"], "shared-session");
+            let search = get(
+                &format!("/api/sessions?machine={source}&q=shared-session"),
+                &bearer,
+            );
+            assert!(search.starts_with("HTTP/1.0 200"), "{search}");
+            let result: Value =
+                serde_json::from_str(search.split_once("\r\n\r\n").unwrap().1).unwrap();
+            assert_eq!(result["items"][0]["key"], "shared-session");
             let response = get(&transcript, &cookie);
             assert!(response.starts_with("HTTP/1.0 200"), "{response}");
             assert!(response.contains(text), "{response}");
@@ -6464,6 +6472,79 @@ mod tests {
         assert!(wrong_origin.starts_with("HTTP/1.0 403"), "{wrong_origin}");
         let duplicate = get("/session/by-native/claude/shared-session", &bearer);
         assert!(duplicate.starts_with("HTTP/1.0 409"), "{duplicate}");
+        viewer.core.close();
+    }
+
+    #[test]
+    fn receiver_management_stalls_survive_a_retained_loopback_copy() {
+        let mut local = machine("home", "shared-session");
+        local.options.index_recovery = crate::IndexRecovery::Local;
+        let last = crate::model::now_ms() - 90 * MINUTE;
+        local.claude(
+            "stalled-session",
+            &[json!({"type":"user","timestamp":iso(last),"sessionId":"stalled-session",
+                "origin":{"kind":"human"},"message":{"role":"user","content":"work on the unrelated session"}})],
+        );
+        local.write(
+            "claude/sessions/42.json",
+            &json!({"pid":42,"sessionId":"stalled-session","procStart":123,"status":"busy",
+                "startedAt":last,"statusUpdatedAt":last,"updatedAt":last + 10 * MINUTE})
+            .to_string(),
+        );
+        let receiver = Fixture::new();
+        let dir = receiver.root.join("received");
+        receive(&dir, "mirror", Some("home"), "shared-session");
+        let received = received(
+            &receiver,
+            &Options {
+                index_recovery: crate::IndexRecovery::Received {
+                    root: dir,
+                    custody: Arc::new(crate::ReceivedCustody::default()),
+                },
+                ..local.options.clone()
+            },
+        );
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let port = server.server_addr().to_ip().unwrap().port();
+        let viewer = Viewer::received(
+            ServeOptions {
+                sessions: local.options.clone(),
+                machines: vec![(String::new(), local.options.clone())],
+                received: Some(received),
+                listen: format!("127.0.0.1:{port}"),
+            },
+            port,
+            None,
+            Arc::new(TestAccess),
+        );
+        publish_core_native(&viewer.core);
+
+        let get = |path: &str| {
+            let response = receiver_http(
+                &server,
+                &viewer,
+                &format!(
+                    "GET {path} HTTP/1.0\r\nHost: localhost:{port}\r\nCookie: semon_session=test-id.{TEST_RECEIVER_TOKEN}\r\nConnection: close\r\n\r\n"
+                ),
+            );
+            assert!(response.starts_with("HTTP/1.0 200"), "{response}");
+            response.split_once("\r\n\r\n").unwrap().1.to_owned()
+        };
+        let management: Value = serde_json::from_str(&get("/api/viewer/manage")).unwrap();
+        assert_eq!(management["snapshot_unavailable"], false);
+        let stalls = management["stalls"].as_array().unwrap();
+        assert_eq!(stalls.len(), 1, "{management}");
+        let stall = &stalls[0];
+        assert_eq!(stall["id"], "stalled-session");
+        assert_eq!(stall["source_key"], "local");
+        assert_eq!(stall["last_activity"], last);
+        let source = stall["source_key"].as_str().unwrap();
+        let id = stall["id"].as_str().unwrap();
+        get(&crate::session_route::session_path(source, id));
+        let transcript = get(&format!(
+            "/api/session-transcript?machine={source}&sid={id}"
+        ));
+        assert!(transcript.contains("work on the unrelated session"));
         viewer.core.close();
     }
 

@@ -803,6 +803,7 @@ impl ViewerCore {
                 .map(|row| {
                     json!({
                         "id": row["id"],
+                        "source_key": row["source_key"],
                         "machine": row["machine"],
                         "stall_reason": row["stall_reason"],
                         "last_activity": row["last_activity"],

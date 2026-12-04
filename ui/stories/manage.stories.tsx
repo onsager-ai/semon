@@ -63,6 +63,7 @@ const example: ManageData = {
   stalls: [
     {
       id: 'session-fixture',
+      source_key: 'local',
       machine: 'build-1',
       last_activity: Date.parse('2026-01-01T16:00:00Z'),
       stall_reason: 'no-output',
