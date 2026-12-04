@@ -99,7 +99,7 @@ impl Receiver {
 
     fn request(&self, method: &str, path: &str, host: &str, token: Option<&str>) -> HttpReply {
         let auth = token.map(|token| format!("Authorization: Bearer {token}"));
-        self.request_with_headers(method, path, host, auth.as_deref().into_iter())
+        self.request_with_headers(method, path, host, auth.as_deref())
     }
 
     fn request_with_headers<'a>(
