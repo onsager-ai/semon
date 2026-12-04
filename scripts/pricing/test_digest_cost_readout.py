@@ -35,6 +35,27 @@ SOURCE_FRESH = {
 FRESH_MANIFEST = {"manifest_mtime_utc": "2026-12-02T14:30:00Z", "generation": 7,
                   "warehouse_cursor_phase": None}
 SEMON_REPO = "github.com/onsager-ai/semon"
+AWB_REPO = "github.com/onsager-ai/agent-workbench"
+COASE_PROJECT = "/home/t3/github.com/onsager-ai/agent-workbench"
+AWB_PROJECT = "/home/marvin/agent-workbench"
+HAYEK_PROJECT = "/home/marvin/.t3/scratch/2026-11-26-research-pm-ccd22446"
+PEERS = f"""\
+| Name | Host | environmentId | threadId | State | Project | Repository |
+| --- | --- | --- | --- | --- | --- | --- |
+| Coase · Chief of Staff | t3-sg | env | thread | active | {COASE_PROJECT} | tikazyq/workbench-personal (review/approval) |
+| AWB · Harness | hp-code-2 | env | thread | active | {AWB_PROJECT} | onsager-ai/agent-workbench |
+| Semon · Telemetry | hp-code-2 | env | thread | active | /home/marvin/semon | onsager-ai/semon |
+| Kirzner · Growth | hp-code-2 | env | thread | active | /work/kirzner; /work/blog | onsager-ai/kirzner; tikazyq/blog |
+| Blog | hp-code-2 | env | thread | parked | /work/blog | tikazyq/blog |
+| Hayek · Research | hp-code-2 | env | thread | active | {HAYEK_PROJECT} | onsager-ai/hayek |
+| Crawlab · Commercial | hp-code-1 | env | thread | active | /work/crawlab-pro | crawlab-team/crawlab-pro |
+| Deming · Fleet | hp-code-2 | env | thread | active | /work/infra | tikazyq/infra |
+| Duhem · QA | hp-code-2 | env | thread | active | /work/duhem | onsager-ai/duhem |
+| Ostrom · Control Plane | hp-code-2 | env | thread | active | /work/ostrom | onsager-ai/ostrom |
+| Perrow · Infra Operator | hp-code-2 | env | thread | active | /work/perrow | onsager-ai/perrow |
+| Tolmap · Code Maps | hp-code-2 | env | thread | active | /work/tolmap | onsager-ai/tolmap |
+| Observer | hp-code-2 | env | thread | active |
+"""
 NO_LOGS = "/nonexistent/acp-server-*.log"
 
 
@@ -148,7 +169,46 @@ def aggregate_response(snapshot, groups=(), metadata=META):
     ]}
 
 
+def write_native_index(path, bindings):
+    with closing(sqlite3.connect(path)) as db, db:
+        db.executescript("""
+            CREATE TABLE files (file_id INTEGER PRIMARY KEY, cwd TEXT);
+            CREATE TABLE dim_session (source INTEGER PRIMARY KEY, harness TEXT, native_id TEXT, first_ts, last_ts);
+            CREATE INDEX session_native ON dim_session (harness, native_id);
+        """)
+        db.executemany("INSERT INTO files VALUES (?, ?)",
+                       ((source, cwd) for source, (_, _, cwd) in enumerate(bindings, 1)))
+        db.executemany("INSERT INTO dim_session VALUES (?, ?, ?, NULL, NULL)",
+                       ((source, harness, native_id)
+                        for source, (harness, native_id, _) in enumerate(bindings, 1)))
+
+
 class MagpieDigestTests(unittest.TestCase):
+    def test_truncated_aggregate_pages_restart_when_the_snapshot_changes(self):
+        old_rows = [step(usd_est=1), step(usd_est=2)]
+        new_rows = [step(usd_est=3), step(usd_est=4), step(usd_est=5)]
+        pages = [
+            {"truncated": True},
+            {"snapshot": "1", "rows": old_rows},
+            {"snapshot": "2", "rows": new_rows[2:]},
+            {"truncated": True},
+            {"snapshot": "2", "rows": new_rows[:2]},
+            {"snapshot": "2", "rows": new_rows[2:]},
+            {"snapshot": "2", "rows": []},
+        ]
+        with (patch.object(digest, "AGGREGATE_PAGE_SIZE", 2),
+              patch.object(subprocess, "run", side_effect=[
+                  subprocess.CompletedProcess([], 0, stdout=json.dumps(page)) for page in pages
+              ]) as run):
+            aggregate, steps, cause = digest.report_rows("semon", (20261202,), 20261202)
+        self.assertEqual(aggregate, {"snapshot": "2", "rows": new_rows})
+        self.assertEqual(steps, [])
+        self.assertIsNone(cause)
+        first_page = digest.SQL + "ORDER BY kind, payload LIMIT 2 OFFSET 0\n"
+        second_page = digest.SQL + "ORDER BY kind, payload LIMIT 2 OFFSET 2\n"
+        queries = [entry.args[0][3] for entry in run.call_args_list]
+        self.assertEqual(queries, [digest.SQL, first_page, second_page] * 2 + [digest.TODAY_STEPS_SQL])
+
     def test_daily_step_pages_keep_every_row_and_use_the_last_uid_as_cursor(self):
         pages = [{"snapshot": "1", "rows": [sql_step("uid/resp_1"), sql_step("uid/resp_2")]},
                  {"snapshot": "1", "rows": [sql_step("uid/resp_3")]}]
@@ -1637,31 +1697,174 @@ class DigestCostReadoutTests(unittest.TestCase):
         self.assertIn(f"WHERE f.usage_owner = 'exclusive' AND {predicate}) AS VARCHAR)\n"
                       "       AS claude_last_ingest_utc", digest.SOURCE_FRESHNESS_SQL)
 
-    def test_scratch_workspace_attribution_and_repo_precedence(self):
-        scratch = "/home/user/.t3/scratch/2026-11-26-research-pm-ccd22446"
-        self.assertEqual(digest.lane("unknown", workspace_root=scratch), "hayek")
-        self.assertEqual(digest.lane(SEMON_REPO, workspace_root=scratch), "semon")
-        self.assertEqual(digest.lane("unknown", workspace_root="/home/user/.t3/scratch/other"),
-                         "unknown")
+    def test_lane_resolution_from_active_peers(self):
+        with TemporaryDirectory() as temp:
+            path = Path(temp) / "peers.md"
+            path.write_text(PEERS, encoding="utf-8")
+            peer_lanes = digest.read_peer_lanes(path)
+        for repo, host, workspace, expected in (
+            (AWB_REPO, "t3-sg", COASE_PROJECT, "Coase · Chief of Staff"),
+            (AWB_REPO, "hp-code-2", AWB_PROJECT, "agent-workbench"),
+            (AWB_REPO, None, None, "unattributed"),
+            (AWB_REPO, "t3-sg", "/other/agent-workbench", "unattributed"),
+            (AWB_REPO, "hp-code-2", COASE_PROJECT, "unattributed"),
+            (AWB_REPO, "t3-sg", COASE_PROJECT + "/subdir", "unattributed"),
+            (AWB_REPO, "t3-sg", COASE_PROJECT + "-worktree", "unattributed"),
+            (AWB_REPO, "t3-sg", "/prefix" + COASE_PROJECT, "unattributed"),
+            (SEMON_REPO, None, None, "semon"),
+            (SEMON_REPO, "hp-code-2", HAYEK_PROJECT, "hayek"),
+            ("unknown", "hp-code-2", "/work/kirzner", "kirzner"),
+            ("unknown", "hp-code-2", "/work/blog", "kirzner"),
+            ("github.com/tikazyq/blog", None, None, "kirzner"),
+            ("github.com/tikazyq/workbench-personal", None, None, "Coase · Chief of Staff"),
+            ("github.com/crawlab-team/crawlab-pro", None, None, "crawlab"),
+            ("github.com/tikazyq/infra", None, None, "infra"),
+            ("github.com/onsager-ai/duhem", None, None, "duhem"),
+            ("github.com/onsager-ai/ostrom", None, None, "ostrom"),
+            ("github.com/onsager-ai/perrow", None, None, "perrow"),
+            ("github.com/onsager-ai/tolmap", None, None, "tolmap"),
+        ):
+            with self.subTest(repo=repo, host=host, workspace=workspace):
+                self.assertEqual(digest.lane(repo, host, workspace, peer_lanes), expected)
+
+    def test_multiple_workspace_claims_block_repo_fallback(self):
+        with TemporaryDirectory() as temp:
+            path = Path(temp) / "peers.md"
+            path.write_text(PEERS + (
+                "| Other | hp-code-2 | env | thread | active | /work/blog | onsager-ai/kirzner |\n"
+                "| Other | hp-code-2 | env | thread | active | /work/blog | |\n"
+            ), encoding="utf-8")
+            peer_lanes = digest.read_peer_lanes(path)
+        self.assertEqual(digest.lane(SEMON_REPO, "hp-code-2", "/work/blog", peer_lanes), "unattributed")
+        self.assertEqual(digest.lane("github.com/onsager-ai/kirzner", None, None, peer_lanes), "unattributed")
+        self.assertEqual(
+            digest.lane("github.com/onsager-ai/kirzner", "hp-code-2", "/work/kirzner", peer_lanes),
+            "kirzner")
+
+    def test_missing_peers_file_leaves_usage_unattributed(self):
+        with TemporaryDirectory() as temp:
+            peer_lanes = digest.read_peer_lanes(Path(temp) / "missing.md")
+        report = readout([step(usd_est=0.14)], peer_lanes=peer_lanes)
+        lane, = report["by_lane"]
+        self.assertEqual((lane["lane"], lane["usd_est"]), ("unattributed", 0.14))
+
+    def test_received_native_cwd_attributes_unlinked_steps_to_coase(self):
+        # Exercise the warehouse's session keys before resolving the native paths.
+        period_steps = digest.AGGREGATE_SQL.split("), step_groups AS (", 1)[0]
+        sql = ("WITH " + period_steps + ") SELECT host, repo_key, workspace_root, "
+               "native_session_id, harness_key, usd_est FROM period_steps")
+        with closing(sqlite3.connect(":memory:")) as db:
+            db.row_factory = sqlite3.Row
+            db.executescript("""
+                CREATE TABLE dim_machine (machine_key, display_name);
+                CREATE TABLE dim_session (session_uid, machine_key, harness_key, native_session_id);
+                CREATE TABLE step_thread_lookup (machine_key, native_session_id, repo_key, workspace_root);
+                CREATE TABLE fact_step (session_uid, date_key, repo_key, model_key, cache_unknown,
+                    prompt_size_tokens, input_tokens, output_tokens, cache_read_tokens,
+                    cache_write_5m_tokens, cache_write_1h_tokens, usd_est, usage_owner);
+                INSERT INTO dim_machine VALUES ('origin-sg', 't3-sg'), ('origin-hp', 'hp-code-2');
+                INSERT INTO dim_session VALUES
+                    ('s1', 'origin-sg', 'codex', 'coase'), ('s2', 'origin-hp', 'codex', 'coase'),
+                    ('s3', 'origin-sg', 'codex', 'ambiguous'), ('s4', 'origin-sg', 'claude', 'coase'),
+                    ('s5', 'origin-hp', 'codex', 'local');
+                INSERT INTO step_thread_lookup VALUES ('hp-code-2', 'coase', NULL, '/home/marvin/agent-workbench');
+            """)
+            db.executemany(
+                "INSERT INTO fact_step VALUES (?, 20261202, ?, 'gpt-6.2-sol', 0, 0, 100, 20, 30, 0, 0, ?, 'exclusive')",
+                [(uid, AWB_REPO, cost) for uid, cost in (("s1", 2), ("s2", 1), ("s3", 3), ("s4", 4), ("s5", 5))],
+            )
+            rows = [("step", dict(row)) for row in db.execute(sql, (20261202, 20261202))]
+
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            peers_path = root / "peers.md"
+            peers_path.write_text(PEERS, encoding="utf-8")
+            peer_lanes = digest.read_peer_lanes(peers_path)
+            received_dir = root / "received-indexes"
+            machine = received_dir / "machine-fixture"
+            machine.mkdir(parents=True)
+            (machine / "facts.json").write_text('{"hostname":"t3-sg"}', encoding="utf-8")
+            index = machine / "sessions-index.sqlite3"
+            local_index = root / "local.sqlite3"
+            write_native_index(index, [
+                ("codex", "coase", COASE_PROJECT), ("codex", "coase", ""),
+                ("codex", "ambiguous", COASE_PROJECT), ("codex", "ambiguous", COASE_PROJECT + "/subdir"),
+            ])
+            write_native_index(local_index, [("codex", "coase", HAYEK_PROJECT), ("codex", "local", HAYEK_PROJECT)])
+            with (patch.object(digest.socket, "gethostname", return_value="hp-code-2"),
+                  patch.object(digest.sqlite3, "connect", wraps=sqlite3.connect) as connect):
+                digest.resolve_native_workspaces(rows, peer_lanes[0], received_dir, local_index)
+            connect.assert_has_calls([
+                call(path.as_uri() + "?mode=ro", uri=True, timeout=5) for path in (index, local_index)
+            ], any_order=True)
+            self.assertEqual(connect.call_count, 2)
+        report = readout([step(**row) for _, row in rows], peer_lanes=peer_lanes)
+        self.assertEqual({row["lane"]: row["usd_est"] for row in report["by_lane"]}, {
+            "Coase · Chief of Staff": 2, "agent-workbench": 1, "hayek": 5, "unattributed": 7,
+        })
+
+    def test_large_received_index_attributes_coase_without_sending_native_bindings(self):
+        other_ids = [f"private-session-{i:04d}-b971-4bfa-96d5-4e67194e88c2" for i in range(3500)]
+        native_id = "coase-last-private-session"
+        ids = [*other_ids, native_id]
+        old_bulk_parameter = json.dumps([
+            {"host": "t3-sg", "harness": "codex", "cwd": COASE_PROJECT, "ids": ids},
+        ], separators=(",", ":"))
+        self.assertGreater(len(old_bulk_parameter.encode()), 131_072)
+
+        coase_step = step(host="t3-sg", repo_key=AWB_REPO, workspace_root=None,
+                          native_session_id=native_id, usd_est=2)
+        responses = [aggregate_response("1", [coase_step]), {"snapshot": "1", "rows": []}]
+        output = io.StringIO()
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            peers_path = root / "peers.md"
+            peers_path.write_text(PEERS, encoding="utf-8")
+            received_dir = root / "received-indexes"
+            machine = received_dir / "machine-fixture"
+            machine.mkdir(parents=True)
+            (machine / "facts.json").write_text('{"hostname":"t3-sg"}', encoding="utf-8")
+            write_native_index(machine / "sessions-index.sqlite3", [("codex", key, COASE_PROJECT) for key in ids])
+            argv = ["digest", "--date", str(TODAY), "--peers-file", str(peers_path),
+                    "--received-indexes-dir", str(received_dir), "--local-index-db", str(root / "missing.sqlite3"),
+                    "--no-agy-poll", "--agy-usage-cache", str(root / "missing.json"),
+                    "--no-magpie", "--no-analytics-manifest", "--ag-log-glob", NO_LOGS]
+            with (patch("sys.argv", argv), redirect_stdout(output),
+                  patch.object(subprocess, "run", side_effect=[
+                      subprocess.CompletedProcess([], 0, stdout=json.dumps(response)) for response in responses
+                  ]) as run):
+                digest.main()
+        self.assertEqual(run.call_count, 2)
+        for entry in run.call_args_list:
+            command = entry.args[0]
+            params = command[command.index("--params") + 1]
+            self.assertLess(len(params.encode()), 512)
+            self.assertNotIn(native_id, params)
+            self.assertNotIn(COASE_PROJECT, params)
+        report = json.loads(output.getvalue())
+        only_lane, = report["by_lane"]
+        self.assertEqual((only_lane["lane"], only_lane["usd_est"]), ("Coase · Chief of Staff", 2))
+        self.assertNotIn(native_id, output.getvalue())
+        self.assertNotIn(COASE_PROJECT, output.getvalue())
 
     def test_t3_lookup_sql_collapses_before_fact_joins_and_redacts_workspace(self):
         sql = digest.SQL
         self.assertNotIn("nullif", sql.lower())
-        self.assertIn("PARTITION BY r.native_session_id", sql)
+        self.assertIn("PARTITION BY r.machine_key, r.native_session_id", sql)
         self.assertIn("PARTITION BY a.session_uid, a.run_id", sql)
         anti_qualify = sql.split("), anti_thread_lookup AS (", 1)[1].split("\n)", 1)[0]
         self.assertIn("ORDER BY a.started_at DESC NULLS LAST, a.thread_id, th.machine_key", anti_qualify)
         self.assertIn("QUALIFY row_number()", sql)
-        self.assertIn("LEFT JOIN step_thread_lookup thread ON thread.native_session_id = s.native_session_id", sql)
+        self.assertIn("LEFT JOIN step_thread_lookup thread ON thread.machine_key = m.display_name\n"
+                      "      AND thread.native_session_id = s.native_session_id", sql)
         self.assertIn("LEFT JOIN anti_thread_lookup thread ON thread.session_uid = t.session_uid AND thread.run_id = t.run_id", sql)
         self.assertNotIn(" || ", sql)
         self.assertIn("WHEN th.repo_key IS NOT NULL AND th.repo_key <> 'unknown' THEN th.repo_key", sql)
         self.assertIn("th.machine_key = r.machine_key AND th.thread_id = r.thread_id", sql)
         self.assertIn("root.machine_key = th.machine_key AND root.thread_id = th.root_thread_id", sql)
-        self.assertIn("FROM fact_antigravity_run a JOIN thread_lookup th ON th.thread_id = a.thread_id", sql)
+        self.assertIn("JOIN thread_lookup th ON th.machine_key = m.display_name AND th.thread_id = a.thread_id", sql)
         self.assertNotIn("thread.machine_key = s.machine_key", sql)
         self.assertNotIn("th.machine_key = ds.machine_key", sql)
-        self.assertNotIn("JOIN dim_session ds ON ds.session_uid = a.session_uid", sql)
         expression = ("SELECT CASE WHEN ? IS NOT NULL AND ? <> 'unknown' THEN ? "
                       "WHEN ? IS NOT NULL AND ? <> 'unknown' THEN ? ELSE 'unknown' END")
         with closing(sqlite3.connect(":memory:")) as db:
@@ -1679,13 +1882,34 @@ class DigestCostReadoutTests(unittest.TestCase):
             self.assertNotIn("/home/", rendered)
             self.assertNotIn("/.t3/scratch/", rendered)
 
-    def test_hayek_scratch_spend_is_in_hayek_lane(self):
-        private_path = "/home/user/.t3/scratch/2026-11-26-research-pm-ccd22446"
-        report = readout([step(repo_key="unknown", workspace_root=private_path, usd_est=0.14)])
-        hayek, = report["by_lane"]
-        self.assertEqual(hayek["lane"], "hayek")
-        self.assertEqual(hayek["usd_est"], 0.14)
-        self.assertEqual(report["pricing_coverage"]["total_tokens"], 160)
+    def test_cli_attributes_current_and_prior_costs_using_peers_file(self):
+        groups = [
+            step(repo_key=AWB_REPO, host="t3-sg", workspace_root=COASE_PROJECT, usd_est=2),
+            anti(repo_key=AWB_REPO, host="t3-sg", workspace_root=COASE_PROJECT,
+                 usd_est=3, has_executed_model=True),
+            step(repo_key=AWB_REPO, host="t3-sg", workspace_root=COASE_PROJECT, date_key=20261201, usd_est=7),
+            step(repo_key=AWB_REPO, host="hp-code-2", workspace_root=AWB_PROJECT, usd_est=1),
+            step(repo_key=AWB_REPO, usd_est=1),
+            step(repo_key="unknown", host="hp-code-2", workspace_root=HAYEK_PROJECT, usd_est=0.14),
+        ]
+        output = io.StringIO()
+        with TemporaryDirectory() as temp:
+            path = Path(temp) / "peers.md"
+            path.write_text(PEERS, encoding="utf-8")
+            argv = ["digest", "--date", str(TODAY), "--peers-file", str(path), "--no-agy-poll",
+                    "--agy-usage-cache", str(path.with_suffix(".json")), "--no-magpie",
+                    "--no-analytics-manifest", "--ag-log-glob", NO_LOGS]
+            with (patch("sys.argv", argv), redirect_stdout(output),
+                  patch.object(digest, "report_rows", return_value=(aggregate_response("1", groups), [], None))):
+                digest.main()
+        report = json.loads(output.getvalue())
+        lanes = {row["lane"]: row for row in report["by_lane"]}
+        self.assertEqual({name: row["usd_est"] for name, row in lanes.items()}, {
+            "Coase · Chief of Staff": 5, "agent-workbench": 1, "unattributed": 1, "hayek": 0.14,
+        })
+        self.assertEqual(lanes["Coase · Chief of Staff"]["prev_7d_daily_avg"]["usd_est"], 1)
+        self.assertEqual(report["pricing_coverage"]["total_tokens"], 800)
+        self.assertNotIn("/home/", output.getvalue())
 
     def test_all_sources_fresh_and_stale_threshold_boundary(self):
         report = readout([])
