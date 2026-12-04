@@ -2119,9 +2119,11 @@ mod tests {
     }
 
     struct TestAccess;
+    const TEST_RECEIVER_TOKEN: &str = "0123456789abcdef0123456789abcdef";
+
     impl ViewerAccess for TestAccess {
         fn resolve(&self, secret: &str) -> Option<String> {
-            (secret == "0123456789abcdef0123456789abcdef").then(|| "test-id".to_owned())
+            (secret == TEST_RECEIVER_TOKEN).then(|| "test-id".to_owned())
         }
         fn issue_pairing_code(&self) -> Result<Value, String> {
             Ok(json!({"code":"test","expires":1}))
@@ -2140,18 +2142,24 @@ mod tests {
             asi: None,
             storage_refusals: Mutex::default(),
         };
-        let request = request.replace("PORT", &port.to_string());
-        let worker = thread::spawn(move || {
-            viewer.handle(server.recv().unwrap());
-            viewer.core.close();
-        });
-        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
-        stream.write_all(request.as_bytes()).unwrap();
-        stream.shutdown(std::net::Shutdown::Write).unwrap();
-        let mut response = Vec::new();
-        stream.read_to_end(&mut response).unwrap();
-        worker.join().unwrap();
-        String::from_utf8_lossy(&response).into_owned()
+        let response = receiver_http(&server, &viewer, request);
+        viewer.core.close();
+        response
+    }
+
+    fn receiver_http(server: &Server, viewer: &Viewer, request: &str) -> String {
+        let deadline = Duration::from_secs(20);
+        let request = request.replace("PORT", &viewer.port.to_string());
+        thread::scope(|scope| {
+            scope.spawn(|| viewer.handle_received(server.recv_timeout(deadline).unwrap().unwrap()));
+            let mut stream = TcpStream::connect(("127.0.0.1", viewer.port)).unwrap();
+            stream.set_read_timeout(Some(deadline)).unwrap();
+            stream.write_all(request.as_bytes()).unwrap();
+            stream.shutdown(std::net::Shutdown::Write).unwrap();
+            let mut response = String::new();
+            stream.read_to_string(&mut response).unwrap();
+            response
+        })
     }
 
     fn http_with_publication(
@@ -6210,6 +6218,7 @@ mod tests {
             "stale",
             "twin",
             "unrecorded",
+            "mirror",
         ]
         .iter()
         .position(|candidate| *candidate == name)
@@ -6342,6 +6351,202 @@ mod tests {
             .find(|machine| machine["key"] == source)?["label"]
             .as_str()
             .map(str::to_owned)
+    }
+
+    #[test]
+    fn receiver_viewer_serves_local_and_received_sources_under_read_auth() {
+        let mut local = machine("home", "shared-session");
+        local.options.index_recovery = crate::IndexRecovery::Local;
+        let receiver = Fixture::new();
+        let dir = receiver.root.join("received");
+        let mirror = receive(&dir, "mirror", Some("home"), "shared-session");
+        let custody = Arc::new(crate::ReceivedCustody::default());
+        let received = received(
+            &receiver,
+            &Options {
+                index_recovery: crate::IndexRecovery::Received {
+                    root: dir,
+                    custody: custody.clone(),
+                },
+                ..local.options.clone()
+            },
+        );
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let port = server.server_addr().to_ip().unwrap().port();
+        let viewer = Viewer::received(
+            ServeOptions {
+                sessions: local.options.clone(),
+                machines: vec![(String::new(), local.options.clone())],
+                received: Some(received),
+                listen: format!("127.0.0.1:{port}"),
+            },
+            port,
+            Some("https://viewer.example".into()),
+            Arc::new(TestAccess),
+        );
+        let views = viewer.core.machine_views();
+        let [local_view, received_view] = views.as_slice() else {
+            panic!("expected the local source and its received copy");
+        };
+        assert_eq!(local_view.options().cache, local.options.cache);
+        assert_eq!(local_view.options().claude_home, local.options.claude_home);
+        assert!(matches!(
+            local_view.options().index_recovery,
+            crate::IndexRecovery::Local
+        ));
+        assert_eq!(received_view.options().claude_home, mirror.join("claude"));
+        assert!(
+            received_view
+                .options()
+                .cache
+                .starts_with(receiver.root.join("state"))
+        );
+        let crate::IndexRecovery::Received {
+            root,
+            custody: observed_custody,
+        } = &received_view.options().index_recovery
+        else {
+            panic!("expected received custody for the copy");
+        };
+        assert_eq!(root, &mirror);
+        assert!(Arc::ptr_eq(observed_custody, &custody));
+        publish_core_native(&viewer.core);
+
+        let get = |path: &str, headers: &str| {
+            receiver_http(
+                &server,
+                &viewer,
+                &format!(
+                    "GET {path} HTTP/1.0\r\nHost: viewer.example\r\n{headers}Connection: close\r\n\r\n"
+                ),
+            )
+        };
+        let bearer = format!("Authorization: Bearer {TEST_RECEIVER_TOKEN}\r\n");
+        let cookie = format!("Cookie: semon_session=test-id.{TEST_RECEIVER_TOKEN}\r\n");
+        let inventory = "/api/session-sources";
+        let response = get(inventory, &bearer);
+        assert!(response.starts_with("HTTP/1.0 200"), "{response}");
+        let source_list: Value =
+            serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap();
+        let mirror_id = machine_id("mirror");
+        assert_eq!(
+            source_list["items"],
+            json!([
+                {"source_key":"local", "label":"home"},
+                {"source_key":mirror_id, "label":format!("home~{mirror_id}")}
+            ])
+        );
+        for (source, text) in [
+            ("local", "done on home"),
+            (mirror_id.as_str(), "done on mirror"),
+        ] {
+            let catalog = format!("/api/sessions?machine={source}&sid=shared-session");
+            let transcript = format!("/api/session-transcript?machine={source}&sid=shared-session");
+            for path in [catalog.as_str(), transcript.as_str()] {
+                for headers in ["", "Authorization: Bearer invalid\r\n"] {
+                    let rejected = get(path, headers);
+                    assert!(rejected.starts_with("HTTP/1.0 403"), "{rejected}");
+                    assert!(!rejected.contains(text), "{rejected}");
+                }
+            }
+            let response = get(&catalog, &bearer);
+            assert!(response.starts_with("HTTP/1.0 200"), "{response}");
+            let catalog: Value =
+                serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap();
+            assert_eq!(catalog["items"][0]["key"], "shared-session");
+            let search = get(
+                &format!("/api/sessions?machine={source}&q=shared-session"),
+                &bearer,
+            );
+            assert!(search.starts_with("HTTP/1.0 200"), "{search}");
+            let result: Value =
+                serde_json::from_str(search.split_once("\r\n\r\n").unwrap().1).unwrap();
+            assert_eq!(result["items"][0]["key"], "shared-session");
+            let response = get(&transcript, &cookie);
+            assert!(response.starts_with("HTTP/1.0 200"), "{response}");
+            assert!(response.contains(text), "{response}");
+        }
+        let wrong_origin = get(
+            inventory,
+            &format!("{bearer}Origin: https://other.example\r\n"),
+        );
+        assert!(wrong_origin.starts_with("HTTP/1.0 403"), "{wrong_origin}");
+        let duplicate = get("/session/by-native/claude/shared-session", &bearer);
+        assert!(duplicate.starts_with("HTTP/1.0 409"), "{duplicate}");
+        viewer.core.close();
+    }
+
+    #[test]
+    fn receiver_management_stalls_survive_a_retained_loopback_copy() {
+        let mut local = machine("home", "shared-session");
+        local.options.index_recovery = crate::IndexRecovery::Local;
+        let last = crate::model::now_ms() - 90 * MINUTE;
+        local.claude(
+            "stalled-session",
+            &[json!({"type":"user","timestamp":iso(last),"sessionId":"stalled-session",
+                "origin":{"kind":"human"},"message":{"role":"user","content":"work on the unrelated session"}})],
+        );
+        local.write(
+            "claude/sessions/42.json",
+            &json!({"pid":42,"sessionId":"stalled-session","procStart":123,"status":"busy",
+                "startedAt":last,"statusUpdatedAt":last,"updatedAt":last + 10 * MINUTE})
+            .to_string(),
+        );
+        let receiver = Fixture::new();
+        let dir = receiver.root.join("received");
+        receive(&dir, "mirror", Some("home"), "shared-session");
+        let received = received(
+            &receiver,
+            &Options {
+                index_recovery: crate::IndexRecovery::Received {
+                    root: dir,
+                    custody: Arc::new(crate::ReceivedCustody::default()),
+                },
+                ..local.options.clone()
+            },
+        );
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let port = server.server_addr().to_ip().unwrap().port();
+        let viewer = Viewer::received(
+            ServeOptions {
+                sessions: local.options.clone(),
+                machines: vec![(String::new(), local.options.clone())],
+                received: Some(received),
+                listen: format!("127.0.0.1:{port}"),
+            },
+            port,
+            None,
+            Arc::new(TestAccess),
+        );
+        publish_core_native(&viewer.core);
+
+        let get = |path: &str| {
+            let response = receiver_http(
+                &server,
+                &viewer,
+                &format!(
+                    "GET {path} HTTP/1.0\r\nHost: localhost:{port}\r\nCookie: semon_session=test-id.{TEST_RECEIVER_TOKEN}\r\nConnection: close\r\n\r\n"
+                ),
+            );
+            assert!(response.starts_with("HTTP/1.0 200"), "{response}");
+            response.split_once("\r\n\r\n").unwrap().1.to_owned()
+        };
+        let management: Value = serde_json::from_str(&get("/api/viewer/manage")).unwrap();
+        assert_eq!(management["snapshot_unavailable"], false);
+        let stalls = management["stalls"].as_array().unwrap();
+        assert_eq!(stalls.len(), 1, "{management}");
+        let stall = &stalls[0];
+        assert_eq!(stall["id"], "stalled-session");
+        assert_eq!(stall["source_key"], "local");
+        assert_eq!(stall["last_activity"], last);
+        let source = stall["source_key"].as_str().unwrap();
+        let id = stall["id"].as_str().unwrap();
+        get(&crate::session_route::session_path(source, id));
+        let transcript = get(&format!(
+            "/api/session-transcript?machine={source}&sid={id}"
+        ));
+        assert!(transcript.contains("work on the unrelated session"));
+        viewer.core.close();
     }
 
     #[test]

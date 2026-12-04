@@ -1,4 +1,5 @@
 import { render } from 'preact';
+import { sessionPath } from '../lib/sessionRoute';
 import type { ViewerHost } from '../viewer-host';
 
 type Health = 'green' | 'amber' | 'red';
@@ -43,6 +44,7 @@ export type ManageData = {
   stalls:
     | {
         id: string;
+        source_key: string;
         machine: string | null;
         last_activity: number;
         stall_reason: 'waiting-question' | 'no-output' | 'subagent-unconfirmed' | 'process-gone';
@@ -388,18 +390,21 @@ export function ManageDashboard({ data }: { data: ManageData }) {
               <p>Catalog unavailable.</p>
             ) : stalls.length ? (
               <ul class="manage-rows">
-                {stalls.map((stall) => (
-                  <li key={stall.id}>
-                    <p>
-                      <strong>{stall.id}</strong>
-                      {stall.machine ? ` · ${stall.machine}` : ''}
-                    </p>
-                    <p class="manage-muted">
-                      {stallReasons[stall.stall_reason]} · Last activity{' '}
-                      {when(new Date(stall.last_activity).toISOString())}
-                    </p>
-                  </li>
-                ))}
+                {stalls.map((stall) => {
+                  const href = sessionPath(stall.source_key, stall.id);
+                  return (
+                    <li key={href}>
+                      <p>
+                        <a href={href}>{stall.id}</a>
+                        {stall.machine ? ` · ${stall.machine}` : ''}
+                      </p>
+                      <p class="manage-muted">
+                        {stallReasons[stall.stall_reason]} · Last activity{' '}
+                        {when(new Date(stall.last_activity).toISOString())}
+                      </p>
+                    </li>
+                  );
+                })}
               </ul>
             ) : (
               <p class="manage-muted">No stalled sessions.</p>

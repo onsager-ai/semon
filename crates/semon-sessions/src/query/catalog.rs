@@ -425,10 +425,10 @@ impl Query {
         now: i64,
     ) -> Result<Value, QueryError> {
         validate_query_call(tool, args)?;
-        self.execute_catalog_at(tool, args, provider, mode, now, true)
+        self.execute_catalog_at(tool, args, provider, mode, now, false)
     }
 
-    /// The stalled-session rule over Catalog metadata, without question body hydration.
+    /// The stalled-session rule over source-qualified Catalog metadata, without body hydration.
     pub(crate) fn catalog_stalls_metadata(
         &mut self,
         idle_minutes: u32,
@@ -442,7 +442,7 @@ impl Query {
             None,
             crate::SessionSourceReadMode::LocalThenProvider,
             now,
-            false,
+            true,
         )
     }
 
@@ -453,7 +453,7 @@ impl Query {
         provider: Option<&CatalogReaderFactory>,
         mode: crate::SessionSourceReadMode,
         now: i64,
-        hydrate_questions: bool,
+        management_stalls: bool,
     ) -> Result<Value, QueryError> {
         #[cfg(test)]
         WORK.with(|work| work.set(Work::default()));
@@ -489,11 +489,12 @@ impl Query {
         let labels = self.source_labels();
         let mut parts = Vec::new();
         let mut bytes_left = 8 * 1024 * 1024;
+        let mut stall_candidates = Vec::new();
         let mut rows = BTreeMap::new();
         let mut owner = BTreeMap::new();
         let mut edge_ids = BTreeSet::new();
         let mut turn_ids = BTreeSet::new();
-        for (index, (_, source)) in self.sources.machines.iter().enumerate() {
+        for (index, (key, source)) in self.sources.machines.iter().enumerate() {
             if source.options.scan_window {
                 return Err(QueryError::invalid(
                     "Catalog summaries require a complete native output window",
@@ -504,6 +505,24 @@ impl Query {
                 return Err(unavailable(
                     "Native machine identity changed during the query",
                 ));
+            }
+            if management_stalls {
+                // Each part already owns its relationship context. The dashboard
+                // addresses sessions by source and Catalog key, so independent
+                // publications may contain the same session, edge or turn IDs.
+                let key = if key.is_empty() { "local" } else { key };
+                for saved in part.rows.values() {
+                    let mut row = saved["summary"].clone();
+                    let status = saved["recorded_status"].as_str();
+                    qualify_summary_state(&mut row, status == Some("busy"));
+                    row["source_key"] = json!(key);
+                    if self.sources.machines.len() > 1 {
+                        row["machine"] = json!(labels[index].1);
+                    }
+                    stall_candidates.push((row, status.map(str::to_owned)));
+                }
+                parts.push(part);
+                continue;
             }
             let served = |id: &str| {
                 if self.sources.machines.len() > 1
@@ -564,7 +583,9 @@ impl Query {
         for (id, saved) in &mut rows {
             saved["summary"]["children"] = json!(children.get(id).cloned().unwrap_or_default());
         }
-        let mut result = if tool == "list_sessions" {
+        let mut result = if management_stalls {
+            stall_response(stall_candidates, args, since, now)
+        } else if tool == "list_sessions" {
             list_response(
                 rows.values()
                     .map(|saved| saved["summary"].clone())
@@ -597,7 +618,7 @@ impl Query {
             .as_array_mut()
             .expect("native answer")
             .iter_mut()
-            .filter(|_| hydrate_questions)
+            .filter(|_| !management_stalls)
         {
             let Some(question) = row["open_question"]["handoff"].as_str().map(str::to_owned) else {
                 continue;
