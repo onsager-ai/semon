@@ -10,9 +10,15 @@ use std::{
 #[cfg(feature = "asi-query")]
 mod analytics_api;
 #[cfg(feature = "asi-query")]
+mod analytics_communication;
+#[cfg(feature = "asi-query")]
 mod analytics_owner_interactions;
 #[cfg(feature = "asi-query")]
 mod analytics_pilot_attempts;
+#[cfg(feature = "asi-query")]
+mod analytics_t3_snapshots;
+#[cfg(feature = "asi-query")]
+mod analytics_tasks;
 #[cfg(feature = "asi-query")]
 mod lane_health;
 mod materialize;
@@ -218,12 +224,15 @@ struct MaterializeArgs {
 enum AnalyticsReport {
     Spend,
     Completeness,
+    Tasks,
+    Communication,
 }
 
 struct AnalyticsReportArgs {
     report: AnalyticsReport,
     settings: AnalyticsSettings,
     machines: Option<PathBuf>,
+    params: std::collections::BTreeMap<String, String>,
     json: bool,
 }
 
@@ -232,6 +241,7 @@ struct AnalyticsSettings {
     cache: Option<PathBuf>,
     lane_map: Option<PathBuf>,
     pilot_events: Option<PathBuf>,
+    triage_dir: Option<PathBuf>,
 }
 
 /// Read-only coverage over the currently published local analytics snapshot.
@@ -289,7 +299,7 @@ struct SessionsArgs {
     watch: bool,
     serve: bool,
     listen: String,
-    pilot_events: Option<PathBuf>,
+    analytics: AnalyticsSettings,
 }
 
 fn parse_args() -> Result<Command, String> {
@@ -496,6 +506,10 @@ fn parse_analytics_args(mut arguments: impl Iterator<Item = String>) -> Result<C
         Some("spend") => parse_analytics_report_args(AnalyticsReport::Spend, arguments),
         Some("completeness") => {
             parse_analytics_report_args(AnalyticsReport::Completeness, arguments)
+        }
+        Some("tasks") => parse_analytics_report_args(AnalyticsReport::Tasks, arguments),
+        Some("communication") => {
+            parse_analytics_report_args(AnalyticsReport::Communication, arguments)
         }
         Some("export") => parse_export_args(arguments).map(Command::Export),
         Some("reset") => parse_reset_args(arguments).map(Command::Reset),
@@ -721,7 +735,12 @@ fn parse_analytics_report_args(
 ) -> Result<Command, String> {
     let mut settings = AnalyticsSettings::default();
     let mut machines = None;
+    let mut params = std::collections::BTreeMap::new();
     let mut json = false;
+    let t3_report = matches!(
+        report,
+        AnalyticsReport::Tasks | AnalyticsReport::Communication
+    );
     while let Some(argument) = arguments.next() {
         let mut path = || {
             arguments
@@ -732,7 +751,26 @@ fn parse_analytics_report_args(
         match argument.as_str() {
             "--cache" => settings.cache = Some(path()?),
             "--machines" => machines = Some(path()?),
-            "--lane-map" if report == AnalyticsReport::Spend => settings.lane_map = Some(path()?),
+            "--lane-map" if report == AnalyticsReport::Spend || t3_report => {
+                settings.lane_map = Some(path()?)
+            }
+            "--pilot-events" if report == AnalyticsReport::Tasks => {
+                settings.pilot_events = Some(path()?)
+            }
+            "--triage-dir" if report == AnalyticsReport::Communication => {
+                settings.triage_dir = Some(path()?)
+            }
+            "--days" | "--lane" | "--host" if t3_report => {
+                insert_report_arg(&mut params, &argument[2..], &mut arguments)?;
+            }
+            "--status" | "--goal-id" | "--planned" if report == AnalyticsReport::Tasks => {
+                let key = if argument == "--goal-id" {
+                    "goalId"
+                } else {
+                    &argument[2..]
+                };
+                insert_report_arg(&mut params, key, &mut arguments)?;
+            }
             "--json" => json = true,
             "-h" | "--help" => return Err(analytics_usage()),
             _ => return Err(format!("unknown analytics report argument: {argument}")),
@@ -742,8 +780,23 @@ fn parse_analytics_report_args(
         report,
         settings,
         machines,
+        params,
         json,
     }))
+}
+
+fn insert_report_arg(
+    params: &mut std::collections::BTreeMap<String, String>,
+    key: &str,
+    arguments: &mut impl Iterator<Item = String>,
+) -> Result<(), String> {
+    let value = arguments
+        .next()
+        .ok_or_else(|| format!("{key} requires a value"))?;
+    if params.insert(key.to_owned(), value).is_some() {
+        return Err(format!("duplicate analytics argument: {key}"));
+    }
+    Ok(())
 }
 
 fn run_analytics_report(args: AnalyticsReportArgs) -> Result<(), String> {
@@ -751,17 +804,24 @@ fn run_analytics_report(args: AnalyticsReportArgs) -> Result<(), String> {
         report,
         settings,
         machines,
+        params,
         json,
     } = args;
     #[cfg(not(feature = "asi-query"))]
     {
-        let _ = (report, settings, machines, json);
+        let _ = (report, settings, machines, params, json);
         Err("analytics reports require a build with asi-query".into())
     }
     #[cfg(feature = "asi-query")]
     {
         let backend = analytics_api::Reports::new(settings, machines)?;
-        let result = backend.report(report).map_err(|error| error.to_string())?;
+        use semon_sessions::ViewerAnalytics;
+        let result = match report {
+            AnalyticsReport::Spend | AnalyticsReport::Completeness => backend.report(report),
+            AnalyticsReport::Tasks => backend.tasks(&params),
+            AnalyticsReport::Communication => backend.communication(&params),
+        }
+        .map_err(|error| error.to_string())?;
         if json {
             println!("{result}");
         } else {
@@ -866,7 +926,7 @@ fn parse_sessions_args(
     let mut serve = false;
     let mut listen = "127.0.0.1:0".to_owned();
     let mut listen_given = false;
-    let mut pilot_events = None;
+    let mut analytics = AnalyticsSettings::default();
     let mut machines = Vec::new();
     let mut received = None;
     let mut local = true;
@@ -905,7 +965,9 @@ fn parse_sessions_args(
             "--json" => json = true,
             "--watch" => watch = true,
             "--serve" => serve = true,
-            "--pilot-events" => pilot_events = Some(value()?.into()),
+            "--lane-map" => analytics.lane_map = Some(value()?.into()),
+            "--pilot-events" => analytics.pilot_events = Some(value()?.into()),
+            "--triage-dir" => analytics.triage_dir = Some(value()?.into()),
             "--listen" => {
                 listen = value()?;
                 listen_given = true;
@@ -920,8 +982,16 @@ fn parse_sessions_args(
     if !serve && listen_given {
         return Err("--listen requires --serve".into());
     }
-    if !serve && pilot_events.is_some() {
-        return Err("--pilot-events requires --serve".into());
+    if !serve {
+        for (value, flag) in [
+            (&analytics.lane_map, "--lane-map"),
+            (&analytics.pilot_events, "--pilot-events"),
+            (&analytics.triage_dir, "--triage-dir"),
+        ] {
+            if value.is_some() {
+                return Err(format!("{flag} requires --serve"));
+            }
+        }
     }
     if !machines.is_empty() && !(json || serve) {
         return Err("--machine works with --json or --serve".into());
@@ -949,7 +1019,7 @@ fn parse_sessions_args(
         watch,
         serve,
         listen,
-        pilot_events,
+        analytics,
     })
 }
 
@@ -1421,6 +1491,7 @@ fn parse_receive_args(arguments: impl Iterator<Item = String>) -> Result<Receive
             "--cache" => analytics.cache = Some(value()?.into()),
             "--lane-map" => analytics.lane_map = Some(value()?.into()),
             "--pilot-events" => analytics.pilot_events = Some(value()?.into()),
+            "--triage-dir" => analytics.triage_dir = Some(value()?.into()),
             "-h" | "--help" => return Err(usage()),
             _ => return Err(format!("unknown receive argument: {argument}")),
         }
@@ -1482,7 +1553,11 @@ fn run_receive(args: ReceiveArgs) -> Result<(), String> {
             analytics,
         } => {
             #[cfg(not(feature = "asi-query"))]
-            let _ = (&analytics.lane_map, &analytics.pilot_events);
+            let _ = (
+                &analytics.lane_map,
+                &analytics.pilot_events,
+                &analytics.triage_dir,
+            );
             let server = semon_push::serve::Server::bind(&options)?;
             semon_push::read_token::configure(
                 &options.dir,
@@ -2350,7 +2425,7 @@ fn machine_options(
 
 fn serve_sessions(
     options: semon_sessions::ServeOptions,
-    pilot_events: Option<PathBuf>,
+    settings: AnalyticsSettings,
 ) -> io::Result<()> {
     #[cfg(feature = "asi-query")]
     {
@@ -2369,15 +2444,16 @@ fn serve_sessions(
             remote,
             received_cards: None,
         };
-        let analytics = analytics_api::Reports::new(
-            AnalyticsSettings {
-                cache: Some(options.sessions.cache.clone()),
-                pilot_events,
-                ..Default::default()
-            },
-            None,
-        )
-        .map_err(io::Error::other)?;
+        let settings = AnalyticsSettings {
+            cache: Some(options.sessions.cache.clone()),
+            ..settings
+        };
+        let received = options
+            .received
+            .as_ref()
+            .map(|source| source.dir().to_owned());
+        let analytics =
+            analytics_api::Reports::new(settings, received).map_err(io::Error::other)?;
         semon_sessions::serve_with_asi(
             options,
             std::sync::Arc::new(asi),
@@ -2386,7 +2462,7 @@ fn serve_sessions(
     }
     #[cfg(not(feature = "asi-query"))]
     {
-        let _ = pilot_events;
+        let _ = settings;
         semon_sessions::serve(options)
     }
 }
@@ -2404,7 +2480,7 @@ fn run_sessions(args: SessionsArgs) -> Result<(), String> {
                 sessions: args.options,
                 listen: args.listen,
             },
-            args.pilot_events,
+            args.analytics,
         )
         .map_err(|error| error.to_string());
     }
@@ -2416,7 +2492,7 @@ fn run_sessions(args: SessionsArgs) -> Result<(), String> {
                 sessions: args.options,
                 listen: args.listen,
             },
-            args.pilot_events,
+            args.analytics,
         )
         .map_err(|error| error.to_string());
     }
@@ -3132,6 +3208,8 @@ fn analytics_usage() -> String {
      Reports one published live-row snapshot and checks for compressed rollouts in the local Codex home.\n\n\
      Usage: semon analytics spend [--json] [--cache PATH] [--machines DIR] [--lane-map PATH]\n\
      Usage: semon analytics completeness [--json] [--cache PATH] [--machines DIR]\n\
+     Usage: semon analytics tasks [--json] [--cache PATH] [--machines DIR] [--lane-map PATH] [--pilot-events PATH] [--days N] [--status STATUS] [--lane LANE] [--host HOST] [--goal-id ID] [--planned true|false|all]\n\
+     Usage: semon analytics communication [--json] [--cache PATH] [--machines DIR] [--lane-map PATH] [--triage-dir PATH] [--days N] [--lane LANE] [--host HOST]\n\
      Read curated reports from one published snapshot (requires asi-query). SEMON_LANE_MAP supplies the default lane map.\n\
      Usage: semon analytics export DESTINATION [--cache PATH]\n\
      Copies one verified local analytics snapshot into an empty destination.\n\n\
@@ -3151,7 +3229,7 @@ fn usage() -> String {
         .chain(["proc"])
         .collect::<Vec<_>>()
         .join(",");
-    format!("Usage: semon receive --dir DIR [--listen ADDR] [--public-url https://HOST]... [--max-bytes SIZE] [--include-local] [--cache PATH] [--lane-map PATH] [--pilot-events PATH]\n\
+    format!("Usage: semon receive --dir DIR [--listen ADDR] [--public-url https://HOST]... [--max-bytes SIZE] [--include-local] [--cache PATH] [--lane-map PATH] [--pilot-events PATH] [--triage-dir PATH]\n\
          Usage: semon pair --dir DIR\n\
          Usage: semon pair URL CODE\n\
          Usage: semon unpair [MACHINE_ID --dir DIR]\n\
@@ -3159,7 +3237,7 @@ fn usage() -> String {
          Pair with one receiver and start background sync as a user service.\n\
          HTTPS proxies may forward to a plain HTTP receiver. Tokens work until revoked.\n\
          \n\
-         Usage: semon sessions {home_options} [--claude-json PATH] [--proc-root PATH] [--cache PATH] [--all | --since DURATION] [--session ID] [--facts FILE] [--annotations PATH] [--json] [--watch] [--serve [--listen 127.0.0.1:PORT] [--pilot-events PATH]] [--machines DIR [--no-local]]\n\
+         Usage: semon sessions {home_options} [--claude-json PATH] [--proc-root PATH] [--cache PATH] [--all | --since DURATION] [--session ID] [--facts FILE] [--annotations PATH] [--json] [--watch] [--serve [--listen 127.0.0.1:PORT] [--lane-map PATH] [--pilot-events PATH] [--triage-dir PATH]] [--machines DIR [--no-local]]\n\
          Shows a read-only tree of native sessions from {sources}.\n\
          --facts takes the machine's side (hostname, live processes, repositories) from FILE instead of this machine.\n\
          --machine DIR (repeated, with --json or --serve): one view over several machines' homes, DIR/{{{machine_dirs}}}.\n\
@@ -3233,6 +3311,7 @@ mod usage_tests {
         assert!(base_lines[0].contains("--public-url https://HOST"));
         assert!(base_lines[0].contains("--max-bytes SIZE"));
         assert!(base_lines[0].contains("[--include-local]"));
+        assert!(base_lines[0].contains("[--triage-dir PATH]"));
 
         for expected in [
             "Usage: semon receive machines --dir DIR",
@@ -3243,6 +3322,15 @@ mod usage_tests {
         ] {
             assert!(output.contains(expected), "missing {expected}");
         }
+    }
+
+    #[test]
+    fn analytics_usage_lists_task_and_communication_filters() {
+        let output = super::analytics_usage();
+        assert!(output.contains("Usage: semon analytics tasks"));
+        assert!(output.contains("[--goal-id ID] [--planned true|false|all]"));
+        assert!(output.contains("Usage: semon analytics communication"));
+        assert!(output.contains("[--triage-dir PATH] [--days N]"));
     }
 }
 
@@ -3262,7 +3350,7 @@ mod tests {
                 watch,
                 serve,
                 listen: String::new(),
-                pilot_events: None,
+                analytics: AnalyticsSettings::default(),
             })
         };
         let materialize = |watch| {

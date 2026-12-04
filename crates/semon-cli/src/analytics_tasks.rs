@@ -1,0 +1,768 @@
+//! Fold AWB task lifecycles and attribute activity within their T3 windows.
+use std::collections::{BTreeMap, BTreeSet};
+
+use semon_asi::{
+    projection::t3::{EtaExtract, Snapshot, WbMessage, valid_token},
+    query::{QueryResult, Request},
+};
+use serde::Serialize;
+use serde_json::{Value, json};
+
+use crate::{
+    analytics_api::{Reports, unavailable},
+    analytics_pilot_attempts::{T3Run, TaskDispatches, median},
+    analytics_t3_snapshots::{
+        DAY_MS, Evidence, Filters, Threads, evidence, evidence_request, invalid, messages, minutes,
+        timestamp,
+    },
+};
+
+const SQL: &str = include_str!("analytics_tasks.sql");
+type Message<'a> = (&'a str, &'a WbMessage);
+type Replies<'a> = BTreeMap<&'a str, Vec<Message<'a>>>;
+type Extracts<'a> = BTreeMap<(&'a str, &'a str, &'a str, i64), &'a EtaExtract>;
+
+#[derive(Default)]
+struct Eta {
+    initial: Option<i64>,
+    current: Option<i64>,
+    source: Option<&'static str>,
+    revisions: u64,
+    total: u64,
+    footer: u64,
+    text_only: u64,
+    mismatches: u64,
+    max_mismatch: Option<i64>,
+}
+
+impl Eta {
+    fn observe(&mut self, footer: Option<i64>, text: Option<&EtaExtract>, status: bool) {
+        let text_eta = text.and_then(|row| row.due_at_utc);
+        if status {
+            self.total += 1;
+            self.footer += u64::from(footer.is_some());
+            self.text_only += u64::from(footer.is_none() && text_eta.is_some());
+            if let Some(mismatch) = footer
+                .zip(text_eta)
+                .map(|(footer, due)| footer.abs_diff(due).div_ceil(60_000) as i64)
+                .filter(|minutes| *minutes > 0)
+            {
+                self.mismatches += 1;
+                self.max_mismatch = self.max_mismatch.max(Some(mismatch));
+            }
+        }
+        let Some((eta, source)) = footer
+            .map(|eta| (eta, "footer"))
+            .or_else(|| text_eta.map(|eta| (eta, "text_backfill")))
+        else {
+            return;
+        };
+        if let Some(current) = self.current {
+            if current == eta {
+                return;
+            }
+            self.revisions += 1;
+        } else {
+            self.initial = Some(eta);
+        }
+        self.current = Some(eta);
+        self.source = Some(source);
+    }
+
+    fn compliance(&self) -> Value {
+        let status = if self.mismatches > 0 {
+            "footer_text_mismatch"
+        } else if self.footer == 0 && self.text_only == 0 {
+            "no_eta"
+        } else if self.footer < self.total {
+            "missing_footer_eta"
+        } else {
+            "compliant"
+        };
+        json!({"status": status, "statusRepliesTotal": self.total, "withFooterEta": self.footer,
+            "withTextEtaOnly": self.text_only, "mismatchCount": self.mismatches, "maxMismatchMinutes": self.max_mismatch})
+    }
+}
+
+#[derive(Default, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Spend {
+    tokens: u64,
+    exact_usd: f64,
+    exact_plus_proxy_usd: f64,
+    priced_tokens: u64,
+    attributed_usage_rows: u64,
+}
+
+struct Task<'a> {
+    id: &'a str,
+    opening: Message<'a>,
+    replies: &'a [Message<'a>],
+    lane: &'a str,
+    family: &'a str,
+    closed: Option<i64>,
+    end: i64,
+    status: &'static str,
+    eta: Eta,
+    past_eta: bool,
+    overlap: bool,
+    active: f64,
+    spend: Spend,
+}
+
+impl Task<'_> {
+    fn opened(&self) -> i64 {
+        self.opening.1.observed_at
+    }
+
+    fn goal(&self) -> Option<&str> {
+        self.opening.1.goal_id.as_deref()
+    }
+
+    fn estimate(&self) -> Option<f64> {
+        self.eta
+            .initial
+            .filter(|eta| *eta >= self.opened())
+            .map(|eta| minutes(eta.saturating_sub(self.opened())))
+    }
+
+    fn actual(&self) -> Option<f64> {
+        self.closed
+            .map(|at| minutes(at.saturating_sub(self.opened())))
+    }
+
+    fn render(&self) -> Value {
+        json!({
+            "taskId": self.id, "goalId": self.goal(), "planned": self.goal().is_some(),
+            "host": self.opening.0, "lane": self.lane, "threadId": self.opening.1.thread_id,
+            "openedAt": timestamp(self.opened()), "closedAt": self.closed.and_then(timestamp),
+            "status": self.status, "initialEtaAt": self.eta.initial.and_then(timestamp),
+            "etaAt": self.eta.current.and_then(timestamp), "etaSource": self.eta.source,
+            "etaRevisionCount": self.eta.revisions, "estimateMinutes": self.estimate(),
+            "actualWallClockMinutes": self.actual(),
+            "deltaMinutes": self.actual().zip(self.estimate()).map(|(actual, estimate)| actual - estimate),
+            "isPastEta": self.past_eta, "etaCompliance": self.eta.compliance(),
+            "workerActiveMinutes": self.active, "tokens": self.spend.tokens,
+            "exactUsd": self.spend.exact_usd, "exactPlusProxyUsd": self.spend.exact_plus_proxy_usd,
+            "concurrentTaskOverlap": self.overlap,
+            "costAttributionCoverage": {
+                "attributedUsageRows": self.spend.attributed_usage_rows,
+                "pricedTokens": self.spend.priced_tokens,
+                "pricedTokenFraction": (self.spend.tokens > 0)
+                    .then(|| self.spend.priced_tokens as f64 / self.spend.tokens as f64),
+            },
+            "replies": self.replies.iter().map(|(host, row)| json!({
+                "messageId": row.message_id, "kind": row.kind, "host": host, "threadId": row.thread_id,
+                "observedAt": timestamp(row.observed_at), "goalId": self.goal(),
+            })).collect::<Vec<_>>(),
+        })
+    }
+}
+
+fn extracts(snapshots: &BTreeMap<String, Snapshot>) -> Extracts<'_> {
+    snapshots
+        .iter()
+        .flat_map(|(host, snapshot)| {
+            snapshot
+                .eta_extracts
+                .iter()
+                .filter(|eta| {
+                    eta.is_valid() && matches!(eta.confidence.as_str(), "high" | "medium")
+                })
+                .map(|eta| {
+                    (
+                        (
+                            host.as_str(),
+                            eta.thread_id.as_str(),
+                            eta.message_id.as_str(),
+                            eta.observed_at,
+                        ),
+                        eta,
+                    )
+                })
+        })
+        .collect()
+}
+
+fn after<'a>(replies: &'a Replies<'a>, id: &str, opened: i64) -> &'a [Message<'a>] {
+    replies.get(id).map_or(&[], |rows| {
+        &rows[rows.partition_point(|(_, row)| row.observed_at < opened)..]
+    })
+}
+
+pub(crate) fn is_response(row: &WbMessage) -> bool {
+    matches!(row.kind.as_str(), "decision" | "result")
+}
+
+struct TaskEvidence<'a> {
+    replies: &'a Replies<'a>,
+    extracts: &'a Extracts<'a>,
+    waits: &'a [Evidence<'a>],
+    threads: &'a Threads,
+    chief: Option<&'a str>,
+}
+
+impl TaskEvidence<'_> {
+    fn waiting_for_chief(&self, replies: &[Message<'_>]) -> bool {
+        replies.iter().any(|(host, row)| {
+            row.kind == "decision-request"
+                && Some(row.thread_id.as_str()) == self.chief
+                && row.wb_id.as_deref().is_some_and(|id| {
+                    !after(self.replies, id, row.observed_at)
+                        .iter()
+                        .any(|(_, answer)| is_response(answer))
+                })
+                && self.waits.iter().any(|wait| {
+                    wait.host == *host
+                        && Some(wait.thread) == self.chief
+                        && wait.first > Some(row.observed_at)
+                })
+        })
+    }
+}
+
+fn lifecycle<'a>(
+    id: &'a str,
+    opening: Message<'a>,
+    lane: &'a str,
+    evidence: &TaskEvidence<'a>,
+    now: i64,
+) -> Task<'a> {
+    let (host, message) = opening;
+    let family = evidence.threads.family(host, &message.thread_id);
+    let replies = after(evidence.replies, id, message.observed_at);
+    let closed = replies
+        .iter()
+        .find(|(_, row)| row.kind == "result")
+        .map(|(_, row)| row.observed_at);
+    let mut eta = Eta::default();
+    eta.observe(message.eta_at, None, false);
+    for (host, row) in replies.iter().filter(|(_, row)| row.kind == "status") {
+        let text = evidence.extracts.get(&(
+            *host,
+            row.thread_id.as_str(),
+            row.message_id.as_str(),
+            row.observed_at,
+        ));
+        eta.observe(row.eta_at, text.copied(), true);
+    }
+    let past_eta = eta.current.is_some_and(|eta| now > eta);
+    let status =
+        if closed.is_some() {
+            "done"
+        } else if evidence.waits.iter().any(|wait| {
+            wait.host == host && evidence.threads.family(wait.host, wait.thread) == family
+        }) || evidence.waiting_for_chief(replies)
+        {
+            "waiting_on_owner"
+        } else if past_eta {
+            "late"
+        } else {
+            "open"
+        };
+    Task {
+        id,
+        opening,
+        replies,
+        lane,
+        family,
+        closed,
+        end: closed.unwrap_or(now),
+        status,
+        eta,
+        past_eta,
+        overlap: false,
+        active: 0.0,
+        spend: Spend::default(),
+    }
+}
+
+fn mark_overlap(tasks: &mut [Task<'_>]) {
+    tasks.sort_by_key(|task| (task.opening.0, task.family, task.opened(), task.id));
+    let mut family = None;
+    let mut max_end = 0;
+    for i in 0..tasks.len() {
+        let key = (tasks[i].opening.0, tasks[i].family);
+        let previous = family == Some(key) && max_end >= tasks[i].opened();
+        let next = tasks.get(i + 1).is_some_and(|next| {
+            (next.opening.0, next.family) == key && next.opened() <= tasks[i].end
+        });
+        tasks[i].overlap = previous || next;
+        max_end = if family == Some(key) {
+            max_end.max(tasks[i].end)
+        } else {
+            tasks[i].end
+        };
+        family = Some(key);
+    }
+}
+
+fn active_minutes<'a>(task: &Task<'_>, runs: impl Iterator<Item = &'a T3Run>) -> f64 {
+    let mut seen = BTreeSet::new();
+    runs.filter_map(|run| {
+        let start = run.started_ms?.max(task.opened());
+        let end = run.active_end(task.end)?.min(task.end);
+        (end > start && seen.insert((run.machine_key.as_str(), run.run_id.as_str())))
+            .then(|| minutes(end.saturating_sub(start)))
+    })
+    .sum()
+}
+
+fn spend_request(windows: &[Value], hosts: &str) -> Request {
+    Request {
+        query: SQL.to_owned(),
+        params: vec![json!(json!(windows).to_string()), json!(hosts)],
+        limit: 500,
+        timeout_ms: 8_000,
+        max_bytes: 1024 * 1024,
+    }
+}
+
+fn load_spend(
+    tasks: &mut [Task<'_>],
+    hosts: &str,
+    query: impl Fn(&Request) -> Result<QueryResult, Value>,
+) -> Result<(), Value> {
+    let mut offset = 0;
+    while offset < tasks.len() {
+        let mut windows: Vec<_> = tasks[offset..]
+            .iter()
+            .take(500)
+            .enumerate()
+            .map(|(i, task)| {
+                json!({
+                    "task_index": i, "host": task.opening.0, "family": task.family,
+                    "opened": task.opened(), "ended": task.end,
+                })
+            })
+            .collect();
+        let request = loop {
+            let request = spend_request(&windows, hosts);
+            if serde_json::to_vec(&request)
+                .expect("request serializes")
+                .len()
+                < 128 * 1024
+            {
+                break request;
+            }
+            if windows.len() == 1 {
+                return Err(unavailable("task_windows"));
+            }
+            windows.truncate(windows.len() / 2);
+        };
+        let result = query(&request)?;
+        if result.rows.len() != windows.len() {
+            return Err(unavailable("task_spend"));
+        }
+        for (index, row) in result.rows.into_iter().enumerate() {
+            let [id, tokens, exact, combined, priced, attributed]: [Value; 6] =
+                row.try_into().map_err(|_| unavailable("task_spend"))?;
+            if id.as_u64() != Some(index as u64) {
+                return Err(unavailable("task_spend"));
+            }
+            tasks[offset + index].spend = serde_json::from_value(json!({
+                "tokens": tokens, "exactUsd": exact, "exactPlusProxyUsd": combined,
+                "pricedTokens": priced, "attributedUsageRows": attributed,
+            }))
+            .map_err(|_| unavailable("task_spend"))?;
+        }
+        offset += windows.len();
+    }
+    Ok(())
+}
+
+#[derive(Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Rollup<'a> {
+    task_count: usize,
+    by_status: BTreeMap<&'a str, usize>,
+    planned: usize,
+    unplanned: usize,
+    worker_active_minutes: f64,
+    tokens: u64,
+    exact_usd: f64,
+    exact_plus_proxy_usd: f64,
+    estimate_minutes: f64,
+    actual_wall_clock_minutes: f64,
+    concurrent_task_overlap_count: usize,
+}
+
+impl Rollup<'_> {
+    fn add(&mut self, task: &Task<'_>) {
+        self.task_count += 1;
+        *self.by_status.entry(task.status).or_default() += 1;
+        self.planned += usize::from(task.goal().is_some());
+        self.unplanned += usize::from(task.goal().is_none());
+        self.worker_active_minutes += task.active;
+        self.tokens += task.spend.tokens;
+        self.exact_usd += task.spend.exact_usd;
+        self.exact_plus_proxy_usd += task.spend.exact_plus_proxy_usd;
+        self.estimate_minutes += task.estimate().unwrap_or_default();
+        self.actual_wall_clock_minutes += task.actual().unwrap_or_default();
+        self.concurrent_task_overlap_count += usize::from(task.overlap);
+    }
+}
+
+fn calibration(task: &Task<'_>) -> Option<f64> {
+    let estimate = task.estimate().filter(|estimate| *estimate > 0.0)?;
+    Some(task.actual()? / estimate)
+}
+
+fn render(tasks: &[Task<'_>], now: i64, days: i64, snapshot: String) -> Value {
+    let mut totals = Rollup::default();
+    let mut goals = BTreeMap::<_, Rollup<'_>>::from([(None, Rollup::default())]);
+    let mut lanes = BTreeMap::<_, (Rollup<'_>, Vec<f64>)>::new();
+    for task in tasks {
+        totals.add(task);
+        goals.entry(task.goal()).or_default().add(task);
+        let (rollup, ratios) = lanes.entry(task.lane).or_default();
+        rollup.add(task);
+        ratios.extend(calibration(task));
+    }
+    let goals: Vec<_> = goals
+        .into_iter()
+        .map(|(goal, rollup)| {
+            json!({
+                "goalId": goal, "planned": goal.is_some(), "totals": rollup,
+            })
+        })
+        .collect();
+    let lanes: Vec<_> = lanes
+        .into_iter()
+        .map(|(lane, (rollup, mut ratios))| {
+            json!({
+                "lane": lane, "totals": rollup, "calibratedTaskCount": ratios.len(),
+                "calibrationRatio": median(&mut ratios),
+            })
+        })
+        .collect();
+    json!({
+        "schema": "semon-analytics-tasks/v1", "generatedAt": timestamp(now),
+        "asiSnapshot": snapshot, "windowDays": days, "totals": totals, "byGoal": goals,
+        "byLane": lanes, "tasks": tasks.iter().map(Task::render).collect::<Vec<_>>(),
+    })
+}
+
+pub(crate) fn report(
+    backend: &Reports,
+    params: &BTreeMap<String, String>,
+    now: i64,
+) -> Result<Value, Value> {
+    let filters = Filters::parse(params, 30, &["status", "goalId", "planned"])?;
+    let status = params.get("status").map(String::as_str);
+    if status.is_some_and(|status| !matches!(status, "open" | "waiting_on_owner" | "late" | "done"))
+    {
+        return Err(invalid("status"));
+    }
+    let goal = params.get("goalId").map(String::as_str);
+    if goal.is_some_and(|goal| !valid_token(goal)) {
+        return Err(invalid("goalId"));
+    }
+    let planned = match params.get("planned").map(String::as_str) {
+        None | Some("all") => None,
+        Some("true") => Some(true),
+        Some("false") => Some(false),
+        _ => return Err(invalid("planned")),
+    };
+    let manifest = backend.manifest()?;
+    let snapshots = backend.t3_snapshots(&manifest)?;
+    let lanes = backend.lanes()?;
+    let since = now - filters.days * DAY_MS;
+    let mut openings = BTreeMap::new();
+    let mut replies = Replies::new();
+    for (host, row) in messages(&snapshots)
+        .into_iter()
+        .filter(|(_, row)| row.observed_at <= now)
+    {
+        if row.kind == "task"
+            && let Some(id) = row.wb_id.as_deref()
+        {
+            openings.entry(id).or_insert((host, row));
+        }
+        if let Some(id) = row.re.as_deref() {
+            replies.entry(id).or_default().push((host, row));
+        }
+    }
+    let dispatches = TaskDispatches::load(
+        backend.pilot_events(),
+        &openings
+            .values()
+            .filter(|(_, row)| row.observed_at >= since)
+            .map(|(host, row)| (*host, row.thread_id.as_str()))
+            .collect(),
+    )?;
+    let result = backend.query(
+        &manifest,
+        &evidence_request(since, since, now, true, None, &dispatches.keys()),
+    )?;
+    let rows = evidence(&result)?;
+    let mut threads = Threads::from_snapshots(&snapshots);
+    for row in rows.iter().filter(|row| row.kind == "thread") {
+        threads.apply(*row);
+    }
+    let waits: Vec<_> = rows
+        .iter()
+        .filter(|row| row.kind == "wait")
+        .copied()
+        .collect();
+    let runs: Vec<_> = rows
+        .iter()
+        .filter(|row| row.kind == "run")
+        .filter_map(|row| T3Run::from_task_evidence(*row))
+        .collect();
+    let mut by_family = BTreeMap::<_, Vec<_>>::new();
+    for run in &runs {
+        if threads.is_subagent(&run.machine_key, &run.thread_id) {
+            by_family
+                .entry((
+                    run.machine_key.as_str(),
+                    threads.family(&run.machine_key, &run.thread_id),
+                ))
+                .or_default()
+                .push(run);
+        }
+    }
+    let mut by_parent = BTreeMap::<_, Vec<_>>::new();
+    for (parent, run) in dispatches.joined(&runs) {
+        by_parent
+            .entry((run.machine_key.as_str(), parent))
+            .or_default()
+            .push(run);
+    }
+    let chief = lanes.chief(&threads);
+    let extracts = extracts(&snapshots);
+    let evidence = TaskEvidence {
+        replies: &replies,
+        extracts: &extracts,
+        waits: &waits,
+        threads: &threads,
+        chief: chief.as_deref(),
+    };
+    let mut tasks: Vec<_> = openings
+        .into_iter()
+        .map(|(id, opening)| {
+            let (host, row) = opening;
+            lifecycle(
+                id,
+                opening,
+                lanes.lane(host, &row.thread_id, &threads),
+                &evidence,
+                now,
+            )
+        })
+        .collect();
+    mark_overlap(&mut tasks);
+    tasks.retain(|task| {
+        task.opened() >= since
+            && filters.matches(task.opening.0, task.lane)
+            && status.is_none_or(|status| task.status == status)
+            && goal.is_none_or(|goal| task.goal() == Some(goal))
+            && planned.is_none_or(|planned| task.goal().is_some() == planned)
+    });
+    for task in &mut tasks {
+        task.active = active_minutes(
+            task,
+            by_parent
+                .get(&(task.opening.0, task.opening.1.thread_id.as_str()))
+                .into_iter()
+                .flatten()
+                .chain(
+                    by_family
+                        .get(&(task.opening.0, task.family))
+                        .into_iter()
+                        .flatten(),
+                )
+                .copied(),
+        );
+    }
+    tasks.sort_by_key(|task| (std::cmp::Reverse(task.opened()), task.id));
+    let mut hosts = backend.hostnames(&manifest);
+    for (origin, identity) in &manifest.origin_identities {
+        if let Some((host, _)) = manifest.t3_snapshots.iter().find(|(_, published)| {
+            identity.enrollment_id.is_some() && published.enrollment_id == identity.enrollment_id
+        }) {
+            hosts.insert(origin, host.clone());
+        }
+    }
+    load_spend(&mut tasks, &json!(hosts).to_string(), |request| {
+        backend.query(&manifest, request)
+    })?;
+    Ok(render(
+        &tasks,
+        now,
+        filters.days,
+        manifest.generation.to_string(),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MINUTE: i64 = 60_000;
+
+    fn message(kind: &str, time: i64) -> WbMessage {
+        WbMessage {
+            message_id: format!("{kind}-{time}"),
+            thread_id: "manager".into(),
+            observed_at: time,
+            kind: kind.to_owned(),
+            wb_id: None,
+            re: None,
+            from_env: None,
+            from_thread: None,
+            sender_thread_id: None,
+            footer_sent_at: None,
+            eta_at: None,
+            goal_id: None,
+        }
+    }
+
+    #[test]
+    fn exact_replies_and_status_precedence_determine_task_lifetime() {
+        let mut opening = message("task", 0);
+        opening.eta_at = Some(10 * MINUTE);
+        let early = message("result", -MINUTE);
+        let prefix = message("result", MINUTE);
+        let close = message("result", 40 * MINUTE);
+        let later = message("result", 50 * MINUTE);
+        let revision = message("status", 3 * MINUTE);
+        let extract = EtaExtract {
+            message_id: revision.message_id.clone(),
+            thread_id: revision.thread_id.clone(),
+            observed_at: revision.observed_at,
+            due_at_utc: Some(20 * MINUTE),
+            method: "absolute_utc".into(),
+            confidence: "high".into(),
+            relative_minutes: None,
+            mismatch_minutes: None,
+        };
+        let mut replies = Replies::from([
+            ("task", vec![("other", &prefix)]),
+            (
+                "task-a",
+                vec![
+                    ("other", &early),
+                    ("local", &revision),
+                    ("third", &close),
+                    ("other", &later),
+                ],
+            ),
+        ]);
+        let extracts = Extracts::from([(
+            (
+                "local",
+                revision.thread_id.as_str(),
+                revision.message_id.as_str(),
+                revision.observed_at,
+            ),
+            &extract,
+        )]);
+        let threads = Threads::default();
+        let waits = [Evidence {
+            kind: "wait",
+            host: "local",
+            thread: "manager",
+            item: None,
+            text: Some("pending"),
+            extra: None,
+            flag: None,
+            first: Some(MINUTE),
+            second: None,
+            count: None,
+        }];
+        let evidence = TaskEvidence {
+            replies: &replies,
+            extracts: &extracts,
+            waits: &waits,
+            threads: &threads,
+            chief: None,
+        };
+        let task = lifecycle(
+            "task-a",
+            ("local", &opening),
+            "lane",
+            &evidence,
+            55 * MINUTE,
+        );
+        assert_eq!(task.status, "done");
+        assert!(task.past_eta);
+        assert_eq!(task.closed, Some(40 * MINUTE));
+        assert_eq!(task.replies.len(), 3);
+        assert_eq!(task.eta.initial, Some(10 * MINUTE));
+        assert_eq!(task.eta.current, Some(20 * MINUTE));
+        assert_eq!(task.eta.source, Some("text_backfill"));
+        assert_eq!(task.eta.revisions, 1);
+        assert_eq!(task.eta.compliance()["status"], "missing_footer_eta");
+        assert_eq!(task.render()["goalId"], Value::Null);
+        let mut second = lifecycle(
+            "task-a",
+            ("local", &opening),
+            "lane",
+            &evidence,
+            55 * MINUTE,
+        );
+        second.eta.initial = Some(20 * MINUTE);
+        let report = render(&[task, second], 55 * MINUTE, 30, "1".into());
+        assert_eq!(report["byGoal"][0]["planned"], false);
+        assert_eq!(report["byLane"][0]["calibrationRatio"], 3.0);
+        assert_eq!(report["byLane"][0]["calibratedTaskCount"], 2);
+
+        replies.remove("task-a");
+        let mut evidence = TaskEvidence {
+            replies: &replies,
+            extracts: &extracts,
+            waits: &waits,
+            threads: &threads,
+            chief: None,
+        };
+        let status = |evidence: &TaskEvidence<'_>, now| {
+            lifecycle("task-a", ("local", &opening), "lane", evidence, now).status
+        };
+        assert_eq!(status(&evidence, 55 * MINUTE), "waiting_on_owner");
+        evidence.waits = &[];
+        assert_eq!(status(&evidence, 55 * MINUTE), "late");
+        assert_eq!(status(&evidence, 10 * MINUTE), "open");
+    }
+
+    #[test]
+    fn eta_mismatch_uses_the_footer_due_time_and_worker_intervals_are_deduplicated() {
+        let mut eta = Eta::default();
+        let extract = EtaExtract {
+            message_id: "status".into(),
+            thread_id: "manager".into(),
+            observed_at: MINUTE,
+            due_at_utc: Some(4 * MINUTE),
+            method: "absolute_utc".into(),
+            confidence: "high".into(),
+            relative_minutes: None,
+            mismatch_minutes: Some(-11),
+        };
+        eta.observe(Some(2 * MINUTE), Some(&extract), true);
+        assert_eq!(eta.compliance()["status"], "footer_text_mismatch");
+        assert_eq!(eta.compliance()["maxMismatchMinutes"], 2);
+        let row = message("task", 0);
+        let evidence = TaskEvidence {
+            replies: &Replies::new(),
+            extracts: &Extracts::new(),
+            waits: &[],
+            threads: &Threads::default(),
+            chief: None,
+        };
+        let task = lifecycle("id", ("host", &row), "lane", &evidence, 3 * MINUTE);
+        let run = T3Run::from_task_evidence(Evidence {
+            kind: "run",
+            host: "host",
+            thread: "worker",
+            item: Some("run"),
+            text: Some("completed"),
+            extra: None,
+            flag: None,
+            first: Some(-MINUTE),
+            second: Some(4 * MINUTE),
+            count: Some(1),
+        })
+        .unwrap();
+        assert_eq!(active_minutes(&task, [&run, &run].into_iter()), 3.0);
+    }
+}

@@ -26,6 +26,7 @@ pub mod body_query;
 mod managed_antigravity;
 mod t3_extractors;
 mod t3_telemetry;
+pub use t3_telemetry::read_prompt_triage;
 mod t3_wb_msg;
 
 pub use managed_antigravity::{

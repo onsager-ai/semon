@@ -404,6 +404,8 @@ pub trait ViewerAnalytics: Send + Sync {
     fn completeness(&self) -> Result<Value, Value>;
     fn owner_interactions(&self, days: u32, host: Option<&str>) -> Result<Value, Value>;
     fn pilot_attempts(&self, params: &BTreeMap<String, String>) -> Result<Value, Value>;
+    fn tasks(&self, params: &BTreeMap<String, String>) -> Result<Value, Value>;
+    fn communication(&self, params: &BTreeMap<String, String>) -> Result<Value, Value>;
 }
 
 /// Headers the viewer sends on every response, whatever its status. A server
@@ -840,6 +842,8 @@ fn asi_reply(result: Result<Value, Value>) -> ViewerReply {
 
 const ASI_BODY_LIMIT: usize = 512 * 1024;
 const OWNER_INTERACTIONS_PATH: &str = "/api/analytics/owner-interactions";
+const TASKS_PATH: &str = "/api/analytics/tasks";
+const COMMUNICATION_PATH: &str = "/api/analytics/communication";
 
 fn owner_interaction_params(query: &str) -> Option<(u32, Option<String>)> {
     let mut days = None;
@@ -1011,13 +1015,17 @@ impl Viewer {
                 .ok_or_else(unavailable)?
                 .owner_interactions(days, host.as_deref());
         }
-        if path == "/api/analytics/pilot-attempts" {
+        if matches!(
+            path,
+            "/api/analytics/pilot-attempts" | TASKS_PATH | COMMUNICATION_PATH
+        ) {
             let params = analytics_params(query)?;
-            return self
-                .analytics
-                .as_ref()
-                .ok_or_else(unavailable)?
-                .pilot_attempts(&params);
+            let analytics = self.analytics.as_ref().ok_or_else(unavailable)?;
+            return match path {
+                TASKS_PATH => analytics.tasks(&params),
+                COMMUNICATION_PATH => analytics.communication(&params),
+                _ => analytics.pilot_attempts(&params),
+            };
         }
         if !query.is_empty() {
             return Err(asi_error(
@@ -1042,8 +1050,10 @@ impl Viewer {
             let analytics = path.starts_with("/api/analytics/");
             if analytics
                 && (query.split('&').any(credential_parameter)
-                    || (path != OWNER_INTERACTIONS_PATH
-                        && request_header(&request, "Authorization").is_none()))
+                    || (!matches!(
+                        path,
+                        OWNER_INTERACTIONS_PATH | TASKS_PATH | COMMUNICATION_PATH
+                    ) && request_header(&request, "Authorization").is_none()))
             {
                 respond(
                     request,
@@ -1098,25 +1108,19 @@ impl Viewer {
                     | "/api/analytics/completeness"
                     | "/api/analytics/pilot-attempts"
                     | OWNER_INTERACTIONS_PATH
+                    | TASKS_PATH
+                    | COMMUNICATION_PATH
             ) {
                 self.handle_analytics(request, path, query);
                 return;
             }
-        } else if path == "/api/analytics/pilot-attempts" {
-            if !get_cookie_authorized(&request, &self.token, self.port)
-                || query.split('&').any(credential_parameter)
-            {
-                respond(
-                    request,
-                    json_reply(403, asi_error("not_allowed", "Forbidden", "authorization")),
-                    None,
-                );
-            } else {
-                self.handle_analytics(request, path, query);
-            }
-            return;
-        }
-        if path == OWNER_INTERACTIONS_PATH {
+        } else if matches!(
+            path,
+            "/api/analytics/pilot-attempts"
+                | OWNER_INTERACTIONS_PATH
+                | TASKS_PATH
+                | COMMUNICATION_PATH
+        ) {
             if query.split('&').any(credential_parameter)
                 || !get_cookie_authorized(&request, &self.token, self.port)
             {
