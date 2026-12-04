@@ -98,6 +98,17 @@ and includes zero-count hours through the current UTC hour. Daily counts cover
 the full observed history. Card prompt counts use user-input and approval waits
 when present in the bucket and fall back to the issued user-input count otherwise.
 
+`GET /api/analytics/checkpoints` reports freshness by host and harness or T3
+source. It reads the published manifest and receiver metadata. It accepts the
+same receiver credentials as owner interactions. On `semon sessions --serve`,
+use a Viewer session cookie or the local Viewer token as a Bearer token. The
+endpoint accepts no URL arguments. In an unfinished origin drain,
+`pendingBacklog` is a marker of 1 for each known harness. Idle checks advance the
+ingestion timestamp at most once a minute. The response flags pending work older
+than 120 seconds and enrolled receiver heartbeats missing or older than 15
+minutes. Existing v9 stores can report `unknown` for a harness until source
+metadata becomes available. Freshness timestamps with no recorded value are null.
+
 Spend reports metered exact cost, metered cost including proxy estimates, and
 Antigravity API list-equivalent cost. Subscription cash is outside those
 amounts. It uses published `dim_price` rates for fallback estimates, measures

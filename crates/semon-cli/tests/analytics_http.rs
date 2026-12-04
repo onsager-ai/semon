@@ -669,3 +669,248 @@ fn owner_interactions_reports_three_v9_hosts_and_filters_a_utc_window() {
     assert_eq!(reply.body["sources"], json!([sources[0]]));
     assert_eq!(reply.body["windowDays"], 1);
 }
+
+#[test]
+fn checkpoints_serve_shared_and_local_metadata_with_read_auth() {
+    use semon_asi::{
+        Update,
+        store::{OriginIdentity, SourceCheckpoint},
+    };
+    use std::{
+        collections::BTreeMap,
+        fs,
+        time::{SystemTime, UNIX_EPOCH},
+    };
+
+    const ROUTE: &str = "/api/analytics/checkpoints";
+    const MACHINE: &str = "machine-123456789abcdeff";
+    let home = fixture::Fixture::new();
+    let cache = home.root.join("state/index.json");
+    let receiver_dir = home.root.join("receiver");
+    let receiver = Receiver::start(&home, &receiver_dir, &cache);
+    let host = &receiver.address;
+    let now = SystemClock.now_ms();
+    let token_time = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let (token, _) = semon_push::read_token::create(&receiver_dir, token_time).unwrap();
+    let token = token.expose();
+    let snapshot = semon_push::read_token::create_snapshot(&receiver_dir, token_time).unwrap();
+    for credential in [None, Some(snapshot.expose())] {
+        assert_eq!(receiver.request("GET", ROUTE, host, credential).status, 403);
+    }
+    let empty = receiver.request("GET", ROUTE, host, Some(token));
+    assert_eq!(empty.status, 200, "{}", empty.body);
+    assert_eq!(empty.body["asiSnapshot"], "0");
+    assert_eq!(empty.body["sources"], json!([]));
+    assert!(empty.body["storeUpdatedAt"].is_null());
+    for key in ["t", "%74"] {
+        let url = format!("{ROUTE}?{key}={token}");
+        assert_eq!(receiver.request("GET", &url, host, Some(token)).status, 403);
+    }
+    assert_eq!(
+        receiver.request("POST", ROUTE, host, Some(token)).status,
+        405
+    );
+    let invalid = receiver.request("GET", &format!("{ROUTE}?extra=1"), host, Some(token));
+    assert_eq!(invalid.status, 400);
+    assert_eq!(invalid.body["error"]["code"], "invalid_argument");
+
+    successful(
+        home.command(SEMON)
+            .args(["analytics", "materialize", "--all", "--proc-root"])
+            .arg(home.root.join("empty-proc"))
+            .arg("--cache")
+            .arg(&cache)
+            .env("SEMON_PRICING_REFRESH", "off")
+            .output()
+            .unwrap(),
+    );
+
+    let (local, cookie) = Receiver::start_local(&home, &cache);
+    let local_host = &local.address;
+    assert_eq!(local.request("GET", ROUTE, local_host, None).status, 403);
+    let local_token = cookie.strip_prefix("Cookie: semon_session=").unwrap();
+    let reply = local.request("GET", ROUTE, local_host, Some(local_token));
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    let reply = local.request_with_headers("GET", ROUTE, local_host, [cookie.as_str()]);
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    assert_eq!(reply.body["schema"], "semon-analytics-checkpoints/v1");
+    assert_eq!(
+        local
+            .request_with_headers("POST", ROUTE, local_host, [cookie.as_str()])
+            .status,
+        405
+    );
+    drop(local);
+
+    let mut registry = semon_push::enrollment::Store::open(&receiver_dir).unwrap();
+    let current = registry.snapshot().unwrap();
+    let mut next = serde_json::to_value(&current).unwrap();
+    next["machines"] = json!([{
+        "id": MACHINE, "directory": MACHINE, "owner_name": "  Remote Test  "
+    }]);
+    registry
+        .commit(current.revision(), &serde_json::from_value(next).unwrap())
+        .unwrap();
+
+    let origin = format!("origin-{}", "a".repeat(64));
+    let incarnation = format!("producer-{}", "b".repeat(64));
+    let staged = format!("state/analytics-store/received-indexes/{MACHINE}");
+    home.write(
+        &format!("{staged}/analytics-namespace"),
+        json!({
+            "format": "semon-producer-1", "namespace": origin, "origin_incarnation": incarnation
+        })
+        .to_string()
+        .as_bytes(),
+    );
+    home.write(
+        &format!("{staged}/facts.json"),
+        br#"{"hostname":"staged.test","native_names":[{"harness":"Claude"}]}"#,
+    );
+
+    let root = home.root.join("state/analytics-store");
+    let mut store = Store::open(&root).unwrap();
+    store.bind_origin(&origin, &incarnation).unwrap();
+    store
+        .bind_machine_identity(
+            &origin,
+            OriginIdentity {
+                enrollment_id: Some(MACHINE.into()),
+                analytics_namespace: Some(origin.clone()),
+                host_id: None,
+            },
+        )
+        .unwrap();
+    let versions = store.manifest().versions.clone();
+    store
+        .publish(&Update {
+            checkpoints: BTreeMap::from([(
+                origin.clone(),
+                json!({
+                    "namespace": origin, "incarnation": "c".repeat(32), "cache_receipts": "",
+                    "cursor": {"phase": "incremental", "after": 0},
+                })
+                .to_string(),
+            )]),
+            source_checkpoints: BTreeMap::from([(
+                origin,
+                BTreeMap::from([(
+                    "claude".into(),
+                    SourceCheckpoint {
+                        last_event_at_ms: Some(now - 250_000),
+                        last_ingested_at_ms: Some(now - 125_000),
+                        pending_backlog: 1,
+                        ..SourceCheckpoint::default()
+                    },
+                )]),
+            )]),
+            durable_revision: store.manifest().durable_revision,
+            versions: versions.clone(),
+            ..Update::default()
+        })
+        .unwrap();
+    let generation = publish_t3_snapshot(
+        &mut store,
+        "t3-key",
+        Some(MACHINE),
+        Snapshot {
+            interactions: vec![InteractionHour {
+                hour_start: now - now.rem_euclid(HOUR_MS),
+                first_at: now,
+                latest_at: now,
+                typed_messages: 1,
+                user_input_issued: 0,
+                user_input_answered: 0,
+                secret_prompts: 0,
+                secret_saved: 0,
+            }],
+            ..Snapshot::default()
+        },
+        versions,
+    )
+    .unwrap();
+    let live_map = root
+        .join("analytics")
+        .join(store.manifest().live_map.as_ref().unwrap());
+    drop(store);
+    fs::rename(&live_map, live_map.with_extension("unavailable")).unwrap();
+
+    let bootstrap = receiver.request("GET", &format!("/?t={token}"), host, None);
+    assert_eq!(bootstrap.status, 303);
+    let cookie = bootstrap
+        .headers
+        .lines()
+        .find_map(|line| {
+            let (name, value) = line.split_once(": ")?;
+            name.eq_ignore_ascii_case("set-cookie")
+                .then(|| value.split(';').next().unwrap())
+        })
+        .unwrap();
+    let cookie = format!("Cookie: {cookie}");
+    let bearer = format!("Authorization: Bearer {token}");
+    for headers in [bearer.as_str(), cookie.as_str()] {
+        let reply = receiver.request_with_headers("GET", ROUTE, host, [headers]);
+        assert_eq!(reply.status, 200, "{}", reply.body);
+        let report = reply.body;
+        assert_eq!(report.as_object().unwrap().len(), 5);
+        assert_eq!(report["schema"], "semon-analytics-checkpoints/v1");
+        assert_eq!(report["asiSnapshot"], generation.to_string());
+        for key in ["observedAt", "storeUpdatedAt"] {
+            let stamp = report[key].as_str().unwrap();
+            assert_eq!(stamp.len(), 20);
+            assert!(stamp.ends_with('Z'));
+            DateTime::parse_from_rfc3339(stamp).unwrap();
+        }
+        let rows = report["sources"].as_array().unwrap();
+        assert!(rows.windows(2).all(|pair| {
+            let key = |row: &Value| (row["host"].to_string(), row["source"].to_string());
+            key(&pair[0]) < key(&pair[1])
+        }));
+        assert!(
+            rows.iter()
+                .any(|row| row["source"] == "codex" && row["kind"] == "harness")
+        );
+        let remote: Vec<_> = rows
+            .iter()
+            .filter(|row| row["host"] == "remote test")
+            .collect();
+        assert_eq!(remote.len(), 2);
+        assert_eq!(remote[0].as_object().unwrap().len(), 9);
+        assert_eq!(remote[0]["source"], "claude");
+        assert_eq!(remote[0]["status"], "lagging");
+        assert_eq!(remote[0]["pendingBacklog"], 1);
+        assert!(remote[0]["lagSeconds"].as_u64().unwrap() >= 250);
+        assert!(remote[0]["cause"].is_string());
+        assert_eq!(remote[1]["source"], "t3");
+        assert_eq!(remote[1]["kind"], "t3");
+        assert_eq!(remote[1]["status"], "ok");
+        assert!(remote[1]["cause"].is_null());
+        assert_eq!(
+            report["alerts"],
+            json!({
+                "anyPendingOlderThan120s": true,
+                "missingHeartbeatSources": ["remote test/claude", "remote test/t3"],
+            })
+        );
+    }
+
+    let manifest_path = root.join("analytics/manifest.json");
+    let mut legacy: Value = serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+    legacy.as_object_mut().unwrap().remove("source_checkpoints");
+    fs::write(&manifest_path, legacy.to_string()).unwrap();
+    let baseline = receiver.request("GET", ROUTE, host, Some(token));
+    assert_eq!(baseline.status, 200, "{}", baseline.body);
+    let rows = baseline.body["sources"].as_array().unwrap();
+    for source in ["claude", "t3"] {
+        let row = rows
+            .iter()
+            .find(|row| row["host"] == "remote test" && row["source"] == source)
+            .unwrap();
+        assert!(row["lastEventAt"].is_null());
+        assert!(row["lastIngestedAt"].is_null());
+        assert_eq!(row["pendingBacklog"], 0);
+    }
+}

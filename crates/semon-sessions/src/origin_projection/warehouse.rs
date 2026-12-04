@@ -791,6 +791,7 @@ struct Member {
     cwd: Option<String>,
     branch: Option<String>,
     start: Option<i64>,
+    last: Option<i64>,
 }
 
 impl WarehouseAnalyticsInput {
@@ -819,7 +820,7 @@ impl WarehouseAnalyticsInput {
     fn members(&self, owner: i64) -> rusqlite::Result<Vec<Member>> {
         let mut statement = self.connection.prepare_cached(
             "SELECT d.source,d.native_id,c.path,s.ledger,p.ledger,p.pos,
-                    coalesce(a.cwd,f.cwd),coalesce(a.branch,f.branch),d.first_ts
+                    coalesce(a.cwd,f.cwd),coalesce(a.branch,f.branch),d.first_ts,d.last_ts
              FROM lineage_member root
              CROSS JOIN lineage_member m ON m.component=root.component
              CROSS JOIN dim_session d ON d.source=m.source
@@ -862,6 +863,7 @@ impl WarehouseAnalyticsInput {
                 cwd: row.get(6)?,
                 branch: row.get(7)?,
                 start: row.get(8)?,
+                last: row.get(9)?,
             });
         }
         Ok(members)
@@ -1008,6 +1010,7 @@ impl WarehouseAnalyticsInput {
         };
         let mut result = project_session(SessionEvidence {
             session_uid: uid,
+            last_event_at_ms: members.iter().filter_map(|member| member.last).max(),
             session,
             sources: &sources,
             price_version,

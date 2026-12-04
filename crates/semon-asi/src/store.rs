@@ -18,7 +18,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions, TryLockError};
-use std::io::{ErrorKind, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -180,6 +180,36 @@ pub struct T3SnapshotCheckpoint {
     pub sha256: String,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SourceState {
+    #[default]
+    Healthy,
+    ThermalPaused,
+    Error,
+}
+
+/// Body-free freshness data for one producer and source.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SourceCheckpoint {
+    pub last_event_at_ms: Option<i64>,
+    pub last_ingested_at_ms: Option<i64>,
+    pub pending_backlog: u64,
+    pub state: SourceState,
+}
+
+impl SourceCheckpoint {
+    pub fn observe(&mut self, event_at_ms: Option<i64>, now_ms: i64, pending_backlog: u64) {
+        self.last_event_at_ms = self.last_event_at_ms.max(event_at_ms);
+        self.last_ingested_at_ms = self.last_ingested_at_ms.max(Some(now_ms));
+        self.pending_backlog = pending_backlog;
+        self.state = SourceState::Healthy;
+    }
+}
+
+/// Group first by producer namespace (T3 machine key for T3), then by source.
+pub type SourceCheckpoints = BTreeMap<String, BTreeMap<String, SourceCheckpoint>>;
+
 /// What readers see: the files, the live map and the checkpoints of one generation.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Manifest {
@@ -199,6 +229,8 @@ pub struct Manifest {
     /// The T3 snapshots published under each machine key.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub t3_snapshots: BTreeMap<String, T3SnapshotCheckpoint>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub source_checkpoints: SourceCheckpoints,
     /// Last durable revision exported to `fact_label`.
     pub durable_revision: u64,
     /// Live sessions whose native source is gone, by `session_uid`.
@@ -221,6 +253,7 @@ impl Manifest {
             origin_incarnations: BTreeMap::new(),
             origin_identities: BTreeMap::new(),
             t3_snapshots: BTreeMap::new(),
+            source_checkpoints: BTreeMap::new(),
             durable_revision: 0,
             source_missing: BTreeMap::new(),
             unpublished: BTreeMap::new(),
@@ -349,6 +382,7 @@ pub struct Update {
     pub t3_snapshot: Option<(String, T3SnapshotCheckpoint)>,
     /// Checkpoints to set, keyed by namespace; others are kept.
     pub checkpoints: BTreeMap<String, String>,
+    pub source_checkpoints: SourceCheckpoints,
     pub durable_revision: u64,
     pub versions: Versions,
 }
@@ -593,6 +627,27 @@ impl<C: Clock> Store<C> {
 
     pub fn manifest(&self) -> &Manifest {
         &self.manifest
+    }
+
+    /// Refresh writer observations without installing new analytics data files.
+    pub fn refresh_source_checkpoints(&mut self, updates: SourceCheckpoints) -> Result<()> {
+        if self.manifest.generation == 0
+            || !updates.iter().any(|(producer, sources)| {
+                self.manifest
+                    .source_checkpoints
+                    .get(producer)
+                    .is_none_or(|current| {
+                        sources
+                            .iter()
+                            .any(|(source, checkpoint)| current.get(source) != Some(checkpoint))
+                    })
+            })
+        {
+            return Ok(());
+        }
+        let mut manifest = self.manifest.clone();
+        extend_source_checkpoints(&mut manifest.source_checkpoints, updates);
+        self.publish_manifest(manifest, None)
     }
 
     /// Stage machine evidence with the next publication of the bound producer.
@@ -844,6 +899,8 @@ impl<C: Clock> Store<C> {
         checkpoints.extend(update.checkpoints.clone());
         let mut t3_snapshots = self.manifest.t3_snapshots.clone();
         t3_snapshots.extend(update.t3_snapshot.clone());
+        let mut source_checkpoints = self.manifest.source_checkpoints.clone();
+        extend_source_checkpoints(&mut source_checkpoints, update.source_checkpoints.clone());
         let dropped = self.dropped_paths(&files, live_map.as_deref());
         let manifest = Manifest {
             generation,
@@ -856,6 +913,7 @@ impl<C: Clock> Store<C> {
             origin_incarnations: self.manifest.origin_incarnations.clone(),
             origin_identities,
             t3_snapshots,
+            source_checkpoints,
             durable_revision: update.durable_revision,
             source_missing,
         };
@@ -997,10 +1055,41 @@ impl<C: Clock> Store<C> {
     }
 }
 
+fn extend_source_checkpoints(current: &mut SourceCheckpoints, updates: SourceCheckpoints) {
+    for (producer, sources) in updates {
+        current.entry(producer).or_default().extend(sources);
+    }
+}
+
 /// The current manifest of a store directory, or `None` before the first publish.
 /// Readers need no lock: files are immutable and the manifest is replaced by rename.
 pub fn read_manifest(root: &Path) -> Result<Option<Manifest>> {
     read_manifest_in(&root.join(ANALYTICS_DIR))
+}
+
+/// Read a manifest and its modification time from the same file descriptor.
+pub fn read_manifest_with_mtime(root: &Path) -> Result<Option<(Manifest, SystemTime)>> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let mut file = match options.open(root.join(ANALYTICS_DIR).join(MANIFEST_FILE)) {
+        Ok(file) => file,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(Error::invalid("expected a regular manifest"));
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    let manifest = serde_json::from_slice(&bytes)?;
+    validate_manifest_version(&manifest)?;
+    Ok(Some((manifest, metadata.modified()?)))
 }
 
 /// Require the local origin in an existing store before any writer recovery.
@@ -1028,23 +1117,43 @@ pub fn qualify_shared_store(
     identities: &BTreeMap<String, String>,
 ) -> Result<Option<Manifest>> {
     qualify_store(root, |manifest, live| {
-        let bound = &manifest.origin_incarnations;
-        if bound
-            .iter()
-            .any(|(namespace, incarnation)| identities.get(namespace) != Some(incarnation))
-            || manifest
-                .checkpoints
-                .keys()
-                .any(|key| !bound.contains_key(key))
-            || live.keys().any(|uid| {
-                uid.split_once('/')
-                    .is_none_or(|(namespace, _)| !bound.contains_key(namespace))
-            })
-        {
+        validate_shared_producers(manifest, identities)?;
+        if live.keys().any(|uid| {
+            uid.split_once('/')
+                .is_none_or(|(namespace, _)| !manifest.origin_incarnations.contains_key(namespace))
+        }) {
             return Err(Error::invalid("store contains an unbound producer"));
         }
         Ok(())
     })
+}
+
+/// Validate manifest ownership for reports that never open analytics data files.
+pub fn validate_shared_producers(
+    manifest: &Manifest,
+    identities: &BTreeMap<String, String>,
+) -> Result<()> {
+    let bound = &manifest.origin_incarnations;
+    if bound
+        .iter()
+        .any(|(namespace, incarnation)| identities.get(namespace) != Some(incarnation))
+        || manifest
+            .checkpoints
+            .keys()
+            .any(|key| !bound.contains_key(key))
+        || manifest.source_checkpoints.iter().any(|(key, sources)| {
+            sources.keys().any(|source| {
+                if source == "t3" {
+                    !manifest.t3_snapshots.contains_key(key)
+                } else {
+                    !bound.contains_key(key)
+                }
+            })
+        })
+    {
+        return Err(Error::invalid("store contains an unbound producer"));
+    }
+    Ok(())
 }
 
 fn qualify_store(
@@ -1133,13 +1242,18 @@ fn read_manifest_in(analytics: &Path) -> Result<Option<Manifest>> {
         ));
     }
     let manifest: Manifest = serde_json::from_value(value)?;
+    validate_manifest_version(&manifest)?;
+    Ok(Some(manifest))
+}
+
+fn validate_manifest_version(manifest: &Manifest) -> Result<()> {
     if manifest.schema_version != ASI_SCHEMA_VERSION {
         return Err(Error::invalid(format!(
             "analytics schema version {} is not {ASI_SCHEMA_VERSION}; run `semon analytics export` then `semon analytics reset`",
             manifest.schema_version
         )));
     }
-    Ok(Some(manifest))
+    Ok(())
 }
 
 fn write_live_map(path: &Path, live: &HashMap<String, i64>) -> Result<()> {
@@ -1258,6 +1372,39 @@ mod tests {
 
     const S1: &str = "m1/claude/s1";
     const S2: &str = "m1/claude/s2";
+
+    #[test]
+    fn v9_manifest_without_source_checkpoints_loads() {
+        let dir = tempfile::tempdir().unwrap();
+        let analytics = dir.path().join(ANALYTICS_DIR);
+        fs::create_dir(&analytics).unwrap();
+        let manifest = serde_json::to_value(Manifest::empty()).unwrap();
+        assert_eq!(manifest["schema_version"], 9);
+        assert!(manifest.get("source_checkpoints").is_none());
+        fs::write(analytics.join(MANIFEST_FILE), manifest.to_string()).unwrap();
+        let (loaded, _) = read_manifest_with_mtime(dir.path()).unwrap().unwrap();
+        assert!(loaded.source_checkpoints.is_empty());
+    }
+
+    #[test]
+    fn source_observation_keeps_event_and_ingest_high_watermarks() {
+        let mut source = SourceCheckpoint {
+            state: SourceState::Error,
+            ..SourceCheckpoint::default()
+        };
+        source.observe(Some(200), 300, 1);
+        source.observe(Some(100), 250, 0);
+        source.observe(None, 400, 0);
+        assert_eq!(
+            source,
+            SourceCheckpoint {
+                last_event_at_ms: Some(200),
+                last_ingested_at_ms: Some(400),
+                pending_backlog: 0,
+                state: SourceState::Healthy,
+            }
+        );
+    }
 
     fn open(dir: &Path, clock: &Arc<TestClock>) -> Store<Arc<TestClock>> {
         Store::open_with_clock(dir, clock.clone()).unwrap()

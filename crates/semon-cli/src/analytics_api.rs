@@ -12,14 +12,14 @@ use semon_asi::query::{self, QueryResult, Request};
 use semon_sessions::ViewerAnalytics;
 use serde_json::{Value, json};
 
-use crate::{AnalyticsReport, AnalyticsSettings, admit_report_store};
+use crate::{AnalyticsReport, AnalyticsSettings, ReportAdmission, admit_report_store};
 
 const REPORT_SQL: &str = concat!(
     include_str!("analytics_spend.sql"),
     include_str!("analytics_completeness.sql"),
 );
 const CONFIG_LIMIT: u64 = 128 * 1024;
-const FACTS_LIMIT: u64 = 16 * 1024 * 1024;
+pub(crate) const FACTS_LIMIT: u64 = 16 * 1024 * 1024;
 
 pub(crate) struct Reports {
     executable: PathBuf,
@@ -70,9 +70,10 @@ impl Reports {
     }
 
     pub(crate) fn report(&self, report: AnalyticsReport) -> Result<Value, Value> {
-        let manifest = admit_report_store(&self.index_path, &self.store_root)
-            .map_err(|_| unavailable("store"))?
-            .ok_or_else(|| unavailable("store"))?;
+        let (manifest, _) =
+            admit_report_store(&self.index_path, &self.store_root, ReportAdmission::Data)
+                .map_err(|_| unavailable("store"))?
+                .ok_or_else(|| unavailable("store"))?;
         let hosts = json!(self.hostnames(&manifest));
         let spend = report == AnalyticsReport::Spend;
         let lanes = if spend {
@@ -120,6 +121,14 @@ impl ViewerAnalytics for Reports {
         self.report(AnalyticsReport::Completeness)
     }
 
+    fn checkpoints(&self) -> Result<Value, Value> {
+        crate::analytics_checkpoints::report(
+            &self.index_path,
+            &self.store_root,
+            self.machines.as_deref(),
+        )
+    }
+
     fn owner_interactions(&self, days: u32, host: Option<&str>) -> Result<Value, Value> {
         crate::analytics_owner_interactions::report(
             &self.executable,
@@ -132,7 +141,9 @@ impl ViewerAnalytics for Reports {
 
     fn pilot_attempts(&self, params: &BTreeMap<String, String>) -> Result<Value, Value> {
         crate::analytics_pilot_attempts::report(self.pilot_events.as_deref(), params, |start_ms| {
-            let manifest = admit_report_store(&self.index_path, &self.store_root).ok()??;
+            let (manifest, _) =
+                admit_report_store(&self.index_path, &self.store_root, ReportAdmission::Data)
+                    .ok()??;
             let result = query::run(
                 &self.executable,
                 &self.store_root,
@@ -226,6 +237,12 @@ pub(crate) fn read_regular_file(path: &Path, limit: u64) -> io::Result<Vec<u8>> 
 }
 
 fn received_hostname(root: &Path, id: &str) -> Option<String> {
+    let facts = read_json(&received_facts_path(root, id)?, FACTS_LIMIT).ok()?;
+    let host = facts["hostname"].as_str()?.trim();
+    (!host.is_empty() && !host.eq_ignore_ascii_case(id)).then(|| host.to_owned())
+}
+
+pub(crate) fn received_facts_path(root: &Path, id: &str) -> Option<PathBuf> {
     if !semon_sessions::machine_id::valid(id) || !fs::symlink_metadata(root).ok()?.is_dir() {
         return None;
     }
@@ -233,9 +250,7 @@ fn received_hostname(root: &Path, id: &str) -> Option<String> {
     if !fs::symlink_metadata(&dir).ok()?.is_dir() {
         return None;
     }
-    let facts = read_json(&dir.join("facts.json"), FACTS_LIMIT).ok()?;
-    let host = facts["hostname"].as_str()?.trim();
-    (!host.is_empty() && !host.eq_ignore_ascii_case(id)).then(|| host.to_owned())
+    Some(dir.join("facts.json"))
 }
 
 fn read_lanes(path: &Path) -> io::Result<Value> {

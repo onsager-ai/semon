@@ -15,14 +15,18 @@ use sha2::{Digest, Sha256};
 
 use crate::error::Error;
 use crate::input::{
-    ANALYTICS_TRANSFORM_VERSION, AnalyticsInput, InputBudget, SessionChange, encode_component,
+    ANALYTICS_TRANSFORM_VERSION, AdmittedBatch, AnalyticsInput, InputBudget, SessionChange,
+    encode_component,
 };
 use crate::parquet_io::read_batches;
 use crate::projection::{Cell, Row, project};
 use crate::schema::{Column, Kind, TABLES, Table, Type};
 use crate::store::{
-    Clock, SourceMissing, Store, T3SnapshotCheckpoint, TableBatch, Update, Versions,
+    Clock, SourceCheckpoints, SourceMissing, SourceState, Store, T3SnapshotCheckpoint, TableBatch,
+    Update, Versions,
 };
+
+const IDLE_CHECKPOINT_INTERVAL_MS: i64 = 60_000;
 
 /// The error from reading an input or writing its projected generation.
 #[derive(Debug)]
@@ -110,10 +114,14 @@ pub fn publish_cycle<C: Clock, I: AnalyticsInput>(
             .map_err(PublishError::Store)?;
         let durable_revision =
             crate::durable::append_export(store, &mut tables).map_err(PublishError::Store)?;
+        let source_checkpoints = session_checkpoints(store, &batch, false);
         if tables.is_empty()
             && durable_revision == store.manifest().durable_revision
             && !store.origin_identity_changed()
         {
+            store
+                .refresh_source_checkpoints(source_checkpoints)
+                .map_err(PublishError::Store)?;
             store.manifest().generation
         } else {
             store
@@ -121,6 +129,7 @@ pub fn publish_cycle<C: Clock, I: AnalyticsInput>(
                     tables,
                     durable_revision,
                     versions,
+                    source_checkpoints,
                     ..Update::default()
                 })
                 .map_err(PublishError::Store)?
@@ -142,6 +151,112 @@ pub fn publish_cycle<C: Clock, I: AnalyticsInput>(
         complete,
         committed_batch,
     })
+}
+
+fn session_checkpoints<C: Clock>(
+    store: &Store<C>,
+    batch: &AdmittedBatch,
+    managed_antigravity: bool,
+) -> SourceCheckpoints {
+    let now = store.now_ms();
+    let mut updates = BTreeMap::<String, Option<i64>>::new();
+    for change in &batch.changes {
+        let (source, event_at) = match change {
+            SessionChange::Admitted(session) => {
+                let event_at = [
+                    session.last_event_at_ms,
+                    session.session.started_at,
+                    session.session.ended_at,
+                ]
+                .into_iter()
+                .chain(session.steps.iter().map(|step| step.timestamp))
+                .chain(session.compactions.iter().map(|item| item.timestamp))
+                .flatten()
+                .max();
+                (session.session.harness.as_str(), event_at)
+            }
+            SessionChange::Pending { session_uid }
+            | SessionChange::SourceMissing { session_uid, .. }
+            | SessionChange::SourceRestored { session_uid }
+            | SessionChange::Removed { session_uid } => {
+                let Some(source) = uid_source(session_uid) else {
+                    continue;
+                };
+                (source, None)
+            }
+        };
+        let entry = updates.entry(source.to_ascii_lowercase()).or_default();
+        *entry = (*entry).max(event_at);
+    }
+    let namespace = &batch.namespace;
+    let previous = store.manifest().source_checkpoints.get(namespace);
+    let mut sources = BTreeMap::new();
+    if !managed_antigravity {
+        if let Some(previous) = previous {
+            sources.extend(
+                previous
+                    .iter()
+                    .filter(|(source, _)| source.as_str() != "t3")
+                    .map(|(source, checkpoint)| (source.clone(), checkpoint.clone())),
+            );
+        }
+        if previous.is_none() && store.manifest().checkpoints.contains_key(namespace) {
+            // An idle first pass on an existing v9 store can recover harness
+            // keys from the already open live map, even without a new batch.
+            for uid in store.live_map().keys() {
+                if uid.split_once('/').is_some_and(|(key, _)| key == namespace)
+                    && let Some(source) = uid_source(uid)
+                {
+                    sources.entry(source.to_owned()).or_default();
+                }
+            }
+        }
+    }
+    let pending = u64::from(!batch.complete);
+    for (source, event_at) in &updates {
+        let checkpoint = sources.entry(source.clone()).or_insert_with(|| {
+            previous
+                .and_then(|sources| sources.get(source))
+                .cloned()
+                .unwrap_or_default()
+        });
+        if managed_antigravity {
+            let state = checkpoint.state;
+            checkpoint.observe(*event_at, now, checkpoint.pending_backlog);
+            checkpoint.state = state;
+        } else {
+            checkpoint.observe(*event_at, now, pending);
+        }
+    }
+    // The cursor covers the whole origin. Until it drains, any known harness
+    // may still have work. Idle checks refresh on a one-minute cadence.
+    for (source, checkpoint) in &mut sources {
+        if updates.contains_key(source) {
+            continue;
+        }
+        if batch.complete
+            && (checkpoint.pending_backlog > 0
+                || checkpoint.state != SourceState::Healthy
+                || checkpoint
+                    .last_ingested_at_ms
+                    .is_none_or(|stamp| now.saturating_sub(stamp) >= IDLE_CHECKPOINT_INTERVAL_MS))
+        {
+            checkpoint.observe(None, now, 0);
+        } else {
+            checkpoint.pending_backlog = pending;
+        }
+    }
+    if sources.is_empty() && managed_antigravity {
+        BTreeMap::new()
+    } else {
+        BTreeMap::from([(namespace.clone(), sources)])
+    }
+}
+
+fn uid_source(uid: &str) -> Option<&str> {
+    let (_, source_and_session) = uid.split_once('/')?;
+    let (source, _) = source_and_session.split_once('/')?;
+    Some(source)
 }
 
 /// Publish the complete origin-local managed Antigravity snapshot under the
@@ -213,6 +328,35 @@ pub fn publish_t3_snapshot<C: Clock>(
         enrollment_id: enrollment_id.map(str::to_owned),
         sha256: hex::encode(Sha256::digest(serde_json::to_vec(&projected)?)),
     };
+    let now = store.now_ms();
+    let event_at = snapshot
+        .threads
+        .iter()
+        .map(|thread| thread.created_at.max(thread.updated_at))
+        .chain(snapshot.interactions.iter().map(|hour| hour.latest_at))
+        .chain(snapshot.waits.iter().flat_map(|wait| {
+            [Some(wait.issued_at), wait.resolved_at]
+                .into_iter()
+                .flatten()
+        }))
+        .chain(snapshot.runs.iter().flat_map(|run| {
+            [Some(run.requested_at), run.started_at, run.completed_at]
+                .into_iter()
+                .flatten()
+        }))
+        .max();
+    let mut source = store
+        .manifest()
+        .source_checkpoints
+        .get(machine)
+        .and_then(|sources| sources.get("t3"))
+        .cloned()
+        .unwrap_or_default();
+    source.observe(event_at, now, 0);
+    let source_checkpoints = BTreeMap::from([(
+        machine.to_owned(),
+        BTreeMap::from([("t3".to_owned(), source)]),
+    )]);
     if let Some(previous) = store.manifest().t3_snapshots.get(machine) {
         if previous.enrollment_id != checkpoint.enrollment_id {
             return Err(Error::invalid(format!(
@@ -220,12 +364,13 @@ pub fn publish_t3_snapshot<C: Clock>(
             )));
         }
         if previous == &checkpoint && !store.origin_identity_changed() {
+            store.refresh_source_checkpoints(source_checkpoints)?;
             return Ok(store.manifest().generation);
         }
     }
     let machine_key = Cell::Text(Some(machine.to_owned()));
     let mut tables = Vec::new();
-    for (table, observations) in crate::projection::t3::project(machine, snapshot, store.now_ms()) {
+    for (table, observations) in crate::projection::t3::project(machine, snapshot, now) {
         let mut rows = stored_rows(store, table)?;
         rows.retain(|row| row.get("machine_key") != Some(&machine_key));
         rows.extend(observations);
@@ -237,6 +382,7 @@ pub fn publish_t3_snapshot<C: Clock>(
     store.publish(&Update {
         tables,
         t3_snapshot: Some((machine.to_owned(), checkpoint)),
+        source_checkpoints,
         durable_revision: store.manifest().durable_revision,
         versions,
         ..Update::default()
@@ -249,6 +395,7 @@ fn update_for_batch<C: Clock>(
     versions: Versions,
     managed_antigravity: bool,
 ) -> crate::Result<Update> {
+    let source_checkpoints = session_checkpoints(store, &batch, managed_antigravity);
     let mut facts = BTreeMap::<&'static str, Vec<Row>>::new();
     let mut dimensions = BTreeMap::<&'static str, Vec<Row>>::new();
     let mut provenance = BTreeMap::new();
@@ -364,6 +511,7 @@ fn update_for_batch<C: Clock>(
         source_restored: source_restored.into_iter().collect(),
         t3_snapshot: None,
         checkpoints,
+        source_checkpoints,
         durable_revision,
         versions,
     })
@@ -813,6 +961,7 @@ mod tests {
         let price_version = format!("price-{id}");
         AdmittedSession {
             session_uid: uid.clone(),
+            last_event_at_ms: None,
             source_witness: SourceWitness::default(),
             derivation: crate::input::Derivation::default(),
             versions: RecordedVersions {
@@ -1198,14 +1347,12 @@ mod tests {
         );
         seed.checkpoints.insert("origin".into(), "origin:1".into());
         store.publish(&seed).unwrap();
+        let mut recent = session("one", Some("new"), "shell");
+        recent.last_event_at_ms = Some(1_700_000_003_000);
         let mut first = batch(
             "inventory:1",
             Reconciliation::Incremental,
-            vec![SessionChange::Admitted(Box::new(session(
-                "one",
-                Some("new"),
-                "shell",
-            )))],
+            vec![SessionChange::Admitted(Box::new(recent))],
         );
         first.complete = false;
         let last = batch(
@@ -1236,6 +1383,9 @@ mod tests {
         );
         assert!(store.manifest().source_missing.is_empty());
         assert_eq!(store.manifest().checkpoints[NAMESPACE], "inventory:1");
+        let freshness = &store.manifest().source_checkpoints[NAMESPACE]["codex"];
+        assert_eq!(freshness.pending_backlog, 1);
+        assert_eq!(freshness.last_ingested_at_ms, Some(100));
         clock.advance(200);
         let last =
             super::publish_cycle(&mut store, &mut input, NAMESPACE, versions(), budget).unwrap();
@@ -1248,6 +1398,10 @@ mod tests {
             }
         );
         assert_eq!(input.budgets, vec![budget, budget]);
+        let freshness = &store.manifest().source_checkpoints[NAMESPACE]["codex"];
+        assert_eq!(freshness.pending_backlog, 0);
+        assert_eq!(freshness.last_ingested_at_ms, Some(300));
+        assert_eq!(freshness.last_event_at_ms, Some(1_700_000_003_000));
         assert_eq!(input.checkpoints, vec![None, Some("inventory:1".into())]);
         assert_eq!(store.manifest().source_missing.len(), 1);
         assert_eq!(

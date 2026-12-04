@@ -5,7 +5,7 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use semon_asi::query::{self, Request};
 use serde_json::{Value, json};
 
-use crate::{admit_report_store, analytics_api::unavailable};
+use crate::{ReportAdmission, admit_report_store, analytics_api::unavailable};
 
 const SOURCES_SQL: &str = include_str!("analytics_owner_interaction_sources.sql");
 const COUNTS_SQL: &str = include_str!("analytics_owner_interactions.sql");
@@ -49,7 +49,7 @@ pub(crate) fn report(
     days: u32,
     host: Option<&str>,
 ) -> Result<Value, Value> {
-    let manifest = admit_report_store(index_path, store_root)
+    let (manifest, _) = admit_report_store(index_path, store_root, ReportAdmission::Data)
         .map_err(|_| unavailable("store"))?
         .ok_or_else(|| unavailable("store"))?;
     let generation = manifest.generation.to_string();

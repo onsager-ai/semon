@@ -307,41 +307,72 @@ fn qualify_store_paths(root: &Path) -> Result<(), Error> {
 /// Validate published shared custody without opening any native index.
 pub fn qualify_shared(root: &Path) -> Result<Option<semon_asi::Manifest>, Error> {
     qualify_store_paths(root)?;
-    let mut identities = BTreeMap::new();
-    if root.join("analytics/manifest.json").exists() {
-        let local = index_state(root)?;
-        let received = root.join("received-indexes");
-        directory(&received)?;
-        let mut states = vec![local.to_path_buf()];
-        match fs::read_dir(&received) {
-            Ok(entries) => {
-                for entry in entries {
-                    let entry = entry.map_err(|_| Error::new(ErrorKind::Io, Stage::Store))?;
-                    if entry
-                        .file_name()
-                        .to_str()
-                        .is_some_and(crate::machine_id::valid)
-                    {
-                        directory(&entry.path())?;
-                        states.push(entry.path());
-                    }
-                }
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(_) => return Err(Error::new(ErrorKind::Io, Stage::Store)),
-        }
-        for state in states {
-            if let Some(identity) = analytics_namespace::read_file(&state)?
-                && identities
-                    .insert(identity.namespace, identity.origin_incarnation)
-                    .is_some()
-            {
+    let identities = if root.join("analytics/manifest.json").exists() {
+        shared_identities(root)?
+    } else {
+        BTreeMap::new()
+    };
+    semon_asi::qualify_shared_store(root, &identities)
+        .map_err(|error| Error::store(error, Stage::Store))
+}
+
+/// Admit manifest metadata without opening the data or its live map.
+pub fn qualify_report_metadata(
+    root: &Path,
+) -> Result<Option<(semon_asi::Manifest, std::time::SystemTime)>, Error> {
+    qualify_store_paths(root)?;
+    let snapshot = semon_asi::store::read_manifest_with_mtime(root)
+        .map_err(|error| Error::store(error, Stage::Store))?;
+    if let Some((manifest, _)) = &snapshot {
+        if root.join("received-indexes").exists() {
+            semon_asi::store::validate_shared_producers(manifest, &shared_identities(root)?)
+                .map_err(|error| Error::store(error, Stage::Store))?;
+        } else {
+            let identity = analytics_namespace::read_file(index_state(root)?)?;
+            if identity.is_none_or(|identity| {
+                manifest.origin_incarnations.get(&identity.namespace)
+                    != Some(&identity.origin_incarnation)
+            }) {
                 return Err(Error::new(ErrorKind::BindingMismatch, Stage::Store));
             }
         }
     }
-    semon_asi::qualify_shared_store(root, &identities)
-        .map_err(|error| Error::store(error, Stage::Store))
+    Ok(snapshot)
+}
+
+fn shared_identities(root: &Path) -> Result<BTreeMap<String, String>, Error> {
+    let mut identities = BTreeMap::new();
+    let local = index_state(root)?;
+    let received = root.join("received-indexes");
+    directory(&received)?;
+    let mut states = vec![local.to_path_buf()];
+    match fs::read_dir(&received) {
+        Ok(entries) => {
+            for entry in entries {
+                let entry = entry.map_err(|_| Error::new(ErrorKind::Io, Stage::Store))?;
+                if entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(crate::machine_id::valid)
+                {
+                    directory(&entry.path())?;
+                    states.push(entry.path());
+                }
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(_) => return Err(Error::new(ErrorKind::Io, Stage::Store)),
+    }
+    for state in states {
+        if let Some(identity) = analytics_namespace::read_file(&state)?
+            && identities
+                .insert(identity.namespace, identity.origin_incarnation)
+                .is_some()
+        {
+            return Err(Error::new(ErrorKind::BindingMismatch, Stage::Store));
+        }
+    }
+    Ok(identities)
 }
 
 fn safe_ancestors(path: &Path) -> Result<(), Error> {

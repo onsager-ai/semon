@@ -402,6 +402,7 @@ pub trait ViewerAsi: Send + Sync {
 pub trait ViewerAnalytics: Send + Sync {
     fn spend(&self) -> Result<Value, Value>;
     fn completeness(&self) -> Result<Value, Value>;
+    fn checkpoints(&self) -> Result<Value, Value>;
     fn owner_interactions(&self, days: u32, host: Option<&str>) -> Result<Value, Value>;
     fn pilot_attempts(&self, params: &BTreeMap<String, String>) -> Result<Value, Value>;
 }
@@ -728,7 +729,7 @@ pub(crate) fn query_value<'a>(query: &'a str, key: &str) -> Option<&'a str> {
     })
 }
 
-fn authorized(request: &Request, query: &str, token: &str, port: u16) -> Option<bool> {
+fn local_host(request: &Request, port: u16) -> Option<&str> {
     if request
         .headers()
         .iter()
@@ -739,9 +740,11 @@ fn authorized(request: &Request, query: &str, token: &str, port: u16) -> Option<
         return None;
     }
     let host = request_header(request, "Host")?;
-    if host != format!("127.0.0.1:{port}") && host != format!("localhost:{port}") {
-        return None;
-    }
+    (host == format!("127.0.0.1:{port}") || host == format!("localhost:{port}")).then_some(host)
+}
+
+fn authorized(request: &Request, query: &str, token: &str, port: u16) -> Option<bool> {
+    local_host(request, port)?;
     if request.method() != &Method::Get {
         return None;
     }
@@ -774,15 +777,29 @@ fn post_authorized(request: &Request, token: &str, port: u16) -> bool {
 }
 
 fn get_cookie_authorized(request: &Request, token: &str, port: u16) -> bool {
+    request.method() == &Method::Get && local_analytics_authorized(request, token, port, false)
+}
+
+fn local_analytics_authorized(request: &Request, token: &str, port: u16, bearer: bool) -> bool {
+    let Some(host) = local_host(request, port) else {
+        return false;
+    };
     let headers = request.headers();
-    // Reuse the existing cookie/Host GET admission without its URL bootstrap.
-    // A browser's same-origin GET normally has no Origin header.
-    authorized(request, "", token, port).is_some()
-        && headers.iter().filter(|h| h.field.equiv("Cookie")).count() == 1
-        && headers.iter().filter(|h| h.field.equiv("Origin")).count() <= 1
-        && request_header(request, "Origin").is_none_or(|origin| {
-            request_header(request, "Host").is_some_and(|host| origin == format!("http://{host}"))
-        })
+    if headers.iter().filter(|h| h.field.equiv("Origin")).count() > 1
+        || request_header(request, "Origin")
+            .is_some_and(|origin| origin != format!("http://{host}"))
+    {
+        return false;
+    }
+    if bearer && let Some(value) = request_header(request, "Authorization") {
+        return headers
+            .iter()
+            .filter(|h| h.field.equiv("Authorization"))
+            .count()
+            == 1
+            && value.strip_prefix("Bearer ") == Some(token);
+    }
+    headers.iter().filter(|h| h.field.equiv("Cookie")).count() == 1
         && request_header(request, "Cookie").is_some_and(|cookies| {
             cookies
                 .split(';')
@@ -840,6 +857,7 @@ fn asi_reply(result: Result<Value, Value>) -> ViewerReply {
 
 const ASI_BODY_LIMIT: usize = 512 * 1024;
 const OWNER_INTERACTIONS_PATH: &str = "/api/analytics/owner-interactions";
+const CHECKPOINTS_PATH: &str = "/api/analytics/checkpoints";
 
 fn owner_interaction_params(query: &str) -> Option<(u32, Option<String>)> {
     let mut days = None;
@@ -1027,10 +1045,10 @@ impl Viewer {
             ));
         }
         let analytics = self.analytics.as_ref().ok_or_else(unavailable)?;
-        if path == "/api/analytics/spend" {
-            analytics.spend()
-        } else {
-            analytics.completeness()
+        match path {
+            "/api/analytics/spend" => analytics.spend(),
+            CHECKPOINTS_PATH => analytics.checkpoints(),
+            _ => analytics.completeness(),
         }
     }
 
@@ -1042,7 +1060,7 @@ impl Viewer {
             let analytics = path.starts_with("/api/analytics/");
             if analytics
                 && (query.split('&').any(credential_parameter)
-                    || (path != OWNER_INTERACTIONS_PATH
+                    || (!matches!(path, OWNER_INTERACTIONS_PATH | CHECKPOINTS_PATH)
                         && request_header(&request, "Authorization").is_none()))
             {
                 respond(
@@ -1098,6 +1116,7 @@ impl Viewer {
                     | "/api/analytics/completeness"
                     | "/api/analytics/pilot-attempts"
                     | OWNER_INTERACTIONS_PATH
+                    | CHECKPOINTS_PATH
             ) {
                 self.handle_analytics(request, path, query);
                 return;
@@ -1116,9 +1135,13 @@ impl Viewer {
             }
             return;
         }
-        if path == OWNER_INTERACTIONS_PATH {
+        if matches!(path, OWNER_INTERACTIONS_PATH | CHECKPOINTS_PATH) {
             if query.split('&').any(credential_parameter)
-                || !get_cookie_authorized(&request, &self.token, self.port)
+                || if path == CHECKPOINTS_PATH {
+                    !local_analytics_authorized(&request, &self.token, self.port, true)
+                } else {
+                    !get_cookie_authorized(&request, &self.token, self.port)
+                }
             {
                 respond(
                     request,
