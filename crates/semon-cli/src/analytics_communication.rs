@@ -419,7 +419,13 @@ pub(crate) fn report(
         "telemetryHosts": snapshots.keys().collect::<Vec<_>>(),
         "chiefThreadId": chief, "triageDirectoryAvailable": !audit.is_empty(),
     });
-    Ok(report.render(&window, filters.days, result.snapshot, sources, triage))
+    Ok(report.render(
+        &window,
+        filters.days,
+        manifest.generation.to_string(),
+        sources,
+        triage,
+    ))
 }
 
 #[cfg(test)]

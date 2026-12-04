@@ -3,9 +3,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use semon_asi::{
     projection::t3::{EtaExtract, Snapshot, WbMessage, valid_token},
-    query::{QueryResult, Request},
+    query::{MAX_REQUEST_BYTES, QueryResult, Request},
 };
-use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::{
@@ -237,7 +236,11 @@ fn lifecycle<'a>(
         .map(|(_, row)| row.observed_at);
     let mut eta = Eta::default();
     eta.observe(message.eta_at, None, false);
-    for (host, row) in replies.iter().filter(|(_, row)| row.kind == "status") {
+    for (host, row) in replies
+        .iter()
+        .take_while(|(_, row)| closed.is_none_or(|at| row.observed_at <= at))
+        .filter(|(_, row)| row.kind == "status")
+    {
         let text = evidence.extracts.get(&(
             *host,
             row.thread_id.as_str(),
@@ -246,7 +249,8 @@ fn lifecycle<'a>(
         ));
         eta.observe(row.eta_at, text.copied(), true);
     }
-    let past_eta = eta.current.is_some_and(|eta| now > eta);
+    let end = closed.unwrap_or(now);
+    let past_eta = eta.current.is_some_and(|eta| end > eta);
     let status =
         if closed.is_some() {
             "done"
@@ -267,7 +271,7 @@ fn lifecycle<'a>(
         lane,
         family,
         closed,
-        end: closed.unwrap_or(now),
+        end,
         status,
         eta,
         past_eta,
@@ -308,6 +312,41 @@ fn active_minutes<'a>(task: &Task<'_>, runs: impl Iterator<Item = &'a T3Run>) ->
     .sum()
 }
 
+fn load_pilot_runs(
+    keys: &[String],
+    since: i64,
+    now: i64,
+    mut query: impl FnMut(&Request) -> Result<QueryResult, Value>,
+    runs: &mut Vec<T3Run>,
+) -> Result<(), Value> {
+    let mut remaining = keys;
+    while !remaining.is_empty() {
+        let mut size = remaining.len().min(500);
+        let request = loop {
+            let request = evidence_request(since, since, now, true, None, &remaining[..size]);
+            if serde_json::to_vec(&request)
+                .expect("request serializes")
+                .len()
+                <= MAX_REQUEST_BYTES
+            {
+                break request;
+            }
+            if size == 1 {
+                return Err(unavailable("pilot_keys"));
+            }
+            size /= 2;
+        };
+        let result = query(&request)?;
+        runs.extend(
+            evidence(&result)?
+                .into_iter()
+                .filter_map(T3Run::from_task_evidence),
+        );
+        remaining = &remaining[size..];
+    }
+    Ok(())
+}
+
 fn spend_request(windows: &[Value], hosts: &str) -> Request {
     Request {
         query: SQL.to_owned(),
@@ -341,7 +380,7 @@ fn load_spend(
             if serde_json::to_vec(&request)
                 .expect("request serializes")
                 .len()
-                < 128 * 1024
+                <= MAX_REQUEST_BYTES
             {
                 break request;
             }
@@ -371,13 +410,12 @@ fn load_spend(
     Ok(())
 }
 
-#[derive(Default, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Default)]
 struct Rollup<'a> {
     task_count: usize,
     by_status: BTreeMap<&'a str, usize>,
-    planned: usize,
-    unplanned: usize,
+    planned_count: usize,
+    unplanned_count: usize,
     worker_active_minutes: f64,
     tokens: u64,
     exact_usd: f64,
@@ -391,8 +429,8 @@ impl Rollup<'_> {
     fn add(&mut self, task: &Task<'_>) {
         self.task_count += 1;
         *self.by_status.entry(task.status).or_default() += 1;
-        self.planned += usize::from(task.goal().is_some());
-        self.unplanned += usize::from(task.goal().is_none());
+        self.planned_count += usize::from(task.goal().is_some());
+        self.unplanned_count += usize::from(task.goal().is_none());
         self.worker_active_minutes += task.active;
         self.tokens += task.spend.tokens;
         self.exact_usd += task.spend.exact_usd;
@@ -400,6 +438,21 @@ impl Rollup<'_> {
         self.estimate_minutes += task.estimate().unwrap_or_default();
         self.actual_wall_clock_minutes += task.actual().unwrap_or_default();
         self.concurrent_task_overlap_count += usize::from(task.overlap);
+    }
+
+    fn render(&self) -> Value {
+        json!({
+            "taskCount": self.task_count, "byStatus": self.by_status,
+            "plannedCount": self.planned_count, "unplannedCount": self.unplanned_count,
+            "plannedShare": (self.task_count > 0)
+                .then(|| self.planned_count as f64 / self.task_count as f64),
+            "unplannedShare": (self.task_count > 0)
+                .then(|| self.unplanned_count as f64 / self.task_count as f64),
+            "workerActiveMinutes": self.worker_active_minutes, "tokens": self.tokens,
+            "exactUsd": self.exact_usd, "exactPlusProxyUsd": self.exact_plus_proxy_usd,
+            "estimateMinutes": self.estimate_minutes, "actualWallClockMinutes": self.actual_wall_clock_minutes,
+            "concurrentTaskOverlapCount": self.concurrent_task_overlap_count,
+        })
     }
 }
 
@@ -423,7 +476,7 @@ fn render(tasks: &[Task<'_>], now: i64, days: i64, snapshot: String) -> Value {
         .into_iter()
         .map(|(goal, rollup)| {
             json!({
-                "goalId": goal, "planned": goal.is_some(), "totals": rollup,
+                "goalId": goal, "planned": goal.is_some(), "totals": rollup.render(),
             })
         })
         .collect();
@@ -431,14 +484,14 @@ fn render(tasks: &[Task<'_>], now: i64, days: i64, snapshot: String) -> Value {
         .into_iter()
         .map(|(lane, (rollup, mut ratios))| {
             json!({
-                "lane": lane, "totals": rollup, "calibratedTaskCount": ratios.len(),
+                "lane": lane, "totals": rollup.render(), "calibratedTaskCount": ratios.len(),
                 "calibrationRatio": median(&mut ratios),
             })
         })
         .collect();
     json!({
         "schema": "semon-analytics-tasks/v1", "generatedAt": timestamp(now),
-        "asiSnapshot": snapshot, "windowDays": days, "totals": totals, "byGoal": goals,
+        "asiSnapshot": snapshot, "windowDays": days, "totals": totals.render(), "byGoal": goals,
         "byLane": lanes, "tasks": tasks.iter().map(Task::render).collect::<Vec<_>>(),
     })
 }
@@ -483,17 +536,23 @@ pub(crate) fn report(
             replies.entry(id).or_default().push((host, row));
         }
     }
-    let dispatches = TaskDispatches::load(
-        backend.pilot_events(),
-        &openings
-            .values()
-            .filter(|(_, row)| row.observed_at >= since)
-            .map(|(host, row)| (*host, row.thread_id.as_str()))
-            .collect(),
-    )?;
+    let retained = openings
+        .values()
+        .filter(|(_, row)| row.observed_at >= since);
+    // A worker can be dispatched before the task opens and still overlap it.
+    let dispatch_start = retained
+        .clone()
+        .map(|(_, row)| row.observed_at)
+        .min()
+        .unwrap_or(since)
+        - DAY_MS;
+    let parents = retained
+        .map(|(host, row)| (*host, row.thread_id.as_str()))
+        .collect();
+    let dispatches = TaskDispatches::load(backend.pilot_events(), &parents, dispatch_start)?;
     let result = backend.query(
         &manifest,
-        &evidence_request(since, since, now, true, None, &dispatches.keys()),
+        &evidence_request(since, since, now, true, None, &[]),
     )?;
     let rows = evidence(&result)?;
     let mut threads = Threads::from_snapshots(&snapshots);
@@ -505,13 +564,21 @@ pub(crate) fn report(
         .filter(|row| row.kind == "wait")
         .copied()
         .collect();
-    let runs: Vec<_> = rows
+    let mut runs: Vec<_> = rows
         .iter()
         .filter(|row| row.kind == "run")
         .filter_map(|row| T3Run::from_task_evidence(*row))
         .collect();
+    let base_run_count = runs.len();
+    load_pilot_runs(
+        &dispatches.keys(),
+        since,
+        now,
+        |request| backend.query(&manifest, request),
+        &mut runs,
+    )?;
     let mut by_family = BTreeMap::<_, Vec<_>>::new();
-    for run in &runs {
+    for run in &runs[..base_run_count] {
         if threads.is_subagent(&run.machine_key, &run.thread_id) {
             by_family
                 .entry((
@@ -705,6 +772,21 @@ mod tests {
         second.eta.initial = Some(20 * MINUTE);
         let report = render(&[task, second], 55 * MINUTE, 30, "1".into());
         assert_eq!(report["byGoal"][0]["planned"], false);
+        for totals in [
+            &report["totals"],
+            &report["byGoal"][0]["totals"],
+            &report["byLane"][0]["totals"],
+        ] {
+            assert_eq!(totals["plannedCount"], 0);
+            assert_eq!(totals["unplannedCount"], 2);
+            assert_eq!(totals["plannedShare"], 0.0);
+            assert_eq!(totals["unplannedShare"], 1.0);
+            assert!(totals.get("planned").is_none());
+            assert!(totals.get("unplanned").is_none());
+        }
+        let empty = render(&[], 55 * MINUTE, 30, "1".into());
+        assert!(empty["totals"]["plannedShare"].is_null());
+        assert!(empty["totals"]["unplannedShare"].is_null());
         assert_eq!(report["byLane"][0]["calibrationRatio"], 3.0);
         assert_eq!(report["byLane"][0]["calibratedTaskCount"], 2);
 
@@ -723,6 +805,77 @@ mod tests {
         evidence.waits = &[];
         assert_eq!(status(&evidence, 55 * MINUTE), "late");
         assert_eq!(status(&evidence, 10 * MINUTE), "open");
+    }
+
+    #[test]
+    fn closed_tasks_use_the_eta_at_completion() {
+        let opening = message("task", 0);
+        let mut revision = message("status", MINUTE);
+        revision.eta_at = Some(10 * MINUTE);
+        let mut late_status = message("status", 15 * MINUTE);
+        late_status.eta_at = Some(30 * MINUTE);
+        for (completed_at, past_eta) in [(8 * MINUTE, false), (12 * MINUTE, true)] {
+            let result = message("result", completed_at);
+            let evidence = TaskEvidence {
+                replies: &Replies::from([(
+                    "id",
+                    vec![
+                        ("host", &revision),
+                        ("host", &result),
+                        ("host", &late_status),
+                    ],
+                )]),
+                extracts: &Extracts::new(),
+                waits: &[],
+                threads: &Threads::default(),
+                chief: None,
+            };
+            let task = lifecycle("id", ("host", &opening), "lane", &evidence, 20 * MINUTE);
+            let rendered = task.render();
+            assert_eq!(rendered["status"], "done");
+            assert_eq!(rendered["isPastEta"], past_eta);
+            assert_eq!(rendered["etaAt"], json!(timestamp(10 * MINUTE)));
+            assert_eq!(rendered["etaRevisionCount"], 0);
+            assert_eq!(rendered["etaCompliance"]["statusRepliesTotal"], 1);
+            assert_eq!(rendered["etaCompliance"]["withFooterEta"], 1);
+            assert_eq!(rendered["replies"].as_array().unwrap().len(), 3);
+        }
+    }
+
+    #[test]
+    fn pilot_lookup_batches_cover_all_keys_within_request_limit() {
+        let keys: Vec<_> = (0..500)
+            .map(|index| format!("r:{index}{}", "x".repeat(260)))
+            .collect();
+        let mut queried = Vec::<String>::new();
+        let mut batches = 0;
+        let mut runs = Vec::new();
+        load_pilot_runs(
+            &keys,
+            0,
+            MINUTE,
+            |request| {
+                batches += 1;
+                assert!(serde_json::to_vec(request).unwrap().len() <= MAX_REQUEST_BYTES);
+                let batch: Vec<String> =
+                    serde_json::from_str(request.params[5].as_str().unwrap()).unwrap();
+                queried.extend(batch);
+                Ok(QueryResult {
+                    asi_schema_version: semon_asi::schema::ASI_SCHEMA_VERSION,
+                    snapshot: "1".into(),
+                    columns: Vec::new(),
+                    rows: Vec::new(),
+                    row_count: 0,
+                    truncated: false,
+                    elapsed_ms: 0,
+                    data_notice: String::new(),
+                })
+            },
+            &mut runs,
+        )
+        .unwrap();
+        assert!(batches > 1);
+        assert_eq!(queried, keys);
     }
 
     #[test]

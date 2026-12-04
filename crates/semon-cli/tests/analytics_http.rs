@@ -91,7 +91,7 @@ fn task_and_communication_reports_join_three_body_free_hosts() {
         completed_at: Some(opened + 50 * minute),
     };
     let local = Snapshot {
-        threads: vec![thread("manager", None), thread("worker", Some("manager"))],
+        threads: vec![thread("manager", None), thread("worker", None)],
         runs: vec![run],
         wb_messages: vec![
             task,
@@ -273,7 +273,7 @@ fn task_and_communication_reports_join_three_body_free_hosts() {
 
     let dispatch = json!({
         "schema":"awb-pilot/v1", "event":"dispatch", "host":local_host,
-        "ts_utc": DateTime::<Utc>::from_timestamp_millis(opened).unwrap().to_rfc3339(),
+        "ts_utc": DateTime::<Utc>::from_timestamp_millis(opened - 3 * minute).unwrap().to_rfc3339(),
         "attempt_id":"fixture-attempt", "attempt_n":1, "lane":"fixture-lane",
         "job_kind":"repo-change", "tier":"sol", "model":"fixture",
         "parent_thread_id":"manager", "child_run_id":"worker-run", "child_thread_id":"worker"
@@ -355,9 +355,14 @@ fn task_and_communication_reports_join_three_body_free_hosts() {
             assert_eq!(task["goalId"], "weekly-1");
             assert_eq!(task["lane"], "fixture-lane");
             assert_eq!(task["etaRevisionCount"], 1);
+            assert_eq!(task["isPastEta"], true);
             assert_eq!(task["actualWallClockMinutes"], 30.0);
             assert_eq!(task["workerActiveMinutes"], 30.0);
             assert_eq!(body["byLane"][0]["calibrationRatio"], 3.0);
+            assert_eq!(body["totals"]["plannedCount"], 1);
+            assert_eq!(body["totals"]["unplannedCount"], 0);
+            assert_eq!(body["totals"]["plannedShare"], 1.0);
+            assert_eq!(body["totals"]["unplannedShare"], 0.0);
         } else {
             let hosts = body["sources"]["telemetryHosts"].as_array().unwrap();
             assert!(hosts.contains(&json!(local_host)));

@@ -392,6 +392,7 @@ impl TaskDispatches {
     pub(crate) fn load(
         path: Option<&Path>,
         openings: &std::collections::BTreeSet<(&str, &str)>,
+        start_ms: i64,
     ) -> Result<Self, Value> {
         if openings.is_empty() {
             return Ok(Self(vec![]));
@@ -402,7 +403,8 @@ impl TaskDispatches {
         let (mut attempts, _) = fold(
             content.as_deref().unwrap_or_default(),
             &filters,
-            DateTime::<Utc>::MIN_UTC,
+            DateTime::from_timestamp_millis(start_ms)
+                .expect("task dispatch window within UTC range"),
         );
         attempts.retain_mut(|attempt| {
             attempt.host = crate::analytics_t3_snapshots::normalize(&attempt.host);

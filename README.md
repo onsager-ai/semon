@@ -156,6 +156,12 @@ snapshots when running the CLI or the local Viewer.
 Task reporting uses AWB footer IDs to correlate exact replies and attribute
 goals. The window selects tasks by opening time. Each task's spend and
 worker time use its full lifetime through the first result or report time.
+ETA revisions and compliance use status replies through the first result.
+The report compares the final ETA with completion time for done tasks and
+with report time for open tasks. Overall, by-goal, and by-lane totals include
+`plannedCount`, `unplannedCount`, `plannedShare`, and `unplannedShare`.
+Shares are null for empty totals.
+Pilot dispatch lookup starts one day before the earliest task in the window.
 Runs are counted once per task. Overlapping task windows can attribute the
 same usage to several tasks. The report flags those tasks and includes
 priced-token coverage for each task.
