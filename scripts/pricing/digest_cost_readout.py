@@ -428,6 +428,10 @@ def apply_price(row):
         return
 
     cache_unknown = row.get("cache_unknown", False)
+    if row["model_key"].startswith("onsager/codex/") and not model.startswith(
+            ("gpt-", "o1", "o3", "o4")):
+        row["method"] = "unpriced"
+        return
     rates = rates_for(model, row["date_key"], row.get("context_threshold", 0))
     if rates is None or not row["total_tokens"]:
         row["method"] = "unpriced"

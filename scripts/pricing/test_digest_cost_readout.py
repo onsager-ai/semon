@@ -2208,6 +2208,25 @@ class DigestCostReadoutTests(unittest.TestCase):
         self.assertEqual(methods["proxy:gpt-6.2-sol"]["usd_est"], 0.25)
         self.assertEqual(methods["exact"]["usd_est"], 0.5)
 
+    def test_codex_gateway_fallback_only_prices_openai_models(self):
+        rows = [
+            json.loads(step(model_key=f"onsager/codex/{model}")[1])
+            for model in ("claude-haiku-5-5", "gemini-4-neon", "gpt-6.2-sol",
+                          "gpt-6.2-astra", "gpt-6-luna")
+        ]
+        for row in rows:
+            digest.apply_price(row)
+
+        by_model = {row["model_key"]: row for row in rows}
+        for model in ("claude-haiku-5-5", "gemini-4-neon"):
+            row = by_model[f"onsager/codex/{model}"]
+            self.assertEqual(row["method"], "unpriced")
+            self.assertIsNone(row["usd_est"])
+        for model in ("gpt-6.2-sol", "gpt-6.2-astra", "gpt-6-luna"):
+            row = by_model[f"onsager/codex/{model}"]
+            self.assertEqual(row["method"], f"proxy:{model}")
+            self.assertIsNotNone(row["usd_est"])
+
     def test_unknown_rates_are_reported_without_overstating_fact_step_coverage(self):
         report = readout([anti(), step(model_key="onsager/codex/gpt-unknown"),
                           step(model_key="other", usd_est=0.25)])
