@@ -952,13 +952,15 @@ impl Viewer {
                 let reply = if request.method() == &Method::Get {
                     let now = crate::model::now_ms();
                     let snapshot = access.management_snapshot();
+                    let stalls = self.core.management_stalls(now);
                     json_reply(
                         200,
                         json!({
                             "now": now,
                             "snapshot_unavailable": snapshot.is_err(),
                             "snapshot": snapshot.ok().flatten(),
-                            "stalls": self.core.management_stalls(now),
+                            "stalls": stalls.stalls,
+                            "unready_stall_sources": stalls.unready_stall_sources,
                         }),
                     )
                 } else {
