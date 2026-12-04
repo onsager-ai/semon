@@ -86,6 +86,7 @@ pub(crate) fn run_received(args: MaterializeArgs, received: ReceivedArgs) -> Res
                 started,
                 &mut skipped,
                 &mut warned,
+                &mut next_retirement,
             )?;
             // The store is shared by all targets, whose writers are recreated
             // each pass. Keep the watch deadline across passes and origins.
@@ -441,6 +442,7 @@ fn drain_targets<'a>(
     started: Instant,
     skipped: &mut SkippedReceived,
     warned: &mut BTreeSet<String>,
+    next_retirement: &mut Instant,
 ) -> Result<(usize, bool, Option<&'a str>), String> {
     let rotate = targets.len() > 1 && (args.max_batches.is_some() || args.max_wall_time.is_some());
     if rotate {
@@ -457,6 +459,12 @@ fn drain_targets<'a>(
     let mut first = true;
     let mut last_served = None;
     while let Some(mut target) = targets.pop_front() {
+        if args.watch && !stop.is_stopped() && Instant::now() >= *next_retirement {
+            if let Err(error) = retire_received_store(root) {
+                eprintln!("analytics retirement: {error}");
+            }
+            *next_retirement = Instant::now() + RETIREMENT_CADENCE;
+        }
         let max_wall_time = args
             .max_wall_time
             .map(|limit| limit.saturating_sub(started.elapsed()));

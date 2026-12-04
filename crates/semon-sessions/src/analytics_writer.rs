@@ -50,7 +50,7 @@ pub enum RetirementSchedule {
     Periodic,
     /// Retire before each compaction and fail the one-shot request on error.
     BeforeCompaction,
-    /// A receiver watch schedules maintenance across short-lived writers.
+    /// A receiver watch schedules maintenance on the periodic cadence.
     ReceiverWatch,
 }
 
@@ -917,7 +917,7 @@ impl Scheduler {
             cooldown_until: None,
             next_cycle: now,
             retirement,
-            next_retirement: (retirement == RetirementSchedule::Periodic)
+            next_retirement: (retirement != RetirementSchedule::BeforeCompaction)
                 .then_some(now.saturating_add(duration_ms(RETIREMENT_CADENCE))),
         }
     }
@@ -2629,6 +2629,7 @@ mod tests {
             &store_root,
         );
         config.interval = Duration::ZERO;
+        config.retirement = RetirementSchedule::ReceiverWatch;
         let handle = start_with_clock(config, Arc::clone(&clock));
         let deadline = Instant::now() + Duration::from_secs(10);
         assert_eq!(
