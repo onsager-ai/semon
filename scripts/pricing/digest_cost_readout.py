@@ -76,6 +76,7 @@ ANTI_TURNS = r"""
  SELECT CAST(strftime(t.started_at, '%Y%m%d') AS INTEGER) AS date_key,
         t.started_at,
         coalesce(m.display_name, s.machine_key) AS host,
+        origin.unique_hostname AS hostname,
         CASE WHEN s.repo_key = 'unknown' THEN coalesce(thread.repo_key, s.repo_key) ELSE s.repo_key END AS repo_key,
         thread.workspace_root,
         coalesce(t.executed_model, t.selected_model, 'unknown') AS model_key,
@@ -88,12 +89,20 @@ ANTI_TURNS = r"""
         t.usd_est
  FROM fact_turn t JOIN dim_session s USING (session_uid)
  LEFT JOIN dim_machine m ON m.machine_key = s.machine_key
+ LEFT JOIN origin_hosts origin ON origin.machine_key = s.machine_key
  LEFT JOIN anti_thread_lookup thread ON thread.session_uid = t.session_uid AND thread.run_id = t.run_id
  WHERE s.harness_key = 'antigravity' AND t.run_id IS NOT NULL
    AND t.started_at >= {start} AND t.started_at < {end}
 """
 
-THREAD_LOOKUPS = r"""thread_lookup AS (
+THREAD_LOOKUPS = r"""hostnames AS (
+ SELECT machine_key, json_extract_string(CAST(? AS VARCHAR), concat('/', machine_key)) AS hostname
+ FROM dim_machine
+), origin_hosts AS (
+ SELECT machine_key,
+        CASE WHEN count(*) OVER (PARTITION BY hostname) = 1 THEN hostname END AS unique_hostname
+ FROM hostnames
+), thread_lookup AS (
  SELECT th.machine_key, th.thread_id, th.root_thread_id, th.repo_key, th.workspace_root
  FROM dim_t3_thread th
 ), step_thread_lookup AS (
@@ -119,8 +128,8 @@ THREAD_LOOKUPS = r"""thread_lookup AS (
         END AS repo_key,
         coalesce(root.workspace_root, th.workspace_root) AS workspace_root
  FROM fact_antigravity_run a JOIN dim_session s USING (session_uid)
- JOIN dim_machine m ON m.machine_key = s.machine_key
- JOIN thread_lookup th ON th.machine_key = m.display_name AND th.thread_id = a.thread_id
+ JOIN origin_hosts origin ON origin.machine_key = s.machine_key
+ JOIN thread_lookup th ON th.machine_key = origin.unique_hostname AND th.thread_id = a.thread_id
  LEFT JOIN thread_lookup root ON root.machine_key = th.machine_key AND root.thread_id = th.root_thread_id
  QUALIFY row_number() OVER (PARTITION BY a.session_uid, a.run_id
                             ORDER BY a.started_at DESC NULLS LAST, a.thread_id, th.machine_key) = 1
@@ -137,6 +146,7 @@ AGGREGATE_SQL = rf"""
 period_steps AS (
  SELECT f.date_key,
         m.display_name AS host,
+        s.machine_key, origin.unique_hostname AS hostname,
         CASE WHEN f.repo_key = 'unknown' THEN coalesce(thread.repo_key, f.repo_key) ELSE f.repo_key END AS repo_key,
         thread.workspace_root,
         CASE WHEN thread.workspace_root IS NULL THEN s.native_session_id END AS native_session_id,
@@ -147,12 +157,13 @@ period_steps AS (
         f.cache_write_5m_tokens, f.cache_write_1h_tokens, f.usd_est
  FROM fact_step f JOIN dim_session s USING (session_uid)
  LEFT JOIN dim_machine m ON m.machine_key = s.machine_key
- LEFT JOIN step_thread_lookup thread ON thread.machine_key = m.display_name
+ LEFT JOIN origin_hosts origin ON origin.machine_key = s.machine_key
+ LEFT JOIN step_thread_lookup thread ON thread.machine_key = origin.unique_hostname
       AND thread.native_session_id = s.native_session_id AND s.harness_key = 'codex'
  WHERE f.usage_owner = 'exclusive' AND s.harness_key IN ('claude', 'codex')
    AND f.date_key BETWEEN CAST(? AS INTEGER) AND CAST(? AS INTEGER)
 ), step_groups AS (
- SELECT date_key, host, repo_key, workspace_root, native_session_id, harness_key,
+ SELECT date_key, host, machine_key, hostname, repo_key, workspace_root, native_session_id, harness_key,
         model_key, cache_unknown, is_priced, context_threshold,
         sum(input_tokens) AS input_tokens, sum(output_tokens) AS output_tokens,
         sum(cache_read_tokens) AS cache_read_tokens,
@@ -164,7 +175,7 @@ period_steps AS (
         sum(usd_est) AS usd_est
  FROM period_steps GROUP BY ALL
 ), anti_turns AS ({ANTI_TURNS.format(start="CAST(? AS TIMESTAMPTZ)", end="CAST(? AS TIMESTAMPTZ)")}), anti_groups AS (
- SELECT date_key, host, repo_key, workspace_root, model_key, has_executed_model, is_priced,
+ SELECT date_key, host, hostname, repo_key, workspace_root, model_key, has_executed_model, is_priced,
         count(*) AS calls,
         sum(input_tokens) AS input_tokens, sum(output_tokens) AS output_tokens,
         sum(cache_read_tokens) AS cache_read_tokens, sum(cache_write_tokens) AS cache_write_tokens,
@@ -324,7 +335,9 @@ class WarehouseSnapshotChanged(Exception):
 
 
 class WarehouseQueryTruncated(ValueError):
-    pass
+    def __init__(self, snapshot):
+        super().__init__("ASI query result was truncated")
+        self.snapshot = snapshot
 
 
 class WarehouseStepsTruncated(Exception):
@@ -343,7 +356,7 @@ def query(semon, sql, params, *, cache=None):
     if "error" in data:
         raise ValueError(data["error"])
     if data.get("truncated"):
-        raise WarehouseQueryTruncated("ASI query result was truncated")
+        raise WarehouseQueryTruncated(data.get("snapshot"))
     return data
 
 
@@ -392,21 +405,31 @@ def today_steps(semon, day_key, *, snapshot=None, cache=None):
 def report_aggregate(semon, params, *, cache=None):
     try:
         return query(semon, SQL, params, cache=cache)
-    except WarehouseQueryTruncated:
-        pass
+    except WarehouseQueryTruncated as error:
+        snapshot = error.snapshot
 
     # The complete payload orders groups within a fixed warehouse snapshot.
     rows = []
-    snapshot = None
+    page_limit = AGGREGATE_PAGE_SIZE
     while True:
-        page_sql = SQL + f"ORDER BY kind, payload LIMIT {AGGREGATE_PAGE_SIZE} OFFSET {len(rows)}\n"
-        page = query(semon, page_sql, params, cache=cache)
+        page_sql = SQL + f"ORDER BY kind, payload LIMIT {page_limit} OFFSET {len(rows)}\n"
+        try:
+            page = query(semon, page_sql, params, cache=cache)
+        except WarehouseQueryTruncated as error:
+            if error.snapshot is not None:
+                if snapshot is not None and snapshot != error.snapshot:
+                    raise WarehouseSnapshotChanged from error
+                snapshot = error.snapshot
+            if page_limit == 1:
+                raise
+            page_limit //= 2
+            continue
         page_snapshot = page.get("snapshot")
         if page_snapshot is None or (snapshot is not None and snapshot != page_snapshot):
             raise WarehouseSnapshotChanged
         snapshot = page_snapshot
         rows.extend(page["rows"])
-        if len(page["rows"]) < AGGREGATE_PAGE_SIZE:
+        if len(page["rows"]) < page_limit:
             return {"snapshot": snapshot, "rows": rows}
 
 
@@ -476,48 +499,82 @@ def native_index_path(state_dir, cache):
     if stem.is_dir():
         stem = stem / "sessions-index"
     stem = stem.with_suffix("")
-    rebuilt = sorted(stem.parent.glob(f"{stem.name}.rebuilt-*.sqlite3"))
-    if len(rebuilt) == 1:
-        return rebuilt[0]
-    return stem.parent / f"{stem.name}.sqlite3"
+    base = stem.with_name(f"{stem.name}.sqlite3")
+    candidates = []
+    for path in chain((base,), stem.parent.glob(f"{stem.name}.rebuilt-*.sqlite3")):
+        if not path.is_file():
+            continue
+        rebuilt = None
+        if path != base:
+            rebuilt = re.fullmatch(r"rebuilt-([0-9]+)-([0-9]+)", path.stem.removeprefix(f"{stem.name}."))
+            if not rebuilt or path.is_symlink():
+                continue
+        try:
+            uri = path.absolute().as_uri() + "?mode=ro"
+            with closing(sqlite3.connect(uri, uri=True, timeout=5)) as db:
+                db.execute("BEGIN")
+                schema, = db.execute("PRAGMA user_version").fetchone()
+                parser = db.execute("SELECT value FROM meta WHERE key = 'cache_version'").fetchone()
+            if schema <= 0 or parser is None or not re.fullmatch(r"[0-9]+", parser[0]):
+                continue
+            version = schema, int(parser[0])
+            if rebuilt and version != (int(rebuilt[1]), int(rebuilt[2])):
+                continue
+            candidates.append((version, path.stat().st_mtime_ns, path))
+        except (sqlite3.DatabaseError, OSError, TypeError, ValueError):
+            # An index may be missing or replaced during publication.
+            continue
+    return max(candidates, key=lambda candidate: candidate[:2])[2] if candidates else base
 
 
-def resolve_native_workspaces(groups, projects, received_dir, local_index):
+def workspace_origins(received_dir, local_index):
+    """Bind each warehouse machine key to its canonical hostname and native index."""
+    origins = defaultdict(list)
+
+    def add_origin(index, hostname):
+        # The materializer creates this binding beside each local or received index.
+        try:
+            identity = json.loads(index.with_name("analytics-namespace").read_text(encoding="utf-8"))
+            namespace = identity["namespace"]
+        except (OSError, ValueError, KeyError, TypeError):
+            return
+        if (identity.get("format") == "semon-producer-1" and isinstance(namespace, str)
+                and re.fullmatch(r"origin-[0-9a-f]{64}", namespace)):
+            origins[namespace].append((hostname, index))
+
+    add_origin(local_index, socket.gethostname())
+    for facts_path in received_dir.glob("*/facts.json"):
+        try:
+            hostname = json.loads(facts_path.read_text(encoding="utf-8"))["hostname"]
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+        # The receiver uses the enrollment ID when no valid hostname was reported.
+        if isinstance(hostname, str) and hostname and hostname != facts_path.parent.name:
+            add_origin(native_index_path(facts_path.parent, None), hostname)
+    return {key: matches[0] for key, matches in origins.items() if len(matches) == 1}
+
+
+def resolve_native_workspaces(groups, projects, origins):
     """Fill missing step workspaces from the native index for each warehouse session."""
     project_hosts = {host for host, _ in projects}
     pending = defaultdict(lambda: defaultdict(list))
     for kind, row in groups:
         if kind == "step":
             native_id = row.pop("native_session_id", None)
-            host = row.get("host")
-            if native_id and host in project_hosts and row.get("workspace_root") is None:
-                pending[host][row["harness_key"], native_id].append(row)
-    if not pending:
-        return
-
-    indexes = defaultdict(list)
-    if local_index.is_file():
-        indexes[socket.gethostname()].append(local_index)
-    for index in received_dir.glob("*/sessions-index.sqlite3"):
-        try:
-            host = json.loads(index.with_name("facts.json").read_text(encoding="utf-8"))["hostname"]
-        except (OSError, ValueError, KeyError, TypeError):
-            continue
-        if isinstance(host, str) and host:
-            indexes[host].append(index)
+            origin = row.get("machine_key")
+            if (native_id and origin in origins and row.get("hostname") in project_hosts
+                    and row.get("workspace_root") is None):
+                pending[origin][row["harness_key"], native_id].append(row)
     sql = """
         SELECT min(f.cwd)
         FROM dim_session d JOIN files f ON d.source = f.file_id
         WHERE d.harness = ? AND d.native_id = ? AND f.cwd <> ''
         HAVING min(f.cwd) = max(f.cwd)
     """
-    for host, sessions in pending.items():
-        paths = indexes[host]
-        if len(paths) != 1:
-            # A shared hostname cannot identify the owning native index.
-            continue
+    for origin, sessions in pending.items():
+        _, path = origins[origin]
         try:
-            uri = paths[0].absolute().as_uri() + "?mode=ro"
+            uri = path.absolute().as_uri() + "?mode=ro"
             with closing(sqlite3.connect(uri, uri=True, timeout=5)) as db:
                 db.execute("BEGIN")
                 workspaces = {key: db.execute(sql, key).fetchone() for key in sessions}
@@ -1901,7 +1958,7 @@ def cost_readout(groups, meta_row, today, *, snapshot, generated=None,
         row["kind"] = kind
         if kind == "antigravity":
             row["harness_key"] = "antigravity"
-        row["lane"] = lane(row["repo_key"], row.get("host"), row.pop("workspace_root", None), peer_lanes)
+        row["lane"] = lane(row["repo_key"], row.get("hostname"), row.pop("workspace_root", None), peer_lanes)
         apply_price(row)
         current, prior = (today_anti, week_anti) if kind == "antigravity" else (today_steps, week_steps)
         if row["date_key"] == today_key:
@@ -2199,8 +2256,13 @@ def main():
         default_manifest = analytics_manifest_path(args.cache)
         store_dir = default_manifest.parent.parent
         peer_lanes = read_peer_lanes(args.peers_file)
+        origins = workspace_origins(
+            args.received_indexes_dir or store_dir / "received-indexes",
+            args.local_index_db or native_index_path(store_dir.parent, args.cache),
+        )
         window_end_utc = utc_string(window_end)
         params = (
+            json.dumps({key: hostname for key, (hostname, _) in origins.items()}),
             date_key(today), window_end_utc,
             date_key(beginning), date_key(today),
             utc_string(midnight(beginning)), window_end_utc,
@@ -2228,11 +2290,7 @@ def main():
                 groups.append((kind, json.loads(payload)))
         if meta_row is None:
             raise ValueError("warehouse metadata is missing")
-        resolve_native_workspaces(
-            groups, peer_lanes[0],
-            args.received_indexes_dir or store_dir / "received-indexes",
-            args.local_index_db or native_index_path(store_dir.parent, args.cache),
-        )
+        resolve_native_workspaces(groups, peer_lanes[0], origins)
         if step_coverage_cause:
             magpie = {"rows": [], "probes": {}, "truncated": False, "total": None, "cause": step_coverage_cause}
         else:
