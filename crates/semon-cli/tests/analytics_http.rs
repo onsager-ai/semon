@@ -217,18 +217,17 @@ fn task_and_communication_reports_join_three_body_free_hosts() {
     let chief_id = "machine-aaaaaaaaaaaaaaaa";
     let reply_id = "machine-bbbbbbbbbbbbbbbb";
     semon_push::tokens::prepare_private_dir(&dir, true).unwrap();
-    home.write(
-        "receiver/enrollment/registry.json",
-        json!({
-            "format": semon_sessions::received_registry::RECEIVER_FORMAT,
-            "machines": [
-                {"id":chief_id, "directory":chief_id, "owner_name":"Remote-One"},
-                {"id":reply_id, "directory":reply_id, "owner_name":null}
-            ]
-        })
-        .to_string()
-        .as_bytes(),
-    );
+    let mut enrollment = semon_push::enrollment::Store::initialize(&dir).unwrap();
+    let snapshot = enrollment.snapshot().unwrap();
+    let mut registry = serde_json::to_value(&snapshot).unwrap();
+    registry["machines"] = json!([
+        {"id": chief_id, "directory": chief_id, "owner_name": "Remote-One"},
+        {"id": reply_id, "directory": reply_id, "owner_name": null}
+    ]);
+    let next =
+        semon_push::enrollment::Registry::parse(&serde_json::to_vec(&registry).unwrap()).unwrap();
+    enrollment.commit(snapshot.revision(), &next).unwrap();
+    drop(enrollment);
     let mut store = Store::open(&root).unwrap();
     let versions = store.manifest().versions.clone();
     for (id, host, observed_hostname, host_hex, snapshot) in [
