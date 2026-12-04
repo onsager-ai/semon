@@ -33,8 +33,9 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 use semon_sessions::{
@@ -58,6 +59,8 @@ pub const MACHINES_DIR: &str = "machines";
 pub const FACTS_FILE: &str = "facts.json";
 /// A machine's latest T3 metadata snapshot.
 pub const T3_TELEMETRY_FILE: &str = "t3-telemetry.json";
+/// Advisory notification for the analytics writer, beside the machines directory.
+pub const WAKE_FILE: &str = "materialize.wake";
 /// Beside each machine's copy: what each pushed file's bytes were
 /// redacted with, one small file per pushed file.
 const VERSIONS_DIR: &str = "redactor-versions";
@@ -69,6 +72,75 @@ pub const MAX_BODY_BYTES: usize = 6 * 1024 * 1024;
 pub const DEFAULT_MAX_BYTES: u64 = 20 * 1024 * 1024 * 1024;
 
 static NEXT_TEMPORARY: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct WakeSignal {
+    pub epoch: u64,
+    pub sessions: u64,
+    pub t3: u64,
+}
+
+pub(crate) struct WakeWriter {
+    boot_ns: u64,
+    sessions: AtomicU64,
+    t3: AtomicU64,
+    write_lock: Mutex<()>,
+    warned: AtomicBool,
+}
+
+impl WakeWriter {
+    pub(crate) fn new() -> Self {
+        Self {
+            boot_ns: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos() as u64,
+            sessions: AtomicU64::new(0),
+            t3: AtomicU64::new(0),
+            write_lock: Mutex::new(()),
+            warned: AtomicBool::new(false),
+        }
+    }
+
+    pub(crate) fn bump_sessions(&self, dir: &Path) {
+        self.bump(dir, &self.sessions);
+    }
+
+    pub(crate) fn bump_t3(&self, dir: &Path) {
+        self.bump(dir, &self.t3);
+    }
+
+    fn bump(&self, dir: &Path, counter: &AtomicU64) {
+        let _guard = self
+            .write_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        counter.fetch_add(1, Ordering::Relaxed);
+        let signal = WakeSignal {
+            epoch: self.boot_ns,
+            sessions: self.sessions.load(Ordering::Relaxed),
+            t3: self.t3.load(Ordering::Relaxed),
+        };
+        if let Err(error) = write_wake(dir, &signal)
+            && !self.warned.swap(true, Ordering::Relaxed)
+        {
+            eprintln!("semon receive: writing {WAKE_FILE}: {error}");
+        }
+    }
+}
+
+fn write_wake(dir: &Path, signal: &WakeSignal) -> io::Result<()> {
+    let temporary = dir.join(".materialize.wake.tmp");
+    if let Err(error) = fs::remove_file(&temporary)
+        && error.kind() != io::ErrorKind::NotFound
+    {
+        return Err(error);
+    }
+    let mut file = create_new(&temporary)?;
+    serde_json::to_writer(&mut file, signal)?;
+    drop(file);
+    fs::rename(temporary, dir.join(WAKE_FILE))
+}
 
 /// The push protocol request routes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -311,8 +311,8 @@ tables.
   already edit the state files. Each waiter owns a request generation and outcome;
   success requires that generation's complete input publication and final
   compaction, never a partial chunk, intermediate Idle or manifest reload.
-  SIGINT/SIGTERM cancels a CLI watch wait, then joins the writer and is re-raised.
-  Watch exits on refresh/publication failure.
+  SIGINT/SIGTERM cancels a CLI watch wait, joins the writer and exits cleanly.
+  Watch exits with an error on refresh/publication failure.
   A busy lock is observable as a no-writer state; unsupported input latches a refusal
   without changing the index or a checkpoint, until a later notification retries.
   Store refusals also latch until a new notification; each refusal consumes only

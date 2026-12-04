@@ -2604,6 +2604,59 @@ fn materialize_refuses_invalid_lock_wait_before_creating_state() {
 }
 
 #[test]
+fn materialize_validates_supervisor_flags_before_creating_state() {
+    let home = fixture::Fixture::new();
+    for (flag, value) in [
+        ("--debounce-secs", "0"),
+        ("--poll-secs", "1"),
+        ("--t3-interval-secs", "1"),
+        ("--antigravity-interval-secs", "1"),
+        ("--thermal-sensor", "auto"),
+        ("--thermal-pause-c", "75"),
+        ("--thermal-resume-c", "65"),
+    ] {
+        let result = materialize_with(&home, &[flag, value]);
+        assert!(!result.status.success());
+        assert!(
+            String::from_utf8_lossy(&result.stderr).contains(&format!("{flag} requires --watch"))
+        );
+    }
+    for (args, expected) in [
+        (
+            vec!["--watch", "--thermal-pause-c", "75"],
+            "require --thermal-sensor",
+        ),
+        (
+            vec![
+                "--watch",
+                "--thermal-sensor",
+                "auto",
+                "--thermal-resume-c",
+                "75",
+            ],
+            "must be less than --thermal-pause-c",
+        ),
+        (
+            vec!["--watch", "--poll-secs", "0"],
+            "requires a positive integer",
+        ),
+        (
+            vec!["--watch", "--t3-interval-secs", "0"],
+            "requires a positive integer",
+        ),
+        (
+            vec!["--watch", "--antigravity-interval-secs", "0"],
+            "requires a positive integer",
+        ),
+    ] {
+        let result = materialize_with(&home, &args);
+        assert!(!result.status.success());
+        assert!(String::from_utf8_lossy(&result.stderr).contains(expected));
+    }
+    assert!(!home.root.join("state").exists());
+}
+
+#[test]
 fn materialize_refuses_drain_limits_for_other_modes_before_creating_state() {
     let home = fixture::Fixture::new();
     for args in [

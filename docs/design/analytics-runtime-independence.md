@@ -222,17 +222,17 @@ mv -T -- "$RUN/state/analytics-store" "$RUN/analytics-before-replay" &&
 
 Stop at the first nonzero exit. The replay preserves the scratch Index and
 namespace and starts a fresh scratch Analytics Store. In the watch case, append
-one complete synthetic step after the initial `status=idle` line and poll SQL
+one complete synthetic step after the initial completed or idle pass and poll SQL
 once per second inside the same quota scope. Append-to-visible is measured from
 the end of the append to the first successful query returning `step_count=2`.
 The polling interval is part of that observed result.
 
 ```bash
 measure watch bash -eu -c '
-  "$BIN" analytics materialize --watch "$@" &
+  "$BIN" analytics materialize --watch --poll-secs 2 "$@" &
   writer=$!
   trap '\''kill -TERM "$writer" 2>/dev/null || true; wait "$writer" || true'\'' EXIT
-  until grep -q "status=idle" "$RUN/watch.log"; do
+  until grep -Eq "status=(complete|idle)" "$RUN/watch.log"; do
     kill -0 "$writer"
     sleep 1
   done

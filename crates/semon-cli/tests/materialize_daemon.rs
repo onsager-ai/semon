@@ -1,0 +1,316 @@
+//! Drive the supervised writer against synthetic local and receiver inputs.
+#![cfg(unix)]
+
+#[path = "../../../tests/support/native_home_cli.rs"]
+mod fixture;
+
+use std::{
+    fs::{self, File},
+    io,
+    os::unix::net::UnixDatagram,
+    path::{Path, PathBuf},
+    process::{Child, Command},
+    time::{Duration, Instant},
+};
+
+use semon_push::{
+    receiver::{T3_TELEMETRY_FILE, WAKE_FILE, WakeSignal},
+    wire::{T3_TELEMETRY_VERSION, T3TelemetryPush},
+};
+
+const REMOTE: &str = "machine-aaaaaaaaaaaaaaaa";
+const SESSIONS: &str = "WATCHDOG=1\nSTATUS=materializing sessions";
+const SESSIONS_FINISHED: &str = "WATCHDOG=1\nSTATUS=sessions finished";
+const CHECKING: &str = "WATCHDOG=1\nSTATUS=checking inputs";
+
+struct Daemon {
+    child: Child,
+    notify: UnixDatagram,
+    log: PathBuf,
+    _socket_dir: tempfile::TempDir,
+}
+
+impl Daemon {
+    fn start(mut command: Command, root: &Path) -> Self {
+        let socket_dir = tempfile::tempdir().unwrap();
+        let socket = socket_dir.path().join("notify");
+        let notify = UnixDatagram::bind(&socket).unwrap();
+        let log = root.join("materialize.log");
+        let output = File::create(&log).unwrap();
+        let child = command
+            .env("NOTIFY_SOCKET", socket)
+            .env("WATCHDOG_USEC", "300000")
+            .env("SEMON_PRICING_REFRESH", "off")
+            .stdout(output.try_clone().unwrap())
+            .stderr(output)
+            .spawn()
+            .unwrap();
+        Self {
+            child,
+            notify,
+            log,
+            _socket_dir: socket_dir,
+        }
+    }
+
+    fn receive(&self, until: Instant) -> Option<String> {
+        let remaining = until.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return None;
+        }
+        self.notify.set_read_timeout(Some(remaining)).unwrap();
+        let mut bytes = [0; 512];
+        match self.notify.recv(&mut bytes) {
+            Ok(size) => Some(String::from_utf8(bytes[..size].to_vec()).unwrap()),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                ) =>
+            {
+                None
+            }
+            Err(error) => panic!("notify socket: {error}"),
+        }
+    }
+
+    fn wait_for(&self, expected: &str) {
+        let until = Instant::now() + Duration::from_secs(30);
+        while let Some(message) = self.receive(until) {
+            if message == expected {
+                return;
+            }
+        }
+        panic!("missing {expected:?}\n{}", self.output());
+    }
+
+    fn output(&self) -> String {
+        fs::read_to_string(&self.log).unwrap()
+    }
+
+    fn terminate(mut self) -> String {
+        // SAFETY: the test signals only its own child process.
+        assert_eq!(
+            unsafe { libc::kill(self.child.id() as libc::pid_t, libc::SIGTERM) },
+            0
+        );
+        self.wait_for("STOPPING=1");
+        assert!(self.child.wait().unwrap().success(), "{}", self.output());
+        self.output()
+    }
+}
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn receiver(home: &fixture::Fixture, machines: serde_json::Value) -> PathBuf {
+    home.write(
+        "received/enrollment/registry.json",
+        serde_json::json!({
+            "format": semon_sessions::received_registry::RECEIVER_FORMAT,
+            "machines": machines,
+        })
+        .to_string()
+        .as_bytes(),
+    );
+    home.root.join("received")
+}
+
+fn command(home: &fixture::Fixture, receiver: &Path) -> Command {
+    let mut command = home.command(env!("CARGO_BIN_EXE_semon"));
+    command
+        .args([
+            "analytics",
+            "materialize",
+            "--all",
+            "--watch",
+            "--proc-root",
+        ])
+        .arg(home.root.join("empty-proc"))
+        .arg("--cache")
+        .arg(home.root.join("state/index.json"))
+        .arg("--machines")
+        .arg(receiver);
+    command
+}
+
+fn signal(dir: &Path, sessions: u64, t3: u64) {
+    let temporary = dir.join(".fixture-wake");
+    fs::write(
+        &temporary,
+        serde_json::to_vec(&WakeSignal {
+            epoch: 1,
+            sessions,
+            t3,
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    fs::rename(temporary, dir.join(WAKE_FILE)).unwrap();
+}
+
+#[test]
+fn debounce_coalesces_pushes_and_a_wake_during_work_gets_another_pass() {
+    let home = fixture::Fixture::new();
+    let receiver = receiver(&home, serde_json::json!([]));
+    signal(&receiver, 0, 0);
+    let mut command = command(&home, &receiver);
+    command.args([
+        "--no-local",
+        "--debounce-secs",
+        "4",
+        "--lock-wait-secs",
+        "10",
+    ]);
+    let daemon = Daemon::start(command, &home.root);
+    daemon.wait_for("READY=1\nSTATUS=ready");
+    daemon.wait_for(SESSIONS_FINISHED);
+
+    // Holding the same lock an export would use keeps the next pass in flight.
+    let root = home.root.join("state/analytics-store");
+    let lock = semon_asi::store::WriterLock::acquire(&root).unwrap();
+    signal(&receiver, 1, 0);
+    daemon.wait_for(CHECKING);
+    daemon.wait_for(CHECKING);
+    signal(&receiver, 2, 0);
+    daemon.wait_for(SESSIONS);
+    signal(&receiver, 3, 0);
+    drop(lock);
+    daemon.wait_for(SESSIONS_FINISHED);
+    daemon.wait_for(SESSIONS);
+    daemon.wait_for(SESSIONS_FINISHED);
+
+    let until = Instant::now() + Duration::from_secs(5);
+    while let Some(message) = daemon.receive(until) {
+        assert_ne!(message, SESSIONS, "a coalesced wake started an extra pass");
+    }
+    daemon.terminate();
+}
+
+#[test]
+fn hot_writer_keeps_its_watchdog_alive_and_commits_after_cooling() {
+    let home = fixture::Fixture::new();
+    let receiver = receiver(&home, serde_json::json!([]));
+    let sensor = home.root.join("temp");
+    fs::write(&sensor, "80000\n").unwrap();
+    let mut command = command(&home, &receiver);
+    command.arg("--thermal-sensor").arg(&sensor);
+    let daemon = Daemon::start(command, &home.root);
+    daemon.wait_for("READY=1\nSTATUS=ready");
+    daemon.wait_for("WATCHDOG=1\nSTATUS=thermal_paused temp=80C");
+
+    let root = home.root.join("state/analytics-store");
+    assert!(semon_asi::read_manifest(&root).unwrap().is_none());
+    fs::write(&sensor, "70000\n").unwrap();
+    daemon.wait_for("WATCHDOG=1\nSTATUS=thermal_paused temp=70C");
+    assert!(semon_asi::read_manifest(&root).unwrap().is_none());
+    fs::write(&sensor, "60000\n").unwrap();
+    daemon.wait_for(SESSIONS_FINISHED);
+    let manifest = semon_asi::read_manifest(&root).unwrap().unwrap();
+    assert!(
+        !semon_asi::read_live_map(&root, &manifest)
+            .unwrap()
+            .is_empty()
+    );
+    daemon.terminate();
+}
+
+#[test]
+fn one_daemon_runs_all_three_legs_and_t3_pushes_use_the_received_only_path() {
+    let home = fixture::Fixture::new();
+    home.write("empty-proc/sys/kernel/hostname", b"fixture-local\n");
+    let receiver = receiver(
+        &home,
+        serde_json::json!([
+            {"id": REMOTE, "directory": REMOTE, "owner_name": "Remote fixture"}
+        ]),
+    );
+    let remote = format!("received/machines/{REMOTE}");
+    let facts = serde_json::to_vec(&semon_sessions::Facts {
+        version: semon_sessions::FACTS_VERSION,
+        hostname: "fixture-remote".into(),
+        host_id: Some(format!("host-id:{}", "a".repeat(64))),
+        ..Default::default()
+    })
+    .unwrap();
+    home.write(&format!("{remote}/facts.json"), &facts);
+    signal(&receiver, 0, 0);
+
+    let t3 = home.root.join("statev2.sqlite");
+    rusqlite::Connection::open(&t3)
+        .unwrap()
+        .execute_batch(include_str!(
+            "../../../tests/fixtures/compatibility/t3-telemetry.sql"
+        ))
+        .unwrap();
+    let conversations = home.root.join("conversations");
+    fs::create_dir(&conversations).unwrap();
+    rusqlite::Connection::open(conversations.join("fixture-cascade+.db"))
+        .unwrap()
+        .execute_batch(include_str!("../../../tests/fixtures/compatibility/antigravity-acp-1.5.18/conversations/fixture-cascade+.db.sql"))
+        .unwrap();
+
+    let mut command = command(&home, &receiver);
+    command
+        .args(["--debounce-secs", "0", "--t3-db"])
+        .arg(&t3)
+        .arg("--antigravity-conversations")
+        .arg(conversations)
+        .args(["--t3-provider-instance", "local-ag-instance"]);
+    let daemon = Daemon::start(command, &home.root);
+    daemon.wait_for("READY=1\nSTATUS=ready");
+    daemon.wait_for(SESSIONS_FINISHED);
+    daemon.wait_for("WATCHDOG=1\nSTATUS=T3 telemetry finished machine=local");
+    daemon.wait_for("WATCHDOG=1\nSTATUS=managed Antigravity finished");
+    let root = home.root.join("state/analytics-store");
+    let manifest = semon_asi::read_manifest(&root).unwrap().unwrap();
+    assert_eq!(manifest.schema_version, 9);
+    assert!(
+        semon_asi::read_live_map(&root, &manifest)
+            .unwrap()
+            .keys()
+            .any(|key| key.ends_with("/antigravity/fixture-cascade%2B"))
+    );
+    let telemetry_path = format!("{remote}/{T3_TELEMETRY_FILE}");
+    let telemetry = serde_json::to_vec(&T3TelemetryPush {
+        version: T3_TELEMETRY_VERSION,
+        observed_at_ms: 1,
+        snapshot: Default::default(),
+    })
+    .unwrap();
+    fs::rename(&t3, home.root.join("offline.sqlite")).unwrap();
+    home.write(&telemetry_path, &telemetry);
+    signal(&receiver, 0, 1);
+    let wake = fs::read(receiver.join(WAKE_FILE)).unwrap();
+    daemon.wait_for(&format!(
+        "WATCHDOG=1\nSTATUS=T3 telemetry finished machine={REMOTE}"
+    ));
+    let manifest = semon_asi::read_manifest(&root).unwrap().unwrap();
+    assert_eq!(
+        manifest.t3_snapshots["Remote fixture"]
+            .enrollment_id
+            .as_deref(),
+        Some(REMOTE)
+    );
+    let output = daemon.terminate();
+    assert!(!output.to_lowercase().contains("writer busy"), "{output}");
+    assert_eq!(fs::read(receiver.join(WAKE_FILE)).unwrap(), wake);
+    assert_eq!(
+        fs::read(home.root.join(&telemetry_path)).unwrap(),
+        telemetry
+    );
+    assert_eq!(
+        fs::read(home.root.join(format!("{remote}/facts.json"))).unwrap(),
+        facts
+    );
+    assert_eq!(
+        fs::read_dir(receiver.join("machines").join(REMOTE))
+            .unwrap()
+            .count(),
+        2
+    );
+}
