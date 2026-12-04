@@ -26,7 +26,7 @@ const CACHE_VERSION: u32 = 2;
 // The on-disk checksum protects the rate data independently of lookup rules.
 // Version 6 is the checksum namespace already used by the v2 cache.
 const CACHE_FINGERPRINT_VERSION: u32 = 6;
-const CACHE_FILE: &str = "models-dev-rate-history.json";
+pub(crate) const CACHE_FILE: &str = "models-dev-rate-history.json";
 const REQUIRED_PROVIDERS: [&str; 2] = ["anthropic", "openai"];
 pub(super) const GOOGLE: &str = "google";
 pub(crate) const CODEX_GATEWAY_PREFIX: &str = "onsager/codex/";
@@ -1267,7 +1267,7 @@ fn read_pricing_file<T: serde::de::DeserializeOwned>(path: &Path) -> io::Result<
     Ok(serde_json::from_slice(&body)?)
 }
 
-fn read_cache(path: &Path) -> io::Result<EffectiveTable> {
+pub(crate) fn read_cache(path: &Path) -> io::Result<EffectiveTable> {
     let mut table: EffectiveTable = read_pricing_file(path)?;
     table.validate()?;
     if table.fingerprint_for(CACHE_FINGERPRINT_VERSION)? != table.fingerprint {
@@ -1287,7 +1287,7 @@ fn encode_cache(table: &EffectiveTable) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn persist(path: &Path, table: &EffectiveTable) -> io::Result<()> {
+pub(crate) fn persist(path: &Path, table: &EffectiveTable) -> io::Result<()> {
     let parent = path
         .parent()
         .ok_or_else(|| invalid("missing pricing cache directory"))?;
@@ -1688,17 +1688,74 @@ mod tests {
         let mut previous = table(fixture());
         previous.fingerprint = previous.fingerprint_for(6).unwrap();
         fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(&path, serde_json::to_vec(&previous).unwrap()).unwrap();
+        // Before lookup rules v7, the valuation fingerprint was also the disk checksum.
+        let before = serde_json::to_vec(&previous).unwrap();
+        fs::write(&path, &before).unwrap();
 
         let current = read_cache(&path).unwrap();
         assert_eq!(current.fetched_at, previous.fetched_at);
         assert_ne!(current.fingerprint, previous.fingerprint);
+        let gateway = "onsager/codex/gpt-6-luna";
+        let dated = current.execution_price("openai", gateway, 10).unwrap();
+        assert_eq!(dated.input, Some(0.1));
+        assert!(current.execution_price("openai", gateway, 9).is_none());
+        assert_eq!(fs::read(&path).unwrap(), before);
+
+        let mut catalog = fixture();
+        catalog["openai"]["models"]["gpt-6-luna"]["cost"]["input"] = 0.3.into();
+        let refreshed =
+            refresh(&path, &Offline(Ok(serde_json::to_vec(&catalog).unwrap()))).unwrap();
+        let reloaded = read_cache(&path).unwrap();
+        assert_eq!(reloaded.fingerprint, refreshed.fingerprint);
+        assert_eq!(reloaded.execution_price("openai", gateway, 10), Some(dated));
         assert_eq!(
-            current.execution_price("openai", "onsager/codex/gpt-6-luna", 10),
-            previous.execution_price("openai", "gpt-6-luna", 10)
+            reloaded
+                .execution_price("openai", gateway, refreshed.fetched_at as i64)
+                .unwrap()
+                .input,
+            Some(0.3)
         );
-        persist(&path, &current).unwrap();
-        assert_eq!(read_cache(&path).unwrap().fingerprint, current.fingerprint);
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn legacy_current_price_file_allows_a_fresh_rate_history() {
+        let scratch = path();
+        let dir = scratch.parent().unwrap();
+        let legacy = dir.join("models-dev-pricing.json");
+        let path = dir.join(CACHE_FILE);
+        fs::create_dir_all(dir).unwrap();
+        let mut previous = serde_json::to_value(table(fixture())).unwrap();
+        previous["version"] = 1.into();
+        previous.as_object_mut().unwrap().remove("history");
+        let before = serde_json::to_vec(&previous).unwrap();
+        fs::write(&legacy, &before).unwrap();
+
+        // Offline startup only checks for the dated cache.
+        assert_eq!(
+            read_cache(&path).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        let gateway = "onsager/codex/gpt-6-luna";
+        assert!(bundled().execution_price("openai", gateway, 10).is_none());
+
+        let first = refresh(&path, &Offline(Ok(FIXTURE.to_vec()))).unwrap();
+        let restored = read_cache(&path).unwrap();
+        let observed_at = first.fetched_at as i64;
+        assert_eq!(restored.fingerprint, first.fingerprint);
+        assert!(
+            restored
+                .execution_price("openai", gateway, observed_at - 1)
+                .is_none()
+        );
+        assert_eq!(
+            restored
+                .execution_price("openai", gateway, observed_at)
+                .unwrap()
+                .input,
+            Some(0.1)
+        );
+        assert_eq!(fs::read(&legacy).unwrap(), before);
         fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 

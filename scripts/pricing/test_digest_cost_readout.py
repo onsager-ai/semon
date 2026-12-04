@@ -2215,6 +2215,7 @@ class DigestCostReadoutTests(unittest.TestCase):
                           "gpt-6.2-astra", "gpt-6-luna")
         ]
         for row in rows:
+            row["kind"] = "step"
             digest.apply_price(row)
 
         by_model = {row["model_key"]: row for row in rows}
@@ -2222,10 +2223,11 @@ class DigestCostReadoutTests(unittest.TestCase):
             row = by_model[f"onsager/codex/{model}"]
             self.assertEqual(row["method"], "unpriced")
             self.assertIsNone(row["usd_est"])
-        for model in ("gpt-6.2-sol", "gpt-6.2-astra", "gpt-6-luna"):
+        for model, expected in (("gpt-6.2-sol", 403), ("gpt-6.2-astra", 1612),
+                                ("gpt-6-luna", 20.3)):
             row = by_model[f"onsager/codex/{model}"]
             self.assertEqual(row["method"], f"proxy:{model}")
-            self.assertIsNotNone(row["usd_est"])
+            self.assertAlmostEqual(row["usd_est"], expected / 1_000_000, places=12)
 
     def test_unknown_rates_are_reported_without_overstating_fact_step_coverage(self):
         report = readout([anti(), step(model_key="onsager/codex/gpt-unknown"),
