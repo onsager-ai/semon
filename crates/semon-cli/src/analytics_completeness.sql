@@ -1,4 +1,25 @@
-, t3_sources AS (
+, step_ingest AS (
+    SELECT max(f.ts) FILTER (WHERE s.harness_key = 'claude' AND NOT f.cache_unknown) AS claude,
+           max(f.ts) FILTER (WHERE s.harness_key = 'codex') AS codex,
+           max(f.ts) FILTER (WHERE s.harness_key = 'kiro'
+                             OR (s.harness_key = 'claude' AND f.cache_unknown)) AS kiro
+    FROM fact_step f JOIN dim_session s ON s.session_uid = f.session_uid
+), source_times AS (
+    SELECT 'claude' AS source, claude AS last_ingest FROM step_ingest
+    UNION ALL SELECT 'codex', codex FROM step_ingest
+    UNION ALL SELECT 'kiro', kiro FROM step_ingest
+    UNION ALL SELECT 'antigravity', max(t.started_at)
+    FROM fact_turn t JOIN dim_session s ON s.session_uid = t.session_uid
+    WHERE s.harness_key = 'antigravity' AND t.run_id IS NOT NULL
+    UNION ALL SELECT 't3', max(materialized_at) FROM dim_t3_source
+), source_freshness AS (
+    SELECT source,
+           strftime(epoch_ms(epoch_ms(last_ingest)), '%Y-%m-%dT%H:%M:%S.%gZ') AS last_ingest_utc,
+           CASE WHEN last_ingest IS NOT NULL
+                THEN round(greatest(0.0, (epoch_ms(now_utc) - epoch_ms(last_ingest)) / 60000.0), 2)
+           END AS lag_minutes
+    FROM source_times CROSS JOIN bounds
+), t3_sources AS (
     SELECT lower(machine_key) AS host,
            strftime(epoch_ms(epoch_ms(coverage_start_at)), '%Y-%m-%dT%H:%M:%S.%gZ') AS coverage_start_utc,
            strftime(epoch_ms(epoch_ms(latest_interaction_at)), '%Y-%m-%dT%H:%M:%S.%gZ') AS latest_interaction_utc,
@@ -43,3 +64,4 @@ UNION ALL SELECT 'quota', CAST(to_json(q) AS VARCHAR) FROM quota q
 UNION ALL SELECT 'freshness', CAST(to_json(f) AS VARCHAR) FROM freshness f
 UNION ALL SELECT 'host_provider', CAST(to_json(h) AS VARCHAR) FROM host_provider h
 UNION ALL SELECT 't3_source', CAST(to_json(t) AS VARCHAR) FROM t3_sources t
+UNION ALL SELECT 'source_freshness', CAST(to_json(s) AS VARCHAR) FROM source_freshness s

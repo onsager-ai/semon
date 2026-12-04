@@ -61,7 +61,17 @@ work. The runnable setup below still needs separate push and Viewer commands.
 | Browse stored native history | `semon sessions --serve` |
 | Read analytics or local evidence | `semon query sql`, `schema`, `context_growth`, `search`, `view` (`asi-query` required) |
 | Produce and inspect analytics snapshots | `semon analytics materialize`, `coverage`, `spend`, `completeness` |
-| Preserve a published analytics snapshot | With the `asi-query` feature, `semon analytics spend --json` and
+| Preserve a published analytics snapshot | `semon analytics export DESTINATION` |
+| Author or back up durable labels/work records | `semon asi add`, `backup` |
+| Push native logs to another machine | `semon push` and `semon receive` |
+
+`analytics reset` is exceptional destructive maintenance, not a first-run or
+routine error-recovery step. Preserve unsupported state and follow the custody
+guidance below rather than deleting the state directory to start over.
+
+### Spend and completeness reports
+
+With the `asi-query` feature, `semon analytics spend --json` and
 `semon analytics completeness --json` read the published snapshot. Use
 `--cache PATH` to select the same Event Index path used for materialization.
 Use `--machines DIR` to resolve missing staged hostnames from the receiver
@@ -72,14 +82,18 @@ that supplied the published enrollments.
 read token issued by `semon token --dir DIR` in the `Authorization: Bearer`
 header. The endpoints take no URL arguments. A receiver started before
 materialization returns `503 capability_unavailable` until a snapshot is
-available. Responses carry `Cache-Control: no-store`.
+available. Responses carry `Cache-Control: no-store`. The completeness report
+lists the latest published timestamp and lag in minutes (rounded to two decimal
+places) for Claude, Codex, Antigravity, Kiro, and T3 under `sources`. Both
+fields are null when the source has no timestamp.
 
 Spend reports metered exact cost, metered cost including proxy estimates, and
 Antigravity API list-equivalent cost. Subscription cash is outside those
 amounts. It uses published `dim_price` rates for fallback estimates, measures
 same-time yesterday through yesterday's equivalent UTC clock time, and uses the
-previous seven complete UTC days as the projection baseline. Hourly and daily
-buckets contain periods with observed usage. Antigravity quota uses the optional
+previous seven complete UTC days as the projection baseline. The end-of-day
+projection uses the UTC clock and starts ten minutes after midnight. Hourly and
+daily buckets contain periods with observed usage. Antigravity quota uses the optional
 `SEMON_AGY_USAGE_CACHE` file (default `$XDG_STATE_HOME/semon/agy-usage-cache.json`)
 and reports observed token burn separately.
 
@@ -88,14 +102,6 @@ with `projects` and `repos` objects. Project entries use
 `<lowercase-host>:<workspace_root>` keys for workspaces linked by warehouse T3
 evidence. Repository entries can use the full repo key or the repository slug,
 in that order. An unmatched entry is reported as `unattributed`.
-
-`semon analytics export DESTINATION` |
-| Author or back up durable labels/work records | `semon asi add`, `backup` |
-| Push native logs to another machine | `semon push` and `semon receive` |
-
-`analytics reset` is exceptional destructive maintenance, not a first-run or
-routine error-recovery step. Preserve unsupported state and follow the custody
-guidance below rather than deleting the state directory to start over.
 
 ## Seeing your agent sessions
 

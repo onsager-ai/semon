@@ -324,7 +324,8 @@ fn quota_report(mut burn: Value, cached: Option<Value>) -> Option<Value> {
 
 fn render_report(result: QueryResult, spend: bool, cached: Option<Value>) -> Option<Value> {
     let mut hosts = Vec::new();
-    let mut sources = Vec::new();
+    let mut t3_sources = Vec::new();
+    let mut sources = BTreeMap::new();
     let mut freshness = Value::Null;
     let mut quota = Value::Null;
     let mut periods = BTreeMap::new();
@@ -336,7 +337,11 @@ fn render_report(result: QueryResult, spend: bool, cached: Option<Value>) -> Opt
             "freshness" => freshness = value,
             "quota" => quota = quota_report(value, cached.clone())?,
             "host_provider" => hosts.push(value),
-            "t3_source" => sources.push(value),
+            "t3_source" => t3_sources.push(value),
+            "source_freshness" => {
+                let source = value.as_object_mut()?.remove("source")?;
+                sources.insert(source.as_str()?.to_owned(), value);
+            }
             "cost" => {
                 let fields = value.as_object_mut()?;
                 let section = fields.remove("section")?.as_str()?.to_owned();
@@ -367,14 +372,15 @@ fn render_report(result: QueryResult, spend: bool, cached: Option<Value>) -> Opt
         (a["host"].as_str(), a["provider"].as_str())
             .cmp(&(b["host"].as_str(), b["provider"].as_str()))
     });
-    sources.sort_by(|a, b| a["host"].as_str().cmp(&b["host"].as_str()));
+    t3_sources.sort_by(|a, b| a["host"].as_str().cmp(&b["host"].as_str()));
     let pricing = coverage(periods.get("24h")?);
     let completeness = json!({
         "schema": "semon-analytics-completeness/v1",
         "generated_at_utc": freshness["generated_at_utc"],
         "snapshot": result.snapshot,
         "asi_schema_version": result.asi_schema_version,
-        "t3_sources": sources,
+        "sources": sources,
+        "t3_sources": t3_sources,
         "alerts": alerts(&hosts, &pricing),
         "by_host_provider": hosts,
         "pricing_24h": pricing,

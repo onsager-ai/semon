@@ -120,12 +120,69 @@ fn successful(output: Output) -> Vec<u8> {
 
 fn stable_report(mut value: Value) -> Value {
     value.as_object_mut().unwrap().remove("generated_at_utc");
-    for field in ["completeness", "freshness"] {
-        if let Some(object) = value.get_mut(field).and_then(Value::as_object_mut) {
-            object.remove("generated_at_utc");
+    let completeness = if value["schema"] == "semon-analytics-spend/v1" {
+        let freshness = value["freshness"].as_object_mut().unwrap();
+        freshness.remove("generated_at_utc");
+        freshness.remove("elapsed_day_fraction");
+        value["totals"]["eod_projection"]
+            .as_object_mut()
+            .unwrap()
+            .retain(|key, _| key.ends_with("_prev_7d_daily_usd"));
+        let completeness = &mut value["completeness"];
+        completeness
+            .as_object_mut()
+            .unwrap()
+            .remove("generated_at_utc");
+        completeness
+    } else {
+        &mut value
+    };
+    for source in completeness["sources"]
+        .as_object_mut()
+        .unwrap()
+        .values_mut()
+    {
+        if source["lag_minutes"].is_number() {
+            source.as_object_mut().unwrap().remove("lag_minutes");
         }
     }
     value
+}
+
+fn assert_report_freshness(report: &Value) {
+    let completeness = if report["schema"] == "semon-analytics-spend/v1" {
+        let clock = report["generated_at_utc"].as_str().unwrap();
+        let hours: f64 = clock[11..13].parse().unwrap();
+        let minutes: f64 = clock[14..16].parse().unwrap();
+        let seconds: f64 = clock[17..23].parse().unwrap();
+        let elapsed = hours * 3600.0 + minutes * 60.0 + seconds;
+        let fraction = &report["freshness"]["elapsed_day_fraction"];
+        assert_eq!(
+            *fraction,
+            report["totals"]["eod_projection"]["elapsed_day_fraction"]
+        );
+        if elapsed < 600.0 {
+            assert!(fraction.is_null());
+        } else {
+            assert!((fraction.as_f64().unwrap() - elapsed / 86_400.0).abs() < 1e-12);
+        }
+        &report["completeness"]
+    } else {
+        report
+    };
+    let sources = completeness["sources"].as_object().unwrap();
+    assert_eq!(sources.len(), 5);
+    for provider in ["claude", "codex"] {
+        let source = &sources[provider];
+        let last_ingest = source["last_ingest_utc"].as_str().unwrap();
+        assert!(last_ingest.starts_with("2026-10-03T") && last_ingest.ends_with('Z'));
+        assert!(source["lag_minutes"].as_f64().unwrap() >= 0.0);
+    }
+    for provider in ["antigravity", "kiro", "t3"] {
+        let source = &sources[provider];
+        assert_eq!(source.get("last_ingest_utc"), Some(&Value::Null));
+        assert_eq!(source.get("lag_minutes"), Some(&Value::Null));
+    }
 }
 
 #[test]
@@ -205,6 +262,7 @@ fn receiver_admits_only_read_bearers_and_picks_up_a_published_snapshot() {
         ))
         .unwrap();
         assert_eq!(cli["schema"], format!("semon-analytics-{report}/v1"));
+        assert_report_freshness(&cli);
         for host in [local.as_str(), PUBLIC_HOST] {
             let reply = receiver.request("GET", &path, host, credential);
             assert_eq!(reply.status, 200, "{}", reply.body);
@@ -214,6 +272,7 @@ fn receiver_admits_only_read_bearers_and_picks_up_a_published_snapshot() {
                     .lines()
                     .any(|line| line.eq_ignore_ascii_case("cache-control: no-store"))
             );
+            assert_report_freshness(&reply.body);
             assert_eq!(stable_report(reply.body), stable_report(cli.clone()));
         }
     }

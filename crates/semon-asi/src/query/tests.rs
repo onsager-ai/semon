@@ -566,18 +566,24 @@ fn curated_analytics_prices_and_compares_published_usage_grains() {
             ('gateway','cx','onsager/codex/gpt-example','2026-12-02T00:10:00Z',false,100,3,'github.com/acme/app','exclusive'),
             ('auto','aux','group/auto-claude-example','2026-12-02T01:00:00Z',false,1000000,NULL,'github.com/acme/aux','exclusive'),
             ('midpoint','cl','onsager/auto/claude-example','2026-12-02T02:00:00Z',true,1000000,NULL,'github.com/acme/tools','exclusive'),
-            ('copied','cl','claude-example','2026-12-02T02:00:00Z',false,1000000,99,'github.com/acme/tools','copied'),
+            ('copied','cl','claude-example','2026-12-02T01:30:15Z',false,1000000,99,'github.com/acme/tools','copied'),
             ('before','cx','gpt-example','2026-12-01T11:00:00Z',false,100,7,'github.com/acme/app','exclusive'),
             ('after','cx','gpt-example','2026-12-01T13:00:00Z',false,100,9,'github.com/acme/app','exclusive')
          ) v(step_uid,session_uid,model_key,ts,cache_unknown,input_tokens,usd_est,repo_key,usage_owner);
          CREATE OR REPLACE VIEW fact_turn AS
          SELECT turn_uid, 'ag' AS session_uid, 'thread' AS thread_id, run_id,
-                TIMESTAMPTZ '2026-12-02 03:00:00+00' AS started_at,
+                CASE WHEN run_id IS NULL THEN TIMESTAMPTZ '2026-12-02 04:00:00+00'
+                     ELSE TIMESTAMPTZ '2026-12-02 03:00:00+00' END AS started_at,
                 'gemini-example' AS executed_model, NULL::VARCHAR AS selected_model, usd_est,
                 1000000 AS input_tokens, 0 AS output_tokens, 0 AS cached_input_tokens,
                 0 AS cache_creation_tokens
          FROM (VALUES ('observed','r1',5.0), ('fallback','r2',NULL), ('unlinked',NULL,99.0))
               v(turn_uid,run_id,usd_est);
+         CREATE OR REPLACE VIEW dim_t3_source AS
+         SELECT 'Build.Example' AS machine_key,
+                NULL::TIMESTAMPTZ AS coverage_start_at, NULL::TIMESTAMPTZ AS latest_interaction_at,
+                TIMESTAMPTZ '2026-12-02 00:09:00+00' AS latest_run_at,
+                TIMESTAMPTZ '2026-12-02 12:00:30+00' AS materialized_at;
          CREATE OR REPLACE VIEW dim_price AS
          SELECT model, rate_kind, usd_per_unit,
                 'v1' AS price_version, 'source' AS provider, 'mtok' AS unit,
@@ -652,6 +658,9 @@ fn curated_analytics_prices_and_compares_published_usage_grains() {
     let quota = &rows.iter().find(|(key, _)| key == "quota").unwrap().1;
     assert_eq!(quota["stale"], false);
     assert_eq!(quota["burn_proxy_5h_tokens"], 2_000_000);
+    let freshness = find("freshness", "generated_at_utc", "2026-12-02T12:00:00.000Z");
+    assert_eq!(freshness["latest_activity_utc"], "2026-12-02T03:00:00.000Z");
+    assert_eq!(freshness["elapsed_day_fraction"], 0.5);
 
     let earlier = run(1_796_170_199_000, 1);
     let freshness = &earlier
@@ -668,4 +677,18 @@ fn curated_analytics_prices_and_compares_published_usage_grains() {
         .1;
     assert_eq!(price["priced_steps"], 5);
     assert_eq!(price["unpriced_tokens"], 0);
+    for (source, last_ingest_utc, lag_minutes) in [
+        ("claude", "2026-12-02T01:30:15.000Z", 629.75),
+        ("codex", "2026-12-02T01:00:00.000Z", 660.0),
+        ("antigravity", "2026-12-02T03:00:00.000Z", 540.0),
+        ("kiro", "2026-12-02T02:00:00.000Z", 600.0),
+        ("t3", "2026-12-02T12:00:30.000Z", 0.0),
+    ] {
+        let (_, row) = completeness
+            .iter()
+            .find(|(section, row)| section == "source_freshness" && row["source"] == source)
+            .unwrap();
+        assert_eq!(row["last_ingest_utc"], last_ingest_utc);
+        assert_eq!(row["lag_minutes"], lag_minutes);
+    }
 }

@@ -13,7 +13,7 @@ WITH args AS (
 ), step_threads AS (
     SELECT lower(r.machine_key) AS host, r.native_session_id,
            coalesce(root.workspace_root, th.workspace_root) AS workspace_root,
-           coalesce(nullif(th.repo_key, 'unknown'), root.repo_key) AS repo_key
+           coalesce(CASE WHEN th.repo_key <> 'unknown' THEN th.repo_key END, root.repo_key) AS repo_key
     FROM fact_t3_run r
     JOIN dim_t3_thread th ON th.machine_key = r.machine_key AND th.thread_id = r.thread_id
     LEFT JOIN dim_t3_thread root ON root.machine_key = th.machine_key AND root.thread_id = th.root_thread_id
@@ -25,7 +25,7 @@ WITH args AS (
 ), turn_threads AS (
     SELECT lower(th.machine_key) AS host, th.thread_id,
            coalesce(root.workspace_root, th.workspace_root) AS workspace_root,
-           coalesce(nullif(th.repo_key, 'unknown'), root.repo_key) AS repo_key
+           coalesce(CASE WHEN th.repo_key <> 'unknown' THEN th.repo_key END, root.repo_key) AS repo_key
     FROM dim_t3_thread th
     LEFT JOIN dim_t3_thread root ON root.machine_key = th.machine_key AND root.thread_id = th.root_thread_id
     WHERE (SELECT spend FROM bounds)
@@ -36,7 +36,8 @@ WITH args AS (
     SELECT f.step_uid AS id, s.session_uid, s.host, s.harness_key,
            CASE WHEN s.harness_key = 'claude' AND f.cache_unknown THEN 'kiro' ELSE s.harness_key END AS provider,
            false AS is_turn, epoch_ms(epoch_ms(f.ts)) AS ts, f.model_key,
-           coalesce(nullif(f.repo_key, 'unknown'), th.repo_key, f.repo_key) AS repo_key, th.workspace_root,
+           coalesce(CASE WHEN f.repo_key <> 'unknown' THEN f.repo_key END, th.repo_key, f.repo_key) AS repo_key,
+           th.workspace_root,
            f.usd_est, f.price_version, f.cache_unknown, f.prompt_size_tokens, f.speed, f.service_tier,
            f.input_tokens, f.output_tokens, f.cache_read_tokens, f.cache_write_5m_tokens,
            f.cache_write_1h_tokens, f.web_search_requests
@@ -47,7 +48,8 @@ WITH args AS (
     UNION ALL
     SELECT t.turn_uid, s.session_uid, s.host, s.harness_key, 'antigravity', true,
            epoch_ms(epoch_ms(t.started_at)), coalesce(t.executed_model, t.selected_model, 'unknown'),
-           coalesce(nullif(s.repo_key, 'unknown'), th.repo_key, s.repo_key), th.workspace_root,
+           coalesce(CASE WHEN s.repo_key <> 'unknown' THEN s.repo_key END, th.repo_key, s.repo_key),
+           th.workspace_root,
            t.usd_est, NULL, false, coalesce(t.input_tokens, 0), NULL, NULL,
            greatest(0, t.input_tokens - coalesce(t.cached_input_tokens, 0) - coalesce(t.cache_creation_tokens, 0)),
            t.output_tokens, coalesce(t.cached_input_tokens, 0), coalesce(t.cache_creation_tokens, 0), 0, 0
@@ -170,7 +172,8 @@ WITH args AS (
            strftime(last_activity, '%Y-%m-%dT%H:%M:%S.%gZ') AS latest_activity_utc,
            strftime(last_step, '%Y-%m-%dT%H:%M:%S.%gZ') AS latest_step_utc,
            strftime(last_turn, '%Y-%m-%dT%H:%M:%S.%gZ') AS latest_turn_utc,
-           CASE WHEN last_activity >= today + INTERVAL '10 minutes'
-                THEN (epoch_ms(last_activity) - epoch_ms(today)) / 86400000.0 END AS elapsed_day_fraction
+           CASE WHEN now_utc >= today + INTERVAL '10 minutes'
+                THEN least(1.0, (epoch_ms(now_utc) - epoch_ms(today)) / 86400000.0)
+           END AS elapsed_day_fraction
     FROM latest CROSS JOIN bounds
 )
