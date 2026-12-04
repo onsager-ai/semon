@@ -651,6 +651,10 @@ fn standalone_t3_materialization_updates_private_sidecar_without_parquet_churn()
         serde_json::from_str::<Value>(&body).unwrap()
     };
     let initial = read();
+    assert_eq!(initial["threads"], json!([]));
+    assert_eq!(initial["interactions"], json!([]));
+    assert_eq!(initial["waits"], json!([]));
+    assert_eq!(initial["runs"], json!([]));
     assert_eq!(initial["wb_messages"][1]["goal_id"], "weekly-1");
     assert_eq!(initial["eta_extracts"][0]["mismatch_minutes"], 20);
     sqlite
