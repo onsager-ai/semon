@@ -49,6 +49,22 @@ fn write_local_t3_snapshot(root: &Path, bytes: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
+fn local_t3_sidecar_bytes(
+    snapshot: &semon_asi::projection::t3::Snapshot,
+) -> Result<Vec<u8>, String> {
+    let sidecar = semon_asi::projection::t3::Snapshot {
+        wb_messages: snapshot.wb_messages.clone(),
+        eta_extracts: snapshot.eta_extracts.clone(),
+        prompt_triage: snapshot.prompt_triage.clone(),
+        ..Default::default()
+    };
+    let bytes = serde_json::to_vec(&sidecar).map_err(|error| error.to_string())?;
+    if bytes.len() > 6 * 1024 * 1024 {
+        return Err("local T3 telemetry snapshot exceeds 6 MiB".into());
+    }
+    Ok(bytes)
+}
+
 type ReplayCheck = fn(Option<&str>) -> rusqlite::Result<bool>;
 type LocalStore = Store<Arc<semon_asi::SystemClock>>;
 
@@ -739,10 +755,7 @@ impl Owner {
         let snapshot =
             crate::read_t3_telemetry(path, home.as_deref().map(Path::new), use_local_git)
                 .map_err(|error| error.to_string())?;
-        let bytes = serde_json::to_vec(&snapshot).map_err(|error| error.to_string())?;
-        if bytes.len() > 6 * 1024 * 1024 {
-            return Err("local T3 telemetry snapshot exceeds 6 MiB".into());
-        }
+        let bytes = local_t3_sidecar_bytes(&snapshot)?;
         let (_, mut store) = self.bind(config)?;
         let generation = Self::publish_t3(&mut store, config, &machine, snapshot)?;
         write_local_t3_snapshot(&config.store_root, &bytes)
@@ -3111,6 +3124,74 @@ mod tests {
             analytics_store_root(Path::new("/state/sessions-index.sqlite3")),
             Some(PathBuf::from("/state/analytics-store")),
         );
+    }
+
+    #[test]
+    fn local_t3_sidecar_omits_large_parquet_slices() {
+        let snapshot = semon_asi::projection::t3::Snapshot {
+            runs: vec![semon_asi::projection::t3::Run {
+                run_id: "r".repeat(7 * 1024 * 1024),
+                thread_id: "thread".into(),
+                ordinal: 0,
+                provider: "codex".into(),
+                provider_instance_id: None,
+                native_session_id: None,
+                status: "completed".into(),
+                selected_model: None,
+                executed_model: None,
+                requested_at: 1,
+                started_at: None,
+                completed_at: None,
+            }],
+            wb_messages: vec![semon_asi::projection::t3::WbMessage {
+                message_id: "message".into(),
+                thread_id: "thread".into(),
+                observed_at: 1,
+                kind: "task".into(),
+                wb_id: None,
+                re: None,
+                from_env: None,
+                from_thread: None,
+                sender_thread_id: None,
+                footer_sent_at: None,
+                eta_at: None,
+                goal_id: None,
+            }],
+            eta_extracts: vec![semon_asi::projection::t3::EtaExtract {
+                message_id: "message".into(),
+                thread_id: "thread".into(),
+                observed_at: 1,
+                due_at_utc: None,
+                method: "fixture".into(),
+                confidence: "high".into(),
+                relative_minutes: None,
+                mismatch_minutes: None,
+            }],
+            prompt_triage: vec![semon_asi::projection::t3::PromptTriageEntry {
+                observed_at: 1,
+                message_id: Some("message".into()),
+                sender_thread_id: None,
+                action: "keep".into(),
+                reason: None,
+            }],
+            ..Default::default()
+        };
+        let bytes = local_t3_sidecar_bytes(&snapshot).unwrap();
+        assert!(bytes.len() < 6 * 1024 * 1024);
+
+        let root = temp_root("local-t3-sidecar");
+        write_local_t3_snapshot(&root, &bytes).unwrap();
+        let written: semon_asi::projection::t3::Snapshot =
+            serde_json::from_slice(&fs::read(root.join("local-t3-telemetry.json")).unwrap())
+                .unwrap();
+        assert!(written.runs.is_empty());
+        assert!(written.threads.is_empty());
+        assert!(written.interactions.is_empty());
+        assert!(written.waits.is_empty());
+        assert_eq!(written.wb_messages, snapshot.wb_messages);
+        assert_eq!(written.eta_extracts, snapshot.eta_extracts);
+        assert_eq!(written.prompt_triage, snapshot.prompt_triage);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
