@@ -1174,8 +1174,8 @@ fn checkpoints_serve_shared_and_local_metadata_with_read_auth() {
             &origin,
             OriginIdentity {
                 enrollment_id: Some(MACHINE.into()),
-                analytics_namespace: Some(origin.clone()),
-                host_id: None,
+                analytics_namespace: None,
+                host_id: Some(format!("host-id:{}", "d".repeat(64))),
             },
         )
         .unwrap();
@@ -1262,7 +1262,12 @@ fn checkpoints_serve_shared_and_local_metadata_with_read_auth() {
         }
         let rows = report["sources"].as_array().unwrap();
         assert!(rows.windows(2).all(|pair| {
-            let key = |row: &Value| (row["host"].to_string(), row["source"].to_string());
+            let key = |row: &Value| {
+                (
+                    row["host"].as_str().unwrap(),
+                    row["source"].as_str().unwrap(),
+                )
+            };
             key(&pair[0]) < key(&pair[1])
         }));
         assert!(
