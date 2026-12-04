@@ -1913,6 +1913,7 @@ name = "semon-cli"
 version = "0.1.0"
 dependencies = [
  "arrow",
+ "chrono",
  "chunked_transfer",
  "libc",
  "parquet",
@@ -1920,6 +1921,7 @@ dependencies = [
  "semon-asi",
  "semon-push",
  "semon-sessions",
+ "serde",
  "serde_json",
  "tempfile",
 ]

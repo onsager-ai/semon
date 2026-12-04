@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeMap,
     fs,
     io::{self, Read},
     net::{IpAddr, Ipv4Addr, SocketAddr},
@@ -397,10 +398,11 @@ pub trait ViewerAsi: Send + Sync {
     fn call(&self, tool: &str, arguments: &Value) -> Result<Value, Value>;
 }
 
-/// Curated analytics reports supplied by the receiver host.
+/// Curated analytics reports supplied by the HTTP host.
 pub trait ViewerAnalytics: Send + Sync {
     fn spend(&self) -> Result<Value, Value>;
     fn completeness(&self) -> Result<Value, Value>;
+    fn pilot_attempts(&self, params: &BTreeMap<String, String>) -> Result<Value, Value>;
 }
 
 /// Headers the viewer sends on every response, whatever its status. A server
@@ -521,14 +523,18 @@ fn random_token() -> io::Result<String> {
 pub fn serve(options: ServeOptions) -> io::Result<()> {
     let address = listen_addr(&options.listen)?;
     let server = Server::http(address).map_err(io::Error::other)?;
-    serve_server(options, server, None)
+    serve_server(options, server, None, None)
 }
 
 /// Serves the loopback Viewer with a host-bound ASI worker surface.
-pub fn serve_with_asi(options: ServeOptions, asi: Arc<dyn ViewerAsi>) -> io::Result<()> {
+pub fn serve_with_asi(
+    options: ServeOptions,
+    asi: Arc<dyn ViewerAsi>,
+    analytics: Arc<dyn ViewerAnalytics>,
+) -> io::Result<()> {
     let address = listen_addr(&options.listen)?;
     let server = Server::http(address).map_err(io::Error::other)?;
-    serve_server(options, server, Some(asi))
+    serve_server(options, server, Some(asi), Some(analytics))
 }
 
 /// Serves on an already bound loopback listener. Binding to port zero lets
@@ -538,13 +544,14 @@ pub fn serve_listener(options: ServeOptions, listener: std::net::TcpListener) ->
         return Err(invalid_input("the viewer listener must be loopback"));
     }
     let server = Server::from_listener(listener, None).map_err(io::Error::other)?;
-    serve_server(options, server, None)
+    serve_server(options, server, None, None)
 }
 
 fn serve_server(
     options: ServeOptions,
     server: Server,
     asi: Option<Arc<dyn ViewerAsi>>,
+    analytics: Option<Arc<dyn ViewerAnalytics>>,
 ) -> io::Result<()> {
     let port = server
         .server_addr()
@@ -565,7 +572,7 @@ fn serve_server(
         token,
         port,
         asi,
-        analytics: None,
+        analytics,
         receive: None,
         public_origins: Vec::new(),
         storage_refusals: Mutex::default(),
@@ -686,6 +693,28 @@ pub(crate) fn decoded(value: &str) -> Option<String> {
     String::from_utf8(result).ok()
 }
 
+fn analytics_params(query: &str) -> Result<BTreeMap<String, String>, Value> {
+    let invalid = || {
+        asi_error(
+            "invalid_argument",
+            "Invalid or duplicate URL parameter",
+            "request",
+        )
+    };
+    let mut params = BTreeMap::new();
+    if !query.is_empty() {
+        for part in query.split('&') {
+            let (name, value) = part.split_once('=').ok_or_else(invalid)?;
+            let name = decoded(name).ok_or_else(invalid)?;
+            let value = decoded(value).ok_or_else(invalid)?;
+            if params.insert(name, value).is_some() {
+                return Err(invalid());
+            }
+        }
+    }
+    Ok(params)
+}
+
 fn credential_parameter(part: &str) -> bool {
     let name = part.split_once('=').map_or(part, |(name, _)| name);
     decoded(name).as_deref() == Some("t")
@@ -743,7 +772,7 @@ fn post_authorized(request: &Request, token: &str, port: u16) -> bool {
         && post_cookie_authorized(request, token, port)
 }
 
-fn asi_schema_authorized(request: &Request, token: &str, port: u16) -> bool {
+fn get_cookie_authorized(request: &Request, token: &str, port: u16) -> bool {
     let headers = request.headers();
     // Reuse the existing cookie/Host GET admission without its URL bootstrap.
     // A browser's same-origin GET normally has no Origin header.
@@ -839,7 +868,7 @@ impl Viewer {
             true
         } else if schema && request.method() == &Method::Get {
             // GET reuses cookie/Host admission, with an optional same-origin Origin.
-            asi_schema_authorized(&request, &self.token, self.port)
+            get_cookie_authorized(&request, &self.token, self.port)
         } else {
             request.method() == &Method::Post && post_authorized(&request, &self.token, self.port)
         };
@@ -928,24 +957,27 @@ impl Viewer {
                 405,
                 asi_error("not_allowed", "Method not allowed", "method"),
             )
-        } else if !query.is_empty() {
-            json_reply(
-                400,
-                asi_error(
+        } else {
+            let backend = || {
+                self.analytics.as_ref().ok_or_else(|| {
+                    asi_error(
+                        "capability_unavailable",
+                        "Analytics worker unavailable",
+                        "asi-query",
+                    )
+                })
+            };
+            asi_reply(match path {
+                "/api/analytics/pilot-attempts" => {
+                    analytics_params(query).and_then(|params| backend()?.pilot_attempts(&params))
+                }
+                _ if !query.is_empty() => Err(asi_error(
                     "invalid_argument",
                     "URL arguments are not accepted",
                     "request",
-                ),
-            )
-        } else {
-            asi_reply(match &self.analytics {
-                Some(analytics) if path == "/api/analytics/spend" => analytics.spend(),
-                Some(analytics) => analytics.completeness(),
-                None => Err(asi_error(
-                    "capability_unavailable",
-                    "Analytics worker unavailable",
-                    "asi-query",
                 )),
+                "/api/analytics/spend" => backend().and_then(|analytics| analytics.spend()),
+                _ => backend().and_then(|analytics| analytics.completeness()),
             })
         };
         respond(request, reply, None);
@@ -1008,10 +1040,28 @@ impl Viewer {
                 }
                 Some(None) => {}
             }
-            if matches!(path, "/api/analytics/spend" | "/api/analytics/completeness") {
+            if matches!(
+                path,
+                "/api/analytics/spend"
+                    | "/api/analytics/completeness"
+                    | "/api/analytics/pilot-attempts"
+            ) {
                 self.handle_analytics(request, path, query);
                 return;
             }
+        } else if path == "/api/analytics/pilot-attempts" {
+            if !get_cookie_authorized(&request, &self.token, self.port)
+                || query.split('&').any(credential_parameter)
+            {
+                respond(
+                    request,
+                    json_reply(403, asi_error("not_allowed", "Forbidden", "authorization")),
+                    None,
+                );
+            } else {
+                self.handle_analytics(request, path, query);
+            }
+            return;
         }
         if let Some(access) = &self.receive {
             if path == "/api/viewer/manage" {
