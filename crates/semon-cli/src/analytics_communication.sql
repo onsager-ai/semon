@@ -17,14 +17,14 @@ WITH args AS (
            CAST(NULL AS BIGINT) AS first_ms, CAST(NULL AS BIGINT) AS second_ms,
            CAST(NULL AS BIGINT) AS row_count
     FROM dim_t3_thread CROSS JOIN args
-    WHERE array_length(pilot_keys) = 0
+    WHERE length(pilot_keys) = 0
     UNION ALL
     SELECT 'run', lower(ltrim(rtrim(r.machine_key))), r.thread_id, r.run_id, r.status, r.executed_model, NULL,
            epoch_ms(r.started_at), epoch_ms(r.completed_at), r.ordinal
     FROM fact_t3_run r CROSS JOIN args
     LEFT JOIN dim_t3_thread t ON t.machine_key = r.machine_key AND t.thread_id = r.thread_id
     WHERE tasks AND epoch_ms(r.requested_at) <= now_ms
-      AND ((array_length(pilot_keys) = 0 AND t.thread_role = 'subagent' AND epoch_ms(r.started_at) <= now_ms
+      AND ((length(pilot_keys) = 0 AND t.thread_role = 'subagent' AND epoch_ms(r.started_at) <= now_ms
             AND (r.completed_at IS NULL OR epoch_ms(r.completed_at) >= since_ms))
            OR concat('t:', r.thread_id) IN (SELECT unnest(pilot_keys) FROM args)
            OR concat('r:', r.run_id) IN (SELECT unnest(pilot_keys) FROM args))
@@ -43,7 +43,7 @@ WITH args AS (
     SELECT 'wait', lower(ltrim(rtrim(machine_key))), thread_id, request_id, status, NULL, has_answers,
            epoch_ms(issued_at), epoch_ms(resolved_at), NULL
     FROM fact_t3_wait CROSS JOIN args
-    WHERE array_length(pilot_keys) = 0 AND kind = 'user_input' AND epoch_ms(issued_at) <= now_ms
+    WHERE length(pilot_keys) = 0 AND kind = 'user_input' AND epoch_ms(issued_at) <= now_ms
       AND ((tasks AND status = 'pending')
        OR (NOT tasks AND (chief IS NULL OR thread_id = chief)
                AND (status = 'pending' OR epoch_ms(issued_at) >= since_ms)))
