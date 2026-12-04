@@ -9,7 +9,8 @@ use std::{
 };
 
 use semon_asi::store::{MachineIdentity, OriginIdentity, WriterLock};
-use semon_sessions::analytics_writer::{RETIREMENT_CADENCE, RetirementSchedule};
+use semon_asi::{Clock, SystemClock};
+use semon_sessions::analytics_writer::{RetirementDeadline, RetirementSchedule};
 use semon_sessions::{AnalyticsWriterConfig, Options, ReceivedAnalyticsSource, ReceivedMachines};
 
 use crate::{MaterializeArgs, drain_warehouse, interrupt};
@@ -70,7 +71,10 @@ pub(crate) fn run_received(args: MaterializeArgs, received: ReceivedArgs) -> Res
     let result = (|| {
         let mut warned = BTreeSet::new();
         let mut last_skipped = None;
-        let mut next_retirement = Instant::now() + RETIREMENT_CADENCE;
+        // Each target gets a new writer, but they all publish to the same store.
+        let retirement = args
+            .watch
+            .then(|| RetirementDeadline::new(SystemClock.now_ms()));
         loop {
             let started = Instant::now();
             let sources = machines
@@ -80,22 +84,17 @@ pub(crate) fn run_received(args: MaterializeArgs, received: ReceivedArgs) -> Res
                 targets_for_pass(&sources, &received, &options, &root, &mut warned)?;
             let (batches, more_work, last_served) = drain_targets(
                 targets,
-                &args,
-                &root,
-                &stop,
-                started,
+                DrainOptions {
+                    args: &args,
+                    root: &root,
+                    stop: &stop,
+                    started,
+                    retirement: retirement.as_ref(),
+                },
                 &mut skipped,
                 &mut warned,
-                &mut next_retirement,
             )?;
-            // The store is shared by all targets, whose writers are recreated
-            // each pass. Keep the watch deadline across passes and origins.
-            if args.watch && !stop.is_stopped() && Instant::now() >= next_retirement {
-                if let Err(error) = retire_received_store(&root) {
-                    eprintln!("analytics retirement: {error}");
-                }
-                next_retirement = Instant::now() + RETIREMENT_CADENCE;
-            }
+            retire_received_if_due(&root, &stop, retirement.as_ref());
             {
                 let lock = WriterLock::acquire(&root).map_err(|error| error.to_string())?;
                 let write_metadata = |lock: &WriterLock| {
@@ -173,6 +172,22 @@ pub(crate) fn run_received(args: MaterializeArgs, received: ReceivedArgs) -> Res
         interrupt::raise_received();
     }
     result
+}
+
+fn retire_received_if_due(
+    root: &Path,
+    stop: &semon_push::Stop,
+    retirement: Option<&RetirementDeadline>,
+) {
+    if let Some(deadline) = retirement
+        && !stop.is_stopped()
+        && deadline.is_due(SystemClock.now_ms())
+    {
+        if let Err(error) = retire_received_store(root) {
+            eprintln!("analytics retirement: {error}");
+        }
+        deadline.advance(SystemClock.now_ms());
+    }
 }
 
 fn retire_received_store(root: &Path) -> semon_asi::Result<()> {
@@ -434,16 +449,27 @@ fn targets_for_pass<'a>(
     Ok((targets, skipped))
 }
 
+struct DrainOptions<'a> {
+    args: &'a MaterializeArgs,
+    root: &'a Path,
+    stop: &'a semon_push::Stop,
+    started: Instant,
+    retirement: Option<&'a RetirementDeadline>,
+}
+
 fn drain_targets<'a>(
     mut targets: Vec<Target<'a>>,
-    args: &MaterializeArgs,
-    root: &Path,
-    stop: &semon_push::Stop,
-    started: Instant,
+    options: DrainOptions<'_>,
     skipped: &mut SkippedReceived,
     warned: &mut BTreeSet<String>,
-    next_retirement: &mut Instant,
 ) -> Result<(usize, bool, Option<&'a str>), String> {
+    let DrainOptions {
+        args,
+        root,
+        stop,
+        started,
+        retirement,
+    } = options;
     let rotate = targets.len() > 1 && (args.max_batches.is_some() || args.max_wall_time.is_some());
     if rotate {
         targets.sort_unstable_by_key(Target::key);
@@ -459,12 +485,7 @@ fn drain_targets<'a>(
     let mut first = true;
     let mut last_served = None;
     while let Some(mut target) = targets.pop_front() {
-        if args.watch && !stop.is_stopped() && Instant::now() >= *next_retirement {
-            if let Err(error) = retire_received_store(root) {
-                eprintln!("analytics retirement: {error}");
-            }
-            *next_retirement = Instant::now() + RETIREMENT_CADENCE;
-        }
+        retire_received_if_due(root, stop, retirement);
         let max_wall_time = args
             .max_wall_time
             .map(|limit| limit.saturating_sub(started.elapsed()));
@@ -507,8 +528,8 @@ fn drain_targets<'a>(
         config.max_wall_time = args
             .max_wall_time
             .map(|limit| limit.saturating_sub(started.elapsed()));
-        if args.watch {
-            config.retirement = RetirementSchedule::ReceiverWatch;
+        if let Some(deadline) = retirement {
+            config.retirement = RetirementSchedule::ReceiverWatch(deadline.clone());
         } else {
             config.interval = Duration::ZERO;
             config.retirement = RetirementSchedule::BeforeCompaction;

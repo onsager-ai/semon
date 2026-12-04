@@ -41,17 +41,42 @@ const CHAIN_FAILURE_LIMIT: u32 = 3;
 
 const NO_WRITER_RETRY: Duration = Duration::from_secs(30);
 const MAX_RETRY: Duration = Duration::from_secs(30);
-pub const RETIREMENT_CADENCE: Duration = Duration::from_secs(10 * 60);
+const RETIREMENT_CADENCE: Duration = Duration::from_secs(10 * 60);
+
+/// A periodic deadline shared by the receiver loop and its current writer.
+/// Both use the same millisecond clock.
+#[derive(Clone, Debug)]
+pub struct RetirementDeadline(Arc<Mutex<i64>>);
+
+impl RetirementDeadline {
+    pub fn new(now_ms: i64) -> Self {
+        Self(Arc::new(Mutex::new(
+            now_ms.saturating_add(duration_ms(RETIREMENT_CADENCE)),
+        )))
+    }
+
+    pub fn is_due(&self, now_ms: i64) -> bool {
+        now_ms >= self.next()
+    }
+
+    pub fn advance(&self, now_ms: i64) {
+        *lock(&self.0) = now_ms.saturating_add(duration_ms(RETIREMENT_CADENCE));
+    }
+
+    fn next(&self) -> i64 {
+        *lock(&self.0)
+    }
+}
 
 /// Who schedules retirement during ordinary publication.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug)]
 pub enum RetirementSchedule {
     /// Run maintenance on the writer's ten-minute cadence.
     Periodic,
     /// Retire before each compaction and fail the one-shot request on error.
     BeforeCompaction,
-    /// A receiver watch schedules maintenance on the periodic cadence.
-    ReceiverWatch,
+    /// Continue the receiver watch's cadence across origin writers.
+    ReceiverWatch(RetirementDeadline),
 }
 
 /// Configuration for one explicitly-enabled local origin writer.
@@ -895,7 +920,7 @@ enum ChainEffect {
     Stopped,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 struct Scheduler {
     active: Option<Chain>,
     suspended: Option<Chain>,
@@ -904,8 +929,7 @@ struct Scheduler {
     refused: Option<Operation>,
     cooldown_until: Option<i64>,
     next_cycle: i64,
-    retirement: RetirementSchedule,
-    next_retirement: Option<i64>,
+    retirement_deadline: Option<RetirementDeadline>,
 }
 
 impl Scheduler {
@@ -916,20 +940,22 @@ impl Scheduler {
             refused: None,
             cooldown_until: None,
             next_cycle: now,
-            retirement,
-            next_retirement: (retirement != RetirementSchedule::BeforeCompaction)
-                .then_some(now.saturating_add(duration_ms(RETIREMENT_CADENCE))),
+            retirement_deadline: match retirement {
+                RetirementSchedule::Periodic => Some(RetirementDeadline::new(now)),
+                RetirementSchedule::BeforeCompaction => None,
+                RetirementSchedule::ReceiverWatch(deadline) => Some(deadline),
+            },
         }
     }
 
     fn finish_maintenance(&mut self, now: i64) {
-        self.next_retirement = self
-            .next_retirement
-            .map(|_| now.saturating_add(duration_ms(RETIREMENT_CADENCE)));
+        if let Some(deadline) = &self.retirement_deadline {
+            deadline.advance(now);
+        }
         self.active = self.suspended.take();
     }
 
-    /// Pure transition table; no I/O, locks or request-map mutation. Successful
+    /// State transitions without store I/O or request-map mutation. Successful
     /// operations preserve counters. Only dropping a chain ends its budget.
     fn transition(&mut self, event: ChainEvent, now: i64) -> ChainEffect {
         match event {
@@ -962,7 +988,7 @@ impl Scheduler {
                 let chain = self.active.as_mut().expect("active publication chain");
                 chain.drain_complete = complete;
                 chain.batches += usize::from(committed);
-                chain.operation = if self.retirement == RetirementSchedule::BeforeCompaction {
+                chain.operation = if self.retirement_deadline.is_none() {
                     Operation::Retire
                 } else {
                     Operation::Compact
@@ -1093,7 +1119,10 @@ impl Scheduler {
             return None;
         }
         self.cooldown_until = None;
-        let retirement_due = self.next_retirement.is_some_and(|deadline| now >= deadline);
+        let retirement_due = self
+            .retirement_deadline
+            .as_ref()
+            .is_some_and(|deadline| deadline.is_due(now));
         if self.active.is_none() {
             if self.refused.is_some() && !has_notification {
                 return None;
@@ -1130,7 +1159,6 @@ impl Scheduler {
         let chain = self.active.as_ref().expect("selected chain");
         if chain.kind == ChainKind::Publication
             && chain.operation == Operation::Publish
-            && now < self.next_cycle
             && retirement_due
             && chain.retry_at.is_none_or(|deadline| now >= deadline)
         {
@@ -1149,13 +1177,17 @@ impl Scheduler {
         if let Some(deadline) = self.cooldown_until {
             return Some(deadline);
         }
+        let next_retirement = self
+            .retirement_deadline
+            .as_ref()
+            .map(RetirementDeadline::next);
         if let Some(chain) = &self.active {
             return Some(if chain.operation == Operation::Publish {
                 let publish_at = chain
                     .retry_at
                     .unwrap_or(self.next_cycle)
                     .max(self.next_cycle);
-                self.next_retirement.map_or(publish_at, |retire_at| {
+                next_retirement.map_or(publish_at, |retire_at| {
                     publish_at.min(retire_at.max(chain.retry_at.unwrap_or(0)))
                 })
             } else {
@@ -1168,7 +1200,7 @@ impl Scheduler {
         if !has_store {
             return Some(0);
         }
-        self.next_retirement
+        next_retirement
             .into_iter()
             .chain(has_notification.then_some(self.next_cycle))
             .min()
@@ -1193,7 +1225,7 @@ where
     C: Clock,
     I: AnalyticsInput<Error = SqliteError>,
 {
-    let mut scheduler = Scheduler::new(clock.now_ms(), config.retirement);
+    let mut scheduler = Scheduler::new(clock.now_ms(), config.retirement.clone());
     // The one-shot request includes time spent waiting for native admission.
     let mut drain_started = Instant::now();
     while let Some(operation) = next_operation(
@@ -1328,7 +1360,7 @@ where
                 match store.as_mut().expect("opened store").retire() {
                     Ok(_) => (ChainEvent::Succeeded(operation), None),
                     Err(error)
-                        if config.retirement != RetirementSchedule::BeforeCompaction
+                        if scheduler.retirement_deadline.is_some()
                             && scheduler
                                 .active
                                 .as_ref()
@@ -2629,7 +2661,7 @@ mod tests {
             &store_root,
         );
         config.interval = Duration::ZERO;
-        config.retirement = RetirementSchedule::ReceiverWatch;
+        config.retirement = RetirementSchedule::ReceiverWatch(RetirementDeadline::new(due));
         let handle = start_with_clock(config, Arc::clone(&clock));
         let deadline = Instant::now() + Duration::from_secs(10);
         assert_eq!(
@@ -2669,6 +2701,70 @@ mod tests {
                 .contains_key(&old_live)
         );
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn overdue_batch_waits_for_periodic_retirement() {
+        let mut scheduler = Scheduler::new(0, RetirementSchedule::Periodic);
+        let batch_started = duration_ms(RETIREMENT_CADENCE) - 1_000;
+        assert_eq!(
+            scheduler.operation_due(batch_started, true, true, 1),
+            Some(Operation::Publish)
+        );
+        scheduler.publication_attempted(batch_started, DEFAULT_ANALYTICS_WRITER_INTERVAL);
+        scheduler.transition(
+            ChainEvent::Published {
+                complete: false,
+                committed: true,
+            },
+            batch_started,
+        );
+        assert_eq!(
+            scheduler.operation_due(batch_started, true, true, 1),
+            Some(Operation::Compact)
+        );
+
+        let compact_finished = scheduler.next_cycle + 1;
+        scheduler.transition(ChainEvent::Succeeded(Operation::Compact), compact_finished);
+        let publication = scheduler.active.clone();
+        assert_eq!(
+            scheduler.operation_due(compact_finished, true, true, 1),
+            Some(Operation::Retire)
+        );
+        assert_eq!(scheduler.suspended, publication);
+        scheduler.transition(ChainEvent::Succeeded(Operation::Retire), compact_finished);
+        assert_eq!(scheduler.active, publication);
+        assert_eq!(
+            scheduler.operation_due(compact_finished, true, true, 1),
+            Some(Operation::Publish)
+        );
+    }
+
+    #[test]
+    fn receiver_writers_keep_and_advance_the_same_retirement_deadline() {
+        let deadline = RetirementDeadline::new(0);
+        let due = duration_ms(RETIREMENT_CADENCE);
+        let mut writer = Scheduler::new(
+            due - 1_000,
+            RetirementSchedule::ReceiverWatch(deadline.clone()),
+        );
+
+        assert_eq!(writer.deadline(false, true), Some(due));
+        assert_eq!(
+            writer.operation_due(due, false, true, 0),
+            Some(Operation::Retire)
+        );
+        writer.transition(ChainEvent::Succeeded(Operation::Retire), due);
+        assert!(!deadline.is_due(due));
+
+        let next_writer = Scheduler::new(
+            due + 1_000,
+            RetirementSchedule::ReceiverWatch(deadline.clone()),
+        );
+        assert_eq!(next_writer.deadline(false, true), Some(2 * due));
+        assert!(deadline.is_due(2 * due));
+        deadline.advance(2 * due);
+        assert_eq!(next_writer.deadline(false, true), Some(3 * due));
     }
 
     #[test]
