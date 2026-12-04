@@ -128,6 +128,7 @@ impl AnalyticsInput for SqliteAnalyticsInput {
                         snapshot,
                         after,
                         through,
+                        ..
                     }) => (Some(snapshot), Some(after), Some(through), 0, current),
                     Some(Cursor::Replay { after, through }) => (None, None, None, after, through),
                     Some(Cursor::Incremental { after }) => (None, None, None, after, current),
@@ -195,6 +196,7 @@ impl AnalyticsInput for SqliteAnalyticsInput {
                         snapshot,
                         through: through_key.ok_or(rusqlite::Error::InvalidQuery)?,
                         after: cursor_key.ok_or(rusqlite::Error::InvalidQuery)?,
+                        last_ts: None,
                     },
                     Some(snapshot) => replay_cursor(snapshot, endpoint),
                     None => replay_cursor(cursor_sequence, endpoint),
@@ -206,6 +208,7 @@ impl AnalyticsInput for SqliteAnalyticsInput {
                         incarnation: incarnation.into(),
                         cache_receipts: cache_unknown.fingerprint().into(),
                         warehouse_versions: None,
+                        repricing: None,
                         cursor: phase,
                     })?,
                     namespace,
@@ -486,7 +489,18 @@ struct Checkpoint {
     cache_receipts: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     warehouse_versions: Option<WarehouseVersions>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    repricing: Option<Repricing>,
     cursor: Cursor,
+}
+
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Repricing {
+    // Live facts newer than this generation already use the target versions.
+    generation: i64,
+    ceiling: i64,
+    before: Option<i64>,
 }
 
 #[derive(PartialEq, serde::Serialize, serde::Deserialize)]
@@ -504,6 +518,8 @@ enum Cursor {
         snapshot: i64,
         through: String,
         after: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        last_ts: Option<i64>,
     },
     Incremental {
         after: i64,
@@ -516,6 +532,8 @@ enum Cursor {
         base: i64,
         through: i64,
         after_owner: i64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        after_ts: Option<i64>,
     },
 }
 
@@ -540,6 +558,7 @@ fn decode_checkpoint(value: &str) -> rusqlite::Result<Checkpoint> {
                 snapshot,
                 through,
                 after,
+                ..
             } => *snapshot >= 0 && after < through,
             Cursor::Incremental { after } => *after >= 0,
             Cursor::Replay { after, through } => *after >= 0 && after < through,
@@ -547,6 +566,7 @@ fn decode_checkpoint(value: &str) -> rusqlite::Result<Checkpoint> {
                 base,
                 through,
                 after_owner,
+                ..
             } => *base >= 0 && base < through && *after_owner > 0,
         }
     {
@@ -565,6 +585,7 @@ fn validate_cursor(
             snapshot,
             through,
             after,
+            last_ts: None,
         } => {
             for key in [after, through] {
                 let exists: bool = tx.query_row(
@@ -582,7 +603,9 @@ fn validate_cursor(
         }
         Cursor::Incremental { after } => (*after, *after),
         Cursor::Replay { after, through } => (*after, *through),
-        Cursor::WarehouseDelta { .. } => return Err(rusqlite::Error::InvalidQuery),
+        Cursor::WarehouseDelta { .. } | Cursor::Inventory { .. } => {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
     };
     for anchor in [sequence, endpoint] {
         if anchor > current

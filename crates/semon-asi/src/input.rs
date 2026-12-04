@@ -74,6 +74,18 @@ pub trait AnalyticsInput {
         checkpoint: Option<&str>,
         budget: InputBudget,
     ) -> Result<AdmittedBatch, Self::Error>;
+
+    /// Supplies the current manifest generation and live rows to adapters that
+    /// need to distinguish newly published sessions from historical work.
+    fn read_for_publication(
+        &mut self,
+        checkpoint: Option<&str>,
+        budget: InputBudget,
+        _generation: u64,
+        _live: &std::collections::HashMap<String, i64>,
+    ) -> Result<AdmittedBatch, Self::Error> {
+        self.read_admitted(checkpoint, budget)
+    }
 }
 
 /// A coherent bounded input read for one namespace.

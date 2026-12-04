@@ -21,7 +21,7 @@ use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use arrow::array::{Int64Array, StringArray};
 use arrow::record_batch::RecordBatch;
@@ -404,6 +404,26 @@ pub struct WriterLock {
 }
 
 impl WriterLock {
+    /// Retry contention for up to `wait`; all other failures surface immediately.
+    pub fn acquire_with_wait(root: &Path, wait: Duration) -> Result<Self> {
+        let started = Instant::now();
+        loop {
+            match Self::acquire(root) {
+                Err(Error::WriterBusy) => {
+                    let remaining = wait.saturating_sub(started.elapsed());
+                    if remaining.is_zero() {
+                        return Err(Error::WriterBusy);
+                    }
+                    std::thread::sleep(remaining.min(Duration::from_millis(100)));
+                    if started.elapsed() >= wait {
+                        return Err(Error::WriterBusy);
+                    }
+                }
+                result => return result,
+            }
+        }
+    }
+
     /// Create a store root if needed and acquire its writer lock without recovery.
     pub fn acquire(root: &Path) -> Result<Self> {
         create_durable_dir(root)?;
