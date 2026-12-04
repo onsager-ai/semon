@@ -2,7 +2,7 @@
 
 use std::{
     cell::RefCell,
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     io,
     path::{Path, PathBuf},
     sync::Arc,
@@ -22,7 +22,7 @@ use crate::{
 
 use super::{
     AdmittedBatch, AnalyticsInput, Checkpoint, Connection, Cursor, InputBudget, OpenFlags,
-    OptionalExtension, ParentMethod, Reconciliation, Repo, Role, Session, SessionChange,
+    OptionalExtension, ParentMethod, Reconciliation, Repo, Repricing, Role, Session, SessionChange,
     SessionEvidence, Status, UNKNOWN_REPO_KEY, WarehouseVersions, decode_checkpoint, decode_prices,
     encode_checkpoint, magpie::CacheUnknown, params, project_compactions, project_session,
     session_uid,
@@ -194,19 +194,22 @@ pub struct WarehouseAnalyticsInput {
     cache_unknown: CacheUnknown,
     repo_cache: RefCell<BTreeMap<String, Repo>>,
     bounded_drain: bool,
+    live_only: bool,
 }
 
+#[derive(Clone, Copy)]
 enum Drain {
     Inventory {
         snapshot: i64,
         ceiling: i64,
-        before: Option<i64>,
+        before: Option<(i64, Option<i64>)>,
     },
     Delta {
         base: i64,
         through: i64,
-        after_owner: i64,
+        before: Option<(i64, i64)>,
     },
+    Repricing(Repricing),
 }
 
 // Resolve the native identity before applying a page boundary. Index the
@@ -251,10 +254,12 @@ impl WarehouseAnalyticsInput {
         };
         // A completed cursor needs fresh native admission before its next
         // delta can be chosen. Only unfinished drains can postpone admission.
-        if !matches!(
-            saved.cursor,
-            Cursor::Inventory { .. } | Cursor::WarehouseDelta { .. }
-        ) {
+        if saved.repricing.is_some()
+            || !matches!(
+                saved.cursor,
+                Cursor::Inventory { .. } | Cursor::WarehouseDelta { .. }
+            )
+        {
             return Ok(None);
         }
         let index = events::EventCache::path(&options.cache);
@@ -274,7 +279,11 @@ impl WarehouseAnalyticsInput {
         let input = input
             .with_historical_prices(prices)
             .with_bounded_drain(true);
-        Ok(input.resume_bounds(&saved).map(|_| input))
+        Ok(
+            (saved.warehouse_versions.as_ref() == Some(&input.versions())
+                && input.resume_bounds(&saved).is_some())
+            .then_some(input),
+        )
     }
 
     fn open_snapshot(
@@ -342,6 +351,7 @@ impl WarehouseAnalyticsInput {
             cache_unknown: CacheUnknown::open(),
             repo_cache: RefCell::new(BTreeMap::new()),
             bounded_drain: false,
+            live_only: false,
         }))
     }
 
@@ -358,6 +368,15 @@ impl WarehouseAnalyticsInput {
     pub(crate) fn with_bounded_drain(mut self, bounded: bool) -> Self {
         self.bounded_drain = bounded;
         self
+    }
+
+    pub(crate) fn with_live_only(mut self, live_only: bool) -> Self {
+        self.live_only = live_only;
+        self
+    }
+
+    pub fn repricing_pending(checkpoint: &str) -> rusqlite::Result<bool> {
+        Ok(decode_checkpoint(checkpoint)?.repricing.is_some())
     }
 
     fn versions(&self) -> WarehouseVersions {
@@ -379,36 +398,47 @@ impl WarehouseAnalyticsInput {
         if saved.namespace != self.namespace
             || saved.incarnation != self.incarnation
             || saved.cache_receipts != self.cache_unknown.fingerprint()
-            || saved.warehouse_versions.as_ref() != Some(&self.versions())
+            || saved.warehouse_versions.as_ref()?.schema != semon_asi::schema::ASI_SCHEMA_VERSION
         {
             return None;
         }
         let valid_revision = |revision| (self.invalidated_at..=self.revision).contains(&revision);
+        let same_versions = saved.warehouse_versions.as_ref() == Some(&self.versions());
         match &saved.cursor {
             Cursor::Incremental { after } if valid_revision(*after) => Some(Drain::Delta {
                 base: *after,
                 through: self.revision,
-                after_owner: 0,
+                before: None,
             }),
             Cursor::WarehouseDelta {
                 base,
                 through,
                 after_owner,
+                after_ts,
             } if valid_revision(*base)
                 && *through <= self.revision
                 && *after_owner <= self.through =>
             {
+                let before = after_ts
+                    .filter(|_| same_versions)
+                    .map(|ts| (ts, *after_owner));
                 Some(Drain::Delta {
                     base: *base,
-                    through: *through,
-                    after_owner: *after_owner,
+                    through: if before.is_some() {
+                        *through
+                    } else {
+                        self.revision
+                    },
+                    before,
                 })
             }
             Cursor::Inventory {
                 snapshot,
                 through,
                 after,
-            } if valid_revision(*snapshot)
+                last_ts,
+            } if same_versions
+                && valid_revision(*snapshot)
                 && (self.bounded_drain || *snapshot == self.revision) =>
             {
                 let ceiling = through
@@ -425,7 +455,7 @@ impl WarehouseAnalyticsInput {
                     Drain::Inventory {
                         snapshot: *snapshot,
                         ceiling,
-                        before: Some(before),
+                        before: Some((before, *last_ts)),
                     },
                 )
             }
@@ -439,34 +469,72 @@ impl WarehouseAnalyticsInput {
         ceiling: i64,
         limit: i64,
     ) -> rusqlite::Result<Vec<Owner>> {
-        let upper = before.map_or(ceiling, |source| source - 1);
+        self.inventory_page(
+            ceiling,
+            before.map(|source| (source, None)),
+            false,
+            limit,
+            |_| true,
+        )
+    }
+
+    fn inventory_page(
+        &self,
+        ceiling: i64,
+        before: Option<(i64, Option<i64>)>,
+        newest_first: bool,
+        limit: i64,
+        mut eligible: impl FnMut(&Owner) -> bool,
+    ) -> rusqlite::Result<Vec<Owner>> {
+        let (upper, last_ts, cursor) = match before {
+            Some((source, Some(last_ts))) => (ceiling, Some(last_ts), source),
+            Some((source, None)) => (source - 1, None, 0),
+            None => (ceiling, None, 0),
+        };
+        let order = if newest_first {
+            "coalesce(d.last_ts,0) DESC,d.source DESC"
+        } else {
+            "d.source DESC"
+        };
         let mut statement = self.connection.prepare_cached(&format!(
             "SELECT d.source,d.harness,d.native_id,d.lineage,d.parent_id,
-                    coalesce(json_extract(header.metadata,'$.guardian_review'),0)
+                    coalesce(json_extract(header.metadata,'$.guardian_review'),0),
+                    coalesce(d.last_ts,0)
              FROM dim_session d
              LEFT JOIN fact_session_observation header ON header.source=d.source
                  AND header.pos=-1 AND header.block=0 AND header.kind='header' AND header.occurrence=0
              WHERE d.source<=?2 AND d.source=({CANONICAL_OWNER})
-             ORDER BY d.source DESC LIMIT ?3",
+                 AND (?3 IS NULL OR (coalesce(d.last_ts,0),d.source)<(?3,?4))
+             ORDER BY {order}",
         ))?;
-        statement
-            .query_map(
-                params![self.storage_namespace.binding(), upper, limit],
-                Owner::from_row,
-            )?
-            .collect()
+        let rows = statement.query_map(
+            params![self.storage_namespace.binding(), upper, last_ts, cursor],
+            Owner::from_row,
+        )?;
+        let mut owners = Vec::new();
+        for row in rows {
+            let owner = row?;
+            if eligible(&owner) {
+                owners.push(owner);
+                if owners.len() as i64 >= limit {
+                    break;
+                }
+            }
+        }
+        Ok(owners)
     }
 
     fn delta(
         &self,
         base: i64,
         through: i64,
-        after_owner: i64,
+        before: Option<(i64, i64)>,
         limit: i64,
     ) -> rusqlite::Result<Vec<Owner>> {
         if base == through {
             return Ok(Vec::new());
         }
+        let (last_ts, source) = before.map_or((None, 0), |(ts, source)| (Some(ts), source));
         self.connection
             .prepare_cached(&format!(
                 include_str!("warehouse_delta.sql"),
@@ -479,7 +547,8 @@ impl WarehouseAnalyticsInput {
                     through,
                     format!("warehouse_analytics_change/{base:020}"),
                     format!("warehouse_analytics_change/{through:020}"),
-                    after_owner,
+                    last_ts,
+                    source,
                     limit
                 ],
                 Owner::from_row,
@@ -504,11 +573,22 @@ impl AnalyticsInput for WarehouseAnalyticsInput {
         checkpoint: Option<&str>,
         budget: InputBudget,
     ) -> rusqlite::Result<AdmittedBatch> {
+        self.read_for_publication(checkpoint, budget, 0, &HashMap::new())
+    }
+
+    fn read_for_publication(
+        &mut self,
+        checkpoint: Option<&str>,
+        budget: InputBudget,
+        generation: u64,
+        live: &HashMap<String, i64>,
+    ) -> rusqlite::Result<AdmittedBatch> {
         if budget.max_sessions == 0 || budget.max_steps == 0 {
             return Err(rusqlite::Error::InvalidQuery);
         }
+        let generation = i64::try_from(generation).map_err(|_| rusqlite::Error::InvalidQuery)?;
         let saved = checkpoint.map(decode_checkpoint).transpose()?;
-        let drain = saved
+        let mut drain = saved
             .as_ref()
             .and_then(|saved| self.resume_bounds(saved))
             .unwrap_or(Drain::Inventory {
@@ -516,21 +596,65 @@ impl AnalyticsInput for WarehouseAnalyticsInput {
                 ceiling: self.through,
                 before: None,
             });
+        let versions = self.versions();
+        let mut repricing = saved.as_ref().and_then(|saved| match drain {
+            Drain::Delta { .. } if saved.warehouse_versions.as_ref() != Some(&versions) => {
+                Some(Repricing {
+                    generation,
+                    ceiling: self.through,
+                    before: None,
+                })
+            }
+            Drain::Delta { .. } => saved.repricing,
+            _ => None,
+        });
+        if let Some(repricing) = repricing
+            && (!(0..=generation).contains(&repricing.generation)
+                || !(0..=self.through).contains(&repricing.ceiling)
+                || repricing
+                    .before
+                    .is_some_and(|before| !(1..=repricing.ceiling).contains(&before)))
+        {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
         let limit =
             i64::try_from(budget.max_sessions).map_err(|_| rusqlite::Error::InvalidQuery)?;
         let page_size = limit.saturating_add(1);
         let owners = match drain {
             Drain::Inventory {
                 ceiling, before, ..
-            } => self.inventory(before, ceiling, page_size)?,
+            } => {
+                let newest_first = before.is_none_or(|(_, ts)| ts.is_some());
+                self.inventory_page(ceiling, before, newest_first, page_size, |_| true)?
+            }
             Drain::Delta {
                 base,
                 through,
-                after_owner,
-            } => self.delta(base, through, after_owner, page_size)?,
+                before,
+            } => {
+                let owners = self.delta(base, through, before, page_size)?;
+                if let Some(repricing) = repricing
+                    .filter(|_| !self.live_only && owners.is_empty() && through == self.revision)
+                {
+                    drain = Drain::Repricing(repricing);
+                    self.inventory_page(
+                        repricing.ceiling,
+                        repricing.before.map(|source| (source, None)),
+                        false,
+                        page_size,
+                        |owner| {
+                            live.get(&owner.uid(&self.namespace))
+                                .is_none_or(|published| *published <= repricing.generation)
+                        },
+                    )?
+                } else {
+                    owners
+                }
+            }
+            Drain::Repricing(_) => unreachable!(),
         };
         let mut changes = Vec::new();
-        let mut after_owner = 0;
+        let mut after_owner = None;
         let mut visited = 0;
         let mut steps = 0usize;
         for owner in owners.iter().take(budget.max_sessions) {
@@ -552,48 +676,73 @@ impl AnalyticsInput for WarehouseAnalyticsInput {
                 }
                 None => changes.push(SessionChange::Pending { session_uid: uid }),
             }
-            after_owner = owner.source;
+            after_owner = Some(owner);
             visited += 1;
             if steps >= budget.max_steps {
                 break;
             }
         }
-        let complete = visited == owners.len();
+        let finished = visited == owners.len();
         let mut reconciliation = Reconciliation::Incremental;
+        if finished && matches!(drain, Drain::Inventory { .. } | Drain::Repricing(_)) {
+            let mut session_uids = BTreeSet::new();
+            let mut before = None;
+            loop {
+                // Include owners added beyond the pinned ceiling. Delta
+                // publication owns changes made after the pinned revision.
+                let owners = self.inventory(before, self.through, 64)?;
+                let Some(last) = owners.last() else { break };
+                before = Some(last.source);
+                session_uids.extend(owners.iter().map(|owner| owner.uid(&self.namespace)));
+            }
+            reconciliation = Reconciliation::ReplaceNamespace { session_uids };
+        }
         let cursor = match drain {
-            Drain::Inventory { snapshot, .. } if complete => {
-                let mut session_uids = BTreeSet::new();
-                let mut before = None;
-                loop {
-                    // Include owners added beyond the pinned ceiling; the next
-                    // delta will project them and other changes after snapshot.
-                    let owners = self.inventory(before, self.through, 64)?;
-                    let Some(last) = owners.last() else { break };
-                    before = Some(last.source);
-                    session_uids.extend(owners.iter().map(|owner| owner.uid(&self.namespace)));
-                }
-                reconciliation = Reconciliation::ReplaceNamespace { session_uids };
+            Drain::Inventory { snapshot, .. } if finished => {
                 Cursor::Incremental { after: snapshot }
             }
             Drain::Inventory {
-                snapshot, ceiling, ..
-            } => Cursor::Inventory {
                 snapshot,
-                through: inventory_key(ceiling, "~"),
-                after: inventory_key(ceiling, &format!("{:020}", i64::MAX - after_owner)),
-            },
-            Drain::Delta { through, .. } if complete => Cursor::Incremental { after: through },
-            Drain::Delta { base, through, .. } => Cursor::WarehouseDelta {
-                base,
-                through,
-                after_owner,
-            },
+                ceiling,
+                before,
+            } => {
+                let owner = after_owner.expect("unfinished inventory visited an owner");
+                Cursor::Inventory {
+                    snapshot,
+                    through: inventory_key(ceiling, "~"),
+                    after: inventory_key(ceiling, &format!("{:020}", i64::MAX - owner.source)),
+                    last_ts: before
+                        .is_none_or(|(_, ts)| ts.is_some())
+                        .then_some(owner.last_ts),
+                }
+            }
+            Drain::Delta { through, .. } if finished => Cursor::Incremental { after: through },
+            Drain::Delta { base, through, .. } => {
+                let owner = after_owner.expect("unfinished delta visited an owner");
+                Cursor::WarehouseDelta {
+                    base,
+                    through,
+                    after_owner: owner.source,
+                    after_ts: Some(owner.last_ts),
+                }
+            }
+            Drain::Repricing(mut progress) => {
+                progress.before = after_owner.map(|owner| owner.source);
+                repricing = (!finished).then_some(progress);
+                Cursor::Incremental {
+                    after: self.revision,
+                }
+            }
         };
+        let complete = finished
+            && matches!(cursor, Cursor::Incremental { after } if after == self.revision)
+            && (self.live_only || repricing.is_none());
         let checkpoint = encode_checkpoint(&Checkpoint {
             namespace: self.namespace.clone(),
             incarnation: self.incarnation.clone(),
             cache_receipts: self.cache_unknown.fingerprint().into(),
-            warehouse_versions: Some(self.versions()),
+            warehouse_versions: Some(versions),
+            repricing,
             cursor,
         })?;
         Ok(AdmittedBatch {
@@ -613,6 +762,7 @@ struct Owner {
     lineage: bool,
     parent_id: Option<String>,
     guardian: bool,
+    last_ts: i64,
 }
 
 impl Owner {
@@ -624,6 +774,7 @@ impl Owner {
             lineage: row.get(3)?,
             parent_id: row.get(4)?,
             guardian: row.get(5)?,
+            last_ts: row.get(6)?,
         })
     }
 

@@ -1,6 +1,6 @@
 //! Explicit producer admission, with no source refresh or publication.
 use crate::{analytics_namespace, analytics_writer::Owner, events::store};
-use std::{collections::BTreeMap, fs, io, path::Path};
+use std::{collections::BTreeMap, fs, io, path::Path, time::Duration};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Binding {
@@ -115,14 +115,24 @@ pub fn initialize(
     expected: Option<&Binding>,
     cancelled: impl Fn() -> bool,
 ) -> Result<Initialized, Error> {
+    initialize_with_wait(index, expected, Duration::ZERO, cancelled)
+}
+
+pub fn initialize_with_wait(
+    index: &Path,
+    expected: Option<&Binding>,
+    lock_wait: Duration,
+    cancelled: impl Fn() -> bool,
+) -> Result<Initialized, Error> {
     let root = index_state(index)?.join("analytics-store");
-    initialize_at(index, &root, expected, None, cancelled)
+    initialize_at(index, &root, expected, None, lock_wait, cancelled)
 }
 
 /// Admit one native index into a shared store, qualifying custody again under the writer lock.
 pub fn initialize_shared(
     index: &Path,
     root: &Path,
+    lock_wait: Duration,
     cancelled: impl Fn() -> bool,
 ) -> Result<Initialized, Error> {
     let state = index_state(index)?;
@@ -138,7 +148,14 @@ pub fn initialize_shared(
     } else {
         return Err(Error::new(ErrorKind::InconsistentState, Stage::Preflight));
     };
-    initialize_at(index, root, None, Some(storage_namespace), cancelled)
+    initialize_at(
+        index,
+        root,
+        None,
+        Some(storage_namespace),
+        lock_wait,
+        cancelled,
+    )
 }
 
 fn index_state(index: &Path) -> Result<&Path, Error> {
@@ -153,6 +170,7 @@ fn initialize_at(
     root: &Path,
     expected: Option<&Binding>,
     shared_namespace: Option<&str>,
+    lock_wait: Duration,
     cancelled: impl Fn() -> bool,
 ) -> Result<Initialized, Error> {
     let state = index_state(index)?;
@@ -168,8 +186,8 @@ fn initialize_at(
     directory
         .create(state)
         .map_err(|_| Error::new(ErrorKind::Io, Stage::Ownership))?;
-    let owner =
-        Owner::acquire_qualified(root).map_err(|error| Error::store(error, Stage::Ownership))?;
+    let owner = Owner::acquire_qualified(root, lock_wait)
+        .map_err(|error| Error::store(error, Stage::Ownership))?;
     check_cancelled(&cancelled, Stage::Ownership)?;
     let (identity, incarnation) = qualify(index, state, root, expected, shared_namespace)?;
     let created = identity.is_none() || incarnation.is_none() || !root.join("analytics").exists();

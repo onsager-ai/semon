@@ -24,6 +24,7 @@ mod fixture;
 
 const SEMON: &str = env!("CARGO_BIN_EXE_semon");
 const PUBLIC_HOST: &str = "semon.onsager.ai";
+const TAILNET_HOST: &str = "tailnet.example:8737";
 
 struct Receiver {
     child: Child,
@@ -38,7 +39,12 @@ impl Receiver {
             .arg(dir)
             .arg("--cache")
             .arg(cache)
-            .args(["--public-url", "https://semon.onsager.ai"])
+            .args([
+                "--public-url",
+                "https://semon.onsager.ai",
+                "--public-url",
+                "https://tailnet.example:8737",
+            ])
             .env("SEMON_PRICING_REFRESH", "off")
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
@@ -109,6 +115,29 @@ impl Receiver {
         host: &str,
         headers: impl IntoIterator<Item = &'a str>,
     ) -> HttpReply {
+        self.request_with_headers_and_origin(method, path, host, headers, None)
+    }
+
+    fn request_with_origin(
+        &self,
+        method: &str,
+        path: &str,
+        host: &str,
+        token: Option<&str>,
+        origin: Option<&str>,
+    ) -> HttpReply {
+        let auth = token.map(|token| format!("Authorization: Bearer {token}"));
+        self.request_with_headers_and_origin(method, path, host, auth.as_deref(), origin)
+    }
+
+    fn request_with_headers_and_origin<'a>(
+        &self,
+        method: &str,
+        path: &str,
+        host: &str,
+        headers: impl IntoIterator<Item = &'a str>,
+        origin: Option<&str>,
+    ) -> HttpReply {
         let mut connection = TcpStream::connect(&self.address).unwrap();
         connection
             .set_read_timeout(Some(Duration::from_secs(20)))
@@ -122,6 +151,9 @@ impl Receiver {
         .unwrap();
         for header in headers {
             write!(connection, "{header}\r\n").unwrap();
+        }
+        if let Some(origin) = origin {
+            write!(connection, "Origin: {origin}\r\n").unwrap();
         }
         write!(connection, "\r\n{body}").unwrap();
         let mut response = Vec::new();
@@ -261,6 +293,44 @@ fn receiver_admits_only_read_bearers_and_picks_up_a_published_snapshot() {
     let snapshot_token = String::from_utf8(token_command(&["--snapshot"])).unwrap();
     let credential = Some(read_token);
     let local = &receiver.address;
+
+    for (host, origin) in [
+        (PUBLIC_HOST, "https://semon.onsager.ai"),
+        (TAILNET_HOST, "https://tailnet.example:8737"),
+    ] {
+        let reply = receiver.request_with_origin(
+            "GET",
+            "/api/session-sources",
+            host,
+            credential,
+            Some(origin),
+        );
+        assert_eq!(reply.status, 200, "{host}: {}", reply.body);
+    }
+    assert_eq!(
+        receiver
+            .request_with_origin(
+                "GET",
+                "/api/session-sources",
+                "evil.example",
+                credential,
+                Some("https://evil.example"),
+            )
+            .status,
+        403
+    );
+    assert_eq!(
+        receiver
+            .request_with_origin(
+                "GET",
+                "/api/session-sources",
+                TAILNET_HOST,
+                credential,
+                Some("https://semon.onsager.ai"),
+            )
+            .status,
+        403
+    );
 
     for report in ["spend", "completeness"] {
         let path = format!("/api/analytics/{report}");

@@ -481,10 +481,17 @@ remains. A display name update alone uses no batch.
 Budget checks follow publication and compaction. Native admission, setup, or one
 large batch can overrun the time budget. A partial run exits successfully with
 `more_work=true`. Run the same command again to finish the saved sweep.
-Continuations skip native admission and read remaining owners from the current
-Index up to the original source ceiling. The next sweep admits new native logs
-and revisits changes behind the cursor. `more_work=false` means the current
-sweep has finished.
+New and changed sessions publish in order of most recent activity within each
+origin. A shared store drains live work from all selected origins before
+repricing. Repricing resumes from its own cursor each pass, after native
+admission and any newly detected changes. Bounded cold inventory and ordinary
+live delta continuations can resume their pinned endpoint without fresh native
+admission. `more_work=false` means the admitted snapshot and any repricing have
+finished.
+
+Materialization fails immediately if another writer holds `analytics.lock`.
+Pass `--lock-wait-secs SECS` to give it time to release the lock. This also
+applies to T3 and managed Antigravity materialization.
 
 A publication chain owns its request generation, progress and a budget of three
 operational failures across opening the store, reload barriers, chunks and

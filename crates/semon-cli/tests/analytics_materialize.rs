@@ -1567,6 +1567,122 @@ fn local_namespace_matches_even_an_existing_manifest_without_origin_identities()
     assert_eq!(live_session_rows(&store).len(), 4);
 }
 
+fn mark_checkpoint_prices_old(store: &Path, namespace: &str) {
+    let mut manifest = semon_asi::read_manifest(store).unwrap().unwrap();
+    let checkpoint = manifest.checkpoints.get_mut(namespace).unwrap();
+    let mut saved: serde_json::Value = serde_json::from_str(checkpoint).unwrap();
+    saved["warehouse_versions"]["targets"]["price"] = "previous-price".into();
+    *checkpoint = serde_json::to_string(&saved).unwrap();
+    fs::write(
+        store.join("analytics/manifest.json"),
+        serde_json::to_vec(&manifest).unwrap(),
+    )
+    .unwrap();
+}
+
+fn publication_generations(store: &Path) -> std::collections::HashMap<String, i64> {
+    let manifest = semon_asi::read_manifest(store).unwrap().unwrap();
+    semon_asi::read_live_map(store, &manifest).unwrap()
+}
+
+fn add_claude_session(home: &fixture::Fixture, claude: &str, id: &str) {
+    let user = format!("{id}-user");
+    let records = [
+        serde_json::json!({"type":"user", "uuid":user, "parentUuid":null,
+            "sessionId":id, "timestamp":"2026-10-04T08:16:44Z", "cwd":"/fixture/probe/work",
+            "message":{"role":"user", "content":"Synthetic live delta fixture"}}),
+        serde_json::json!({"type":"assistant", "uuid":format!("{id}-assistant"),
+            "parentUuid":user, "sessionId":id, "timestamp":"2026-10-04T08:16:45Z",
+            "message":{"id":format!("{id}-message"), "role":"assistant", "model":"claude-sonnet-4-5",
+                "content":[{"type":"text", "text":"Synthetic answer"}],
+                "usage":{"input_tokens":10, "output_tokens":5}}}),
+    ];
+    let log = records.map(|record| record.to_string()).join("\n") + "\n";
+    home.write(
+        &format!("{claude}/projects/fixture/{id}.jsonl"),
+        log.as_bytes(),
+    );
+}
+
+#[test]
+fn capped_pass_publishes_live_sessions_before_resuming_repricing() {
+    let home = fixture::Fixture::new();
+    let store = home.root.join("state/analytics-store");
+    assert_success(materialize(&home));
+    let before = publication_generations(&store);
+    assert_eq!(before.len(), 2);
+    let namespace = semon_sessions::read_analytics_namespace(&home.root.join("state"))
+        .unwrap()
+        .unwrap();
+    mark_checkpoint_prices_old(&store, &namespace);
+
+    let capped = ["--batch-sessions", "1", "--max-batches", "1"];
+    let first = "00000000-0000-4000-8000-000000000003";
+    add_claude_session(&home, "configured-claude", first);
+    assert!(assert_success(materialize_with(&home, &capped)).contains("more_work=true"));
+    let after = publication_generations(&store);
+    let first_uid = format!("{namespace}/claude/{first}");
+    assert!(after.contains_key(&first_uid));
+    for (uid, generation) in &before {
+        assert_eq!(after[uid], *generation, "{uid}");
+    }
+
+    // Start the background inventory, then interrupt it with another live arrival.
+    assert!(assert_success(materialize_with(&home, &capped)).contains("more_work=true"));
+    let background = publication_generations(&store);
+    assert_eq!(background[&first_uid], after[&first_uid]);
+    let second = "00000000-0000-4000-8000-000000000004";
+    add_claude_session(&home, "configured-claude", second);
+    assert!(assert_success(materialize_with(&home, &capped)).contains("more_work=true"));
+    let delta = publication_generations(&store);
+    let second_uid = format!("{namespace}/claude/{second}");
+    assert!(delta.contains_key(&second_uid));
+    for (uid, generation) in &background {
+        assert_eq!(delta[uid], *generation, "{uid}");
+    }
+
+    assert!(assert_success(materialize_with(&home, &capped)).contains("more_work=false"));
+    let finished = publication_generations(&store);
+    assert_eq!(finished[&first_uid], delta[&first_uid]);
+    assert_eq!(finished[&second_uid], delta[&second_uid]);
+    for (uid, generation) in before {
+        assert!(finished[&uid] > generation, "{uid}");
+    }
+}
+
+#[test]
+fn shared_capped_pass_publishes_the_second_origins_delta_before_repricing() {
+    let home = receiver_fixture();
+    let store = home.root.join("state/analytics-store");
+    let shared = ["--machines", "received", "--exclude-machine", HOST_MACHINE];
+    assert_success(materialize_with(&home, &shared));
+    let local = semon_sessions::read_analytics_namespace(&home.root.join("state"))
+        .unwrap()
+        .unwrap();
+    mark_checkpoint_prices_old(&store, &local);
+    let before = publication_generations(&store);
+    assert_eq!(before.len(), 3);
+    let id = "00000000-0000-4000-8000-000000000003";
+    add_claude_session(
+        &home,
+        &format!("received/machines/{OWNER_MACHINE}/claude"),
+        id,
+    );
+    let capped = [
+        shared.as_slice(),
+        &["--batch-sessions", "1", "--max-batches", "1"],
+    ]
+    .concat();
+    assert!(assert_success(materialize_with(&home, &capped)).contains("more_work=true"));
+    let after = publication_generations(&store);
+    assert_eq!(after.len(), before.len() + 1);
+    assert!(after.keys().any(|uid| uid.ends_with(id)));
+    for (uid, generation) in before {
+        assert_eq!(after[&uid], generation, "{uid}");
+    }
+    assert!(assert_success(materialize_with(&home, &shared)).contains("more_work=false"));
+}
+
 #[test]
 fn shared_batches_give_each_origin_a_turn() {
     let home = receiver_fixture();
@@ -2460,6 +2576,19 @@ fn materialize_refuses_zero_or_invalid_batch_budgets_before_creating_state() {
 }
 
 #[test]
+fn materialize_refuses_invalid_lock_wait_before_creating_state() {
+    let home = fixture::Fixture::new();
+    for value in ["-1", "no"] {
+        let result = materialize_with(&home, &["--lock-wait-secs", value]);
+        assert!(!result.status.success());
+        assert!(
+            String::from_utf8_lossy(&result.stderr).contains("requires a non-negative integer")
+        );
+        assert!(!home.root.join("state").exists());
+    }
+}
+
+#[test]
 fn materialize_refuses_drain_limits_for_other_modes_before_creating_state() {
     let home = fixture::Fixture::new();
     for args in [
@@ -2543,6 +2672,39 @@ fn materialize_reports_a_busy_writer_without_publishing() {
 }
 
 #[test]
+fn materialize_can_wait_for_a_busy_writer_and_reports_timeout() {
+    use std::time::{Duration, Instant};
+
+    let home = fixture::Fixture::new();
+    let lock_path = home.root.join("state/analytics-store/analytics.lock");
+    fs::create_dir_all(lock_path.parent().unwrap()).unwrap();
+    let lock = fs::File::create(lock_path).unwrap();
+    lock.lock().unwrap();
+
+    let started = Instant::now();
+    let timeout = materialize_with(&home, &["--lock-wait-secs", "1"]);
+    assert!(!timeout.status.success());
+    assert!(started.elapsed() >= Duration::from_secs(1));
+    assert!(
+        String::from_utf8_lossy(&timeout.stderr)
+            .contains("Another process is writing local analytics")
+    );
+    assert!(!home.root.join("state/index.sqlite3").exists());
+
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            lock.unlock().unwrap();
+        });
+        assert_success(materialize_with(&home, &["--lock-wait-secs", "5"]));
+    });
+    assert_eq!(
+        live_session_rows(&home.root.join("state/analytics-store")).len(),
+        2
+    );
+}
+
+#[test]
 fn materialize_is_the_only_default_cli_path_that_creates_analytics_state() {
     let home = fixture::Fixture::new();
     let cache = home.root.join("state/index.json");
@@ -2586,6 +2748,7 @@ fn usage_lists_materialize() {
         "--batch-steps N",
         "--max-batches N",
         "--max-wall-secs SECS",
+        "--lock-wait-secs SECS",
         "64 sessions and 8192 steps",
         "min(usize::MAX, i64::MAX)",
     ] {

@@ -203,6 +203,7 @@ struct MaterializeArgs {
     input_budget: semon_sessions::InputBudget,
     max_batches: Option<NonZeroUsize>,
     max_wall_time: Option<Duration>,
+    lock_wait: Duration,
     managed_antigravity: Option<semon_sessions::ManagedAntigravitySources>,
     t3_db: Option<PathBuf>,
     received: Option<materialize::ReceivedArgs>,
@@ -256,7 +257,7 @@ struct PushArgs {
 enum ReceiveArgs {
     Serve {
         options: semon_push::serve::ServeOptions,
-        public_url: Option<String>,
+        public_urls: Vec<String>,
         include_local: bool,
         analytics: AnalyticsSettings,
     },
@@ -503,6 +504,7 @@ fn parse_materialize_args(
     let mut watch = false;
     let mut input_budget = semon_sessions::InputBudget::default();
     let (mut max_batches, mut max_wall_time) = (None, None);
+    let mut lock_wait = Duration::ZERO;
     let (mut conversations, mut t3_db) = (None, None);
     let mut machines = None;
     let mut no_local = false;
@@ -571,6 +573,13 @@ fn parse_materialize_args(
                     value()?
                         .parse()
                         .map_err(|_| "--max-batches requires a positive integer")?,
+                );
+            }
+            "--lock-wait-secs" => {
+                lock_wait = Duration::from_secs(
+                    value()?
+                        .parse()
+                        .map_err(|_| "--lock-wait-secs requires a non-negative integer")?,
                 );
             }
             "--max-wall-secs" => {
@@ -652,6 +661,7 @@ fn parse_materialize_args(
         input_budget,
         max_batches,
         max_wall_time,
+        lock_wait,
         managed_antigravity,
         t3_db,
         received: machines.map(|dir| materialize::ReceivedArgs {
@@ -1342,7 +1352,7 @@ fn parse_receive_args(arguments: impl Iterator<Item = String>) -> Result<Receive
             Ok(ReceiveArgs::Machines { dir })
         };
     }
-    let mut public_url = None;
+    let mut public_urls = Vec::new();
     let mut include_local = false;
     let mut analytics = AnalyticsSettings::default();
     let mut dir = None;
@@ -1358,7 +1368,12 @@ fn parse_receive_args(arguments: impl Iterator<Item = String>) -> Result<Receive
             "--dir" => dir = Some(PathBuf::from(value()?)),
             "--listen" => listen = value()?,
             "--max-bytes" => max_bytes = parse_size(&value()?)?,
-            "--public-url" => public_url = Some(semon_push::read_token::public_origin(&value()?)?),
+            "--public-url" => {
+                let origin = semon_push::read_token::public_origin(&value()?)?;
+                if !public_urls.contains(&origin) {
+                    public_urls.push(origin);
+                }
+            }
             "--include-local" => include_local = true,
             "--cache" => analytics.cache = Some(value()?.into()),
             "--lane-map" => analytics.lane_map = Some(value()?.into()),
@@ -1378,7 +1393,7 @@ fn parse_receive_args(arguments: impl Iterator<Item = String>) -> Result<Receive
     };
     Ok(ReceiveArgs::Serve {
         options,
-        public_url,
+        public_urls,
         include_local,
         analytics,
     })
@@ -1419,15 +1434,18 @@ fn run_receive(args: ReceiveArgs) -> Result<(), String> {
         ReceiveArgs::Name { dir, id, name } => receive_owner::name(&dir, &id, name.as_deref()),
         ReceiveArgs::Serve {
             options,
-            public_url,
+            public_urls,
             include_local,
             analytics,
         } => {
             #[cfg(not(feature = "asi-query"))]
             let _ = (&analytics.lane_map, &analytics.pilot_events);
             let server = semon_push::serve::Server::bind(&options)?;
-            semon_push::read_token::configure(&options.dir, public_url.as_deref())
-                .map_err(|e| e.to_string())?;
+            semon_push::read_token::configure(
+                &options.dir,
+                public_urls.first().map(String::as_str),
+            )
+            .map_err(|e| e.to_string())?;
             let mut local = semon_sessions::Options {
                 index_recovery: semon_sessions::IndexRecovery::Local,
                 ..Default::default()
@@ -1458,7 +1476,7 @@ fn run_receive(args: ReceiveArgs) -> Result<(), String> {
                     listen: options.listen.to_string(),
                 },
                 server.local_addr().map_err(|e| e.to_string())?.port(),
-                public_url,
+                public_urls,
                 std::sync::Arc::new(semon_push::read_token::Access(options.dir.clone())),
             );
             #[cfg(feature = "asi-query")]
@@ -1898,7 +1916,10 @@ fn run_materialize(mut args: MaterializeArgs) -> Result<(), String> {
             index_path.display()
         )
     })?;
-    let initialized = semon_sessions::analytics::initialize(&index_path, None, || false)
+    let initialized =
+        semon_sessions::analytics::initialize_with_wait(&index_path, None, args.lock_wait, || {
+            false
+        })
         .map_err(|error| error.to_string())?;
     println!("{}", initialized.disposition.message());
     let namespace = initialized.binding.namespace;
@@ -3028,7 +3049,7 @@ fn native_home_options() -> String {
 fn analytics_usage() -> String {
     let home_options = native_home_options();
     format!(
-        "Usage: semon analytics materialize [--watch | [--max-batches N] [--max-wall-secs SECS]] [--batch-sessions N] [--batch-steps N] [--machines DIR [--no-local] [--exclude-machine ID_OR_NAME]...] [--since DURATION | --all] {home_options} [--claude-json PATH] [--proc-root PATH] [--cache PATH] [--facts FILE]\n\
+        "Usage: semon analytics materialize [--watch | [--max-batches N] [--max-wall-secs SECS]] [--lock-wait-secs SECS] [--batch-sessions N] [--batch-steps N] [--machines DIR [--no-local] [--exclude-machine ID_OR_NAME]...] [--since DURATION | --all] {home_options} [--claude-json PATH] [--proc-root PATH] [--cache PATH] [--facts FILE]\n\
      Admits native logs to each selected Event Index, then materializes the committed warehouses.\n\
      --machines DIR adds enrolled machines from DIR/machines/ to the same Analytics Store. It skips received copies of this host by owner name or hostname.\n\
      --no-local leaves the local Event Index alone. Repeat --exclude-machine to skip received machines by ID, owner name or hostname. Both flags require --machines.\n\
@@ -3038,14 +3059,16 @@ fn analytics_usage() -> String {
      By default, one-shot drains one committed warehouse snapshot per machine. Later commits belong to the next drain.\n\
      --max-batches N caps the number of committed batches in a one-shot run.\n\
      --max-wall-secs SECS is a soft budget, including native admission. Admission and the first batch always finish.\n\
-     Both limits accept positive integers. The writer checks them after each batch and compaction and prints more_work=true if the sweep is unfinished.\n\
-     Bounded continuations skip native admission, keep the original source ceiling, and read remaining owners from the current Index. The next sweep picks up later sources and changes behind the cursor.\n\
+     --lock-wait-secs SECS waits for an active analytics writer to release the lock. The default is 0 (fail immediately).\n\
+     Both drain limits accept positive integers. The writer checks them after each batch and compaction and prints more_work=true if the sweep is unfinished.\n\
+     New and changed sessions publish newest first. With --machines, all selected origins drain live work before repricing starts.\n\
+     Repricing resumes from a separate cursor after native admission on each pass. Bounded continuations of a cold inventory or ordinary live delta can resume a pinned endpoint without another admission.\n\
      --watch uses a minimum spacing of 2 s between chunk attempts; failures exit visibly. Ctrl-C/SIGTERM stops the wait.\n\
      \n\
-     Usage: semon analytics materialize --t3-db PATH [--machines DIR [--no-local] [--exclude-machine NAME ...]] [--cache PATH]\n\
+     Usage: semon analytics materialize --t3-db PATH [--machines DIR [--no-local] [--exclude-machine NAME ...]] [--lock-wait-secs SECS] [--cache PATH]\n\
      Publishes local and optionally received T3 metadata for hourly owner interactions, historical waits, and runs.\n\
      \n\
-     Usage: semon analytics materialize --antigravity-conversations DIR --t3-db PATH --t3-provider-instance ID [--t3-provider-instance ID ...] [--t3-executed-model-writer SHA] [--antigravity-transcript-account DIR [--antigravity-transcript-conversation ID]] [--cache PATH]\n\
+     Usage: semon analytics materialize --antigravity-conversations DIR --t3-db PATH --t3-provider-instance ID [--t3-provider-instance ID ...] [--t3-executed-model-writer SHA] [--antigravity-transcript-account DIR [--antigravity-transcript-conversation ID]] [--lock-wait-secs SECS] [--cache PATH]\n\
      Publishes one origin-local managed Antigravity metadata snapshot. Pass the complete set of provider instances for the snapshot.\n\
      \n\
      Usage: semon analytics coverage [--cache PATH] [--codex-home DIR] [--json]\n\
@@ -3071,7 +3094,7 @@ fn usage() -> String {
         .chain(["proc"])
         .collect::<Vec<_>>()
         .join(",");
-    format!("Usage: semon receive --dir DIR [--listen ADDR] [--public-url https://HOST] [--max-bytes SIZE] [--include-local] [--cache PATH] [--lane-map PATH] [--pilot-events PATH]\n\
+    format!("Usage: semon receive --dir DIR [--listen ADDR] [--public-url https://HOST]... [--max-bytes SIZE] [--include-local] [--cache PATH] [--lane-map PATH] [--pilot-events PATH]\n\
          Usage: semon pair --dir DIR\n\
          Usage: semon pair URL CODE\n\
          Usage: semon unpair [MACHINE_ID --dir DIR]\n\
@@ -3089,7 +3112,7 @@ fn usage() -> String {
          Usage: semon query TOOL [ARGUMENTS] [--json] [--since DURATION | --all] [home options as for sessions, and --machine DIR]\n\
          The agent read surface over native session evidence. `semon query` alone lists each tool's arguments.\n\
          \n\
-         Usage: semon analytics materialize [--watch | [--max-batches N] [--max-wall-secs SECS]] [--batch-sessions N] [--batch-steps N] [--machines DIR [--no-local] [--exclude-machine ID_OR_NAME]...] [--since DURATION | --all] [home options as for sessions]\n\
+         Usage: semon analytics materialize [--watch | [--max-batches N] [--max-wall-secs SECS]] [--lock-wait-secs SECS] [--batch-sessions N] [--batch-steps N] [--machines DIR [--no-local] [--exclude-machine ID_OR_NAME]...] [--since DURATION | --all] [home options as for sessions]\n\
          Explicitly admits native logs and materializes analytics from the selected Event Index warehouses. Nothing starts this writer by default.\n\
          Batch limits default to 64 sessions and 8192 steps; an oversize session stays whole. Limits are positive and at most min(usize::MAX, i64::MAX).\n\
          \n\
@@ -3194,6 +3217,7 @@ mod tests {
                 },
                 max_batches: None,
                 max_wall_time: None,
+                lock_wait: Duration::ZERO,
                 managed_antigravity: None,
                 t3_db: None,
                 received: None,
@@ -3202,7 +3226,7 @@ mod tests {
 
         let receive = Command::Receive(ReceiveArgs::Serve {
             options: semon_push::serve::ServeOptions::new(PathBuf::new()),
-            public_url: None,
+            public_urls: Vec::new(),
             include_local: false,
             analytics: AnalyticsSettings::default(),
         });
@@ -3330,6 +3354,7 @@ mod tests {
             },
             max_batches: None,
             max_wall_time: None,
+            lock_wait: Duration::ZERO,
             managed_antigravity: None,
             t3_db: None,
             received: None,
@@ -3538,6 +3563,10 @@ mod tests {
             "127.0.0.1:8736",
             "--public-url",
             "https://viewer.example",
+            "--public-url",
+            "https://tailnet.example:8737",
+            "--public-url",
+            "https://viewer.example",
             "--max-bytes",
             "5G",
             "--cache",
@@ -3547,7 +3576,7 @@ mod tests {
         ];
         let ReceiveArgs::Serve {
             options,
-            public_url,
+            public_urls,
             include_local,
             analytics,
         } = parse_receive_args(args.map(str::to_owned).into_iter()).unwrap()
@@ -3557,7 +3586,10 @@ mod tests {
         assert!(include_local);
         assert_eq!(options.dir, Path::new("/unused"));
         assert_eq!(options.listen.to_string(), "127.0.0.1:8736");
-        assert_eq!(public_url.as_deref(), Some("https://viewer.example"));
+        assert_eq!(
+            public_urls,
+            ["https://viewer.example", "https://tailnet.example:8737"]
+        );
         assert_eq!(options.max_bytes, 5u64 << 30);
         assert_eq!(
             analytics.cache.as_deref(),
