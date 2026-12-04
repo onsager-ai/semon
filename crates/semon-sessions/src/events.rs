@@ -2293,6 +2293,17 @@ impl EventCache {
         }
     }
 
+    pub(crate) fn release_published_index(&mut self, path: &str) {
+        if self.scoped
+            && self.store.is_some()
+            && !self.busy
+            && !self.unpersisted.contains(path)
+            && let Some(file) = self.files.get_mut(path)
+        {
+            file.index = None;
+        }
+    }
+
     /// Time spent cloning cached file indexes in the current scan.
     pub(crate) fn index_clone_duration(&self) -> Duration {
         self.index_clone

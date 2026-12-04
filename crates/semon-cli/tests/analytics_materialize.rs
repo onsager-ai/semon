@@ -145,6 +145,21 @@ fn received_status(store: &Path) -> serde_json::Value {
 }
 
 #[test]
+fn received_materialization_reports_completed_batches_then_idle() {
+    let home = receiver_fixture();
+    let args = ["--machines", "received", "--no-local"];
+    let first = assert_success(materialize_with(&home, &args));
+    let completed = first
+        .split_once("status=complete batches=")
+        .and_then(|(_, rest)| rest.split_once(" more_work=false"))
+        .and_then(|(count, _)| count.parse::<usize>().ok());
+    assert!(completed.is_some_and(|batches| batches > 0), "{first}");
+
+    let second = assert_success(materialize_with(&home, &args));
+    assert!(second.contains("status=idle more_work=false"), "{second}");
+}
+
+#[test]
 fn viewer_and_materializer_adopt_the_same_received_index_in_both_orders() {
     const SESSION: &str = "00000000-0000-4000-8000-000000000002";
     const ROLLOUT: &str = "sessions/2026/10/03/rollout-2026-10-03T07-49-53-00000000-0000-4000-8000-000000000002.jsonl";

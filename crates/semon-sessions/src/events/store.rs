@@ -66,7 +66,7 @@ type BeforeFreshWal = Box<dyn FnOnce(&Connection)>;
 #[cfg(test)]
 std::thread_local! {
     static BEFORE_FRESH_WAL: std::cell::RefCell<Option<BeforeFreshWal>> = const { std::cell::RefCell::new(None) };
-    static BEFORE_STORAGE_INIT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+    pub(crate) static BEFORE_STORAGE_INIT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
     pub(crate) static BEFORE_SOURCE_INVALIDATION: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
 }
 
@@ -802,6 +802,124 @@ pub(super) fn open_scoped(path: &Path) -> Result<(Box<dyn IndexStore>, Loaded), 
     Ok((Box::new(store), loaded))
 }
 
+fn admission_reader(path: &Path) -> io::Result<Connection> {
+    let connection = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .map_err(io::Error::other)?;
+    connection
+        .busy_timeout(BUSY_TIMEOUT)
+        .map_err(io::Error::other)?;
+    Ok(connection)
+}
+
+/// A bulk stat lookup with exact header checks for unchanged native sources.
+pub(crate) struct AdmissionIndex {
+    connection: Connection,
+    stats: BTreeMap<String, Stat>,
+}
+
+impl AdmissionIndex {
+    pub(crate) fn open(
+        path: &Path,
+        namespace: &crate::storage::Namespace,
+    ) -> io::Result<Option<Self>> {
+        if !path.try_exists()? {
+            return Ok(None);
+        }
+        let connection = admission_reader(path)?;
+        let read = connection
+            .unchecked_transaction()
+            .map_err(io::Error::other)?;
+        match qualify_producer(&read).map_err(io::Error::other)? {
+            Init::Ready => {}
+            Init::Fresh => return Ok(None),
+            Init::Unsupported(reason) => {
+                return Err(io::Error::other(unsupported_message(&read, reason)));
+            }
+            Init::NoWal => unreachable!("qualification does not set journal mode"),
+        }
+        let mode: String = read
+            .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+            .map_err(io::Error::other)?;
+        if !mode.eq_ignore_ascii_case("wal") {
+            return Err(io::Error::other("unsupported session index: journal mode"));
+        }
+        crate::storage::sqlite::qualify(&read, namespace).map_err(io::Error::other)?;
+        if crate::storage::sqlite::binding(&read)
+            .map_err(io::Error::other)?
+            .1
+            .is_none()
+        {
+            return Ok(None);
+        }
+        let mut stats = BTreeMap::new();
+        {
+            let mut statement = read
+                .prepare("SELECT path,dev,ino,size,mtime_ns,ctime_ns FROM files")
+                .map_err(io::Error::other)?;
+            let mut rows = statement.query([]).map_err(io::Error::other)?;
+            while let Some(row) = rows.next().map_err(io::Error::other)? {
+                let path = row.get(0).map_err(io::Error::other)?;
+                match read_stat(row, 1, 5) {
+                    Ok(stat) => {
+                        stats.insert(path, stat);
+                    }
+                    // The normal scan repairs an unreadable ledger for a discovered path.
+                    Err(error) if is_data_error(&error) => {}
+                    Err(error) => return Err(io::Error::other(error)),
+                }
+            }
+        }
+        read.commit().map_err(io::Error::other)?;
+        Ok(Some(Self { connection, stats }))
+    }
+
+    pub(crate) fn source_current(&self, path: &Path, key: &str, harness: &str) -> io::Result<bool> {
+        let Some(stat) = self.stats.get(key) else {
+            return Ok(false);
+        };
+        if Stat::from_metadata(&crate::open_input(path)?.metadata()?)? != *stat {
+            return Ok(false);
+        }
+        self.headers_current(path, key, harness, stat)
+            .map_err(io::Error::other)
+    }
+
+    fn headers_current(
+        &self,
+        path: &Path,
+        key: &str,
+        harness: &str,
+        stat: &Stat,
+    ) -> rusqlite::Result<bool> {
+        // The ledger and headers must describe the same committed generation.
+        // Release this snapshot before scanning or archiving any changed file.
+        let read = self.connection.unchecked_transaction()?;
+        let ledger = match ledger_row(&read, key) {
+            Ok(Some((_, ledger))) if ledger.stat == *stat => ledger,
+            Ok(_) => return Ok(false),
+            Err(error) if is_data_error(&error) => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        let mut header = read.prepare_cached(NATIVE_METADATA_VALUE)?;
+        Ok(chunk_proofs::header_ready(&read, key, &ledger)?
+            && (harness == "copilot"
+                || (read_tree_summary_header(&mut header, key, &ledger)?.is_some()
+                    && tree_state::ready(&read, key, &ledger)?
+                    && read_parent_marker(&mut header, key, &ledger)?.is_some()))
+            && launch_calls::header_ready(&read, key, &ledger)?
+            && (harness != "codex" || read_codex_header(&mut header, key, &ledger)?.is_some())
+            && (harness != "claude"
+                || !crate::native_sidecar::agent_path(path)
+                || read_claude_sidecar(&mut header, key, &ledger)?
+                    .is_some_and(|sidecar| sidecar.current(path))))
+    }
+}
+
 /// Create only the current cold native index; no source discovery or recovery.
 pub(crate) fn initialize_analytics_index(
     path: &Path,
@@ -1343,14 +1461,15 @@ fn start_catalog_recovery(tx: &Transaction<'_>, reason: &str) -> rusqlite::Resul
 pub(crate) fn push_driven(options: &crate::Options) -> io::Result<bool> {
     let store = SqliteStore::attempt_selected(&super::EventCache::path(&options.cache))
         .map_err(|error| io::Error::other(error.to_string()))?;
-    store
-        .connection
-        .query_row(
-            "SELECT COALESCE((SELECT value FROM meta WHERE key='catalog_push_driven'),'0')='1'",
-            [],
-            |row| row.get(0),
-        )
-        .map_err(io::Error::other)
+    push_driven_flag(&store.connection).map_err(io::Error::other)
+}
+
+fn push_driven_flag(connection: &Connection) -> rusqlite::Result<bool> {
+    connection.query_row(
+        "SELECT COALESCE((SELECT value FROM meta WHERE key='catalog_push_driven'),'0')='1'",
+        [],
+        |row| row.get(0),
+    )
 }
 
 /// Requeue only sources that changed during an untrusted local observation.
@@ -1499,34 +1618,9 @@ pub(crate) fn enqueue_facts(
     after: &crate::Facts,
     push_driven: bool,
 ) -> io::Result<()> {
-    let (store, _) = SqliteStore::attempt_scoped(&super::EventCache::path(&options.cache), true)
-        .map_err(|error| io::Error::other(error.to_string()))?;
-    let tx = Transaction::new_unchecked(&store.connection, TransactionBehavior::Immediate)
-        .map_err(io::Error::other)?;
-    crate::storage::sqlite::bind_connection(&tx, namespace).map_err(io::Error::other)?;
     let global = before.hostname != after.hostname
         || before.home != after.home
         || before.offline_since != after.offline_since;
-    if global {
-        // These fields are actual dependencies of every recorded observation.
-        // Queue their source paths; bounded workers still never build a cohort.
-        let paths = {
-            let mut statement=tx.prepare("SELECT source_path FROM session_catalog_sources WHERE lifecycle='current' UNION SELECT source_path FROM catalog_semantic_sources WHERE index_done=1 AND EXISTS(SELECT 1 FROM catalog_semantic_stage)").map_err(io::Error::other)?;
-            statement
-                .query_map([], |row| row.get::<_, String>(0))
-                .map_err(io::Error::other)?
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(io::Error::other)?
-        };
-        for path in paths {
-            invalidate_catalog_source(&tx, &path, "changed").map_err(io::Error::other)?;
-        }
-    }
-    for id in before.codex_locks.keys().chain(after.codex_locks.keys()) {
-        if before.codex_locks.get(id) != after.codex_locks.get(id) {
-            enqueue_native_tx(&tx, "codex", id).map_err(io::Error::other)?;
-        }
-    }
     let names = |facts: &crate::Facts| {
         facts
             .native_names
@@ -1546,45 +1640,40 @@ pub(crate) fn enqueue_facts(
     };
     let previous_names = names(before);
     let current_names = names(after);
-    for (harness, id) in previous_names.keys().chain(current_names.keys()) {
-        if previous_names.get(&(harness.clone(), id.clone()))
-            != current_names.get(&(harness.clone(), id.clone()))
-        {
-            enqueue_native_tx(&tx, harness, id).map_err(io::Error::other)?;
-        }
-    }
-    for run in before.reported_runs.iter().chain(&after.reported_runs) {
-        if before.reported_runs.contains(run) != after.reported_runs.contains(run) {
-            enqueue_native_tx(&tx, "claude", &run.last_session_id).map_err(io::Error::other)?;
-        }
-    }
-    let cwds = before
+    let changed_names = previous_names
+        .keys()
+        .chain(current_names.keys())
+        .filter(|key| previous_names.get(*key) != current_names.get(*key))
+        .collect::<std::collections::BTreeSet<_>>();
+    let changed_locks = before
+        .codex_locks
+        .keys()
+        .chain(after.codex_locks.keys())
+        .filter(|id| before.codex_locks.get(*id) != after.codex_locks.get(*id))
+        .collect::<std::collections::BTreeSet<_>>();
+    let changed_runs = if before.reported_runs == after.reported_runs {
+        std::collections::BTreeSet::new()
+    } else {
+        before
+            .reported_runs
+            .iter()
+            .chain(&after.reported_runs)
+            .filter(|run| before.reported_runs.contains(run) != after.reported_runs.contains(run))
+            .map(|run| &run.last_session_id)
+            .collect()
+    };
+    let changed_repos = before
         .repos
         .keys()
         .chain(after.repos.keys())
         .chain(before.repo_ids.keys())
         .chain(after.repo_ids.keys())
+        .filter(|cwd| {
+            before.repos.get(*cwd) != after.repos.get(*cwd)
+                || before.repo_ids.get(*cwd) != after.repo_ids.get(*cwd)
+        })
         .collect::<std::collections::BTreeSet<_>>();
-    for cwd in cwds {
-        if before.repos.get(cwd) != after.repos.get(cwd)
-            || before.repo_ids.get(cwd) != after.repo_ids.get(cwd)
-        {
-            let paths = {
-                let mut statement = tx
-                    .prepare("SELECT source_path FROM catalog_native_dependencies WHERE harness='runtime:repo' AND native_id=?1")
-                    .map_err(io::Error::other)?;
-                statement
-                    .query_map([cwd], |row| row.get::<_, String>(0))
-                    .map_err(io::Error::other)?
-                    .collect::<Result<Vec<_>, _>>()
-                    .map_err(io::Error::other)?
-            };
-            for path in paths {
-                invalidate_catalog_source(&tx, &path, "changed").map_err(io::Error::other)?;
-            }
-        }
-    }
-    for pid in before
+    let changed_pids = before
         .proc_starts
         .keys()
         .chain(after.proc_starts.keys())
@@ -1594,34 +1683,15 @@ pub(crate) fn enqueue_facts(
         .chain(after.runs.keys())
         .chain(before.process_ancestors.keys())
         .chain(after.process_ancestors.keys())
-    {
-        if before.proc_starts.get(pid) != after.proc_starts.get(pid)
-            || before.missing_claude_pids.contains(pid) != after.missing_claude_pids.contains(pid)
-            || before.runs.get(pid) != after.runs.get(pid)
-            || before.process_ancestors.get(pid) != after.process_ancestors.get(pid)
-        {
-            enqueue_dependency_tx(&tx, "runtime:pid", &pid.to_string())
-                .map_err(io::Error::other)?;
-            for (id, owner) in before.codex_locks.iter().chain(&after.codex_locks) {
-                if owner == pid {
-                    enqueue_native_tx(&tx, "codex", id).map_err(io::Error::other)?;
-                }
-            }
-        }
-    }
-    for pid in crate::model::pid_files(
-        options,
-        &crate::facts::MachineFacts::Recorded(Box::new(after.clone())),
-    ) {
-        if before.proc_starts.get(&pid.pid) != after.proc_starts.get(&pid.pid)
-            || before.missing_claude_pids.contains(&pid.pid)
-                != after.missing_claude_pids.contains(&pid.pid)
-            || before.runs.get(&pid.pid) != after.runs.get(&pid.pid)
-            || before.process_ancestors.get(&pid.pid) != after.process_ancestors.get(&pid.pid)
-        {
-            enqueue_native_tx(&tx, "claude", &pid.session).map_err(io::Error::other)?;
-        }
-    }
+        .filter(|pid| {
+            before.proc_starts.get(*pid) != after.proc_starts.get(*pid)
+                || before.missing_claude_pids.contains(*pid)
+                    != after.missing_claude_pids.contains(*pid)
+                || before.runs.get(*pid) != after.runs.get(*pid)
+                || before.process_ancestors.get(*pid) != after.process_ancestors.get(*pid)
+        })
+        .copied()
+        .collect::<std::collections::BTreeSet<_>>();
     let selected = |facts: &crate::Facts| {
         facts
             .codex_rollouts
@@ -1633,7 +1703,93 @@ pub(crate) fn enqueue_facts(
     };
     let mut previous = selected(before);
     let current = selected(after);
-    if before.codex_rollouts.is_none() && after.codex_rollouts.is_some() {
+    let restrict_rollouts = before.codex_rollouts.is_none() && after.codex_rollouts.is_some();
+    let path = super::EventCache::path(&options.cache);
+    if !global
+        && changed_locks.is_empty()
+        && changed_names.is_empty()
+        && changed_runs.is_empty()
+        && changed_repos.is_empty()
+        && changed_pids.is_empty()
+        && !restrict_rollouts
+        && previous == current
+    {
+        if path.try_exists()? {
+            let reader = admission_reader(&path)?;
+            let read = reader.unchecked_transaction().map_err(io::Error::other)?;
+            require_current_sql(&read).map_err(io::Error::other)?;
+            crate::storage::sqlite::qualify(&read, namespace).map_err(io::Error::other)?;
+            // A journaled push may still need to establish discovery authority.
+            if !push_driven || push_driven_flag(&read).map_err(io::Error::other)? {
+                return Ok(());
+            }
+        } else if !push_driven {
+            return Ok(());
+        }
+    }
+    let (store, _) = SqliteStore::attempt_scoped(&path, true)
+        .map_err(|error| io::Error::other(error.to_string()))?;
+    let tx = Transaction::new_unchecked(&store.connection, TransactionBehavior::Immediate)
+        .map_err(io::Error::other)?;
+    crate::storage::sqlite::bind_connection(&tx, namespace).map_err(io::Error::other)?;
+    if global {
+        // These fields are actual dependencies of every recorded observation.
+        // Queue their source paths; bounded workers still never build a cohort.
+        let paths = {
+            let mut statement=tx.prepare("SELECT source_path FROM session_catalog_sources WHERE lifecycle='current' UNION SELECT source_path FROM catalog_semantic_sources WHERE index_done=1 AND EXISTS(SELECT 1 FROM catalog_semantic_stage)").map_err(io::Error::other)?;
+            statement
+                .query_map([], |row| row.get::<_, String>(0))
+                .map_err(io::Error::other)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(io::Error::other)?
+        };
+        for path in paths {
+            invalidate_catalog_source(&tx, &path, "changed").map_err(io::Error::other)?;
+        }
+    }
+    for id in changed_locks {
+        enqueue_native_tx(&tx, "codex", id).map_err(io::Error::other)?;
+    }
+    for (harness, id) in changed_names {
+        enqueue_native_tx(&tx, harness, id).map_err(io::Error::other)?;
+    }
+    for id in changed_runs {
+        enqueue_native_tx(&tx, "claude", id).map_err(io::Error::other)?;
+    }
+    for cwd in changed_repos {
+        let paths = {
+            let mut statement = tx
+                    .prepare("SELECT source_path FROM catalog_native_dependencies WHERE harness='runtime:repo' AND native_id=?1")
+                    .map_err(io::Error::other)?;
+            statement
+                .query_map([cwd], |row| row.get::<_, String>(0))
+                .map_err(io::Error::other)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(io::Error::other)?
+        };
+        for path in paths {
+            invalidate_catalog_source(&tx, &path, "changed").map_err(io::Error::other)?;
+        }
+    }
+    for pid in &changed_pids {
+        enqueue_dependency_tx(&tx, "runtime:pid", &pid.to_string()).map_err(io::Error::other)?;
+        for (id, owner) in before.codex_locks.iter().chain(&after.codex_locks) {
+            if owner == pid {
+                enqueue_native_tx(&tx, "codex", id).map_err(io::Error::other)?;
+            }
+        }
+    }
+    if !changed_pids.is_empty() {
+        for pid in crate::model::pid_files(
+            options,
+            &crate::facts::MachineFacts::Recorded(Box::new(after.clone())),
+        ) {
+            if changed_pids.contains(&pid.pid) {
+                enqueue_native_tx(&tx, "claude", &pid.session).map_err(io::Error::other)?;
+            }
+        }
+    }
+    if restrict_rollouts {
         let mut statement=tx.prepare("SELECT DISTINCT source_path FROM session_catalog_sources WHERE harness='codex' AND lifecycle='current'").map_err(io::Error::other)?;
         for path in statement
             .query_map([], |row| row.get::<_, String>(0))
@@ -1695,7 +1851,8 @@ pub(crate) fn enqueue_facts(
     }
     if push_driven {
         tx.execute(
-            "INSERT OR REPLACE INTO meta(key,value) VALUES('catalog_push_driven','1')",
+            "INSERT INTO meta(key,value) VALUES('catalog_push_driven','1')
+             ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE value<>excluded.value",
             [],
         )
         .map_err(io::Error::other)?;
@@ -6144,18 +6301,24 @@ fn read_ledger(row: &Row<'_>) -> rusqlite::Result<(i64, Ledger)> {
     Ok((
         row.get(0)?,
         Ledger {
-            stat: Stat {
-                dev: uint(row.get(1)?),
-                ino: uint(row.get(2)?),
-                size: uint(row.get(3)?),
-                modified_ns: u128::from_be_bytes(row.get(4)?),
-                changed_ns: row.get::<_, Option<[u8; 16]>>(8)?.map(i128::from_be_bytes),
-            },
+            stat: read_stat(row, 1, 8)?,
             offset: uint(row.get(5)?),
             prefix: row.get(6)?,
             tail: row.get(7)?,
         },
     ))
+}
+
+fn read_stat(row: &Row<'_>, dev: usize, ctime: usize) -> rusqlite::Result<Stat> {
+    Ok(Stat {
+        dev: uint(row.get(dev)?),
+        ino: uint(row.get(dev + 1)?),
+        size: uint(row.get(dev + 2)?),
+        modified_ns: u128::from_be_bytes(row.get(dev + 3)?),
+        changed_ns: row
+            .get::<_, Option<[u8; 16]>>(ctime)?
+            .map(i128::from_be_bytes),
+    })
 }
 
 /// The per-file child queries, prepared once per read.
