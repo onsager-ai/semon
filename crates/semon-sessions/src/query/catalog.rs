@@ -531,7 +531,7 @@ impl Query {
         let mut owner = BTreeMap::new();
         let mut edge_ids = BTreeSet::new();
         let mut turn_ids = BTreeSet::new();
-        for (index, (key, source)) in self.sources.machines.iter().enumerate() {
+        for (index, (_, source)) in self.sources.machines.iter().enumerate() {
             if source.options.scan_window {
                 return Err(QueryError::invalid(
                     "Catalog summaries require a complete native output window",
