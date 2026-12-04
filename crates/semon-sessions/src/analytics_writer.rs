@@ -20,6 +20,7 @@ use std::{
 };
 
 use rusqlite::{Error as SqliteError, ErrorCode};
+use semon_asi::store::SourceState;
 use semon_asi::{
     AnalyticsInput, Clock, CompactionPolicy, Error as StoreError, InputBudget, PublishError, Store,
     Versions, WriterLock, publish_cycle,
@@ -1503,6 +1504,26 @@ where
         }
         if matches!(effect, ChainEffect::Refused { .. }) {
             input = None;
+            if operation == Operation::Publish
+                && let Some(store) = &mut store
+                && let Some(sources) = store.manifest().source_checkpoints.get(&config.namespace)
+            {
+                let updates = sources
+                    .iter()
+                    .filter(|(source, _)| source.as_str() != "t3")
+                    .map(|(name, checkpoint)| {
+                        let mut checkpoint = checkpoint.clone();
+                        checkpoint.state = SourceState::Error;
+                        (name.clone(), checkpoint)
+                    })
+                    .collect::<BTreeMap<_, _>>();
+                if let Err(error) = store.refresh_source_checkpoints(BTreeMap::from([(
+                    config.namespace.clone(),
+                    updates,
+                )])) {
+                    eprintln!("analytics: recording publication error: {error}");
+                }
+            }
         }
         apply_effect(&mut lock(&shared.state), effect, reason.as_deref());
         shared.changed.notify_all();

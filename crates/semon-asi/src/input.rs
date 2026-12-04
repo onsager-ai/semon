@@ -141,6 +141,8 @@ pub enum SessionChange {
 #[derive(Clone, Debug, PartialEq)]
 pub struct AdmittedSession {
     pub session_uid: String,
+    /// Latest native record timestamp, including activity outside the projected steps.
+    pub last_event_at_ms: Option<i64>,
     pub source_witness: SourceWitness,
     pub derivation: Derivation,
     pub versions: RecordedVersions,

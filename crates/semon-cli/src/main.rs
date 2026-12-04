@@ -4,11 +4,13 @@ use std::{
     num::{NonZeroU64, NonZeroUsize},
     path::{Path, PathBuf},
     process::ExitCode,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 #[cfg(feature = "asi-query")]
 mod analytics_api;
+#[cfg(feature = "asi-query")]
+mod analytics_checkpoints;
 #[cfg(feature = "asi-query")]
 mod analytics_communication;
 #[cfg(feature = "asi-query")]
@@ -1880,7 +1882,7 @@ fn run_coverage(args: CoverageArgs) -> Result<(), String> {
             index_path.display()
         )
     })?;
-    if admit_report_store(&index_path, &store_root)?.is_none() {
+    if admit_report_store(&index_path, &store_root, ReportAdmission::Data)?.is_none() {
         return Err(format!("no analytics store at {}", store_root.display()));
     }
     let report = semon_asi::coverage::read(&store_root)
@@ -1928,17 +1930,37 @@ fn run_coverage(args: CoverageArgs) -> Result<(), String> {
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+enum ReportAdmission {
+    Data,
+    #[cfg(feature = "asi-query")]
+    Metadata,
+}
+
+type ReportManifest = (semon_asi::Manifest, Option<SystemTime>);
+
 fn admit_report_store(
     index_path: &Path,
     store_root: &Path,
-) -> Result<Option<semon_asi::Manifest>, String> {
-    if store_root.join("received-indexes").exists() {
+    admission: ReportAdmission,
+) -> Result<Option<ReportManifest>, String> {
+    #[cfg(feature = "asi-query")]
+    if matches!(admission, ReportAdmission::Metadata) {
+        return semon_sessions::analytics::qualify_report_metadata(store_root)
+            .map(|snapshot| snapshot.map(|(manifest, mtime)| (manifest, Some(mtime))))
+            .map_err(|error| error.to_string());
+    }
+    #[cfg(not(feature = "asi-query"))]
+    let _ = admission;
+    let manifest = if store_root.join("received-indexes").exists() {
         semon_sessions::analytics::qualify_shared(store_root)
-            .map_err(|error| format!("analytics coverage: {error}"))
+            .map_err(|error| format!("analytics coverage: {error}"))?
     } else {
         admit_coverage_store(index_path, store_root)?;
-        semon_asi::read_manifest(store_root).map_err(|error| format!("analytics coverage: {error}"))
-    }
+        semon_asi::read_manifest(store_root)
+            .map_err(|error| format!("analytics coverage: {error}"))?
+    };
+    Ok(manifest.map(|manifest| (manifest, None)))
 }
 
 /// Coverage applies the writer's admission rules without taking its lock: the

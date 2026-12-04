@@ -875,6 +875,7 @@ mod tests {
         let has_steps = !steps.is_empty();
         AdmittedSession {
             session_uid: "machine/codex/session".into(),
+            last_event_at_ms: None,
             source_witness: SourceWitness {
                 generation: "complete".into(),
                 sources: Vec::new(),

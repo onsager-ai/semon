@@ -6,7 +6,7 @@
 mod initialize;
 pub use initialize::{
     Binding, Disposition, Error, ErrorKind, Initialized, Stage, initialize, initialize_shared,
-    initialize_with_wait, qualify_shared, read_binding,
+    initialize_with_wait, qualify_report_metadata, qualify_shared, read_binding,
 };
 
 use std::{
