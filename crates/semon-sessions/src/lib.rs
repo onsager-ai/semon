@@ -24,11 +24,15 @@ pub mod analytics_writer;
 pub mod annotations;
 pub mod body_query;
 mod managed_antigravity;
+mod t3_extractors;
 mod t3_telemetry;
+mod t3_wb_msg;
+
 pub use managed_antigravity::{
     AntigravityTranscriptSource, EXECUTED_MODEL_WRITER, ManagedAntigravitySources,
 };
 pub use model::observed_local_hostname;
+pub use t3_extractors::{Evaluation as T3ExtractorEvaluation, eval_extractor};
 
 /// Read the metadata-only T3 projection from one native SQLite snapshot.
 pub fn read_t3_telemetry(

@@ -1,5 +1,3 @@
-#![cfg(feature = "asi-query")]
-
 #[path = "../../../tests/support/native_home_cli.rs"]
 mod fixture;
 
@@ -10,12 +8,14 @@ use serde_json::{Value, json};
 
 const SCHEMA: &str = include_str!("../../../tests/fixtures/compatibility/t3-telemetry.sql");
 const PRIVATE: &str = "PRIVATE_FIXTURE_BODY";
+#[cfg(feature = "asi-query")]
 const FACTORY_SQL: &str = include_str!("../../../docs/reference/factory-metrics-sql.md");
 
 fn materialize(home: &fixture::Fixture, t3_db: Option<&Path>) {
     let mut command = home.command(env!("CARGO_BIN_EXE_semon"));
     command
         .env("SEMON_PRICING_REFRESH", "off")
+        .env("AGENT_WORKBENCH_STATE_HOME", home.root.join("awb-state"))
         .args(["analytics", "materialize", "--all", "--proc-root"])
         .arg(home.root.join("empty-proc"))
         .arg("--cache")
@@ -30,6 +30,7 @@ fn materialize(home: &fixture::Fixture, t3_db: Option<&Path>) {
     assert!(!stdout.contains(PRIVATE) && !stderr.contains(PRIVATE));
 }
 
+#[cfg(feature = "asi-query")]
 fn query(home: &fixture::Fixture, sql: &str) -> Value {
     let output = home
         .command(env!("CARGO_BIN_EXE_semon"))
@@ -57,6 +58,7 @@ fn query(home: &fixture::Fixture, sql: &str) -> Value {
     report["rows"].clone()
 }
 
+#[cfg(feature = "asi-query")]
 fn verify_factory_queries(home: &fixture::Fixture) {
     let results: Vec<_> = FACTORY_SQL
         .split("```sql\n")
@@ -117,6 +119,7 @@ fn verify_factory_queries(home: &fixture::Fixture) {
     );
 }
 
+#[cfg(feature = "asi-query")]
 #[test]
 fn standalone_t3_materialization_publishes_and_replaces_only_its_machine() {
     let home = fixture::Fixture::new();
@@ -488,6 +491,7 @@ fn standalone_t3_materialization_publishes_and_replaces_only_its_machine() {
     );
 }
 
+#[cfg(feature = "asi-query")]
 #[test]
 fn t3_materialization_combines_three_hosts_and_only_replaces_changed_snapshots() {
     use semon_push::{
@@ -619,4 +623,102 @@ fn t3_materialization_combines_three_hosts_and_only_replaces_changed_snapshots()
     updated.observed_at_ms += 1;
     write_snapshot(hp_code_1, &updated);
     assert_eq!(materialize().generation, replaced.generation);
+}
+
+#[test]
+fn standalone_t3_materialization_updates_private_sidecar_without_parquet_churn() {
+    let home = fixture::Fixture::new();
+    home.write("empty-proc/sys/kernel/hostname", b"local-fixture\n");
+    let db = home.root.join("source.sqlite");
+    let sqlite = Connection::open(&db).unwrap();
+    sqlite.execute_batch(SCHEMA).unwrap();
+    materialize(&home, Some(&db));
+
+    let root = home.root.join("state/analytics-store");
+    let file = root.join("local-t3-telemetry.json");
+    let first = semon_asi::read_manifest(&root).unwrap().unwrap();
+    assert_eq!(semon_asi::schema::ASI_SCHEMA_VERSION, 9);
+    assert_eq!(first.schema_version, 9);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+    }
+    let read = || {
+        let body = std::fs::read_to_string(&file).unwrap();
+        assert!(body.len() <= 6 * 1024 * 1024);
+        assert!(!body.contains(PRIVATE));
+        serde_json::from_str::<Value>(&body).unwrap()
+    };
+    let initial = read();
+    assert_eq!(initial["wb_messages"][1]["goal_id"], "weekly-1");
+    assert_eq!(initial["eta_extracts"][0]["mismatch_minutes"], 20);
+    sqlite
+        .execute(
+            "UPDATE orchestration_v2_projection_messages
+            SET payload_json = replace(payload_json, 'goal=weekly-1', 'goal=weekly-2')
+          WHERE message_id = 'wb-task'",
+            [],
+        )
+        .unwrap();
+    materialize(&home, Some(&db));
+    assert_eq!(read()["wb_messages"][1]["goal_id"], "weekly-2");
+    let updated = semon_asi::read_manifest(&root).unwrap().unwrap();
+    assert_eq!(updated.generation, first.generation);
+    assert_eq!(updated.t3_snapshots, first.t3_snapshots);
+}
+
+#[test]
+fn eval_extractor_returns_only_structured_predictions_in_default_builds() {
+    let home = fixture::Fixture::new();
+    let db = home.root.join("source.sqlite");
+    Connection::open(&db)
+        .unwrap()
+        .execute_batch(SCHEMA)
+        .unwrap();
+    // Force multiple SQL batches while keeping the result order deterministic.
+    let ids = std::iter::once("# fixture IDs\n\nwb-task\nwb-result".to_owned())
+        .chain((0..201).map(|index| format!("missing-{index}")))
+        .chain(std::iter::once("web".to_owned()))
+        .collect::<Vec<_>>()
+        .join("\n");
+    home.write("ids.txt", ids.as_bytes());
+    let output = home
+        .command(env!("CARGO_BIN_EXE_semon"))
+        .args([
+            "analytics",
+            "eval-extractor",
+            "--extractor",
+            "eta",
+            "--t3-db",
+        ])
+        .arg(&db)
+        .arg("--ids")
+        .arg(home.root.join("ids.txt"))
+        .arg("--json")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(output.status.success(), "{stderr}");
+    assert!(!stdout.contains(PRIVATE) && !stderr.contains(PRIVATE));
+    let result: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(result["schema"], "semon-eval-extractor/v1");
+    assert_eq!(result["version"], "eta-v1");
+    assert_eq!(result["predictions"][0]["messageId"], "wb-task");
+    assert_eq!(
+        result["predictions"][0]["prediction"]["method"],
+        "absolute_preferred_mismatch"
+    );
+    assert_eq!(
+        result["predictions"][1],
+        json!({"messageId":"wb-result","prediction":null})
+    );
+    assert_eq!(
+        result["predictions"][2],
+        json!({"messageId":"web","prediction":null})
+    );
+    assert_eq!(result["missingIds"].as_array().unwrap().len(), 201);
+    assert_eq!(result["missingIds"][0], "missing-0");
+    assert_eq!(result["missingIds"][200], "missing-200");
 }

@@ -88,6 +88,27 @@ impl T3TelemetryPush {
         {
             return Err("T3 telemetry contains an empty thread, request, or run ID");
         }
+        use semon_asi::projection::t3::{MAX_ETA_EXTRACTS, MAX_PROMPT_TRIAGE, MAX_WB_MESSAGES};
+
+        if self.snapshot.wb_messages.len() > MAX_WB_MESSAGES
+            || self.snapshot.wb_messages.iter().any(|row| !row.is_valid())
+        {
+            return Err("invalid or oversized T3 WB_MSG observations");
+        }
+        if self.snapshot.eta_extracts.len() > MAX_ETA_EXTRACTS
+            || self.snapshot.eta_extracts.iter().any(|row| !row.is_valid())
+        {
+            return Err("invalid or oversized T3 ETA observations");
+        }
+        if self.snapshot.prompt_triage.len() > MAX_PROMPT_TRIAGE
+            || self
+                .snapshot
+                .prompt_triage
+                .iter()
+                .any(|row| !row.is_valid())
+        {
+            return Err("invalid or oversized T3 prompt triage observations");
+        }
         Ok(())
     }
 }

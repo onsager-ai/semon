@@ -191,9 +191,27 @@ pub fn publish_t3_snapshot<C: Clock>(
     mut versions: Versions,
 ) -> crate::Result<u64> {
     versions.transform = ANALYTICS_TRANSFORM_VERSION;
+    // Preserve the pre-extraction checkpoint bytes for the four source slices
+    // that produce the existing five tables.
+    use crate::projection::t3::{InteractionHour, Run, Thread, Wait};
+
+    #[derive(serde::Serialize)]
+    struct Projected<'a> {
+        threads: &'a [Thread],
+        interactions: &'a [InteractionHour],
+        waits: &'a [Wait],
+        runs: &'a [Run],
+    }
+
+    let projected = Projected {
+        threads: &snapshot.threads,
+        interactions: &snapshot.interactions,
+        waits: &snapshot.waits,
+        runs: &snapshot.runs,
+    };
     let checkpoint = T3SnapshotCheckpoint {
         enrollment_id: enrollment_id.map(str::to_owned),
-        sha256: hex::encode(Sha256::digest(serde_json::to_vec(&snapshot)?)),
+        sha256: hex::encode(Sha256::digest(serde_json::to_vec(&projected)?)),
     };
     if let Some(previous) = store.manifest().t3_snapshots.get(machine) {
         if previous.enrollment_id != checkpoint.enrollment_id {

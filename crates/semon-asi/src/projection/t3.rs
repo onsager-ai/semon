@@ -16,6 +16,122 @@ pub struct Snapshot {
     pub interactions: Vec<InteractionHour>,
     pub waits: Vec<Wait>,
     pub runs: Vec<Run>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub wb_messages: Vec<WbMessage>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub eta_extracts: Vec<EtaExtract>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prompt_triage: Vec<PromptTriageEntry>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WbMessage {
+    pub message_id: String,
+    pub thread_id: String,
+    pub observed_at: i64,
+    pub kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wb_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub re: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub from_env: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub from_thread: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sender_thread_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub footer_sent_at: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub eta_at: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub goal_id: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EtaExtract {
+    pub message_id: String,
+    pub thread_id: String,
+    pub observed_at: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub due_at_utc: Option<i64>,
+    pub method: String,
+    pub confidence: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub relative_minutes: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mismatch_minutes: Option<i64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PromptTriageEntry {
+    pub observed_at: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sender_thread_id: Option<String>,
+    pub action: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+pub const MAX_WB_MESSAGES: usize = 12_000;
+pub const MAX_ETA_EXTRACTS: usize = 12_000;
+pub const MAX_PROMPT_TRIAGE: usize = 5_000;
+
+pub fn valid_token(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 160
+        && !value
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace())
+}
+
+pub fn valid_wb_kind(value: &str) -> bool {
+    value.len() <= 32
+        && value.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte == b'-')
+}
+
+impl WbMessage {
+    pub fn is_valid(&self) -> bool {
+        self.wb_id
+            .iter()
+            .chain(&self.re)
+            .chain(&self.from_env)
+            .chain(&self.from_thread)
+            .chain(&self.sender_thread_id)
+            .chain(&self.goal_id)
+            .chain([&self.message_id, &self.thread_id])
+            .all(|value| valid_token(value))
+            && valid_wb_kind(&self.kind)
+            && (self.goal_id.is_none() || self.kind == "task")
+    }
+}
+
+impl EtaExtract {
+    pub fn is_valid(&self) -> bool {
+        valid_token(&self.message_id)
+            && valid_token(&self.thread_id)
+            && valid_token(&self.method)
+            && matches!(self.confidence.as_str(), "high" | "medium" | "low")
+    }
+}
+
+impl PromptTriageEntry {
+    pub fn is_valid(&self) -> bool {
+        self.message_id
+            .iter()
+            .chain(&self.sender_thread_id)
+            .chain(&self.reason)
+            .all(|value| valid_token(value))
+            && matches!(self.action.as_str(), "keep" | "drop-candidate")
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

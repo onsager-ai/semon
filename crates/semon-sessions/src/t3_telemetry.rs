@@ -1,12 +1,28 @@
 //! Metadata-only reads from one T3 orchestration projection snapshot.
 
-use std::{collections::HashMap, io, path::Path};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    env,
+    io::{self, BufRead, BufReader, Read},
+    path::Path,
+    time::SystemTime,
+};
 
+use chrono::{DateTime, Days, Utc};
 use rusqlite::{Connection, OpenFlags, Row};
 use semon_asi::input::UNKNOWN_REPO_KEY;
-use semon_asi::projection::t3::{InteractionHour, Run, Snapshot, Thread, Wait};
+use semon_asi::projection::t3::{
+    InteractionHour, MAX_ETA_EXTRACTS, MAX_PROMPT_TRIAGE, MAX_WB_MESSAGES, PromptTriageEntry, Run,
+    Snapshot, Thread, Wait, WbMessage, valid_token,
+};
+use serde::Deserialize;
 
-use crate::{facts::RepoId, repo::repo_id};
+use crate::{
+    facts::RepoId,
+    repo::repo_id,
+    t3_extractors::{Extractor, MESSAGE_COLUMNS, MessageContext, eta::EtaExtractor, open_regular},
+    t3_wb_msg,
+};
 
 // T3 persists projects separately from the v2 thread projection. The project
 // table contains the title and workspace root, but no repository identity.
@@ -22,8 +38,8 @@ const THREADS: &str = "
      ORDER BY t.thread_id";
 
 // Keep the owner predicates aligned with Ostrom. JSON is only inspected inside
-// SQLite and neither payload objects nor any message, question, or answer
-// contents cross this boundary.
+// SQLite for this aggregate. Neither payload objects nor message, question,
+// or answer contents are part of the aggregate.
 const INTERACTIONS: &str = "
     WITH events(metric, observed_at) AS (
         SELECT 'typed', created_at FROM orchestration_v2_projection_messages
@@ -122,6 +138,18 @@ const RUNS: &str = "
       LEFT JOIN execution_models e ON e.run_id = r.run_id
      ORDER BY r.run_id";
 
+// Sort only source keys. Fetch the body by its primary key after each step so
+// SQLite's sorter never has to collect message text.
+const MESSAGE_KEYS: &str = "
+    SELECT m.message_id
+      FROM orchestration_v2_projection_messages m
+     WHERE m.role = 'user'
+       AND (instr(m.payload_json, '-- WB_MSG') > 0
+            OR instr(coalesce(m.search_text, ''), '-- WB_MSG') > 0)
+       AND json_type(m.payload_json, '$.notification') IS NULL
+       AND json_type(m.payload_json, '$.delegatedCompletion') IS NULL
+     ORDER BY unixepoch(m.created_at, 'subsec') DESC, m.message_id DESC";
+
 pub(crate) fn read(path: &Path, home: Option<&Path>, use_local_git: bool) -> io::Result<Snapshot> {
     let mut snapshot = read_snapshot(path).map_err(|error| source_error("T3 telemetry", error))?;
     if use_local_git {
@@ -137,6 +165,17 @@ pub(crate) fn read(path: &Path, home: Option<&Path>, use_local_git: bool) -> io:
                     .clone();
             }
         }
+    }
+    if let Some(state) = env::var_os("AGENT_WORKBENCH_STATE_HOME")
+        .filter(|path| !path.is_empty())
+        .or_else(|| env::var_os("XDG_STATE_HOME").filter(|path| !path.is_empty()))
+        .map(std::path::PathBuf::from)
+        .or_else(|| crate::facts::env_home().map(|home| Path::new(&home).join(".local/state")))
+    {
+        snapshot.prompt_triage = read_prompt_triage(
+            &state.join("agent-workbench/prompt-triage"),
+            DateTime::<Utc>::from(SystemTime::now()),
+        );
     }
     Ok(snapshot)
 }
@@ -198,12 +237,171 @@ fn read_snapshot(path: &Path) -> rusqlite::Result<Snapshot> {
             completed_at: optional_time(row, 11)?,
         })
     })?;
-    Ok(Snapshot {
+    let mut snapshot = Snapshot {
         threads,
         interactions,
         waits,
         runs,
-    })
+        ..Snapshot::default()
+    };
+    read_messages(&db, &mut snapshot, MAX_WB_MESSAGES)?;
+    Ok(snapshot)
+}
+
+fn read_messages(
+    db: &Connection,
+    snapshot: &mut Snapshot,
+    message_cap: usize,
+) -> rusqlite::Result<()> {
+    let mut keys = db.prepare(MESSAGE_KEYS)?;
+    let mut keys = keys.query([])?;
+    let mut by_id = db.prepare(&format!(
+        "SELECT {MESSAGE_COLUMNS} FROM orchestration_v2_projection_messages m WHERE m.message_id = ?1"
+    ))?;
+    let mut closed = HashSet::new();
+    let mut open_tasks = Vec::new();
+    let mut recent = Vec::new();
+    while let Some(key) = keys.next()? {
+        let id = crate::t3_extractors::text(key, 0)?;
+        let mut rows = by_id.query([id])?;
+        let row = rows.next()?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+        let message = MessageContext::read(row)?;
+        if !message.valid_ids() {
+            continue;
+        }
+        if snapshot.eta_extracts.len() < MAX_ETA_EXTRACTS
+            && let Some(eta) = EtaExtractor.join(&message)
+        {
+            snapshot.eta_extracts.push(eta);
+        }
+        let Some(footer) = t3_wb_msg::parse(message.body) else {
+            continue;
+        };
+        // The first result with an exact re closes the opening task. Walk
+        // newest first so those result references precede the task.
+        if open_tasks.len() < message_cap
+            && footer.kind == "result"
+            && let Some(reference) = footer.re
+        {
+            closed.insert(reference.to_owned());
+        }
+        let open = footer.kind == "task" && footer.id.is_none_or(|id| !closed.remove(id));
+        let destination = if open && open_tasks.len() < message_cap {
+            &mut open_tasks
+        } else if recent.len() < message_cap {
+            &mut recent
+        } else {
+            continue;
+        };
+        let sender = |index| {
+            row.get_ref(index)
+                .ok()?
+                .as_str_or_null()
+                .ok()?
+                .filter(|id| valid_token(id))
+        };
+        destination.push(WbMessage {
+            message_id: message.message_id.to_owned(),
+            thread_id: message.thread_id.to_owned(),
+            observed_at: message.observed_at,
+            kind: footer.kind.to_owned(),
+            wb_id: footer.id.map(str::to_owned),
+            re: footer.re.map(str::to_owned),
+            from_env: footer.from_env.map(str::to_owned),
+            from_thread: footer.from_thread.map(str::to_owned),
+            sender_thread_id: sender(4)
+                .or_else(|| sender(5))
+                .or_else(|| t3_wb_msg::preamble_sender(message.body))
+                .or(footer.from_thread)
+                .map(str::to_owned),
+            footer_sent_at: footer.sent,
+            eta_at: footer.eta,
+            goal_id: footer.goal.map(str::to_owned),
+        });
+    }
+    recent.truncate(message_cap - open_tasks.len());
+    open_tasks.extend(recent);
+    open_tasks.sort_unstable_by(|a, b| {
+        (b.observed_at, &b.message_id).cmp(&(a.observed_at, &a.message_id))
+    });
+    snapshot.wb_messages = open_tasks;
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct TriageAuditRow {
+    time: String,
+    message_id: Option<String>,
+    sender_thread_id: Option<String>,
+    action: String,
+    reason: Option<String>,
+}
+
+fn read_prompt_triage(dir: &Path, now: DateTime<Utc>) -> Vec<PromptTriageEntry> {
+    const MAX_LINE_BYTES: u64 = 4096;
+    let mut newest = BTreeMap::new();
+    let mut sequence = 0_u64;
+    for days_ago in 0..30 {
+        let Some(date) = now.date_naive().checked_sub_days(Days::new(days_ago)) else {
+            break;
+        };
+        let path = dir.join(format!("{date}.jsonl"));
+        let Ok(file) = open_regular(&path) else {
+            continue;
+        };
+        let Ok(metadata) = file.metadata() else {
+            continue;
+        };
+        let mut reader = BufReader::new(file.take(metadata.len()));
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            let Ok(count) = reader
+                .by_ref()
+                .take(MAX_LINE_BYTES)
+                .read_until(b'\n', &mut line)
+            else {
+                break;
+            };
+            if count == 0 {
+                break;
+            }
+            if !line.ends_with(b"\n") {
+                // Skip an oversized record or a partial append.
+                if reader.skip_until(b'\n').is_err() {
+                    break;
+                }
+                continue;
+            }
+            let Ok(row) = serde_json::from_slice::<TriageAuditRow>(&line) else {
+                continue;
+            };
+            let Ok(time) = DateTime::parse_from_rfc3339(&row.time) else {
+                continue;
+            };
+            if time.to_utc().date_naive() != date || time > now {
+                continue;
+            }
+            let entry = PromptTriageEntry {
+                observed_at: time.timestamp_millis(),
+                message_id: row.message_id,
+                sender_thread_id: row.sender_thread_id,
+                action: row.action,
+                reason: row.reason,
+            };
+            if entry.is_valid() {
+                newest.insert((entry.observed_at, sequence), entry);
+                sequence += 1;
+                if newest.len() > MAX_PROMPT_TRIAGE {
+                    newest.pop_first();
+                }
+            }
+        }
+        if newest.len() == MAX_PROMPT_TRIAGE {
+            break;
+        }
+    }
+    newest.into_values().rev().collect()
 }
 
 fn resolve_roots(threads: &mut [Thread]) {
@@ -285,7 +483,7 @@ fn optional_time(row: &Row<'_>, column: usize) -> rusqlite::Result<Option<i64>> 
         }))
 }
 
-fn required_time(row: &Row<'_>, column: usize) -> rusqlite::Result<i64> {
+pub(crate) fn required_time(row: &Row<'_>, column: usize) -> rusqlite::Result<i64> {
     optional_time(row, column)?.ok_or(rusqlite::Error::InvalidQuery)
 }
 
@@ -314,6 +512,65 @@ mod tests {
         fn drop(&mut self) {
             fs::remove_dir_all(&self.0).unwrap();
         }
+    }
+
+    #[test]
+    fn retains_open_tasks_before_recent_rows() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(include_str!(
+            "../../../tests/fixtures/compatibility/t3-telemetry.sql"
+        ))
+        .unwrap();
+        db.execute(
+            "INSERT INTO orchestration_v2_projection_messages VALUES
+                ('wb-open', 'thread-codex', 'user', '2026-12-01T05:00:00Z', '{}', ?1)",
+            ["[T3 Code: the agent in T3 thread \"preamble-sender\" sent this message, not the user.]\n\n-- WB_MSG kind=task id=wb:open from=env/footer-sender"],
+        ).unwrap();
+        let mut snapshot = Snapshot::default();
+        read_messages(&db, &mut snapshot, 2).unwrap();
+        assert_eq!(
+            snapshot
+                .wb_messages
+                .iter()
+                .map(|row| row.message_id.as_str())
+                .collect::<Vec<_>>(),
+            ["wb-result", "wb-open"]
+        );
+        assert_eq!(
+            snapshot.wb_messages[1].sender_thread_id.as_deref(),
+            Some("preamble-sender")
+        );
+    }
+
+    #[test]
+    fn prompt_triage_reads_only_recent_regular_audits() {
+        let scratch = Scratch::new();
+        let date = "2026-12-01";
+        let now = DateTime::parse_from_rfc3339("2026-12-01T12:00:00Z")
+            .unwrap()
+            .to_utc();
+        let row = r#"{"time":"2026-12-01T08:00:00.123Z","message_id":"wb:1","sender_thread_id":"thread-1","action":"keep","reason":"protected-kind","latency_ms":1,"unrelated":"PRIVATE_FIXTURE_BODY"}"#;
+        let drop_candidate =
+            r#"{"time":"2026-12-01T09:00:00Z","action":"drop-candidate","reason":null}"#;
+        let oversized = " ".repeat(4096);
+        fs::write(
+            scratch.0.join(format!("{date}.jsonl")),
+            format!("{oversized}\n{row}\n{drop_candidate}\n{row}"),
+        )
+        .unwrap();
+        fs::write(scratch.0.join("2026-11-01.jsonl"), format!("{row}\n")).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(
+            scratch.0.join(format!("{date}.jsonl")),
+            scratch.0.join("2026-11-30.jsonl"),
+        )
+        .unwrap();
+        let rows = read_prompt_triage(&scratch.0, now);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].action, "drop-candidate");
+        assert_eq!(rows[1].message_id.as_deref(), Some("wb:1"));
+        assert_eq!(rows[1].observed_at, 1796112000123);
+        assert!(!format!("{rows:?}").contains("PRIVATE_FIXTURE_BODY"));
     }
 
     #[test]
@@ -360,6 +617,20 @@ mod tests {
         assert_eq!(snapshot.waits.len(), 8);
         assert_eq!(snapshot.interactions.len(), 4);
         assert!(!format!("{snapshot:?}").contains("PRIVATE_FIXTURE_BODY"));
+        assert_eq!(snapshot.wb_messages.len(), 2);
+        let result = &snapshot.wb_messages[0];
+        assert_eq!(result.message_id, "wb-result");
+        assert_eq!(result.re.as_deref(), Some("wb:1"));
+        assert_eq!(result.sender_thread_id.as_deref(), Some("linked-sender"));
+        assert_eq!(result.goal_id, None);
+        let task = &snapshot.wb_messages[1];
+        assert_eq!(task.sender_thread_id.as_deref(), Some("sql-sender"));
+        assert_eq!(task.goal_id.as_deref(), Some("weekly-1"));
+        assert_eq!(snapshot.eta_extracts.len(), 1);
+        assert_eq!(
+            snapshot.eta_extracts[0].method,
+            "absolute_preferred_mismatch"
+        );
         let hour = &snapshot.interactions[1];
         assert_eq!(hour.hour_start, 1_796_083_200_000);
         assert_eq!(hour.first_at, 1_796_083_500_125);
