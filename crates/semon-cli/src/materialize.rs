@@ -342,6 +342,50 @@ fn materialize_received_t3(
     Ok(())
 }
 
+#[cfg(feature = "asi-query")]
+pub(crate) fn received_report_snapshots(
+    machines: &Path,
+    cache: &Path,
+    manifest: &semon_asi::Manifest,
+) -> Result<Vec<(String, semon_asi::projection::t3::Snapshot)>, String> {
+    let local = Options {
+        cache: cache.to_owned(),
+        ..Options::default()
+    };
+    let machines = ReceivedMachines::new(machines, &local);
+    let sources = machines
+        .analytics_sources()
+        .map_err(|error| error.to_string())?;
+    let args = ReceivedArgs {
+        dir: machines.dir().to_owned(),
+        no_local: false,
+        exclude: vec![],
+    };
+    let (targets, _) = targets_for_manifest(
+        &sources,
+        &args,
+        &local,
+        Some(manifest),
+        &mut BTreeSet::new(),
+    )?;
+    let mut counts = BTreeMap::new();
+    let sources: Vec<_> = targets
+        .iter()
+        .filter_map(|target| target.received)
+        .map(|source| {
+            let host = crate::analytics_t3_snapshots::normalize(received_display_label(source));
+            *counts.entry(host.clone()).or_insert(0) += 1;
+            (host, source)
+        })
+        .collect();
+    let local_host = crate::analytics_t3_snapshots::local_host();
+    Ok(sources
+        .into_iter()
+        .filter(|(host, _)| host != &local_host && counts[host] == 1)
+        .filter_map(|(host, source)| Some((host, read_received_t3(source).ok()??.snapshot)))
+        .collect())
+}
+
 fn read_received_t3(source: &ReceivedAnalyticsSource) -> Result<Option<T3TelemetryPush>, String> {
     let path = source.t3_telemetry_path();
     let file = match semon_sessions::open_read_only_input(&path) {
@@ -403,6 +447,16 @@ fn targets_for_pass<'a>(
 ) -> Result<(Vec<Target<'a>>, SkippedReceived), String> {
     let manifest =
         semon_sessions::analytics::qualify_shared(root).map_err(|error| error.to_string())?;
+    targets_for_manifest(sources, received, local, manifest.as_ref(), warned)
+}
+
+fn targets_for_manifest<'a>(
+    sources: &'a [ReceivedAnalyticsSource],
+    received: &ReceivedArgs,
+    local: &'a Options,
+    manifest: Option<&semon_asi::Manifest>,
+    warned: &mut BTreeSet<String>,
+) -> Result<(Vec<Target<'a>>, SkippedReceived), String> {
     let local_origin =
         (!received.no_local).then(|| semon_sessions::local_analytics_identity(local));
     let local_identity = local_origin
@@ -414,7 +468,7 @@ fn targets_for_pass<'a>(
     let mut targets = Vec::new();
     let mut skipped = SkippedReceived::default();
     if let Some(identity) = local_origin {
-        if let Some(manifest) = &manifest {
+        if let Some(manifest) = manifest {
             manifest
                 .check_origin_identity(identity.analytics_namespace.as_deref(), &identity)
                 .map_err(|error| error.to_string())?;
@@ -449,7 +503,7 @@ fn targets_for_pass<'a>(
             );
             continue;
         };
-        let published = manifest.as_ref().is_some_and(|manifest| {
+        let published = manifest.is_some_and(|manifest| {
             manifest
                 .origin_identities
                 .values()
@@ -462,7 +516,7 @@ fn targets_for_pass<'a>(
             .as_ref()
             .is_some_and(|local| local.host_conflicts(&identity));
         let local_mirror = !published && local_claim && !host_id_conflict;
-        if let Some(manifest) = &manifest {
+        if let Some(manifest) = manifest {
             let check = if local_mirror {
                 manifest.check_local_mirror_identity(local_namespace.as_deref(), origin)
             } else {

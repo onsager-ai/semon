@@ -323,15 +323,15 @@ pub(crate) fn run_request(start_ms: i64) -> Request {
 }
 
 #[derive(Deserialize)]
-struct T3Run {
-    machine_key: String,
-    run_id: String,
-    thread_id: String,
+pub(crate) struct T3Run {
+    pub(crate) machine_key: String,
+    pub(crate) run_id: String,
+    pub(crate) thread_id: String,
     ordinal: u64,
     status: String,
     executed_model: Option<String>,
-    started_ms: Option<i64>,
-    completed_ms: Option<i64>,
+    pub(crate) started_ms: Option<i64>,
+    pub(crate) completed_ms: Option<i64>,
     duration_ms: Option<u64>,
 }
 
@@ -386,6 +386,117 @@ fn timing<'a>(
     (None, None, None)
 }
 
+pub(crate) struct TaskDispatches(Vec<Attempt>);
+
+impl TaskDispatches {
+    pub(crate) fn load(
+        path: Option<&Path>,
+        openings: &std::collections::BTreeSet<(&str, &str)>,
+        start_ms: i64,
+    ) -> Result<Self, Value> {
+        if openings.is_empty() {
+            return Ok(Self(vec![]));
+        }
+        let content = read_events(path)?;
+        let params = BTreeMap::new();
+        let filters = Filters::parse(&params)?;
+        let (mut attempts, _) = fold(
+            content.as_deref().unwrap_or_default(),
+            &filters,
+            DateTime::from_timestamp_millis(start_ms)
+                .expect("task dispatch window within UTC range"),
+        );
+        attempts.retain_mut(|attempt| {
+            attempt.host = crate::analytics_t3_snapshots::normalize(&attempt.host);
+            attempt
+                .dispatch
+                .parent_thread_id
+                .as_deref()
+                .is_some_and(|parent| openings.contains(&(attempt.host.as_str(), parent)))
+                && attempt.has_t3_ids()
+        });
+        Ok(Self(attempts))
+    }
+
+    pub(crate) fn keys(&self) -> Vec<String> {
+        self.0
+            .iter()
+            .flat_map(|attempt| {
+                [
+                    attempt
+                        .dispatch
+                        .child_thread_id
+                        .as_ref()
+                        .map(|id| format!("t:{id}")),
+                    attempt
+                        .dispatch
+                        .child_run_id
+                        .as_ref()
+                        .map(|id| format!("r:{id}")),
+                ]
+                .into_iter()
+                .flatten()
+            })
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    }
+
+    pub(crate) fn joined<'a>(
+        &'a self,
+        runs: &'a [T3Run],
+    ) -> impl Iterator<Item = (&'a str, &'a T3Run)> {
+        let (by_run, by_thread) = run_indexes(runs);
+        self.0.iter().filter_map(move |attempt| {
+            let parent = attempt.dispatch.parent_thread_id.as_deref()?;
+            let (run, _, _) = timing(attempt, &by_run, &by_thread);
+            Some((parent, run?))
+        })
+    }
+}
+
+impl T3Run {
+    pub(crate) fn active_end(&self, window_end: i64) -> Option<i64> {
+        self.completed_ms
+            .or_else(|| matches!(self.status.as_str(), "running" | "waiting").then_some(window_end))
+    }
+
+    pub(crate) fn from_task_evidence(
+        row: crate::analytics_t3_snapshots::Evidence<'_>,
+    ) -> Option<Self> {
+        let duration_ms = row
+            .second
+            .zip(row.first)
+            .and_then(|(end, start)| u64::try_from(end.saturating_sub(start)).ok());
+        Some(Self {
+            machine_key: row.host.to_owned(),
+            run_id: row.item?.to_owned(),
+            thread_id: row.thread.to_owned(),
+            ordinal: row.count?,
+            status: row.text?.to_owned(),
+            executed_model: row.extra.map(str::to_owned),
+            started_ms: row.first,
+            completed_ms: row.second,
+            duration_ms,
+        })
+    }
+}
+
+fn read_events(path: Option<&Path>) -> Result<Option<Vec<u8>>, Value> {
+    match path
+        .map(|path| read_regular_file(path, PILOT_EVENTS_MAX_BYTES))
+        .transpose()
+    {
+        Ok(content) => Ok(content),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err(crate::asi_error(
+            "capability_unavailable",
+            "Pilot events unavailable",
+            "pilot_events",
+        )),
+    }
+}
+
 #[derive(Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Counts {
@@ -413,7 +524,7 @@ struct Cohort {
     estimates: Vec<f64>,
 }
 
-fn median(numbers: &mut [f64]) -> Option<f64> {
+pub(crate) fn median(numbers: &mut [f64]) -> Option<f64> {
     numbers.sort_unstable_by(f64::total_cmp);
     let middle = numbers.len() / 2;
     let upper = *numbers.get(middle)?;
@@ -453,20 +564,7 @@ fn report_at(
         .and_then(|day| day.and_hms_opt(0, 0, 0))
         .expect("UTC window within 90 days")
         .and_utc();
-    let content = match path
-        .map(|path| read_regular_file(path, PILOT_EVENTS_MAX_BYTES))
-        .transpose()
-    {
-        Ok(content) => content,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-        Err(_) => {
-            return Err(crate::asi_error(
-                "capability_unavailable",
-                "Pilot events unavailable",
-                "pilot_events",
-            ));
-        }
-    };
+    let content = read_events(path)?;
     let (attempts, unjoined) = fold(content.as_deref().unwrap_or_default(), &filters, start);
     let t3 = if attempts.iter().any(Attempt::has_t3_ids) {
         load_runs(start.timestamp_millis() - 86_400_000).and_then(|result| {

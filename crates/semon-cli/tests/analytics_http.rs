@@ -19,6 +19,398 @@ use semon_asi::{
 };
 use serde_json::{Value, json};
 
+// Exercises the same query worker, snapshot loader and auth entry points as the Viewer.
+#[test]
+fn task_and_communication_reports_join_three_body_free_hosts() {
+    use semon_asi::projection::t3::{Run, Thread, WbMessage};
+    use semon_push::{
+        receiver::T3_TELEMETRY_FILE,
+        wire::{T3_TELEMETRY_VERSION, T3TelemetryPush},
+    };
+
+    let home = fixture::Fixture::new();
+    let cache = home.root.join("state/index.json");
+    let root = home.root.join("state/analytics-store");
+    let dir = home.root.join("receiver");
+    successful(
+        home.command(SEMON)
+            .args(["analytics", "materialize", "--all", "--cache"])
+            .arg(&cache)
+            .env("SEMON_PRICING_REFRESH", "off")
+            .output()
+            .unwrap(),
+    );
+    let now = SystemClock.now_ms();
+    let opened = now - HOUR_MS;
+    let minute = 60_000;
+    let local_host = semon_sessions::observed_local_hostname(&semon_sessions::Options::default())
+        .unwrap_or_else(|| "localhost".to_owned())
+        .to_ascii_lowercase();
+    let message =
+        |id: &str, thread: &str, kind: &str, wb: Option<&str>, re: Option<&str>, time| WbMessage {
+            message_id: id.to_owned(),
+            thread_id: thread.to_owned(),
+            observed_at: time,
+            kind: kind.to_owned(),
+            wb_id: wb.map(str::to_owned),
+            re: re.map(str::to_owned),
+            from_env: None,
+            from_thread: None,
+            sender_thread_id: None,
+            footer_sent_at: None,
+            eta_at: None,
+            goal_id: None,
+        };
+    let thread = |id: &str, parent: Option<&str>| Thread {
+        thread_id: id.to_owned(),
+        project_id: "fixture-project".to_owned(),
+        parent_thread_id: parent.map(str::to_owned),
+        root_thread_id: Some(parent.unwrap_or(id).to_owned()),
+        relationship_to_parent: None,
+        repo_key: "fixture/repo".to_owned(),
+        project_title: None,
+        workspace_root: Some("/fixture/repo".to_owned()),
+        created_at: opened,
+        updated_at: now,
+    };
+    let mut task = message("opening", "manager", "task", Some("task-a"), None, opened);
+    task.eta_at = Some(opened + 10 * minute);
+    task.goal_id = Some("weekly-1".into());
+    let run = Run {
+        run_id: "worker-run".into(),
+        thread_id: "worker".into(),
+        ordinal: 1,
+        provider: "codex".into(),
+        provider_instance_id: None,
+        native_session_id: None,
+        status: "completed".into(),
+        selected_model: None,
+        executed_model: None,
+        requested_at: opened - 3 * minute,
+        started_at: Some(opened - 2 * minute),
+        completed_at: Some(opened + 50 * minute),
+    };
+    let spend_run = Run {
+        run_id: "spend-run".into(),
+        thread_id: "spend-worker".into(),
+        ordinal: 1,
+        provider: "codex".into(),
+        provider_instance_id: None,
+        native_session_id: Some("00000000-0000-4000-8000-000000000002".into()),
+        status: "completed".into(),
+        selected_model: None,
+        executed_model: None,
+        requested_at: opened - 10 * minute,
+        started_at: Some(opened - 10 * minute),
+        completed_at: Some(opened - 5 * minute),
+    };
+    let local = Snapshot {
+        threads: vec![
+            thread("manager", None),
+            thread("worker", None),
+            thread("spend-worker", Some("manager")),
+        ],
+        runs: vec![run, spend_run],
+        wb_messages: vec![
+            task,
+            message(
+                "prefix",
+                "manager",
+                "result",
+                None,
+                Some("task"),
+                opened + minute,
+            ),
+        ],
+        ..Snapshot::default()
+    };
+    let mut revise = message(
+        "revise",
+        "chief",
+        "status",
+        None,
+        Some("task-a"),
+        opened + 4 * minute,
+    );
+    revise.eta_at = Some(opened + 20 * minute);
+    revise.from_thread = Some("manager".into());
+    let mut request = message(
+        "request",
+        "chief",
+        "decision-request",
+        Some("request-a"),
+        Some("task-a"),
+        opened + 5 * minute,
+    );
+    request.from_thread = Some("manager".into());
+    let mut routine = message(
+        "routine",
+        "chief",
+        "status",
+        None,
+        None,
+        opened + 6 * minute,
+    );
+    routine.from_thread = Some("manager".into());
+    let prior = message("prior", "chief", "status", None, None, opened - 8 * DAY_MS);
+    let remote_chief = Snapshot {
+        threads: vec![thread("chief", None)],
+        waits: vec![
+            Wait {
+                request_id: "answered".into(),
+                thread_id: "chief".into(),
+                run_id: None,
+                kind: "user_input".into(),
+                status: "resolved".into(),
+                has_answers: true,
+                issued_at: opened + 7 * minute,
+                resolved_at: Some(opened + 8 * minute),
+            },
+            Wait {
+                request_id: "pending".into(),
+                thread_id: "chief".into(),
+                run_id: None,
+                kind: "user_input".into(),
+                status: "pending".into(),
+                has_answers: false,
+                issued_at: opened + 9 * minute,
+                resolved_at: None,
+            },
+        ],
+        wb_messages: vec![revise, request, routine, prior],
+        ..Snapshot::default()
+    };
+    let remote_reply = Snapshot {
+        threads: vec![thread("lane-other", None)],
+        wb_messages: vec![
+            message(
+                "decision",
+                "lane-other",
+                "decision",
+                None,
+                Some("request-a"),
+                opened + 11 * minute,
+            ),
+            message(
+                "close",
+                "lane-other",
+                "result",
+                None,
+                Some("task-a"),
+                opened + 30 * minute,
+            ),
+            message(
+                "later",
+                "lane-other",
+                "result",
+                None,
+                Some("task-a"),
+                opened + 45 * minute,
+            ),
+        ],
+        ..Snapshot::default()
+    };
+    home.write(
+        "state/analytics-store/local-t3-telemetry.json",
+        &serde_json::to_vec(&local).unwrap(),
+    );
+    let chief_id = "machine-aaaaaaaaaaaaaaaa";
+    let reply_id = "machine-bbbbbbbbbbbbbbbb";
+    semon_push::tokens::prepare_private_dir(&dir, true).unwrap();
+    let mut enrollment = semon_push::enrollment::Store::initialize(&dir).unwrap();
+    let snapshot = enrollment.snapshot().unwrap();
+    let mut registry = serde_json::to_value(&snapshot).unwrap();
+    registry["machines"] = json!([
+        {"id": chief_id, "directory": chief_id, "owner_name": "Remote-One"},
+        {"id": reply_id, "directory": reply_id, "owner_name": null}
+    ]);
+    let next =
+        semon_push::enrollment::Registry::parse(&serde_json::to_vec(&registry).unwrap()).unwrap();
+    enrollment.commit(snapshot.revision(), &next).unwrap();
+    drop(enrollment);
+    let mut store = Store::open(&root).unwrap();
+    let versions = store.manifest().versions.clone();
+    for (id, host, observed_hostname, host_hex, snapshot) in [
+        (chief_id, "remote-one", "raw-hostname", "a", remote_chief),
+        (reply_id, "remote-two", "remote-two", "b", remote_reply),
+    ] {
+        home.write(
+            &format!("receiver/machines/{id}/facts.json"),
+            &serde_json::to_vec(&semon_sessions::Facts {
+                version: semon_sessions::FACTS_VERSION,
+                hostname: observed_hostname.into(),
+                host_id: Some(format!("host-id:{}", host_hex.repeat(64))),
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+        home.write(
+            &format!("receiver/machines/{id}/{T3_TELEMETRY_FILE}"),
+            &serde_json::to_vec(&T3TelemetryPush {
+                version: T3_TELEMETRY_VERSION,
+                observed_at_ms: now,
+                snapshot: snapshot.clone(),
+            })
+            .unwrap(),
+        );
+        publish_t3_snapshot(&mut store, host, None, snapshot, versions.clone()).unwrap();
+    }
+    publish_t3_snapshot(&mut store, &local_host, None, local, versions).unwrap();
+    assert_eq!(ASI_SCHEMA_VERSION, 9);
+    let generation = store.manifest().generation.to_string();
+    drop(store);
+
+    let sql = include_str!("../src/analytics_tasks.sql");
+    let usage_time = DateTime::parse_from_rfc3339("2026-10-03T07:49:53.321Z")
+        .unwrap()
+        .timestamp_millis();
+    let mut query = semon_asi::query::Request::new(sql);
+    query.params = vec![json!(json!([
+        {"task_index":0, "host":local_host, "family":"manager", "opened":usage_time-100, "ended":usage_time+100},
+        {"task_index":1, "host":local_host, "family":"manager", "opened":usage_time+10_000, "ended":usage_time+20_000},
+    ]).to_string()), json!("{}")];
+    let spend = semon_asi::query::run(Path::new(SEMON), &root, &query).unwrap();
+    assert_eq!(spend.asi_schema_version, 9);
+    assert_eq!(spend.rows.len(), 2);
+    assert_eq!(spend.rows[0][1], 8);
+    assert_eq!(spend.rows[1][1], 0);
+
+    let mut query =
+        semon_asi::query::Request::new(include_str!("../src/analytics_communication.sql"));
+    query.params = vec![
+        json!(now - DAY_MS),
+        json!(opened),
+        json!(now),
+        json!(0),
+        json!("chief"),
+        json!("[]"),
+    ];
+    let communication = semon_asi::query::run(Path::new(SEMON), &root, &query).unwrap();
+    assert_eq!(communication.asi_schema_version, 9);
+    assert!(!communication.rows.is_empty());
+
+    let dispatch = json!({
+        "schema":"awb-pilot/v1", "event":"dispatch", "host":local_host,
+        "ts_utc": DateTime::<Utc>::from_timestamp_millis(opened - 3 * minute).unwrap().to_rfc3339(),
+        "attempt_id":"fixture-attempt", "attempt_n":1, "lane":"fixture-lane",
+        "job_kind":"repo-change", "tier":"sol", "model":"fixture",
+        "parent_thread_id":"manager", "child_run_id":"worker-run", "child_thread_id":"worker"
+    });
+    home.write(
+        "semon-state/agent-workbench/pilot-events.jsonl",
+        format!("{dispatch}\n").as_bytes(),
+    );
+    home.write(
+        "semon-state/agent-workbench/lane-map.json",
+        br#"{"chief_pm":{"thread":"chief"},"threads":{"manager":"fixture-lane","chief":"coase"}}"#,
+    );
+    let receiver = Receiver::start(&home, &dir, &cache);
+    let credentials = String::from_utf8(successful(
+        home.command(SEMON)
+            .args(["token", "--dir"])
+            .arg(&dir)
+            .output()
+            .unwrap(),
+    ))
+    .unwrap();
+    let token = credentials
+        .lines()
+        .find_map(|line| line.split_once("?t=").map(|(_, token)| token))
+        .unwrap();
+    let host = &receiver.address;
+    let bootstrap = receiver.request("GET", &format!("/?t={token}"), host, None);
+    assert_eq!(bootstrap.status, 303);
+    let cookie = bootstrap
+        .headers
+        .lines()
+        .find_map(|line| {
+            let (name, value) = line.split_once(": ")?;
+            name.eq_ignore_ascii_case("set-cookie")
+                .then(|| value.split(';').next().unwrap())
+        })
+        .unwrap();
+    let cookie = format!("Cookie: {cookie}");
+    for report in ["tasks", "communication"] {
+        let path = format!("/api/analytics/{report}");
+        assert_eq!(receiver.request("GET", &path, host, None).status, 403);
+        assert_eq!(
+            receiver
+                .request("GET", &format!("{path}?t={token}"), host, Some(token))
+                .status,
+            403
+        );
+        assert_eq!(
+            receiver.request("POST", &path, host, Some(token)).status,
+            405
+        );
+        for query in ["days=0", "days=7&days=8", "unknown=1"] {
+            let reply = receiver.request("GET", &format!("{path}?{query}"), host, Some(token));
+            assert_eq!(reply.status, 400, "{query} {}", reply.body);
+            assert_eq!(reply.body["error"]["code"], "invalid_argument");
+        }
+        assert_eq!(
+            receiver
+                .request_with_headers("GET", &path, host, [cookie.as_str()])
+                .status,
+            200
+        );
+        let reply = receiver.request("GET", &path, host, Some(token));
+        assert_eq!(reply.status, 200, "{}", reply.body);
+        let body = reply.body;
+        assert_eq!(body["schema"], format!("semon-analytics-{report}/v1"));
+        assert_eq!(body["asiSnapshot"], generation);
+        if report == "tasks" {
+            for query in ["status=pending", "planned=yes", "goalId=a%20b"] {
+                assert_eq!(
+                    receiver
+                        .request("GET", &format!("{path}?{query}"), host, Some(token))
+                        .status,
+                    400
+                );
+            }
+            let task = &body["tasks"][0];
+            assert_eq!(task["status"], "done");
+            assert_eq!(task["goalId"], "weekly-1");
+            assert_eq!(task["lane"], "fixture-lane");
+            assert_eq!(task["etaRevisionCount"], 1);
+            assert_eq!(task["isPastEta"], true);
+            assert_eq!(task["actualWallClockMinutes"], 30.0);
+            assert_eq!(task["workerActiveMinutes"], 30.0);
+            assert_eq!(body["byLane"][0]["calibrationRatio"], 3.0);
+            assert_eq!(body["totals"]["plannedCount"], 1);
+            assert_eq!(body["totals"]["unplannedCount"], 0);
+            assert_eq!(body["totals"]["plannedShare"], 1.0);
+            assert_eq!(body["totals"]["unplannedShare"], 0.0);
+        } else {
+            let hosts = body["sources"]["telemetryHosts"].as_array().unwrap();
+            assert!(hosts.contains(&json!(local_host)));
+            assert!(hosts.contains(&json!("remote-one")));
+            assert!(hosts.contains(&json!("remote-two")));
+            assert_eq!(body["summary"]["current"]["routineStatusDirect"], 1);
+            assert_eq!(body["summary"]["prior"]["routineStatusDirect"], 1);
+            assert_eq!(body["summary"]["delta"]["routineStatusDirect"], 0);
+            assert_eq!(
+                body["turnaround"]["laneToCoase"]["current"]["medianMinutes"],
+                6.0
+            );
+            assert_eq!(
+                body["turnaround"]["coaseToOwner"]["current"]["medianMinutes"],
+                1.0
+            );
+        }
+    }
+    let (local, cookie) = Receiver::start_local(&home, &cache);
+    for report in ["tasks", "communication"] {
+        let path = format!("/api/analytics/{report}");
+        assert_eq!(
+            local.request("GET", &path, &local.address, None).status,
+            403
+        );
+        let reply = local.request_with_headers("GET", &path, &local.address, [cookie.as_str()]);
+        assert_eq!(reply.status, 200, "{}", reply.body);
+    }
+}
+
 #[path = "../../../tests/support/native_home_cli.rs"]
 mod fixture;
 
@@ -33,8 +425,12 @@ struct Receiver {
 
 impl Receiver {
     fn start(home: &fixture::Fixture, dir: &Path, cache: &Path) -> Self {
-        let mut child = home
-            .command(SEMON)
+        let mut command = home.command(SEMON);
+        let lane_map = home.root.join("semon-state/agent-workbench/lane-map.json");
+        if lane_map.is_file() {
+            command.env("SEMON_LANE_MAP", lane_map);
+        }
+        let mut child = command
             .args(["receive", "--listen", "127.0.0.1:0", "--dir"])
             .arg(dir)
             .arg("--cache")

@@ -60,7 +60,7 @@ work. The runnable setup below still needs separate push and Viewer commands.
 | --- | --- |
 | Browse stored native history | `semon sessions --serve` |
 | Read analytics or local evidence | `semon query sql`, `schema`, `context_growth`, `search`, `view` (`asi-query` required) |
-| Produce and inspect analytics snapshots | `semon analytics materialize`, `coverage`, `spend`, `completeness` |
+| Produce and inspect analytics snapshots | `semon analytics materialize`, `coverage`, `spend`, `completeness`, `tasks`, `communication` |
 | Preserve a published analytics snapshot | `semon analytics export DESTINATION` |
 | Author or back up durable labels/work records | `semon asi add`, `backup` |
 | Push native logs to another machine | `semon push` and `semon receive` |
@@ -149,6 +149,46 @@ is unavailable, the report still includes folded pilot attempts and standalone
 wall-clock timings. T3 timing uses up to 10,000 metadata rows and matches the
 event host and child run ID first, then event host and child thread ID. The
 pilot event source is the `awb-pilot/v1` JSONL file.
+
+### Tasks and communication reports
+
+| HTTP route | CLI | Filters |
+| --- | --- | --- |
+| `GET /api/analytics/tasks` | `semon analytics tasks` | `days` (default 30), `status` (`open`, `waiting_on_owner`, `late`, `done`), `lane`, `host`, `goalId`, `planned` (`true`, `false`, `all`) |
+| `GET /api/analytics/communication` | `semon analytics communication` | `days` (default 7), `lane`, `host` |
+
+Both reports require `asi-query` and accept rolling windows of 1 through 90
+days. On `semon receive`, authenticate with a read Bearer token or a Viewer
+session cookie. On `semon sessions --serve`, use the same-origin Viewer
+session cookie. Query credentials are refused. Use `--cache PATH` to select
+the published ASI store and `--machines DIR` to include enrolled receiver
+snapshots when running the CLI or the local Viewer.
+
+Task reporting uses AWB footer IDs to correlate exact replies and attribute
+goals. The window selects tasks by opening time. Each task's spend and
+worker time use its full lifetime through the first result or report time.
+ETA revisions and compliance use status replies through the first result.
+The report compares the final ETA with completion time for done tasks and
+with report time for open tasks. Overall, by-goal, and by-lane totals include
+`plannedCount`, `unplannedCount`, `plannedShare`, and `unplannedShare`.
+Shares are null for empty totals.
+Pilot dispatch lookup starts one day before the earliest task in the window.
+Runs are counted once per task. Overlapping task windows can attribute the
+same usage to several tasks. The report flags those tasks and includes
+priced-token coverage for each task.
+
+Communication compares the current window with the preceding window of the
+same length. It measures request turnaround, T3 pickup time and queue
+backlog, and the share of messages delivered directly to the Chief PM that
+are uncorrelated routine status updates. `--triage-dir PATH` or
+`SEMON_PROMPT_TRIAGE_DIR` adds the optional AWB UTC-dated JSONL audit files to
+triage observations already available in T3 telemetry.
+
+The reports read body-free local and enrolled receiver T3 snapshot files.
+Their lane map can add a `threads` object keyed by `<host>:<thread_id>` or
+`<thread_id>` ahead of the project and repository rules. Chief PM thread
+resolution checks `chief_pm.thread` in the map, `SEMON_CHIEF_PM_THREAD`, the
+local AWB worker policy, and then a thread attributed to the `coase` lane.
 
 ## Seeing your agent sessions
 
