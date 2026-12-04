@@ -76,7 +76,7 @@ ANTI_TURNS = r"""
  SELECT CAST(strftime(t.started_at, '%Y%m%d') AS INTEGER) AS date_key,
         t.started_at,
         coalesce(m.display_name, s.machine_key) AS host,
-        origin.hostname,
+        origin.unique_hostname AS hostname,
         CASE WHEN s.repo_key = 'unknown' THEN coalesce(thread.repo_key, s.repo_key) ELSE s.repo_key END AS repo_key,
         thread.workspace_root,
         coalesce(t.executed_model, t.selected_model, 'unknown') AS model_key,
@@ -99,8 +99,8 @@ THREAD_LOOKUPS = r"""hostnames AS (
  SELECT machine_key, json_extract_string(CAST(? AS VARCHAR), concat('/', machine_key)) AS hostname
  FROM dim_machine
 ), origin_hosts AS (
- SELECT machine_key, hostname,
-        CASE WHEN count(*) OVER (PARTITION BY hostname) = 1 THEN hostname END AS t3_hostname
+ SELECT machine_key,
+        CASE WHEN count(*) OVER (PARTITION BY hostname) = 1 THEN hostname END AS unique_hostname
  FROM hostnames
 ), thread_lookup AS (
  SELECT th.machine_key, th.thread_id, th.root_thread_id, th.repo_key, th.workspace_root
@@ -129,7 +129,7 @@ THREAD_LOOKUPS = r"""hostnames AS (
         coalesce(root.workspace_root, th.workspace_root) AS workspace_root
  FROM fact_antigravity_run a JOIN dim_session s USING (session_uid)
  JOIN origin_hosts origin ON origin.machine_key = s.machine_key
- JOIN thread_lookup th ON th.machine_key = origin.t3_hostname AND th.thread_id = a.thread_id
+ JOIN thread_lookup th ON th.machine_key = origin.unique_hostname AND th.thread_id = a.thread_id
  LEFT JOIN thread_lookup root ON root.machine_key = th.machine_key AND root.thread_id = th.root_thread_id
  QUALIFY row_number() OVER (PARTITION BY a.session_uid, a.run_id
                             ORDER BY a.started_at DESC NULLS LAST, a.thread_id, th.machine_key) = 1
@@ -146,7 +146,7 @@ AGGREGATE_SQL = rf"""
 period_steps AS (
  SELECT f.date_key,
         m.display_name AS host,
-        s.machine_key, origin.hostname,
+        s.machine_key, origin.unique_hostname AS hostname,
         CASE WHEN f.repo_key = 'unknown' THEN coalesce(thread.repo_key, f.repo_key) ELSE f.repo_key END AS repo_key,
         thread.workspace_root,
         CASE WHEN thread.workspace_root IS NULL THEN s.native_session_id END AS native_session_id,
@@ -158,7 +158,7 @@ period_steps AS (
  FROM fact_step f JOIN dim_session s USING (session_uid)
  LEFT JOIN dim_machine m ON m.machine_key = s.machine_key
  LEFT JOIN origin_hosts origin ON origin.machine_key = s.machine_key
- LEFT JOIN step_thread_lookup thread ON thread.machine_key = origin.t3_hostname
+ LEFT JOIN step_thread_lookup thread ON thread.machine_key = origin.unique_hostname
       AND thread.native_session_id = s.native_session_id AND s.harness_key = 'codex'
  WHERE f.usage_owner = 'exclusive' AND s.harness_key IN ('claude', 'codex')
    AND f.date_key BETWEEN CAST(? AS INTEGER) AND CAST(? AS INTEGER)
@@ -499,13 +499,32 @@ def native_index_path(state_dir, cache):
     if stem.is_dir():
         stem = stem / "sessions-index"
     stem = stem.with_suffix("")
-    rebuilt = []
-    for path in stem.parent.glob(f"{stem.name}.rebuilt-*.sqlite3"):
-        version = re.fullmatch(r"rebuilt-([0-9]+)-([0-9]+)", path.stem.removeprefix(f"{stem.name}."))
-        if version and not path.is_symlink() and path.is_file():
-            rebuilt.append((int(version[1]), int(version[2]), path))
-    # Published rebuilds are named by schema version first, then parser version.
-    return max(rebuilt)[2] if rebuilt else stem.with_name(f"{stem.name}.sqlite3")
+    base = stem.with_name(f"{stem.name}.sqlite3")
+    candidates = []
+    for path in chain((base,), stem.parent.glob(f"{stem.name}.rebuilt-*.sqlite3")):
+        if not path.is_file():
+            continue
+        rebuilt = None
+        if path != base:
+            rebuilt = re.fullmatch(r"rebuilt-([0-9]+)-([0-9]+)", path.stem.removeprefix(f"{stem.name}."))
+            if not rebuilt or path.is_symlink():
+                continue
+        try:
+            uri = path.absolute().as_uri() + "?mode=ro"
+            with closing(sqlite3.connect(uri, uri=True, timeout=5)) as db:
+                db.execute("BEGIN")
+                schema, = db.execute("PRAGMA user_version").fetchone()
+                parser = db.execute("SELECT value FROM meta WHERE key = 'cache_version'").fetchone()
+            if schema <= 0 or parser is None or not re.fullmatch(r"[0-9]+", parser[0]):
+                continue
+            version = schema, int(parser[0])
+            if rebuilt and version != (int(rebuilt[1]), int(rebuilt[2])):
+                continue
+            candidates.append((version, path.stat().st_mtime_ns, path))
+        except (sqlite3.DatabaseError, OSError, TypeError, ValueError):
+            # An index may be missing or replaced during publication.
+            continue
+    return max(candidates, key=lambda candidate: candidate[:2])[2] if candidates else base
 
 
 def workspace_origins(received_dir, local_index):

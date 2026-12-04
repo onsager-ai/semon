@@ -4,6 +4,7 @@ import gzip
 import http.client
 import io
 import json
+import os
 from pathlib import Path
 import re
 import sqlite3
@@ -172,13 +173,17 @@ def aggregate_response(snapshot, groups=(), metadata=META):
     ]}
 
 
-def write_native_index(path, bindings):
+def write_native_index(path, bindings, *, version=(66, 43)):
+    schema, parser = version
     with closing(sqlite3.connect(path)) as db, db:
+        db.execute(f"PRAGMA user_version = {schema}")
         db.executescript("""
+            CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
             CREATE TABLE files (file_id INTEGER PRIMARY KEY, cwd TEXT);
             CREATE TABLE dim_session (source INTEGER PRIMARY KEY, harness TEXT, native_id TEXT, first_ts, last_ts);
             CREATE INDEX session_native ON dim_session (harness, native_id);
         """)
+        db.execute("INSERT INTO meta VALUES ('cache_version', ?)", (str(parser),))
         db.executemany("INSERT INTO files VALUES (?, ?)",
                        ((source, cwd) for source, (_, _, cwd) in enumerate(bindings, 1)))
         db.executemany("INSERT INTO dim_session VALUES (?, ?, ?, NULL, NULL)",
@@ -1845,8 +1850,9 @@ class DigestCostReadoutTests(unittest.TestCase):
             machine.mkdir(parents=True)
             write_workspace_origin(machine, SG_ORIGIN, "t3-sg")
             write_workspace_origin(root, HP_ORIGIN)
-            write_native_index(machine / "sessions-index.sqlite3", [("codex", "coase", "/stale")])
-            write_native_index(machine / "sessions-index.rebuilt-66-9.sqlite3", [("codex", "coase", "/stale")])
+            write_native_index(machine / "sessions-index.sqlite3", [("codex", "coase", "/stale")], version=(66, 8))
+            write_native_index(machine / "sessions-index.rebuilt-66-9.sqlite3",
+                               [("codex", "coase", "/stale")], version=(66, 9))
             index = machine / "sessions-index.rebuilt-66-43.sqlite3"
             local_index = root / "local.sqlite3"
             write_native_index(index, [
@@ -1878,17 +1884,54 @@ class DigestCostReadoutTests(unittest.TestCase):
                         "Coase · Chief of Staff": 12, "agent-workbench": 8, "hayek": 5, "unattributed": 3,
                     })
 
+            with self.subTest(canonical_hostname_shared_by_distinct_origins=True):
+                # Both origins have a Claude checkout at the exact path registered to Coase.
+                with closing(sqlite3.connect(local_index)) as native, native:
+                    native.execute("UPDATE files SET cwd = ?", (COASE_PROJECT,))
+                db.execute("UPDATE fact_step SET repo_key = ? WHERE session_uid = 's5'", (SEMON_REPO,))
+                with patch.object(digest.socket, "gethostname", return_value="t3-sg"):
+                    origins = digest.workspace_origins(received_dir, local_index)
+                mapping = json.dumps({key: hostname for key, (hostname, _) in origins.items()})
+                queried = db.execute(sql, (mapping, 20261202, 20261202,
+                                           "2026-12-02T00:00:00Z", "2026-12-03T00:00:00Z"))
+                rows = [(row["kind"], dict(row)) for row in queried]
+                digest.resolve_native_workspaces(rows, peer_lanes[0], origins)
+                report = readout([(anti if kind == "antigravity" else step)(**{
+                    key: value for key, value in row.items() if key != "kind"
+                }) for kind, row in rows], peer_lanes=peer_lanes)
+                self.assertEqual({row["lane"]: row["usd_est"] for row in report["by_lane"]}, {
+                    "semon": 5, "unattributed": 23,
+                })
+
     def test_local_index_prefers_highest_schema_then_parser_version(self):
         with TemporaryDirectory() as temp:
             root = Path(temp)
             base = root / "sessions-index.sqlite3"
-            base.touch()
+            write_native_index(base, [], version=(66, 8))
             self.assertEqual(digest.native_index_path(root, None), base)
-            for filename in ("sessions-index.rebuilt-9-99.sqlite3", "sessions-index.rebuilt-66-9.sqlite3",
-                             "sessions-index.rebuilt-66-43.sqlite3", "sessions-index.rebuilt-99-99.tmp.sqlite3"):
-                (root / filename).touch()
+            for suffix, version in (("9-99", (9, 99)), ("66-9", (66, 9)), ("66-43", (66, 43)),
+                                    ("99-99", (66, 43)), ("99-99.tmp", (99, 99))):
+                write_native_index(root / f"sessions-index.rebuilt-{suffix}.sqlite3", [], version=version)
             self.assertEqual(digest.native_index_path(root, str(root / "sessions-index.json")),
                              root / "sessions-index.rebuilt-66-43.sqlite3")
+
+    def test_active_base_index_wins_over_stale_rebuild(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            base = root / "sessions-index.sqlite3"
+            stale = root / "sessions-index.rebuilt-66-9.sqlite3"
+            write_native_index(base, [], version=(66, 43))
+            write_native_index(stale, [], version=(66, 9))
+            os.utime(base, (1, 1))
+            os.utime(stale, (3, 3))
+            self.assertEqual(digest.native_index_path(root, None), base)
+
+            rebuilt = root / "sessions-index.rebuilt-66-43.sqlite3"
+            write_native_index(rebuilt, [], version=(66, 43))
+            os.utime(rebuilt, (2, 2))
+            self.assertEqual(digest.native_index_path(root, None), rebuilt)
+            os.utime(base, (4, 4))
+            self.assertEqual(digest.native_index_path(root, None), base)
 
     def test_large_received_index_attributes_coase_without_sending_native_bindings(self):
         other_ids = [f"private-session-{i:04d}-b971-4bfa-96d5-4e67194e88c2" for i in range(3500)]
@@ -1942,14 +1985,15 @@ class DigestCostReadoutTests(unittest.TestCase):
         anti_qualify = sql.split("), anti_thread_lookup AS (", 1)[1].split("\n)", 1)[0]
         self.assertIn("ORDER BY a.started_at DESC NULLS LAST, a.thread_id, th.machine_key", anti_qualify)
         self.assertIn("QUALIFY row_number()", sql)
-        self.assertIn("LEFT JOIN step_thread_lookup thread ON thread.machine_key = origin.t3_hostname\n"
+        self.assertIn("LEFT JOIN step_thread_lookup thread ON thread.machine_key = origin.unique_hostname\n"
                       "      AND thread.native_session_id = s.native_session_id", sql)
         self.assertIn("LEFT JOIN anti_thread_lookup thread ON thread.session_uid = t.session_uid AND thread.run_id = t.run_id", sql)
         self.assertNotIn(" || ", sql)
         self.assertIn("WHEN th.repo_key IS NOT NULL AND th.repo_key <> 'unknown' THEN th.repo_key", sql)
         self.assertIn("th.machine_key = r.machine_key AND th.thread_id = r.thread_id", sql)
         self.assertIn("root.machine_key = th.machine_key AND root.thread_id = th.root_thread_id", sql)
-        self.assertIn("JOIN thread_lookup th ON th.machine_key = origin.t3_hostname AND th.thread_id = a.thread_id", sql)
+        self.assertIn("JOIN thread_lookup th ON th.machine_key = origin.unique_hostname AND th.thread_id = a.thread_id",
+                      sql)
         self.assertNotIn("thread.machine_key = s.machine_key", sql)
         self.assertNotIn("th.machine_key = ds.machine_key", sql)
         expression = ("SELECT CASE WHEN ? IS NOT NULL AND ? <> 'unknown' THEN ? "
@@ -2635,7 +2679,7 @@ class DigestCostReadoutTests(unittest.TestCase):
             db.executescript("""
                 CREATE TABLE dim_session (session_uid, repo_key, harness_key, machine_key);
                 CREATE TABLE dim_machine (machine_key, display_name);
-                CREATE TABLE origin_hosts (machine_key, hostname);
+                CREATE TABLE origin_hosts (machine_key, unique_hostname);
                 CREATE TABLE anti_thread_lookup (session_uid, run_id, repo_key, workspace_root);
                 CREATE TABLE fact_turn (
                     session_uid, started_at, run_id, executed_model, selected_model,
