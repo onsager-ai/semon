@@ -575,6 +575,12 @@ fn decode_checkpoint(value: &str) -> rusqlite::Result<Checkpoint> {
     Ok(checkpoint)
 }
 
+/// Whether a published cursor still has an unfinished native input drain.
+pub fn checkpoint_has_pending_work(value: &str) -> Option<bool> {
+    let checkpoint = decode_checkpoint(value).ok()?;
+    Some(checkpoint.repricing.is_some() || !matches!(checkpoint.cursor, Cursor::Incremental { .. }))
+}
+
 fn validate_cursor(
     tx: &rusqlite::Transaction<'_>,
     cursor: Cursor,
@@ -760,6 +766,7 @@ fn admitted(
     };
     let mut projected = project_session(SessionEvidence {
         session_uid: session_uid.clone(),
+        last_event_at_ms: row.last,
         session: session_input(tx, namespace, &session_uid, &row, repo)?,
         sources: &row.sources,
         price_version,
@@ -778,6 +785,7 @@ fn admitted(
 
 struct SessionEvidence<'a> {
     session_uid: String,
+    last_event_at_ms: Option<i64>,
     session: Session,
     sources: &'a [CatalogSource],
     price_version: String,
@@ -792,6 +800,7 @@ struct SessionEvidence<'a> {
 fn project_session(evidence: SessionEvidence<'_>) -> rusqlite::Result<Option<AdmittedSession>> {
     let SessionEvidence {
         session_uid,
+        last_event_at_ms,
         session,
         sources,
         price_version,
@@ -839,6 +848,7 @@ fn project_session(evidence: SessionEvidence<'_>) -> rusqlite::Result<Option<Adm
     };
     Ok(Some(AdmittedSession {
         session_uid,
+        last_event_at_ms,
         source_witness: indexed_source_witness(sources)?,
         derivation: semon_asi::input::Derivation {
             activity_generation: generation.to_owned(),

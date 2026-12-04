@@ -407,8 +407,30 @@ impl ManagedAntigravitySources {
         } else {
             "execution-unqualified"
         };
+        let last_event_at_ms = managed_antigravity
+            .current_thread
+            .iter()
+            .flat_map(|thread| [thread.created_at, thread.updated_at])
+            .chain(managed_antigravity.runs.iter().flat_map(|run| {
+                [run.timing.started_at, run.timing.ended_at]
+                    .into_iter()
+                    .chain(
+                        run.turns
+                            .iter()
+                            .flat_map(|turn| [turn.timing.started_at, turn.timing.ended_at]),
+                    )
+            }))
+            .chain(
+                managed_antigravity
+                    .transcript_steps
+                    .iter()
+                    .map(|step| Some(step.observed_at)),
+            )
+            .flatten()
+            .max();
         AdmittedSession {
             session_uid,
+            last_event_at_ms,
             source_witness: SourceWitness {
                 generation: generation.clone(),
                 sources: Vec::new(),
