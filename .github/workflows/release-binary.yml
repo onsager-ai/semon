@@ -36,6 +36,10 @@ on:
       - '!vendor/tiny_http/**/*.md'
   workflow_dispatch:
 
+concurrency:
+  group: release-binary-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
 
@@ -69,8 +73,37 @@ jobs:
       - name: Test the classifier
         run: python3 .github/scripts/test-should-run-expensive-ci.py
 
+  ui-gate:
+    name: Fast UI and /manage checks
+    needs: classify
+    if: github.event_name == 'pull_request' && needs.classify.outputs.run_manage == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Node
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: 22.x
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+      - name: Install pinned UI tooling
+        run: npm --prefix ui ci --no-audit --no-fund
+      - name: Check UI types and native navigation
+        run: |
+          npm --prefix ui run typecheck
+          node --test ui/tests/native-navigation.test.mjs
+
   build:
     name: semon release build
+    needs: [classify, ui-gate]
+    if: >-
+      !cancelled() && (github.event_name != 'pull_request' ||
+      (needs.classify.result == 'success' &&
+      (needs.ui-gate.result == 'success' ||
+      (needs.classify.outputs.run_manage == 'false' && needs.ui-gate.result == 'skipped'))))
     runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
@@ -115,7 +148,10 @@ jobs:
   verify-manage:
     name: Verify /manage with Duhem
     needs: [classify, build]
-    if: needs.classify.outputs.run_manage == 'true'
+    if: >-
+      !cancelled() && needs.classify.result == 'success' &&
+      needs.build.result == 'success' &&
+      needs.classify.outputs.run_manage == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
