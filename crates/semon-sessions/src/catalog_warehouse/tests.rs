@@ -162,6 +162,111 @@ fn request(query: &str) -> Request {
     Request::parse(query).unwrap_or_else(|_| panic!("invalid fixture query {query}"))
 }
 
+const COMPRESSED_ID: &str = "c621560e-01ea-40d3-b3bc-0449bbe24444";
+
+fn compressed_rollout(fixture: &Fixture, padding: usize) -> PathBuf {
+    let path = fixture.options.codex_home.join(format!(
+        "archived_sessions/rollout-{COMPRESSED_ID}.jsonl.zst"
+    ));
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let header = json!({"type":"session_meta","timestamp":"2026-09-24T00:00:00Z",
+        "payload":{"id":COMPRESSED_ID,"cwd":"/work/synthetic","extra":"x".repeat(8192)}});
+    let header = format!("{header}\n");
+    let prompt = json!({"type":"response_item","timestamp":"2026-09-24T00:00:01Z",
+        "payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"compressed prompt"}]}});
+    let gap = json!({"type":"synthetic_padding","payload":"x".repeat(padding)});
+    let answer = json!({"type":"response_item","timestamp":"2026-09-24T00:00:02Z",
+        "payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"compressed answer"}]}});
+    let bytes = format!("{header}{prompt}\n{gap}\n{answer}\n");
+    let encoded = zstd::stream::encode_all(bytes.as_bytes(), 1).unwrap();
+    assert!(encoded.len() < header.len());
+    fs::write(&path, encoded).unwrap();
+    path
+}
+
+#[test]
+fn cold_focused_native_query_admits_compressed_only_codex_header() {
+    let fixture = Fixture::new("compressed-cold-focus");
+    compressed_rollout(&fixture, 0);
+    let data = native_query(
+        &fixture.options,
+        &fixture.namespace,
+        crate::model::now_ms(),
+        Some(COMPRESSED_ID),
+        false,
+    )
+    .unwrap();
+    assert!(
+        data.native_keys
+            .contains_key(&("codex", COMPRESSED_ID.into()))
+    );
+}
+
+#[test]
+fn warehouse_transcript_rejects_compressed_carrier_truncated_after_body_read() {
+    let mut fixture = Fixture::new("compressed-final-fence");
+    let path = compressed_rollout(&fixture, 0);
+    scan_file(&path, "codex", &mut fixture.cache, &mut false).unwrap();
+    let source = host_source(&fixture.options, fixture.namespace.as_str());
+    let query = format!("sid={COMPRESSED_ID}");
+    let reply = http::transcript(&source, &query, None, None);
+    assert_eq!(
+        reply.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&reply.body)
+    );
+    assert!(String::from_utf8_lossy(&reply.body).contains("compressed answer"));
+    selected::AFTER_BODY.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move |_| {
+            fs::OpenOptions::new()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_len(4)
+                .unwrap();
+        }));
+    });
+    let reply = http::transcript(&source, &query, None, None);
+    let body: serde_json::Value = serde_json::from_slice(&reply.body).unwrap();
+    assert_eq!(reply.status, 409, "{body}");
+    assert_eq!(body["error"]["code"], "stale_cursor");
+}
+
+#[test]
+fn warehouse_transcript_charges_compressed_bytes_before_late_proof_block() {
+    let mut fixture = Fixture::new("compressed-seek-budget");
+    let path = compressed_rollout(&fixture, 2 * crate::transcript_range::PAGE_SOURCE_BYTES);
+    scan_file(&path, "codex", &mut fixture.cache, &mut false).unwrap();
+    let reply = http::transcript(
+        &host_source(&fixture.options, fixture.namespace.as_str()),
+        &format!("sid={COMPRESSED_ID}&limit=1"),
+        None,
+        None,
+    );
+    let body: serde_json::Value = serde_json::from_slice(&reply.body).unwrap();
+    assert_eq!(reply.status, 503, "{body}");
+    assert_eq!(body["error"]["code"], "source_budget_exhausted");
+}
+
+#[test]
+fn compressed_reads_charge_discarded_bytes_again_after_backward_seek() {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let fixture = Fixture::new("compressed-rewind-budget");
+    let path = compressed_rollout(&fixture, 0);
+    let mut log = crate::sealed::LogFile::open(&path).unwrap();
+    let _budget = crate::sealed::DecodeBudget::enter(100);
+    let mut byte = [0];
+    log.seek(SeekFrom::Start(64)).unwrap();
+    log.read_exact(&mut byte).unwrap(); // 65 decoded bytes
+    log.seek(SeekFrom::Start(32)).unwrap();
+    log.read_exact(&mut byte).unwrap(); // 33 more decoded bytes after rewind
+    log.seek(SeekFrom::Start(37)).unwrap();
+    let error = log.read_exact(&mut byte).unwrap_err();
+    assert!(crate::sealed::decode_budget_exceeded(&error));
+}
+
 fn keys(page: &Page) -> Vec<(&str, &str)> {
     page.rows
         .iter()

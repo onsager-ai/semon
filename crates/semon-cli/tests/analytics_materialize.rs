@@ -139,6 +139,30 @@ fn assert_success(output: Output) -> String {
     String::from_utf8(output.stdout).unwrap()
 }
 
+#[test]
+fn materialize_isolates_truncated_compressed_codex_rollout() {
+    let home = fixture::Fixture::new();
+    // Zstandard magic, single-segment header, and final raw block header.
+    // The frame advertises eight decoded bytes but ends before the block body.
+    home.write(
+        "configured-codex/archived_sessions/rollout-truncated.jsonl.zst",
+        b"\x28\xb5\x2f\xfd\x20\x08\x41\x00\x00",
+    );
+    assert_success(materialize(&home));
+    let store = home.root.join("state/analytics-store");
+    let manifest = semon_asi::read_manifest(&store).unwrap().unwrap();
+    let live = semon_asi::read_live_map(&store, &manifest).unwrap();
+    assert_eq!(live.len(), 2);
+    assert!(
+        live.keys()
+            .any(|uid| uid.ends_with("/codex/00000000-0000-4000-8000-000000000002"))
+    );
+    assert!(
+        live.keys()
+            .any(|uid| uid.ends_with("/claude/00000000-0000-4000-8000-000000000001"))
+    );
+}
+
 fn received_status(store: &Path) -> serde_json::Value {
     let status = fs::read(store.join("analytics/received-status.json")).unwrap();
     serde_json::from_slice(&status).unwrap()

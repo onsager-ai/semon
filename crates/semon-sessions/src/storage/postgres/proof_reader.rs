@@ -22,7 +22,7 @@ pub(super) struct LocalProofReader {
 }
 #[derive(Default)]
 struct State {
-    physical: BTreeMap<std::path::PathBuf, crate::events::Stat>,
+    observed: BTreeMap<std::path::PathBuf, crate::events::Stat>,
     blocks: BTreeMap<(std::path::PathBuf, u64), Arc<[u8]>>,
     bytes: usize,
 }
@@ -56,7 +56,7 @@ impl LocalProofReader {
             .state
             .lock()
             .map_err(|_| io::Error::other("selected reader state unavailable"))?;
-        for (path, before) in &state.physical {
+        for (path, before) in &state.observed {
             let file = crate::sealed::LogFile::open(path)?;
             crate::source_carrier::recheck(path, &file, before)?;
         }
@@ -98,10 +98,10 @@ impl SessionSourceReader for LocalProofReader {
         }
         let mut state = self.state.lock().map_err(|_| invalid())?;
         let mut file = crate::sealed::LogFile::open(&source.path)?;
-        let before = crate::events::Stat::from_metadata(&file.metadata()?)?;
+        let before = file.stat()?;
         if before.size < source.offset
             || state
-                .physical
+                .observed
                 .get(&source.path)
                 .is_some_and(|prior| prior != &before)
         {
@@ -159,7 +159,7 @@ impl SessionSourceReader for LocalProofReader {
             );
         }
         crate::source_carrier::recheck(&source.path, &file, &before)?;
-        state.physical.insert(source.path.clone(), before);
+        state.observed.insert(source.path.clone(), before);
         Ok(SessionSourceRange {
             generation,
             length: source.offset,

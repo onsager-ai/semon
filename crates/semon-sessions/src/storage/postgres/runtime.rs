@@ -612,9 +612,19 @@ impl PgProjectionStore {
             crate::catalog_search::scope_key(scope)
         ))
         .map_err(|_| backend("invalid selection"))?;
-        let reply = crate::catalog::postgres_page(&tx, namespace, options, &request)
-            .await
-            .map_err(backend)?;
+        let mut decode_bytes = part.source_bytes();
+        let reply = crate::catalog::postgres_page_with_budget(
+            &tx,
+            namespace,
+            options,
+            &request,
+            Some(&mut decode_bytes),
+        )
+        .await
+        .map_err(backend)?;
+        if decode_bytes == 0 {
+            return Ok(crate::transcript_range::source_budget_reply());
+        }
         let Some((identity, session)) =
             crate::catalog::selection_from_reply(reply, namespace.as_str(), &key, scope, false)
                 .map_err(|_| backend("selected identity unavailable"))?
@@ -675,6 +685,7 @@ impl PgProjectionStore {
             .range_context(namespace, options, &key, &slots, &sources)
             .await?;
         let reply = if let Some(reader) = provider {
+            let _decode_budget = crate::sealed::DecodeBudget::enter(decode_bytes);
             crate::transcript_range::render_postgres_part(
                 options,
                 identity,
@@ -704,6 +715,7 @@ impl PgProjectionStore {
             let reader = super::proof_reader::LocalProofReader::new(options, &sources, sender)?;
             let options = options.clone();
             let mut rendering = tokio::task::spawn_blocking(move || {
+                let _decode_budget = crate::sealed::DecodeBudget::enter(decode_bytes);
                 let reply = crate::transcript_range::render_postgres_part(
                     &options,
                     identity,
@@ -718,7 +730,13 @@ impl PgProjectionStore {
                     field_chunk,
                     context,
                 );
-                reader.verify().map(|()| reply)
+                match reader.verify() {
+                    Ok(()) => Ok(reply),
+                    Err(error) if crate::sealed::decode_budget_exceeded(&error) => {
+                        Ok(crate::transcript_range::source_budget_reply())
+                    }
+                    Err(error) => Err(error),
+                }
             });
             loop {
                 tokio::select! {

@@ -1455,14 +1455,19 @@ impl NativeEvidence {
             let mut before_build = before_build;
             before_build()?;
             if work.postgres_discovery.is_none() && !work.postgres_draining {
-                work.postgres_discovery = Some(ColdCatalog::default());
+                work.postgres_discovery = Some(ColdCatalog {
+                    cursor: crate::inputs::Discovery::current_native(),
+                    ..ColdCatalog::default()
+                });
             }
             if let Some(discovery) = &mut work.postgres_discovery {
                 let page = discovery.cursor.next(&self.options, 64, 512)?;
                 let inputs = page
                     .inputs
                     .into_iter()
-                    .filter(|input| input.path.ends_with(".jsonl"))
+                    .filter(|input| {
+                        crate::inputs::accepts_log(&self.options, input.root.as_str(), &input.path)
+                    })
                     .collect::<Vec<_>>();
                 self.storage
                     .discover_sources(&inputs, !discovery.started, page.complete)?;

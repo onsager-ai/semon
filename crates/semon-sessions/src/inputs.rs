@@ -146,6 +146,10 @@ pub(crate) fn compressed_log(path: &Path) -> bool {
         .is_some_and(|name| name.ends_with(".jsonl.zst"))
 }
 
+pub(crate) fn corrupt_compressed_log(path: &Path, error: &io::Error) -> bool {
+    compressed_log(path) && error.kind() == io::ErrorKind::InvalidData
+}
+
 pub(crate) fn native_log_path(root: &str, rel: &str) -> bool {
     (rel.ends_with(".jsonl") && is_input_path(root, rel))
         || (root == "codex" && archive_input_path(root, rel))

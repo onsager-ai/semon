@@ -123,7 +123,9 @@ impl PgProjectionTransaction<'_> {
         input: &Input,
     ) -> Result<bool, StorageError> {
         ensure(&self.namespace, namespace)?;
-        if !crate::is_input_path(input.root.as_str(), &input.path) {
+        if !crate::is_input_path(input.root.as_str(), &input.path)
+            && !crate::inputs::native_log_path(input.root.as_str(), &input.path)
+        {
             return Err(backend("Raw intent outside native allowlist"));
         }
         Ok(self.facts_write_pending(namespace).await?

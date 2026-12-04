@@ -1276,6 +1276,8 @@ fn read_transcript(
     let source = Source::focused(namespace, &path, &configured.options, current_provider)
         .map_err(read_error)?
         .with_mode(mode);
+    let _decode_budget =
+        crate::sealed::DecodeBudget::enter(selected::transcript_source_bytes(part));
     let view = selected::ReadView::open_transcript(&source, part).map_err(read_error)?;
     let component = selected::transcript_window(
         &view,

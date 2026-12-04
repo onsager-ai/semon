@@ -1250,6 +1250,17 @@ pub(crate) async fn postgres_page(
     options: &Options,
     request: &Request,
 ) -> Result<ViewerReply, Box<dyn std::error::Error>> {
+    postgres_page_with_budget(tx, namespace, options, request, None).await
+}
+
+#[cfg(feature = "postgres")]
+pub(crate) async fn postgres_page_with_budget(
+    tx: &crate::storage::postgres::PgProjectionTransaction<'_>,
+    namespace: &crate::storage::Namespace,
+    options: &Options,
+    request: &Request,
+    decode_bytes: Option<&mut usize>,
+) -> Result<ViewerReply, Box<dyn std::error::Error>> {
     let machine = namespace.as_str();
     if request.cursor.as_ref().is_some_and(|cursor| {
         cursor.scope != request.scope
@@ -1394,7 +1405,12 @@ pub(crate) async fn postgres_page(
             }
         }
     }
-    present_page(
+    // Catalog freshness can validate a cold compressed stream before body I/O.
+    // Scope the decoder budget to synchronous rendering on this thread.
+    let decode_budget = decode_bytes
+        .as_ref()
+        .and_then(|bytes| crate::sealed::DecodeBudget::enter(**bytes));
+    let reply = present_page(
         options,
         machine,
         request,
@@ -1415,7 +1431,11 @@ pub(crate) async fn postgres_page(
         runtime,
         runtime_observations,
         recorded,
-    )
+    );
+    if let (Some(bytes), Some(budget)) = (decode_bytes, decode_budget) {
+        *bytes = budget.remaining();
+    }
+    reply
 }
 
 pub(crate) struct PresentedPage {

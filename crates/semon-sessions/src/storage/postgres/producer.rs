@@ -25,9 +25,7 @@ impl PgProjectionStore {
                 .map_err(backend)?;
         }
         for input in inputs {
-            if !crate::is_input_path(input.root.as_str(), &input.path)
-                || !input.path.ends_with(".jsonl")
-            {
+            if !crate::inputs::accepts_log(options, input.root.as_str(), &input.path) {
                 return Err(backend("invalid discovery input"));
             }
             tx.tx.execute("INSERT INTO semon_projection.discovery(namespace,root,path) VALUES($1,$2,$3) ON CONFLICT(namespace,root,path) DO UPDATE SET seen=true,pending=true,refused=false", &[&namespace.binding(), &input.root.as_str(), &input.path]).await.map_err(backend)?;
@@ -243,10 +241,9 @@ impl PgProjectionStore {
         ensure(&self.namespace, namespace)?;
         if inputs.is_empty()
             || inputs.len() > 64
-            || inputs.iter().any(|input| {
-                !crate::is_input_path(input.root.as_str(), &input.path)
-                    || !input.path.ends_with(".jsonl")
-            })
+            || inputs
+                .iter()
+                .any(|input| !crate::inputs::accepts_log(options, input.root.as_str(), &input.path))
             || inputs.iter().collect::<BTreeSet<_>>().len() != inputs.len()
         {
             return Err(backend("invalid native producer cohort"));

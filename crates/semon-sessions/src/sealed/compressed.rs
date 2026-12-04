@@ -1,5 +1,6 @@
 //! Logical reads of immutable native Zstandard rollouts.
 use std::{
+    cell::Cell,
     collections::HashMap,
     fs::File,
     io::{self, BufReader, Read, Seek, SeekFrom, Take},
@@ -15,6 +16,55 @@ const MAX_LINE: usize = 32 << 20;
 const MAX_WINDOW_LOG: u32 = 27;
 const MAX_OBSERVATIONS: usize = 4096;
 const BUFFER: usize = 64 << 10;
+
+thread_local! {
+    static DECODE_BYTES: Cell<Option<usize>> = const { Cell::new(None) };
+}
+
+/// Bound all native rollout decoding in one transcript request, including
+/// cold stat validation and scans to reach a requested block.
+pub(crate) struct DecodeBudget(std::marker::PhantomData<std::rc::Rc<()>>);
+
+impl DecodeBudget {
+    pub(crate) fn enter(bytes: usize) -> Option<Self> {
+        DECODE_BYTES.get().is_none().then(|| {
+            DECODE_BYTES.set(Some(bytes));
+            Self(std::marker::PhantomData)
+        })
+    }
+
+    #[cfg(feature = "postgres")]
+    pub(crate) fn remaining(&self) -> usize {
+        DECODE_BYTES.get().expect("active decode budget")
+    }
+}
+
+impl Drop for DecodeBudget {
+    fn drop(&mut self) {
+        DECODE_BYTES.set(None);
+    }
+}
+
+#[derive(Debug)]
+struct DecodeBudgetExceeded;
+
+impl std::fmt::Display for DecodeBudgetExceeded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("compressed rollout exceeds the request's decoded byte budget")
+    }
+}
+
+impl std::error::Error for DecodeBudgetExceeded {}
+
+fn budget_error() -> io::Error {
+    io::Error::new(io::ErrorKind::WouldBlock, DecodeBudgetExceeded)
+}
+
+pub(crate) fn decode_budget_exceeded(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|cause| cause.is::<DecodeBudgetExceeded>())
+}
 
 // Cache observations only for an exact physical revision with a change token.
 // Keeping decode failures prevents repeated work on unchanged corrupt files.
@@ -96,7 +146,13 @@ impl Compressed {
                     },
                 );
             }
-            let length = verified.map_err(|error| io::Error::new(error.kind(), error))?;
+            let length = verified.map_err(|error| {
+                if decode_budget_exceeded(&error) {
+                    budget_error()
+                } else {
+                    io::Error::new(error.kind(), error)
+                }
+            })?;
             log.rewind(file)?;
             length
         };
@@ -140,6 +196,11 @@ impl Compressed {
     fn read_next(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         crate::selected_read::checkpoint("compressed_rollout")?;
         let max = (self.length - self.position).min(buffer.len().min(BUFFER) as u64) as usize;
+        let max = match DECODE_BYTES.get() {
+            Some(0) if max != 0 => return Err(budget_error()),
+            Some(left) => max.min(left),
+            None => max,
+        };
         let count = self.stream.read(&mut buffer[..max]).map_err(|error| {
             if error.raw_os_error().is_none()
                 && matches!(
@@ -152,6 +213,7 @@ impl Compressed {
                 error
             }
         })?;
+        DECODE_BYTES.set(DECODE_BYTES.get().map(|left| left - count));
         for line in buffer[..count].split_inclusive(|byte| *byte == b'\n') {
             self.line += line.len();
             if self.line > MAX_LINE {
@@ -170,6 +232,15 @@ impl Compressed {
     pub(super) fn read_at(&mut self, file: &File, at: u64, buffer: &mut [u8]) -> io::Result<usize> {
         if at >= self.length {
             return Ok(0);
+        }
+        let start = if at < self.position { 0 } else { self.position };
+        let skipped = at - start;
+        let read = (self.length - at).min(buffer.len().min(BUFFER) as u64);
+        if DECODE_BYTES
+            .get()
+            .is_some_and(|left| skipped + read > left as u64)
+        {
+            return Err(budget_error());
         }
         if at < self.position {
             self.rewind(file)?;

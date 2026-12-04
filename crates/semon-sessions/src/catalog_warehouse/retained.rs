@@ -978,7 +978,10 @@ impl SessionSourceReader for FrozenPeerReader<'_> {
                     }),
                     self.budget,
                 )
-                .map_err(|_| changed())?,
+                .map_err(|error| match error {
+                    ReadError::SourceBudget => io::ErrorKind::WouldBlock.into(),
+                    _ => changed(),
+                })?,
             ),
         };
         reader.read_range(reference, generation, offset, max)

@@ -519,6 +519,17 @@ pub(crate) enum SelectedPart {
     Attachment(usize),
 }
 
+#[cfg(any(test, feature = "postgres"))]
+impl SelectedPart {
+    pub(crate) fn source_bytes(self) -> usize {
+        if matches!(self, Self::Attachment(_)) {
+            ATTACHMENT_SOURCE_BYTES
+        } else {
+            PAGE_SOURCE_BYTES
+        }
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn read(
     options: &Options,
@@ -1052,6 +1063,9 @@ impl std::error::Error for LocalRevisionChanged {
 
 #[cfg(any(test, feature = "postgres"))]
 fn source_read_fence(error: &io::Error) -> ProjectionFence {
+    if crate::sealed::decode_budget_exceeded(error) {
+        return ProjectionFence::SourceBudget;
+    }
     error
         .get_ref()
         .and_then(|error| error.downcast_ref::<LocalRevisionChanged>())
@@ -1576,11 +1590,7 @@ fn render(
         observed: std::sync::Mutex::default(),
         proofs: std::sync::Mutex::default(),
         block: std::sync::Mutex::default(),
-        bytes_left: std::sync::Mutex::new(if attachment.is_some() {
-            ATTACHMENT_SOURCE_BYTES
-        } else {
-            PAGE_SOURCE_BYTES
-        }),
+        bytes_left: std::sync::Mutex::new(part.source_bytes()),
         sources: &selection.sources,
         references: &references,
     };
@@ -1606,20 +1616,15 @@ fn render(
     };
     let source_read = |reference: &SessionSourceRef, expected: Option<&str>, offset, max| {
         let result = reader.read_range(reference, expected, offset, max);
-        if result
-            .as_ref()
-            .is_err_and(|error| error.kind() == io::ErrorKind::InvalidData)
+        if let Err(error) = &result
+            && (error.kind() == io::ErrorKind::InvalidData
+                || crate::sealed::decode_budget_exceeded(error))
         {
-            let error = result.as_ref().expect_err("checked source failure");
             note_source_failure(source_read_fence(error));
         }
         result
     };
-    let source_budget = if attachment.is_some() {
-        ATTACHMENT_SOURCE_BYTES
-    } else {
-        PAGE_SOURCE_BYTES
-    };
+    let source_budget = part.source_bytes();
     let record_budget = if attachment.is_some() {
         source_budget
     } else {

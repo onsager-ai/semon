@@ -150,7 +150,7 @@ pub(crate) fn admit_namespace(
                         if matches!(
                             error.kind(),
                             io::ErrorKind::NotFound | io::ErrorKind::WouldBlock
-                        ) =>
+                        ) || crate::inputs::corrupt_compressed_log(&path, &error) =>
                     {
                         continue;
                     }

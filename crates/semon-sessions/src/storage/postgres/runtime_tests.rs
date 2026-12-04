@@ -627,4 +627,62 @@ pub(super) fn lifecycle(dsn: &str) {
         .is_err()
     );
     assert!(!crate::events::EventCache::path(&options.cache).exists());
+    compressed_catalog_discovery(dsn);
+}
+
+fn compressed_catalog_discovery(dsn: &str) {
+    use crate::{
+        native_evidence::NativeEvidence,
+        storage::{Namespace, runtime::RuntimeStore},
+    };
+    let root = crate::storage::conformance::root();
+    let mut options = crate::storage::conformance::source(&root.0, "pg-compressed-discovery");
+    let relative = "archived_sessions/rollout-compressed.jsonl.zst";
+    let path = options.codex_home.join(relative);
+    let bytes = include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/fixtures/compatibility/codex-native-a9b0815/parser-cases.jsonl"
+    ));
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &path,
+        zstd::stream::encode_all(bytes.as_slice(), 1).unwrap(),
+    )
+    .unwrap();
+
+    for (name, local) in [
+        ("pg-compressed-mirror", false),
+        ("pg-compressed-local", true),
+    ] {
+        if local {
+            options.facts = None;
+        }
+        let namespace = Namespace::new(name).unwrap();
+        let store = RuntimeStore::postgres(&options, namespace, dsn).unwrap();
+        let evidence = NativeEvidence::with_storage(options.clone(), store, None);
+        let mut work = evidence.storage.work.lock().unwrap();
+        assert!((0..8).any(|_| {
+            evidence
+                .refresh_catalog(&mut work, crate::model::now_ms())
+                .unwrap()
+        }));
+        let page = evidence
+            .storage
+            .page(name, &crate::catalog::Request::parse("limit=10").unwrap());
+        assert_eq!(page.status, 200, "{}", String::from_utf8_lossy(&page.body));
+        let body: serde_json::Value = serde_json::from_slice(&page.body).unwrap();
+        let items = body["items"].as_array().unwrap();
+        if local {
+            assert_eq!(items.len(), 1, "{body}");
+            assert_eq!(items[0]["source_refs"][0]["source"]["path"], relative);
+            assert_eq!(
+                items[0]["source_refs"][0]["source"]["offset"],
+                bytes.len() as u64
+            );
+        } else {
+            assert!(items.is_empty(), "{body}");
+        }
+        drop(work);
+        evidence.retire();
+    }
 }

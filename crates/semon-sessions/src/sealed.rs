@@ -46,6 +46,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 mod compressed;
+pub(crate) use compressed::{DecodeBudget, decode_budget_exceeded};
 
 /// The plain bytes in one frame of a segment.
 pub const FRAME_BYTES: usize = 1 << 20;

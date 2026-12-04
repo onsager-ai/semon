@@ -9,6 +9,15 @@ use std::{
 /// A partial, malformed, duplicate-field or oversized record is unavailable.
 /// Callers must establish generation/ACK proof and protect the path from writes.
 pub fn codex_native_id_prefix(path: &Path, accepted_bytes: u64) -> io::Result<Option<String>> {
+    read_codex_native_id(path, Some(accepted_bytes))
+}
+
+/// Probe a local carrier using the bounded logical prefix, without an ACK limit.
+pub(crate) fn local_codex_native_id(path: &Path) -> io::Result<Option<String>> {
+    read_codex_native_id(path, None)
+}
+
+fn read_codex_native_id(path: &Path, accepted_bytes: Option<u64>) -> io::Result<Option<String>> {
     #[derive(Deserialize)]
     struct Record {
         #[serde(rename = "type")]
@@ -20,7 +29,9 @@ pub fn codex_native_id_prefix(path: &Path, accepted_bytes: u64) -> io::Result<Op
         id: String,
     }
     let mut file = crate::sealed::LogFile::open(path)?;
-    if accepted_bytes > file.stat()?.size {
+    let size = file.stat()?.size;
+    let accepted_bytes = accepted_bytes.unwrap_or(size);
+    if accepted_bytes > size {
         return Ok(None);
     }
     let mut bytes = Vec::new();

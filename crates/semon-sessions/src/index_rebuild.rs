@@ -301,21 +301,26 @@ fn is_original(input: &Input) -> bool {
 }
 
 fn local_inventory(options: &Options) -> io::Result<BTreeMap<Input, Original>> {
-    crate::inputs(options)?
-        .into_iter()
-        .filter(|input| crate::inputs::current_log(options, input))
-        .map(|input| {
-            let path = input.full_path(options);
-            let stat = LogFile::stat_at(&path)?;
-            Ok((
+    let mut originals = BTreeMap::new();
+    for input in crate::inputs(options)? {
+        if !crate::inputs::current_log(options, &input) {
+            continue;
+        }
+        let path = input.full_path(options);
+        match LogFile::stat_at(&path) {
+            Ok(stat) => originals.insert(
                 input,
                 Original {
                     stat,
                     generation: None,
                 },
-            ))
-        })
-        .collect()
+            ),
+            // The standalone archive inventory can still supply verified custody.
+            Err(error) if crate::inputs::corrupt_compressed_log(&path, &error) => continue,
+            Err(error) => return Err(error),
+        };
+    }
+    Ok(originals)
 }
 
 fn read_native_archive(options: &Options, archive: &Archive) -> io::Result<Vec<RecoveryRecord>> {
@@ -1021,6 +1026,40 @@ mod tests {
             assert!(!archived.exists());
             assert_eq!(status(&options.cache), None);
         }
+    }
+
+    #[test]
+    fn local_rebuild_uses_verified_archive_for_corrupt_compressed_rollout() {
+        let (_stage, options) = fixture();
+        let (healthy, healthy_bytes) = source(&options, "healthy");
+        let archived = options
+            .codex_home
+            .join("archived_sessions/rollout-archived.jsonl.zst");
+        let uncopied = archived.with_file_name("rollout-uncopied.jsonl.zst");
+        let bytes = b"{\"type\":\"session_meta\",\"timestamp\":\"2026-10-01T00:00:00Z\",\"payload\":{\"id\":\"archived\"}}\n";
+        let mut encoded = zstd::stream::encode_all(bytes.as_slice(), 1).unwrap();
+        fs::create_dir_all(archived.parent().unwrap()).unwrap();
+        fs::write(&archived, &encoded).unwrap();
+        let original = Stat::of(&archived).unwrap();
+        archive_source(&options, InputRoot::Codex, &archived, "archived", bytes);
+        encoded.pop();
+        fs::write(&archived, &encoded).unwrap();
+        fs::write(&uncopied, &encoded).unwrap();
+        refused(&options, 0);
+
+        let cache = sqlite::open_index(&options, &Namespace::new("local").unwrap()).unwrap();
+        assert_eq!(active_path(&options.cache), rebuilt_path(&options.cache));
+        let recovered = cache.committed_rebuild_ledger(&archived).unwrap();
+        assert_eq!(recovered.stat, original);
+        assert_eq!(recovered.offset, bytes.len() as u64);
+        assert_eq!(recovered.prefix, <[u8; 32]>::from(Sha256::digest(bytes)));
+        assert!(cache.committed_rebuild_ledger(&uncopied).is_err());
+        assert_eq!(
+            cache.committed_rebuild_ledger(&healthy).unwrap().offset,
+            healthy_bytes.len() as u64
+        );
+        assert_eq!(fs::read(&archived).unwrap(), encoded);
+        assert_eq!(fs::read(&uncopied).unwrap(), encoded);
     }
 
     #[test]

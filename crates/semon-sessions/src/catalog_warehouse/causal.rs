@@ -1,8 +1,8 @@
 //! Prefix-qualified native causal inputs for the selected-record adapter.
 use super::{
     Address, Availability, COMMITTED_PREFIX, CONTINUATIONS, Direction, MEMBER_PAGE, MEMBERS,
-    Position, ReadError, SessionSourceRef, Source, TOOL_RESULTS, committed_prefix,
-    continuation_bounds, decode, index, position, raw_stat, relative, stable_or_grown,
+    Position, ReadError, SessionSourceRef, Source, TOOL_RESULTS, carrier_stat, committed_prefix,
+    continuation_bounds, decode, index, position, relative, stable_or_grown,
 };
 use rusqlite::{Connection, OptionalExtension, named_params, params};
 use std::{collections::BTreeMap, path::Path};
@@ -154,7 +154,7 @@ pub(super) fn turns(
             let launch_at = if let Some((carrier, ledger, at, parent, parent_harness)) = launch_at {
                 let current = decode(&ledger)?;
                 if matches!(source.availability(&parent_harness, &carrier)?, Availability::Expected(Some(stat))
-                    if stable_or_grown(&current.stat, &stat) && raw_stat(Path::new(&carrier))
+                    if stable_or_grown(&current.stat, &stat) && carrier_stat(Path::new(&carrier))
                         .is_ok_and(|actual| stable_or_grown(&stat, &actual)))
                     && prefix
                         .query_row(params![parent, view], |row| row.get::<_, String>(0))

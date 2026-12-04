@@ -149,7 +149,7 @@ const RECEIPTS: &str =
     ORDER BY paths.key";
 
 fn carrier_unavailable(path: &std::path::Path, error: &std::io::Error) -> bool {
-    if crate::inputs::compressed_log(path) && error.kind() == std::io::ErrorKind::InvalidData {
+    if crate::inputs::corrupt_compressed_log(path, error) {
         return true;
     }
     #[cfg(unix)]
@@ -285,6 +285,9 @@ impl<'a> Source<'a> {
         let carrier = std::path::Path::new(carrier);
         match crate::sealed::LogFile::stat_at(carrier) {
             Ok(stat) => Ok(Availability::Expected(Some(stat))),
+            Err(error) if crate::sealed::decode_budget_exceeded(&error) => {
+                Err(ReadError::SourceBudget)
+            }
             Err(error)
                 if error.kind() == std::io::ErrorKind::NotFound
                     && self.current_provider.is_some() =>
@@ -2073,8 +2076,7 @@ pub(crate) fn native_query(
                     }
                 }
                 crate::InputRoot::Codex => {
-                    let found = std::fs::metadata(path)
-                        .and_then(|stat| crate::codex_native_id_prefix(path, stat.len()));
+                    let found = crate::native_prefix::local_codex_native_id(path);
                     Ok(found.ok().flatten().as_deref().is_some_and(matches))
                 }
                 crate::InputRoot::Copilot => Ok(path

@@ -41,6 +41,14 @@ const GAP: &str = "\0";
 
 pub(super) const PAGE_BYTES: usize = 8 * 1024 * 1024;
 
+pub(super) fn transcript_source_bytes(part: Option<render::Part>) -> usize {
+    if matches!(part, Some(render::Part::Attachment(_))) {
+        crate::transcript_range::ATTACHMENT_SOURCE_BYTES
+    } else {
+        crate::transcript_range::PAGE_SOURCE_BYTES
+    }
+}
+
 #[derive(Clone, Copy)]
 enum BodyMode {
     Complete,
@@ -80,12 +88,7 @@ impl<'a> ReadView<'a> {
         source: &Source<'a>,
         part: Option<render::Part>,
     ) -> Result<Self, ReadError> {
-        let bytes = if matches!(part, Some(render::Part::Attachment(_))) {
-            crate::transcript_range::ATTACHMENT_SOURCE_BYTES
-        } else {
-            crate::transcript_range::PAGE_SOURCE_BYTES
-        };
-        let mut view = Self::open_with_budget(source, bytes)?;
+        let mut view = Self::open_with_budget(source, transcript_source_bytes(part))?;
         view.transcript = true;
         view.part = part;
         Ok(view)
@@ -414,7 +417,7 @@ fn relay_receipts(
             continue;
         };
         if !stable_or_grown(&current.stat, &stat)
-            || !raw_stat(Path::new(&path)).is_ok_and(|actual| stable_or_grown(&stat, &actual))
+            || !carrier_stat(Path::new(&path)).is_ok_and(|actual| stable_or_grown(&stat, &actual))
         {
             continue;
         }
@@ -672,7 +675,10 @@ pub(super) fn stable_or_grown(prior: &Stat, now: &Stat) -> bool {
             && now.changed_ns.is_some())
 }
 
-fn raw_stat(path: &Path) -> io::Result<Stat> {
+fn carrier_stat(path: &Path) -> io::Result<Stat> {
+    if crate::inputs::compressed_log(path) {
+        return crate::sealed::LogFile::stat_at(path);
+    }
     let metadata = std::fs::symlink_metadata(path)?;
     if !metadata.is_file() {
         return Err(changed());
@@ -2202,7 +2208,7 @@ fn read_current(
                 let (mut remote, changed_local) = match source.availability(&harness, &carrier)? {
                     Availability::Expected(Some(observed))
                         if stable_or_grown(&current.stat, &observed)
-                            && raw_stat(Path::new(&carrier))
+                            && carrier_stat(Path::new(&carrier))
                                 .is_ok_and(|actual| stable_or_grown(&observed, &actual)) =>
                     {
                         (false, None)
@@ -2217,7 +2223,7 @@ fn read_current(
                         if matches!(
                             source.mode,
                             crate::SessionSourceReadMode::LocalOrPinnedProvider
-                        ) && raw_stat(Path::new(&carrier))
+                        ) && carrier_stat(Path::new(&carrier))
                             .is_ok_and(|actual| actual == observed) =>
                     {
                         (false, Some(observed))
@@ -2594,7 +2600,8 @@ fn read_current(
                 Err(ReadError::Restart)
                     if provider.is_some()
                         && member.changed_local.is_some()
-                        && raw_stat(Path::new(&member.carrier)).ok() == member.changed_local => {}
+                        && carrier_stat(Path::new(&member.carrier)).ok()
+                            == member.changed_local => {}
                 Err(error) => return Err(error),
             }
         }
@@ -2879,7 +2886,7 @@ fn read_current(
         && provider_pins
             .values()
             .any(|(carrier, observed, _)| match observed {
-                Some(observed) => raw_stat(Path::new(carrier)).ok().as_ref() != Some(observed),
+                Some(observed) => carrier_stat(Path::new(carrier)).ok().as_ref() != Some(observed),
                 None => !local_missing(carrier),
             })
     {
@@ -2974,7 +2981,7 @@ fn component_binding(selection: &str, members: &str) -> Result<String, ReadError
 }
 
 fn local_missing(carrier: &str) -> bool {
-    raw_stat(Path::new(carrier)).is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+    std::fs::symlink_metadata(carrier).is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
 }
 
 fn pin_provider(
@@ -3038,8 +3045,13 @@ impl<'a> PrefixReader<'a> {
         member: Arc<Member>,
         budget: &'a Mutex<usize>,
     ) -> Result<Self, ReadError> {
-        let file = crate::sealed::LogFile::open(Path::new(&member.carrier))
-            .map_err(|_| ReadError::Restart)?;
+        let file = crate::sealed::LogFile::open(Path::new(&member.carrier)).map_err(|error| {
+            if crate::sealed::decode_budget_exceeded(&error) {
+                ReadError::SourceBudget
+            } else {
+                ReadError::Restart
+            }
+        })?;
         let observed = file.stat().map_err(|_| ReadError::Restart)?;
         if member.changed_local.map_or_else(
             || !stable_or_grown(&member.current.stat, &observed),
@@ -3079,7 +3091,13 @@ impl<'a> PrefixReader<'a> {
     fn finish(&mut self) -> io::Result<()> {
         let io = self.io.get_mut().map_err(|_| changed())?;
         let path = Path::new(&self.member.carrier);
-        let current = raw_stat(path)?;
+        if crate::inputs::compressed_log(path) {
+            // Compressed carriers are immutable. Check the named physical
+            // revision against the open decoder without revalidating a stream.
+            return crate::source_carrier::recheck(path, &io.file, &io.observed)
+                .map_err(|_| changed());
+        }
+        let current = carrier_stat(path)?;
         if self.member.changed_local.is_some() && current != io.observed
             || !stable_or_grown(&io.observed, &current)
         {
