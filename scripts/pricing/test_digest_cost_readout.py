@@ -1903,6 +1903,19 @@ class DigestCostReadoutTests(unittest.TestCase):
                     "semon": 5, "unattributed": 23,
                 })
 
+    def test_enrollment_id_fallback_does_not_claim_peer_hostname(self):
+        with TemporaryDirectory() as temp:
+            received_dir = Path(temp)
+            real = received_dir / "real-enrollment"
+            fallback = received_dir / "t3-sg"
+            for directory, namespace in ((real, SG_ORIGIN), (fallback, HP_ORIGIN)):
+                directory.mkdir()
+                write_workspace_origin(directory, namespace, "t3-sg")
+                write_native_index(directory / "sessions-index.sqlite3", [])
+
+            origins = digest.workspace_origins(received_dir, received_dir / "local.sqlite3")
+            self.assertEqual(origins, {SG_ORIGIN: ("t3-sg", real / "sessions-index.sqlite3")})
+
     def test_local_index_prefers_highest_schema_then_parser_version(self):
         with TemporaryDirectory() as temp:
             root = Path(temp)

@@ -548,7 +548,8 @@ def workspace_origins(received_dir, local_index):
             hostname = json.loads(facts_path.read_text(encoding="utf-8"))["hostname"]
         except (OSError, ValueError, KeyError, TypeError):
             continue
-        if isinstance(hostname, str) and hostname:
+        # The receiver uses the enrollment ID when no valid hostname was reported.
+        if isinstance(hostname, str) and hostname and hostname != facts_path.parent.name:
             add_origin(native_index_path(facts_path.parent, None), hostname)
     return {key: matches[0] for key, matches in origins.items() if len(matches) == 1}
 
