@@ -95,7 +95,20 @@ impl ReceivedAnalyticsSource {
             return Ok(());
         };
         let facts = normalize_facts(facts, &self.name, stale_since);
-        if read_facts(path).is_ok_and(|old| old == facts) {
+        // Runtime-only changes are published by the Viewer, which also
+        // journals its runtime dependencies against this shared facts copy.
+        if read_facts(path).is_ok_and(|old| {
+            old.version == facts.version
+                && old.analytics_namespace == facts.analytics_namespace
+                && old.host_id == facts.host_id
+                && old.hostname == facts.hostname
+                && old.home == facts.home
+                && old.offline_since == facts.offline_since
+                && old.repos == facts.repos
+                && old.repo_ids == facts.repo_ids
+                && old.codex_rollouts == facts.codex_rollouts
+                && old.codex_provisional_rollouts == facts.codex_provisional_rollouts
+        }) {
             return Ok(());
         }
         let intent =
@@ -625,11 +638,8 @@ mod tests {
         );
         drop(evidence);
         let revision = || {
-            let path = options.cache.with_extension("sqlite3");
-            if !path.exists() {
-                return 0_i64;
-            }
-            rusqlite::Connection::open(path)
+            let path = crate::events::EventCache::path(&options.cache);
+            rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
                 .unwrap()
                 .query_row(
                     "SELECT COALESCE((SELECT CAST(value AS INTEGER) FROM meta WHERE key='catalog_source_revision'),0)",
@@ -638,6 +648,36 @@ mod tests {
                 )
                 .unwrap()
         };
+        let analytics = receiver.analytics_sources().unwrap().pop().unwrap();
+        let facts_path = options.facts.as_ref().unwrap();
+        assert_eq!(analytics.options.facts.as_ref().unwrap(), facts_path);
+        let incoming_facts = incoming.join("facts.json");
+        let index = crate::events::EventCache::path(&options.cache);
+        let mtime = fs::metadata(&index).unwrap().modified().unwrap();
+        let mut heartbeat = facts.clone();
+        heartbeat.push_observation_id = Some("synthetic-heartbeat".into());
+        heartbeat.push_sequence = Some(2);
+        let namespace = crate::storage::Namespace::new(&metadata.id).unwrap();
+        crate::events::store::BEFORE_STORAGE_INIT.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(|| panic!("heartbeat opened an Index writer")));
+        });
+        analytics.sync_analytics_facts().unwrap();
+        crate::events::store::enqueue_facts(&options, &namespace, &facts, &heartbeat, false)
+            .unwrap();
+        heartbeat.proc_starts.insert(42, 99);
+        crate::write_facts(&incoming_facts, &heartbeat).unwrap();
+        analytics.sync_analytics_facts().unwrap();
+        assert!(crate::events::store::BEFORE_STORAGE_INIT.take().is_some());
+        assert_eq!(fs::metadata(&index).unwrap().modified().unwrap(), mtime);
+        assert_eq!(read_facts(facts_path).unwrap(), facts);
+
+        let previous = revision();
+        facts.hostname = "analytics-host".into();
+        crate::write_facts(&incoming_facts, &facts).unwrap();
+        analytics.sync_analytics_facts().unwrap();
+        assert_eq!(read_facts(facts_path).unwrap(), facts);
+        assert!(revision() > previous, "hostname change lost invalidation");
+
         let before = revision();
         facts.codex_locks.insert("selected".into(), 42);
         facts.proc_starts.insert(42, 100);
@@ -647,7 +687,6 @@ mod tests {
             changed > before,
             "received runtime bypassed durable facts invalidation"
         );
-        let facts_path = options.facts.as_ref().unwrap();
         #[cfg(unix)]
         let inode = {
             use std::os::unix::fs::MetadataExt;
@@ -710,7 +749,6 @@ mod tests {
         // Start both publishers with the same stale observation and a changed
         // copy. Their exclusive facts lock serializes publication.
         facts.hostname = " invalid hostname ".into();
-        let incoming_facts = incoming.join("facts.json");
         crate::write_facts(&incoming_facts, &facts).unwrap();
         let last_seen = SystemTime::now() - STALE_AFTER - Duration::from_secs(10);
         fs::File::open(&incoming_facts)
@@ -722,8 +760,6 @@ mod tests {
         assert!(seen.stale);
         let sources =
             crate::SessionSources::with_machines(vec![(metadata.id.clone(), options.clone())]);
-        let analytics = receiver.analytics_sources().unwrap().pop().unwrap();
-        assert_eq!(analytics.options.facts.as_ref().unwrap(), facts_path);
         let barrier = std::sync::Barrier::new(2);
         std::thread::scope(|scope| {
             scope.spawn(|| {

@@ -74,7 +74,18 @@ pub(crate) fn admit_namespace(
         }
         None => MachineFacts::Local,
     };
-    let mut cache = sqlite::open_index(options, namespace).map_err(io::Error::other)?;
+    let mut cache = None;
+    let reader =
+        match store::AdmissionIndex::open(&events::EventCache::path(&options.cache), namespace) {
+            Ok(reader) => reader,
+            // A Viewer with recovery authority still uses the normal scoped
+            // writer path to qualify and, if necessary, recover its store.
+            Err(_) if options.index_recovery.allowed() => {
+                cache = Some(sqlite::open_index(options, namespace).map_err(io::Error::other)?);
+                None
+            }
+            Err(error) => return Err(error),
+        };
     let mut discovery = crate::inputs::Discovery::current_native();
     let projects = options.claude_home.join("projects");
     let in_window = |path: &std::path::Path| {
@@ -92,6 +103,7 @@ pub(crate) fn admit_namespace(
         events::scan_file
     };
     let mut skipped = BTreeSet::new();
+    let mut seen = BTreeSet::new();
     loop {
         if cancelled() {
             return Err(io::Error::new(
@@ -100,7 +112,6 @@ pub(crate) fn admit_namespace(
             ));
         }
         let page = discovery.next(options, 64, 512)?;
-        let mut seen = BTreeSet::new();
         for input in page.inputs {
             let path = input.full_path(options);
             let claude_top = input.root == crate::InputRoot::Claude
@@ -145,13 +156,36 @@ pub(crate) fn admit_namespace(
                 None
             };
             for path in std::iter::once(path).chain(parent) {
-                if seen.contains(path.to_string_lossy().as_ref()) {
+                let key = path.to_string_lossy().into_owned();
+                if seen.contains(&key) {
                     continue;
                 }
-                match scan_file(&path, input.root.as_str(), &mut cache, &mut false) {
+                let harness = input.root.as_str();
+                if let Some(reader) = &reader {
+                    match reader.source_current(&path, &key, harness) {
+                        Ok(true) => {
+                            seen.insert(key);
+                            continue;
+                        }
+                        Ok(false) => {}
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                        Err(error) => return Err(error),
+                    }
+                }
+                if cache.is_none() {
+                    cache = Some(sqlite::open_index(options, namespace).map_err(io::Error::other)?);
+                }
+                let cache = cache.as_mut().expect("opened admission writer");
+                match scan_file(&path, harness, cache, &mut false) {
                     Ok(_) => {
                         cache.committed_rebuild_ledger(&path)?;
-                        seen.insert(path.to_string_lossy().into_owned());
+                        if options.facts.is_none() {
+                            let admitted = BTreeSet::from([key.clone()]);
+                            cache.clear_chain_admissions(&admitted);
+                            cache.archive_consumed(options, &admitted);
+                        }
+                        cache.release_published_index(&key);
+                        seen.insert(key);
                     }
                     Err(error)
                         if matches!(
@@ -165,12 +199,11 @@ pub(crate) fn admit_namespace(
                 }
             }
         }
-        if options.facts.is_none() {
-            cache.clear_chain_admissions(&seen);
-            cache.archive_consumed(options, &seen);
-        }
-        cache.release_published_indexes();
         if page.complete {
+            if reader.is_none() && cache.is_none() {
+                // An empty cold store still needs a current schema and binding.
+                sqlite::open_index(options, namespace).map_err(io::Error::other)?;
+            }
             return Ok(skipped);
         }
     }

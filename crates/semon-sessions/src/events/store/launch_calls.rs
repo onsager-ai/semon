@@ -63,27 +63,9 @@ pub(super) fn read(
     ledger: &Ledger,
 ) -> rusqlite::Result<Option<Index>> {
     let prefix = prefix(path);
-    let text: Option<Option<String>> = connection
-        .query_row(NATIVE_METADATA_VALUE, [format!("{prefix}header")], |row| {
-            crate::selected_read::row(row, 512)?;
-            row.get(0)
-        })
-        .optional()?;
-    let Some(header) = text
-        .flatten()
-        .and_then(|text| serde_json::from_str::<Header>(&text).ok())
-    else {
+    let Some(header) = read_header(connection, &prefix, ledger)? else {
         return Ok(None);
     };
-    if header.version != 1
-        || header.parser_version != CACHE_VERSION
-        || header.ledger != header_ledger(ledger)
-        || header.complete > crate::handoff::MAX_CALLS
-        || header.count < header.complete
-        || header.count - header.complete > crate::handoff::MAX_CALLS
-    {
-        return Ok(None);
-    }
     let mut statement = connection.prepare("SELECT key, CASE WHEN length(CAST(value AS BLOB))<=?3 THEN value ELSE NULL END FROM meta WHERE key>=?1 AND key<?2 ORDER BY key")?;
     let mut rows = statement.query(params![
         &prefix,
@@ -133,6 +115,44 @@ pub(super) fn read(
         return Ok(None);
     }
     Ok(Some(index))
+}
+
+pub(super) fn header_ready(
+    connection: &Connection,
+    path: &str,
+    ledger: &Ledger,
+) -> rusqlite::Result<bool> {
+    Ok(read_header(connection, &prefix(path), ledger)?.is_some())
+}
+
+fn read_header(
+    connection: &Connection,
+    prefix: &str,
+    ledger: &Ledger,
+) -> rusqlite::Result<Option<Header>> {
+    let text: Option<Option<String>> = connection
+        .prepare_cached(NATIVE_METADATA_VALUE)?
+        .query_row([format!("{prefix}header")], |row| {
+            crate::selected_read::row(row, 512)?;
+            row.get(0)
+        })
+        .optional()?;
+    let Some(header) = text
+        .flatten()
+        .and_then(|text| serde_json::from_str::<Header>(&text).ok())
+    else {
+        return Ok(None);
+    };
+    if header.version != 1
+        || header.parser_version != CACHE_VERSION
+        || header.ledger != header_ledger(ledger)
+        || header.complete > crate::handoff::MAX_CALLS
+        || header.count < header.complete
+        || header.count - header.complete > crate::handoff::MAX_CALLS
+    {
+        return Ok(None);
+    }
+    Ok(Some(header))
 }
 
 pub(super) fn write(
