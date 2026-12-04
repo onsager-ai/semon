@@ -68,7 +68,7 @@ impl Receiver {
     fn start_local(home: &fixture::Fixture, cache: &Path) -> (Self, String) {
         let child = home
             .command(SEMON)
-            .args(["--serve", "--listen", "127.0.0.1:0", "--cache"])
+            .args(["sessions", "--serve", "--listen", "127.0.0.1:0", "--cache"])
             .arg(cache)
             .env("SEMON_PRICING_REFRESH", "off")
             .stdout(Stdio::piped())
