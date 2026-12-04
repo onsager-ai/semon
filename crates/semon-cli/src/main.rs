@@ -12,6 +12,8 @@ mod analytics_api;
 #[cfg(feature = "asi-query")]
 mod analytics_owner_interactions;
 #[cfg(feature = "asi-query")]
+mod analytics_pilot_attempts;
+#[cfg(feature = "asi-query")]
 mod lane_health;
 mod materialize;
 mod push_service;
@@ -223,6 +225,7 @@ struct AnalyticsReportArgs {
 struct AnalyticsSettings {
     cache: Option<PathBuf>,
     lane_map: Option<PathBuf>,
+    pilot_events: Option<PathBuf>,
 }
 
 /// Read-only coverage over the currently published local analytics snapshot.
@@ -280,6 +283,7 @@ struct SessionsArgs {
     watch: bool,
     serve: bool,
     listen: String,
+    pilot_events: Option<PathBuf>,
 }
 
 fn parse_args() -> Result<Command, String> {
@@ -287,6 +291,10 @@ fn parse_args() -> Result<Command, String> {
     match arguments.next().as_deref() {
         Some("--version") if arguments.next().is_none() => Ok(Command::Version),
         Some("sessions") => parse_sessions_args(arguments).map(Command::Sessions),
+        Some("--serve") => {
+            parse_sessions_args(std::iter::once("--serve".to_owned()).chain(arguments))
+                .map(Command::Sessions)
+        }
         Some("push") => parse_push_args(arguments).map(Command::Push),
         Some("token") => Ok(Command::Token(arguments.collect())),
         Some("pair") => Ok(Command::Pair(arguments.collect())),
@@ -805,6 +813,7 @@ fn parse_sessions_args(
     let mut serve = false;
     let mut listen = "127.0.0.1:0".to_owned();
     let mut listen_given = false;
+    let mut pilot_events = None;
     let mut machines = Vec::new();
     let mut received = None;
     let mut local = true;
@@ -843,6 +852,7 @@ fn parse_sessions_args(
             "--json" => json = true,
             "--watch" => watch = true,
             "--serve" => serve = true,
+            "--pilot-events" => pilot_events = Some(value()?.into()),
             "--listen" => {
                 listen = value()?;
                 listen_given = true;
@@ -856,6 +866,9 @@ fn parse_sessions_args(
     }
     if !serve && listen_given {
         return Err("--listen requires --serve".into());
+    }
+    if !serve && pilot_events.is_some() {
+        return Err("--pilot-events requires --serve".into());
     }
     if !machines.is_empty() && !(json || serve) {
         return Err("--machine works with --json or --serve".into());
@@ -883,6 +896,7 @@ fn parse_sessions_args(
         watch,
         serve,
         listen,
+        pilot_events,
     })
 }
 
@@ -1348,6 +1362,7 @@ fn parse_receive_args(arguments: impl Iterator<Item = String>) -> Result<Receive
             "--include-local" => include_local = true,
             "--cache" => analytics.cache = Some(value()?.into()),
             "--lane-map" => analytics.lane_map = Some(value()?.into()),
+            "--pilot-events" => analytics.pilot_events = Some(value()?.into()),
             "-h" | "--help" => return Err(usage()),
             _ => return Err(format!("unknown receive argument: {argument}")),
         }
@@ -1409,7 +1424,7 @@ fn run_receive(args: ReceiveArgs) -> Result<(), String> {
             analytics,
         } => {
             #[cfg(not(feature = "asi-query"))]
-            let _ = &analytics.lane_map;
+            let _ = (&analytics.lane_map, &analytics.pilot_events);
             let server = semon_push::serve::Server::bind(&options)?;
             semon_push::read_token::configure(&options.dir, public_url.as_deref())
                 .map_err(|e| e.to_string())?;
@@ -2256,7 +2271,10 @@ fn machine_options(
         .collect()
 }
 
-fn serve_sessions(options: semon_sessions::ServeOptions) -> io::Result<()> {
+fn serve_sessions(
+    options: semon_sessions::ServeOptions,
+    pilot_events: Option<PathBuf>,
+) -> io::Result<()> {
     #[cfg(feature = "asi-query")]
     {
         let remote = options.received.is_some() || !options.machines.is_empty();
@@ -2274,9 +2292,10 @@ fn serve_sessions(options: semon_sessions::ServeOptions) -> io::Result<()> {
             remote,
             received_cards: None,
         };
-        let reports = analytics_api::Reports::new(
+        let analytics = analytics_api::Reports::new(
             AnalyticsSettings {
                 cache: Some(options.sessions.cache.clone()),
+                pilot_events,
                 ..Default::default()
             },
             None,
@@ -2285,11 +2304,14 @@ fn serve_sessions(options: semon_sessions::ServeOptions) -> io::Result<()> {
         semon_sessions::serve_with_asi(
             options,
             std::sync::Arc::new(asi),
-            std::sync::Arc::new(reports),
+            std::sync::Arc::new(analytics),
         )
     }
     #[cfg(not(feature = "asi-query"))]
-    semon_sessions::serve(options)
+    {
+        let _ = pilot_events;
+        semon_sessions::serve(options)
+    }
 }
 
 fn run_sessions(args: SessionsArgs) -> Result<(), String> {
@@ -2298,21 +2320,27 @@ fn run_sessions(args: SessionsArgs) -> Result<(), String> {
             return print_received(&args, &dir);
         }
         let (machines, received) = received_machines(&args, &dir);
-        return serve_sessions(semon_sessions::ServeOptions {
-            machines,
-            received: Some(received),
-            sessions: args.options,
-            listen: args.listen,
-        })
+        return serve_sessions(
+            semon_sessions::ServeOptions {
+                machines,
+                received: Some(received),
+                sessions: args.options,
+                listen: args.listen,
+            },
+            args.pilot_events,
+        )
         .map_err(|error| error.to_string());
     }
     if args.serve {
-        return serve_sessions(semon_sessions::ServeOptions {
-            machines: machine_options(&args.options, &args.machines),
-            received: None,
-            sessions: args.options,
-            listen: args.listen,
-        })
+        return serve_sessions(
+            semon_sessions::ServeOptions {
+                machines: machine_options(&args.options, &args.machines),
+                received: None,
+                sessions: args.options,
+                listen: args.listen,
+            },
+            args.pilot_events,
+        )
         .map_err(|error| error.to_string());
     }
     if !args.machines.is_empty() {
@@ -3043,7 +3071,7 @@ fn usage() -> String {
         .chain(["proc"])
         .collect::<Vec<_>>()
         .join(",");
-    format!("Usage: semon receive --dir DIR [--listen ADDR] [--public-url https://HOST] [--max-bytes SIZE] [--include-local] [--cache PATH] [--lane-map PATH]\n\
+    format!("Usage: semon receive --dir DIR [--listen ADDR] [--public-url https://HOST] [--max-bytes SIZE] [--include-local] [--cache PATH] [--lane-map PATH] [--pilot-events PATH]\n\
          Usage: semon pair --dir DIR\n\
          Usage: semon pair URL CODE\n\
          Usage: semon unpair [MACHINE_ID --dir DIR]\n\
@@ -3051,7 +3079,7 @@ fn usage() -> String {
          Pair with one receiver and start background sync as a user service.\n\
          HTTPS proxies may forward to a plain HTTP receiver. Tokens work until revoked.\n\
          \n\
-         Usage: semon sessions {home_options} [--claude-json PATH] [--proc-root PATH] [--cache PATH] [--all | --since DURATION] [--session ID] [--facts FILE] [--annotations PATH] [--json] [--watch] [--serve [--listen 127.0.0.1:PORT]] [--machines DIR [--no-local]]\n\
+         Usage: semon sessions {home_options} [--claude-json PATH] [--proc-root PATH] [--cache PATH] [--all | --since DURATION] [--session ID] [--facts FILE] [--annotations PATH] [--json] [--watch] [--serve [--listen 127.0.0.1:PORT] [--pilot-events PATH]] [--machines DIR [--no-local]]\n\
          Shows a read-only tree of native sessions from {sources}.\n\
          --facts takes the machine's side (hostname, live processes, repositories) from FILE instead of this machine.\n\
          --machine DIR (repeated, with --json or --serve): one view over several machines' homes, DIR/{{{machine_dirs}}}.\n\
@@ -3153,6 +3181,7 @@ mod tests {
                 watch,
                 serve,
                 listen: String::new(),
+                pilot_events: None,
             })
         };
         let materialize = |watch| {

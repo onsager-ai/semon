@@ -114,6 +114,31 @@ with `projects` and `repos` objects. Project entries use
 evidence. Repository entries can use the full repo key or the repository slug,
 in that order. An unmatched entry is reported as `unattributed`.
 
+### Pilot attempt report
+
+`GET /api/analytics/pilot-attempts` reports AWB worker pilot attempts in builds
+with `asi-query`. It reads the file selected by `--pilot-events PATH` on
+`semon receive` or `semon sessions --serve` (also `semon --serve`), followed by
+`SEMON_PILOT_EVENTS` and
+`${XDG_STATE_HOME:-$HOME/.local/state}/agent-workbench/pilot-events.jsonl`.
+The receiver requires a Bearer read token. The local viewer uses its same-origin
+session cookie. Responses carry `Cache-Control: no-store`.
+
+The default window is 30 UTC calendar days including today. Set `days` to an
+integer from 1 to 90 and optionally filter attempts by `host`, `jobKind`,
+`tier`, `lane`, or `bucket` (`confirmed`, `provisional`, or `in_flight`).
+Diagnostics with timestamps use the same window, and the host filter applies
+to diagnostics too. Malformed lines without timestamps can still be reported.
+The report groups attempts by job kind and tier and takes medians over
+available timings and estimates.
+
+A missing file returns an empty report with `available: false`. The server
+rejects non-regular files and files larger than 32 MiB. When the ASI snapshot
+is unavailable, the report still includes folded pilot attempts and standalone
+wall-clock timings. T3 timing uses up to 10,000 metadata rows and matches the
+event host and child run ID first, then event host and child thread ID. The
+pilot event source is the `awb-pilot/v1` JSONL file.
+
 ## Seeing your agent sessions
 
 Run `semon sessions` to see a local read-only tree of Claude Code sessions and subagents alongside Codex runs and subagents. Live Claude sessions are checked against process start times, and Codex runs are checked against `/proc/locks`; the command never acquires their locks or writes to either agent home. A Codex run joins a Claude session only when its first user message carries a `Semon-Parent` marker. `Semon-Handoff` links it to the launching Bash or Skill call when that call can be found.

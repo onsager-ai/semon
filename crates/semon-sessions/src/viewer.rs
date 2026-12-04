@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeMap,
     fs,
     io::{self, Read},
     net::{IpAddr, Ipv4Addr, SocketAddr},
@@ -397,11 +398,12 @@ pub trait ViewerAsi: Send + Sync {
     fn call(&self, tool: &str, arguments: &Value) -> Result<Value, Value>;
 }
 
-/// Curated analytics reports supplied by the receiver host.
+/// Curated analytics reports supplied by the HTTP host.
 pub trait ViewerAnalytics: Send + Sync {
     fn spend(&self) -> Result<Value, Value>;
     fn completeness(&self) -> Result<Value, Value>;
     fn owner_interactions(&self, days: u32, host: Option<&str>) -> Result<Value, Value>;
+    fn pilot_attempts(&self, params: &BTreeMap<String, String>) -> Result<Value, Value>;
 }
 
 /// Headers the viewer sends on every response, whatever its status. A server
@@ -690,6 +692,28 @@ pub(crate) fn decoded(value: &str) -> Option<String> {
         }
     }
     String::from_utf8(result).ok()
+}
+
+fn analytics_params(query: &str) -> Result<BTreeMap<String, String>, Value> {
+    let invalid = || {
+        asi_error(
+            "invalid_argument",
+            "Invalid or duplicate URL parameter",
+            "request",
+        )
+    };
+    let mut params = BTreeMap::new();
+    if !query.is_empty() {
+        for part in query.split('&') {
+            let (name, value) = part.split_once('=').ok_or_else(invalid)?;
+            let name = decoded(name).ok_or_else(invalid)?;
+            let value = decoded(value).ok_or_else(invalid)?;
+            if params.insert(name, value).is_some() {
+                return Err(invalid());
+            }
+        }
+    }
+    Ok(params)
 }
 
 fn credential_parameter(part: &str) -> bool {
@@ -987,6 +1011,14 @@ impl Viewer {
                 .ok_or_else(unavailable)?
                 .owner_interactions(days, host.as_deref());
         }
+        if path == "/api/analytics/pilot-attempts" {
+            let params = analytics_params(query)?;
+            return self
+                .analytics
+                .as_ref()
+                .ok_or_else(unavailable)?
+                .pilot_attempts(&params);
+        }
         if !query.is_empty() {
             return Err(asi_error(
                 "invalid_argument",
@@ -1060,11 +1092,27 @@ impl Viewer {
             }
             if matches!(
                 path,
-                "/api/analytics/spend" | "/api/analytics/completeness" | OWNER_INTERACTIONS_PATH
+                "/api/analytics/spend"
+                    | "/api/analytics/completeness"
+                    | "/api/analytics/pilot-attempts"
+                    | OWNER_INTERACTIONS_PATH
             ) {
                 self.handle_analytics(request, path, query);
                 return;
             }
+        } else if path == "/api/analytics/pilot-attempts" {
+            if !get_cookie_authorized(&request, &self.token, self.port)
+                || query.split('&').any(credential_parameter)
+            {
+                respond(
+                    request,
+                    json_reply(403, asi_error("not_allowed", "Forbidden", "authorization")),
+                    None,
+                );
+            } else {
+                self.handle_analytics(request, path, query);
+            }
+            return;
         }
         if path == OWNER_INTERACTIONS_PATH {
             if query.split('&').any(credential_parameter)

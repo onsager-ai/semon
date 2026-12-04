@@ -27,6 +27,7 @@ pub(crate) struct Reports {
     store_root: PathBuf,
     machines: Option<PathBuf>,
     lane_map: Option<PathBuf>,
+    pilot_events: Option<PathBuf>,
 }
 
 impl Reports {
@@ -46,6 +47,7 @@ impl Reports {
             store_root,
             machines,
             lane_map: settings.lane_map.or_else(|| env_path("SEMON_LANE_MAP")),
+            pilot_events: crate::analytics_pilot_attempts::source_path(settings.pilot_events),
         })
     }
 
@@ -127,6 +129,19 @@ impl ViewerAnalytics for Reports {
             host,
         )
     }
+
+    fn pilot_attempts(&self, params: &BTreeMap<String, String>) -> Result<Value, Value> {
+        crate::analytics_pilot_attempts::report(self.pilot_events.as_deref(), params, |start_ms| {
+            let manifest = admit_report_store(&self.index_path, &self.store_root).ok()??;
+            let result = query::run(
+                &self.executable,
+                &self.store_root,
+                &crate::analytics_pilot_attempts::run_request(start_ms),
+            )
+            .ok()?;
+            (result.snapshot == manifest.generation.to_string()).then_some(result)
+        })
+    }
 }
 
 pub(crate) fn unavailable(detail: &str) -> Value {
@@ -159,7 +174,7 @@ fn report_request(
     }
 }
 
-fn env_path(name: &str) -> Option<PathBuf> {
+pub(crate) fn env_path(name: &str) -> Option<PathBuf> {
     env::var_os(name)
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
@@ -174,10 +189,14 @@ fn quota_cache_path() -> Option<PathBuf> {
 }
 
 fn read_json(path: &Path, limit: u64) -> io::Result<Value> {
+    serde_json::from_slice(&read_regular_file(path, limit)?).map_err(io::Error::other)
+}
+
+pub(crate) fn read_regular_file(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
     if !fs::symlink_metadata(path)?.is_file() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "expected a regular JSON file",
+            "expected a regular file",
         ));
     }
     let mut options = OpenOptions::new();
@@ -192,7 +211,7 @@ fn read_json(path: &Path, limit: u64) -> io::Result<Value> {
     if !metadata.is_file() || metadata.len() > limit {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "JSON file exceeds input bounds",
+            "file exceeds input bounds",
         ));
     }
     let mut content = Vec::new();
@@ -200,10 +219,10 @@ fn read_json(path: &Path, limit: u64) -> io::Result<Value> {
     if content.len() as u64 > limit {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "JSON file exceeds input bounds",
+            "file exceeds input bounds",
         ));
     }
-    serde_json::from_slice(&content).map_err(io::Error::other)
+    Ok(content)
 }
 
 fn received_hostname(root: &Path, id: &str) -> Option<String> {
