@@ -216,6 +216,7 @@ fn task_and_communication_reports_join_three_body_free_hosts() {
     );
     let chief_id = "machine-aaaaaaaaaaaaaaaa";
     let reply_id = "machine-bbbbbbbbbbbbbbbb";
+    semon_push::tokens::prepare_private_dir(&dir, true).unwrap();
     home.write(
         "receiver/enrollment/registry.json",
         json!({
