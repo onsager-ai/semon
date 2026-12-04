@@ -1029,6 +1029,9 @@ impl Scheduler {
                     }
                     Operation::Retire => {
                         if chain.kind == ChainKind::Publication {
+                            if let Some(deadline) = &self.retirement_deadline {
+                                deadline.advance(now);
+                            }
                             chain.operation = Operation::Compact;
                         } else {
                             self.finish_maintenance(now);
@@ -2630,6 +2633,29 @@ mod tests {
         );
         drop(store);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn compaction_recovery_retirement_advances_deadline_after_success_or_unlink_error() {
+        let mut scheduler = Scheduler::new(0, RetirementSchedule::Periodic);
+        let now = semon_asi::RETIREMENT_DELAY_MS;
+        scheduler.transition(
+            ChainEvent::Capture {
+                generation: 1,
+                kind: ChainKind::Publication,
+                operation: Operation::Retire,
+            },
+            now,
+        );
+
+        // Both a successful retirement and the tolerated unlink error in a
+        // publication chain resume compaction through this transition.
+        scheduler.transition(ChainEvent::Succeeded(Operation::Retire), now);
+        assert_eq!(
+            scheduler.operation_due(now, true, true, 1),
+            Some(Operation::Compact)
+        );
+        assert_eq!(scheduler.deadline(true, true), Some(now + 600_000));
     }
 
     #[test]
