@@ -445,9 +445,13 @@ or `--codex-home DIR`). If it finds `.jsonl.zst` files under `sessions/` or
 `archived_sessions/`, which the local index skips, text output warns and JSON
 includes `compressed_codex_rollouts` with the count and newest available
 modification time in UTC. The scan checks up to 16,384 entries in each root
-and uses the native input depth limit of 12 path components. JSON includes
-`compressed_codex_rollout_scan_limit_reached` when the entry limit is reached,
-so monitoring can distinguish a partial scan from a complete one.
+and uses the native input depth limit of 12 path components. JSON sets
+`compressed_codex_rollout_scan_limit_reached` to `true` when the entry limit is reached.
+If the Codex home or a rollout root is a symlink or another non-directory, or a
+filesystem error prevents inspection, coverage still prints the published
+snapshot and any local matches it found. Text output warns that the scan is
+incomplete, and JSON sets `compressed_codex_rollout_scan_incomplete` to `true`.
+A missing Codex home or rollout root is treated as empty.
 
 ```sh
 semon analytics coverage

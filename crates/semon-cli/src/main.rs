@@ -1616,9 +1616,7 @@ fn run_coverage(args: CoverageArgs) -> Result<(), String> {
     let report = semon_asi::coverage::read(&store_root)
         .map_err(|error| format!("analytics coverage: {error}"))?
         .ok_or_else(|| format!("no analytics store at {}", store_root.display()))?;
-    let scan = semon_sessions::scan_compressed_codex_rollouts(&args.options).map_err(|error| {
-        format!("analytics coverage could not scan local Codex rollouts: {error}")
-    })?;
+    let scan = semon_sessions::scan_compressed_codex_rollouts(&args.options);
     let latest = scan.latest_mtime.map(|mtime| mtime.to_rfc3339());
     if args.json {
         let mut json = serde_json::to_value(&report).map_err(|error| error.to_string())?;
@@ -1630,6 +1628,9 @@ fn run_coverage(args: CoverageArgs) -> Result<(), String> {
         }
         if scan.limit_reached {
             json["compressed_codex_rollout_scan_limit_reached"] = true.into();
+        }
+        if scan.incomplete {
+            json["compressed_codex_rollout_scan_incomplete"] = true.into();
         }
         println!("{json}");
     } else {
@@ -1646,6 +1647,11 @@ fn run_coverage(args: CoverageArgs) -> Result<(), String> {
         if scan.limit_reached {
             println!(
                 "Local Codex rollout scan reached its entry limit. Additional files may exist."
+            );
+        }
+        if scan.incomplete {
+            println!(
+                "Warning: local Codex rollout scan incomplete. Some directories or file metadata could not be inspected."
             );
         }
     }
