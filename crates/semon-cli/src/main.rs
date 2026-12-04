@@ -10,6 +10,8 @@ use std::{
 #[cfg(feature = "asi-query")]
 mod analytics_api;
 #[cfg(feature = "asi-query")]
+mod analytics_owner_interactions;
+#[cfg(feature = "asi-query")]
 mod analytics_pilot_attempts;
 #[cfg(feature = "asi-query")]
 mod lane_health;

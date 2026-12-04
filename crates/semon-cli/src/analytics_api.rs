@@ -120,6 +120,16 @@ impl ViewerAnalytics for Reports {
         self.report(AnalyticsReport::Completeness)
     }
 
+    fn owner_interactions(&self, days: u32, host: Option<&str>) -> Result<Value, Value> {
+        crate::analytics_owner_interactions::report(
+            &self.executable,
+            &self.index_path,
+            &self.store_root,
+            days,
+            host,
+        )
+    }
+
     fn pilot_attempts(&self, params: &BTreeMap<String, String>) -> Result<Value, Value> {
         crate::analytics_pilot_attempts::report(self.pilot_events.as_deref(), params, |start_ms| {
             let manifest = admit_report_store(&self.index_path, &self.store_root).ok()??;
@@ -134,7 +144,7 @@ impl ViewerAnalytics for Reports {
     }
 }
 
-fn unavailable(detail: &str) -> Value {
+pub(crate) fn unavailable(detail: &str) -> Value {
     crate::asi_error(
         "capability_unavailable",
         "Analytics report unavailable",
