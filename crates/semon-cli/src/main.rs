@@ -769,7 +769,7 @@ fn parse_materialize_args(
     };
     Ok(MaterializeArgs {
         home,
-        watch: watch.then(Box::default),
+        watch: watch.then(|| Box::new(watch_options)),
         input_budget,
         max_batches,
         max_wall_time,
@@ -3449,6 +3449,40 @@ mod tests {
         assert!(!should_start_pricing_refresh(&sessions(false, false)));
         assert!(!should_start_pricing_refresh(&materialize(false)));
         assert!(!should_start_pricing_refresh(&Command::Version));
+    }
+
+    #[test]
+    fn materialize_preserves_parsed_watch_options() {
+        let args = parse_materialize_args(
+            [
+                "--watch",
+                "--debounce-secs",
+                "0",
+                "--poll-secs",
+                "2",
+                "--t3-interval-secs",
+                "3",
+                "--antigravity-interval-secs",
+                "4",
+                "--thermal-sensor",
+                "auto",
+                "--thermal-pause-c",
+                "80",
+                "--thermal-resume-c",
+                "70",
+            ]
+            .into_iter()
+            .map(str::to_owned),
+        )
+        .unwrap();
+        let watch = args.watch.unwrap();
+        assert_eq!(watch.debounce, Duration::ZERO);
+        assert_eq!(watch.poll, Duration::from_secs(2));
+        assert_eq!(watch.t3_interval, Duration::from_secs(3));
+        assert_eq!(watch.antigravity_interval, Duration::from_secs(4));
+        assert_eq!(watch.thermal_sensor, Some(PathBuf::from("auto")));
+        assert_eq!(watch.thermal_pause_c, 80);
+        assert_eq!(watch.thermal_resume_c, 70);
     }
 
     #[test]

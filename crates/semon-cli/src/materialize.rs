@@ -182,23 +182,14 @@ struct Debounce {
 
 impl Debounce {
     fn observe(&mut self, stamp: (u64, u64), now: Duration, delay: Duration) {
-        if self.last.replace(stamp) != Some(stamp) {
+        let previous = self.last.replace(stamp);
+        if stamp.1 > 0 && previous != Some(stamp) {
             self.due.get_or_insert(now.saturating_add(delay));
         }
     }
 
     fn is_due(&self, now: Duration) -> bool {
         self.due.is_some_and(|due| now >= due)
-    }
-
-    fn observe_wake(&mut self, stamp: (u64, u64), now: Duration, delay: Duration) {
-        let previous = self.last.replace(stamp);
-        if (previous.is_some_and(|previous| previous != stamp)
-            || (previous.is_none() && stamp.1 > 0))
-            && self.due.is_none()
-        {
-            self.due = Some(now.saturating_add(delay));
-        }
     }
 }
 
@@ -255,8 +246,8 @@ impl Materialization<'_> {
         let observe_wake = |sessions: &mut Debounce, t3: &mut Debounce| {
             if let Some(signal) = wake_path.as_deref().and_then(read_wake) {
                 let now = started.elapsed();
-                sessions.observe_wake((signal.epoch, signal.sessions), now, options.debounce);
-                t3.observe_wake((signal.epoch, signal.t3), now, options.debounce);
+                sessions.observe((signal.epoch, signal.sessions), now, options.debounce);
+                t3.observe((signal.epoch, signal.t3), now, options.debounce);
             }
         };
         let (mut next_sessions, mut next_t3, mut next_antigravity) =
@@ -1090,6 +1081,8 @@ mod tests {
             due: None,
         };
         let delay = Duration::from_secs(60);
+        debounce.observe((1, 0), Duration::ZERO, delay);
+        assert_eq!(debounce.due, None);
         debounce.observe((1, 1), Duration::from_secs(1), delay);
         debounce.observe((1, 2), Duration::from_secs(59), delay);
         assert!(!debounce.is_due(Duration::from_secs(60)));
@@ -1098,7 +1091,11 @@ mod tests {
         debounce.due = None;
         debounce.observe((1, 2), Duration::from_secs(62), delay);
         assert_eq!(debounce.due, None);
-        debounce.observe((2, 2), Duration::from_secs(63), delay);
-        assert_eq!(debounce.due, Some(Duration::from_secs(123)));
+        debounce.observe((2, 0), Duration::from_secs(63), delay);
+        assert_eq!(debounce.due, None);
+        debounce.observe((2, 1), Duration::from_secs(64), delay);
+        debounce.observe((2, 2), Duration::from_secs(123), delay);
+        assert!(!debounce.is_due(Duration::from_secs(123)));
+        assert!(debounce.is_due(Duration::from_secs(124)));
     }
 }
