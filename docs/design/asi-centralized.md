@@ -14,6 +14,12 @@ locally. It is the durable custodian of the selected redacted session text.
 Origin availability is required for new uploads, not for reading retained copies.
 This is the default for one owner using their own machines. [C1]
 
+The Viewer, native CLI/MCP readers and analytics materializer share one SQLite
+Event Index and normalized facts per canonical machine ID under
+`<state-dir>/analytics-store/received-indexes/<machine-id>/`. The machine ID
+binds the database and its warehouse source rows. The analytics producer identity
+lives alongside the index. Mirrored native files remain under `DIR/machines/`.
+
 The Hub boundary is unchanged: body-free analytics and categorical labels only;
 paths are tokenized at export. Neither text nor body/FTS rows enter analytics or
 the Hub. Keep recorded costs without silent repricing (federation D4). Keep one
@@ -133,7 +139,7 @@ These are implementation slices; PR1a implements the owner decisions below.
 | 1a | Origin-generated persistent canonical machine ID, transcript-bound pairing, receiver storage and replacement keyed by ID, owner-name display/grouping and atomic audit, shared discovery. | C6, M, I |
 | 1b | Unified `harness:native@machine-id` addressing for all sessions and no silent same-ID drop. | C6, M, I |
 | 1c | Proven-duplicate accounting and a receiver-wide refusal cap beside the per-machine cap. Preserve both source rows and mirror source/archive integrity. | C6, M, I |
-| 2 | Received-machine indexing/materialization. Reuse [`ReceivedMachines`](../../crates/semon-sessions/src/received.rs) discovery and `SqliteAnalyticsInput` via [`analytics_writer.rs`](../../crates/semon-sessions/src/analytics_writer.rs). [`parse_materialize_args`](../../crates/semon-cli/src/main.rs) currently refuses `--machine`; this is a real integration gap. | C1, I |
+| 2 | Shipped through `analytics materialize --machines DIR`. Reuse [`ReceivedMachines`](../../crates/semon-sessions/src/received.rs) discovery, normalized facts and the same per-machine Event Index as native readers. [`WarehouseAnalyticsInput`](../../crates/semon-sessions/src/origin_projection/warehouse.rs) projects the index under its machine binding. | C1, I |
 | 3 | Receiver SQL/search/evidence and local authorization/audit. [`body_query.rs`](../../crates/semon-sessions/src/body_query.rs) currently refuses `Access::Receiver` in `admit`; its search/view worker already accepts multiple indexes. Viewer machine aggregation exists in [`union.rs`](../../crates/semon-sessions/src/union.rs) and [`overview.rs`](../../crates/semon-sessions/src/overview.rs); it is not proof of receiver ASI SQL delivery. Readers are the loopback owner only (C6). | C1, I |
 | 4 | Four-action lifecycle and consent wording: combined trust/custody/source interaction, automatic push, integrated receiver/index/materializer/Viewer lifecycle. Pair/unpair/token replace enrollment and renewal; receive uses plain HTTP behind an HTTPS proxy (owner decision, 2026-11-16). | C4, C5, M |
 | 5 | Owner decision, 2026-11-16: pull retirement forward now; remote body access has no working consumer. Remove federation runtime: #594 body channel, #593 publication objects/heads/egress handles, #595 receiver body cache/dual audit, and `analytics_publish`/`body_channel` credential kinds. Candidates include `origin_read`, `body_*`, `handle_resolver`, `egress`, `objects` and publication paths. Remove certificate enrollment, mTLS, renewal and direct receiver TLS together. Preserve pair/unpair/token, push/watch, receive, Viewer/read tokens, user service, received machine identity, archive custody/sealing, ASI projection/store/query, origin-local search/focused view and local read audit. No dormant federation mode or compatibility layer. | C2, M, I |

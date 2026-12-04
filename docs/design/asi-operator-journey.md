@@ -486,7 +486,7 @@ table/column reference without requiring the user to read storage internals.
 | Step | Files touched | What the person must know |
 | --- | --- | --- |
 | Install query-enabled binary | Chosen executable destination | Ordinary artifact omits the feature; this must be fixed in packaging |
-| Materialize | `$XDG_STATE_HOME/semon/` or `~/.local/state/semon/`: `sessions-index.sqlite3` and SQLite sidecars, `archive/`, `analytics-namespace`, `analytics-store/` and lock | Local only; initial full history can take time; unsupported existing state is preserved and refused |
+| Materialize | `$XDG_STATE_HOME/semon/` or `~/.local/state/semon/`: `sessions-index.sqlite3` and SQLite sidecars, `archive/`, `analytics-namespace`, `analytics-store/` and lock. With `--machines DIR`, the materializer and Viewer share `analytics-store/received-indexes/<machine-id>/` beside `--cache`. | Initial full history can take time. Unsupported existing state is preserved and refused. |
 | SQL/search/view | Existing analytics/index snapshots and bounded worker scratch state; no author-state edits | SQL reads body-free facts; search/view read local private text; copy an exact returned UID |
 | Start Viewer and open its printed local launch URL | Local Catalog/index state, per-run authenticated browser session | Loopback authenticated read-only browser; local launch bootstrap is distinct from ASI API URLs, which never accept credentials |
 

@@ -269,10 +269,15 @@ fn inventory_publishes_a_moved_codex_session_once_and_resumes_its_descending_cur
     ));
     assert!(!paged.live_map().contains_key(MOVED_CODEX_UID));
     drop(input);
-    let mut resumed =
-        WarehouseAnalyticsInput::open_resume(&fixture.options, NAMESPACE, None, Some(checkpoint))
-            .unwrap()
-            .unwrap();
+    let mut resumed = WarehouseAnalyticsInput::open_resume_for(
+        &fixture.options,
+        NAMESPACE,
+        "local",
+        None,
+        Some(checkpoint),
+    )
+    .unwrap()
+    .unwrap();
     assert_eq!(
         resumed.inventory(Some(ceiling), ceiling, 2).unwrap()[0].source,
         archive_source
@@ -412,10 +417,15 @@ fn inventory_resumes_from_a_7a50e7e2_checkpoint() {
     );
     drop(input);
 
-    let mut resumed =
-        WarehouseAnalyticsInput::open_resume(&fixture.options, NAMESPACE, None, Some(&checkpoint))
-            .unwrap()
-            .unwrap();
+    let mut resumed = WarehouseAnalyticsInput::open_resume_for(
+        &fixture.options,
+        NAMESPACE,
+        "local",
+        None,
+        Some(&checkpoint),
+    )
+    .unwrap()
+    .unwrap();
     let batch = resumed.read_admitted(Some(&checkpoint), BUDGET).unwrap();
     assert!(batch.complete);
     assert!(matches!(
@@ -541,9 +551,10 @@ fn incremental_delta_resumes_across_snapshots_and_preserves_unaffected_sessions(
     append(&first, "first", 3);
     fixture.admit();
     let resume = |store: &Store| {
-        WarehouseAnalyticsInput::open_resume(
+        WarehouseAnalyticsInput::open_resume_for(
             &fixture.options,
             NAMESPACE,
+            "local",
             None,
             Some(&store.manifest().checkpoints[NAMESPACE]),
         )
@@ -787,8 +798,14 @@ fn missing_and_uninitialized_indexes_cannot_resume_a_saved_inventory() {
     let mut options = fixture.options.clone();
     options.cache = fixture.root.join("state/blank.json");
     let resume = || {
-        WarehouseAnalyticsInput::open_resume(&options, NAMESPACE, None, Some(&partial.checkpoint))
-            .unwrap()
+        WarehouseAnalyticsInput::open_resume_for(
+            &options,
+            NAMESPACE,
+            "local",
+            None,
+            Some(&partial.checkpoint),
+        )
+        .unwrap()
     };
     assert!(resume().is_none());
     drop(Connection::open(crate::analytics_index_path(&options.cache)).unwrap());

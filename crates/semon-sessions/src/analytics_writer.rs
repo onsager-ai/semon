@@ -84,6 +84,8 @@ pub enum RetirementSchedule {
 pub struct AnalyticsWriterConfig {
     /// Origin namespace. This is deliberately caller-supplied.
     pub namespace: String,
+    /// Native Event Index binding, independent of the analytics origin namespace.
+    pub storage_namespace: String,
     pub machine_display_name: Option<String>,
     pub origin_identity: Option<semon_asi::store::OriginIdentity>,
     /// Read-only native Event Index path.
@@ -112,6 +114,7 @@ impl AnalyticsWriterConfig {
     ) -> Self {
         Self {
             namespace: namespace.into(),
+            storage_namespace: "local".into(),
             machine_display_name: None,
             origin_identity: None,
             index_path: index_path.into(),
@@ -629,9 +632,10 @@ impl Owner {
         };
         let bounded = config.max_batches.is_some() || config.max_wall_time.is_some();
         let resume_input = if bounded {
-            WarehouseAnalyticsInput::open_resume(
+            WarehouseAnalyticsInput::open_resume_for(
                 &options,
                 &config.namespace,
+                &config.storage_namespace,
                 historical_prices.clone(),
                 store
                     .manifest()
@@ -653,7 +657,12 @@ impl Owner {
             Some(store),
             resume_input,
             move |config| {
-                WarehouseAnalyticsInput::open(&options, &config.namespace).map(|input| {
+                WarehouseAnalyticsInput::open_for(
+                    &options,
+                    &config.namespace,
+                    &config.storage_namespace,
+                )
+                .map(|input| {
                     input
                         .with_machine_display_name(config.machine_display_name.clone())
                         .with_historical_prices(historical_prices.clone())

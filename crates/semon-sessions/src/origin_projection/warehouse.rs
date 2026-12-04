@@ -32,11 +32,20 @@ use super::{
 /// and directory entries per page, and source changes use the normal ledger CAS.
 /// A source lost during discovery remains for the next native reconciliation.
 pub fn admit_warehouse(options: &Options, cancelled: impl Fn() -> bool) -> io::Result<()> {
+    admit_warehouse_for(options, "local", cancelled)
+}
+
+/// Admit the configured native logs into the index bound to this source key.
+pub fn admit_warehouse_for(
+    options: &Options,
+    source_key: &str,
+    cancelled: impl Fn() -> bool,
+) -> io::Result<()> {
     let options = Options {
         index_recovery: IndexRecovery::Refuse,
         ..options.clone()
     };
-    let namespace = Namespace::new("local").map_err(io::Error::other)?;
+    let namespace = Namespace::new(source_key).map_err(io::Error::other)?;
     admit_namespace(
         &options,
         &namespace,
@@ -58,13 +67,11 @@ pub(crate) fn admit_namespace(
     include: impl Fn(&crate::Input, &std::path::Path) -> io::Result<bool>,
     cancelled: impl Fn() -> bool,
 ) -> io::Result<BTreeSet<String>> {
-    let _facts_fence = options
-        .facts
-        .as_ref()
-        .map(|_| crate::source_change::SourceLock::acquire(options, "facts", false))
-        .transpose()?;
     let machine = match &options.facts {
-        Some(path) => MachineFacts::Recorded(Box::new(crate::facts::read_facts(path)?)),
+        Some(path) => {
+            let _facts_fence = crate::source_change::SourceLock::acquire(options, "facts", false)?;
+            MachineFacts::Recorded(Box::new(crate::facts::read_facts(path)?))
+        }
         None => MachineFacts::Local,
     };
     let mut cache = sqlite::open_index(options, namespace).map_err(io::Error::other)?;
@@ -217,15 +224,25 @@ impl WarehouseAnalyticsInput {
     /// Open the local Index after admission. `namespace` is the analytics
     /// producer's namespace, distinct from the local Index storage binding.
     pub fn open(options: &Options, namespace: impl Into<String>) -> rusqlite::Result<Self> {
+        Self::open_for(options, namespace, "local")
+    }
+
+    /// Open the index for this storage binding after admission.
+    pub fn open_for(
+        options: &Options,
+        namespace: impl Into<String>,
+        storage_namespace: &str,
+    ) -> rusqlite::Result<Self> {
         let index = events::EventCache::path(&options.cache);
-        Self::open_snapshot(&index, options, namespace)?.ok_or_else(|| {
+        Self::open_snapshot(&index, options, namespace, storage_namespace)?.ok_or_else(|| {
             rusqlite::Error::InvalidParameterName("session index is not initialized".to_owned())
         })
     }
 
-    pub(crate) fn open_resume(
+    pub(crate) fn open_resume_for(
         options: &Options,
         namespace: &str,
+        storage_namespace: &str,
         prices: Option<Arc<HistoricalPrices>>,
         checkpoint: Option<&str>,
     ) -> rusqlite::Result<Option<Self>> {
@@ -241,7 +258,7 @@ impl WarehouseAnalyticsInput {
             return Ok(None);
         }
         let index = events::EventCache::path(&options.cache);
-        let input = match Self::open_snapshot(&index, options, namespace) {
+        let input = match Self::open_snapshot(&index, options, namespace, storage_namespace) {
             Err(error)
                 if error.sqlite_error_code() == Some(rusqlite::ErrorCode::CannotOpen)
                     && std::fs::symlink_metadata(&index)
@@ -264,6 +281,7 @@ impl WarehouseAnalyticsInput {
         index: &std::path::Path,
         options: &Options,
         namespace: impl Into<String>,
+        storage_namespace: &str,
     ) -> rusqlite::Result<Option<Self>> {
         let connection = Connection::open_with_flags(
             index,
@@ -271,8 +289,9 @@ impl WarehouseAnalyticsInput {
                 | OpenFlags::SQLITE_OPEN_NO_MUTEX
                 | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )?;
+        connection.busy_timeout(store::BUSY_TIMEOUT)?;
         let storage_namespace =
-            Namespace::new("local").map_err(|_| rusqlite::Error::InvalidQuery)?;
+            Namespace::new(storage_namespace).map_err(|_| rusqlite::Error::InvalidQuery)?;
         connection.execute_batch("BEGIN DEFERRED")?;
         if !store::current_or_fresh_sql(&connection)? {
             return Ok(None);

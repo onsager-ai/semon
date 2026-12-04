@@ -1814,7 +1814,7 @@ fn run_materialize(mut args: MaterializeArgs) -> Result<(), String> {
         );
     };
     if !args.watch {
-        let batches = drain_warehouse(&writer, &options, &stop)?;
+        let batches = drain_warehouse(&writer, &options, "local", &stop)?;
         if !stop.is_stopped()
             && args
                 .max_wall_time
@@ -1830,7 +1830,7 @@ fn run_materialize(mut args: MaterializeArgs) -> Result<(), String> {
 
     interrupt::stop_on_signal(&stop);
     let result = (|| {
-        report(drain_warehouse(&writer, &options, &stop)?);
+        report(drain_warehouse(&writer, &options, "local", &stop)?);
         while !stop.sleep(std::time::Duration::from_secs(2)) {
             semon_sessions::admit_warehouse(&options, || stop.is_stopped())
                 .map_err(|error| format!("Index admission: {error}"))?;
@@ -1854,10 +1854,11 @@ fn run_materialize(mut args: MaterializeArgs) -> Result<(), String> {
 fn drain_warehouse(
     writer: &semon_sessions::Handle,
     options: &semon_sessions::Options,
+    source_key: &str,
     stop: &semon_push::Stop,
 ) -> Result<Option<usize>, String> {
     if !writer.resumes_drain() {
-        semon_sessions::admit_warehouse(options, || stop.is_stopped())
+        semon_sessions::admit_warehouse_for(options, source_key, || stop.is_stopped())
             .map_err(|error| format!("Index admission: {error}"))?;
     }
     publish_materialization(writer, stop)
@@ -2872,7 +2873,7 @@ fn analytics_usage() -> String {
      Admits native logs to each selected Event Index, then materializes the committed warehouses.\n\
      --machines DIR adds enrolled machines from DIR/machines/ to the same Analytics Store. It skips received copies of this host by owner name or hostname.\n\
      --no-local leaves the local Event Index alone. Repeat --exclude-machine to skip received machines by ID, owner name or hostname. Both flags require --machines.\n\
-     The receiver is read-only. Received indexes and producer identities live under analytics-store/received-indexes/.\n\
+     The receiver is read-only. Viewer and materialize share one index per machine under analytics-store/received-indexes/<machine-id>/.\n\
      Native admission scans the configured homes in full. --since/--all do not bound analytics input.\n\
      Batch limits are positive integers up to min(usize::MAX, i64::MAX) for this build; defaults are 64 sessions and 8192 steps. An oversize session stays whole.\n\
      By default, one-shot drains one committed warehouse snapshot per machine. Later commits belong to the next drain.\n\
