@@ -633,14 +633,10 @@ impl<C: Clock> Store<C> {
     pub fn refresh_source_checkpoints(&mut self, updates: SourceCheckpoints) -> Result<()> {
         if self.manifest.generation == 0
             || !updates.iter().any(|(producer, sources)| {
-                self.manifest
-                    .source_checkpoints
-                    .get(producer)
-                    .is_none_or(|current| {
-                        sources
-                            .iter()
-                            .any(|(source, checkpoint)| current.get(source) != Some(checkpoint))
-                    })
+                let current = self.manifest.source_checkpoints.get(producer);
+                sources.iter().any(|(source, checkpoint)| {
+                    current.and_then(|current| current.get(source)) != Some(checkpoint)
+                })
             })
         {
             return Ok(());
@@ -1057,7 +1053,9 @@ impl<C: Clock> Store<C> {
 
 fn extend_source_checkpoints(current: &mut SourceCheckpoints, updates: SourceCheckpoints) {
     for (producer, sources) in updates {
-        current.entry(producer).or_default().extend(sources);
+        if !sources.is_empty() {
+            current.entry(producer).or_default().extend(sources);
+        }
     }
 }
 

@@ -246,7 +246,7 @@ fn session_checkpoints<C: Clock>(
             checkpoint.pending_backlog = pending;
         }
     }
-    if sources.is_empty() && managed_antigravity {
+    if sources.is_empty() {
         BTreeMap::new()
     } else {
         BTreeMap::from([(namespace.clone(), sources)])
@@ -344,7 +344,30 @@ pub fn publish_t3_snapshot<C: Clock>(
                 .into_iter()
                 .flatten()
         }))
+        .chain(
+            snapshot
+                .wb_messages
+                .iter()
+                .map(|message| message.observed_at),
+        )
+        .chain(
+            snapshot
+                .eta_extracts
+                .iter()
+                .map(|extract| extract.observed_at),
+        )
+        .chain(snapshot.prompt_triage.iter().map(|entry| entry.observed_at))
         .max();
+    let unchanged = if let Some(previous) = store.manifest().t3_snapshots.get(machine) {
+        if previous.enrollment_id != checkpoint.enrollment_id {
+            return Err(Error::invalid(format!(
+                "T3 machine key {machine} belongs to another source"
+            )));
+        }
+        previous == &checkpoint && !store.origin_identity_changed()
+    } else {
+        false
+    };
     let mut source = store
         .manifest()
         .source_checkpoints
@@ -352,21 +375,24 @@ pub fn publish_t3_snapshot<C: Clock>(
         .and_then(|sources| sources.get("t3"))
         .cloned()
         .unwrap_or_default();
+    if unchanged
+        && event_at <= source.last_event_at_ms
+        && source.pending_backlog == 0
+        && source.state == SourceState::Healthy
+        && source
+            .last_ingested_at_ms
+            .is_some_and(|stamp| now.saturating_sub(stamp) < IDLE_CHECKPOINT_INTERVAL_MS)
+    {
+        return Ok(store.manifest().generation);
+    }
     source.observe(event_at, now, 0);
     let source_checkpoints = BTreeMap::from([(
         machine.to_owned(),
         BTreeMap::from([("t3".to_owned(), source)]),
     )]);
-    if let Some(previous) = store.manifest().t3_snapshots.get(machine) {
-        if previous.enrollment_id != checkpoint.enrollment_id {
-            return Err(Error::invalid(format!(
-                "T3 machine key {machine} belongs to another source"
-            )));
-        }
-        if previous == &checkpoint && !store.origin_identity_changed() {
-            store.refresh_source_checkpoints(source_checkpoints)?;
-            return Ok(store.manifest().generation);
-        }
+    if unchanged {
+        store.refresh_source_checkpoints(source_checkpoints)?;
+        return Ok(store.manifest().generation);
     }
     let machine_key = Cell::Text(Some(machine.to_owned()));
     let mut tables = Vec::new();
@@ -1328,6 +1354,66 @@ mod tests {
         let idle_generation = publish_cycle(&mut store, &mut input, NAMESPACE, versions()).unwrap();
         assert_eq!(idle_generation, generation);
         assert_eq!(store.manifest(), &before);
+    }
+
+    #[test]
+    fn t3_checkpoint_throttles_idle_ingest_and_records_new_message_time() {
+        use crate::projection::t3::{Snapshot, WbMessage};
+
+        let dir = tempfile::tempdir().unwrap();
+        let clock = TestClock::new(100);
+        let mut store = Store::open_with_clock(dir.path(), clock.clone()).unwrap();
+        let mut snapshot = Snapshot::default();
+        let generation =
+            publish_t3_snapshot(&mut store, "machine", None, snapshot.clone(), versions()).unwrap();
+        let initial = store.manifest().clone();
+        assert_eq!(
+            initial.source_checkpoints["machine"]["t3"].last_ingested_at_ms,
+            Some(100)
+        );
+
+        clock.advance(IDLE_CHECKPOINT_INTERVAL_MS - 1);
+        assert_eq!(
+            publish_t3_snapshot(&mut store, "machine", None, snapshot.clone(), versions()).unwrap(),
+            generation
+        );
+        assert_eq!(store.manifest(), &initial);
+
+        clock.advance(1);
+        assert_eq!(
+            publish_t3_snapshot(&mut store, "machine", None, snapshot.clone(), versions()).unwrap(),
+            generation
+        );
+        let published = read_manifest(dir.path()).unwrap().unwrap();
+        assert_eq!(
+            published.source_checkpoints["machine"]["t3"].last_ingested_at_ms,
+            Some(clock.now_ms())
+        );
+
+        clock.advance(1);
+        snapshot.wb_messages.push(WbMessage {
+            message_id: "message".into(),
+            thread_id: "thread".into(),
+            observed_at: clock.now_ms(),
+            kind: "handoff".into(),
+            wb_id: None,
+            re: None,
+            from_env: None,
+            from_thread: None,
+            sender_thread_id: None,
+            footer_sent_at: None,
+            eta_at: None,
+            goal_id: None,
+        });
+        assert_eq!(
+            publish_t3_snapshot(&mut store, "machine", None, snapshot, versions()).unwrap(),
+            generation
+        );
+        let published = read_manifest(dir.path()).unwrap().unwrap();
+        assert_eq!(
+            published.source_checkpoints["machine"]["t3"].last_event_at_ms,
+            Some(clock.now_ms())
+        );
     }
 
     #[test]

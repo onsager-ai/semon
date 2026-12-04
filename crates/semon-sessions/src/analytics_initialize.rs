@@ -324,18 +324,20 @@ pub fn qualify_report_metadata(
     let snapshot = semon_asi::store::read_manifest_with_mtime(root)
         .map_err(|error| Error::store(error, Stage::Store))?;
     if let Some((manifest, _)) = &snapshot {
-        if root.join("received-indexes").exists() {
-            semon_asi::store::validate_shared_producers(manifest, &shared_identities(root)?)
-                .map_err(|error| Error::store(error, Stage::Store))?;
+        let identities = if root.join("received-indexes").exists() {
+            shared_identities(root)?
         } else {
-            let identity = analytics_namespace::read_file(index_state(root)?)?;
-            if identity.is_none_or(|identity| {
-                manifest.origin_incarnations.get(&identity.namespace)
-                    != Some(&identity.origin_incarnation)
-            }) {
+            let identity = analytics_namespace::read_file(index_state(root)?)?
+                .ok_or_else(|| Error::new(ErrorKind::BindingMismatch, Stage::Store))?;
+            if manifest.origin_incarnations.get(&identity.namespace)
+                != Some(&identity.origin_incarnation)
+            {
                 return Err(Error::new(ErrorKind::BindingMismatch, Stage::Store));
             }
-        }
+            BTreeMap::from([(identity.namespace, identity.origin_incarnation)])
+        };
+        semon_asi::store::validate_shared_producers(manifest, &identities)
+            .map_err(|error| Error::store(error, Stage::Store))?;
     }
     Ok(snapshot)
 }

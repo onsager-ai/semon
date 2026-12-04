@@ -12,6 +12,7 @@ use semon_asi::{
     Manifest,
     store::{SourceCheckpoint, SourceState},
 };
+use semon_push::receiver::{FACTS_FILE, T3_TELEMETRY_FILE};
 use semon_sessions::{origin_projection::checkpoint_has_pending_work, received_registry};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -212,7 +213,12 @@ fn read_remotes(
             .as_deref()
             .and_then(|root| received_facts_path(root, &id));
         let heartbeat = match receiver {
-            Some(_) => incoming.as_deref().and_then(modified_ms),
+            Some(_) => incoming.as_deref().and_then(|facts| {
+                [FACTS_FILE, "status.json", T3_TELEMETRY_FILE]
+                    .into_iter()
+                    .filter_map(|name| modified_ms(&facts.with_file_name(name)))
+                    .max()
+            }),
             None => staged.as_deref().and_then(modified_ms),
         };
         let owner = owner_name.as_deref().and_then(canonical);
@@ -231,7 +237,9 @@ fn read_remotes(
             });
             (hostname, sources)
         };
-        let host = owner.or(observed_host).unwrap_or_else(|| id.clone());
+        let host = owner
+            .or(observed_host)
+            .unwrap_or_else(|| canonical(&id).unwrap_or_else(|| id.to_lowercase()));
         remotes.insert(
             id,
             Remote {
@@ -439,6 +447,52 @@ mod tests {
         assert!(pending_is_stale(&source, 122_000));
         source.pending_backlog = 0;
         assert!(!pending_is_stale(&source, 122_000));
+    }
+
+    #[test]
+    fn receiver_status_and_t3_pushes_clear_missing_heartbeat_alerts() {
+        use std::{io::Write, time::Duration};
+
+        const ID: &str = "machine-123456789abcdeff";
+        let receiver = tempfile::tempdir().unwrap();
+        let root = receiver.path();
+        let machine = root.join("machines").join(ID);
+        fs::create_dir_all(&machine).unwrap();
+        fs::create_dir(root.join("enrollment")).unwrap();
+        fs::write(
+            root.join("enrollment/registry.json"),
+            json!({
+                "format": received_registry::RECEIVER_FORMAT,
+                "machines": [{"id": ID, "directory": ID, "owner_name": "alpha"}],
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let now = UNIX_EPOCH + Duration::from_secs(1_766_000_000);
+        let write = |name: &str, bytes: &[u8], modified| {
+            let mut file = fs::File::create(machine.join(name)).unwrap();
+            file.write_all(bytes).unwrap();
+            file.set_modified(modified).unwrap();
+        };
+        let missing = || {
+            let remotes = read_remotes(&Manifest::empty(), root, Some(root)).unwrap();
+            missing_heartbeats(remotes.into_values(), epoch_ms(now).unwrap())
+        };
+        write(
+            FACTS_FILE,
+            br#"{"native_names":[{"harness":"codex"}]}"#,
+            now - Duration::from_secs(1200),
+        );
+        assert_eq!(missing(), BTreeSet::from(["alpha/codex".into()]));
+        write("status.json", b"{}", now);
+        assert!(missing().is_empty());
+
+        fs::remove_file(machine.join(FACTS_FILE)).unwrap();
+        fs::remove_file(machine.join("status.json")).unwrap();
+        assert_eq!(missing(), BTreeSet::from(["alpha/unknown".into()]));
+        write(T3_TELEMETRY_FILE, b"{}", now);
+        assert!(missing().is_empty());
     }
 
     #[test]

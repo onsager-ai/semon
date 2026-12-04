@@ -1169,7 +1169,6 @@ fn checkpoints_serve_shared_and_local_metadata_with_read_auth() {
 
     let root = home.root.join("state/analytics-store");
     let mut store = Store::open(&root).unwrap();
-    store.bind_origin(&origin, &incarnation).unwrap();
     store
         .bind_machine_identity(
             &origin,
@@ -1180,6 +1179,7 @@ fn checkpoints_serve_shared_and_local_metadata_with_read_auth() {
             },
         )
         .unwrap();
+    store.bind_origin(&origin, &incarnation).unwrap();
     let versions = store.manifest().versions.clone();
     store
         .publish(&Update {
@@ -1251,7 +1251,7 @@ fn checkpoints_serve_shared_and_local_metadata_with_read_auth() {
         let reply = receiver.request_with_headers("GET", ROUTE, host, [headers]);
         assert_eq!(reply.status, 200, "{}", reply.body);
         let report = reply.body;
-        assert_eq!(report.as_object().unwrap().len(), 5);
+        assert_eq!(report.as_object().unwrap().len(), 6);
         assert_eq!(report["schema"], "semon-analytics-checkpoints/v1");
         assert_eq!(report["asiSnapshot"], generation.to_string());
         for key in ["observedAt", "storeUpdatedAt"] {
