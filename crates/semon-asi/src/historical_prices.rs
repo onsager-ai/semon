@@ -5,6 +5,8 @@ use std::{
     path::Path,
 };
 
+use sha2::{Digest, Sha256};
+
 use crate::{
     Cell, Error, Result, Row,
     export::verify_v5_price_export,
@@ -44,6 +46,50 @@ const COMPONENTS: [(&str, &str); 4] = [
 struct HistoricalStep {
     evidence: Row,
     cost: RecordedCost,
+}
+
+#[derive(Debug, PartialEq)]
+pub struct PriceOverrideRow {
+    pub step_uid: String,
+    pub evidence_sha256: String,
+    pub usd_est: f64,
+    pub input_usd: Option<f64>,
+    pub cache_read_usd: Option<f64>,
+    pub cache_write_usd: Option<f64>,
+    pub output_usd: Option<f64>,
+    pub override_version: String,
+    pub override_source: String,
+}
+
+/// Hash only the typed evidence required by the verified v5 custody contract.
+pub fn step_evidence_sha256(row: &Row) -> Result<String> {
+    let mut hash = Sha256::new();
+    for &column in MATCH_COLUMNS {
+        let cell = row
+            .get(column)
+            .ok_or_else(|| Error::invalid(format!("missing custody evidence column {column}")))?;
+        match cell {
+            Cell::Text(value) => {
+                hash.update([0, u8::from(value.is_some())]);
+                if let Some(value) = value {
+                    hash.update((value.len() as u64).to_be_bytes());
+                    hash.update(value.as_bytes());
+                }
+            }
+            Cell::Integer(value) => hash_fixed(&mut hash, 1, value.map(i64::to_be_bytes)),
+            Cell::Float(value) => hash_fixed(&mut hash, 2, value.map(f64::to_be_bytes)),
+            Cell::Boolean(value) => hash_fixed(&mut hash, 3, value.map(|v| [u8::from(v)])),
+            Cell::Timestamp(value) => hash_fixed(&mut hash, 4, value.map(i64::to_be_bytes)),
+        }
+    }
+    Ok(hex::encode(hash.finalize()))
+}
+
+fn hash_fixed<const N: usize>(hash: &mut Sha256, tag: u8, value: Option<[u8; N]>) {
+    hash.update([tag, u8::from(value.is_some())]);
+    if let Some(value) = value {
+        hash.update(value);
+    }
 }
 
 /// Local, generation-bound step estimates. This supplies no price intervals.
@@ -121,6 +167,32 @@ impl HistoricalPrices {
         &self.version
     }
 
+    pub fn override_rows(&self) -> Result<Vec<PriceOverrideRow>> {
+        let mut rows = self
+            .steps
+            .iter()
+            .map(|(step_uid, old)| {
+                let component = |kind| old.cost.components.get(kind).copied();
+                Ok(PriceOverrideRow {
+                    step_uid: step_uid.clone(),
+                    evidence_sha256: step_evidence_sha256(&old.evidence)?,
+                    usd_est: old
+                        .cost
+                        .usd_est
+                        .ok_or_else(|| Error::invalid("missing recorded v5 step amount"))?,
+                    input_usd: component("input"),
+                    cache_read_usd: component("cache_read"),
+                    cache_write_usd: component("cache_write"),
+                    output_usd: component("output"),
+                    override_version: old.cost.price_version.clone(),
+                    override_source: "custody_v5".into(),
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        rows.sort_unstable_by(|a, b| a.step_uid.cmp(&b.step_uid));
+        Ok(rows)
+    }
+
     /// Apply to matching, currently unpriced step facts before ASI publication.
     pub fn apply(&self, session: &mut AdmittedSession) -> Result<()> {
         let mut restored = false;
@@ -153,5 +225,37 @@ fn amount(cell: &Cell) -> Result<Option<f64>> {
         Cell::Float(None) => Ok(None),
         Cell::Float(Some(value)) if value.is_finite() && value >= 0.0 => Ok(Some(value)),
         _ => Err(Error::invalid("invalid recorded v5 step amount")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn custody_hash_covers_every_match_column_and_distinguishes_nulls_and_types() {
+        let evidence: Row = MATCH_COLUMNS
+            .iter()
+            .map(|&column| (column, Cell::Integer(None)))
+            .collect();
+        let digest = step_evidence_sha256(&evidence).unwrap();
+        assert_eq!(digest.len(), 64);
+        assert_eq!(step_evidence_sha256(&evidence.clone()).unwrap(), digest);
+        for &column in MATCH_COLUMNS {
+            let mut changed = evidence.clone();
+            changed.insert(column, Cell::Integer(Some(0)));
+            assert_ne!(step_evidence_sha256(&changed).unwrap(), digest, "{column}");
+            changed.insert(column, Cell::Timestamp(None));
+            assert_ne!(step_evidence_sha256(&changed).unwrap(), digest, "{column}");
+            changed.remove(column);
+            assert!(step_evidence_sha256(&changed).is_err());
+        }
+        let mut extra = evidence;
+        extra.insert("price_version", Cell::Text(Some("other".into())));
+        assert_eq!(step_evidence_sha256(&extra).unwrap(), digest);
+        extra.insert("speed", Cell::Text(Some(String::new())));
+        let empty = step_evidence_sha256(&extra).unwrap();
+        extra.insert("speed", Cell::Text(None));
+        assert_ne!(step_evidence_sha256(&extra).unwrap(), empty);
     }
 }

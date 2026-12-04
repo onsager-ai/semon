@@ -607,6 +607,9 @@ fn deduplicate_dimensions(output: &mut ProjectedSession) -> Result<()> {
             };
             match duplicate {
                 Some(index) if unique[index] == row => {}
+                Some(index)
+                    if table.name == "dim_model"
+                        && collapse_model_provider(&mut unique[index], &row) => {}
                 Some(_) => {
                     return Err(Error::Invalid(format!(
                         "conflicting {} dimension",
@@ -619,6 +622,15 @@ fn deduplicate_dimensions(output: &mut ProjectedSession) -> Result<()> {
         *rows = unique;
     }
     Ok(())
+}
+
+/// A model ID shared by providers has no single provider at dimension grain.
+pub(crate) fn collapse_model_provider(existing: &mut Row, incoming: &Row) -> bool {
+    if existing.get("provider") == incoming.get("provider") {
+        return false;
+    }
+    existing.insert("provider", Cell::Text(None));
+    true
 }
 
 fn validate(table_name: &str, row: &Row) -> Result<()> {

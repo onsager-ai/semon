@@ -444,6 +444,7 @@ pub(crate) fn decode_prices(snapshot: &str, fingerprint: &str) -> rusqlite::Resu
         .map_err(|_| rusqlite::Error::InvalidQuery)?;
     rates
         .into_iter()
+        .filter(|rate| rate.rate_status == "available")
         .map(|rate| {
             if rate.fingerprint != fingerprint {
                 return Err(rusqlite::Error::InvalidQuery);
@@ -1107,7 +1108,13 @@ fn step_input(
         model: Model {
             key: step.model.clone().unwrap_or_else(|| "unknown".into()),
             name: step.model.clone().unwrap_or_else(|| "unknown".into()),
-            provider: None,
+            provider: Some(
+                match step.id {
+                    native_activity::ActivityStepId::Claude(_) => "anthropic",
+                    native_activity::ActivityStepId::Codex(_) => "openai",
+                }
+                .into(),
+            ),
         },
         timestamp: step.timestamp,
         billing: BillingUsage {
@@ -1721,6 +1728,63 @@ mod tests {
             .unwrap()
             .is_none()
         );
+    }
+
+    #[test]
+    fn step_input_uses_the_native_harness_billing_provider() {
+        use native_activity::{
+            ActivityStep, ActivityStepId, ContextBand, Ownership, SourcePosition, StepFacts,
+        };
+
+        let mut step = ActivityStep {
+            id: ActivityStepId::Claude("message".into()),
+            position: SourcePosition {
+                source: "fixture.jsonl".into(),
+                offset: 0,
+            },
+            call_position: None,
+            ownership: Ownership::Exclusive,
+            model: Some("shared-model".into()),
+            tokens: Default::default(),
+            context_tokens: 0,
+            band: ContextBand::Under50k,
+            list_cost_usd: None,
+            fresh_input_usd: None,
+            cache_read_usd: None,
+            cache_write_usd: None,
+            output_usd: None,
+            timestamp: None,
+            elapsed_ms: None,
+            compactions: 0,
+            waste: None,
+            waste_category: None,
+            waits: Vec::new(),
+            empty_search: false,
+            verify_failure: false,
+            silent_exit: false,
+            activity: None,
+            trigger: None,
+        };
+        let fact = StepFacts {
+            turn_id: Some("turn".into()),
+            record_ordinal: None,
+            usage_owner: native_activity::UsageOwner::Exclusive,
+            billing: Default::default(),
+            model_ms: None,
+            tool_ms: None,
+            tool_calls: Vec::new(),
+        };
+        let claude = step_input("claude", &[], &step, &fact, "price")
+            .unwrap()
+            .unwrap();
+        step.id =
+            ActivityStepId::Codex(["thread", "session", "turn", "response"].map(str::to_owned));
+        let codex = step_input("codex", &[], &step, &fact, "price")
+            .unwrap()
+            .unwrap();
+        assert_eq!(claude.model.key, codex.model.key);
+        assert_eq!(claude.model.provider.as_deref(), Some("anthropic"));
+        assert_eq!(codex.model.provider.as_deref(), Some("openai"));
     }
 
     #[test]

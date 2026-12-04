@@ -483,7 +483,12 @@ impl ManagedAntigravitySources {
     }
 }
 
-fn turn_cost(table: &EffectiveTable, model: &str, at: i64, usage: &ManagedUsage) -> Option<f64> {
+pub fn turn_cost(
+    table: &EffectiveTable,
+    model: &str,
+    at: i64,
+    usage: &ManagedUsage,
+) -> Option<f64> {
     let id = model.strip_prefix("google/").unwrap_or(model);
     if !matches!(id, "gemini-4-neon" | "gemini-4-hydrogen" | "gemini-4-argon")
         || usage.status != Some("complete")

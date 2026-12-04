@@ -98,11 +98,16 @@ impl SeedInterval {
     }
 }
 
+const BUNDLED_AT: i64 = 1_796_169_600_000; // 2026-12-02T00:00:00Z
+
+pub(super) fn is_bundled_google(interval: &Interval) -> bool {
+    interval.learned_at == BUNDLED_AT && interval.effective_date_source.is_some()
+}
+
 /// Add reviewed published prices to the effective catalog. A later runtime
 /// observation can supersede the latest published interval. Keep the raw
 /// observation cache intact, including observations before published coverage.
 pub(super) fn add_bundled_google_history(table: &mut EffectiveTable) {
-    const BUNDLED_AT: i64 = 1_796_169_600_000; // 2026-12-02T00:00:00Z
     static SEED: std::sync::OnceLock<Vec<SeedInterval>> = std::sync::OnceLock::new();
     let seed = SEED.get_or_init(|| {
         let mut rows: Vec<SeedInterval> =

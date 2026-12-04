@@ -3,6 +3,32 @@ use crate::store::{Manifest, Store};
 use crate::testutil::{TestClock, update};
 use serde_json::json;
 
+#[cfg(feature = "duckdb-tests")]
+#[test]
+fn read_time_pricing_view_bodies_pass_the_ast_allowlist() {
+    use crate::read_pricing::*;
+
+    let db = duckdb::Connection::open_in_memory().unwrap();
+    // Declare planned private relations in lexical scope without registering
+    // them as caller-visible tables or changing the AST policy.
+    let relations = "WITH _asi_active_price AS (SELECT 1),
+        v_price_wide AS (SELECT 1), dim_price_override AS (SELECT 1),
+        v_step_cost AS (SELECT 1), v_turn_cost AS (SELECT 1)";
+    for (name, sql) in [
+        ("v_price_wide", V_PRICE_WIDE_SQL),
+        ("v_step_cost", V_STEP_COST_SQL),
+        ("v_turn_cost", V_TURN_COST_SQL),
+        ("v_transcript_step_cost", V_TRANSCRIPT_STEP_COST_SQL),
+        ("v_session_cost", V_SESSION_COST_SQL),
+    ] {
+        ast::check(
+            &db,
+            &format!("{relations} SELECT * FROM ({sql}) AS pricing"),
+        )
+        .unwrap_or_else(|error| panic!("{name}: {error:?}"));
+    }
+}
+
 fn fixture() -> (
     tempfile::TempDir,
     Store<std::sync::Arc<TestClock>>,

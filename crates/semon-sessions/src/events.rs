@@ -32,9 +32,9 @@ pub(crate) mod warehouse;
 mod worker_outcome;
 pub(crate) use store::open_regular;
 pub(crate) use store::{archive_index_retained, retain_archive_index};
-pub use usage::ModelTokens;
+pub use usage::{BillingUsage, ModelTokens};
 pub(crate) use usage::{
-    BillingUsage, CodexNativeUsage, CodexUsageEvent, MessageUsage, RateLimitWindow, RateLimits,
+    CodexNativeUsage, CodexUsageEvent, MessageUsage, RateLimitWindow, RateLimits,
 };
 use warehouse::Fact;
 

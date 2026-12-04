@@ -44,10 +44,10 @@ struct Row {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub(crate) struct EffectiveTable {
+pub struct EffectiveTable {
     version: u32,
     pub(crate) fetched_at: u64,
-    pub(crate) fingerprint: String,
+    pub fingerprint: String,
     history: History,
     providers: BTreeMap<String, BTreeMap<String, Row>>,
 }
@@ -55,31 +55,37 @@ pub(crate) struct EffectiveTable {
 /// A rate from the exact effective table which priced an admitted generation.
 /// It is a read model, never a request to calculate a new valuation.
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct RecordedRate {
-    pub(crate) fingerprint: String,
-    pub(crate) provider: String,
-    pub(crate) model: String,
-    pub(crate) kind: &'static str,
-    pub(crate) tier: Option<String>,
-    pub(crate) speed: Option<String>,
-    pub(crate) service_tier: Option<String>,
-    pub(crate) threshold_tokens: Option<u64>,
-    pub(crate) unit: &'static str,
-    pub(crate) usd_per_unit: f64,
-    pub(crate) learned_at: i64,
-    pub(crate) valid_from: i64,
-    pub(crate) valid_to: Option<i64>,
+pub struct RecordedRate {
+    pub fingerprint: String,
+    pub provider: String,
+    pub model: String,
+    pub model_alias: String,
+    pub is_proxy: bool,
+    pub rate_status: &'static str,
+    pub fast_mode: &'static str,
+    pub fast_multiplier: Option<f64>,
+    pub source: String,
+    pub kind: &'static str,
+    pub tier: Option<String>,
+    pub speed: Option<String>,
+    pub service_tier: Option<String>,
+    pub threshold_tokens: Option<u64>,
+    pub unit: &'static str,
+    pub usd_per_unit: f64,
+    pub learned_at: i64,
+    pub valid_from: i64,
+    pub valid_to: Option<i64>,
 }
 
 /// Serialize the full effective table with the activity generation.  A later
 /// reader must use this payload rather than the mutable process-global table.
-pub(crate) fn recorded_snapshot(table: &EffectiveTable) -> String {
+pub fn recorded_snapshot(table: &EffectiveTable) -> String {
     serde_json::to_string(table).expect("effective pricing table serializes")
 }
 
 /// Read an exact recorded table. Invalid snapshots fail rather than falling
 /// back to a current rate table.
-pub(crate) fn recorded_rates(
+pub fn recorded_rates(
     snapshot: &str,
     expected: &str,
 ) -> Result<Vec<RecordedRate>, serde_json::Error> {
@@ -102,39 +108,127 @@ pub(crate) fn recorded_rates(
                     continue;
                 }
                 for i in &s.intervals {
-                    let web = selector.kind == Kind::WebSearch;
-                    let rate = RecordedRate {
-                        fingerprint: table.fingerprint.clone(),
-                        provider: provider.clone(),
-                        model: model.clone(),
-                        kind: if web {
-                            "web_search_request"
-                        } else {
-                            selector.kind.key()
-                        },
-                        tier: selector.threshold.map(|_| "long_context".into()),
-                        speed: selector.fast.then(|| "fast".into()),
-                        service_tier: (provider == GOOGLE).then(|| "standard".into()),
-                        threshold_tokens: selector.threshold,
-                        unit: if web { "request" } else { "mtok" },
-                        usd_per_unit: if web { i.amount / 1000.0 } else { i.amount },
-                        learned_at: i.learned_at,
-                        valid_from: i.valid_from,
-                        valid_to: i.valid_to,
-                    };
-                    if provider == "openai" && !model.contains('/') {
-                        rates.push(RecordedRate {
-                            provider: CODEX_GATEWAY_PRICE_PROVIDER.into(),
-                            model: format!("{CODEX_GATEWAY_PREFIX}{model}"),
-                            ..rate.clone()
-                        });
-                    }
-                    rates.push(rate);
+                    append_gateway_rate(
+                        &mut rates,
+                        recorded_rate(&table, provider, model, selector, i),
+                    );
                 }
             }
         }
     }
     Ok(rates)
+}
+
+fn recorded_rate(
+    table: &EffectiveTable,
+    provider: &str,
+    model: &str,
+    selector: Selector,
+    interval: &history::Interval,
+) -> RecordedRate {
+    let web = selector.kind == Kind::WebSearch;
+    let missing = selector.kind == Kind::Boundary;
+    RecordedRate {
+        fingerprint: table.fingerprint.clone(),
+        provider: provider.into(),
+        model: model.into(),
+        model_alias: normalize_model_id(model).into(),
+        is_proxy: false,
+        rate_status: if missing { "missing" } else { "available" },
+        fast_mode: if selector.fast {
+            "fast_rates"
+        } else {
+            "standard"
+        },
+        // Dated history contains explicit fast rates. Bootstrap multipliers
+        // have no execution interval.
+        fast_multiplier: None,
+        source: if provider == GOOGLE && backfill::is_bundled_google(interval) {
+            "bundled_google".into()
+        } else {
+            interval.source.clone()
+        },
+        kind: match selector.kind {
+            Kind::WebSearch => "web_search_request",
+            Kind::Boundary => "input",
+            kind => kind.key(),
+        },
+        tier: selector.threshold.map(|_| "long_context".into()),
+        speed: selector.fast.then(|| "fast".into()),
+        service_tier: (provider == GOOGLE).then(|| "standard".into()),
+        threshold_tokens: selector.threshold,
+        unit: if web { "request" } else { "mtok" },
+        usd_per_unit: match selector.kind {
+            Kind::WebSearch => interval.amount / 1000.0,
+            Kind::Boundary => 0.0,
+            _ => interval.amount,
+        },
+        learned_at: interval.learned_at,
+        valid_from: interval.valid_from,
+        valid_to: interval.valid_to,
+    }
+}
+
+fn append_gateway_rate(rates: &mut Vec<RecordedRate>, rate: RecordedRate) {
+    if rate.provider == "openai" && !rate.model.contains('/') {
+        rates.push(RecordedRate {
+            provider: CODEX_GATEWAY_PRICE_PROVIDER.into(),
+            model: format!("{CODEX_GATEWAY_PREFIX}{}", rate.model),
+            is_proxy: true,
+            source: "proxy".into(),
+            ..rate.clone()
+        });
+    }
+    rates.push(rate);
+}
+
+/// Split history across the union of component endpoints before pivoting.
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn normalize_recorded_rates(table: &EffectiveTable) -> Vec<RecordedRate> {
+    let mut rates = Vec::new();
+    for (provider, models) in &table.history {
+        for (model, series) in models {
+            let mut endpoints: Vec<_> = series
+                .iter()
+                .flat_map(|s| &s.intervals)
+                .flat_map(|i| [Some(i.valid_from), i.valid_to].into_iter().flatten())
+                .collect();
+            endpoints.sort_unstable();
+            endpoints.dedup();
+
+            for (index, &from) in endpoints.iter().enumerate() {
+                let active: Vec<_> = series
+                    .iter()
+                    .filter_map(|s| Some((s.selector, history::interval_at(s, from)?)))
+                    .collect();
+                if !active.iter().any(|(s, _)| s.kind != Kind::Boundary) {
+                    continue;
+                }
+                for &(selector, interval) in &active {
+                    if selector.kind == Kind::Boundary
+                        && (selector.threshold.is_none()
+                            || active.iter().any(|(s, _)| {
+                                s.kind != Kind::Boundary
+                                    && s.fast == selector.fast
+                                    && s.threshold == selector.threshold
+                            }))
+                    {
+                        continue;
+                    }
+                    let mut rate = recorded_rate(table, provider, model, selector, interval);
+                    rate.valid_from = from;
+                    rate.valid_to = endpoints.get(index + 1).copied();
+                    append_gateway_rate(&mut rates, rate);
+                }
+            }
+        }
+    }
+    rates
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn add_bundled_google_history(table: &mut EffectiveTable) {
+    backfill::add_bundled_google_history(table);
 }
 
 fn observed_rates(row: &Row) -> io::Result<Rates> {
@@ -246,7 +340,7 @@ impl EffectiveTable {
         matched
     }
 
-    pub(crate) fn observe_rates(&mut self, previous: Option<&Self>) -> io::Result<()> {
+    pub fn observe_rates(&mut self, previous: Option<&Self>) -> io::Result<()> {
         let at = i64::try_from(self.fetched_at).map_err(|_| invalid("invalid observation time"))?;
         let mut history = previous.map(|p| p.history.clone()).unwrap_or_default();
         for (provider, rows) in &self.providers {
@@ -730,7 +824,7 @@ fn overlay_tier(
     }
 }
 
-pub(crate) fn adapt(body: &[u8], fetched_at: u64) -> io::Result<EffectiveTable> {
+pub fn adapt(body: &[u8], fetched_at: u64) -> io::Result<EffectiveTable> {
     if body.len() as u64 > MAX_BODY {
         return Err(invalid("pricing response too large"));
     }
@@ -1080,7 +1174,7 @@ fn preserve_v2_supplement(table: &mut EffectiveTable, previous: Option<&Effectiv
 
 /// Apply only explicit Anthropic cache TTLs from the optional schema-2
 /// supplement. The required v1 catalog remains independently usable.
-fn supplement_v2(
+pub fn supplement_v2(
     table: &mut EffectiveTable,
     v1_body: &[u8],
     v2_body: &[u8],
@@ -1599,6 +1693,87 @@ mod tests {
             ))
             .join("prices.json")
     }
+    #[test]
+    fn normalized_intervals_align_components_boundaries_and_gateway() {
+        use history::{Interval, Series};
+
+        let series = |kind, threshold, from, to, amount, source: &str| Series {
+            selector: Selector {
+                kind,
+                threshold,
+                fast: false,
+            },
+            intervals: vec![Interval {
+                valid_from: from,
+                valid_to: to,
+                learned_at: from,
+                effective_date_source: None,
+                amount,
+                source: source.into(),
+            }],
+        };
+        let mut table = bundled();
+        table.history.entry("openai".into()).or_default().insert(
+            "fixture-20260101".into(),
+            vec![
+                series(Kind::Boundary, Some(100), 10, None, 100.0, "models_dev"),
+                series(Kind::Input, None, 20, Some(50), 1.0, "models_dev"),
+                series(Kind::Output, None, 30, Some(50), 2.0, "models_dev"),
+                series(Kind::Input, Some(100), 40, Some(50), 3.0, "models_dev"),
+            ],
+        );
+        table.history.entry("anthropic".into()).or_default().insert(
+            "fixture".into(),
+            vec![
+                series(Kind::Input, None, 10, None, 1.0, "models_dev"),
+                series(Kind::CacheWrite5m, None, 30, Some(40), 1.5, "models_dev_v2"),
+            ],
+        );
+        add_bundled_google_history(&mut table);
+        let rows = normalize_recorded_rates(&table);
+        let openai: Vec<_> = rows.iter().filter(|r| r.provider == "openai").collect();
+        let intervals: std::collections::BTreeSet<_> =
+            openai.iter().map(|r| (r.valid_from, r.valid_to)).collect();
+        assert_eq!(
+            intervals.into_iter().collect::<Vec<_>>(),
+            [(20, Some(30)), (30, Some(40)), (40, Some(50))]
+        );
+        let sentinels: Vec<_> = openai
+            .iter()
+            .filter(|r| r.rate_status == "missing")
+            .collect();
+        assert_eq!(sentinels.len(), 2);
+        assert!(sentinels.iter().all(|r| r.kind == "input"
+            && r.threshold_tokens == Some(100)
+            && r.usd_per_unit == 0.0));
+        let proxies: Vec<_> = rows.iter().filter(|r| r.is_proxy).collect();
+        assert_eq!(openai.len(), proxies.len());
+        for (native, proxy) in openai.into_iter().zip(proxies) {
+            assert_eq!(
+                proxy,
+                &RecordedRate {
+                    provider: "proxy:openai".into(),
+                    model: "onsager/codex/fixture-20260101".into(),
+                    is_proxy: true,
+                    source: "proxy".into(),
+                    ..native.clone()
+                }
+            );
+            assert_eq!(native.model_alias, "fixture");
+        }
+        assert!(rows.iter().any(|r| r.provider == "anthropic"
+            && r.kind == "input"
+            && r.valid_from == 30
+            && r.valid_to == Some(40)));
+        assert!(
+            rows.iter()
+                .any(|r| r.kind == "cache_write_5m" && r.source == "models_dev_v2")
+        );
+        let google: Vec<_> = rows.iter().filter(|r| r.provider == GOOGLE).collect();
+        assert!(!google.is_empty());
+        assert!(google.iter().all(|r| r.source == "bundled_google"));
+    }
+
     fn fixture() -> Value {
         serde_json::from_slice(FIXTURE).unwrap()
     }
