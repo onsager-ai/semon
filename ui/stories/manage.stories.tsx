@@ -69,6 +69,7 @@ const example: ManageData = {
       stall_reason: 'no-output',
     },
   ],
+  unready_stall_sources: [],
 };
 function renderDashboard(data: ManageData) {
   const element = document.createElement('div');
@@ -79,3 +80,13 @@ export default { title: 'Viewer/Management dashboard', render: renderDashboard }
 export const Aging = { args: example };
 export const CatalogUnavailable = { args: { ...example, stalls: null } };
 export const Empty = { args: { ...example, snapshot: null, stalls: [] } };
+export const AllSourcesUnready = {
+  args: {
+    ...example,
+    stalls: [],
+    unready_stall_sources: [
+      { source_key: 'hp-code-2', machine: 'hp-code-2' },
+      { source_key: 'hp-code-1', machine: 'hp-code-1' },
+    ],
+  },
+};

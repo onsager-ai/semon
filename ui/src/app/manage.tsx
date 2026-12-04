@@ -50,6 +50,7 @@ export type ManageData = {
         stall_reason: 'waiting-question' | 'no-output' | 'subagent-unconfirmed' | 'process-gone';
       }[]
     | null;
+  unready_stall_sources: { source_key: string; machine: string }[];
 };
 
 const minute = 60_000;
@@ -238,7 +239,7 @@ function BudgetRow({ budget }: { budget: Budget }) {
 const overviewLimit = 3;
 
 export function ManageDashboard({ data }: { data: ManageData }) {
-  const { now, snapshot, stalls } = data;
+  const { now, snapshot, stalls, unready_stall_sources } = data;
   const generated = snapshot ? Date.parse(snapshot.generated_at) : NaN;
   const age = Number.isFinite(generated) ? Math.floor(Math.max(0, now - generated) / minute) : null;
   const color = age === null || age >= 180 ? 'red' : age >= 90 ? 'amber' : 'green';
@@ -406,8 +407,14 @@ export function ManageDashboard({ data }: { data: ManageData }) {
                   );
                 })}
               </ul>
-            ) : (
+            ) : unready_stall_sources.length === 0 ? (
               <p class="manage-muted">No stalled sessions.</p>
+            ) : null}
+            {unready_stall_sources.length > 0 && (
+              <p class="manage-muted">
+                Catalog warming or unavailable for{' '}
+                {unready_stall_sources.map(({ machine }) => machine).join(', ')}.
+              </p>
             )}
           </section>
         </div>
