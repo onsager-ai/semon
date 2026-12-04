@@ -2609,6 +2609,7 @@ fn materialize_validates_supervisor_flags_before_creating_state() {
     for (flag, value) in [
         ("--debounce-secs", "0"),
         ("--poll-secs", "1"),
+        ("--local-scan-secs", "1"),
         ("--t3-interval-secs", "1"),
         ("--antigravity-interval-secs", "1"),
         ("--thermal-sensor", "auto"),
@@ -2638,6 +2639,10 @@ fn materialize_validates_supervisor_flags_before_creating_state() {
         ),
         (
             vec!["--watch", "--poll-secs", "0"],
+            "requires a positive integer",
+        ),
+        (
+            vec!["--watch", "--local-scan-secs", "0"],
             "requires a positive integer",
         ),
         (

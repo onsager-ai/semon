@@ -560,12 +560,18 @@ semon analytics materialize --watch --since 7d
 
 In watch mode, the writer runs a bounded session pass on startup and follows up
 immediately while work remains. It polls for local or missed input changes every
-`--poll-secs` (default 300). With `--machines DIR`, it also reads
+`--poll-secs` (default 300). Between passes, it checks configured Claude, Codex,
+and Copilot session files every `--local-scan-secs` (default 5). Changes to
+`.jsonl.zst` files can trigger a pass. Admitting those native compressed logs
+directly is follow-up work. `--no-local` skips these local scans.
+
+With `--machines DIR`, the writer also reads
 `DIR/materialize.wake` once per idle second. Only `semon receive` writes this
 file. It publishes an advisory JSON record with the receiver's process-start
 epoch and separate counters for successful session/facts and T3 pushes. The
-first change opens a fixed `--debounce-secs` window (default 60). Further pushes
-coalesce into that window, and pushes during a pass can open a fresh window.
+first local file change or receiver notification opens a fixed `--debounce-secs`
+window (default 60). Further changes coalesce into that window, and changes
+during a pass can open a fresh window.
 The periodic scan covers missing or unreadable wake records.
 
 Add `--t3-db PATH` to project T3 telemetry in the same process at startup and
