@@ -10,10 +10,7 @@ use crate::{
 use rusqlite::{Connection, OpenFlags, OptionalExtension, types::Value as SqlValue};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{
-    io,
-    time::{Duration, UNIX_EPOCH},
-};
+use std::{io, time::Duration};
 
 const MAX_LIMIT: usize = 100;
 const MAX_CURSOR: usize = 8192;
@@ -1746,6 +1743,7 @@ mod tests {
         fs,
         path::PathBuf,
         sync::atomic::{AtomicU64, Ordering},
+        time::UNIX_EPOCH,
     };
 
     static NEXT: AtomicU64 = AtomicU64::new(0);
