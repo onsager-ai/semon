@@ -400,10 +400,10 @@ tables.
     compaction preserves its attempt and failure counts. The bound is cumulative
     over that chain, not reset by a successful operation within it.
     Periodic retirement uses an independent maintenance chain and budget. It
-    suspends the publication Chain whole, then restores it whole on success;
-    maintenance failures neither spend nor reset its publication counters. Thus
-    retirement retries can add failures to the overall request wait. A terminal
-    retirement refusal also terminates the suspended request explicitly.
+    suspends the publication Chain whole, then restores it on completion.
+    Retirement retries can extend the overall request wait. Once maintenance
+    finishes, publication keeps its own counters and continues even if
+    retirement failed.
     All identity, kind, attempt/failure counters, endpoint origin, operation and
     completion state live in a Chain record. Success after final fresh-drain
     compaction, terminal refusal, NoWriter, owning-waiter cancellation and shutdown
@@ -429,7 +429,7 @@ The writer's pure transition table is the authority for chain ownership:
 | --- | --- | --- |
 | Capture | Create earliest-waiter chain at 0/0; an active chain keeps its capture | No settlement |
 | Open or Reload success | Same publication record and counters, next operation | No settlement |
-| Chunk success | Same record, record completion, select compaction | Advance `consumed`, defer settlement |
+| Chunk success | Same record, record completion, select compaction or one-shot retirement | Advance `consumed`, defer settlement |
 | Intermediate compaction success | Same record, next chunk | No settlement |
 | Inherited drain compaction success | Same record, require a fresh drain | No settlement |
 | Final fresh drain compaction success | Drop publication record | Settle its captured generation Idle |
@@ -438,7 +438,7 @@ The writer's pure transition table is the authority for chain ownership:
 | NoWriter | Drop record; retain 30 s cooldown only | Settle captured generation NoWriter |
 | Retirement interrupt | Suspend whole publication record; create maintenance record at 0/0 | No settlement |
 | Retirement success | Drop maintenance record; restore whole suspended record | No settlement |
-| Terminal retirement refusal | Drop maintenance and suspended publication records | Refuse their captured generation |
+| Terminal maintenance retirement failure | Drop maintenance record; restore whole suspended record | Report the maintenance error and leave publication pending |
 | Owning waiter cancellation | Drop active and suspended records; retain needed recovery barrier | Withdraw its demand |
 | Shutdown | Drop active and suspended records | Stop without scheduling another operation |
 | Later request arrival | Active record unchanged | Later generation remains pending |
@@ -511,8 +511,11 @@ The writer's pure transition table is the authority for chain ownership:
   successful publish.
 - **Retirement.** A file leaves the store 10 minutes after the first
   published generation that no longer names it. Queries hold a snapshot for at
-  most their deadline plus fetch time, well under that. The local service only
-  considers retirement on a slow maintenance cadence and never during shutdown.
+  most their deadline plus fetch time, well under that. Watch mode schedules
+  retirement every ten minutes, and failures in scheduled retirement leave
+  publication requests pending. Compaction recovery also tries retirement
+  before retrying. One-shot materialization retires due files before compaction
+  and reports retirement errors to the caller.
   Due retirement can precede a publication waiting for its interval, preserving
   publication demand and its retry count. Reload, refusal and retry deadlines
   remain barriers; waiting uses the earliest eligible deadline.

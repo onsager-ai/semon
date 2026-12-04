@@ -331,13 +331,250 @@ fn local_materializers_preserve_origins_in_a_shared_store() {
     assert_eq!(shared.origin_incarnations.len(), 3);
     assert_eq!(machines.len(), 3);
     for (args, message) in modes {
+        let (due, fresh) = seed_unpublished_dimensions(&store);
+        let snapshot = !args.is_empty();
+        if snapshot {
+            seed_compactable_labels(&store);
+        }
+        let before = semon_asi::read_manifest(&store).unwrap().unwrap();
         let stdout = assert_success(materialize_with(&home, args));
         assert!(stdout.contains(message), "{stdout}");
         let manifest = semon_asi::read_manifest(&store).unwrap().unwrap();
+        if snapshot {
+            assert_eq!(manifest.generation, before.generation + 2);
+            let reported = stdout
+                .lines()
+                .find(|line| line.starts_with(message))
+                .and_then(|line| line.rsplit_once(" generation="))
+                .map(|(_, generation)| generation.parse::<u64>().unwrap());
+            assert_eq!(reported, Some(manifest.generation), "{stdout}");
+        }
+        assert_retirement(&store, &manifest, &due, &fresh);
+        assert!(
+            manifest
+                .files_of(semon_asi::schema::FACT_LABEL.name)
+                .all(|file| file.level == 1)
+        );
         assert_eq!(manifest.origin_incarnations, shared.origin_incarnations);
         assert_eq!(manifest.origin_identities, shared.origin_identities);
         assert_eq!(live_rows(&store)["dim_machine"], machines);
     }
+}
+
+#[test]
+fn local_oneshot_does_not_report_success_when_retirement_fails() {
+    let home = receiver_fixture();
+    let store = home.root.join("state/analytics-store");
+    assert_success(materialize(&home));
+    let (due, _) = seed_unpublished_dimensions(&store);
+    let due = store.join("analytics").join(due);
+    fs::remove_file(&due).unwrap();
+    fs::create_dir(due).unwrap();
+
+    let output = materialize(&home);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(!output.status.success());
+    assert!(
+        stderr.contains("analytics retirement: analytics i/o:"),
+        "{stderr}"
+    );
+    assert!(!stdout.contains("analytics materialized"), "{stdout}");
+}
+
+#[test]
+fn receiver_oneshot_retires_before_writing_status_with_no_selected_origins() {
+    let home = receiver_fixture();
+    let store = home.root.join("state/analytics-store");
+    assert_success(materialize(&home));
+    let (due, fresh) = seed_unpublished_dimensions(&store);
+    fs::create_dir(store.join("analytics/received-status.json.tmp")).unwrap();
+
+    let output = materialize_with(
+        &home,
+        &[
+            "--machines",
+            "received",
+            "--no-local",
+            "--exclude-machine",
+            OWNER_MACHINE,
+            "--exclude-machine",
+            HOST_MACHINE,
+            "--exclude-machine",
+            LOCAL_MIRROR,
+        ],
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(!output.status.success());
+    assert!(stderr.contains("writing received-status.json:"), "{stderr}");
+    assert!(!stdout.contains("analytics materialized"), "{stdout}");
+    let manifest = semon_asi::read_manifest(&store).unwrap().unwrap();
+    assert_retirement(&store, &manifest, &due, &fresh);
+}
+
+#[test]
+fn quiet_oneshot_compacts_and_retires_with_or_without_selected_origins() {
+    use semon_asi::schema::FACT_LABEL;
+
+    let home = receiver_fixture();
+    let store = home.root.join("state/analytics-store");
+    assert_success(materialize(&home));
+    let no_origins = [
+        "--machines",
+        "received",
+        "--no-local",
+        "--exclude-machine",
+        OWNER_MACHINE,
+        "--exclude-machine",
+        HOST_MACHINE,
+        "--exclude-machine",
+        LOCAL_MIRROR,
+    ];
+    for args in [&[][..], no_origins.as_slice()] {
+        let (due, fresh) = seed_unpublished_dimensions(&store);
+        seed_compactable_labels(&store);
+        let before = semon_asi::read_manifest(&store).unwrap().unwrap();
+        let inputs: Vec<_> = before
+            .files_of(FACT_LABEL.name)
+            .filter(|file| file.level == 0)
+            .map(|file| &file.path)
+            .collect();
+        let rows_before = live_rows(&store);
+        #[cfg(feature = "asi-query")]
+        let query_before = maintenance_query(&home);
+
+        assert_success(materialize_with(&home, args));
+
+        let after = semon_asi::read_manifest(&store).unwrap().unwrap();
+        assert_eq!(after.generation, before.generation + 1);
+        assert_eq!(after.checkpoints, before.checkpoints);
+        assert!(after.files_of(FACT_LABEL.name).all(|file| file.level == 1));
+        assert_retirement(&store, &after, &due, &fresh);
+        for input in inputs {
+            assert!(after.unpublished.contains_key(input));
+            assert!(store.join("analytics").join(input).is_file());
+        }
+        assert_eq!(live_rows(&store), rows_before);
+        #[cfg(feature = "asi-query")]
+        assert_eq!(maintenance_query(&home), query_before);
+    }
+}
+
+fn seed_unpublished_dimensions(root: &Path) -> (String, String) {
+    use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+    use semon_asi::{Clock, Store, SystemClock, TableBatch, Update, schema::DIM_MACHINE};
+
+    let mut store = Store::open(root).unwrap();
+    let dimension_path = |store: &Store| {
+        store
+            .manifest()
+            .files_of(DIM_MACHINE.name)
+            .next()
+            .unwrap()
+            .path
+            .clone()
+    };
+    let due = dimension_path(&store);
+    let batch = ParquetRecordBatchReaderBuilder::try_new(
+        fs::File::open(store.analytics_dir().join(&due)).unwrap(),
+    )
+    .unwrap()
+    .build()
+    .unwrap()
+    .next()
+    .unwrap()
+    .unwrap()
+    .project(&(0..DIM_MACHINE.columns.len()).collect::<Vec<_>>())
+    .unwrap();
+    let update = Update {
+        tables: vec![TableBatch {
+            table: &DIM_MACHINE,
+            batch,
+        }],
+        durable_revision: store.manifest().durable_revision,
+        versions: store.manifest().versions.clone(),
+        ..Update::default()
+    };
+    store.publish(&update).unwrap();
+    let fresh = dimension_path(&store);
+    store.publish(&update).unwrap();
+    let mut manifest = store.manifest().clone();
+    *manifest.unpublished.get_mut(&due).unwrap() =
+        Some(SystemClock.now_ms() - semon_asi::RETIREMENT_DELAY_MS);
+    fs::write(
+        store.analytics_dir().join("manifest.json"),
+        serde_json::to_vec(&manifest).unwrap(),
+    )
+    .unwrap();
+    (due, fresh)
+}
+
+fn assert_retirement(root: &Path, manifest: &semon_asi::Manifest, due: &str, fresh: &str) {
+    assert!(!manifest.unpublished.contains_key(due));
+    assert!(!root.join("analytics").join(due).exists());
+    assert!(manifest.unpublished.contains_key(fresh));
+    assert!(root.join("analytics").join(fresh).is_file());
+}
+
+fn seed_compactable_labels(root: &Path) {
+    use arrow::{
+        array::{Float64Array, Int64Array, StringArray, TimestampMillisecondArray},
+        record_batch::RecordBatch,
+    };
+    use semon_asi::{CompactionPolicy, Store, TableBatch, Update, schema::FACT_LABEL};
+    use std::sync::Arc;
+
+    let mut store = Store::open(root).unwrap();
+    for index in 0..=CompactionPolicy::default().level0_max_files {
+        let label = format!("maintenance-{}-{index}", store.manifest().generation);
+        let batch = RecordBatch::try_new(
+            Arc::new(FACT_LABEL.arrow_schema()),
+            vec![
+                Arc::new(StringArray::from(vec![label])),
+                Arc::new(StringArray::from(vec!["session"])),
+                Arc::new(StringArray::from(vec!["fixture-session"])),
+                Arc::new(StringArray::from(vec!["activity"])),
+                Arc::new(StringArray::from(vec!["coding"])),
+                Arc::new(StringArray::from(vec!["human:fixture"])),
+                Arc::new(Int64Array::from(vec![1])),
+                Arc::new(Float64Array::from(vec![1.0])),
+                Arc::new(TimestampMillisecondArray::from(vec![1]).with_timezone("UTC")),
+                Arc::new(Int64Array::from(vec![1])),
+            ],
+        )
+        .unwrap();
+        let update = Update {
+            tables: vec![TableBatch {
+                table: &FACT_LABEL,
+                batch,
+            }],
+            durable_revision: store.manifest().durable_revision,
+            versions: store.manifest().versions.clone(),
+            ..Update::default()
+        };
+        store.publish(&update).unwrap();
+    }
+}
+
+#[cfg(feature = "asi-query")]
+fn maintenance_query(home: &fixture::Fixture) -> serde_json::Value {
+    let stdout = assert_success(
+        home.command(env!("CARGO_BIN_EXE_semon"))
+            .args([
+                "query",
+                "sql",
+                "SELECT label_id, value FROM fact_label ORDER BY label_id",
+                "--json",
+                "--cache",
+                "state/index.json",
+            ])
+            .output()
+            .unwrap(),
+    );
+    let result: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert!(!result["rows"].as_array().unwrap().is_empty());
+    result["rows"].clone()
 }
 
 #[test]

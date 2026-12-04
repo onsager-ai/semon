@@ -485,6 +485,36 @@ mod tests {
     }
 
     #[test]
+    fn managed_antigravity_fact_compaction_preserves_live_rows() {
+        use crate::schema::{FACT_ANTIGRAVITY_RUN, FACT_ANTIGRAVITY_TRANSCRIPT_STEP};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = open(dir.path());
+        let tables = [&FACT_ANTIGRAVITY_RUN, &FACT_ANTIGRAVITY_TRANSCRIPT_STEP];
+        let uid = "m1/antigravity/a";
+        for (tag, time) in [("first", 1), ("second", 2), ("current", 3)] {
+            let sessions = [(uid, 2)];
+            let mut update = update(&sessions, tag, time);
+            update.tables.extend(tables.iter().map(|&table| TableBatch {
+                table,
+                batch: sample(table, &sessions, tag, time),
+            }));
+            store.publish(&update).unwrap();
+        }
+        let before = all_rows(&store, &tables);
+        assert!(before.iter().all(|rows| rows.values().sum::<usize>() == 2));
+
+        store.compact(&policy()).unwrap().expect("a generation");
+
+        assert_eq!(all_rows(&store, &tables), before);
+        for table in tables {
+            let files: Vec<_> = store.manifest().files_of(table.name).collect();
+            assert_eq!(files.len(), 1, "{}", table.name);
+            assert_eq!(files[0].level, 1, "{}", table.name);
+        }
+    }
+
+    #[test]
     fn a_repeated_compaction_is_a_no_op_that_reads_nothing() {
         let dir = tempfile::tempdir().unwrap();
         let mut store = open(dir.path());

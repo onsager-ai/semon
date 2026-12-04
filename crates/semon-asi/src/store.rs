@@ -193,8 +193,10 @@ pub struct Manifest {
     pub durable_revision: u64,
     /// Live sessions whose native source is gone, by `session_uid`.
     pub source_missing: BTreeMap<String, SourceMissing>,
-    /// Files no generation names any more, with the time of the first such generation.
-    pub unpublished: BTreeMap<String, i64>,
+    /// Files no longer named by the current generation, with a UTC timestamp
+    /// in milliseconds taken after unpublication. `None` (JSON `null`) means
+    /// the grace period has yet to start.
+    pub unpublished: BTreeMap<String, Option<i64>>,
 }
 
 impl Manifest {
@@ -385,7 +387,7 @@ thread_local! {
 /// Exclusive ownership of a store, acquired before opening or recovering it.
 pub struct WriterLock {
     root: PathBuf,
-    file: LockGuard,
+    _file: LockGuard,
 }
 
 impl WriterLock {
@@ -400,7 +402,7 @@ impl WriterLock {
         let file = LockGuard::acquire(file, true)?;
         Ok(Self {
             root: root.to_path_buf(),
-            file,
+            _file: file,
         })
     }
 
@@ -498,7 +500,7 @@ pub struct Store<C: Clock = SystemClock> {
     origin_identity: Option<(String, OriginIdentity)>,
     #[cfg(test)]
     pub(crate) fault: Option<Fault>,
-    _lock: LockGuard,
+    lock: WriterLock,
 }
 
 impl Store<SystemClock> {
@@ -532,8 +534,13 @@ impl<C: Clock> Store<C> {
             origin_identity: None,
             #[cfg(test)]
             fault: None,
-            _lock: lock.file,
+            lock,
         })
+    }
+
+    /// Access receiver metadata operations under this store's writer lock.
+    pub fn writer_lock(&self) -> &WriterLock {
+        &self.lock
     }
 
     /// Bind an admitted local producer in memory; publication persists it.
@@ -830,18 +837,25 @@ impl<C: Clock> Store<C> {
     /// name and fsynced, renamed into place, and the directory is fsynced. The
     /// rename is the publication: from there on this store holds the new manifest
     /// and live map even if the directory fsync fails, so no later generation can
-    /// reuse a number a reader may already see. Unpublication is stamped with the
-    /// time of this publication, not of staging.
+    /// reuse a number a reader may already see.
     pub(crate) fn install(&mut self, staged: Staged) -> Result<()> {
         let Staged {
             mut manifest,
             live,
             dropped,
         } = staged;
-        let now = self.clock.now_ms();
         for path in dropped {
-            manifest.unpublished.entry(path).or_insert(now);
+            manifest.unpublished.entry(path).or_default();
         }
+        self.publish_manifest(manifest, live)?;
+        self.stamp_unpublication()
+    }
+
+    fn publish_manifest(
+        &mut self,
+        manifest: Manifest,
+        live: Option<HashMap<String, i64>>,
+    ) -> Result<()> {
         let temporary = self.analytics.join(MANIFEST_TMP);
         let mut file = File::create(&temporary)?;
         file.write_all(&serde_json::to_vec_pretty(&manifest)?)?;
@@ -856,6 +870,20 @@ impl<C: Clock> Store<C> {
         #[cfg(test)]
         self.inject(Fault::AfterRename)?;
         sync_dir(&self.analytics)
+    }
+
+    fn stamp_unpublication(&mut self) -> Result<()> {
+        if !self.manifest.unpublished.values().any(Option::is_none) {
+            return Ok(());
+        }
+        // Readers could acquire the old manifest until the rename completed.
+        // If the writer stopped after the rename, start the grace period here.
+        let now = self.clock.now_ms();
+        let mut manifest = self.manifest.clone();
+        for at in manifest.unpublished.values_mut() {
+            at.get_or_insert(now);
+        }
+        self.publish_manifest(manifest, None)
     }
 
     #[cfg(test)]
@@ -885,37 +913,53 @@ impl<C: Clock> Store<C> {
             .collect()
     }
 
-    /// Deletes every file unpublished at least [`RETIREMENT_DELAY_MS`] ago and returns
-    /// their paths. The files go first: a crash leaves entries that the next call
-    /// clears, not a manifest that names deleted files.
+    /// Deletes files whose unpublication grace period has elapsed and returns their
+    /// paths. Unlinking first frees space for the manifest update, which removes due
+    /// entries and starts the grace period for unstamped entries. A failed update
+    /// leaves the due entries for the next call to clear.
     pub fn retire(&mut self) -> Result<Vec<String>> {
         let now = self.clock.now_ms();
         let due: Vec<String> = self
             .manifest
             .unpublished
             .iter()
-            .filter(|(_, at)| **at + RETIREMENT_DELAY_MS <= now)
+            .filter(|(_, at)| at.is_some_and(|at| at.saturating_add(RETIREMENT_DELAY_MS) <= now))
             .map(|(path, _)| path.clone())
             .collect();
-        if due.is_empty() {
+        if due.is_empty() && !self.manifest.unpublished.values().any(Option::is_none) {
             return Ok(due);
         }
+        if !due.is_empty() {
+            sync_dir(&self.analytics)?;
+        }
+        let mut parents = BTreeSet::new();
         for path in &due {
-            match fs::remove_file(self.analytics.join(path)) {
+            let target = self.analytics.join(path);
+            if let Some(parent) = target.parent() {
+                parents.insert(parent.to_path_buf());
+            }
+            match fs::remove_file(&target) {
                 Ok(()) => {}
                 Err(error) if error.kind() == ErrorKind::NotFound => {}
                 Err(error) => return Err(error.into()),
+            }
+        }
+        for parent in parents {
+            match sync_dir(&parent) {
+                Ok(()) => {}
+                Err(Error::Io(error))
+                    if error.kind() == ErrorKind::NotFound && !parent.exists() => {}
+                Err(error) => return Err(error),
             }
         }
         let mut manifest = self.manifest.clone();
         for path in &due {
             manifest.unpublished.remove(path);
         }
-        self.install(Staged {
-            manifest,
-            live: None,
-            dropped: Vec::new(),
-        })?;
+        for at in manifest.unpublished.values_mut() {
+            at.get_or_insert(now);
+        }
+        self.publish_manifest(manifest, None)?;
         Ok(due)
     }
 }
@@ -1414,7 +1458,7 @@ mod tests {
         // Generation 1's live map is dropped; its fact files stay named (level 0).
         assert_eq!(
             store.manifest().unpublished,
-            BTreeMap::from([("live/g1.parquet".to_owned(), 1_005)])
+            BTreeMap::from([("live/g1.parquet".to_owned(), Some(1_005))])
         );
     }
 
@@ -1430,7 +1474,7 @@ mod tests {
         store.install(staged).unwrap();
         assert_eq!(
             store.manifest().unpublished,
-            BTreeMap::from([("live/g1.parquet".to_owned(), 8_000)])
+            BTreeMap::from([("live/g1.parquet".to_owned(), Some(8_000))])
         );
     }
 
@@ -1599,6 +1643,109 @@ mod tests {
             Some(store.manifest())
         );
         assert!(store.retire().unwrap().is_empty());
+    }
+
+    #[test]
+    fn retirement_grace_starts_after_the_manifest_rename() {
+        struct RenameClock {
+            root: PathBuf,
+            base: Arc<TestClock>,
+        }
+
+        impl Clock for RenameClock {
+            fn now_ms(&self) -> i64 {
+                // Simulate a 30-second write of generation 2. The earlier time
+                // is observable for as long as readers can open generation 1.
+                let generation = read_manifest(&self.root).unwrap().unwrap().generation;
+                self.base.now_ms() + if generation >= 2 { 30_000 } else { 0 }
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let clock = TestClock::new(1_000_000);
+        let mut store = open(dir.path(), &clock);
+        store.publish(&update(&[(S1, 1)], "a", 0)).unwrap();
+        drop(store);
+
+        let rename_clock = RenameClock {
+            root: dir.path().to_owned(),
+            base: Arc::clone(&clock),
+        };
+        let mut store = Store::open_with_clock(dir.path(), rename_clock).unwrap();
+        store.publish(&update(&[(S1, 1)], "b", 0)).unwrap();
+        let retired = "live/g1.parquet";
+        let manifest = read_manifest(dir.path()).unwrap().unwrap();
+        assert_eq!(manifest.unpublished[retired], Some(1_030_000));
+
+        clock.advance(RETIREMENT_DELAY_MS - 1);
+        assert!(store.retire().unwrap().is_empty());
+        assert!(store.analytics_dir().join(retired).is_file());
+        clock.advance(1);
+        assert_eq!(store.retire().unwrap(), vec![retired.to_owned()]);
+    }
+
+    #[test]
+    fn retirement_recovers_an_unstamped_file_after_a_failed_publication() {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = TestClock::new(0);
+        let mut store = open(dir.path(), &clock);
+        store.publish(&update(&[(S1, 1)], "a", 0)).unwrap();
+        store.fault = Some(Fault::AfterRename);
+        assert!(store.publish(&update(&[(S1, 1)], "b", 0)).is_err());
+        drop(store);
+
+        clock.advance(RETIREMENT_DELAY_MS);
+        let mut store = open(dir.path(), &clock);
+        let retired = "live/g1.parquet";
+        assert!(store.retire().unwrap().is_empty());
+        assert!(store.analytics_dir().join(retired).is_file());
+        let manifest = read_manifest(dir.path()).unwrap().unwrap();
+        assert_eq!(manifest.unpublished[retired], Some(RETIREMENT_DELAY_MS));
+
+        clock.advance(RETIREMENT_DELAY_MS);
+        assert_eq!(store.retire().unwrap(), vec![retired.to_owned()]);
+    }
+
+    #[test]
+    fn retirement_unlinks_due_files_before_stamping_pending_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = TestClock::new(0);
+        let mut store = open(dir.path(), &clock);
+        store.publish(&update(&[(S1, 1)], "a", 0)).unwrap();
+        store.publish(&update(&[(S1, 1)], "b", 0)).unwrap();
+        clock.advance(RETIREMENT_DELAY_MS);
+        store.fault = Some(Fault::AfterRename);
+        assert!(store.publish(&update(&[(S1, 1)], "c", 0)).is_err());
+        let json: serde_json::Value =
+            serde_json::from_slice(&fs::read(store.analytics_dir().join(MANIFEST_FILE)).unwrap())
+                .unwrap();
+        assert_eq!(
+            json["unpublished"],
+            serde_json::json!({"live/g1.parquet": 0, "live/g2.parquet": null})
+        );
+        drop(store);
+
+        let due = "live/g1.parquet";
+        let pending = "live/g2.parquet";
+        let mut store = open(dir.path(), &clock);
+        let before = store.manifest().clone();
+        assert_eq!(before.unpublished[due], Some(0));
+        assert_eq!(before.unpublished[pending], None);
+        assert!(store.analytics_dir().join(due).is_file());
+
+        store.fault = Some(Fault::BeforeRename);
+        assert!(store.retire().is_err());
+        assert!(!store.analytics_dir().join(due).exists());
+        assert!(store.analytics_dir().join(pending).is_file());
+        assert_eq!(read_manifest(dir.path()).unwrap(), Some(before));
+
+        assert_eq!(store.retire().unwrap(), vec![due.to_owned()]);
+        let manifest = read_manifest(dir.path()).unwrap().unwrap();
+        assert_eq!(
+            manifest.unpublished,
+            BTreeMap::from([(pending.to_owned(), Some(RETIREMENT_DELAY_MS))])
+        );
+        assert!(store.analytics_dir().join(pending).is_file());
     }
 
     #[test]
