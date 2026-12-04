@@ -312,10 +312,10 @@ pub(crate) fn require_namespace_ownership(
 
 fn require_namespace_sessions<'a>(
     namespace: &str,
-    uids: impl Iterator<Item = &'a str>,
+    mut uids: impl Iterator<Item = &'a str>,
 ) -> Result<()> {
     let prefix = format!("{namespace}/");
-    if uids.into_iter().any(|uid| !uid.starts_with(&prefix)) {
+    if uids.any(|uid| !uid.starts_with(&prefix)) {
         return Err(Error::invalid(
             "published live sessions do not belong to the analytics namespace",
         ));

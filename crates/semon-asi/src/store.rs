@@ -1721,7 +1721,7 @@ pub(crate) fn write_partition(
     if partition.partition_version == 1 {
         create_durable_dir(dir)?;
     }
-    let mut file = File::create(path)?;
+    let mut file = File::create(&path)?;
     file.write_all(&serde_json::to_vec(partition)?)?;
     file.sync_all()?;
     sync_dir(dir)?;
@@ -1967,9 +1967,7 @@ pub(crate) fn discard_uncommitted(analytics: &Path, committed: &Manifest) -> Res
     ]);
     for dir in dirs {
         let path = analytics.join(dir);
-        discard_directory(&path, committed.generation, true, |name| {
-            generation_of(name)
-        })?;
+        discard_directory(&path, committed.generation, true, generation_of)?;
         if !path.exists() {
             continue;
         }

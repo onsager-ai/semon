@@ -39,8 +39,8 @@ use crate::schema::{
 };
 use crate::store::{
     ANALYTICS_DIR, Clock, FileEntry, LivePartition, LockGuard, Manifest, PartitionManifest,
-    RETIREMENT_DELAY_MS, Store, WriterLock, checked_path, commit_manifest, read_manifest_in,
-    read_partition, read_partition_live, sync_dir, write_partition,
+    RETIREMENT_DELAY_MS, Store, WriterLock, checked_path, commit_manifest, discard_uncommitted,
+    read_manifest_in, read_partition, read_partition_live, sync_dir, write_partition,
 };
 
 /// Room kept for the Parquet footer: a base, plus a share per row group.
@@ -179,6 +179,7 @@ pub fn compact_off_lock(
     let Some(mut current) = read_manifest_in(&analytics)? else {
         return Ok(None);
     };
+    discard_uncommitted(&analytics, &current)?;
     let matches = match &plan.partition {
         Some(partition) => current
             .partitions
@@ -748,6 +749,12 @@ mod tests {
                 .publish(&update(&[(&format!("m1/claude/{suffix}"), 1)], suffix, 0))
                 .unwrap();
         }
+        let uncommitted_generation = store.manifest().generation + 1;
+        let orphan = store
+            .analytics_dir()
+            .join("fact_step/dt=1970-01-01")
+            .join(format!("g{uncommitted_generation}-orphan.parquet"));
+        fs::write(&orphan, b"incomplete").unwrap();
         drop(store);
         while compact_off_lock(
             dir.path(),
@@ -760,6 +767,7 @@ mod tests {
         .unwrap()
         .is_some()
         {}
+        assert!(!orphan.exists());
         READS.with(|reads| reads.set(0));
         assert_eq!(
             compact_off_lock(

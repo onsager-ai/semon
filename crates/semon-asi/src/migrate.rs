@@ -542,7 +542,11 @@ fn backup_durable(from: &Path, to: &Path) -> Result<()> {
     fs::create_dir(&stage)?;
     let result = (|| {
         copy_regular(from, &stage, durable::FILE, true)?;
-        copy_regular(from, &stage, &format!("{}-wal", durable::FILE), false)?;
+        let wal = format!("{}-wal", durable::FILE);
+        copy_regular(from, &stage, &wal, false)?;
+        if stage.join(wal).try_exists()? {
+            durable::checkpoint_staged(&stage.join(durable::FILE))?;
+        }
         durable::Reader::open(&stage)?.backup(&to.join(durable::FILE))
     })();
     let cleanup = fs::remove_dir_all(stage);
@@ -560,7 +564,7 @@ fn copy_regular(source: &Path, target: &Path, relative: &str, required: bool) ->
     let parent = target.parent().expect("copy target parent");
     create_durable_dir(parent)?;
     fs::copy(source_path, &target)?;
-    File::open(target)?.sync_all()?;
+    File::open(&target)?.sync_all()?;
     sync_dir(parent)
 }
 
@@ -640,7 +644,7 @@ mod tests {
                 2,
                 &with_generation(
                     &crate::provenance::TABLE,
-                    &crate::provenance::batch(&provenance([UID])).unwrap(),
+                    &crate::provenance::batch(&provenance([UID].into_iter())).unwrap(),
                     2,
                 )
                 .unwrap(),
@@ -680,11 +684,16 @@ mod tests {
         fs::write(analytics.join("received-status.json"), b"{}").unwrap();
         fs::write(analytics.join("received-rotation"), b"m").unwrap();
         drop(lock);
+        insert_label(root, "fixture");
+        manifest
+    }
+
+    fn insert_label(root: &Path, id: &str) {
         let mut writer = durable::Writer::open(root).unwrap();
         writer
             .insert(
                 "label",
-                "fixture",
+                id,
                 BTreeMap::from([
                     ("target_type".to_owned(), Value::Text("session".into())),
                     ("target_uid".to_owned(), Value::Text(UID.into())),
@@ -697,7 +706,6 @@ mod tests {
                 ]),
             )
             .unwrap();
-        manifest
     }
 
     fn custody_fixture(source: &Path, bundle: &Path, mut manifest: serde_json::Value) {
@@ -757,6 +765,39 @@ mod tests {
         let mut files = BTreeMap::new();
         walk(root, root, &mut files);
         files
+    }
+
+    #[test]
+    fn migrates_uncheckpointed_durable_rows_without_writing_to_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("v9");
+        let destination = dir.path().join("v10");
+        source_fixture(&source);
+
+        let reader = rusqlite::Connection::open_with_flags(
+            source.join(durable::FILE),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        reader.execute_batch("BEGIN").unwrap();
+        let label_count: i64 = reader
+            .query_row("SELECT count(*) FROM label", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(label_count, 1);
+        insert_label(&source, "wal-fixture");
+        let wal = source.join(format!("{}-wal", durable::FILE));
+        assert!(fs::metadata(wal).unwrap().len() > 32);
+        let before = snapshot(&source);
+
+        migrate_v9_to_v10(&source, &destination, None, None).unwrap();
+
+        assert_eq!(snapshot(&source), before);
+        let label = durable::Reader::open(&destination)
+            .unwrap()
+            .body("label", "wal-fixture")
+            .unwrap();
+        assert!(label.is_some());
+        reader.execute_batch("ROLLBACK").unwrap();
     }
 
     #[test]

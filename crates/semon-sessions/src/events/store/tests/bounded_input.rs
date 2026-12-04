@@ -5,9 +5,10 @@ use std::sync::{
     atomic::{AtomicI64, Ordering},
 };
 
-use arrow::array::{Int64Array, StringArray, TimestampMillisecondArray};
+use arrow::array::{Array, Int64Array, StringArray, TimestampMillisecondArray};
 use arrow::util::display::array_value_to_string;
-use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+use parquet::arrow::arrow_reader::{ParquetRecordBatchReader, ParquetRecordBatchReaderBuilder};
+use semon_asi::schema::{GEN_COLUMN, Kind, PartitionKind, SESSION_COLUMN, SESSION_GEN_COLUMN};
 use semon_asi::{
     AdmittedBatch, Clock, InputBudget, PublishProgress, Store, Versions, publish_cycle,
 };
@@ -165,40 +166,102 @@ fn drain(store: &mut Store<TestClock>, input: &mut ObservedInput, budget: InputB
 }
 
 type Rows = BTreeMap<String, BTreeMap<Vec<Option<String>>, usize>>;
+type Generations = BTreeMap<&'static str, BTreeMap<String, i64>>;
+
+fn parquet_batches(path: &Path) -> ParquetRecordBatchReader {
+    ParquetRecordBatchReaderBuilder::try_new(fs::File::open(path).unwrap())
+        .unwrap()
+        .build()
+        .unwrap()
+}
+
+fn partition_generations(path: &Path) -> Generations {
+    let mut live = BTreeMap::from([
+        (GEN_COLUMN, BTreeMap::new()),
+        (SESSION_GEN_COLUMN, BTreeMap::new()),
+    ]);
+    for batch in parquet_batches(path) {
+        let batch = batch.unwrap();
+        let uids = batch
+            .column_by_name(SESSION_COLUMN)
+            .unwrap()
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        for (column, generations) in &mut live {
+            let stamps = batch
+                .column_by_name(column)
+                .unwrap()
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap();
+            for row in 0..batch.num_rows() {
+                if stamps.is_valid(row) {
+                    generations.insert(uids.value(row).to_owned(), stamps.value(row));
+                }
+            }
+        }
+    }
+    live
+}
 
 // Compare actual live Parquet rows, including dimensions, ignoring only the
 // physical publication generation. Dead rows stay in immutable files.
 fn live_rows(store: &Store<TestClock>) -> Rows {
+    let analytics = store.analytics_dir();
+    let manifest = store.manifest();
+    let partitions =
+        semon_asi::store::read_partitions(analytics.parent().unwrap(), manifest).unwrap();
+    let live: BTreeMap<_, _> = manifest
+        .partitions
+        .iter()
+        .map(|(dt, reference)| {
+            (
+                dt.as_str(),
+                partition_generations(&analytics.join(&reference.live_map)),
+            )
+        })
+        .collect();
     let mut result = Rows::new();
     for table in semon_asi::schema::TABLES {
-        if table.kind == semon_asi::schema::Kind::Append {
+        if table.kind == Kind::Append {
             continue;
         }
         let rows = result.entry(table.name.into()).or_default();
-        for file in store.manifest().files_of(table.name) {
-            let reader = ParquetRecordBatchReaderBuilder::try_new(
-                fs::File::open(store.analytics_dir().join(&file.path)).unwrap(),
-            )
-            .unwrap()
-            .build()
-            .unwrap();
-            for batch in reader {
+        let entries = manifest
+            .files_of(table.name)
+            .map(|file| (None, file))
+            .chain(partitions.iter().flat_map(|(dt, partition)| {
+                partition
+                    .files
+                    .iter()
+                    .filter(|file| file.table == table.name)
+                    .map(move |file| (Some(dt.as_str()), file))
+            }));
+        for (dt, file) in entries {
+            for batch in parquet_batches(&analytics.join(&file.path)) {
                 let batch = batch.unwrap();
                 for index in 0..batch.num_rows() {
-                    if table.kind == semon_asi::schema::Kind::Session {
+                    if table.kind == Kind::Session {
                         let uid = batch
-                            .column_by_name("session_uid")
+                            .column_by_name(SESSION_COLUMN)
                             .unwrap()
                             .as_any()
                             .downcast_ref::<StringArray>()
                             .unwrap();
                         let generation = batch
-                            .column_by_name("_gen")
+                            .column_by_name(GEN_COLUMN)
                             .unwrap()
                             .as_any()
                             .downcast_ref::<Int64Array>()
                             .unwrap();
-                        if store.live_map().get(uid.value(index)) != Some(&generation.value(index))
+                        let live_column = match table.partition {
+                            PartitionKind::EventTime(_) => GEN_COLUMN,
+                            PartitionKind::SessionGrain(_) => SESSION_GEN_COLUMN,
+                            PartitionKind::None => unreachable!(),
+                        };
+                        if live[dt.unwrap()][live_column].get(uid.value(index))
+                            != Some(&generation.value(index))
                         {
                             continue;
                         }
@@ -208,7 +271,7 @@ fn live_rows(store: &Store<TestClock>) -> Rows {
                         .fields()
                         .iter()
                         .zip(batch.columns())
-                        .filter(|(field, _)| field.name() != "_gen")
+                        .filter(|(field, _)| field.name() != GEN_COLUMN)
                         .map(|(_, array)| {
                             if array.is_null(index) {
                                 None
@@ -304,6 +367,8 @@ fn bounded_cold_live_rows_equal_one_shot_with_oversize_and_exact_fit() {
         |change| matches!(change, SessionChange::Admitted(session) if session.steps.len() == 5)
     ));
     let expected_rows = live_rows(&expected);
+    assert!(!expected_rows["fact_step"].is_empty());
+    assert!(!expected_rows["dim_session"].is_empty());
     for (index, selected) in [
         budget(1, 1),
         budget(2, 2),

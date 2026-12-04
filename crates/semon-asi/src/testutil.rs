@@ -246,16 +246,13 @@ pub(crate) fn rows_of(
                 .unwrap()
                 .strip_prefix("dt=")
                 .unwrap();
-            if !live_by_dt.contains_key(dt) {
-                live_by_dt.insert(
+            if let std::collections::hash_map::Entry::Vacant(entry) = live_by_dt.entry(dt) {
+                entry.insert(read_partition_live(
+                    analytics,
+                    manifest.generation,
                     dt,
-                    read_partition_live(
-                        analytics,
-                        manifest.generation,
-                        dt,
-                        &manifest.partitions[dt],
-                    )?,
-                );
+                    &manifest.partitions[dt],
+                )?);
             }
             live_by_dt.get(dt)
         } else {
