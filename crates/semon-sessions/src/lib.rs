@@ -237,8 +237,8 @@ pub use union::{
     AccountLink, AccountMenu, AccountWorkspace, AdminLink, Extras, LinkMethod, Refresh, ViewerCore,
 };
 pub use viewer::{
-    SECURITY_HEADERS, ServeOptions, Viewer, ViewerAccess, ViewerAsi, ViewerReply, serve,
-    serve_listener, serve_with_asi,
+    SECURITY_HEADERS, ServeOptions, Viewer, ViewerAccess, ViewerAnalytics, ViewerAsi, ViewerReply,
+    serve, serve_listener, serve_with_asi,
 };
 
 /// Which native custody the calling host may use to recover an Index.
