@@ -45,7 +45,11 @@ impl AntigravityTranscriptSource {
         Ok(())
     }
 
-    pub(super) fn read(&self, conversation_id: &str) -> io::Result<Vec<AntigravityTranscriptStep>> {
+    pub(super) fn read_with_control(
+        &self,
+        conversation_id: &str,
+        control: &crate::ProgressControl,
+    ) -> io::Result<Vec<AntigravityTranscriptStep>> {
         let conversation = Path::new(conversation_id);
         if conversation.file_name() != Some(conversation.as_os_str()) {
             return Err(invalid("invalid conversation ID"));
@@ -66,7 +70,12 @@ impl AntigravityTranscriptSource {
         let mut seen = HashSet::new();
         let mut steps = Vec::new();
         let mut line = Vec::new();
+        let mut lines = 0_u64;
         while remaining > 0 {
+            if lines.is_multiple_of(256) {
+                control.check()?;
+            }
+            lines += 1;
             line.clear();
             let count = reader
                 .by_ref()
@@ -150,7 +159,7 @@ mod tests {
             account_root,
             conversation_id: None,
         };
-        let steps = source.read("fixture");
+        let steps = source.read_with_control("fixture", &crate::ProgressControl::default());
         fs::remove_dir_all(&source.account_root).unwrap();
         let indices: Vec<_> = steps
             .unwrap()

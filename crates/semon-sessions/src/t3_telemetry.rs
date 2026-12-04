@@ -18,6 +18,7 @@ use semon_asi::projection::t3::{
 use serde::Deserialize;
 
 use crate::{
+    ProgressControl,
     facts::RepoId,
     repo::repo_id,
     t3_extractors::{Extractor, MESSAGE_COLUMNS, MessageContext, eta::EtaExtractor, open_regular},
@@ -151,10 +152,22 @@ const MESSAGE_KEYS: &str = "
      ORDER BY unixepoch(m.created_at, 'subsec') DESC, m.message_id DESC";
 
 pub(crate) fn read(path: &Path, home: Option<&Path>, use_local_git: bool) -> io::Result<Snapshot> {
-    let mut snapshot = read_snapshot(path).map_err(|error| source_error("T3 telemetry", error))?;
+    read_with_control(path, home, use_local_git, &ProgressControl::default())
+}
+
+pub(crate) fn read_with_control(
+    path: &Path,
+    home: Option<&Path>,
+    use_local_git: bool,
+    control: &ProgressControl,
+) -> io::Result<Snapshot> {
+    control.check()?;
+    let mut snapshot = read_snapshot_with_control(path, control)
+        .map_err(|error| source_error("T3 telemetry", error))?;
     if use_local_git {
         let mut repo_keys = HashMap::new();
         for thread in &mut snapshot.threads {
+            control.check()?;
             if let Some(workspace) = thread.workspace_root.as_deref() {
                 thread.repo_key = repo_keys
                     .entry(workspace)
@@ -172,17 +185,22 @@ pub(crate) fn read(path: &Path, home: Option<&Path>, use_local_git: bool) -> io:
         .map(std::path::PathBuf::from)
         .or_else(|| crate::facts::env_home().map(|home| Path::new(&home).join(".local/state")))
     {
-        snapshot.prompt_triage = read_prompt_triage(
+        snapshot.prompt_triage = read_prompt_triage_with_control(
             &state.join("agent-workbench/prompt-triage"),
             DateTime::<Utc>::from(SystemTime::now()),
             30,
-        );
+            control,
+        )?;
     }
     Ok(snapshot)
 }
 
-fn read_snapshot(path: &Path) -> rusqlite::Result<Snapshot> {
+fn read_snapshot_with_control(
+    path: &Path,
+    control: &ProgressControl,
+) -> rusqlite::Result<Snapshot> {
     let db = open_source(path)?;
+    control.install_sqlite_progress(&db)?;
     let mut threads = rows(&db, THREADS, |row| {
         Ok(Thread {
             thread_id: row.get(0)?,
@@ -245,14 +263,24 @@ fn read_snapshot(path: &Path) -> rusqlite::Result<Snapshot> {
         runs,
         ..Snapshot::default()
     };
-    read_messages(&db, &mut snapshot, MAX_WB_MESSAGES)?;
+    read_messages_with_control(&db, &mut snapshot, MAX_WB_MESSAGES, control)?;
     Ok(snapshot)
 }
 
+#[cfg(test)]
 fn read_messages(
     db: &Connection,
     snapshot: &mut Snapshot,
     message_cap: usize,
+) -> rusqlite::Result<()> {
+    read_messages_with_control(db, snapshot, message_cap, &ProgressControl::default())
+}
+
+fn read_messages_with_control(
+    db: &Connection,
+    snapshot: &mut Snapshot,
+    message_cap: usize,
+    control: &ProgressControl,
 ) -> rusqlite::Result<()> {
     let mut keys = db.prepare(MESSAGE_KEYS)?;
     let mut keys = keys.query([])?;
@@ -263,6 +291,7 @@ fn read_messages(
     let mut open_tasks = Vec::new();
     let mut recent = Vec::new();
     while let Some(key) = keys.next()? {
+        control.check_sqlite()?;
         let id = crate::t3_extractors::text(key, 0)?;
         let mut rows = by_id.query([id])?;
         let row = rows.next()?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
@@ -340,14 +369,25 @@ struct TriageAuditRow {
 
 /// Read the UTC-dated, metadata-only AWB prompt triage audit files.
 pub fn read_prompt_triage(dir: &Path, now: DateTime<Utc>, days: u64) -> Vec<PromptTriageEntry> {
+    read_prompt_triage_with_control(dir, now, days, &ProgressControl::default())
+        .expect("default progress control cannot cancel")
+}
+
+fn read_prompt_triage_with_control(
+    dir: &Path,
+    now: DateTime<Utc>,
+    days: u64,
+    control: &ProgressControl,
+) -> io::Result<Vec<PromptTriageEntry>> {
     const MAX_LINE_BYTES: u64 = 4096;
     const MAX_FILE_BYTES: u64 = 6 * 1024 * 1024;
     if !std::fs::symlink_metadata(dir).is_ok_and(|metadata| metadata.is_dir()) {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let mut newest = BTreeMap::new();
     let mut sequence = 0_u64;
     for days_ago in 0..days {
+        control.check()?;
         let Some(date) = now.date_naive().checked_sub_days(Days::new(days_ago)) else {
             break;
         };
@@ -363,7 +403,10 @@ pub fn read_prompt_triage(dir: &Path, now: DateTime<Utc>, days: u64) -> Vec<Prom
         }
         let mut reader = BufReader::new(file.take(metadata.len()));
         let mut line = Vec::new();
-        loop {
+        for index in 0_u64.. {
+            if index.is_multiple_of(256) {
+                control.check()?;
+            }
             line.clear();
             let Ok(count) = reader
                 .by_ref()
@@ -410,7 +453,7 @@ pub fn read_prompt_triage(dir: &Path, now: DateTime<Utc>, days: u64) -> Vec<Prom
             break;
         }
     }
-    newest.into_values().rev().collect()
+    Ok(newest.into_values().rev().collect())
 }
 
 fn resolve_roots(threads: &mut [Thread]) {
@@ -470,6 +513,9 @@ pub(crate) fn open_source(path: &Path) -> rusqlite::Result<Connection> {
 pub(crate) fn source_error(source: &str, error: rusqlite::Error) -> io::Error {
     // SQLite errors can include source paths or payload-derived values.
     let code = error.sqlite_error_code();
+    if code == Some(rusqlite::ErrorCode::OperationInterrupted) {
+        return io::Error::new(io::ErrorKind::Interrupted, format!("{source} cancelled"));
+    }
     io::Error::other(format!("{source} read refused ({code:?})"))
 }
 

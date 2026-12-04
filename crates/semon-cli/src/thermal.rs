@@ -35,7 +35,7 @@ impl Thermal {
         }
     }
 
-    pub(crate) fn wait_if_hot(&self, stop: &Stop, notifier: &mut Notifier) {
+    pub(crate) fn wait_if_hot(&self, stop: &Stop, notifier: &Notifier) {
         let Some(sensor) = &self.sensor else {
             return;
         };

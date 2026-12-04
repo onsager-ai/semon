@@ -440,8 +440,24 @@ pub struct WriterLock {
 impl WriterLock {
     /// Retry contention for up to `wait`; all other failures surface immediately.
     pub fn acquire_with_wait(root: &Path, wait: Duration) -> Result<Self> {
+        Self::acquire_with_wait_until(root, wait, || false)
+    }
+
+    /// Wait for writer ownership while giving the caller a chance to stop.
+    pub fn acquire_with_wait_until(
+        root: &Path,
+        wait: Duration,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<Self> {
         let started = Instant::now();
         loop {
+            if cancelled() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Interrupted,
+                    "analytics writer lock wait cancelled",
+                )
+                .into());
+            }
             match Self::acquire(root) {
                 Err(Error::WriterBusy) => {
                     let remaining = wait.saturating_sub(started.elapsed());
@@ -1401,6 +1417,21 @@ mod tests {
                 pending_backlog: 0,
                 state: SourceState::Healthy,
             }
+        );
+    }
+
+    #[test]
+    fn writer_lock_wait_can_be_cancelled() {
+        let dir = tempfile::tempdir().unwrap();
+        let _held = WriterLock::acquire(dir.path()).unwrap();
+        let checks = std::cell::Cell::new(0);
+        let result =
+            WriterLock::acquire_with_wait_until(dir.path(), Duration::from_secs(30), || {
+                checks.set(checks.get() + 1);
+                checks.get() > 1
+            });
+        assert!(
+            matches!(result, Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::Interrupted)
         );
     }
 

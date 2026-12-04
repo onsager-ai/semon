@@ -67,14 +67,37 @@ impl<C: Clock> Store<C> {
     /// number, or `None` when there was nothing to do. A run handles a bounded
     /// amount of input; call again while it returns a generation to finish.
     pub fn compact(&mut self, policy: &CompactionPolicy) -> Result<Option<u64>> {
+        self.compact_with_progress(policy, || false, || {})
+    }
+
+    /// Stop between units of work, leaving the published generation intact.
+    pub fn compact_with_progress(
+        &mut self,
+        policy: &CompactionPolicy,
+        cancelled: impl Fn() -> bool,
+        mut on_progress: impl FnMut(),
+    ) -> Result<Option<u64>> {
+        let mut proceed = || {
+            if cancelled() {
+                return false;
+            }
+            on_progress();
+            !cancelled()
+        };
+        if cancelled() {
+            return Ok(None);
+        }
         discard_uncommitted(&self.analytics, self.manifest.generation)?;
-        if self.count_unknown_dead_rows(policy)? {
+        if self.count_unknown_dead_rows(policy, &mut proceed)? {
             return Ok(Some(self.manifest.generation));
         }
         let generation = self.manifest.generation + 1;
         let mut dropped: HashSet<String> = HashSet::new();
         let mut added: Vec<FileEntry> = Vec::new();
         for table in TABLES.iter().copied().chain([&crate::provenance::TABLE]) {
+            if !proceed() {
+                break;
+            }
             if matches!(table.kind, Kind::Dimension | Kind::OriginSnapshot) {
                 continue;
             }
@@ -82,8 +105,16 @@ impl<C: Clock> Store<C> {
             if inputs.is_empty() {
                 continue;
             }
-            added.extend(self.merge(table, &inputs, generation, policy)?);
+            let Some(outputs) = self.merge(table, &inputs, generation, policy, &mut proceed)?
+            else {
+                break;
+            };
+            added.extend(outputs);
             dropped.extend(inputs.into_iter().map(|file| file.path));
+        }
+        if cancelled() {
+            discard_uncommitted(&self.analytics, self.manifest.generation)?;
+            return Ok(None);
         }
         if dropped.is_empty() {
             return Ok(None);
@@ -102,6 +133,10 @@ impl<C: Clock> Store<C> {
         manifest.generation = generation;
         let dropped = self.dropped_paths(&files, manifest.live_map.as_deref());
         manifest.files = files;
+        if cancelled() {
+            discard_uncommitted(&self.analytics, self.manifest.generation)?;
+            return Ok(None);
+        }
         self.install(Staged {
             manifest,
             live: None,
@@ -112,11 +147,18 @@ impl<C: Clock> Store<C> {
 
     /// Counts dead rows of the level-1 files whose count a publication invalidated,
     /// and records them. Files with a known count are not read.
-    fn count_unknown_dead_rows(&mut self, policy: &CompactionPolicy) -> Result<bool> {
+    fn count_unknown_dead_rows(
+        &mut self,
+        policy: &CompactionPolicy,
+        proceed: &mut impl FnMut() -> bool,
+    ) -> Result<bool> {
         let mut manifest = self.manifest.clone();
         let mut changed = false;
         let mut memory = 0u64;
         for file in &mut manifest.files {
+            if !proceed() {
+                return Ok(false);
+            }
             let session_table = file.table == crate::provenance::TABLE.name
                 || TABLES
                     .iter()
@@ -129,6 +171,9 @@ impl<C: Clock> Store<C> {
                 memory = memory.saturating_add(file.memory);
                 changed = true;
             }
+        }
+        if changed && !proceed() {
+            return Ok(false);
         }
         if changed {
             self.install(Staged {
@@ -211,10 +256,14 @@ impl<C: Clock> Store<C> {
         inputs: &[FileEntry],
         generation: u64,
         policy: &CompactionPolicy,
-    ) -> Result<Vec<FileEntry>> {
+        proceed: &mut impl FnMut() -> bool,
+    ) -> Result<Option<Vec<FileEntry>>> {
         let schema: SchemaRef = Arc::new(table.file_schema());
         let mut batches = Vec::new();
         for file in inputs {
+            if !proceed() {
+                return Ok(None);
+            }
             for batch in read_batches(&self.analytics.join(&file.path), None)? {
                 let batch = if table.kind == Kind::Session {
                     let live = BooleanArray::from(self.live_flags(&batch)?);
@@ -228,7 +277,7 @@ impl<C: Clock> Store<C> {
         let merged = concat_batches(&schema, &batches)?;
         drop(batches);
         if merged.num_rows() == 0 {
-            return Ok(Vec::new());
+            return Ok(Some(Vec::new()));
         }
         let order = UInt32Array::from(sort_order(table, &merged)?);
         let sorted = take_record_batch(&merged, &order)?;
@@ -244,6 +293,9 @@ impl<C: Clock> Store<C> {
         let mut outputs = Vec::new();
         let mut next = 0;
         while next < groups.len() {
+            if !proceed() {
+                return Ok(None);
+            }
             let path = format!("{}/g{generation}-{}.parquet", table.name, outputs.len());
             let run = WriteRun {
                 path: self.analytics.join(&path),
@@ -278,7 +330,7 @@ impl<C: Clock> Store<C> {
                 dead: Some(0),
             });
         }
-        Ok(outputs)
+        Ok(Some(outputs))
     }
 }
 
@@ -426,6 +478,30 @@ mod tests {
         let names: Vec<String> = range.map(session).collect();
         let sessions: Vec<(&str, usize)> = names.iter().map(|name| (name.as_str(), 1)).collect();
         store.publish(&update_all(&sessions, tag, 0)).unwrap();
+    }
+
+    #[test]
+    fn cancellation_during_compaction_keeps_the_published_generation() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = open(dir.path());
+        for index in 0..3 {
+            publish_range(&mut store, index..index + 1, &format!("checkpoint-{index}"));
+        }
+        let generation = store.manifest().generation;
+        let ticks = std::cell::Cell::new(0);
+        assert_eq!(
+            store
+                .compact_with_progress(
+                    &policy(),
+                    || ticks.get() >= 5,
+                    || ticks.set(ticks.get() + 1)
+                )
+                .unwrap(),
+            None
+        );
+        assert_eq!(ticks.get(), 5);
+        assert_eq!(store.manifest().generation, generation);
+        assert!(store.compact(&policy()).unwrap().is_some());
     }
 
     #[test]

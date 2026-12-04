@@ -143,6 +143,7 @@ pub struct AnalyticsWriterConfig {
     /// Bounded policy used for one compaction attempt after each publication.
     pub compaction_policy: CompactionPolicy,
     pub retirement: RetirementSchedule,
+    pub control: crate::ProgressControl,
 }
 
 impl AnalyticsWriterConfig {
@@ -165,6 +166,7 @@ impl AnalyticsWriterConfig {
             live_only: false,
             compaction_policy: CompactionPolicy::default(),
             retirement: RetirementSchedule::Periodic,
+            control: crate::ProgressControl::default(),
         }
     }
 }
@@ -594,9 +596,13 @@ pub struct Owner {
 }
 
 impl Owner {
-    pub(crate) fn acquire_qualified(root: &Path, lock_wait: Duration) -> semon_asi::Result<Self> {
+    pub(crate) fn acquire_qualified_until(
+        root: &Path,
+        lock_wait: Duration,
+        cancelled: impl Fn() -> bool,
+    ) -> semon_asi::Result<Self> {
         Ok(Self {
-            lock: WriterLock::acquire_with_wait(root, lock_wait)?,
+            lock: WriterLock::acquire_with_wait_until(root, lock_wait, cancelled)?,
             clock: Arc::new(semon_asi::SystemClock),
         })
     }
@@ -672,7 +678,7 @@ impl Owner {
         };
         let bounded = config.max_batches.is_some() || config.max_wall_time.is_some();
         let resume_input = if bounded {
-            WarehouseAnalyticsInput::open_resume_for(
+            WarehouseAnalyticsInput::open_resume_for_with_control(
                 &options,
                 &config.namespace,
                 &config.storage_namespace,
@@ -682,6 +688,7 @@ impl Owner {
                     .checkpoints
                     .get(&config.namespace)
                     .map(String::as_str),
+                config.control.clone(),
             )
             .map_err(|error| format!("analytics drain resume: {error}"))?
             .map(|input| {
@@ -701,10 +708,11 @@ impl Owner {
             Some(store),
             resume_input,
             move |config| {
-                WarehouseAnalyticsInput::open_for(
+                WarehouseAnalyticsInput::open_for_with_control(
                     &options,
                     &config.namespace,
                     &config.storage_namespace,
+                    config.control.clone(),
                 )
                 .map(|input| {
                     input
@@ -726,11 +734,22 @@ impl Owner {
         config: &AnalyticsWriterConfig,
         sources: &crate::ManagedAntigravitySources,
     ) -> Result<u64, String> {
+        self.materialize_managed_antigravity_with_control(config, sources, &config.control)
+    }
+
+    pub fn materialize_managed_antigravity_with_control(
+        self,
+        config: &AnalyticsWriterConfig,
+        sources: &crate::ManagedAntigravitySources,
+        control: &crate::ProgressControl,
+    ) -> Result<u64, String> {
+        control.check().map_err(|error| error.to_string())?;
         let (_, mut store) = self.bind(config)?;
         let mut sessions = sources
-            .read(&config.namespace)
+            .read_with_control(&config.namespace, control)
             .map_err(|error| error.to_string())?;
         for session in &mut sessions {
+            control.check().map_err(|error| error.to_string())?;
             session.session.machine_display_name = config.machine_display_name.clone();
         }
         semon_asi::publish::publish_managed_antigravity(
@@ -740,7 +759,7 @@ impl Owner {
             target_versions(),
         )
         .map_err(|error| error.to_string())?;
-        maintain_snapshot(&mut store, &config.compaction_policy)
+        maintain_snapshot_with_control(&mut store, &config.compaction_policy, control)
     }
 
     /// Read and publish one metadata-only snapshot of this machine's T3 database.
@@ -750,15 +769,30 @@ impl Owner {
         options: &Options,
         path: &Path,
     ) -> Result<u64, String> {
+        self.materialize_t3_with_control(config, options, path, &config.control)
+    }
+
+    pub fn materialize_t3_with_control(
+        self,
+        config: &AnalyticsWriterConfig,
+        options: &Options,
+        path: &Path,
+        control: &crate::ProgressControl,
+    ) -> Result<u64, String> {
+        control.check().map_err(|error| error.to_string())?;
         let machine = crate::model::local_hostname(options);
         let use_local_git = options.facts.is_none();
         let home = use_local_git.then(crate::facts::env_home).flatten();
-        let snapshot =
-            crate::read_t3_telemetry(path, home.as_deref().map(Path::new), use_local_git)
-                .map_err(|error| error.to_string())?;
+        let snapshot = crate::t3_telemetry::read_with_control(
+            path,
+            home.as_deref().map(Path::new),
+            use_local_git,
+            control,
+        )
+        .map_err(|error| error.to_string())?;
         let bytes = local_t3_sidecar_bytes(&snapshot)?;
         let (_, mut store) = self.bind(config)?;
-        let generation = Self::publish_t3(&mut store, config, &machine, snapshot)?;
+        let generation = Self::publish_t3(&mut store, config, &machine, snapshot, control)?;
         write_local_t3_snapshot(&config.store_root, &bytes)
             .map_err(|error| format!("local T3 telemetry snapshot: {error}"))?;
         Ok(generation)
@@ -772,7 +806,7 @@ impl Owner {
         snapshot: semon_asi::projection::t3::Snapshot,
     ) -> Result<u64, String> {
         let (_, mut store) = self.bind(config)?;
-        Self::publish_t3(&mut store, config, machine_key, snapshot)
+        Self::publish_t3(&mut store, config, machine_key, snapshot, &config.control)
     }
 
     fn publish_t3(
@@ -780,7 +814,9 @@ impl Owner {
         config: &AnalyticsWriterConfig,
         machine_key: &str,
         snapshot: semon_asi::projection::t3::Snapshot,
+        control: &crate::ProgressControl,
     ) -> Result<u64, String> {
+        control.check().map_err(|error| error.to_string())?;
         let previous_generation = store.manifest().generation;
         let enrollment = config
             .origin_identity
@@ -797,7 +833,7 @@ impl Owner {
         if generation == previous_generation {
             return Ok(generation);
         }
-        maintain_snapshot(store, &config.compaction_policy)
+        maintain_snapshot_with_control(store, &config.compaction_policy, control)
     }
 
     fn bind(
@@ -846,12 +882,19 @@ impl Owner {
     }
 }
 
-fn maintain_snapshot(store: &mut LocalStore, policy: &CompactionPolicy) -> Result<u64, String> {
+fn maintain_snapshot_with_control(
+    store: &mut LocalStore,
+    policy: &CompactionPolicy,
+    control: &crate::ProgressControl,
+) -> Result<u64, String> {
+    if control.is_stopped() {
+        return Ok(store.manifest().generation);
+    }
     store
         .retire()
         .map_err(|error| format!("analytics retirement: {error}"))?;
     store
-        .compact(policy)
+        .compact_with_progress(policy, || control.is_stopped(), || control.tick())
         .map_err(|error| format!("analytics compaction: {error}"))?;
     Ok(store.manifest().generation)
 }
@@ -1420,11 +1463,11 @@ where
             Operation::Compact => {
                 #[cfg(test)]
                 compact_started(&shared);
-                match store
-                    .as_mut()
-                    .expect("opened store")
-                    .compact(&config.compaction_policy)
-                {
+                match store.as_mut().expect("opened store").compact_with_progress(
+                    &config.compaction_policy,
+                    || config.control.is_stopped(),
+                    || config.control.tick(),
+                ) {
                     Ok(_) => {
                         let chain = scheduler.active.as_ref().expect("active compaction chain");
                         let budget_reached = config

@@ -18,8 +18,8 @@ use semon_push::{
 };
 use semon_sessions::analytics_writer::{RetirementDeadline, RetirementSchedule};
 use semon_sessions::{
-    AnalyticsWriterConfig, InputRoot, Options, ReceivedAnalyticsSource, ReceivedMachines,
-    WarehouseAnalyticsInput,
+    AnalyticsWriterConfig, InputRoot, Options, ProgressControl, ReceivedAnalyticsSource,
+    ReceivedMachines, WarehouseAnalyticsInput,
 };
 
 use crate::{
@@ -172,8 +172,23 @@ impl WatchProgress {
     fn before_work(&mut self, stop: &Stop, status: &str) {
         if !stop.is_stopped() {
             self.notifier.watchdog_force(status);
-            self.thermal.wait_if_hot(stop, &mut self.notifier);
+            self.thermal.wait_if_hot(stop, &self.notifier);
         }
+    }
+}
+
+fn work_control(
+    stop: &Stop,
+    progress: Option<&mut WatchProgress>,
+    status: String,
+) -> ProgressControl {
+    let on_progress = progress.map(|progress| {
+        progress.before_work(stop, &status);
+        progress.notifier.ticker(status)
+    });
+    ProgressControl {
+        stop: Some(stop.flag()),
+        on_progress,
     }
 }
 
@@ -529,11 +544,15 @@ impl Materialization<'_> {
                 && !self.selection.no_local
                 && started.elapsed() >= next_antigravity
             {
-                progress.before_work(stop, "materializing managed Antigravity");
+                let control = work_control(
+                    stop,
+                    Some(progress),
+                    "materializing managed Antigravity".into(),
+                );
                 if stop.is_stopped() {
                     break;
                 }
-                self.materialize_antigravity(sources, stop)?;
+                self.materialize_antigravity(sources, stop, control)?;
                 progress
                     .notifier
                     .watchdog_force("managed Antigravity finished");
@@ -589,17 +608,19 @@ impl Materialization<'_> {
         }
         retire_received_if_due(root, stop, retirement);
         if self.machines.is_some() {
-            let lock = WriterLock::acquire_with_wait(root, args.lock_wait).map_err(|error| {
-                if matches!(error, semon_asi::Error::WriterBusy) {
-                    semon_sessions::analytics::Error {
-                        kind: semon_sessions::analytics::ErrorKind::WriterBusy,
-                        stage: semon_sessions::analytics::Stage::Ownership,
-                    }
-                    .to_string()
-                } else {
-                    error.to_string()
-                }
-            })?;
+            let lock =
+                WriterLock::acquire_with_wait_until(root, args.lock_wait, || stop.is_stopped())
+                    .map_err(|error| {
+                        if matches!(error, semon_asi::Error::WriterBusy) {
+                            semon_sessions::analytics::Error {
+                                kind: semon_sessions::analytics::ErrorKind::WriterBusy,
+                                stage: semon_sessions::analytics::Stage::Ownership,
+                            }
+                            .to_string()
+                        } else {
+                            error.to_string()
+                        }
+                    })?;
             let write_metadata = |lock: &WriterLock| {
                 if let Some(key) = last_served {
                     lock.write_received_rotation(key)
@@ -669,6 +690,7 @@ impl Materialization<'_> {
         &self,
         sources: &semon_sessions::ManagedAntigravitySources,
         stop: &Stop,
+        control: ProgressControl,
     ) -> Result<(), String> {
         let index = semon_sessions::analytics_index_path(&self.local.cache);
         let initialized = semon_sessions::analytics::initialize_shared(
@@ -684,6 +706,7 @@ impl Materialization<'_> {
         let mut identity = semon_sessions::local_analytics_identity(&self.local);
         identity.analytics_namespace = Some(namespace.clone());
         config.origin_identity = Some(identity);
+        config.control = control;
         let generation = initialized
             .owner
             .materialize_managed_antigravity(&config, sources)?;
@@ -784,9 +807,11 @@ impl Materialization<'_> {
             .filter(|target| !no_local || target.received.is_some())
         {
             let key = target.key();
-            if let Some(progress) = progress.as_deref_mut() {
-                progress.before_work(stop, &format!("materializing T3 telemetry machine={key}"));
-            }
+            let control = work_control(
+                stop,
+                progress.as_deref_mut(),
+                format!("materializing T3 telemetry machine={key}"),
+            );
             if stop.is_stopped() {
                 break;
             }
@@ -841,6 +866,7 @@ impl Materialization<'_> {
             }
             let mut config = AnalyticsWriterConfig::new(namespace, index, root);
             config.origin_identity = Some(target.identity);
+            config.control = control;
             let generation = match snapshot {
                 Some((label, snapshot)) => initialized
                     .owner
@@ -1216,9 +1242,11 @@ fn drain_targets<'a>(
         first = false;
         let index = semon_sessions::analytics_index_path(&target.options.cache);
         let machine = target.key();
-        if let Some(progress) = progress.as_deref_mut() {
-            progress.before_work(stop, &format!("materializing sessions machine={machine}"));
-        }
+        let control = work_control(
+            stop,
+            progress.as_deref_mut(),
+            format!("materializing sessions machine={machine}"),
+        );
         if stop.is_stopped() {
             break;
         }
@@ -1251,6 +1279,7 @@ fn drain_targets<'a>(
         config.machine_display_name = target.display_name.clone();
         config.origin_identity = Some(target.identity.clone());
         config.input_budget = args.input_budget;
+        config.control = control.clone();
         config.live_only = live_only;
         // A bounded pass gives each origin one batch before returning to an
         // unfinished origin. The global budget counts only input batches.
@@ -1266,7 +1295,7 @@ fn drain_targets<'a>(
             .owner
             .start_warehouse(config, target.options.clone())?;
         let result = if live_only {
-            drain_warehouse(&writer, target.options, machine, stop)
+            drain_warehouse(&writer, target.options, machine, stop, &control)
         } else {
             publish_materialization(&writer, stop)
         };

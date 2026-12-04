@@ -109,8 +109,20 @@ impl Daemon {
             unsafe { libc::kill(self.child.id() as libc::pid_t, libc::SIGTERM) },
             0
         );
-        self.wait_for("STOPPING=1");
-        assert!(self.child.wait().unwrap().success(), "{}", self.output());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        self.wait_until("STOPPING=1", deadline);
+        loop {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                assert!(status.success(), "{}", self.output());
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "child did not exit: {}",
+                self.output()
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
         self.output()
     }
 }
@@ -299,6 +311,46 @@ fn debounce_coalesces_pushes_and_a_wake_during_work_gets_another_pass() {
     while let Some(message) = daemon.receive(until) {
         assert_ne!(message, SESSIONS, "a coalesced wake started an extra pass");
     }
+    daemon.terminate();
+}
+
+#[test]
+fn term_interrupts_the_writer_lock_wait() {
+    let home = fixture::Fixture::new();
+    let lock =
+        semon_asi::store::WriterLock::acquire(&home.root.join("state/analytics-store")).unwrap();
+    let mut command = watch_command(&home);
+    command.args(["--lock-wait-secs", "30"]);
+    let daemon = Daemon::start(command, &home.root);
+    daemon.wait_for("WATCHDOG=1\nSTATUS=materializing sessions machine=local");
+    daemon.terminate();
+    drop(lock);
+}
+
+#[test]
+fn an_active_t3_sqlite_query_pings_the_watchdog_and_handles_term() {
+    let home = fixture::Fixture::new();
+    let t3 = home.root.join("slow.sqlite");
+    rusqlite::Connection::open(&t3)
+        .unwrap()
+        .execute_batch(concat!(
+            include_str!("../../../tests/fixtures/compatibility/t3-telemetry.sql"),
+            "ALTER TABLE projection_projects RENAME TO projects;
+         CREATE VIEW projection_projects AS
+         SELECT project_id, (
+            WITH RECURSIVE work(n) AS (
+                SELECT 1 UNION ALL SELECT n+1 FROM work WHERE n < 1000000000
+            ) SELECT CAST(sum(n) AS TEXT) || title FROM work
+         ) AS title, workspace_root FROM projects;"
+        ))
+        .unwrap();
+    let mut command = watch_command(&home);
+    command.arg("--t3-db").arg(t3);
+    let daemon = Daemon::start(command, &home.root);
+    let active = "WATCHDOG=1\nSTATUS=materializing T3 telemetry machine=local";
+    daemon.wait_for(active);
+    daemon.wait_for(active);
+    daemon.wait_for(active);
     daemon.terminate();
 }
 

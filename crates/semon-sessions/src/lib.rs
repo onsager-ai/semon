@@ -9,6 +9,10 @@ use std::{
     env, fs,
     io::{self, BufRead, BufReader, Write},
     path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -34,6 +38,71 @@ pub use managed_antigravity::{
 };
 pub use model::observed_local_hostname;
 pub use t3_extractors::{Evaluation as T3ExtractorEvaluation, eval_extractor};
+
+/// Cancellation and watchdog callbacks for synchronous materialization work.
+#[derive(Clone, Default)]
+pub struct ProgressControl {
+    pub stop: Option<Arc<AtomicBool>>,
+    pub on_progress: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+impl std::fmt::Debug for ProgressControl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProgressControl")
+            .field("stopped", &self.is_stopped())
+            .finish_non_exhaustive()
+    }
+}
+
+impl ProgressControl {
+    pub fn is_stopped(&self) -> bool {
+        self.stop
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Relaxed))
+    }
+
+    pub fn tick(&self) {
+        if !self.is_stopped()
+            && let Some(tick) = &self.on_progress
+        {
+            tick();
+        }
+    }
+
+    pub fn check(&self) -> io::Result<()> {
+        if self.is_stopped() {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "materialization cancelled",
+            ));
+        }
+        self.tick();
+        Ok(())
+    }
+
+    pub fn install_sqlite_progress(&self, db: &rusqlite::Connection) -> rusqlite::Result<()> {
+        if self.stop.is_some() || self.on_progress.is_some() {
+            let control = self.clone();
+            db.progress_handler(
+                10_000,
+                Some(move || {
+                    control.tick();
+                    control.is_stopped()
+                }),
+            )?;
+        }
+        Ok(())
+    }
+
+    fn check_sqlite(&self) -> rusqlite::Result<()> {
+        self.check().map_err(|_| {
+            rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_INTERRUPT),
+                None,
+            )
+        })
+    }
+}
 
 /// Read the metadata-only T3 projection from one native SQLite snapshot.
 pub fn read_t3_telemetry(
@@ -108,6 +177,7 @@ pub fn analytics_index_path(cache: &Path) -> PathBuf {
 pub use causal_trace::session_causal_trace;
 pub use origin_projection::{
     SqliteAnalyticsInput, WarehouseAnalyticsInput, admit_warehouse, admit_warehouse_for,
+    admit_warehouse_for_with_control,
 };
 pub use overview::{
     OverviewSource, overview_source_key, session_home_details_with_mode, session_overview_reply,

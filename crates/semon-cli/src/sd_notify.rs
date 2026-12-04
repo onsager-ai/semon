@@ -1,19 +1,43 @@
 //! Systemd notifications driven by the materializer's own progress.
 
+use std::sync::Arc;
+
 #[cfg(unix)]
 use std::{
     os::unix::{ffi::OsStrExt, net::UnixDatagram},
     path::PathBuf,
+    sync::atomic::{AtomicU64, Ordering},
     time::{Duration, Instant},
 };
 
+#[derive(Clone)]
 pub(crate) struct Notifier {
     #[cfg(unix)]
+    inner: Arc<NotifierInner>,
+}
+
+#[cfg(unix)]
+struct NotifierInner {
     socket: Option<(UnixDatagram, PathBuf)>,
-    #[cfg(unix)]
     interval: Duration,
-    #[cfg(unix)]
-    last_ping: Option<Instant>,
+    started: Instant,
+    last_ping_ms: AtomicU64,
+}
+
+#[cfg(unix)]
+impl NotifierInner {
+    fn new(socket: Option<(UnixDatagram, PathBuf)>, interval: Duration) -> Self {
+        Self {
+            socket,
+            interval,
+            started: Instant::now(),
+            last_ping_ms: AtomicU64::new(u64::MAX),
+        }
+    }
+
+    fn elapsed_ms(&self) -> u64 {
+        self.started.elapsed().as_millis() as u64
+    }
 }
 
 impl Notifier {
@@ -29,12 +53,11 @@ impl Notifier {
                 .ok()
                 .and_then(|value| value.parse::<u64>().ok())
                 .filter(|usec| *usec > 0);
+            let interval = watchdog_usec.map_or(Duration::from_secs(15), |usec| {
+                Duration::from_micros(usec / 3).min(Duration::from_secs(15))
+            });
             Self {
-                socket,
-                interval: watchdog_usec.map_or(Duration::from_secs(30), |usec| {
-                    Duration::from_micros(usec / 3).min(Duration::from_secs(30))
-                }),
-                last_ping: None,
+                inner: Arc::new(NotifierInner::new(socket, interval)),
             }
         }
         #[cfg(not(unix))]
@@ -45,22 +68,39 @@ impl Notifier {
         self.send(&format!("READY=1\nSTATUS={status}"));
     }
 
-    pub(crate) fn watchdog(&mut self, status: &str) {
-        #[cfg(unix)]
-        if self
-            .last_ping
-            .is_some_and(|last| last.elapsed() < self.interval)
-        {
-            return;
-        }
-        self.watchdog_force(status);
+    pub(crate) fn ticker(&self, status: impl Into<String>) -> Arc<dyn Fn() + Send + Sync> {
+        let notifier = self.clone();
+        let status = status.into();
+        Arc::new(move || notifier.watchdog(&status))
     }
 
-    pub(crate) fn watchdog_force(&mut self, status: &str) {
+    pub(crate) fn watchdog(&self, status: &str) {
         #[cfg(unix)]
         {
-            self.last_ping = Some(Instant::now());
+            let now = self.inner.elapsed_ms();
+            let previous = self.inner.last_ping_ms.load(Ordering::Relaxed);
+            if previous != u64::MAX
+                && (now <= previous || now - previous < self.inner.interval.as_millis() as u64)
+            {
+                return;
+            }
+            if self
+                .inner
+                .last_ping_ms
+                .compare_exchange(previous, now, Ordering::Relaxed, Ordering::Relaxed)
+                .is_err()
+            {
+                return;
+            }
         }
+        self.send(&format!("WATCHDOG=1\nSTATUS={status}"));
+    }
+
+    pub(crate) fn watchdog_force(&self, status: &str) {
+        #[cfg(unix)]
+        self.inner
+            .last_ping_ms
+            .store(self.inner.elapsed_ms(), Ordering::Relaxed);
         self.send(&format!("WATCHDOG=1\nSTATUS={status}"));
     }
 
@@ -70,7 +110,7 @@ impl Notifier {
 
     #[cfg(unix)]
     fn send(&self, message: &str) {
-        let Some((socket, path)) = &self.socket else {
+        let Some((socket, path)) = &self.inner.socket else {
             return;
         };
         if let Some(name) = path.as_os_str().as_bytes().strip_prefix(b"@") {
@@ -104,15 +144,18 @@ mod tests {
         receiver
             .set_read_timeout(Some(Duration::from_secs(1)))
             .unwrap();
-        let mut notifier = Notifier {
-            socket: Some((UnixDatagram::unbound().unwrap(), path)),
-            interval: Duration::from_secs(30),
-            last_ping: None,
+        let notifier = Notifier {
+            inner: Arc::new(NotifierInner::new(
+                Some((UnixDatagram::unbound().unwrap(), path)),
+                Duration::from_secs(30),
+            )),
         };
+        let tick = notifier.ticker("idle");
         notifier.ready("ready");
-        notifier.watchdog("idle");
-        notifier.watchdog("rate limited");
+        tick();
+        tick();
         notifier.watchdog_force("working");
+        tick();
         notifier.stopping();
 
         let mut bytes = [0; 128];
@@ -139,9 +182,10 @@ mod tests {
             .set_read_timeout(Some(Duration::from_secs(1)))
             .unwrap();
         let notifier = Notifier {
-            socket: Some((UnixDatagram::unbound().unwrap(), format!("@{name}").into())),
-            interval: Duration::from_secs(30),
-            last_ping: None,
+            inner: Arc::new(NotifierInner::new(
+                Some((UnixDatagram::unbound().unwrap(), format!("@{name}").into())),
+                Duration::from_secs(30),
+            )),
         };
         notifier.ready("ready");
         let mut bytes = [0; 128];

@@ -2159,9 +2159,13 @@ fn run_materialize(mut args: MaterializeArgs) -> Result<(), String> {
     config.interval = Duration::ZERO;
     config.retirement = semon_sessions::analytics_writer::RetirementSchedule::BeforeCompaction;
     let started = Instant::now();
-    let writer = owner.start_warehouse(config, options.clone())?;
-
     let stop = semon_push::Stop::new();
+    let control = semon_sessions::ProgressControl {
+        stop: Some(stop.flag()),
+        ..Default::default()
+    };
+    config.control = control.clone();
+    let writer = owner.start_warehouse(config, options.clone())?;
     let report = |batches| {
         let progress = match batches {
             Some(batches) => format!("partial batches={batches} more_work=true"),
@@ -2173,7 +2177,7 @@ fn run_materialize(mut args: MaterializeArgs) -> Result<(), String> {
             store_root.display()
         );
     };
-    let batches = drain_warehouse(&writer, &options, "local", &stop)?;
+    let batches = drain_warehouse(&writer, &options, "local", &stop, &control)?;
     if !stop.is_stopped()
         && args
             .max_wall_time
@@ -2192,9 +2196,10 @@ fn drain_warehouse(
     options: &semon_sessions::Options,
     source_key: &str,
     stop: &semon_push::Stop,
+    control: &semon_sessions::ProgressControl,
 ) -> Result<Option<usize>, String> {
     if !writer.resumes_drain() {
-        semon_sessions::admit_warehouse_for(options, source_key, || stop.is_stopped())
+        semon_sessions::admit_warehouse_for_with_control(options, source_key, control)
             .map_err(|error| format!("Index admission: {error}"))?;
     }
     publish_materialization(writer, stop)

@@ -4,6 +4,7 @@
 use std::{
     sync::{
         Arc, Condvar, Mutex, PoisonError,
+        atomic::{AtomicBool, Ordering},
         mpsc::{self, RecvTimeoutError},
     },
     thread,
@@ -35,7 +36,8 @@ pub struct Stop {
 
 #[derive(Default)]
 struct Inner {
-    stopped: Mutex<bool>,
+    stopped: Arc<AtomicBool>,
+    sleep_lock: Mutex<()>,
     wake: Condvar,
 }
 
@@ -56,11 +58,12 @@ impl Stop {
     /// Asks the push to end. It returns `Ok(())` promptly, from wherever it
     /// was.
     pub fn stop(&self) {
-        *self
+        let _guard = self
             .inner
-            .stopped
+            .sleep_lock
             .lock()
-            .unwrap_or_else(PoisonError::into_inner) = true;
+            .unwrap_or_else(PoisonError::into_inner);
+        self.inner.stopped.store(true, Ordering::Relaxed);
         self.inner.wake.notify_all();
     }
 
@@ -72,11 +75,7 @@ impl Stop {
     }
 
     pub fn is_stopped(&self) -> bool {
-        *self
-            .inner
-            .stopped
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+        self.inner.stopped.load(Ordering::Relaxed)
             || self
                 .parent
                 .as_ref()
@@ -100,17 +99,25 @@ impl Stop {
     }
 
     fn sleep_own(&self, duration: Duration) -> bool {
-        let stopped = self
+        let guard = self
             .inner
-            .stopped
+            .sleep_lock
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let (stopped, _) = self
+        let (_guard, _) = self
             .inner
             .wake
-            .wait_timeout_while(stopped, duration, |stopped| !*stopped)
+            .wait_timeout_while(guard, duration, |_| {
+                !self.inner.stopped.load(Ordering::Relaxed)
+            })
             .unwrap_or_else(PoisonError::into_inner);
-        *stopped
+        self.inner.stopped.load(Ordering::Relaxed)
+    }
+
+    /// The flag set when this handle is stopped. Child handles also observe
+    /// their parent through `is_stopped`.
+    pub fn flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.inner.stopped)
     }
 
     /// Runs `work` on a thread of its own and waits for it, or for the stop,
