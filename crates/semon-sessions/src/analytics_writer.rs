@@ -787,8 +787,8 @@ impl Resume {
     fn operation(self) -> Operation {
         match self {
             Self::Publish => Operation::Publish,
-            Self::Compact => Operation::Compact,
-            Self::Retire => Operation::Retire,
+            // Files may have become eligible during compaction backoff or refusal.
+            Self::Compact | Self::Retire => Operation::Retire,
         }
     }
 }
@@ -1299,20 +1299,26 @@ where
                             resume: Operation::Reload(Resume::Retire),
                             operational: error.is_operational(),
                         },
-                        Some(error.to_string()),
+                        Some(format!("analytics retirement: {error}")),
                     ),
                 }
             }
-            Operation::Reload(_) => match store.as_mut().expect("opened store").reload_manifest() {
-                Ok(()) => (ChainEvent::Succeeded(operation), None),
-                Err(error) => (
-                    ChainEvent::Failed {
-                        resume: operation,
-                        operational: error.is_operational(),
-                    },
-                    Some(error.to_string()),
-                ),
-            },
+            Operation::Reload(resume) => {
+                match store.as_mut().expect("opened store").reload_manifest() {
+                    Ok(()) => (ChainEvent::Succeeded(operation), None),
+                    Err(error) => (
+                        ChainEvent::Failed {
+                            resume: operation,
+                            operational: error.is_operational(),
+                        },
+                        Some(if resume == Resume::Retire {
+                            format!("analytics retirement: reloading manifest: {error}")
+                        } else {
+                            error.to_string()
+                        }),
+                    ),
+                }
+            }
         };
         let effect = scheduler.transition(event, clock.now_ms());
         if matches!(
@@ -2476,6 +2482,76 @@ mod tests {
             assert_eq!(waiter.join().unwrap(), AnalyticsWriterStatus::Stopped);
         });
         handle.stop_and_join();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn compaction_recovery_retires_newly_due_files_before_retrying() {
+        let root = temp_root("compact-reload-retirement");
+        let clock = Arc::new(ManualClock(std::sync::atomic::AtomicI64::new(0)));
+        let mut store = Store::open_with_clock(&root, Arc::clone(&clock)).unwrap();
+        store.publish(&semon_asi::Update::default()).unwrap();
+        let old_live = store.manifest().live_map.clone().unwrap();
+        store
+            .publish(&semon_asi::Update {
+                removed_sessions: vec!["machine/claude/session".to_owned()],
+                ..Default::default()
+            })
+            .unwrap();
+        let old_file = store.analytics_dir().join(&old_live);
+        assert!(store.retire().unwrap().is_empty());
+        assert!(old_file.is_file());
+
+        let mut scheduler = Scheduler::new(0);
+        let reload = Operation::Reload(Resume::Compact);
+        scheduler.transition(
+            ChainEvent::Capture {
+                generation: 1,
+                kind: ChainKind::Publication,
+                operation: Operation::Compact,
+            },
+            0,
+        );
+        for (now, expected) in [
+            (0, ChainEffect::Retrying(1)),
+            (1_000, ChainEffect::Retrying(2)),
+            (
+                3_000,
+                ChainEffect::Refused {
+                    generation: 1,
+                    exhausted: Some(3),
+                },
+            ),
+        ] {
+            assert_eq!(
+                scheduler.transition(
+                    ChainEvent::Failed {
+                        resume: reload,
+                        operational: true,
+                    },
+                    now,
+                ),
+                expected
+            );
+        }
+
+        let now = semon_asi::RETIREMENT_DELAY_MS;
+        clock.0.store(now, Ordering::Release);
+        assert_eq!(scheduler.operation_due(now, true, true, 2), Some(reload));
+        store.reload_manifest().unwrap();
+        scheduler.transition(ChainEvent::Succeeded(reload), now);
+        assert_eq!(
+            scheduler.operation_due(now, true, true, 2),
+            Some(Operation::Retire)
+        );
+        assert_eq!(store.retire().unwrap(), vec![old_live]);
+        assert!(!old_file.exists());
+        scheduler.transition(ChainEvent::Succeeded(Operation::Retire), now);
+        assert_eq!(
+            scheduler.operation_due(now, true, true, 2),
+            Some(Operation::Compact)
+        );
+        drop(store);
         fs::remove_dir_all(root).unwrap();
     }
 

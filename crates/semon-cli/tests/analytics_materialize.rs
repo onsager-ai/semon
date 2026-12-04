@@ -375,8 +375,42 @@ fn local_oneshot_does_not_report_success_when_retirement_fails() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(!output.status.success());
-    assert!(stderr.contains("analytics retirement"), "{stderr}");
+    assert!(
+        stderr.contains("analytics retirement: analytics i/o:"),
+        "{stderr}"
+    );
     assert!(!stdout.contains("analytics materialized"), "{stdout}");
+}
+
+#[test]
+fn receiver_oneshot_retires_before_writing_status_with_no_selected_origins() {
+    let home = receiver_fixture();
+    let store = home.root.join("state/analytics-store");
+    assert_success(materialize(&home));
+    let (due, fresh) = seed_unpublished_dimensions(&store);
+    fs::create_dir(store.join("analytics/received-status.json.tmp")).unwrap();
+
+    let output = materialize_with(
+        &home,
+        &[
+            "--machines",
+            "received",
+            "--no-local",
+            "--exclude-machine",
+            OWNER_MACHINE,
+            "--exclude-machine",
+            HOST_MACHINE,
+            "--exclude-machine",
+            LOCAL_MIRROR,
+        ],
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(!output.status.success());
+    assert!(stderr.contains("writing received-status.json:"), "{stderr}");
+    assert!(!stdout.contains("analytics materialized"), "{stdout}");
+    let manifest = semon_asi::read_manifest(&store).unwrap().unwrap();
+    assert_retirement(&store, &manifest, &due, &fresh);
 }
 
 #[test]

@@ -87,20 +87,22 @@ pub(crate) fn run_received(args: MaterializeArgs, received: ReceivedArgs) -> Res
             )?;
             {
                 let lock = WriterLock::acquire(&root).map_err(|error| error.to_string())?;
-                if let Some(key) = last_served {
-                    lock.write_received_rotation(key)
-                        .map_err(|error| format!("writing received rotation: {error}"))?;
-                }
-                lock.write_received_status(&skipped)
-                    .map_err(|error| format!("writing received-status.json: {error}"))?;
+                let write_metadata = |lock: &WriterLock| {
+                    if let Some(key) = last_served {
+                        lock.write_received_rotation(key)
+                            .map_err(|error| format!("writing received rotation: {error}"))?;
+                    }
+                    lock.write_received_status(&skipped)
+                        .map_err(|error| format!("writing received-status.json: {error}"))
+                };
                 let time_left = || {
                     !stop.is_stopped()
                         && args
                             .max_wall_time
                             .is_none_or(|limit| started.elapsed() < limit)
                 };
-                // All origin writers have joined. Use the receiver metadata lock
-                // for one store-wide pass, even when no origin was selected.
+                // Retire before writing receiver metadata so it can use the
+                // freed space, even when no origin was selected.
                 if !args.watch
                     && time_left()
                     && semon_asi::read_manifest(&root)
@@ -114,11 +116,14 @@ pub(crate) fn run_received(args: MaterializeArgs, received: ReceivedArgs) -> Res
                             .retire()
                             .map_err(|error| format!("analytics retirement: {error}"))?;
                     }
+                    write_metadata(store.writer_lock())?;
                     if time_left() {
                         store
                             .compact(&semon_asi::CompactionPolicy::default())
                             .map_err(|error| format!("analytics compaction: {error}"))?;
                     }
+                } else {
+                    write_metadata(&lock)?;
                 }
             }
             if last_skipped.as_ref() != Some(&skipped) {

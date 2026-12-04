@@ -387,7 +387,7 @@ thread_local! {
 /// Exclusive ownership of a store, acquired before opening or recovering it.
 pub struct WriterLock {
     root: PathBuf,
-    file: LockGuard,
+    _file: LockGuard,
 }
 
 impl WriterLock {
@@ -402,7 +402,7 @@ impl WriterLock {
         let file = LockGuard::acquire(file, true)?;
         Ok(Self {
             root: root.to_path_buf(),
-            file,
+            _file: file,
         })
     }
 
@@ -500,7 +500,7 @@ pub struct Store<C: Clock = SystemClock> {
     origin_identity: Option<(String, OriginIdentity)>,
     #[cfg(test)]
     pub(crate) fault: Option<Fault>,
-    _lock: LockGuard,
+    lock: WriterLock,
 }
 
 impl Store<SystemClock> {
@@ -534,8 +534,13 @@ impl<C: Clock> Store<C> {
             origin_identity: None,
             #[cfg(test)]
             fault: None,
-            _lock: lock.file,
+            lock,
         })
+    }
+
+    /// Access receiver metadata operations under this store's writer lock.
+    pub fn writer_lock(&self) -> &WriterLock {
+        &self.lock
     }
 
     /// Bind an admitted local producer in memory; publication persists it.
