@@ -21,7 +21,6 @@ import sqlite3
 import ssl
 import stat
 import subprocess
-import sys
 import tempfile
 import unicodedata
 from urllib.parse import unquote, urlencode, urlsplit
@@ -53,8 +52,8 @@ RATE_SOURCES = {
 MILLION = 1_000_000
 DEFAULT_PLAN_USD = 250.0
 STEP_PAGE_SIZE = 500
+AGGREGATE_PAGE_SIZE = 500
 DEFAULT_PEERS_FILE = Path("~/.agents/skills/workbench-personal/peers.md")
-ASI_QUERY_REQUEST_BYTES = 128 * 1024
 
 # Coase works from an AWB checkout while its Repository entry lists its
 # review queue. The Git origin alone cannot distinguish Coase from AWB.
@@ -78,7 +77,7 @@ ANTI_TURNS = r"""
         t.started_at,
         coalesce(m.display_name, s.machine_key) AS host,
         CASE WHEN s.repo_key = 'unknown' THEN coalesce(thread.repo_key, s.repo_key) ELSE s.repo_key END AS repo_key,
-        coalesce(thread.workspace_root, native.cwd) AS workspace_root,
+        thread.workspace_root,
         coalesce(t.executed_model, t.selected_model, 'unknown') AS model_key,
         t.executed_model IS NOT NULL AS has_executed_model, t.usd_est IS NOT NULL AS is_priced,
         greatest(0, coalesce(t.input_tokens, 0) - coalesce(t.cached_input_tokens, 0)
@@ -90,8 +89,6 @@ ANTI_TURNS = r"""
  FROM fact_turn t JOIN dim_session s USING (session_uid)
  LEFT JOIN dim_machine m ON m.machine_key = s.machine_key
  LEFT JOIN anti_thread_lookup thread ON thread.session_uid = t.session_uid AND thread.run_id = t.run_id
- LEFT JOIN native_cwd_lookup native ON native.host = m.display_name
-      AND native.harness = s.harness_key AND native.native_id = s.native_session_id
  WHERE s.harness_key = 'antigravity' AND t.run_id IS NOT NULL
    AND t.started_at >= {start} AND t.started_at < {end}
 """
@@ -141,7 +138,8 @@ period_steps AS (
  SELECT f.date_key,
         m.display_name AS host,
         CASE WHEN f.repo_key = 'unknown' THEN coalesce(thread.repo_key, f.repo_key) ELSE f.repo_key END AS repo_key,
-        coalesce(thread.workspace_root, native.cwd) AS workspace_root,
+        thread.workspace_root,
+        CASE WHEN thread.workspace_root IS NULL THEN s.native_session_id END AS native_session_id,
         s.harness_key, f.model_key, f.cache_unknown,
         f.usd_est IS NOT NULL AS is_priced,
         {STEP_CONTEXT} AS context_threshold,
@@ -151,12 +149,11 @@ period_steps AS (
  LEFT JOIN dim_machine m ON m.machine_key = s.machine_key
  LEFT JOIN step_thread_lookup thread ON thread.machine_key = m.display_name
       AND thread.native_session_id = s.native_session_id AND s.harness_key = 'codex'
- LEFT JOIN native_cwd_lookup native ON native.host = m.display_name
-      AND native.harness = s.harness_key AND native.native_id = s.native_session_id
  WHERE f.usage_owner = 'exclusive' AND s.harness_key IN ('claude', 'codex')
    AND f.date_key BETWEEN CAST(? AS INTEGER) AND CAST(? AS INTEGER)
 ), step_groups AS (
- SELECT date_key, host, repo_key, workspace_root, harness_key, model_key, cache_unknown, is_priced, context_threshold,
+ SELECT date_key, host, repo_key, workspace_root, native_session_id, harness_key,
+        model_key, cache_unknown, is_priced, context_threshold,
         sum(input_tokens) AS input_tokens, sum(output_tokens) AS output_tokens,
         sum(cache_read_tokens) AS cache_read_tokens,
         sum(cache_write_5m_tokens) AS cache_write_5m_tokens,
@@ -295,12 +292,6 @@ SELECT
 # even the fallback after a pagination retry uses matching timestamps and totals.
 SQL = rf"""
 WITH {THREAD_LOOKUPS}, report_meta AS ({META_SQL}),
-     native_cwd_groups AS (
-       SELECT unnest(CAST(? AS STRUCT(host VARCHAR, harness VARCHAR, cwd VARCHAR, ids VARCHAR[])[])) AS entry
-     ), native_cwd_lookup AS (
-       SELECT entry.host AS host, entry.harness AS harness, entry.cwd AS cwd, unnest(entry.ids) AS native_id
-       FROM native_cwd_groups
-     ),
      source_freshness AS ({SOURCE_FRESHNESS_SQL}), machine_freshness AS ({MACHINE_FRESHNESS_SQL}),
      t3_freshness AS ({T3_FRESHNESS_SQL}),
      {AGGREGATE_SQL}
@@ -332,6 +323,10 @@ class WarehouseSnapshotChanged(Exception):
     pass
 
 
+class WarehouseQueryTruncated(ValueError):
+    pass
+
+
 class WarehouseStepsTruncated(Exception):
     pass
 
@@ -348,7 +343,7 @@ def query(semon, sql, params, *, cache=None):
     if "error" in data:
         raise ValueError(data["error"])
     if data.get("truncated"):
-        raise ValueError("ASI query result was truncated")
+        raise WarehouseQueryTruncated("ASI query result was truncated")
     return data
 
 
@@ -394,9 +389,34 @@ def today_steps(semon, day_key, *, snapshot=None, cache=None):
         after = rows[-1][0]
 
 
+def report_aggregate(semon, params, *, cache=None):
+    try:
+        return query(semon, SQL, params, cache=cache)
+    except WarehouseQueryTruncated:
+        pass
+
+    # The complete payload orders groups within a fixed warehouse snapshot.
+    rows = []
+    snapshot = None
+    while True:
+        page_sql = SQL + f"ORDER BY kind, payload LIMIT {AGGREGATE_PAGE_SIZE} OFFSET {len(rows)}\n"
+        page = query(semon, page_sql, params, cache=cache)
+        page_snapshot = page.get("snapshot")
+        if page_snapshot is None or (snapshot is not None and snapshot != page_snapshot):
+            raise WarehouseSnapshotChanged
+        snapshot = page_snapshot
+        rows.extend(page["rows"])
+        if len(page["rows"]) < AGGREGATE_PAGE_SIZE:
+            return {"snapshot": snapshot, "rows": rows}
+
+
 def report_rows(semon, params, day_key, *, cache=None):
+    aggregate = None
     for _ in range(3):
-        aggregate = query(semon, SQL, params, cache=cache)
+        try:
+            aggregate = report_aggregate(semon, params, cache=cache)
+        except WarehouseSnapshotChanged:
+            continue
         snapshot = aggregate.get("snapshot")
         if snapshot is None:
             continue
@@ -409,6 +429,8 @@ def report_rows(semon, params, day_key, *, cache=None):
         except WarehouseSnapshotChanged:
             continue
         return aggregate, steps, None
+    if aggregate is None:
+        raise ValueError("warehouse snapshot changed during aggregate pagination")
     return aggregate, [], "warehouse snapshot changed during step pagination"
 
 
@@ -460,8 +482,19 @@ def native_index_path(state_dir, cache):
     return stem.parent / f"{stem.name}.sqlite3"
 
 
-def native_workspace_groups(projects, received_dir, local_index, start_ms, end_ms):
-    """Read only registered cwd candidates and discard conflicting native identities."""
+def resolve_native_workspaces(groups, projects, received_dir, local_index):
+    """Fill missing step workspaces from the native index for each warehouse session."""
+    project_hosts = {host for host, _ in projects}
+    pending = defaultdict(lambda: defaultdict(list))
+    for kind, row in groups:
+        if kind == "step":
+            native_id = row.pop("native_session_id", None)
+            host = row.get("host")
+            if native_id and host in project_hosts and row.get("workspace_root") is None:
+                pending[host][row["harness_key"], native_id].append(row)
+    if not pending:
+        return
+
     indexes = defaultdict(list)
     if local_index.is_file():
         indexes[socket.gethostname()].append(local_index)
@@ -472,35 +505,29 @@ def native_workspace_groups(projects, received_dir, local_index, start_ms, end_m
             continue
         if isinstance(host, str) and host:
             indexes[host].append(index)
-    result = []
-    for host, paths in indexes.items():
-        roots = sorted(cwd for project_host, cwd in projects if project_host == host)
-        if not roots or len(paths) != 1:
+    sql = """
+        SELECT min(f.cwd)
+        FROM dim_session d JOIN files f ON d.source = f.file_id
+        WHERE d.harness = ? AND d.native_id = ? AND f.cwd <> ''
+        HAVING min(f.cwd) = max(f.cwd)
+    """
+    for host, sessions in pending.items():
+        paths = indexes[host]
+        if len(paths) != 1:
+            # A shared hostname cannot identify the owning native index.
             continue
-        placeholders = ", ".join("?" for _ in roots)
-        sql = f"""
-            SELECT DISTINCT d.harness, d.native_id, f.cwd
-            FROM files f JOIN dim_session d ON d.source = f.file_id
-            WHERE f.cwd IN ({placeholders})
-              AND (d.last_ts IS NULL OR d.last_ts >= ?)
-              AND (d.first_ts IS NULL OR d.first_ts < ?)
-              AND NOT EXISTS (
-                  SELECT 1 FROM dim_session other JOIN files source ON source.file_id = other.source
-                  WHERE other.native_id = d.native_id AND other.harness = d.harness
-                    AND source.cwd <> '' AND source.cwd <> f.cwd
-              )
-        """
-        groups = defaultdict(list)
         try:
-            with closing(sqlite3.connect(paths[0].absolute().as_uri() + "?mode=ro", uri=True)) as db:
-                for harness, native_id, cwd in db.execute(sql, (*roots, start_ms, end_ms)):
-                    groups[harness, cwd].append(native_id)
+            uri = paths[0].absolute().as_uri() + "?mode=ro"
+            with closing(sqlite3.connect(uri, uri=True, timeout=5)) as db:
+                db.execute("BEGIN")
+                workspaces = {key: db.execute(sql, key).fetchone() for key in sessions}
         except sqlite3.OperationalError:
             # Received indexes are republished independently of the warehouse.
             continue
-        result.extend({"host": host, "harness": harness, "cwd": cwd, "ids": ids}
-                      for (harness, cwd), ids in groups.items())
-    return result
+        for key, result in workspaces.items():
+            if result is not None:
+                for row in sessions[key]:
+                    row["workspace_root"] = result[0]
 
 
 def lane(repo_key, host, workspace_root, peer_lanes):
@@ -2172,24 +2199,13 @@ def main():
         default_manifest = analytics_manifest_path(args.cache)
         store_dir = default_manifest.parent.parent
         peer_lanes = read_peer_lanes(args.peers_file)
-        native_cwds = native_workspace_groups(
-            peer_lanes[0],
-            args.received_indexes_dir or store_dir / "received-indexes",
-            args.local_index_db or native_index_path(store_dir.parent, args.cache),
-            int(midnight(beginning).timestamp() * 1000), int(window_end.timestamp() * 1000),
-        )
         window_end_utc = utc_string(window_end)
         params = (
-            date_key(today), window_end_utc, json.dumps(native_cwds, separators=(",", ":")),
+            date_key(today), window_end_utc,
             date_key(beginning), date_key(today),
             utc_string(midnight(beginning)), window_end_utc,
             window_end_utc, window_end_utc, utc_string(midnight(month_start)), date_key(month_start),
         )
-        # Keep the digest available if the native candidates alone exhaust ASI's request budget.
-        request = {"query": SQL, "params": params, "limit": 10000, "timeout_ms": 5000, "max_bytes": 1048576}
-        if len(json.dumps(request, ensure_ascii=False).encode("utf-8")) > ASI_QUERY_REQUEST_BYTES:
-            print("Semon cost digest: native cwd attribution exceeds the ASI query size limit", file=sys.stderr)
-            params = (*params[:2], "[]", *params[3:])
         response, steps, step_coverage_cause = report_rows(args.semon, params, date_key(today), cache=args.cache)
         groups, machines, t3_sources = [], [], []
         meta_row, source_freshness_row = None, None
@@ -2209,9 +2225,14 @@ def main():
                 source = json.loads(payload)
                 t3_sources.append((source["machine_key"], source["materialized_at"], source["latest_run_at"]))
             else:
-                groups.append((kind, payload))
+                groups.append((kind, json.loads(payload)))
         if meta_row is None:
             raise ValueError("warehouse metadata is missing")
+        resolve_native_workspaces(
+            groups, peer_lanes[0],
+            args.received_indexes_dir or store_dir / "received-indexes",
+            args.local_index_db or native_index_path(store_dir.parent, args.cache),
+        )
         if step_coverage_cause:
             magpie = {"rows": [], "probes": {}, "truncated": False, "total": None, "cause": step_coverage_cause}
         else:
@@ -2231,6 +2252,8 @@ def main():
                               stale_threshold_minutes=args.stale_threshold_minutes,
                               machines=machines, magpie=magpie, step_coverage_cause=step_coverage_cause,
                               route_steps=steps, t3_sources=t3_sources, peer_lanes=peer_lanes)
+    except WarehouseQueryTruncated:
+        parser.exit(1, "Semon cost digest unavailable: warehouse aggregate exceeded response limit\n")
     except (OSError, ValueError, subprocess.TimeoutExpired):
         parser.exit(1, "Semon cost digest unavailable: local analytics read failed\n")
     if args.format == "json":

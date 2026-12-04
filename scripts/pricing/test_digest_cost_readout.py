@@ -169,7 +169,46 @@ def aggregate_response(snapshot, groups=(), metadata=META):
     ]}
 
 
+def write_native_index(path, bindings):
+    with closing(sqlite3.connect(path)) as db, db:
+        db.executescript("""
+            CREATE TABLE files (file_id INTEGER PRIMARY KEY, cwd TEXT);
+            CREATE TABLE dim_session (source INTEGER PRIMARY KEY, harness TEXT, native_id TEXT, first_ts, last_ts);
+            CREATE INDEX session_native ON dim_session (harness, native_id);
+        """)
+        db.executemany("INSERT INTO files VALUES (?, ?)",
+                       ((source, cwd) for source, (_, _, cwd) in enumerate(bindings, 1)))
+        db.executemany("INSERT INTO dim_session VALUES (?, ?, ?, NULL, NULL)",
+                       ((source, harness, native_id)
+                        for source, (harness, native_id, _) in enumerate(bindings, 1)))
+
+
 class MagpieDigestTests(unittest.TestCase):
+    def test_truncated_aggregate_pages_restart_when_the_snapshot_changes(self):
+        old_rows = [step(usd_est=1), step(usd_est=2)]
+        new_rows = [step(usd_est=3), step(usd_est=4), step(usd_est=5)]
+        pages = [
+            {"truncated": True},
+            {"snapshot": "1", "rows": old_rows},
+            {"snapshot": "2", "rows": new_rows[2:]},
+            {"truncated": True},
+            {"snapshot": "2", "rows": new_rows[:2]},
+            {"snapshot": "2", "rows": new_rows[2:]},
+            {"snapshot": "2", "rows": []},
+        ]
+        with (patch.object(digest, "AGGREGATE_PAGE_SIZE", 2),
+              patch.object(subprocess, "run", side_effect=[
+                  subprocess.CompletedProcess([], 0, stdout=json.dumps(page)) for page in pages
+              ]) as run):
+            aggregate, steps, cause = digest.report_rows("semon", (20261202,), 20261202)
+        self.assertEqual(aggregate, {"snapshot": "2", "rows": new_rows})
+        self.assertEqual(steps, [])
+        self.assertIsNone(cause)
+        first_page = digest.SQL + "ORDER BY kind, payload LIMIT 2 OFFSET 0\n"
+        second_page = digest.SQL + "ORDER BY kind, payload LIMIT 2 OFFSET 2\n"
+        queries = [entry.args[0][3] for entry in run.call_args_list]
+        self.assertEqual(queries, [digest.SQL, first_page, second_page] * 2 + [digest.TODAY_STEPS_SQL])
+
     def test_daily_step_pages_keep_every_row_and_use_the_last_uid_as_cursor(self):
         pages = [{"snapshot": "1", "rows": [sql_step("uid/resp_1"), sql_step("uid/resp_2")]},
                  {"snapshot": "1", "rows": [sql_step("uid/resp_3")]}]
@@ -1710,6 +1749,32 @@ class DigestCostReadoutTests(unittest.TestCase):
         self.assertEqual((lane["lane"], lane["usd_est"]), ("unattributed", 0.14))
 
     def test_received_native_cwd_attributes_unlinked_steps_to_coase(self):
+        # Exercise the warehouse's session keys before resolving the native paths.
+        period_steps = digest.AGGREGATE_SQL.split("), step_groups AS (", 1)[0]
+        sql = ("WITH " + period_steps + ") SELECT host, repo_key, workspace_root, "
+               "native_session_id, harness_key, usd_est FROM period_steps")
+        with closing(sqlite3.connect(":memory:")) as db:
+            db.row_factory = sqlite3.Row
+            db.executescript("""
+                CREATE TABLE dim_machine (machine_key, display_name);
+                CREATE TABLE dim_session (session_uid, machine_key, harness_key, native_session_id);
+                CREATE TABLE step_thread_lookup (machine_key, native_session_id, repo_key, workspace_root);
+                CREATE TABLE fact_step (session_uid, date_key, repo_key, model_key, cache_unknown,
+                    prompt_size_tokens, input_tokens, output_tokens, cache_read_tokens,
+                    cache_write_5m_tokens, cache_write_1h_tokens, usd_est, usage_owner);
+                INSERT INTO dim_machine VALUES ('origin-sg', 't3-sg'), ('origin-hp', 'hp-code-2');
+                INSERT INTO dim_session VALUES
+                    ('s1', 'origin-sg', 'codex', 'coase'), ('s2', 'origin-hp', 'codex', 'coase'),
+                    ('s3', 'origin-sg', 'codex', 'ambiguous'), ('s4', 'origin-sg', 'claude', 'coase'),
+                    ('s5', 'origin-hp', 'codex', 'local');
+                INSERT INTO step_thread_lookup VALUES ('hp-code-2', 'coase', NULL, '/home/marvin/agent-workbench');
+            """)
+            db.executemany(
+                "INSERT INTO fact_step VALUES (?, 20261202, ?, 'gpt-6.2-sol', 0, 0, 100, 20, 30, 0, 0, ?, 'exclusive')",
+                [(uid, AWB_REPO, cost) for uid, cost in (("s1", 2), ("s2", 1), ("s3", 3), ("s4", 4), ("s5", 5))],
+            )
+            rows = [("step", dict(row)) for row in db.execute(sql, (20261202, 20261202))]
+
         with TemporaryDirectory() as temp:
             root = Path(temp)
             peers_path = root / "peers.md"
@@ -1720,60 +1785,67 @@ class DigestCostReadoutTests(unittest.TestCase):
             machine.mkdir(parents=True)
             (machine / "facts.json").write_text('{"hostname":"t3-sg"}', encoding="utf-8")
             index = machine / "sessions-index.sqlite3"
-            with closing(sqlite3.connect(index)) as db, db:
-                db.executescript("""
-                    CREATE TABLE files (file_id INTEGER PRIMARY KEY, path TEXT, cwd TEXT);
-                    CREATE TABLE dim_session (source INTEGER, harness TEXT, native_id TEXT, first_ts, last_ts);
-                    INSERT INTO dim_session VALUES (1, 'codex', 'coase', 100, 200),
-                        (1, 'codex', 'ambiguous', 100, 200), (2, 'codex', 'ambiguous', 100, 200),
-                        (2, 'codex', 'other', 100, 200), (1, 'codex', 'old', 1, 10);
-                """)
-                db.executemany("INSERT INTO files VALUES (?, ?, ?)", [
-                    (1, "private-a.jsonl", COASE_PROJECT),
-                    (2, "private-b.jsonl", COASE_PROJECT + "/subdir"),
-                ])
-            with patch.object(digest.sqlite3, "connect", wraps=sqlite3.connect) as connect:
-                workspaces = digest.native_workspace_groups(
-                    peer_lanes[0], received_dir, root / "missing.sqlite3", 50, 250)
-            connect.assert_called_once_with(index.as_uri() + "?mode=ro", uri=True)
-            self.assertEqual(workspaces, [
-                {"host": "t3-sg", "harness": "codex", "cwd": COASE_PROJECT, "ids": ["coase"]},
+            local_index = root / "local.sqlite3"
+            write_native_index(index, [
+                ("codex", "coase", COASE_PROJECT), ("codex", "coase", ""),
+                ("codex", "ambiguous", COASE_PROJECT), ("codex", "ambiguous", COASE_PROJECT + "/subdir"),
             ])
-
-        # Run the report's step join on the actual SQLite lookup result.
-        period_steps = digest.AGGREGATE_SQL.split("), step_groups AS (", 1)[0]
-        sql = "WITH " + period_steps + ") SELECT host, repo_key, workspace_root, usd_est FROM period_steps"
-        with closing(sqlite3.connect(":memory:")) as db:
-            db.executescript("""
-                CREATE TABLE dim_machine (machine_key, display_name);
-                CREATE TABLE dim_session (session_uid, machine_key, harness_key, native_session_id);
-                CREATE TABLE step_thread_lookup (machine_key, native_session_id, repo_key, workspace_root);
-                CREATE TABLE native_cwd_lookup (host, harness, native_id, cwd);
-                CREATE TABLE fact_step (session_uid, date_key, repo_key, model_key, cache_unknown,
-                    prompt_size_tokens, input_tokens, output_tokens, cache_read_tokens,
-                    cache_write_5m_tokens, cache_write_1h_tokens, usd_est, usage_owner);
-                INSERT INTO dim_machine VALUES ('origin-sg', 't3-sg'), ('origin-hp', 'hp-code-2');
-                INSERT INTO dim_session VALUES
-                    ('s1', 'origin-sg', 'codex', 'coase'), ('s2', 'origin-hp', 'codex', 'coase'),
-                    ('s3', 'origin-sg', 'codex', 'ambiguous'), ('s4', 'origin-sg', 'claude', 'coase');
-                INSERT INTO step_thread_lookup VALUES ('hp-code-2', 'coase', NULL, '/home/marvin/agent-workbench');
-            """)
-            db.executemany("INSERT INTO native_cwd_lookup VALUES (?, ?, ?, ?)", [
-                (group["host"], group["harness"], native_id, group["cwd"])
-                for group in workspaces for native_id in group["ids"]
-            ] + [("hp-code-2", "codex", "coase", COASE_PROJECT)])
-            db.executemany(
-                "INSERT INTO fact_step VALUES (?, 20261202, ?, 'gpt-6.2-sol', 0, 0, 100, 20, 30, 0, 0, ?, 'exclusive')",
-                [(uid, AWB_REPO, cost) for uid, cost in (("s1", 2), ("s2", 1), ("s3", 3), ("s4", 4))],
-            )
-            rows = db.execute(sql, (20261202, 20261202)).fetchall()
-        report = readout([
-            step(host=host, repo_key=repo, workspace_root=cwd, usd_est=cost)
-            for host, repo, cwd, cost in rows
-        ], peer_lanes=peer_lanes)
+            write_native_index(local_index, [("codex", "coase", HAYEK_PROJECT), ("codex", "local", HAYEK_PROJECT)])
+            with (patch.object(digest.socket, "gethostname", return_value="hp-code-2"),
+                  patch.object(digest.sqlite3, "connect", wraps=sqlite3.connect) as connect):
+                digest.resolve_native_workspaces(rows, peer_lanes[0], received_dir, local_index)
+            connect.assert_has_calls([
+                call(path.as_uri() + "?mode=ro", uri=True, timeout=5) for path in (index, local_index)
+            ], any_order=True)
+            self.assertEqual(connect.call_count, 2)
+        report = readout([step(**row) for _, row in rows], peer_lanes=peer_lanes)
         self.assertEqual({row["lane"]: row["usd_est"] for row in report["by_lane"]}, {
-            "Coase · Chief of Staff": 2, "agent-workbench": 1, "unattributed": 7,
+            "Coase · Chief of Staff": 2, "agent-workbench": 1, "hayek": 5, "unattributed": 7,
         })
+
+    def test_large_received_index_attributes_coase_without_sending_native_bindings(self):
+        other_ids = [f"private-session-{i:04d}-b971-4bfa-96d5-4e67194e88c2" for i in range(3500)]
+        native_id = "coase-last-private-session"
+        ids = [*other_ids, native_id]
+        old_bulk_parameter = json.dumps([
+            {"host": "t3-sg", "harness": "codex", "cwd": COASE_PROJECT, "ids": ids},
+        ], separators=(",", ":"))
+        self.assertGreater(len(old_bulk_parameter.encode()), 131_072)
+
+        coase_step = step(host="t3-sg", repo_key=AWB_REPO, workspace_root=None,
+                          native_session_id=native_id, usd_est=2)
+        responses = [aggregate_response("1", [coase_step]), {"snapshot": "1", "rows": []}]
+        output = io.StringIO()
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            peers_path = root / "peers.md"
+            peers_path.write_text(PEERS, encoding="utf-8")
+            received_dir = root / "received-indexes"
+            machine = received_dir / "machine-fixture"
+            machine.mkdir(parents=True)
+            (machine / "facts.json").write_text('{"hostname":"t3-sg"}', encoding="utf-8")
+            write_native_index(machine / "sessions-index.sqlite3", [("codex", key, COASE_PROJECT) for key in ids])
+            argv = ["digest", "--date", str(TODAY), "--peers-file", str(peers_path),
+                    "--received-indexes-dir", str(received_dir), "--local-index-db", str(root / "missing.sqlite3"),
+                    "--no-agy-poll", "--agy-usage-cache", str(root / "missing.json"),
+                    "--no-magpie", "--no-analytics-manifest", "--ag-log-glob", NO_LOGS]
+            with (patch("sys.argv", argv), redirect_stdout(output),
+                  patch.object(subprocess, "run", side_effect=[
+                      subprocess.CompletedProcess([], 0, stdout=json.dumps(response)) for response in responses
+                  ]) as run):
+                digest.main()
+        self.assertEqual(run.call_count, 2)
+        for entry in run.call_args_list:
+            command = entry.args[0]
+            params = command[command.index("--params") + 1]
+            self.assertLess(len(params.encode()), 512)
+            self.assertNotIn(native_id, params)
+            self.assertNotIn(COASE_PROJECT, params)
+        report = json.loads(output.getvalue())
+        only_lane, = report["by_lane"]
+        self.assertEqual((only_lane["lane"], only_lane["usd_est"]), ("Coase · Chief of Staff", 2))
+        self.assertNotIn(native_id, output.getvalue())
+        self.assertNotIn(COASE_PROJECT, output.getvalue())
 
     def test_t3_lookup_sql_collapses_before_fact_joins_and_redacts_workspace(self):
         sql = digest.SQL
@@ -2476,7 +2548,6 @@ class DigestCostReadoutTests(unittest.TestCase):
                 CREATE TABLE dim_session (session_uid, repo_key, harness_key, machine_key);
                 CREATE TABLE dim_machine (machine_key, display_name);
                 CREATE TABLE anti_thread_lookup (session_uid, run_id, repo_key, workspace_root);
-                CREATE TABLE native_cwd_lookup (host, harness, native_id, cwd);
                 CREATE TABLE fact_turn (
                     session_uid, started_at, run_id, executed_model, selected_model,
                     input_tokens, output_tokens, cached_input_tokens, cache_creation_tokens,
@@ -2598,7 +2669,7 @@ class DigestCostReadoutTests(unittest.TestCase):
                     self.assertEqual([call.args[1] for call in query.call_args_list],
                                      [digest.SQL, digest.TODAY_STEPS_SQL])
                     period_params = query.call_args_list[0].args[2]
-                    self.assertEqual(period_params[3:5], (20261125, 20261202))
+                    self.assertEqual(period_params[2:4], (20261125, 20261202))
                     self.assertEqual(period_params[-2:], ("2026-12-01T00:00:00Z", 20261201))
                     for call in query.call_args_list:
                         self.assertEqual(call.kwargs, {"cache": "/home/private-cache"})
