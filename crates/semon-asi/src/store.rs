@@ -929,6 +929,9 @@ impl<C: Clock> Store<C> {
         if due.is_empty() && !self.manifest.unpublished.values().any(Option::is_none) {
             return Ok(due);
         }
+        if !due.is_empty() {
+            sync_dir(&self.analytics)?;
+        }
         let mut parents = BTreeSet::new();
         for path in &due {
             let target = self.analytics.join(path);
