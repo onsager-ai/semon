@@ -240,7 +240,7 @@ pub struct Viewer {
     asi: Option<Arc<dyn ViewerAsi>>,
     analytics: Option<Arc<dyn ViewerAnalytics>>,
     receive: Option<Arc<dyn ViewerAccess>>,
-    public_origin: Option<String>,
+    public_origins: Vec<String>,
     // Latest storage refusal per authenticated machine; never written to the full volume.
     storage_refusals: Mutex<std::collections::BTreeMap<String, (u64, String)>>,
 }
@@ -261,7 +261,7 @@ impl Viewer {
     pub fn received(
         options: ServeOptions,
         port: u16,
-        public_origin: Option<String>,
+        public_origins: Vec<String>,
         access: Arc<dyn ViewerAccess>,
     ) -> Self {
         let mut core = ViewerCore::with_received(
@@ -277,7 +277,7 @@ impl Viewer {
             asi: None,
             analytics: None,
             receive: Some(access),
-            public_origin,
+            public_origins,
             storage_refusals: Mutex::default(),
         }
     }
@@ -302,11 +302,11 @@ impl Viewer {
         let host = request_header(request, "Host")?;
         let local = host == format!("127.0.0.1:{}", self.port)
             || host == format!("localhost:{}", self.port);
-        let public = self
-            .public_origin
-            .as_deref()
-            .is_some_and(|origin| origin.split_once("://").map(|(_, h)| h) == Some(host));
-        if !local && !public {
+        let matched_public = self
+            .public_origins
+            .iter()
+            .find(|origin| origin.split_once("://").map(|(_, h)| h) == Some(host));
+        if !local && matched_public.is_none() {
             return None;
         }
         if !request.url().starts_with('/')
@@ -315,8 +315,8 @@ impl Viewer {
         {
             return None;
         }
-        let origin = if public {
-            self.public_origin.clone()?
+        let origin = if let Some(public) = matched_public {
+            public.clone()
         } else {
             format!("http://{host}")
         };
@@ -567,7 +567,7 @@ fn serve_server(
         asi,
         analytics: None,
         receive: None,
-        public_origin: None,
+        public_origins: Vec::new(),
         storage_refusals: Mutex::default(),
     });
     let server = Arc::new(server);
@@ -986,9 +986,9 @@ impl Viewer {
                     let location =
                         format!("{path}{}{}", if clean.is_empty() { "" } else { "?" }, clean);
                     let secure = self
-                        .public_origin
-                        .as_deref()
-                        .is_some_and(|o| o.starts_with("https://"));
+                        .public_origins
+                        .iter()
+                        .any(|o| o.starts_with("https://"));
                     let mut response = Response::empty(303);
                     response.add_header(header("Location", &location));
                     response.add_header(header(
@@ -2201,7 +2201,7 @@ mod tests {
             token: "0123456789abcdef0123456789abcdef".into(),
             port,
             receive: Some(Arc::new(TestAccess)),
-            public_origin: None,
+            public_origins: Vec::new(),
             asi: None,
             analytics: None,
             storage_refusals: Mutex::default(),
@@ -2241,7 +2241,7 @@ mod tests {
             asi: None,
             analytics: None,
             receive: None,
-            public_origin: None,
+            public_origins: Vec::new(),
             storage_refusals: Mutex::default(),
         };
         if let Some(expected_session) = expected_session {
@@ -2382,7 +2382,7 @@ mod tests {
             token: token.into(),
             port,
             receive: Some(Arc::new(TestAccess)),
-            public_origin: None,
+            public_origins: Vec::new(),
             asi: None,
             analytics: None,
             storage_refusals: Mutex::default(),
@@ -2514,7 +2514,7 @@ mod tests {
             token: "0123456789abcdef0123456789abcdef".into(),
             port: server.server_addr().to_ip().unwrap().port(),
             receive: Some(Arc::new(TestAccess)),
-            public_origin: None,
+            public_origins: Vec::new(),
             asi: None,
             analytics: None,
             storage_refusals: Mutex::default(),
@@ -2672,7 +2672,7 @@ mod tests {
             token: token.into(),
             port,
             receive: Some(Arc::new(TestAccess)),
-            public_origin: None,
+            public_origins: Vec::new(),
             asi: None,
             analytics: None,
             storage_refusals: Mutex::default(),
@@ -6449,7 +6449,7 @@ mod tests {
                 listen: format!("127.0.0.1:{port}"),
             },
             port,
-            Some("https://viewer.example".into()),
+            vec!["https://viewer.example".into()],
             Arc::new(TestAccess),
         );
         let views = viewer.core.machine_views();
