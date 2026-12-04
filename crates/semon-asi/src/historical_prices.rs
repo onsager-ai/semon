@@ -15,7 +15,6 @@ use crate::{
     projection::step_row,
     publish::batch_columns_to_rows,
     schema::FACT_STEP,
-    store::read_live_map,
 };
 
 const MATCH_COLUMNS: &[&str] = &[
@@ -102,7 +101,7 @@ impl HistoricalPrices {
     pub fn read(bundle: &Path, namespace: &str, origin_incarnation: &str) -> Result<Self> {
         let (manifest, digest) = verify_v5_price_export(bundle, namespace, origin_incarnation)?;
         let version = format!("custody-v5:{digest}");
-        let live = read_live_map(bundle, &manifest)?;
+        let live = manifest.read_live(&bundle.join("analytics"))?;
         let mut seen = HashSet::new();
         let mut steps = HashMap::new();
         // The explicit v5 custody format predates the input-cache evidence flag.

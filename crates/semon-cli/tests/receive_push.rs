@@ -1105,7 +1105,7 @@ fn pilot_attempts_reads_t3_timing_through_authenticated_http() {
     assert!(!response.contains("PRIVATE_FIXTURE_BODY"));
     let (_, body) = response.split_once("\r\n\r\n").unwrap();
     let report: serde_json::Value = serde_json::from_str(body).unwrap();
-    assert_eq!(semon_asi::schema::ASI_SCHEMA_VERSION, 9);
+    assert_eq!(semon_asi::schema::ASI_SCHEMA_VERSION, 10);
     assert_eq!(report["schema"], "semon-pilot-attempts/v1");
     assert_eq!(report["available"], true);
     assert_eq!(report["t3StoreAvailable"], true);

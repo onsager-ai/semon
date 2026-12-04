@@ -372,24 +372,30 @@ tables.
   Recompute touched sessions **whole**: a following step can change an earlier
   step's duration, and a late record can change older rows. No session is split
   to meet a budget; CI measures the cost of the exceptional oversize session.
-  - It writes one new file per table, `analytics/{table}/g{generation}.parquet`,
-    holding the full rows of those sessions with a `_gen` column. Dimensions
-    are rewritten whole, as `analytics/dim_x/g{generation}.parquet`.
-    Their next state comes only from the currently named dimension files: replace
-    touched or removed `dim_session` rows, then merge the newly projected
-    dimensions. Fact files are never scanned to retain dimensions. Unreferenced
-    dimension entries remain; bounded pruning is deferred maintenance.
-  - It writes the live map, `session_uid → _gen` with removed sessions
-    dropped, as a typed Parquet file `analytics/live/g{generation}.parquet`, so the
-    manifest stays small at any number of sessions.
-  - It fsyncs those files, then writes `manifest.json`: the generation, file
-    lists with their compaction level, versions, each namespace's opaque
-    resumable input checkpoint, the durable revision checkpoint, the live-map
-    file, and any published machine identities. Schema v9 stores without the
-    optional `origin_identities` map can record identity on their next
-    publication without resetting an input checkpoint. The writer fsyncs the
-    manifest, renames it into place, and fsyncs the
-    directory. A crash leaves the previous generation.
+  - Event tables route each row by its UTC event date. Null or out-of-range
+    timestamps use `dt=unknown`. The writer hashes the complete event slice
+    for each touched session and date. Matching slices retain their files and
+    generations. Changed slices write to `analytics/{table}/dt={dt}/g{generation}.parquet`.
+  - `dim_session`, `fact_session`, and private provenance share the session
+    date. The writer chooses the dimension's start date, then the fact's start
+    date, then the earliest dated event, falling back to `unknown`. A session
+    move or removal clears its old date entries. Other dimensions merge only
+    on publication cycles that supply new observations for them.
+  - Each changed date gets `live/dt={dt}/g{generation}.parquet` with
+    `session_uid`, the event generation `_gen`, `session_gen`, and
+    `event_sha256`. The event and session generations advance independently.
+    The root manifest names one versioned `manifests/dt={dt}/v{version}.json`
+    and live map per date, plus the unpartitioned files. It pins the opaque input
+    checkpoints, the durable revision, and machine identities along with the
+    files. A publication fsyncs its files before atomically replacing the root
+    manifest, then fsyncs the directory.
+  - `semon analytics migrate-v9-to-v10 --from V9_STORE --to V10_STORE` seeds
+    an empty sibling store directly from v9 Parquet. It processes the newest
+    dates first, preserves input checkpoints, and backs up durable labels.
+    A v9 `dim_session` row takes the session's generation because v9 stamped
+    the entire dimension on a rewrite. The optional `--custody-v5` bundle
+    seeds `dim_price_override`; `--namespace` identifies its producer when
+    the source has multiple origins.
   - The local service coalesces catalog-publication notifications. Operational
     classification covers direct store I/O, Parquet `External` I/O, and SQLite
     busy/locked/I/O/full/cannot-open errors. These retry with bounded exponential
@@ -444,8 +450,9 @@ The writer's pure transition table is the authority for chain ownership:
 | Later request arrival | Active record unchanged | Later generation remains pending |
 
 - **Local publication provenance (#593 slice 1).** Each touched session supplies
-  exactly one typed custody record in immutable `provenance/g{generation}.parquet`,
-  keyed by `(session_uid, _gen)`. The manifest lists its size, row count, decoded
+  exactly one typed custody record in immutable
+  `provenance/dt={dt}/g{generation}.parquet`, keyed by date, session UID, and
+  the session generation. The partition manifest lists its size, row count, decoded
   size and generation range alongside facts. It is written and synced before the
   same atomic manifest rename and uses the same live map. Keeping the cohort once
   per session avoids duplicating source vectors in every fact row and lets the
@@ -492,23 +499,20 @@ The writer's pure transition table is the authority for chain ownership:
   [factory digest SQL](../reference/factory-metrics-sql.md) for lane and Worker
   metrics. The managed Antigravity flags select
   the separate Antigravity materialization mode.
-  Older stores are refused with the
-  existing export/reset guidance, without migration or dual readers. Export and
-  reset also require the current schema: preserve an unsupported store intact and
-  use its matching older binary for explicit custody export/reset before rebuilding
-  from available admitted sources. Never silently discard frozen data.
-- **Reading.** Session fact views keep only live rows:
-  `… semi join live on (session_uid, _gen)`.
-- **Compaction** is tiered. Cycle files are level 0. When a table has more
-  than 32 level-0 files, the writer merges them into level-1 files of at most
-  128 MB, sorted by namespace and start time so that Parquet row-group
-  statistics prune time ranges. A level-1 file is rewritten only when more
-  than 30% of its rows are dead, together with its dead-row neighbours. Clean
-  level-1 files are never rewritten, so work grows with changes and not with
-  table size, and a second compaction run straight after the first is a no-op.
-  Compaction publishes as just another generation.
-  The local service makes at most one bounded compaction attempt after a
-  successful publish.
+  The normal reader and writer require the current schema. Use the explicit
+  migration command for v9. Preserve any other unsupported store intact and use
+  its matching binary to export custody before rebuilding from admitted sources.
+- **Reading.** Partitioned views match the session UID and the applicable
+  generation within the same `dt`. DuckDB reads `dt` as text for both the fact
+  and live-map Parquet scans, including `unknown`. A date filter can prune
+  whole files on both sides of the join.
+- **Compaction.** The writer groups files by table and date. More than 16
+  level-0 files or more than 30% dead rows in a level-1 file makes it eligible.
+  An older dated partition can also merge multiple files. Level-1 output
+  preserves row generations and sorts by namespace and time. CLI maintenance
+  selects and writes staged output without the analytics writer lock, then
+  checks the partition version under the lock before installing it. A concurrent
+  publication of that date defers the installation to a later pass.
 - **Retirement.** A file leaves the store 10 minutes after the first
   published generation that no longer names it. Queries hold a snapshot for at
   most their deadline plus fetch time, well under that. Watch mode schedules

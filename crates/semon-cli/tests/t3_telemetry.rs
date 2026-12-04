@@ -54,7 +54,7 @@ fn query(home: &fixture::Fixture, sql: &str) -> Value {
     );
     assert!(!stdout.contains(PRIVATE));
     let report: Value = serde_json::from_str(&stdout).unwrap();
-    assert_eq!(report["asi_schema_version"], 9);
+    assert_eq!(report["asi_schema_version"], 10);
     report["rows"].clone()
 }
 
@@ -149,7 +149,7 @@ fn standalone_t3_materialization_publishes_and_replaces_only_its_machine() {
 
     materialize(&home, Some(&path));
     let first = semon_asi::read_manifest(&store).unwrap().unwrap();
-    assert_eq!(first.live_map, normal.live_map);
+    assert_eq!(first.partitions, normal.partitions);
     assert_eq!(
         semon_asi::read_live_map(&store, &first).unwrap(),
         normal_live
@@ -582,7 +582,7 @@ fn t3_materialization_combines_three_hosts_and_only_replaces_changed_snapshots()
         semon_asi::read_manifest(&store).unwrap().unwrap()
     };
     let first = materialize();
-    assert_eq!(first.schema_version, 9);
+    assert_eq!(first.schema_version, 10);
     assert_eq!(
         query(
             &home,
@@ -637,8 +637,8 @@ fn standalone_t3_materialization_updates_private_sidecar_without_parquet_churn()
     let root = home.root.join("state/analytics-store");
     let file = root.join("local-t3-telemetry.json");
     let first = semon_asi::read_manifest(&root).unwrap().unwrap();
-    assert_eq!(semon_asi::schema::ASI_SCHEMA_VERSION, 9);
-    assert_eq!(first.schema_version, 9);
+    assert_eq!(semon_asi::schema::ASI_SCHEMA_VERSION, 10);
+    assert_eq!(first.schema_version, 10);
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

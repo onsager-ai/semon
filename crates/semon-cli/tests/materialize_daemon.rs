@@ -431,7 +431,7 @@ fn one_daemon_runs_all_three_legs_and_t3_pushes_use_the_received_only_path() {
     daemon.wait_for("WATCHDOG=1\nSTATUS=managed Antigravity finished");
     let root = home.root.join("state/analytics-store");
     let manifest = semon_asi::read_manifest(&root).unwrap().unwrap();
-    assert_eq!(manifest.schema_version, 9);
+    assert_eq!(manifest.schema_version, 10);
     assert!(
         semon_asi::read_live_map(&root, &manifest)
             .unwrap()

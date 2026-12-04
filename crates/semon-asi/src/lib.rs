@@ -12,6 +12,7 @@ pub mod export;
 pub mod governance;
 pub mod historical_prices;
 pub mod input;
+pub mod migrate;
 pub mod projection;
 pub mod provenance;
 pub mod publish;
@@ -29,7 +30,7 @@ mod duckdb_smoke;
 #[cfg(test)]
 mod testutil;
 
-pub use compact::CompactionPolicy;
+pub use compact::{CompactionPolicy, compact_off_lock};
 pub use coverage::{CoverageGroup, CoverageKey, CoverageReport, CoverageTotals};
 pub use error::{Error, Result};
 pub use export::{

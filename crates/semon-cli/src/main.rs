@@ -83,6 +83,12 @@ enum Command {
     },
     AnalyticsReport(AnalyticsReportArgs),
     Export(ExportArgs),
+    MigrateV9 {
+        from: PathBuf,
+        to: PathBuf,
+        custody: Option<PathBuf>,
+        namespace: Option<String>,
+    },
     DurableAdd {
         table: String,
         id: String,
@@ -516,6 +522,7 @@ fn parse_analytics_args(mut arguments: impl Iterator<Item = String>) -> Result<C
             parse_analytics_report_args(AnalyticsReport::Communication, arguments)
         }
         Some("export") => parse_export_args(arguments).map(Command::Export),
+        Some("migrate-v9-to-v10") => parse_migration_args(arguments),
         Some("reset") => parse_reset_args(arguments).map(Command::Reset),
         _ => Err(analytics_usage()),
     }
@@ -911,6 +918,40 @@ fn parse_coverage_args(
         }
     }
     Ok(CoverageArgs { options, json })
+}
+
+fn parse_migration_args(mut arguments: impl Iterator<Item = String>) -> Result<Command, String> {
+    let mut from = None;
+    let mut to = None;
+    let mut custody = None;
+    let mut namespace = None;
+    while let Some(argument) = arguments.next() {
+        let slot = match argument.as_str() {
+            "--from" => &mut from,
+            "--to" => &mut to,
+            "--custody-v5" => &mut custody,
+            "--namespace" => &mut namespace,
+            "-h" | "--help" => return Err(analytics_usage()),
+            _ => return Err(format!("unknown analytics migration argument: {argument}")),
+        };
+        if slot.is_some() {
+            return Err(format!(
+                "duplicate analytics migration argument: {argument}"
+            ));
+        }
+        *slot = Some(
+            arguments
+                .next()
+                .filter(|value| !value.starts_with("--"))
+                .ok_or_else(|| format!("{argument} requires a value"))?,
+        );
+    }
+    Ok(Command::MigrateV9 {
+        from: from.ok_or("analytics migration requires --from")?.into(),
+        to: to.ok_or("analytics migration requires --to")?.into(),
+        custody: custody.map(PathBuf::from),
+        namespace,
+    })
 }
 
 fn parse_export_args(mut arguments: impl Iterator<Item = String>) -> Result<ExportArgs, String> {
@@ -1711,6 +1752,25 @@ fn run(command: Command) -> Result<(), String> {
         }
         Command::AnalyticsReport(args) => return run_analytics_report(args),
         Command::Export(args) => return run_export(args),
+        Command::MigrateV9 {
+            from,
+            to,
+            custody,
+            namespace,
+        } => {
+            let result = semon_asi::migrate::migrate_v9_to_v10(
+                &from,
+                &to,
+                custody.as_deref(),
+                namespace.as_deref(),
+            )
+            .map_err(|error| error.to_string())?;
+            println!(
+                "{}",
+                serde_json::to_string(&result).map_err(|error| error.to_string())?
+            );
+            return Ok(());
+        }
         Command::Reset(args) => return run_reset(args),
         Command::BackfillPricing { input, dry_run } => {
             let stats = semon_sessions::pricing::backfill_history(&input, dry_run)
@@ -1793,6 +1853,7 @@ fn run(command: Command) -> Result<(), String> {
         | Command::EvalExtractor { .. }
         | Command::AnalyticsReport(_)
         | Command::Export(_)
+        | Command::MigrateV9 { .. }
         | Command::Reset(_)
         | Command::BackfillPricing { .. }
         | Command::DurableAdd { .. }
@@ -3263,6 +3324,9 @@ fn analytics_usage() -> String {
      Usage: semon analytics materialize --antigravity-conversations DIR --t3-db PATH --t3-provider-instance ID [--t3-provider-instance ID ...] [--t3-executed-model-writer SHA] [--antigravity-transcript-account DIR [--antigravity-transcript-conversation ID]] [--lock-wait-secs SECS] [--cache PATH]\n\
      Publishes one origin-local managed Antigravity metadata snapshot. Pass the complete set of provider instances for the snapshot.\n\
      \n\
+     Usage: semon analytics migrate-v9-to-v10 --from V9_STORE --to V10_STORE [--custody-v5 BUNDLE] [--namespace NAMESPACE]\n\
+     Builds an ASI v10 store in an empty destination from v9 Parquet.\n\
+     \n\
      Usage: semon analytics coverage [--cache PATH] [--codex-home DIR] [--json]\n\
      Usage: semon analytics eval-extractor --extractor eta --t3-db PATH --ids FILE [--json]\n\
      Reports one published live-row snapshot and checks for compressed rollouts in the local Codex home.\n\n\
@@ -3311,8 +3375,11 @@ fn usage() -> String {
          Explicitly admits native logs and materializes analytics from the selected Event Index warehouses. Nothing starts this writer by default.\n\
          Batch limits default to 64 sessions and 8192 steps; an oversize session stays whole. Limits are positive and at most min(usize::MAX, i64::MAX).\n\
          \n\
+         Usage: semon analytics migrate-v9-to-v10 --from V9_STORE --to V10_STORE [--custody-v5 BUNDLE] [--namespace NAMESPACE]\n\
+         Builds an ASI v10 store in an empty destination from v9 Parquet.\n\
+         \n\
          Usage: semon analytics coverage [--cache PATH] [--codex-home DIR] [--json]\n\
-     Usage: semon analytics eval-extractor --extractor eta --t3-db PATH --ids FILE [--json]\n\
+         Usage: semon analytics eval-extractor --extractor eta --t3-db PATH --ids FILE [--json]\n\
          Reports one published live-row snapshot and checks for compressed rollouts in the local Codex home.\n\
          \n\
          Usage: semon analytics export DESTINATION [--cache PATH]\n\

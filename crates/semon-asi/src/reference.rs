@@ -66,6 +66,11 @@ impl SemanticView {
                 .iter()
                 .map(view_column)
                 .chain(std::iter::once(generation_column()))
+                .chain(table.is_partitioned().then_some(ViewColumn {
+                    name: crate::schema::DT_COLUMN,
+                    data_type: Type::Text,
+                    nullable: false,
+                }))
                 .chain(columns.iter().copied())
                 .collect(),
         }

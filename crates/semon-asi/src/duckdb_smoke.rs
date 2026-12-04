@@ -18,9 +18,16 @@ fn a_live_row_view_shows_only_current_rows() {
     store.publish(&next).unwrap();
 
     let analytics = store.analytics_dir();
-    let live = analytics.join(store.manifest().live_map.as_deref().unwrap());
+    let live = analytics.join(
+        &store
+            .manifest()
+            .partitions
+            .values()
+            .next()
+            .unwrap()
+            .live_map,
+    );
     let files: Vec<String> = store
-        .manifest()
         .files_of(FACT_STEP.name)
         .map(|file| format!("'{}'", analytics.join(&file.path).display()))
         .collect();

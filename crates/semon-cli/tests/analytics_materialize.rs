@@ -1069,7 +1069,7 @@ fn received_analytics_requires_valid_facts_even_with_owner_name() {
         );
         let after = semon_asi::read_manifest(&store).unwrap().unwrap();
         assert_eq!(after.generation, before.generation, "{case}");
-        assert_eq!(after.live_map, before.live_map, "{case}");
+        assert_eq!(after.partitions, before.partitions, "{case}");
         let rows = live_rows(&store);
         assert_eq!(rows["dim_machine"].len(), 2);
         assert_eq!(rows["fact_session"].len(), 2);
@@ -1536,7 +1536,7 @@ fn local_namespace_matches_even_an_existing_manifest_without_origin_identities()
     let path = store.join("analytics/manifest.json");
     let mut manifest: serde_json::Value =
         serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    assert_eq!(manifest["schema_version"], 9);
+    assert_eq!(manifest["schema_version"], 10);
     manifest
         .as_object_mut()
         .unwrap()
@@ -1823,11 +1823,22 @@ fn live_rows(root: &Path) -> BTreeMap<String, Vec<Vec<String>>> {
     };
     use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
     let manifest = semon_asi::read_manifest(root).unwrap().unwrap();
-    let live = semon_asi::read_live_map(root, &manifest).unwrap();
+    let partitions = semon_asi::store::read_partitions(root, &manifest).unwrap();
+    let live = partition_generations(root, &manifest);
     let mut result = BTreeMap::new();
     for table in semon_asi::schema::TABLES {
         let mut rows = Vec::new();
-        for entry in manifest.files_of(table.name) {
+        let entries = manifest
+            .files_of(table.name)
+            .map(|file| (None, file))
+            .chain(partitions.iter().flat_map(|(dt, partition)| {
+                partition
+                    .files
+                    .iter()
+                    .filter(|file| file.table == table.name)
+                    .map(move |file| (Some(dt), file))
+            }));
+        for (dt, entry) in entries {
             let file = fs::File::open(root.join("analytics").join(&entry.path)).unwrap();
             for batch in ParquetRecordBatchReaderBuilder::try_new(file)
                 .unwrap()
@@ -1849,7 +1860,14 @@ fn live_rows(root: &Path) -> BTreeMap<String, Vec<Vec<String>>> {
                             .as_any()
                             .downcast_ref::<Int64Array>()
                             .unwrap();
-                        if live.get(uids.value(row)) != Some(&generations.value(row)) {
+                        let name = match table.partition {
+                            semon_asi::schema::PartitionKind::EventTime(_) => "_gen",
+                            semon_asi::schema::PartitionKind::SessionGrain(_) => "session_gen",
+                            semon_asi::schema::PartitionKind::None => unreachable!(),
+                        };
+                        if live[dt.unwrap()][name].get(uids.value(row))
+                            != Some(&generations.value(row))
+                        {
                             continue;
                         }
                     }
@@ -1881,6 +1899,49 @@ fn live_rows(root: &Path) -> BTreeMap<String, Vec<Vec<String>>> {
     result
 }
 
+type PartitionGenerations = BTreeMap<String, BTreeMap<&'static str, BTreeMap<String, i64>>>;
+
+fn partition_generations(root: &Path, manifest: &semon_asi::Manifest) -> PartitionGenerations {
+    use arrow::array::{Array, Int64Array, StringArray};
+    use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+    manifest
+        .partitions
+        .iter()
+        .map(|(dt, partition)| {
+            let file = fs::File::open(root.join("analytics").join(&partition.live_map)).unwrap();
+            let mut entries =
+                BTreeMap::from([("_gen", BTreeMap::new()), ("session_gen", BTreeMap::new())]);
+            for batch in ParquetRecordBatchReaderBuilder::try_new(file)
+                .unwrap()
+                .build()
+                .unwrap()
+            {
+                let batch = batch.unwrap();
+                let uids = batch
+                    .column_by_name("session_uid")
+                    .unwrap()
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .unwrap();
+                for (name, generations) in &mut entries {
+                    let stamps = batch
+                        .column_by_name(name)
+                        .unwrap()
+                        .as_any()
+                        .downcast_ref::<Int64Array>()
+                        .unwrap();
+                    for row in 0..batch.num_rows() {
+                        if stamps.is_valid(row) {
+                            generations.insert(uids.value(row).to_owned(), stamps.value(row));
+                        }
+                    }
+                }
+            }
+            (dt.clone(), entries)
+        })
+        .collect()
+}
+
 // Read the published live view, excluding its physical generation column.
 fn live_session_rows(root: &Path) -> BTreeMap<String, Vec<String>> {
     use arrow::{
@@ -1892,7 +1953,12 @@ fn live_session_rows(root: &Path) -> BTreeMap<String, Vec<String>> {
     let manifest = semon_asi::read_manifest(root).unwrap().unwrap();
     let live = semon_asi::read_live_map(root, &manifest).unwrap();
     let mut rows = BTreeMap::new();
-    for entry in manifest.files_of("fact_session") {
+    let partitions = semon_asi::store::read_partitions(root, &manifest).unwrap();
+    for entry in partitions
+        .values()
+        .flat_map(|partition| &partition.files)
+        .filter(|file| file.table == "fact_session")
+    {
         let file = fs::File::open(root.join("analytics").join(&entry.path)).unwrap();
         for batch in ParquetRecordBatchReaderBuilder::try_new(file)
             .unwrap()
@@ -2064,15 +2130,22 @@ fn materialize_publishes_once_and_reuses_its_namespace() {
 
     // Initializing an already populated publication preserves every published byte.
     let published = semon_asi::read_manifest(&store).unwrap().unwrap();
-    assert!(!published.files.is_empty());
+    assert!(!published.partitions.is_empty());
     let identity_path = state.join("analytics-namespace");
     let identity_bytes = fs::read(&identity_path).unwrap();
     let manifest_bytes = fs::read(&manifest).unwrap();
+    let partitions = semon_asi::store::read_partitions(&store, &published).unwrap();
     let files: Vec<_> = published
-        .files
+        .global_files
         .iter()
+        .chain(partitions.values().flat_map(|partition| &partition.files))
         .map(|file| file.path.as_str())
-        .chain(published.live_map.as_deref())
+        .chain(published.partitions.values().flat_map(|reference| {
+            [
+                reference.live_map.as_str(),
+                reference.manifest_path.as_str(),
+            ]
+        }))
         .map(|relative| {
             let path = store.join("analytics").join(relative);
             let bytes = fs::read(&path).unwrap();
@@ -3081,4 +3154,21 @@ fn analytics_input_validation_preserves_live_wal_entries_and_bytes() {
     drop(input);
     assert_eq!(snapshot(), before);
     connection.execute_batch("ROLLBACK").unwrap();
+}
+
+#[test]
+fn migration_command_refuses_overlapping_store_roots() {
+    let fixture = fixture::Fixture::new();
+    let store = fixture.root.join("store");
+    fs::create_dir(&store).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_semon"))
+        .args(["analytics", "migrate-v9-to-v10", "--from"])
+        .arg(&store)
+        .arg("--to")
+        .arg(store.join("nested"))
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("source and destination overlap"));
+    assert!(!store.join("nested").exists());
 }

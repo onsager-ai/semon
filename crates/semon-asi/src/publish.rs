@@ -512,7 +512,7 @@ fn update_for_batch<C: Clock>(
         }
     }
 
-    let mut tables = dimension_updates(store, &dimensions, &touched, &removed)?;
+    let mut tables = dimension_updates(store, &dimensions)?;
     for table in TABLES {
         if table.kind == Kind::Session
             && let Some(rows) = facts.remove(table.name)
@@ -566,25 +566,14 @@ fn mark_source_missing<C: Clock>(
 fn dimension_updates<C: Clock>(
     store: &Store<C>,
     additions: &BTreeMap<&'static str, Vec<Row>>,
-    touched: &BTreeSet<String>,
-    removed: &BTreeSet<String>,
 ) -> crate::Result<Vec<TableBatch>> {
     let mut updates = Vec::new();
-    for table in TABLES {
-        if table.kind != Kind::Dimension {
+    for table in TABLES.iter().filter(|table| table.kind == Kind::Dimension) {
+        let Some(additions) = additions.get(table.name) else {
             continue;
-        }
-        let current = stored_rows(store, table)?;
-        let retained = if table.name == "dim_session" {
-            without_sessions(current.clone(), touched, removed)?
-        } else {
-            current.clone()
         };
-        let complete = merge_dimension_rows(
-            table,
-            retained,
-            additions.get(table.name).cloned().unwrap_or_default(),
-        )?;
+        let current = stored_rows(store, table)?;
+        let complete = merge_dimension_rows(table, current.clone(), additions.clone())?;
         if complete != current {
             updates.push(TableBatch {
                 table,
@@ -632,22 +621,6 @@ fn stored_rows<C: Clock>(store: &Store<C>, table: &'static Table) -> crate::Resu
         }
     }
     Ok(rows)
-}
-
-fn without_sessions(
-    rows: Vec<Row>,
-    touched: &BTreeSet<String>,
-    removed: &BTreeSet<String>,
-) -> crate::Result<Vec<Row>> {
-    Ok(rows
-        .into_iter()
-        .filter(|row| {
-            let Some(Cell::Text(Some(session))) = row.get("session_uid") else {
-                return true;
-            };
-            !touched.contains(session) && !removed.contains(session)
-        })
-        .collect::<Vec<_>>())
 }
 
 fn merge_dimension_rows(
@@ -1128,17 +1101,60 @@ mod tests {
         crate::export_snapshot(&root, &identity, NAMESPACE, bundle).unwrap();
         let mut receipt = crate::verify_export(bundle).unwrap();
         let manifest_path = "analytics/manifest.json";
-        let mut manifest = crate::read_manifest(bundle).unwrap().unwrap();
-        manifest.schema_version = 5;
-        let manifest = serde_json::to_vec(&manifest).unwrap();
-        fs::write(bundle.join(manifest_path), &manifest).unwrap();
-        let file = receipt
+        let manifest = crate::read_manifest(bundle).unwrap().unwrap();
+        let live = crate::read_live_map(bundle, &manifest).unwrap();
+        let partitions = crate::store::read_partitions(bundle, &manifest).unwrap();
+        let mut files: Vec<_> = crate::store::all_files(&manifest, &partitions)
+            .filter(|file| file.table == FACT_STEP.name)
+            .cloned()
+            .collect();
+        receipt
             .files
-            .iter_mut()
-            .find(|file| file.path == manifest_path)
+            .retain(|file| file.path == "analytics-namespace");
+        for (index, file) in files.iter_mut().enumerate() {
+            let path = format!("fact_step/g{}-{index}.parquet", file.generation);
+            fs::rename(
+                bundle.join("analytics").join(&file.path),
+                bundle.join("analytics").join(&path),
+            )
             .unwrap();
-        file.bytes = manifest.len() as u64;
-        file.sha256 = format!("{:x}", Sha256::digest(manifest));
+            file.path = path;
+        }
+        let live_path = format!("live/g{}.parquet", manifest.generation);
+        let live_batch = RecordBatch::try_from_iter([
+            (
+                "session_uid",
+                Arc::new(StringArray::from_iter_values(live.keys())) as ArrayRef,
+            ),
+            (
+                "_gen",
+                Arc::new(Int64Array::from_iter_values(live.values().copied())),
+            ),
+        ])
+        .unwrap();
+        crate::parquet_io::write_file(&bundle.join("analytics").join(&live_path), &live_batch)
+            .unwrap();
+        let mut flat = serde_json::to_value(&manifest).unwrap();
+        flat["schema_version"] = 5.into();
+        flat["files"] = serde_json::to_value(&files).unwrap();
+        flat["live_map"] = live_path.clone().into();
+        fs::write(
+            bundle.join(manifest_path),
+            serde_json::to_vec(&flat).unwrap(),
+        )
+        .unwrap();
+        for path in std::iter::once(manifest_path.to_owned()).chain(
+            std::iter::once(live_path)
+                .chain(files.into_iter().map(|file| file.path))
+                .map(|file| format!("analytics/{file}")),
+        ) {
+            let bytes = fs::read(bundle.join(&path)).unwrap();
+            receipt.files.push(crate::export::ExportFile {
+                path,
+                bytes: bytes.len() as u64,
+                sha256: format!("{:x}", Sha256::digest(bytes)),
+            });
+        }
         fs::write(
             bundle.join("export.json"),
             serde_json::to_vec(&receipt).unwrap(),
@@ -2322,7 +2338,7 @@ mod tests {
         publish_cycle(&mut store, &mut input, NAMESPACE, versions()).unwrap();
         let before: Vec<_> = store
             .manifest()
-            .files
+            .global_files
             .iter()
             .filter(|file| {
                 crate::schema::table(&file.table).is_some_and(|table| table.kind == Kind::Dimension)
@@ -2333,7 +2349,7 @@ mod tests {
         publish_cycle(&mut store, &mut input, NAMESPACE, versions()).unwrap();
         let after: Vec<_> = store
             .manifest()
-            .files
+            .global_files
             .iter()
             .filter(|file| {
                 crate::schema::table(&file.table).is_some_and(|table| table.kind == Kind::Dimension)
@@ -2449,9 +2465,7 @@ mod tests {
 
         publish_cycle(&mut store, &mut input, NAMESPACE, versions()).unwrap();
         let fact_files: Vec<_> = store
-            .manifest()
-            .files
-            .iter()
+            .files()
             .filter(|file| {
                 crate::schema::table(&file.table).is_some_and(|table| table.kind == Kind::Session)
             })
@@ -2585,19 +2599,7 @@ mod tests {
     fn referenced_dimension_rows(
         store: &Store<Arc<TestClock>>,
     ) -> BTreeMap<&'static str, Vec<Row>> {
-        let sessions: Vec<Row> = stored_rows(
-            store,
-            crate::schema::table("dim_session").unwrap(),
-        )
-        .unwrap()
-        .into_iter()
-        .filter(|row| {
-            matches!(
-                row.get("session_uid"),
-                Some(Cell::Text(Some(session_uid))) if store.live_map().contains_key(session_uid)
-            )
-        })
-        .collect();
+        let sessions = live_rows(store, &crate::schema::DIM_SESSION);
         let steps = live_rows(store, &FACT_STEP);
         let tools = live_rows(store, &FACT_TOOL_CALL);
         let session_facts = live_rows(store, &FACT_SESSION);
@@ -2656,7 +2658,15 @@ mod tests {
 
     fn live_rows(store: &Store<Arc<TestClock>>, table: &'static Table) -> Vec<Row> {
         let mut rows = Vec::new();
-        for file in store.manifest().files_of(table.name) {
+        for file in store.files_of(table.name) {
+            let dt = file
+                .path
+                .split('/')
+                .nth(1)
+                .unwrap()
+                .strip_prefix("dt=")
+                .unwrap();
+            let live = store.partition_live(dt);
             for batch in read_batches(&store.analytics_dir().join(&file.path), None).unwrap() {
                 let sessions = crate::parquet_io::string_column(&batch, "session_uid").unwrap();
                 let generations = crate::parquet_io::int_column(&batch, "_gen").unwrap();
@@ -2666,9 +2676,16 @@ mod tests {
                         .into_iter()
                         .enumerate()
                         .filter_map(|(index, row)| {
-                            (store.live_map().get(sessions.value(index))
-                                == Some(&generations.value(index)))
-                            .then_some(row)
+                            let generation = live.get(sessions.value(index)).and_then(|entry| {
+                                match table.partition {
+                                    crate::schema::PartitionKind::EventTime(_) => entry.event_gen,
+                                    crate::schema::PartitionKind::SessionGrain(_) => {
+                                        entry.session_gen
+                                    }
+                                    crate::schema::PartitionKind::None => unreachable!(),
+                                }
+                            });
+                            (generation == Some(generations.value(index))).then_some(row)
                         }),
                 );
             }
