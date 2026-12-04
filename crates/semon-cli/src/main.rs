@@ -567,7 +567,7 @@ fn parse_materialize_args(
     let mut input_budget = semon_sessions::InputBudget::default();
     let (mut max_batches, mut max_wall_time) = (None, None);
     let mut lock_wait = Duration::ZERO;
-    let (mut conversations, mut t3_db) = (None, None);
+    let (mut conversations, mut t3_db): (Option<PathBuf>, Option<PathBuf>) = (None, None);
     let mut machines = None;
     let mut no_local = false;
     let mut exclude = Vec::new();
@@ -767,7 +767,7 @@ fn parse_materialize_args(
     };
     Ok(MaterializeArgs {
         home,
-        watch: watch.then(|| Box::new(watch_options)),
+        watch: watch.then(Box::default),
         input_budget,
         max_batches,
         max_wall_time,
@@ -3386,7 +3386,7 @@ mod tests {
         let materialize = |watch: bool| {
             Command::Materialize(MaterializeArgs {
                 home: HomeArgs::default(),
-                watch: watch.then(|| Box::new(materialize::WatchOptions::default())),
+                watch: watch.then(Box::default),
                 input_budget: semon_sessions::InputBudget {
                     max_sessions: 1,
                     max_steps: 1,

@@ -92,7 +92,10 @@ fn discover_sensor(sys_class: &Path) -> Option<PathBuf> {
             && fs::read_to_string(zone.join("type"))
                 .is_ok_and(|value| value.trim() == "x86_pkg_temp")
         {
-            return Some(zone.join("temp"));
+            let temp = zone.join("temp");
+            if temp.is_file() {
+                return Some(temp);
+            }
         }
     }
     for hwmon in entries(&sys_class.join("hwmon")).filter(|path| {

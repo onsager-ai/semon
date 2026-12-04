@@ -190,6 +190,16 @@ impl Debounce {
     fn is_due(&self, now: Duration) -> bool {
         self.due.is_some_and(|due| now >= due)
     }
+
+    fn observe_wake(&mut self, stamp: (u64, u64), now: Duration, delay: Duration) {
+        let previous = self.last.replace(stamp);
+        if (previous.is_some_and(|previous| previous != stamp)
+            || (previous.is_none() && stamp.1 > 0))
+            && self.due.is_none()
+        {
+            self.due = Some(now.saturating_add(delay));
+        }
+    }
 }
 
 fn read_wake(path: &Path) -> Option<WakeSignal> {
@@ -245,8 +255,8 @@ impl Materialization<'_> {
         let observe_wake = |sessions: &mut Debounce, t3: &mut Debounce| {
             if let Some(signal) = wake_path.as_deref().and_then(read_wake) {
                 let now = started.elapsed();
-                sessions.observe((signal.epoch, signal.sessions), now, options.debounce);
-                t3.observe((signal.epoch, signal.t3), now, options.debounce);
+                sessions.observe_wake((signal.epoch, signal.sessions), now, options.debounce);
+                t3.observe_wake((signal.epoch, signal.t3), now, options.debounce);
             }
         };
         let (mut next_sessions, mut next_t3, mut next_antigravity) =
