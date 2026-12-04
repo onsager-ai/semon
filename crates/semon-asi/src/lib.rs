@@ -17,6 +17,7 @@ pub mod provenance;
 pub mod publish;
 #[cfg(feature = "query-engine")]
 pub mod query;
+pub mod read_pricing;
 pub mod reference;
 pub mod schema;
 pub mod store;

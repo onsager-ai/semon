@@ -662,6 +662,9 @@ fn merge_dimension_rows(
     for row in deduplicate_dimension_rows(table, additions)? {
         match dimension_row_position(table, &rows, &row)? {
             Some(index) if rows[index] == row => {}
+            Some(index)
+                if table.name == "dim_model"
+                    && crate::projection::collapse_model_provider(&mut rows[index], &row) => {}
             Some(index) => rows[index] = row,
             None => rows.push(row),
         }
@@ -677,6 +680,9 @@ fn deduplicate_dimension_rows(table: &Table, rows: Vec<Row>) -> crate::Result<Ve
             Some(index) if table.name == "dim_price" => {
                 merge_price_observation(&mut unique[index], &row)?;
             }
+            Some(index)
+                if table.name == "dim_model"
+                    && crate::projection::collapse_model_provider(&mut unique[index], &row) => {}
             Some(_) => {
                 return Err(Error::invalid(format!(
                     "conflicting {} dimension rows in one input batch",
@@ -1142,6 +1148,39 @@ mod tests {
     }
 
     #[test]
+    fn model_dimension_collapses_cross_harness_provider_collisions() {
+        let table = crate::schema::table("dim_model").unwrap();
+        let dimension = |provider: &str| {
+            Row::from([
+                ("model_key", Cell::Text(Some("shared-model".into()))),
+                ("model", Cell::Text(Some("shared-model".into()))),
+                ("provider", Cell::Text(Some(provider.into()))),
+            ])
+        };
+        let claude = dimension("anthropic");
+        let codex = dimension("openai");
+        let mut expected = codex.clone();
+        expected.insert("provider", Cell::Text(None));
+        let batch = deduplicate_dimension_rows(table, vec![claude.clone(), codex.clone()]).unwrap();
+        assert_eq!(batch, vec![expected.clone()]);
+        let merged = merge_dimension_rows(table, vec![codex.clone()], vec![claude]).unwrap();
+        assert_eq!(merged, vec![expected.clone()]);
+        assert_eq!(
+            merge_dimension_rows(table, merged, vec![codex]).unwrap(),
+            vec![expected]
+        );
+
+        let mut projected = session("shared", Some("one"), "shell");
+        let mut second = projected.steps[0].clone();
+        second.step_uid.push_str("-other");
+        second.model.provider = Some("anthropic".into());
+        projected.steps.push(second);
+        let rows = project(&projected).unwrap().tables;
+        assert_eq!(rows["dim_model"].len(), 1);
+        assert_eq!(rows["dim_model"][0]["provider"], Cell::Text(None));
+    }
+
+    #[test]
     fn historical_prices_restore_only_matching_live_v5_costs() {
         use crate::historical_prices::HistoricalPrices;
         use std::fs;
@@ -1164,6 +1203,20 @@ mod tests {
         assert!(crate::verify_export(&bundle).is_err());
         assert!(HistoricalPrices::read(&bundle, NAMESPACE, "foreign").is_err());
         let restored = HistoricalPrices::read(&bundle, NAMESPACE, "producer").unwrap();
+        let overrides = restored.override_rows().unwrap();
+        assert_eq!(overrides.len(), 1);
+        assert_eq!(overrides[0].step_uid, old.steps[0].step_uid);
+        assert_eq!(overrides[0].input_usd, Some(0.125));
+        assert_eq!(overrides[0].usd_est, 0.125);
+        assert_eq!(overrides[0].output_usd, None);
+        assert_eq!(overrides[0].override_source, "custody_v5");
+        assert_eq!(
+            overrides[0].evidence_sha256,
+            crate::historical_prices::step_evidence_sha256(
+                &project(&old).unwrap().tables["fact_step"][0]
+            )
+            .unwrap()
+        );
         let mut current = old.clone();
         current.versions.price = "observed".into();
         for step in &mut current.steps {
@@ -1201,6 +1254,10 @@ mod tests {
                 .cost
                 .price_version
                 .starts_with("custody-v5:")
+        );
+        assert_eq!(
+            overrides[0].override_version,
+            current.steps[0].cost.price_version
         );
         assert_eq!(current.prices, old.prices);
         assert_eq!(current.source_witness, old.source_witness);

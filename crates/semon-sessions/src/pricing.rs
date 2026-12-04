@@ -10,10 +10,22 @@ use std::sync::OnceLock;
 mod history;
 pub(crate) mod runtime;
 pub use runtime::{
-    BackfillStats, backfill_history, initialize, initialize_default, start_default_refresh,
-    start_refresh,
+    BackfillStats, RecordedRate, backfill_history, initialize, initialize_default,
+    start_default_refresh, start_refresh,
 };
 pub(crate) use runtime::{EffectiveTable, snapshot};
+
+#[cfg(any(test, feature = "test-hooks"))]
+pub mod parity {
+    pub use super::{
+        CostBuild, StepCost,
+        runtime::{
+            EffectiveTable, RecordedRate, adapt, add_bundled_google_history,
+            normalize_recorded_rates, recorded_rates, recorded_snapshot, supplement_v2,
+        },
+    };
+    pub use crate::{events::BillingUsage, managed_antigravity::turn_cost};
+}
 
 use serde::{Deserialize, Serialize};
 
@@ -112,7 +124,7 @@ fn price_data() -> &'static PriceTableData {
     })
 }
 
-pub(crate) fn normalize_model_id(model: &str) -> &str {
+pub fn normalize_model_id(model: &str) -> &str {
     let model = model
         .rfind('[')
         .filter(|_| model.ends_with(']'))
@@ -263,16 +275,16 @@ pub(crate) struct ModelCostBuild {
 /// is outside the four token components, and is known only when every priced
 /// category is known.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub(crate) struct StepCost {
-    pub(crate) list: Option<f64>,
-    pub(crate) fresh_input: Option<f64>,
-    pub(crate) cache_read: Option<f64>,
-    pub(crate) cache_write: Option<f64>,
-    pub(crate) output: Option<f64>,
+pub struct StepCost {
+    pub list: Option<f64>,
+    pub fresh_input: Option<f64>,
+    pub cache_read: Option<f64>,
+    pub cache_write: Option<f64>,
+    pub output: Option<f64>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub(crate) struct CostBuild {
+pub struct CostBuild {
     #[serde(default)]
     pub(crate) pricing_fingerprint: String,
     #[serde(skip)]
@@ -292,7 +304,7 @@ pub(crate) struct CostBuild {
 }
 
 impl CostBuild {
-    pub(crate) fn with_table(table: std::sync::Arc<EffectiveTable>) -> Self {
+    pub fn with_table(table: std::sync::Arc<EffectiveTable>) -> Self {
         Self {
             pricing_fingerprint: table.fingerprint.clone(),
             table: Some(table),
@@ -318,7 +330,7 @@ impl CostBuild {
         table.execution_price(provider, model, at?)
     }
 
-    pub(crate) fn observe(&mut self, provider: &str, model: Option<&str>, billing: &BillingUsage) {
+    pub fn observe(&mut self, provider: &str, model: Option<&str>, billing: &BillingUsage) {
         let model = model.unwrap_or("unknown");
         let price = self.lookup(provider, model, billing.timestamp).filter(|_| {
             provider != runtime::GOOGLE
@@ -564,7 +576,7 @@ impl CostBuild {
     /// priced input or cache-read component stays known. A component with no
     /// tokens is a known zero. An unknown cache breakdown invalidates the
     /// whole list-price estimate, including the component amounts.
-    pub(crate) fn finish_step(self) -> StepCost {
+    pub fn finish_step(self) -> StepCost {
         if self.cache_unknown {
             return StepCost::default();
         }
