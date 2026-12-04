@@ -151,6 +151,7 @@ try {
     ['/session/local/shared-session', '/session/mirror/shared-session'],
   );
   await page.getByText('Catalog warming or unavailable for Warming host.').waitFor();
+  await page.screenshot({ path: `${ENV.out}/manage-stalls-mixed-360.png`, fullPage: true });
   allUnready = true;
   await page.reload();
   await page.locator('.manage-metrics summary').click();
@@ -159,6 +160,7 @@ try {
     .waitFor();
   assert.equal(await stallLinks.count(), 0);
   assert.equal(await page.getByText('No stalled sessions.').count(), 0);
+  await page.screenshot({ path: `${ENV.out}/manage-stalls-unready-360.png`, fullPage: true });
   allUnready = false;
 
   overflow = true;
