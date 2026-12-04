@@ -49,6 +49,11 @@ RATE_SOURCES = {
 MILLION = 1_000_000
 DEFAULT_PLAN_USD = 250.0
 STEP_PAGE_SIZE = 500
+DEFAULT_PEERS_FILE = Path("~/.agents/skills/workbench-personal/peers.md")
+
+# Coase works from an AWB checkout while its Repository entry lists its
+# review queue. The Git origin alone cannot distinguish Coase from AWB.
+SHARED_REPOS = frozenset({"github.com/onsager-ai/agent-workbench"})
 
 # Keep the report and the month-to-date denominator on the same token definition.
 ANTI_TURNS = r"""
@@ -56,7 +61,7 @@ ANTI_TURNS = r"""
         t.started_at,
         coalesce(m.display_name, s.machine_key) AS host,
         CASE WHEN s.repo_key = 'unknown' THEN coalesce(thread.repo_key, s.repo_key) ELSE s.repo_key END AS repo_key,
-        CASE WHEN s.repo_key = 'unknown' THEN thread.workspace_root ELSE NULL END AS workspace_root,
+        thread.workspace_root,
         coalesce(t.executed_model, t.selected_model, 'unknown') AS model_key,
         t.executed_model IS NOT NULL AS has_executed_model, t.usd_est IS NOT NULL AS is_priced,
         greatest(0, coalesce(t.input_tokens, 0) - coalesce(t.cached_input_tokens, 0)
@@ -76,7 +81,7 @@ THREAD_LOOKUPS = r"""thread_lookup AS (
  SELECT th.machine_key, th.thread_id, th.root_thread_id, th.repo_key, th.workspace_root
  FROM dim_t3_thread th
 ), step_thread_lookup AS (
- SELECT r.native_session_id,
+ SELECT r.machine_key, r.native_session_id,
         CASE
           WHEN th.repo_key IS NOT NULL AND th.repo_key <> 'unknown' THEN th.repo_key
           WHEN root.repo_key IS NOT NULL AND root.repo_key <> 'unknown' THEN root.repo_key
@@ -86,7 +91,7 @@ THREAD_LOOKUPS = r"""thread_lookup AS (
  FROM fact_t3_run r JOIN thread_lookup th ON th.machine_key = r.machine_key AND th.thread_id = r.thread_id
  LEFT JOIN thread_lookup root ON root.machine_key = th.machine_key AND root.thread_id = th.root_thread_id
  WHERE r.native_session_id IS NOT NULL
- QUALIFY row_number() OVER (PARTITION BY r.native_session_id
+ QUALIFY row_number() OVER (PARTITION BY r.machine_key, r.native_session_id
                             ORDER BY r.completed_at DESC NULLS LAST,
                             r.requested_at DESC, r.run_id) = 1
 ), anti_thread_lookup AS (
@@ -97,7 +102,9 @@ THREAD_LOOKUPS = r"""thread_lookup AS (
           ELSE 'unknown'
         END AS repo_key,
         coalesce(root.workspace_root, th.workspace_root) AS workspace_root
- FROM fact_antigravity_run a JOIN thread_lookup th ON th.thread_id = a.thread_id
+ FROM fact_antigravity_run a JOIN dim_session s USING (session_uid)
+ JOIN dim_machine m ON m.machine_key = s.machine_key
+ JOIN thread_lookup th ON th.machine_key = m.display_name AND th.thread_id = a.thread_id
  LEFT JOIN thread_lookup root ON root.machine_key = th.machine_key AND root.thread_id = th.root_thread_id
  QUALIFY row_number() OVER (PARTITION BY a.session_uid, a.run_id
                             ORDER BY a.started_at DESC NULLS LAST, a.thread_id, th.machine_key) = 1
@@ -113,19 +120,22 @@ STEP_CONTEXT = """CASE
 AGGREGATE_SQL = rf"""
 period_steps AS (
  SELECT f.date_key,
+        m.display_name AS host,
         CASE WHEN f.repo_key = 'unknown' THEN coalesce(thread.repo_key, f.repo_key) ELSE f.repo_key END AS repo_key,
-        CASE WHEN f.repo_key = 'unknown' THEN thread.workspace_root ELSE NULL END AS workspace_root,
+        thread.workspace_root,
         s.harness_key, f.model_key, f.cache_unknown,
         f.usd_est IS NOT NULL AS is_priced,
         {STEP_CONTEXT} AS context_threshold,
         f.input_tokens, f.output_tokens, f.cache_read_tokens,
         f.cache_write_5m_tokens, f.cache_write_1h_tokens, f.usd_est
  FROM fact_step f JOIN dim_session s USING (session_uid)
- LEFT JOIN step_thread_lookup thread ON thread.native_session_id = s.native_session_id
+ LEFT JOIN dim_machine m ON m.machine_key = s.machine_key
+ LEFT JOIN step_thread_lookup thread ON thread.machine_key = m.display_name
+      AND thread.native_session_id = s.native_session_id AND s.harness_key = 'codex'
  WHERE f.usage_owner = 'exclusive' AND s.harness_key IN ('claude', 'codex')
    AND f.date_key BETWEEN CAST(? AS INTEGER) AND CAST(? AS INTEGER)
 ), step_groups AS (
- SELECT date_key, repo_key, workspace_root, harness_key, model_key, cache_unknown, is_priced, context_threshold,
+ SELECT date_key, host, repo_key, workspace_root, harness_key, model_key, cache_unknown, is_priced, context_threshold,
         sum(input_tokens) AS input_tokens, sum(output_tokens) AS output_tokens,
         sum(cache_read_tokens) AS cache_read_tokens,
         sum(cache_write_5m_tokens) AS cache_write_5m_tokens,
@@ -379,17 +389,43 @@ def date_key(day):
     return int(day.strftime("%Y%m%d"))
 
 
-def lane(repo_key, workspace_root=None):
-    if repo_key == "unknown":
-        if isinstance(workspace_root, str) and re.search(
-                r"(?:^|/)\.t3/scratch/[^/]*research-pm[^/]*(?:/|$)", workspace_root):
-            return "hayek"
-        return "unknown"
-    for owner in ("github.com/onsager-ai/", "github.com/tikazyq/"):
-        if repo_key.startswith(owner):
-            slug = repo_key[len(owner):].strip("/")
-            return slug.split("/")[-1] if slug else "unknown"
-    return "unknown"
+def read_peer_lanes(path):
+    """Index active rows by exact host and project, and by declared Git origin."""
+    projects, repos = defaultdict(list), defaultdict(set)
+    try:
+        lines = path.expanduser().read_text(encoding="utf-8").splitlines()
+    except FileNotFoundError:
+        return {}, {}
+    for line in lines:
+        if not line.startswith("|"):
+            continue
+        fields = [field.strip() for field in line.strip().strip("|").split("|")]
+        if len(fields) not in (5, 6, 7) or fields[4] != "active":
+            continue
+        name, host = fields[:2]
+        if not name or not host:
+            continue
+        paths = {value.strip() for value in fields[5].split(";")} if len(fields) > 5 else set()
+        for project in paths:
+            if project.startswith("/"):
+                projects[host, project].append(name)
+        if len(fields) == 7:
+            for entry in fields[6].split(";"):
+                match = re.fullmatch(r"([\w.-]+/[\w.-]+)(?:\s+\([^)]*\))?", entry.strip(), re.ASCII)
+                if match:
+                    repos["github.com/" + match[1].lower()].add(name)
+    return (
+        {key: names[0] if len(names) == 1 else "unattributed" for key, names in projects.items()},
+        {key: next(iter(names)) for key, names in repos.items() if len(names) == 1 and key not in SHARED_REPOS},
+    )
+
+
+def lane(repo_key, host, workspace_root, peer_lanes):
+    projects, repos = peer_lanes
+    key = (host, workspace_root)
+    if key in projects:
+        return projects[key]
+    return repos.get(repo_key.lower(), "unattributed")
 
 
 def resolve_model(model):
@@ -1738,12 +1774,14 @@ def cost_readout(groups, meta_row, today, *, snapshot, generated=None,
                  monthly_plan_usd=DEFAULT_PLAN_USD, ag_log_glob=None, agy_usage_data=None,
                  source_freshness_row=None, analytics_manifest=None,
                  stale_threshold_minutes=DEFAULT_STALE_THRESHOLD_MINUTES, machines=(),
-                 magpie=None, local_host=None, step_coverage_cause=None, route_steps=None, t3_sources=None):
+                 magpie=None, local_host=None, step_coverage_cause=None, route_steps=None, t3_sources=None,
+                 peer_lanes=None):
     generated = generated or datetime.now(timezone.utc)
     start = today - timedelta(days=7)
     end = today - timedelta(days=1)
     today_key, start_key, end_key = date_key(today), date_key(start), date_key(end)
     today_steps, week_steps, today_anti, week_anti = [], [], [], []
+    peer_lanes = peer_lanes if peer_lanes is not None else ({}, {})
     anti_totals = {"mtd_tokens": 0, "burn_5h": 0, "burn_7d": 0}
     for kind, payload in groups:
         row = json.loads(payload) if isinstance(payload, str) else dict(payload)
@@ -1753,7 +1791,7 @@ def cost_readout(groups, meta_row, today, *, snapshot, generated=None,
         row["kind"] = kind
         if kind == "antigravity":
             row["harness_key"] = "antigravity"
-        row["lane"] = lane(row["repo_key"], row.pop("workspace_root", None))
+        row["lane"] = lane(row["repo_key"], row.get("host"), row.pop("workspace_root", None), peer_lanes)
         apply_price(row)
         current, prior = (today_anti, week_anti) if kind == "antigravity" else (today_steps, week_steps)
         if row["date_key"] == today_key:
@@ -1826,7 +1864,7 @@ def cost_readout(groups, meta_row, today, *, snapshot, generated=None,
         )
     if magpie is None:
         magpie = {"rows": [], "probes": {}, "truncated": False, "cause": "Magpie lookup unavailable"}
-    # Aggregate step groups lack per-step calls and hosts, so omit step routes, keep v1 totals, and report coverage_unknown.
+    # Aggregate step groups lack per-step calls, so omit step routes, keep v1 totals, and report coverage_unknown.
     priced_steps = (today_steps if route_steps is None and step_coverage_cause is None else [])
     if route_steps is not None:
         for kind, payload in route_steps:
@@ -2017,6 +2055,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--semon", "--semon-bin", default="semon")
     parser.add_argument("--cache", help="origin-local ASI cache passed to semon query sql")
+    parser.add_argument("--peers-file", type=Path, default=DEFAULT_PEERS_FILE,
+                        help="Manager peer registry for lane attribution")
     parser.add_argument("--analytics-manifest", type=Path,
                         help="optional Semon analytics manifest used to explain warehouse staleness")
     parser.add_argument("--no-analytics-manifest", action="store_true",
@@ -2091,7 +2131,7 @@ def main():
                               source_freshness_row=source_freshness_row, analytics_manifest=manifest,
                               stale_threshold_minutes=args.stale_threshold_minutes,
                               machines=machines, magpie=magpie, step_coverage_cause=step_coverage_cause,
-                              route_steps=steps, t3_sources=t3_sources)
+                              route_steps=steps, t3_sources=t3_sources, peer_lanes=read_peer_lanes(args.peers_file))
     except (OSError, ValueError, subprocess.TimeoutExpired):
         parser.exit(1, "Semon cost digest unavailable: local analytics read failed\n")
     if args.format == "json":

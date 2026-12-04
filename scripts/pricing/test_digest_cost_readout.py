@@ -35,6 +35,21 @@ SOURCE_FRESH = {
 FRESH_MANIFEST = {"manifest_mtime_utc": "2026-12-02T14:30:00Z", "generation": 7,
                   "warehouse_cursor_phase": None}
 SEMON_REPO = "github.com/onsager-ai/semon"
+AWB_REPO = "github.com/onsager-ai/agent-workbench"
+COASE_PROJECT = "/home/t3/github.com/onsager-ai/agent-workbench"
+AWB_PROJECT = "/home/marvin/agent-workbench"
+HAYEK_PROJECT = "/home/marvin/.t3/scratch/2026-11-26-research-pm-ccd22446"
+PEERS = f"""\
+| Name | Host | environmentId | threadId | State | Project | Repository |
+| --- | --- | --- | --- | --- | --- | --- |
+| Coase · Chief of Staff | t3-sg | env | thread | active | {COASE_PROJECT} | tikazyq/workbench-personal (review/approval) |
+| AWB · Harness | hp-code-2 | env | thread | active | {AWB_PROJECT} | onsager-ai/agent-workbench |
+| Semon · Telemetry | hp-code-2 | env | thread | active | /home/marvin/semon | onsager-ai/semon |
+| Kirzner · Growth | hp-code-2 | env | thread | active | /work/kirzner; /work/blog | onsager-ai/kirzner; tikazyq/blog |
+| Blog | hp-code-2 | env | thread | parked | /work/blog | tikazyq/blog |
+| Hayek · Research | hp-code-2 | env | thread | active | {HAYEK_PROJECT} | onsager-ai/hayek |
+| Observer | hp-code-2 | env | thread | active |
+"""
 NO_LOGS = "/nonexistent/acp-server-*.log"
 
 
@@ -1637,31 +1652,69 @@ class DigestCostReadoutTests(unittest.TestCase):
         self.assertIn(f"WHERE f.usage_owner = 'exclusive' AND {predicate}) AS VARCHAR)\n"
                       "       AS claude_last_ingest_utc", digest.SOURCE_FRESHNESS_SQL)
 
-    def test_scratch_workspace_attribution_and_repo_precedence(self):
-        scratch = "/home/user/.t3/scratch/2026-11-26-research-pm-ccd22446"
-        self.assertEqual(digest.lane("unknown", workspace_root=scratch), "hayek")
-        self.assertEqual(digest.lane(SEMON_REPO, workspace_root=scratch), "semon")
-        self.assertEqual(digest.lane("unknown", workspace_root="/home/user/.t3/scratch/other"),
-                         "unknown")
+    def test_lane_resolution_from_active_peers(self):
+        with TemporaryDirectory() as temp:
+            path = Path(temp) / "peers.md"
+            path.write_text(PEERS, encoding="utf-8")
+            peer_lanes = digest.read_peer_lanes(path)
+        for repo, host, workspace, expected in (
+            (AWB_REPO, "t3-sg", COASE_PROJECT, "Coase · Chief of Staff"),
+            (AWB_REPO, "hp-code-2", AWB_PROJECT, "AWB · Harness"),
+            (AWB_REPO, None, None, "unattributed"),
+            (AWB_REPO, "t3-sg", "/other/agent-workbench", "unattributed"),
+            (AWB_REPO, "hp-code-2", COASE_PROJECT, "unattributed"),
+            (AWB_REPO, "t3-sg", COASE_PROJECT + "/subdir", "unattributed"),
+            (AWB_REPO, "t3-sg", COASE_PROJECT + "-worktree", "unattributed"),
+            (AWB_REPO, "t3-sg", "/prefix" + COASE_PROJECT, "unattributed"),
+            (SEMON_REPO, None, None, "Semon · Telemetry"),
+            (SEMON_REPO, "hp-code-2", HAYEK_PROJECT, "Hayek · Research"),
+            ("unknown", "hp-code-2", "/work/kirzner", "Kirzner · Growth"),
+            ("unknown", "hp-code-2", "/work/blog", "Kirzner · Growth"),
+            ("github.com/tikazyq/blog", None, None, "Kirzner · Growth"),
+            ("github.com/tikazyq/workbench-personal", None, None, "Coase · Chief of Staff"),
+        ):
+            with self.subTest(repo=repo, host=host, workspace=workspace):
+                self.assertEqual(digest.lane(repo, host, workspace, peer_lanes), expected)
+
+    def test_multiple_workspace_claims_block_repo_fallback(self):
+        with TemporaryDirectory() as temp:
+            path = Path(temp) / "peers.md"
+            path.write_text(PEERS + (
+                "| Other | hp-code-2 | env | thread | active | /work/blog | onsager-ai/kirzner |\n"
+                "| Other | hp-code-2 | env | thread | active | /work/blog | |\n"
+            ), encoding="utf-8")
+            peer_lanes = digest.read_peer_lanes(path)
+        self.assertEqual(digest.lane(SEMON_REPO, "hp-code-2", "/work/blog", peer_lanes), "unattributed")
+        self.assertEqual(digest.lane("github.com/onsager-ai/kirzner", None, None, peer_lanes), "unattributed")
+        self.assertEqual(
+            digest.lane("github.com/onsager-ai/kirzner", "hp-code-2", "/work/kirzner", peer_lanes),
+            "Kirzner · Growth")
+
+    def test_missing_peers_file_leaves_usage_unattributed(self):
+        with TemporaryDirectory() as temp:
+            peer_lanes = digest.read_peer_lanes(Path(temp) / "missing.md")
+        report = readout([step(usd_est=0.14)], peer_lanes=peer_lanes)
+        lane, = report["by_lane"]
+        self.assertEqual((lane["lane"], lane["usd_est"]), ("unattributed", 0.14))
 
     def test_t3_lookup_sql_collapses_before_fact_joins_and_redacts_workspace(self):
         sql = digest.SQL
         self.assertNotIn("nullif", sql.lower())
-        self.assertIn("PARTITION BY r.native_session_id", sql)
+        self.assertIn("PARTITION BY r.machine_key, r.native_session_id", sql)
         self.assertIn("PARTITION BY a.session_uid, a.run_id", sql)
         anti_qualify = sql.split("), anti_thread_lookup AS (", 1)[1].split("\n)", 1)[0]
         self.assertIn("ORDER BY a.started_at DESC NULLS LAST, a.thread_id, th.machine_key", anti_qualify)
         self.assertIn("QUALIFY row_number()", sql)
-        self.assertIn("LEFT JOIN step_thread_lookup thread ON thread.native_session_id = s.native_session_id", sql)
+        self.assertIn("LEFT JOIN step_thread_lookup thread ON thread.machine_key = m.display_name\n"
+                      "      AND thread.native_session_id = s.native_session_id", sql)
         self.assertIn("LEFT JOIN anti_thread_lookup thread ON thread.session_uid = t.session_uid AND thread.run_id = t.run_id", sql)
         self.assertNotIn(" || ", sql)
         self.assertIn("WHEN th.repo_key IS NOT NULL AND th.repo_key <> 'unknown' THEN th.repo_key", sql)
         self.assertIn("th.machine_key = r.machine_key AND th.thread_id = r.thread_id", sql)
         self.assertIn("root.machine_key = th.machine_key AND root.thread_id = th.root_thread_id", sql)
-        self.assertIn("FROM fact_antigravity_run a JOIN thread_lookup th ON th.thread_id = a.thread_id", sql)
+        self.assertIn("JOIN thread_lookup th ON th.machine_key = m.display_name AND th.thread_id = a.thread_id", sql)
         self.assertNotIn("thread.machine_key = s.machine_key", sql)
         self.assertNotIn("th.machine_key = ds.machine_key", sql)
-        self.assertNotIn("JOIN dim_session ds ON ds.session_uid = a.session_uid", sql)
         expression = ("SELECT CASE WHEN ? IS NOT NULL AND ? <> 'unknown' THEN ? "
                       "WHEN ? IS NOT NULL AND ? <> 'unknown' THEN ? ELSE 'unknown' END")
         with closing(sqlite3.connect(":memory:")) as db:
@@ -1679,13 +1732,34 @@ class DigestCostReadoutTests(unittest.TestCase):
             self.assertNotIn("/home/", rendered)
             self.assertNotIn("/.t3/scratch/", rendered)
 
-    def test_hayek_scratch_spend_is_in_hayek_lane(self):
-        private_path = "/home/user/.t3/scratch/2026-11-26-research-pm-ccd22446"
-        report = readout([step(repo_key="unknown", workspace_root=private_path, usd_est=0.14)])
-        hayek, = report["by_lane"]
-        self.assertEqual(hayek["lane"], "hayek")
-        self.assertEqual(hayek["usd_est"], 0.14)
-        self.assertEqual(report["pricing_coverage"]["total_tokens"], 160)
+    def test_cli_attributes_current_and_prior_costs_using_peers_file(self):
+        groups = [
+            step(repo_key=AWB_REPO, host="t3-sg", workspace_root=COASE_PROJECT, usd_est=2),
+            anti(repo_key=AWB_REPO, host="t3-sg", workspace_root=COASE_PROJECT,
+                 usd_est=3, has_executed_model=True),
+            step(repo_key=AWB_REPO, host="t3-sg", workspace_root=COASE_PROJECT, date_key=20261201, usd_est=7),
+            step(repo_key=AWB_REPO, host="hp-code-2", workspace_root=AWB_PROJECT, usd_est=1),
+            step(repo_key=AWB_REPO, usd_est=1),
+            step(repo_key="unknown", host="hp-code-2", workspace_root=HAYEK_PROJECT, usd_est=0.14),
+        ]
+        output = io.StringIO()
+        with TemporaryDirectory() as temp:
+            path = Path(temp) / "peers.md"
+            path.write_text(PEERS, encoding="utf-8")
+            argv = ["digest", "--date", str(TODAY), "--peers-file", str(path), "--no-agy-poll",
+                    "--agy-usage-cache", str(path.with_suffix(".json")), "--no-magpie",
+                    "--no-analytics-manifest", "--ag-log-glob", NO_LOGS]
+            with (patch("sys.argv", argv), redirect_stdout(output),
+                  patch.object(digest, "report_rows", return_value=(aggregate_response("1", groups), [], None))):
+                digest.main()
+        report = json.loads(output.getvalue())
+        lanes = {row["lane"]: row for row in report["by_lane"]}
+        self.assertEqual({name: row["usd_est"] for name, row in lanes.items()}, {
+            "Coase · Chief of Staff": 5, "AWB · Harness": 1, "unattributed": 1, "Hayek · Research": 0.14,
+        })
+        self.assertEqual(lanes["Coase · Chief of Staff"]["prev_7d_daily_avg"]["usd_est"], 1)
+        self.assertEqual(report["pricing_coverage"]["total_tokens"], 800)
+        self.assertNotIn("/home/", output.getvalue())
 
     def test_all_sources_fresh_and_stale_threshold_boundary(self):
         report = readout([])
