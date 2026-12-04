@@ -238,7 +238,9 @@ The 6 MiB body limit, machine quota, and custody rules also apply. Success is
 `semon push --t3-db PATH` (or `SEMON_T3_DB`) reads the native SQLite projection
 once at the end of a one-shot push or every five minutes with `--watch`. It
 saves the acknowledged snapshot digest in push state and skips an unchanged
-upload. An older receiver's **404** produces one warning per sender process.
+upload. If necessary, it trims the snapshot to fit the 6 MiB body limit,
+prioritizing open tasks, related observations, and recent rows. An older
+receiver's **404** produces one warning per sender process.
 Facts and status heartbeats carry no T3 snapshots.
 
 `semon analytics materialize --t3-db PATH --machines DIR` publishes local and
@@ -247,10 +249,13 @@ and each received machine's display name, hostname, or enrollment ID as
 `machine_key`. The receiver's facts establish machine identity so a local
 mirror is skipped. Unchanged snapshots retain their current Parquet rows.
 
-Local `semon analytics materialize --t3-db PATH` also writes a private,
-body-free `local-t3-telemetry.json` at the analytics store root. The new
-metadata does not enter the five T3 Parquet tables or advance their
-checkpoint. Local materialization refuses snapshots above 6 MiB.
+Local `semon analytics materialize --t3-db PATH` keeps a private, body-free
+`local-t3-telemetry.json` with the latest seven days of report metadata and
+open-task observations, within 4,500,000 bytes. Reports read their requested
+window from private UTC daily shards in `t3-telemetry/dt=YYYY-MM-DD.json.zst`.
+The store retains up to 185 UTC days and keeps open tasks, replies, and matching
+ETAs in `t3-telemetry/open-tasks.json.zst` regardless of age. These metadata
+files do not enter the five T3 Parquet tables or advance their checkpoint.
 
 `semon analytics eval-extractor --extractor eta --t3-db PATH --ids FILE --json`
 reports ETA predictions and missing IDs without emitting message text. Supply

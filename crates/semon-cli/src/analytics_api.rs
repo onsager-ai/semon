@@ -96,15 +96,19 @@ impl Reports {
         Ok(result)
     }
 
-    pub(crate) fn t3_snapshots(
+    pub(crate) fn t3_snapshots_window(
         &self,
         manifest: &semon_asi::Manifest,
+        since_ms: i64,
+        through_ms: i64,
     ) -> Result<BTreeMap<String, semon_asi::projection::t3::Snapshot>, Value> {
-        crate::analytics_t3_snapshots::load(
+        crate::analytics_t3_snapshots::load_window(
             &self.store_root,
             &self.index_path,
             self.machines.as_deref(),
             manifest,
+            since_ms,
+            through_ms,
         )
     }
 

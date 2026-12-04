@@ -643,10 +643,15 @@ fn standalone_t3_materialization_updates_private_sidecar_without_parquet_churn()
     {
         use std::os::unix::fs::PermissionsExt;
         assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        let cursor = root.join("local-t3-cursor.json.zst");
+        assert_eq!(
+            cursor.metadata().unwrap().permissions().mode() & 0o777,
+            0o600
+        );
     }
     let read = || {
         let body = std::fs::read_to_string(&file).unwrap();
-        assert!(body.len() <= 6 * 1024 * 1024);
+        assert!(body.len() <= 4_500_000);
         assert!(!body.contains(PRIVATE));
         serde_json::from_str::<Value>(&body).unwrap()
     };
@@ -667,6 +672,12 @@ fn standalone_t3_materialization_updates_private_sidecar_without_parquet_churn()
         .unwrap();
     materialize(&home, Some(&db));
     assert_eq!(read()["wb_messages"][1]["goal_id"], "weekly-2");
+    let observed = initial["wb_messages"][1]["observed_at"].as_i64().unwrap();
+    let window =
+        semon_sessions::t3_sidecar::load_local_t3_sidecar_window(&root, observed, observed)
+            .unwrap()
+            .unwrap();
+    assert_eq!(window.wb_messages[1].goal_id.as_deref(), Some("weekly-2"));
     let updated = semon_asi::read_manifest(&root).unwrap().unwrap();
     assert_eq!(updated.generation, first.generation);
     assert_eq!(updated.t3_snapshots, first.t3_snapshots);

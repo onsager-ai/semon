@@ -384,7 +384,7 @@ pub(crate) fn report(
     let filters = Filters::parse(params, 7, &[])?;
     let window = Window::new(filters.days, now);
     let manifest = backend.manifest()?;
-    let snapshots = backend.t3_snapshots(&manifest)?;
+    let snapshots = backend.t3_snapshots_window(&manifest, window.prior, window.now)?;
     let lanes = backend.lanes()?;
     let mut threads = Threads::from_snapshots(&snapshots);
     let chief = lanes.chief(&threads);

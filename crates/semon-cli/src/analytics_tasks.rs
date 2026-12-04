@@ -518,9 +518,9 @@ pub(crate) fn report(
         _ => return Err(invalid("planned")),
     };
     let manifest = backend.manifest()?;
-    let snapshots = backend.t3_snapshots(&manifest)?;
-    let lanes = backend.lanes()?;
     let since = now - filters.days * DAY_MS;
+    let snapshots = backend.t3_snapshots_window(&manifest, since - 7 * DAY_MS, now)?;
+    let lanes = backend.lanes()?;
     let mut openings = BTreeMap::new();
     let mut replies = Replies::new();
     for (host, row) in messages(&snapshots)
@@ -536,9 +536,13 @@ pub(crate) fn report(
             replies.entry(id).or_default().push((host, row));
         }
     }
-    let retained = openings
-        .values()
-        .filter(|(_, row)| row.observed_at >= since);
+    let retained = openings.iter().filter_map(|(&id, &(host, row))| {
+        (row.observed_at >= since
+            || !after(&replies, id, row.observed_at)
+                .iter()
+                .any(|(_, reply)| reply.kind == "result"))
+        .then_some((host, row))
+    });
     // A worker can be dispatched before the task opens and still overlap it.
     let dispatch_start = retained
         .clone()
@@ -547,7 +551,7 @@ pub(crate) fn report(
         .unwrap_or(since)
         - DAY_MS;
     let parents = retained
-        .map(|(host, row)| (*host, row.thread_id.as_str()))
+        .map(|(host, row)| (host, row.thread_id.as_str()))
         .collect();
     let dispatches = TaskDispatches::load(backend.pilot_events(), &parents, dispatch_start)?;
     let result = backend.query(
@@ -620,7 +624,7 @@ pub(crate) fn report(
         .collect();
     mark_overlap(&mut tasks);
     tasks.retain(|task| {
-        task.opened() >= since
+        (task.opened() >= since || task.closed.is_none())
             && filters.matches(task.opening.0, task.lane)
             && status.is_none_or(|status| task.status == status)
             && goal.is_none_or(|goal| task.goal() == Some(goal))

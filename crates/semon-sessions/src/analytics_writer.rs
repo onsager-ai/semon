@@ -31,39 +31,13 @@ use crate::SqliteAnalyticsInput;
 use crate::{Options, WarehouseAnalyticsInput, events::session_activity::ACTIVITY_RULES_VERSION};
 
 fn write_local_t3_snapshot(root: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    use std::io::Write;
-
-    let mut file = tempfile::Builder::new()
-        .prefix(".local-t3-telemetry-")
-        .tempfile_in(root)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        file.as_file()
-            .set_permissions(std::fs::Permissions::from_mode(0o600))?;
-    }
-    file.write_all(bytes)?;
-    file.as_file().sync_all()?;
-    file.persist(root.join("local-t3-telemetry.json"))?;
-    #[cfg(unix)]
-    std::fs::File::open(root)?.sync_all()?;
-    Ok(())
+    crate::t3_sidecar::write_hot(root, bytes)
 }
 
 fn local_t3_sidecar_bytes(
     snapshot: &semon_asi::projection::t3::Snapshot,
 ) -> Result<Vec<u8>, String> {
-    let sidecar = semon_asi::projection::t3::Snapshot {
-        wb_messages: snapshot.wb_messages.clone(),
-        eta_extracts: snapshot.eta_extracts.clone(),
-        prompt_triage: snapshot.prompt_triage.clone(),
-        ..Default::default()
-    };
-    let bytes = serde_json::to_vec(&sidecar).map_err(|error| error.to_string())?;
-    if bytes.len() > 6 * 1024 * 1024 {
-        return Err("local T3 telemetry snapshot exceeds 6 MiB".into());
-    }
-    Ok(bytes)
+    crate::t3_sidecar::hot_bytes(snapshot).map_err(|error| error.to_string())
 }
 
 type ReplayCheck = fn(Option<&str>) -> rusqlite::Result<bool>;
@@ -783,18 +757,30 @@ impl Owner {
         let machine = crate::model::local_hostname(options);
         let use_local_git = options.facts.is_none();
         let home = use_local_git.then(crate::facts::env_home).flatten();
-        let snapshot = crate::t3_telemetry::read_with_control(
+        let (snapshot, cursor) = crate::t3_telemetry::read_with_cursor_and_control(
             path,
             home.as_deref().map(Path::new),
             use_local_git,
+            &config.store_root,
             control,
         )
         .map_err(|error| error.to_string())?;
         let bytes = local_t3_sidecar_bytes(&snapshot)?;
+        let windows = crate::t3_sidecar::Windows::prepare(&snapshot, control)
+            .map_err(|error| format!("local T3 telemetry shards: {error}"))?;
         let (_, mut store) = self.bind(config)?;
         let generation = Self::publish_t3(&mut store, config, &machine, snapshot, control)?;
+        windows
+            .write(&config.store_root, control)
+            .map_err(|error| format!("local T3 telemetry shards: {error}"))?;
         write_local_t3_snapshot(&config.store_root, &bytes)
             .map_err(|error| format!("local T3 telemetry snapshot: {error}"))?;
+        control.check().map_err(|error| error.to_string())?;
+        crate::t3_sidecar::write_compressed(
+            &config.store_root.join(crate::t3_telemetry::CURSOR_FILE),
+            &cursor,
+        )
+        .map_err(|error| format!("local T3 telemetry cursor: {error}"))?;
         Ok(generation)
     }
 

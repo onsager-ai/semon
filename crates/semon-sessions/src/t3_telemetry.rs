@@ -1,7 +1,7 @@
 //! Metadata-only reads from one T3 orchestration projection snapshot.
 
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashMap},
     env,
     io::{self, BufRead, BufReader, Read},
     path::Path,
@@ -9,19 +9,19 @@ use std::{
 };
 
 use chrono::{DateTime, Days, Utc};
-use rusqlite::{Connection, OpenFlags, Row};
+use rusqlite::{Connection, OpenFlags, Params, Row, params};
 use semon_asi::input::UNKNOWN_REPO_KEY;
 use semon_asi::projection::t3::{
-    InteractionHour, MAX_ETA_EXTRACTS, MAX_PROMPT_TRIAGE, MAX_WB_MESSAGES, PromptTriageEntry, Run,
-    Snapshot, Thread, Wait, WbMessage, valid_token,
+    EtaExtract, InteractionHour, MAX_ETA_EXTRACTS, MAX_PROMPT_TRIAGE, MAX_WB_MESSAGES,
+    PromptTriageEntry, Run, Snapshot, Thread, Wait, WbMessage, valid_token,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::{
     ProgressControl,
     facts::RepoId,
     repo::repo_id,
-    t3_extractors::{Extractor, MESSAGE_COLUMNS, MessageContext, eta::EtaExtractor, open_regular},
+    t3_extractors::{Extractor, MessageContext, eta::EtaExtractor, open_regular},
     t3_wb_msg,
 };
 
@@ -43,36 +43,20 @@ const THREADS: &str = "
 // or answer contents are part of the aggregate.
 const INTERACTIONS: &str = "
     WITH events(metric, observed_at) AS (
-        SELECT 'typed', created_at FROM orchestration_v2_projection_messages
-         WHERE role = 'user'
-           AND json_extract(payload_json, '$.createdBy') = 'user'
-           AND json_extract(payload_json, '$.creationSource') IN ('web', 'mobile', 'desktop')
-           AND json_type(payload_json, '$.notification') IS NULL
-        UNION ALL
         SELECT 'issued', created_at FROM orchestration_v2_projection_runtime_requests
          WHERE kind = 'user_input'
         UNION ALL
         SELECT 'answered', resolved_at FROM orchestration_v2_projection_runtime_requests
          WHERE kind = 'user_input' AND status = 'resolved'
            AND json_type(payload_json, '$.answers') = 'object'
-        UNION ALL
-        SELECT 'prompted', json_extract(payload_json, '$.startedAt')
-          FROM orchestration_v2_projection_turn_items WHERE type = 'secret_request'
-        UNION ALL
-        SELECT 'saved', json_extract(payload_json, '$.completedAt')
-          FROM orchestration_v2_projection_turn_items
-         WHERE type = 'secret_request' AND json_extract(payload_json, '$.secretStatus') = 'saved'
     ), timed AS (
         SELECT metric, unixepoch(strftime('%Y-%m-%dT%H:00:00Z', observed_at)) * 1000 AS hour_start,
                CAST(round(unixepoch(observed_at, 'subsec') * 1000) AS INTEGER) AS at_ms
           FROM events
     )
     SELECT hour_start, min(at_ms), max(at_ms),
-           count(*) FILTER (WHERE metric = 'typed'),
            count(*) FILTER (WHERE metric = 'issued'),
-           count(*) FILTER (WHERE metric = 'answered'),
-           count(*) FILTER (WHERE metric = 'prompted'),
-           count(*) FILTER (WHERE metric = 'saved')
+           count(*) FILTER (WHERE metric = 'answered')
       FROM timed WHERE hour_start IS NOT NULL GROUP BY hour_start ORDER BY hour_start";
 
 const WAITS: &str = "
@@ -96,21 +80,38 @@ const WAITS: &str = "
 // projection when linked, and only retain well-known default driver names from
 // runs.provider when there is no provider thread (for example, a queued run).
 const RUNS: &str = "
-    WITH execution_models AS (
-        SELECT a.run_id,
+    WITH selected_ids(id) AS (
+        SELECT rowid FROM orchestration_v2_projection_runs WHERE rowid > ?1
+        UNION
+        SELECT CAST(value AS INTEGER) FROM json_each(?2)
+        UNION
+        SELECT r.rowid
+          FROM orchestration_v2_projection_provider_turns t
+          CROSS JOIN orchestration_v2_projection_run_attempts a
+          CROSS JOIN orchestration_v2_projection_runs r
+         WHERE t.rowid > ?3 AND a.attempt_id = t.run_attempt_id
+           AND a.thread_id = t.thread_id AND a.provider_thread_id = t.provider_thread_id
+           AND r.run_id = a.run_id AND r.thread_id = a.thread_id
+           AND (r.provider_instance_id IS NULL OR r.provider_instance_id = a.provider_instance_id)
+    ), selected AS MATERIALIZED (
+        SELECT r.rowid AS source_rowid, r.*
+          FROM selected_ids ids
+          CROSS JOIN orchestration_v2_projection_runs r ON r.rowid = ids.id
+    ), execution_models AS (
+        SELECT r.source_rowid,
                CASE WHEN count(*) = 1 THEN max(
                     CASE WHEN (a.provider_turn_id IS NULL OR a.provider_turn_id = t.provider_turn_id)
                            AND json_type(t.payload_json, '$.model') = 'text'
                          THEN nullif(t.payload_json ->> '$.model', '') END) END AS model
-          FROM orchestration_v2_projection_run_attempts a
-          JOIN orchestration_v2_projection_provider_turns t
-            ON t.run_attempt_id = a.attempt_id AND t.thread_id = a.thread_id
-           AND t.provider_thread_id = a.provider_thread_id
-          JOIN orchestration_v2_projection_runs r
-            ON r.run_id = a.run_id AND r.thread_id = a.thread_id
+          FROM selected r
+          CROSS JOIN orchestration_v2_projection_run_attempts a
+          CROSS JOIN orchestration_v2_projection_provider_turns t
+         WHERE a.run_id = r.run_id AND a.thread_id = r.thread_id
            AND (r.provider_instance_id IS NULL OR r.provider_instance_id = a.provider_instance_id)
-         WHERE json_type(t.payload_json, '$.promptDropped') IS NOT 'true'
-         GROUP BY a.run_id
+           AND t.run_attempt_id = a.attempt_id AND t.thread_id = a.thread_id
+           AND t.provider_thread_id = a.provider_thread_id
+           AND json_type(t.payload_json, '$.promptDropped') IS NOT 'true'
+         GROUP BY r.source_rowid
     )
     SELECT r.run_id, r.thread_id, r.ordinal,
            coalesce(p.driver, CASE WHEN r.provider IN (
@@ -131,25 +132,183 @@ const RUNS: &str = "
            e.model, r.requested_at,
            CASE WHEN json_type(r.payload_json, '$.startedAt') = 'text'
                 THEN r.payload_json ->> '$.startedAt' END,
-           r.completed_at
-      FROM orchestration_v2_projection_runs r
+           r.completed_at, r.source_rowid
+      FROM selected r
       LEFT JOIN orchestration_v2_projection_provider_threads p
         ON p.provider_thread_id = r.provider_thread_id AND p.thread_id = r.thread_id
        AND (r.provider_instance_id IS NULL OR p.provider_instance_id = r.provider_instance_id)
-      LEFT JOIN execution_models e ON e.run_id = r.run_id
+      LEFT JOIN execution_models e ON e.source_rowid = r.source_rowid
      ORDER BY r.run_id";
 
-// Sort only source keys. Fetch the body by its primary key after each step so
-// SQLite's sorter never has to collect message text.
-const MESSAGE_KEYS: &str = "
-    SELECT m.message_id
+// A single rowid range supplies both typed-message counts and WB metadata.
+const MESSAGES: &str = "
+    SELECT m.message_id, m.thread_id, m.created_at,
+           CASE WHEN (instr(m.payload_json, '-- WB_MSG') > 0
+                       OR instr(coalesce(m.search_text, ''), '-- WB_MSG') > 0)
+                     AND json_type(m.payload_json, '$.notification') IS NULL
+                     AND json_type(m.payload_json, '$.delegatedCompletion') IS NULL
+                THEN coalesce(
+                    CASE WHEN json_type(m.payload_json, '$.text') = 'text'
+                         THEN nullif(m.payload_json ->> '$.text', '') END,
+                    m.search_text, ''
+                ) END,
+           CASE WHEN json_type(m.payload_json, '$.senderThreadId') = 'text'
+                THEN m.payload_json ->> '$.senderThreadId' END,
+           CASE WHEN json_type(m.payload_json, '$.linkedSender.threadId') = 'text'
+                THEN m.payload_json ->> '$.linkedSender.threadId' END,
+           m.rowid,
+           CASE WHEN json_extract(m.payload_json, '$.createdBy') = 'user'
+                     AND json_extract(m.payload_json, '$.creationSource') IN ('web', 'mobile', 'desktop')
+                     AND json_type(m.payload_json, '$.notification') IS NULL
+                THEN CAST(round(unixepoch(m.created_at, 'subsec') * 1000) AS INTEGER) END
       FROM orchestration_v2_projection_messages m
-     WHERE m.role = 'user'
-       AND (instr(m.payload_json, '-- WB_MSG') > 0
-            OR instr(coalesce(m.search_text, ''), '-- WB_MSG') > 0)
-       AND json_type(m.payload_json, '$.notification') IS NULL
-       AND json_type(m.payload_json, '$.delegatedCompletion') IS NULL
-     ORDER BY unixepoch(m.created_at, 'subsec') DESC, m.message_id DESC";
+     WHERE m.rowid > ?1 AND m.role = 'user'
+     ORDER BY m.rowid";
+
+const SECRET_ITEMS: &str = "
+    WITH selected(id) AS (
+        SELECT rowid FROM orchestration_v2_projection_turn_items WHERE rowid > ?1
+        UNION
+        SELECT CAST(value AS INTEGER) FROM json_each(?2)
+    )
+    SELECT t.rowid, CAST(round(unixepoch(t.payload_json ->> '$.startedAt', 'subsec') * 1000) AS INTEGER),
+           CASE WHEN t.payload_json ->> '$.secretStatus' = 'saved'
+                THEN CAST(round(unixepoch(t.payload_json ->> '$.completedAt', 'subsec') * 1000) AS INTEGER) END,
+           t.payload_json ->> '$.completedAt' IS NULL
+      FROM selected
+      CROSS JOIN orchestration_v2_projection_turn_items t ON t.rowid = selected.id
+     WHERE t.type = 'secret_request'";
+
+const OVERLAP: i64 = 2_000;
+const MIN_INCREMENTAL_ROWS: i64 = 5_000;
+const HOUR_MS: i64 = 3_600_000;
+pub(crate) const CURSOR_FILE: &str = "local-t3-cursor.json.zst";
+
+#[derive(Clone, Copy, Default, Deserialize, Serialize)]
+struct Watermark {
+    max: i64,
+    count: i64,
+}
+
+impl Watermark {
+    fn read(db: &Connection, table: &str) -> rusqlite::Result<Self> {
+        let max = db
+            .query_row(&format!("SELECT max(rowid) FROM {table}"), [], |row| {
+                row.get::<_, Option<i64>>(0)
+            })?
+            .unwrap_or(i64::MIN);
+        let count = db.query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+            row.get(0)
+        })?;
+        Ok(Self { max, count })
+    }
+
+    fn follows(self, previous: Self) -> bool {
+        self.max >= previous.max && self.count >= previous.count
+    }
+}
+
+#[derive(Clone, Copy, Deserialize, PartialEq, Eq, Serialize)]
+struct DatabaseIdentity {
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    schema: i64,
+}
+
+impl DatabaseIdentity {
+    fn read(db: &Connection, path: &Path) -> io::Result<Self> {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+
+        let metadata = std::fs::symlink_metadata(path)?;
+        if !metadata.is_file() {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let schema = db
+            .query_row("PRAGMA schema_version", [], |row| row.get(0))
+            .map_err(|error| source_error("T3 telemetry", error))?;
+        Ok(Self {
+            #[cfg(unix)]
+            dev: metadata.dev(),
+            #[cfg(unix)]
+            ino: metadata.ino(),
+            schema,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+struct SourceState {
+    identity: DatabaseIdentity,
+    messages: Watermark,
+    turn_items: Watermark,
+    runs: Watermark,
+    provider_turns: Watermark,
+}
+
+impl SourceState {
+    fn read(db: &Connection, identity: DatabaseIdentity) -> rusqlite::Result<Self> {
+        Ok(Self {
+            identity,
+            messages: Watermark::read(db, "orchestration_v2_projection_messages")?,
+            turn_items: Watermark::read(db, "orchestration_v2_projection_turn_items")?,
+            runs: Watermark::read(db, "orchestration_v2_projection_runs")?,
+            provider_turns: Watermark::read(db, "orchestration_v2_projection_provider_turns")?,
+        })
+    }
+
+    fn follows(self, previous: Self) -> bool {
+        cfg!(unix)
+            && self.identity == previous.identity
+            && self.messages.max > MIN_INCREMENTAL_ROWS
+            && previous.messages.max > MIN_INCREMENTAL_ROWS
+            && self.messages.follows(previous.messages)
+            && self.turn_items.follows(previous.turn_items)
+            && self.runs.follows(previous.runs)
+            && self.provider_turns.follows(previous.provider_turns)
+    }
+}
+
+#[derive(Default, Deserialize, Serialize)]
+struct MessageMeta {
+    wb: Option<WbMessage>,
+    eta: Option<EtaExtract>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct SecretItem {
+    prompted: Option<i64>,
+    saved: Option<i64>,
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct Cursor {
+    source: Option<SourceState>,
+    sealed_message_rowid: i64,
+    sealed_hours: BTreeMap<i64, InteractionHour>,
+    messages: BTreeMap<i64, MessageMeta>,
+    secret_items: BTreeMap<i64, SecretItem>,
+    unresolved_secret_rowids: Vec<i64>,
+    runs: BTreeMap<i64, Run>,
+    active_run_rowids: Vec<i64>,
+}
+
+impl Default for Cursor {
+    fn default() -> Self {
+        Self {
+            source: None,
+            sealed_message_rowid: i64::MIN,
+            sealed_hours: BTreeMap::new(),
+            messages: BTreeMap::new(),
+            secret_items: BTreeMap::new(),
+            unresolved_secret_rowids: Vec::new(),
+            runs: BTreeMap::new(),
+            active_run_rowids: Vec::new(),
+        }
+    }
+}
 
 pub(crate) fn read(path: &Path, home: Option<&Path>, use_local_git: bool) -> io::Result<Snapshot> {
     read_with_control(path, home, use_local_git, &ProgressControl::default())
@@ -162,8 +321,69 @@ pub(crate) fn read_with_control(
     control: &ProgressControl,
 ) -> io::Result<Snapshot> {
     control.check()?;
-    let mut snapshot = read_snapshot_with_control(path, control)
+    let db = open_source(path).map_err(|error| source_error("T3 telemetry", error))?;
+    control
+        .install_sqlite_progress(&db)
         .map_err(|error| source_error("T3 telemetry", error))?;
+    let (mut snapshot, _) = read_snapshot(&db, Cursor::default(), None, control)
+        .map_err(|error| source_error("T3 telemetry", error))?;
+    complete_snapshot(
+        &mut snapshot,
+        home,
+        use_local_git,
+        control,
+        30,
+        MAX_PROMPT_TRIAGE,
+    )?;
+    limit_wire_messages(&mut snapshot, MAX_WB_MESSAGES);
+    Ok(snapshot)
+}
+
+pub(crate) fn read_with_cursor_and_control(
+    path: &Path,
+    home: Option<&Path>,
+    use_local_git: bool,
+    root: &Path,
+    control: &ProgressControl,
+) -> io::Result<(Snapshot, Cursor)> {
+    control.check()?;
+    let db = open_source(path).map_err(|error| source_error("T3 telemetry", error))?;
+    control
+        .install_sqlite_progress(&db)
+        .map_err(|error| source_error("T3 telemetry", error))?;
+    let identity = DatabaseIdentity::read(&db, path)?;
+    let state =
+        SourceState::read(&db, identity).map_err(|error| source_error("T3 telemetry", error))?;
+    let cursor: Option<Cursor> = crate::t3_sidecar::read_compressed(&root.join(CURSOR_FILE))?;
+    let cursor = cursor
+        .filter(|cursor| {
+            cursor.source.is_some_and(|source| {
+                state.follows(source)
+                    && cursor.sealed_message_rowid == source.messages.max.saturating_sub(OVERLAP)
+            })
+        })
+        .unwrap_or_default();
+    let (mut snapshot, cursor) = read_snapshot(&db, cursor, Some(state), control)
+        .map_err(|error| source_error("T3 telemetry", error))?;
+    complete_snapshot(
+        &mut snapshot,
+        home,
+        use_local_git,
+        control,
+        crate::t3_sidecar::RETAIN_DAYS as u64,
+        usize::MAX,
+    )?;
+    Ok((snapshot, cursor))
+}
+
+fn complete_snapshot(
+    snapshot: &mut Snapshot,
+    home: Option<&Path>,
+    use_local_git: bool,
+    control: &ProgressControl,
+    triage_days: u64,
+    triage_cap: usize,
+) -> io::Result<()> {
     if use_local_git {
         let mut repo_keys = HashMap::new();
         for thread in &mut snapshot.threads {
@@ -188,20 +408,21 @@ pub(crate) fn read_with_control(
         snapshot.prompt_triage = read_prompt_triage_with_control(
             &state.join("agent-workbench/prompt-triage"),
             DateTime::<Utc>::from(SystemTime::now()),
-            30,
+            triage_days,
+            triage_cap,
             control,
         )?;
     }
-    Ok(snapshot)
+    Ok(())
 }
 
-fn read_snapshot_with_control(
-    path: &Path,
+fn read_snapshot(
+    db: &Connection,
+    mut cursor: Cursor,
+    state: Option<SourceState>,
     control: &ProgressControl,
-) -> rusqlite::Result<Snapshot> {
-    let db = open_source(path)?;
-    control.install_sqlite_progress(&db)?;
-    let mut threads = rows(&db, THREADS, |row| {
+) -> rusqlite::Result<(Snapshot, Cursor)> {
+    let mut threads = rows(db, THREADS, [], |row| {
         Ok(Thread {
             thread_id: row.get(0)?,
             project_id: row.get(1)?,
@@ -216,19 +437,22 @@ fn read_snapshot_with_control(
         })
     })?;
     resolve_roots(&mut threads);
-    let interactions = rows(&db, INTERACTIONS, |row| {
-        Ok(InteractionHour {
+    let mut interactions: BTreeMap<_, _> = rows(db, INTERACTIONS, [], |row| {
+        let hour = InteractionHour {
             hour_start: row.get(0)?,
             first_at: row.get(1)?,
             latest_at: row.get(2)?,
-            typed_messages: row.get(3)?,
-            user_input_issued: row.get(4)?,
-            user_input_answered: row.get(5)?,
-            secret_prompts: row.get(6)?,
-            secret_saved: row.get(7)?,
-        })
-    })?;
-    let waits = rows(&db, WAITS, |row| {
+            typed_messages: 0,
+            user_input_issued: row.get(3)?,
+            user_input_answered: row.get(4)?,
+            secret_prompts: 0,
+            secret_saved: 0,
+        };
+        Ok((hour.hour_start, hour))
+    })?
+    .into_iter()
+    .collect();
+    let waits = rows(db, WAITS, [], |row| {
         Ok(Wait {
             request_id: row.get(0)?,
             thread_id: row.get(1)?,
@@ -240,8 +464,82 @@ fn read_snapshot_with_control(
             resolved_at: optional_time(row, 7)?,
         })
     })?;
-    let runs = rows(&db, RUNS, |row| {
-        Ok(Run {
+    refresh_runs(db, &mut cursor, control)?;
+    refresh_secrets(db, &mut cursor, control)?;
+    for item in cursor.secret_items.values() {
+        control.check_sqlite()?;
+        if let Some(time) = item.prompted {
+            hour_at(&mut interactions, time).secret_prompts += 1;
+        }
+        if let Some(time) = item.saved {
+            hour_at(&mut interactions, time).secret_saved += 1;
+        }
+    }
+    let seal = state.map_or(i64::MIN, |source| {
+        source.messages.max.saturating_sub(OVERLAP)
+    });
+    let tail_hours = refresh_messages(db, &mut cursor, seal, control)?;
+    for hour in cursor.sealed_hours.values().chain(tail_hours.values()) {
+        let aggregate = hour_at(&mut interactions, hour.first_at);
+        aggregate.latest_at = aggregate.latest_at.max(hour.latest_at);
+        aggregate.typed_messages += hour.typed_messages;
+    }
+    let mut runs: Vec<_> = cursor.runs.values().cloned().collect();
+    runs.sort_unstable_by(|a, b| a.run_id.cmp(&b.run_id));
+    let (wb_messages, eta_extracts) = all_messages(&cursor);
+    let snapshot = Snapshot {
+        threads,
+        interactions: interactions.into_values().collect(),
+        waits,
+        runs,
+        wb_messages,
+        eta_extracts,
+        ..Snapshot::default()
+    };
+    cursor.source = state;
+    Ok((snapshot, cursor))
+}
+
+fn hour_at(hours: &mut BTreeMap<i64, InteractionHour>, time: i64) -> &mut InteractionHour {
+    let start = time.div_euclid(HOUR_MS) * HOUR_MS;
+    let hour = hours.entry(start).or_insert(InteractionHour {
+        hour_start: start,
+        first_at: time,
+        latest_at: time,
+        typed_messages: 0,
+        user_input_issued: 0,
+        user_input_answered: 0,
+        secret_prompts: 0,
+        secret_saved: 0,
+    });
+    hour.first_at = hour.first_at.min(time);
+    hour.latest_at = hour.latest_at.max(time);
+    hour
+}
+
+fn ids_json(ids: &[i64]) -> rusqlite::Result<String> {
+    serde_json::to_string(ids)
+        .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))
+}
+
+fn refresh_runs(
+    db: &Connection,
+    cursor: &mut Cursor,
+    control: &ProgressControl,
+) -> rusqlite::Result<()> {
+    let max_run = cursor.source.map_or(i64::MIN, |source| source.runs.max);
+    let max_turn = cursor
+        .source
+        .map_or(i64::MAX, |source| source.provider_turns.max);
+    let active = ids_json(&cursor.active_run_rowids)?;
+    let mut query = db.prepare(RUNS)?;
+    let mut rows = query.query(params![max_run, active, max_turn])?;
+    for id in cursor.active_run_rowids.drain(..) {
+        cursor.runs.remove(&id);
+    }
+    while let Some(row) = rows.next()? {
+        control.check_sqlite()?;
+        let run = Run {
             run_id: row.get(0)?,
             thread_id: row.get(1)?,
             ordinal: row.get(2)?,
@@ -254,17 +552,158 @@ fn read_snapshot_with_control(
             requested_at: required_time(row, 9)?,
             started_at: optional_time(row, 10)?,
             completed_at: optional_time(row, 11)?,
-        })
-    })?;
-    let mut snapshot = Snapshot {
-        threads,
-        interactions,
-        waits,
-        runs,
-        ..Snapshot::default()
+        };
+        let id = row.get(12)?;
+        if !matches!(
+            run.status.as_str(),
+            "completed" | "interrupted" | "failed" | "cancelled" | "rolled_back"
+        ) {
+            cursor.active_run_rowids.push(id);
+        }
+        cursor.runs.insert(id, run);
+    }
+    cursor.active_run_rowids.sort_unstable();
+    Ok(())
+}
+
+fn refresh_secrets(
+    db: &Connection,
+    cursor: &mut Cursor,
+    control: &ProgressControl,
+) -> rusqlite::Result<()> {
+    let max = cursor
+        .source
+        .map_or(i64::MIN, |source| source.turn_items.max);
+    let unresolved = ids_json(&cursor.unresolved_secret_rowids)?;
+    let mut query = db.prepare(SECRET_ITEMS)?;
+    let mut rows = query.query(params![max, unresolved])?;
+    for id in cursor.unresolved_secret_rowids.drain(..) {
+        cursor.secret_items.remove(&id);
+    }
+    while let Some(row) = rows.next()? {
+        control.check_sqlite()?;
+        let id = row.get(0)?;
+        if row.get(3)? {
+            cursor.unresolved_secret_rowids.push(id);
+        }
+        cursor.secret_items.insert(
+            id,
+            SecretItem {
+                prompted: row.get(1)?,
+                saved: row.get(2)?,
+            },
+        );
+    }
+    cursor.unresolved_secret_rowids.sort_unstable();
+    Ok(())
+}
+
+fn refresh_messages(
+    db: &Connection,
+    cursor: &mut Cursor,
+    seal: i64,
+    control: &ProgressControl,
+) -> rusqlite::Result<BTreeMap<i64, InteractionHour>> {
+    if let Some(tail_start) = cursor.sealed_message_rowid.checked_add(1) {
+        drop(cursor.messages.split_off(&tail_start));
+    }
+    let mut tail_hours = BTreeMap::new();
+    let mut query = db.prepare(MESSAGES)?;
+    let mut rows = query.query([cursor.sealed_message_rowid])?;
+    while let Some(row) = rows.next()? {
+        control.check_sqlite()?;
+        let rowid = row.get(6)?;
+        if let Some(time) = row.get(7)? {
+            let hours = if rowid <= seal {
+                &mut cursor.sealed_hours
+            } else {
+                &mut tail_hours
+            };
+            hour_at(hours, time).typed_messages += 1;
+        }
+        if !matches!(row.get_ref(3)?, rusqlite::types::ValueRef::Null) {
+            let message = MessageContext::read(row)?;
+            if message.valid_ids() {
+                let eta = EtaExtractor.join(&message);
+                let wb = wb_message(row, &message);
+                if wb.is_some() || eta.is_some() {
+                    cursor.messages.insert(rowid, MessageMeta { wb, eta });
+                }
+            }
+        }
+    }
+    cursor.sealed_message_rowid = seal;
+    Ok(tail_hours)
+}
+
+fn wb_message(row: &Row<'_>, message: &MessageContext<'_>) -> Option<WbMessage> {
+    let footer = t3_wb_msg::parse(message.body)?;
+    let sender = |index| {
+        row.get_ref(index)
+            .ok()?
+            .as_str_or_null()
+            .ok()?
+            .filter(|id| valid_token(id))
     };
-    read_messages_with_control(&db, &mut snapshot, MAX_WB_MESSAGES, control)?;
-    Ok(snapshot)
+    Some(WbMessage {
+        message_id: message.message_id.to_owned(),
+        thread_id: message.thread_id.to_owned(),
+        observed_at: message.observed_at,
+        kind: footer.kind.to_owned(),
+        wb_id: footer.id.map(str::to_owned),
+        re: footer.re.map(str::to_owned),
+        from_env: footer.from_env.map(str::to_owned),
+        from_thread: footer.from_thread.map(str::to_owned),
+        sender_thread_id: sender(4)
+            .or_else(|| sender(5))
+            .or_else(|| t3_wb_msg::preamble_sender(message.body))
+            .or(footer.from_thread)
+            .map(str::to_owned),
+        footer_sent_at: footer.sent,
+        eta_at: footer.eta,
+        goal_id: footer.goal.map(str::to_owned),
+    })
+}
+
+fn all_messages(cursor: &Cursor) -> (Vec<WbMessage>, Vec<EtaExtract>) {
+    let mut wb: Vec<_> = cursor
+        .messages
+        .values()
+        .filter_map(|row| row.wb.clone())
+        .collect();
+    let mut eta: Vec<_> = cursor
+        .messages
+        .values()
+        .filter_map(|row| row.eta.clone())
+        .collect();
+    wb.sort_unstable_by(|a, b| (b.observed_at, &b.message_id).cmp(&(a.observed_at, &a.message_id)));
+    eta.sort_unstable_by(|a, b| {
+        (b.observed_at, &b.message_id).cmp(&(a.observed_at, &a.message_id))
+    });
+    (wb, eta)
+}
+
+fn limit_wire_messages(snapshot: &mut Snapshot, limit: usize) {
+    let protected = crate::t3_sidecar::open_message_ids(&snapshot.wb_messages);
+    if snapshot.wb_messages.len() > limit {
+        // Select open work first, then restore the normal reverse-time ordering.
+        snapshot
+            .wb_messages
+            .sort_by_key(|row| !protected.contains(&row.message_id));
+        snapshot.wb_messages.truncate(limit);
+        snapshot.wb_messages.sort_unstable_by(|a, b| {
+            (b.observed_at, &b.message_id).cmp(&(a.observed_at, &a.message_id))
+        });
+    }
+    if snapshot.eta_extracts.len() > MAX_ETA_EXTRACTS {
+        snapshot
+            .eta_extracts
+            .sort_by_key(|row| !protected.contains(&row.message_id));
+        snapshot.eta_extracts.truncate(MAX_ETA_EXTRACTS);
+        snapshot.eta_extracts.sort_unstable_by(|a, b| {
+            (b.observed_at, &b.message_id).cmp(&(a.observed_at, &a.message_id))
+        });
+    }
 }
 
 #[cfg(test)]
@@ -273,88 +712,10 @@ fn read_messages(
     snapshot: &mut Snapshot,
     message_cap: usize,
 ) -> rusqlite::Result<()> {
-    read_messages_with_control(db, snapshot, message_cap, &ProgressControl::default())
-}
-
-fn read_messages_with_control(
-    db: &Connection,
-    snapshot: &mut Snapshot,
-    message_cap: usize,
-    control: &ProgressControl,
-) -> rusqlite::Result<()> {
-    let mut keys = db.prepare(MESSAGE_KEYS)?;
-    let mut keys = keys.query([])?;
-    let mut by_id = db.prepare(&format!(
-        "SELECT {MESSAGE_COLUMNS} FROM orchestration_v2_projection_messages m WHERE m.message_id = ?1"
-    ))?;
-    let mut closed = HashSet::new();
-    let mut open_tasks = Vec::new();
-    let mut recent = Vec::new();
-    while let Some(key) = keys.next()? {
-        control.check_sqlite()?;
-        let id = crate::t3_extractors::text(key, 0)?;
-        let mut rows = by_id.query([id])?;
-        let row = rows.next()?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
-        let message = MessageContext::read(row)?;
-        if !message.valid_ids() {
-            continue;
-        }
-        if snapshot.eta_extracts.len() < MAX_ETA_EXTRACTS
-            && let Some(eta) = EtaExtractor.join(&message)
-        {
-            snapshot.eta_extracts.push(eta);
-        }
-        let Some(footer) = t3_wb_msg::parse(message.body) else {
-            continue;
-        };
-        // The first result with an exact re closes the opening task. Walk
-        // newest first so those result references precede the task.
-        if open_tasks.len() < message_cap
-            && footer.kind == "result"
-            && let Some(reference) = footer.re
-        {
-            closed.insert(reference.to_owned());
-        }
-        let open = footer.kind == "task" && footer.id.is_none_or(|id| !closed.remove(id));
-        let destination = if open && open_tasks.len() < message_cap {
-            &mut open_tasks
-        } else if recent.len() < message_cap {
-            &mut recent
-        } else {
-            continue;
-        };
-        let sender = |index| {
-            row.get_ref(index)
-                .ok()?
-                .as_str_or_null()
-                .ok()?
-                .filter(|id| valid_token(id))
-        };
-        destination.push(WbMessage {
-            message_id: message.message_id.to_owned(),
-            thread_id: message.thread_id.to_owned(),
-            observed_at: message.observed_at,
-            kind: footer.kind.to_owned(),
-            wb_id: footer.id.map(str::to_owned),
-            re: footer.re.map(str::to_owned),
-            from_env: footer.from_env.map(str::to_owned),
-            from_thread: footer.from_thread.map(str::to_owned),
-            sender_thread_id: sender(4)
-                .or_else(|| sender(5))
-                .or_else(|| t3_wb_msg::preamble_sender(message.body))
-                .or(footer.from_thread)
-                .map(str::to_owned),
-            footer_sent_at: footer.sent,
-            eta_at: footer.eta,
-            goal_id: footer.goal.map(str::to_owned),
-        });
-    }
-    recent.truncate(message_cap - open_tasks.len());
-    open_tasks.extend(recent);
-    open_tasks.sort_unstable_by(|a, b| {
-        (b.observed_at, &b.message_id).cmp(&(a.observed_at, &a.message_id))
-    });
-    snapshot.wb_messages = open_tasks;
+    let mut cursor = Cursor::default();
+    refresh_messages(db, &mut cursor, i64::MIN, &ProgressControl::default())?;
+    (snapshot.wb_messages, snapshot.eta_extracts) = all_messages(&cursor);
+    limit_wire_messages(snapshot, message_cap);
     Ok(())
 }
 
@@ -369,14 +730,21 @@ struct TriageAuditRow {
 
 /// Read the UTC-dated, metadata-only AWB prompt triage audit files.
 pub fn read_prompt_triage(dir: &Path, now: DateTime<Utc>, days: u64) -> Vec<PromptTriageEntry> {
-    read_prompt_triage_with_control(dir, now, days, &ProgressControl::default())
-        .expect("default progress control cannot cancel")
+    read_prompt_triage_with_control(
+        dir,
+        now,
+        days,
+        MAX_PROMPT_TRIAGE,
+        &ProgressControl::default(),
+    )
+    .expect("default progress control cannot cancel")
 }
 
 fn read_prompt_triage_with_control(
     dir: &Path,
     now: DateTime<Utc>,
     days: u64,
+    cap: usize,
     control: &ProgressControl,
 ) -> io::Result<Vec<PromptTriageEntry>> {
     const MAX_LINE_BYTES: u64 = 4096;
@@ -444,12 +812,12 @@ fn read_prompt_triage_with_control(
             if entry.is_valid() {
                 newest.insert((entry.observed_at, sequence), entry);
                 sequence += 1;
-                if newest.len() > MAX_PROMPT_TRIAGE {
+                if newest.len() > cap {
                     newest.pop_first();
                 }
             }
         }
-        if newest.len() == MAX_PROMPT_TRIAGE {
+        if newest.len() == cap {
             break;
         }
     }
@@ -522,9 +890,10 @@ pub(crate) fn source_error(source: &str, error: rusqlite::Error) -> io::Error {
 fn rows<T>(
     db: &Connection,
     sql: &str,
+    args: impl Params,
     map: impl FnMut(&Row<'_>) -> rusqlite::Result<T>,
 ) -> rusqlite::Result<Vec<T>> {
-    db.prepare(sql)?.query_map([], map)?.collect()
+    db.prepare(sql)?.query_map(args, map)?.collect()
 }
 
 fn optional_time(row: &Row<'_>, column: usize) -> rusqlite::Result<Option<i64>> {
@@ -567,6 +936,118 @@ mod tests {
         fn drop(&mut self) {
             fs::remove_dir_all(&self.0).unwrap();
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn incremental_snapshot_matches_a_cold_read_after_native_updates() {
+        let scratch = Scratch::new();
+        let path = scratch.0.join("source.sqlite");
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch(include_str!(
+            "../../../tests/fixtures/compatibility/t3-telemetry.sql"
+        ))
+        .unwrap();
+        db.execute_batch(
+            "WITH RECURSIVE numbers(n) AS (
+                SELECT 1 UNION ALL SELECT n+1 FROM numbers WHERE n < 6000
+            )
+            INSERT INTO orchestration_v2_projection_messages
+            SELECT 'synthetic-' || n, 'thread-codex', 'user', '2026-12-01T08:00:00Z',
+                   '{\"createdBy\":\"user\",\"creationSource\":\"web\"}', NULL FROM numbers;",
+        )
+        .unwrap();
+        let control = ProgressControl::default();
+        let read =
+            || read_with_cursor_and_control(&path, None, false, &scratch.0, &control).unwrap();
+        let cold = || read_with_control(&path, None, false, &control).unwrap();
+        let cursor_file = scratch.0.join(CURSOR_FILE);
+        let (first, cursor) = read();
+        assert!(cursor.sealed_message_rowid > 4_000);
+        assert_eq!(first, cold());
+        crate::t3_sidecar::write_compressed(&cursor_file, &cursor).unwrap();
+
+        db.execute_batch(
+            "UPDATE orchestration_v2_projection_messages
+                SET created_at = '2026-12-01T09:00:00Z',
+                    search_text = '-- WB_MSG kind=status id=wb:tail'
+              WHERE message_id = 'synthetic-5999';
+             INSERT INTO orchestration_v2_projection_messages VALUES
+                ('append', 'thread-codex', 'user', '2026-12-01T10:00:00Z',
+                 '{\"createdBy\":\"user\",\"creationSource\":\"web\"}', NULL);
+             UPDATE orchestration_v2_projection_turn_items
+                SET payload_json = json_set(payload_json, '$.completedAt', '2026-12-01T10:00:00Z',
+                                                          '$.secretStatus', 'saved')
+              WHERE turn_item_id = 'pending';
+             UPDATE orchestration_v2_projection_runs
+                SET completed_at = '2026-12-01T10:00:00Z', status = 'completed'
+              WHERE run_id = 'run-queued';
+             INSERT INTO orchestration_v2_projection_provider_turns VALUES (
+                'late-turn', 'thread-codex', 'provider-codex', 'attempt-codex',
+                '{\"model\":\"fixture-late-turn\"}'
+             );",
+        )
+        .unwrap();
+        let (updated, cursor) = read();
+        assert_eq!(updated, cold());
+        assert_ne!(updated.interactions, first.interactions);
+        assert!(
+            updated
+                .wb_messages
+                .iter()
+                .any(|row| row.message_id == "synthetic-5999")
+        );
+        assert!(
+            updated
+                .runs
+                .iter()
+                .any(|row| row.run_id == "run-codex" && row.executed_model.is_none())
+        );
+        crate::t3_sidecar::write_compressed(&cursor_file, &cursor).unwrap();
+
+        // VACUUM changes the schema cookie even when rowids and counts survive.
+        db.execute_batch(
+            "UPDATE orchestration_v2_projection_messages SET payload_json = '{}'
+              WHERE message_id = 'synthetic-1';
+             VACUUM;",
+        )
+        .unwrap();
+        let (vacuumed, cursor) = read();
+        assert_eq!(vacuumed, cold());
+        assert_ne!(vacuumed.interactions, updated.interactions);
+        crate::t3_sidecar::write_compressed(&cursor_file, &cursor).unwrap();
+
+        fs::write(&cursor_file, b"partial zstd frame").unwrap();
+        assert_eq!(read().0, cold());
+    }
+
+    #[test]
+    fn sqlite_interrupt_is_a_stopped_read() {
+        use std::sync::{Arc, atomic::AtomicBool};
+
+        let db = Connection::open_in_memory().unwrap();
+        let control = ProgressControl {
+            stop: Some(Arc::new(AtomicBool::new(true))),
+            on_progress: None,
+        };
+        control.install_sqlite_progress(&db).unwrap();
+        let error = db
+            .query_row(
+                "WITH RECURSIVE numbers(n) AS (
+                SELECT 1 UNION ALL SELECT n+1 FROM numbers WHERE n < 1000000
+            ) SELECT sum(n) FROM numbers",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap_err();
+        assert_eq!(
+            error.sqlite_error_code(),
+            Some(rusqlite::ErrorCode::OperationInterrupted)
+        );
+        assert_eq!(
+            source_error("T3 telemetry", error).kind(),
+            io::ErrorKind::Interrupted
+        );
     }
 
     #[test]
