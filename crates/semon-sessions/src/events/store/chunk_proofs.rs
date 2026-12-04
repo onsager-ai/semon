@@ -335,14 +335,11 @@ pub(super) fn read(
 // block hashes. Focused readers verify the selected pages against this root.
 pub(super) fn header_ready(c: &Connection, path: &str, ledger: &Ledger) -> rusqlite::Result<bool> {
     let encoded: Option<Option<String>> = c
-        .query_row(
-            NATIVE_METADATA_VALUE,
-            [format!("{}header", prefix(path))],
-            |r| {
-                crate::selected_read::row(r, 512)?;
-                r.get(0)
-            },
-        )
+        .prepare_cached(NATIVE_METADATA_VALUE)?
+        .query_row([format!("{}header", prefix(path))], |r| {
+            crate::selected_read::row(r, 512)?;
+            r.get(0)
+        })
         .optional()?;
     let Some(header) = encoded
         .flatten()

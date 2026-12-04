@@ -78,7 +78,7 @@ pub(crate) fn run_received(args: MaterializeArgs, received: ReceivedArgs) -> Res
     }
     let result = (|| {
         let mut warned = BTreeSet::new();
-        let mut last_skipped = None;
+        let mut last_status = None;
         // Each target gets a new writer, but they all publish to the same store.
         let retirement = args
             .watch
@@ -155,12 +155,16 @@ pub(crate) fn run_received(args: MaterializeArgs, received: ReceivedArgs) -> Res
                     write_metadata(&lock)?;
                 }
             }
-            if last_skipped.as_ref() != Some(&skipped) {
+            let status = (batches, more_work, skipped);
+            if last_status.as_ref() != Some(&status) {
                 let progress = if more_work {
                     format!("partial batches={batches} more_work=true")
+                } else if batches > 0 {
+                    format!("complete batches={batches} more_work=false")
                 } else {
                     "idle more_work=false".to_owned()
                 };
+                let skipped = &status.2;
                 let names = if skipped.is_empty() {
                     String::new()
                 } else {
@@ -172,7 +176,7 @@ pub(crate) fn run_received(args: MaterializeArgs, received: ReceivedArgs) -> Res
                     root.display(),
                     skipped.len()
                 );
-                last_skipped = Some(skipped);
+                last_status = Some(status);
             }
             if !args.watch || stop.sleep(Duration::from_secs(2)) {
                 return Ok(());

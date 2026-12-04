@@ -120,6 +120,84 @@ impl Drop for Fixture {
     }
 }
 
+#[test]
+fn unchanged_admission_skips_index_payloads_archive_and_sqlite_writes() {
+    let fixture = Fixture::new("idle-admission");
+    let path = fixture.seed("unchanged");
+    fixture.seed_codex("unchanged", None, 0);
+    fixture.admit();
+    let archive =
+        crate::archive::Archive::new(crate::archive::standalone_dir(&fixture.options.cache));
+    assert!(!archive.chains(path.to_str().unwrap()).unwrap().is_empty());
+
+    let index = events::EventCache::path(&fixture.options.cache);
+    let db = Connection::open(&index).unwrap();
+    db.execute_batch(
+        "PRAGMA wal_autocheckpoint=0;
+         INSERT INTO meta(key,value) VALUES('test_idle_admission','1');",
+    )
+    .unwrap();
+    let wal = index.with_extension("sqlite3-wal");
+    let stamp = |path: &Path| {
+        let metadata = fs::metadata(path).unwrap();
+        (metadata.len(), metadata.modified().unwrap())
+    };
+    let before = (stamp(&index), stamp(&wal));
+    let reads = events::FILE_READS.get();
+    let verified = crate::archive::VERIFIED_BYTES.get();
+    store::BEFORE_STORAGE_INIT.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(|| panic!("idle admission opened a writer")));
+    });
+    fixture.admit();
+    assert!(store::BEFORE_STORAGE_INIT.take().is_some());
+    assert_eq!(events::FILE_READS.get(), reads);
+    assert_eq!(crate::archive::VERIFIED_BYTES.get(), verified);
+    assert_eq!((stamp(&index), stamp(&wal)), before);
+}
+
+#[test]
+fn admission_updates_new_changed_and_sidecar_sources() {
+    let fixture = Fixture::new("changed-admission");
+    let path = fixture.seed("changed");
+    let child = path
+        .parent()
+        .unwrap()
+        .join("changed/subagents/agent-child.jsonl");
+    fs::create_dir_all(child.parent().unwrap()).unwrap();
+    fs::write(&child, []).unwrap();
+    append(&child, "child", 2);
+    let sidecar = child.with_extension("meta.json");
+    fs::write(&sidecar, r#"{"worktreePath":"/before"}"#).unwrap();
+    fixture.admit();
+    let db = Connection::open_with_flags(
+        events::EventCache::path(&fixture.options.cache),
+        OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let child_cwd = || {
+        db.query_row(
+            "SELECT a.cwd FROM dim_session d
+             JOIN maintenance_cursor c USING(source)
+             JOIN fact_agent_observation a ON a.source=d.source AND a.revision=c.sidecar_revision
+             WHERE d.harness='claude' AND d.native_id='child' AND a.present",
+            [],
+            |row| row.get::<_, String>(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(child_cwd(), "/before");
+
+    append(&path, "changed", 3);
+    fixture.seed("added");
+    fs::write(&sidecar, r#"{"worktreePath":"/changed/sidecar"}"#).unwrap();
+    fixture.admit();
+    let sessions = drain(&mut fixture.open());
+    assert_eq!(sessions.len(), 3);
+    assert_eq!(sessions["fixture/claude/changed"].steps.len(), 2);
+    assert_eq!(sessions["fixture/claude/added"].steps.len(), 1);
+    assert_eq!(child_cwd(), "/changed/sidecar");
+}
+
 #[cfg(unix)]
 #[test]
 fn warehouse_snapshot_waits_for_facts_authority_publication() {
