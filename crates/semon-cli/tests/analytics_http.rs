@@ -17,7 +17,7 @@ mod fixture;
 
 const SEMON: &str = env!("CARGO_BIN_EXE_semon");
 const PUBLIC_HOST: &str = "semon.onsager.ai";
-const TAILNET_HOST: &str = "hp-code-2.tail6262a7.ts.net:8737";
+const TAILNET_HOST: &str = "tailnet.example:8737";
 
 struct Receiver {
     child: Child,
@@ -36,7 +36,7 @@ impl Receiver {
                 "--public-url",
                 "https://semon.onsager.ai",
                 "--public-url",
-                "https://hp-code-2.tail6262a7.ts.net:8737",
+                "https://tailnet.example:8737",
             ])
             .env("SEMON_PRICING_REFRESH", "off")
             .stdout(Stdio::null())
@@ -232,7 +232,7 @@ fn receiver_admits_only_read_bearers_and_picks_up_a_published_snapshot() {
 
     for (host, origin) in [
         (PUBLIC_HOST, "https://semon.onsager.ai"),
-        (TAILNET_HOST, "https://hp-code-2.tail6262a7.ts.net:8737"),
+        (TAILNET_HOST, "https://tailnet.example:8737"),
     ] {
         let reply = receiver.request_with_origin(
             "GET",

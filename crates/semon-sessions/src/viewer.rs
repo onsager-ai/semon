@@ -985,10 +985,12 @@ impl Viewer {
                         .join("&");
                     let location =
                         format!("{path}{}{}", if clean.is_empty() { "" } else { "?" }, clean);
-                    let secure = self
-                        .public_origins
-                        .iter()
-                        .any(|o| o.starts_with("https://"));
+                    let secure = request_header(&request, "Host").is_some_and(|host| {
+                        self.public_origins.iter().any(|origin| {
+                            origin.split_once("://").map(|(_, authority)| authority) == Some(host)
+                                && origin.starts_with("https://")
+                        })
+                    });
                     let mut response = Response::empty(303);
                     response.add_header(header("Location", &location));
                     response.add_header(header(
@@ -6583,7 +6585,7 @@ mod tests {
                 listen: format!("127.0.0.1:{port}"),
             },
             port,
-            None,
+            Vec::new(),
             Arc::new(TestAccess),
         );
         publish_core_native(&viewer.core);
