@@ -283,6 +283,18 @@ impl WarehouseAnalyticsInput {
         namespace: impl Into<String>,
         storage_namespace: &str,
     ) -> rusqlite::Result<Option<Self>> {
+        // Facts JSON and its authority are published under one fence. Release
+        // the fence before opening the Index, as native admission does. A
+        // missing or fresh Index still takes precedence over a facts error.
+        let recorded_facts = options
+            .facts
+            .as_ref()
+            .map(|path| {
+                let _facts_fence =
+                    crate::source_change::SourceLock::acquire(options, "facts", false)?;
+                crate::facts::source_authority::CurrentSources::open(path)?.read_snapshot()
+            })
+            .transpose();
         let connection = Connection::open_with_flags(
             index,
             OpenFlags::SQLITE_OPEN_READ_ONLY
@@ -309,11 +321,7 @@ impl WarehouseAnalyticsInput {
             [],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )?;
-        let machine = options
-            .facts
-            .as_ref()
-            .map(|path| crate::facts::source_authority::CurrentSources::open(path)?.read_snapshot())
-            .transpose()
+        let machine = recorded_facts
             .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?
             .map_or(MachineFacts::Local, |facts| {
                 MachineFacts::Recorded(Box::new(facts))

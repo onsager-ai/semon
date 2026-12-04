@@ -26,7 +26,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use crate::{FACTS_VERSION, Facts, Options};
+use crate::{FACTS_VERSION, Facts, Options, SessionFactsWrite};
 
 /// The largest `facts.json` read. A larger one reads as unreadable.
 const FACTS_MAX: u64 = 16 * 1024 * 1024;
@@ -73,11 +73,12 @@ pub struct ReceivedAnalyticsSource {
     pub hostname: Option<String>,
     pub origin_identity: Option<semon_asi::store::OriginIdentity>,
     pub options: Options,
-    facts: Facts,
+    incoming_root: PathBuf,
+    name: String,
 }
 
 impl ReceivedAnalyticsSource {
-    /// Publish the recorded inputs to the shared index's facts path.
+    /// Publish current receiver facts to the shared index's facts path.
     /// Call while holding the analytics writer lock for this cache.
     pub fn sync_analytics_facts(&self) -> io::Result<()> {
         let path = self
@@ -85,12 +86,17 @@ impl ReceivedAnalyticsSource {
             .facts
             .as_deref()
             .expect("received analytics facts path");
-        if read_facts(path).is_ok_and(|old| old == self.facts) {
+        let lock = SessionFactsWrite::lock_for_write(&self.options)?;
+        let Ok((facts, stale_since)) = read_incoming_facts(&self.incoming_root) else {
+            return Ok(());
+        };
+        let facts = normalize_facts(facts, &self.name, stale_since);
+        if read_facts(path).is_ok_and(|old| old == facts) {
             return Ok(());
         }
         let intent =
-            crate::SessionFactsWrite::begin_observed(&self.options, &self.id, &self.facts)?;
-        write_changed_facts(path, &self.facts)?;
+            SessionFactsWrite::begin_observed_locked(&self.options, &self.id, &facts, lock)?;
+        crate::write_facts(path, &facts)?;
         intent.complete()
     }
 }
@@ -168,9 +174,9 @@ impl ReceivedMachines {
         let mut sources = Vec::new();
         for (name, seen) in self.scan(&mut BTreeSet::new())? {
             let Some(seen) = seen else { continue };
-            let path = self.dir.join("machines").join(&name).join("facts.json");
+            let incoming_root = self.dir.join("machines").join(&name);
             let observed = if matches!(seen.facts, FactsSeen::File(..)) {
-                read_facts(&path)
+                read_facts(&incoming_root.join("facts.json"))
                     .ok()
                     .filter(|facts| facts.version == FACTS_VERSION)
             } else {
@@ -189,14 +195,14 @@ impl ReceivedMachines {
                 )
                 .map(|identity| identity.received(seen.machine.id.clone()))
             });
-            let facts = normalize_facts(observed.unwrap_or_default(), &name, &seen);
             sources.push(ReceivedAnalyticsSource {
                 id: seen.machine.id,
                 owner_name: seen.machine.owner_name,
                 hostname,
                 origin_identity,
                 options,
-                facts,
+                incoming_root,
+                name,
             });
         }
         Ok(sources)
@@ -362,91 +368,91 @@ impl ReceivedMachines {
         warned: &mut BTreeSet<String>,
         sources: &crate::SessionSources,
     ) {
-        let mut warn = |kind: &str, now: bool, message: &dyn Fn() -> String| {
-            let key = format!("{kind}:{name}");
-            if !now {
-                warned.remove(&key);
-            } else if warned.insert(key) {
-                eprintln!("semon: received machine {name}: {}", message());
-            }
-        };
-        let root = self.dir.join("machines").join(name);
-        let read = match seen.facts {
-            FactsSeen::Missing => Err("it has no facts.json".to_owned()),
-            FactsSeen::NotFile => Err("its facts.json is not a regular file".to_owned()),
-            FactsSeen::File(..) => read_facts(&root.join("facts.json"))
-                .map_err(|error| format!("its facts.json can't be read ({error})")),
-        };
-        warn("facts", read.is_err(), &|| {
-            format!(
-                "{}; it is shown as offline, with nothing running",
-                read.as_ref().err().cloned().unwrap_or_default()
-            )
-        });
-        let facts = match read {
-            Ok(facts) => {
-                let hostname = facts.hostname.trim();
-                warn("hostname", !is_hostname(hostname), &|| {
-                    format!("its hostname {hostname:?} can't name a machine; it is shown as {name}")
-                });
-                let stale = seen.stale && facts.offline_since.is_none();
-                let facts = normalize_facts(facts, name, seen);
-                warn("local", hosts.contains(&facts.hostname), &|| {
-                    format!(
-                        "it has this machine's hostname, {}; it is served as a separate machine \
-                         (--no-local leaves this one out)",
-                        facts.hostname
-                    )
-                });
-                warn("stale", stale, &|| {
-                    format!(
-                        "its facts are over {} seconds old; it is shown as offline since they \
-                         were written",
-                        STALE_AFTER.as_secs()
-                    )
-                });
-                facts
-            }
-            Err(_) => Facts {
-                version: FACTS_VERSION,
-                hostname: name.to_owned(),
-                ..Facts::default()
-            }
-            .offline(modified_ms(&root)),
-        };
-        let copy = self.state.join(&seen.machine.id).join("facts.json");
-        // A heartbeat refreshes the receiver's liveness stamp, but identical
-        // normalized facts must not rewrite this copy and rebuild every model.
-        if read_facts(&copy).is_ok_and(|previous| previous == facts) {
-            return;
-        }
-        // This reader-owned copy is a producer input, unlike the receiver's
-        // incoming facts. follow() holds its discovery mutex; producers never
-        // acquire that mutex. Serialize publication under the same facts fence
-        // as hosted receivers, and retain dirty work if publication fails.
-        let publish = || -> io::Result<()> {
+        // follow() holds its discovery mutex. Producers never acquire that
+        // mutex, so the facts fence can cover observation through completion.
+        let publish = |warned: &mut BTreeSet<String>| -> io::Result<()> {
             let owner = sources.custody_source(&seen.machine.id)?;
+            let lock = SessionFactsWrite::lock_for_write(&owner.options)?;
+            let mut warn = |kind: &str, now: bool, message: &dyn Fn() -> String| {
+                let key = format!("{kind}:{name}");
+                if !now {
+                    warned.remove(&key);
+                } else if warned.insert(key) {
+                    eprintln!("semon: received machine {name}: {}", message());
+                }
+            };
+            let root = self.dir.join("machines").join(name);
+            let read = read_incoming_facts(&root);
+            let problem = read.as_ref().err().map(|error| match error.kind() {
+                io::ErrorKind::NotFound => "it has no facts.json".to_owned(),
+                io::ErrorKind::InvalidInput => "its facts.json is not a regular file".to_owned(),
+                _ => format!("its facts.json can't be read ({error})"),
+            });
+            warn("facts", problem.is_some(), &|| {
+                format!(
+                    "{}; it is shown as offline, with nothing running",
+                    problem.as_deref().unwrap_or_default()
+                )
+            });
+            let facts = match read {
+                Ok((facts, stale_since)) => {
+                    let hostname = facts.hostname.trim();
+                    warn("hostname", !is_hostname(hostname), &|| {
+                        format!(
+                            "its hostname {hostname:?} can't name a machine; it is shown as {name}"
+                        )
+                    });
+                    let stale = stale_since.is_some() && facts.offline_since.is_none();
+                    let facts = normalize_facts(facts, name, stale_since);
+                    warn("local", hosts.contains(&facts.hostname), &|| {
+                        format!(
+                            "it has this machine's hostname, {}; it is served as a separate machine \
+                         (--no-local leaves this one out)",
+                            facts.hostname
+                        )
+                    });
+                    warn("stale", stale, &|| {
+                        format!(
+                            "its facts are over {} seconds old; it is shown as offline since they \
+                         were written",
+                            STALE_AFTER.as_secs()
+                        )
+                    });
+                    facts
+                }
+                Err(_) => Facts {
+                    version: FACTS_VERSION,
+                    hostname: name.to_owned(),
+                    ..Facts::default()
+                }
+                .offline(modified_ms(&root)),
+            };
+            let copy = self.state.join(&seen.machine.id).join("facts.json");
+            // Identical normalized heartbeats need no new file or invalidation.
+            if read_facts(&copy).is_ok_and(|previous| previous == facts) {
+                return Ok(());
+            }
             if !owner.storage.is_postgres() && crate::index_rebuild::needed(&owner.options)? {
                 // A rebuilt Index has no previous Facts dependency to invalidate.
                 // Fence this independently authorized reader copy against replay.
-                let _lock =
-                    crate::source_change::SourceLock::acquire(&owner.options, "facts", true)?;
-                if crate::index_rebuild::needed(&owner.options)? {
-                    return write_changed_facts(&copy, &facts);
-                }
+                return crate::write_facts(&copy, &facts);
             }
-            let intent =
-                crate::SessionFactsWrite::begin_observed_in(sources, &seen.machine.id, &facts)?;
-            write_changed_facts(&copy, &facts)?;
+            let intent = SessionFactsWrite::begin_observed_for_owner_locked(
+                owner,
+                &seen.machine.id,
+                &facts,
+                lock,
+            )?;
+            crate::write_facts(&copy, &facts)?;
             intent.complete()
         };
-        if let Err(error) = publish() {
+        if let Err(error) = publish(warned) {
             eprintln!("semon: received machine {name}: can't keep its facts: {error}");
         }
     }
 }
 
-fn normalize_facts(mut facts: Facts, name: &str, seen: &Seen) -> Facts {
+fn normalize_facts(mut facts: Facts, name: &str, stale_since: Option<i64>) -> Facts {
     let hostname = facts.hostname.trim();
     facts.hostname = if is_hostname(hostname) {
         hostname
@@ -454,21 +460,34 @@ fn normalize_facts(mut facts: Facts, name: &str, seen: &Seen) -> Facts {
         name
     }
     .to_owned();
-    if seen.stale
-        && facts.offline_since.is_none()
-        && let FactsSeen::File(_, modified_ns, ..) = seen.facts
+    if facts.offline_since.is_none()
+        && let Some(stale_since) = stale_since
     {
-        return facts.offline(i64::try_from(modified_ns / 1_000_000).unwrap_or(0));
+        return facts.offline(stale_since);
     }
     facts
 }
 
-/// Recheck the copy while holding its exclusive facts lock.
-fn write_changed_facts(path: &Path, facts: &Facts) -> io::Result<()> {
-    if read_facts(path).is_ok_and(|old| old == *facts) {
-        return Ok(());
+fn read_incoming_facts(root: &Path) -> io::Result<(Facts, Option<i64>)> {
+    let (facts, metadata) = read_facts_with_metadata(&root.join("facts.json"))?;
+    if facts.version != FACTS_VERSION {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unsupported facts version",
+        ));
     }
-    crate::write_facts(path, facts)
+    let stale_since = metadata
+        .modified()
+        .ok()
+        .filter(|modified| *modified + STALE_AFTER < SystemTime::now())
+        .map(|modified| {
+            modified
+                .duration_since(UNIX_EPOCH)
+                .ok()
+                .and_then(|age| i64::try_from(age.as_millis()).ok())
+                .unwrap_or(0)
+        });
+    Ok((facts, stale_since))
 }
 
 /// A file's modification time (epoch ms), or 0.
@@ -501,15 +520,20 @@ fn identity(_: &fs::Metadata) -> (u64, u64) {
 /// replaced between the check and the open is read again, up to three
 /// times.
 pub(crate) fn read_facts(path: &Path) -> io::Result<Facts> {
+    read_facts_with_metadata(path).map(|(facts, _)| facts)
+}
+
+fn read_facts_with_metadata(path: &Path) -> io::Result<(Facts, fs::Metadata)> {
     let mut attempts = 0;
-    let bytes = loop {
+    let (bytes, metadata) = loop {
         attempts += 1;
-        match crate::read_regular_at_most(path, FACTS_MAX) {
+        match crate::read_regular_at_most_with_metadata(path, FACTS_MAX) {
             Err(error) if error.kind() == io::ErrorKind::InvalidInput && attempts < 3 => {}
             read => break read?,
         }
     };
     serde_json::from_slice(&bytes)
+        .map(|facts| (facts, metadata))
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
 }
 
@@ -706,9 +730,34 @@ mod tests {
             analytics.sync_analytics_facts().unwrap();
         });
         let mut expected = facts.offline(modified_ms(&incoming_facts));
-        expected.hostname = metadata.directory;
-        assert_eq!(analytics.facts, expected);
+        expected.hostname = metadata.directory.clone();
         assert_eq!(read_facts(facts_path).unwrap(), expected);
+
+        // The materializer retains its source across batches. A later push
+        // and Viewer publication must survive syncing that same source again.
+        facts.hostname = "new-host".into();
+        facts.proc_starts.insert(42, 102);
+        crate::write_facts(&incoming_facts, &facts).unwrap();
+        let listing = receiver.scan(&mut warned).unwrap();
+        let seen = listing[&metadata.directory].as_ref().unwrap();
+        receiver.copy_facts(&metadata.directory, seen, &[], &mut warned, &sources);
+        assert_eq!(read_facts(facts_path).unwrap(), facts);
+        analytics.sync_analytics_facts().unwrap();
+        assert_eq!(read_facts(facts_path).unwrap(), facts);
+
+        crate::write_facts(
+            &incoming_facts,
+            &Facts {
+                version: FACTS_VERSION + 1,
+                ..facts.clone()
+            },
+        )
+        .unwrap();
+        analytics.sync_analytics_facts().unwrap();
+        assert_eq!(read_facts(facts_path).unwrap(), facts);
+        fs::remove_file(incoming_facts).unwrap();
+        analytics.sync_analytics_facts().unwrap();
+        assert_eq!(read_facts(facts_path).unwrap(), facts);
         fs::remove_dir_all(root).unwrap();
     }
 }

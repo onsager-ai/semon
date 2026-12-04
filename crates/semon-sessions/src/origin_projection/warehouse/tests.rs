@@ -120,6 +120,63 @@ impl Drop for Fixture {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn warehouse_snapshot_waits_for_facts_authority_publication() {
+    use crate::facts::source_authority::{CurrentSources, Identity, publish};
+
+    let mut fixture = Fixture::new("facts-publication");
+    let path = fixture.root.join("facts.json");
+    let mut facts = crate::Facts {
+        version: crate::FACTS_VERSION,
+        hostname: "before".into(),
+        ..crate::Facts::default()
+    };
+    crate::write_facts(&path, &facts).unwrap();
+    fixture.options.facts = Some(path.clone());
+    fixture.admit();
+
+    let options = &fixture.options;
+    let lock = crate::source_change::SourceLock::acquire(options, "facts", true).unwrap();
+    facts.hostname = "after".into();
+    // Pause the standard publication between the atomic JSON replacement and
+    // authority update, where a reader without the facts fence would fail.
+    let pending = crate::save_json_file(&path, &facts).unwrap();
+    let identity = Identity::of(&pending.metadata().unwrap()).unwrap();
+    assert!(CurrentSources::open(&path).is_err());
+    let (started, start) = mpsc::channel();
+    let (observed, observation) = mpsc::channel();
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            started.send(()).unwrap();
+            let result = WarehouseAnalyticsInput::open(options, NAMESPACE).map(|input| {
+                let MachineFacts::Recorded(facts) = input.machine else {
+                    panic!("fixture has recorded facts");
+                };
+                facts.hostname
+            });
+            observed.send(result).unwrap();
+        });
+        let started = start.recv_timeout(Duration::from_secs(20));
+        let early = observation.recv_timeout(Duration::from_millis(500));
+        let published = publish(&path, &facts, &identity);
+        drop(lock);
+        started.unwrap();
+        published.unwrap();
+        assert!(
+            matches!(early, Err(mpsc::RecvTimeoutError::Timeout)),
+            "{early:?}"
+        );
+        assert_eq!(
+            observation
+                .recv_timeout(Duration::from_secs(20))
+                .unwrap()
+                .unwrap(),
+            facts.hostname
+        );
+    });
+}
+
 fn append(path: &Path, id: &str, index: u32) {
     let native_id = format!("{id}-{index}");
     let mut file = OpenOptions::new().append(true).open(path).unwrap();
