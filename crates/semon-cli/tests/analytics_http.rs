@@ -1262,7 +1262,7 @@ fn checkpoints_serve_shared_and_local_metadata_with_read_auth() {
         }
         let rows = report["sources"].as_array().unwrap();
         assert!(rows.windows(2).all(|pair| {
-            let key = |row: &Value| {
+            fn key(row: &Value) -> (&str, &str) {
                 (
                     row["host"].as_str().unwrap(),
                     row["source"].as_str().unwrap(),
