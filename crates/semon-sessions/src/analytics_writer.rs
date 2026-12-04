@@ -705,15 +705,39 @@ impl Owner {
         options: &Options,
         path: &Path,
     ) -> Result<u64, String> {
-        let (_, mut store) = self.bind(config)?;
         let machine = crate::model::local_hostname(options);
         let use_local_git = options.facts.is_none();
         let home = use_local_git.then(crate::facts::env_home).flatten();
         let snapshot =
-            crate::t3_telemetry::read(path, home.as_deref().map(Path::new), use_local_git)
+            crate::read_t3_telemetry(path, home.as_deref().map(Path::new), use_local_git)
                 .map_err(|error| error.to_string())?;
-        semon_asi::publish::publish_t3_snapshot(&mut store, &machine, snapshot, target_versions())
-            .map_err(|error| error.to_string())?;
+        self.materialize_t3_snapshot(config, &machine, snapshot)
+    }
+
+    /// Publish one machine's T3 projection without opening its native database.
+    pub fn materialize_t3_snapshot(
+        self,
+        config: &AnalyticsWriterConfig,
+        machine_key: &str,
+        snapshot: semon_asi::projection::t3::Snapshot,
+    ) -> Result<u64, String> {
+        let (_, mut store) = self.bind(config)?;
+        let previous_generation = store.manifest().generation;
+        let enrollment = config
+            .origin_identity
+            .as_ref()
+            .and_then(|identity| identity.enrollment_id.as_deref());
+        let generation = semon_asi::publish::publish_t3_snapshot(
+            &mut store,
+            machine_key,
+            enrollment,
+            snapshot,
+            target_versions(),
+        )
+        .map_err(|error| error.to_string())?;
+        if generation == previous_generation {
+            return Ok(generation);
+        }
         maintain_snapshot(&mut store, &config.compaction_policy)
     }
 

@@ -33,6 +33,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+use semon_asi::{Clock, SystemClock};
 use semon_sessions::{Facts, FactsSource, Input, Options};
 use serde::{Deserialize, Serialize};
 
@@ -59,7 +60,10 @@ use lock::Hold;
 pub use lock::StateLock;
 pub use stop::Stop;
 
-use wire::{Append, HEAD_BYTES, Length, base64_encode, head_sha256, sha256_hex};
+use wire::{
+    Append, HEAD_BYTES, Length, T3_TELEMETRY_VERSION, T3TelemetryPush, base64_encode, head_sha256,
+    sha256_hex,
+};
 
 /// A line longer than this is redacted and sent in pieces of this size.
 const LINE_CAP: usize = 64 * 1024 * 1024;
@@ -74,6 +78,7 @@ const WATCH_BATCHES: usize = 4;
 /// How often `--watch` looks for new lines, and sends facts.
 const PASS_EVERY: Duration = Duration::from_secs(2);
 const FACTS_EVERY: Duration = Duration::from_secs(10);
+const T3_TELEMETRY_EVERY: Duration = Duration::from_secs(300);
 
 #[cfg(test)]
 thread_local! {
@@ -91,6 +96,8 @@ pub struct PushOptions {
     pub sessions: Options,
     /// Publish typed stream cards to this configured receiver.
     pub stream_cards: bool,
+    /// Native T3 projection database to publish separately from facts.
+    pub t3_db: Option<PathBuf>,
     /// Restrict discovery to inputs modified at or after this cutoff.
     pub since: Option<Since>,
     /// Average serialized append body rate in KiB/s.
@@ -382,6 +389,8 @@ struct State {
     version: u32,
     url: String,
     files: BTreeMap<String, FileState>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_t3_sha256: Option<String>,
 }
 
 /// What one pass sent.
@@ -420,6 +429,7 @@ pub struct Client {
     lock: Option<Arc<StateLock>>,
     state_path: PathBuf,
     state: State,
+    warned_missing_t3_endpoint: bool,
     chunk: usize,
     heads: BTreeMap<String, Vec<u8>>,
     since: Option<Since>,
@@ -488,6 +498,7 @@ impl Client {
                 version: 1,
                 url: url.clone(),
                 files: BTreeMap::new(),
+                last_t3_sha256: None,
             });
         Ok(Self {
             url,
@@ -496,6 +507,7 @@ impl Client {
             lock: None,
             state_path: options.state.clone(),
             state,
+            warned_missing_t3_endpoint: false,
             chunk: UPLOAD_CHUNK_BYTES,
             heads: BTreeMap::new(),
             since: options.since,
@@ -612,10 +624,10 @@ impl Client {
                     wait(delay);
                 }
             }
-            // Append (offset/head checked), facts (a snapshot) and status
-            // (sequenced) are safe to repeat after a proxy or connection blip.
+            // Appends are offset/head checked, status is sequenced, and facts
+            // and T3 telemetry are snapshots. These requests can be repeated.
             let transient = |answer: &std::result::Result<(u16, String, u64), String>| {
-                matches!(route, "append" | "facts" | "status")
+                matches!(route, "append" | "facts" | "status" | "t3-telemetry")
                     && match answer {
                         Ok((status, text, _)) => {
                             matches!(status, 502..=504) && !receiver_rebuilding(*status, text)
@@ -706,6 +718,61 @@ impl Client {
         match self.post("facts", body)? {
             (200..=299, _) => Ok(()),
             (status, text) => Err(Failure::Remote(format!("facts: {status} {}", text.trim()))),
+        }
+    }
+
+    fn push_t3_telemetry(&mut self, path: &Path, hold: &Hold) -> std::result::Result<(), Failure> {
+        let path = path.to_owned();
+        let lock = hold.share();
+        let read = self
+            .stop
+            .run("T3 telemetry", move || {
+                let _lock = lock;
+                let home = std::env::var_os("HOME").map(PathBuf::from);
+                semon_sessions::read_t3_telemetry(&path, home.as_deref(), true)
+            })
+            .map_err(Failure::Remote)?;
+        let snapshot = read
+            .ok_or(Failure::Stopped)?
+            .map_err(|error| Failure::Remote(error.to_string()))?;
+        let snapshot_json =
+            serde_json::to_vec(&snapshot).map_err(|error| Failure::Remote(error.to_string()))?;
+        let digest = sha256_hex(&snapshot_json);
+        if self.state.last_t3_sha256.as_ref() == Some(&digest) {
+            return Ok(());
+        }
+        let payload = T3TelemetryPush {
+            version: T3_TELEMETRY_VERSION,
+            observed_at_ms: SystemClock.now_ms(),
+            snapshot,
+        };
+        let body =
+            serde_json::to_string(&payload).map_err(|error| Failure::Remote(error.to_string()))?;
+        if body.len() > receiver::MAX_BODY_BYTES {
+            return Err(Failure::Remote(
+                "T3 telemetry: snapshot exceeds the 6 MiB limit".into(),
+            ));
+        }
+        match self.post("t3-telemetry", body)? {
+            (200..=299, _) => {
+                let previous = self.state.last_t3_sha256.replace(digest);
+                if let Err(error) = self.save() {
+                    self.state.last_t3_sha256 = previous;
+                    return Err(Failure::Remote(error));
+                }
+                Ok(())
+            }
+            (404, _) => {
+                if !self.warned_missing_t3_endpoint {
+                    eprintln!("semon push: receiver does not support T3 telemetry");
+                    self.warned_missing_t3_endpoint = true;
+                }
+                Ok(())
+            }
+            (status, text) => Err(Failure::Remote(format!(
+                "T3 telemetry: {status} {}",
+                text.trim()
+            ))),
         }
     }
 
@@ -1816,21 +1883,29 @@ fn push_running(
             return Ok(());
         };
         let mut facts = facts?;
-        if client.completed_inventory.is_none() {
-            return Ok(());
+        if client.completed_inventory.is_some() {
+            facts.codex_rollouts = client.facts_inventory();
+            facts.codex_provisional_rollouts = None;
+            match client.post_facts(&facts) {
+                Ok(()) => {}
+                Err(Failure::Stopped) => return Ok(()),
+                Err(error) => return Err(error.message()),
+            }
         }
-        facts.codex_rollouts = client.facts_inventory();
-        facts.codex_provisional_rollouts = None;
-        return match client.post_facts(&facts) {
-            Err(Failure::Stopped) => Ok(()),
-            result => result.map_err(Failure::message),
-        };
+        if let Some(path) = &options.t3_db {
+            match client.push_t3_telemetry(path, hold) {
+                Ok(()) | Err(Failure::Stopped) => {}
+                Err(error) => return Err(error.message()),
+            }
+        }
+        return Ok(());
     }
 
     let mut facts = FactsWorker::start(options, hold.share())?;
     let mut backoff = WatchBackoff::default();
     let mut pass = initial_pass;
     let mut last_facts = Instant::now() - FACTS_EVERY;
+    let mut last_t3 = None;
     loop {
         if let Err(error) = &pass
             && error.contains("refused the token")
@@ -1911,6 +1986,23 @@ fn push_running(
                 Err(error) => eprintln!("semon push: {error}"),
             }
             last_facts = Instant::now();
+        }
+        if backoff.state.is_none()
+            && let Some(path) = &options.t3_db
+            && last_t3.is_none_or(|last: Instant| last.elapsed() >= T3_TELEMETRY_EVERY)
+        {
+            last_t3 = Some(Instant::now());
+            match client.push_t3_telemetry(path, hold) {
+                Ok(()) => {}
+                Err(Failure::Stopped) => return Ok(()),
+                Err(failure) => {
+                    let error = failure.message();
+                    if error.contains("refused the token") {
+                        return Err(error);
+                    }
+                    eprintln!("semon push: {error}");
+                }
+            }
         }
         let delay = if catchup_pending && backoff.state.is_none() {
             Duration::ZERO
@@ -2179,6 +2271,7 @@ mod tests {
                 credential: Credential::File(self.root.join("token")),
                 sessions: self.options.clone(),
                 stream_cards: false,
+                t3_db: None,
                 since: None,
                 max_rate: None,
                 state: self.root.join("state/push.json"),
@@ -3380,6 +3473,7 @@ mod sync_status_tests {
                 ..Options::default()
             },
             stream_cards: false,
+            t3_db: None,
             since: None,
             max_rate: None,
             state: root.join("push.json"),
@@ -3470,6 +3564,7 @@ mod sync_status_tests {
                 ..Options::default()
             },
             stream_cards: false,
+            t3_db: None,
             since: None,
             max_rate: None,
             state: root.join("push.json"),
@@ -3539,6 +3634,7 @@ mod sync_status_tests {
                 ..Options::default()
             },
             stream_cards: false,
+            t3_db: None,
             since: None,
             max_rate: None,
             state: root.join("push.json"),
@@ -3572,6 +3668,7 @@ mod sync_status_tests {
             credential: Credential::Memory(Token::new("test-status-token").unwrap()),
             sessions: Options::default(),
             stream_cards: false,
+            t3_db: None,
             since: None,
             max_rate: None,
             state: std::env::temp_dir().join("semon-phase-unwritten.json"),

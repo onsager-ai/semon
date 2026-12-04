@@ -11,6 +11,7 @@ use arrow::array::{
     Array, ArrayRef, BooleanArray, Float64Array, Int64Array, StringArray, TimestampMillisecondArray,
 };
 use arrow::record_batch::RecordBatch;
+use sha2::{Digest, Sha256};
 
 use crate::error::Error;
 use crate::input::{
@@ -19,7 +20,9 @@ use crate::input::{
 use crate::parquet_io::read_batches;
 use crate::projection::{Cell, Row, project};
 use crate::schema::{Column, Kind, TABLES, Table, Type};
-use crate::store::{Clock, SourceMissing, Store, TableBatch, Update, Versions};
+use crate::store::{
+    Clock, SourceMissing, Store, T3SnapshotCheckpoint, TableBatch, Update, Versions,
+};
 
 /// The error from reading an input or writing its projected generation.
 #[derive(Debug)]
@@ -177,10 +180,25 @@ pub fn publish_managed_antigravity<C: Clock>(
 pub fn publish_t3_snapshot<C: Clock>(
     store: &mut Store<C>,
     machine: &str,
+    enrollment_id: Option<&str>,
     snapshot: crate::projection::t3::Snapshot,
     mut versions: Versions,
 ) -> crate::Result<u64> {
     versions.transform = ANALYTICS_TRANSFORM_VERSION;
+    let checkpoint = T3SnapshotCheckpoint {
+        enrollment_id: enrollment_id.map(str::to_owned),
+        sha256: hex::encode(Sha256::digest(serde_json::to_vec(&snapshot)?)),
+    };
+    if let Some(previous) = store.manifest().t3_snapshots.get(machine) {
+        if previous.enrollment_id != checkpoint.enrollment_id {
+            return Err(Error::invalid(format!(
+                "T3 machine key {machine} belongs to another source"
+            )));
+        }
+        if previous == &checkpoint && !store.origin_identity_changed() {
+            return Ok(store.manifest().generation);
+        }
+    }
     let machine_key = Cell::Text(Some(machine.to_owned()));
     let mut tables = Vec::new();
     for (table, observations) in crate::projection::t3::project(machine, snapshot, store.now_ms()) {
@@ -194,6 +212,7 @@ pub fn publish_t3_snapshot<C: Clock>(
     }
     store.publish(&Update {
         tables,
+        t3_snapshot: Some((machine.to_owned(), checkpoint)),
         durable_revision: store.manifest().durable_revision,
         versions,
         ..Update::default()
@@ -319,6 +338,7 @@ fn update_for_batch<C: Clock>(
         removed_sessions: removed.into_iter().collect(),
         source_missing,
         source_restored: source_restored.into_iter().collect(),
+        t3_snapshot: None,
         checkpoints,
         durable_revision,
         versions,

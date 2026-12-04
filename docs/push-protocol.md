@@ -5,7 +5,7 @@
 `semon receive` is the reference receiver (`semon_push::receiver::Receiver`, see the README's "Receive pushes from your other machines"). It keeps each machine's copy under `DIR/machines/<machine-id>/`, and caps a request body at 6 MiB: one append's 4 MiB of file bytes as base64, plus the JSON around it. Beyond the answers below, it may answer 411 (no `Content-Length`) and **507 Insufficient Storage** when the machine's copy would pass its size cap or the receiver's filesystem runs out of space (ENOSPC). A 507 body keeps the human-readable `error` string and includes a stable `code`: `machine_storage_full` for the per-machine cap, or `receiver_storage_full` for a full receiver volume. Other storage failures remain 500. Failed writes preserve the existing rollback and accounting behavior.
 
 While any received machine's Index is rebuilding, the receiver pauses custody
-writes across all machines. Authenticated appends and facts receive
+writes across all machines. Authenticated appends, facts and T3 telemetry receive
 **503 Service Unavailable** with `Retry-After: 60` and a JSON body containing a
 human-readable `error` and `"code":"receiver_rebuilding"`. The receiver drains
 admitted writes before taking its inventory and accepts new writes after Index
@@ -25,7 +25,7 @@ The receiver's authenticated Viewer exposes `GET /api/viewer/receiver-storage`:
 `time` is the last refusal in Unix seconds; `reason` is one of the 507 codes above.
 The Machines screen shows the storage reason and affected machines. The receiver
 keeps only the latest refusal per machine in memory, with no bodies or paths. An
-accepted append or facts write clears that machine's refusal; a status heartbeat
+accepted append, facts or T3 telemetry write clears that machine's refusal. A status heartbeat
 does not. Restarting the receiver clears these observations. The endpoint uses
 the existing Viewer read authority and `Cache-Control: no-store`.
 
@@ -215,6 +215,34 @@ the timestamps from the last snapshot. The supported body-query surfaces remain
 origin-local.
 
 The answer is 200 when it is stored. A receiver that hasn't had facts for a while may treat the machine as offline: it keeps the same hostname and repositories, but no process as live and no lock as held (`Facts::offline`).
+
+### `POST <url>/v1/push/t3-telemetry`
+
+An authenticated origin can replace its T3 telemetry with a version 1 snapshot.
+
+```json
+{"version":1,"observed_at_ms":1796092680000,"snapshot":{"threads":[],"interactions":[],"waits":[],"runs":[]}}
+```
+
+`observed_at_ms` is the UTC Unix timestamp in milliseconds when the sender
+prepared the upload. The snapshot includes thread and run metadata, hourly
+interaction counts, and wait status. It carries no message, question, answer,
+or secret values. Unknown fields, unsupported versions, and empty thread,
+request, or run IDs are rejected with **400**. The 6 MiB body limit, machine
+quota, and custody rules also apply. Success is **200** with `{}` after the
+receiver atomically replaces `DIR/machines/<machine-id>/t3-telemetry.json`.
+
+`semon push --t3-db PATH` (or `SEMON_T3_DB`) reads the native SQLite projection
+once at the end of a one-shot push or every five minutes with `--watch`. It
+saves the acknowledged snapshot digest in push state and skips an unchanged
+upload. An older receiver's **404** produces one warning per sender process.
+Facts and status heartbeats carry no T3 snapshots.
+
+`semon analytics materialize --t3-db PATH --machines DIR` publishes local and
+received snapshots into the same analytics store. It uses the local hostname
+and each received machine's display name, hostname, or enrollment ID as
+`machine_key`. The receiver's facts establish machine identity so a local
+mirror is skipped. Unchanged snapshots retain their current Parquet rows.
 
 ## How the client uses it
 

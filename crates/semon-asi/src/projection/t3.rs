@@ -1,5 +1,7 @@
 //! Typed T3 source observations and their origin-local ASI rows.
 
+use serde::{Deserialize, Serialize};
+
 use crate::schema::{
     DIM_T3_SOURCE, DIM_T3_THREAD, FACT_T3_OWNER_INTERACTION_HOUR, FACT_T3_RUN, FACT_T3_WAIT,
     T3_RUN_STATUS, T3_WAIT_KIND, T3_WAIT_STATUS, Table,
@@ -7,7 +9,8 @@ use crate::schema::{
 
 use super::{Cell, Row, boolean, date_key, int, row, text, time};
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Snapshot {
     pub threads: Vec<Thread>,
     pub interactions: Vec<InteractionHour>,
@@ -15,7 +18,8 @@ pub struct Snapshot {
     pub runs: Vec<Run>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Thread {
     pub thread_id: String,
     pub project_id: String,
@@ -38,7 +42,8 @@ impl Thread {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct InteractionHour {
     pub hour_start: i64,
     pub first_at: i64,
@@ -50,7 +55,8 @@ pub struct InteractionHour {
     pub secret_saved: i64,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Wait {
     pub request_id: String,
     pub thread_id: String,
@@ -62,7 +68,8 @@ pub struct Wait {
     pub resolved_at: Option<i64>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Run {
     pub run_id: String,
     pub thread_id: String,

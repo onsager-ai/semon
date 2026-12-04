@@ -551,8 +551,8 @@ fn parse_materialize_args(
         }
     }
     home.check()?;
-    if machines.is_some() && (conversations.is_some() || t3_db.is_some()) {
-        return Err("--machines is exclusive with --t3-db and --antigravity-conversations".into());
+    if machines.is_some() && conversations.is_some() {
+        return Err("--machines is exclusive with --antigravity-conversations".into());
     }
     if machines.is_none() && no_local {
         return Err("--no-local requires --machines DIR".into());
@@ -1151,6 +1151,9 @@ fn parse_push_args(mut arguments: impl Iterator<Item = String>) -> Result<PushAr
     let mut state = None;
     let mut watch = false;
     let mut stream_cards = false;
+    let mut t3_db = std::env::var_os("SEMON_T3_DB")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from);
     let mut since = None;
     let mut max_rate = None;
     while let Some(argument) = arguments.next() {
@@ -1170,6 +1173,7 @@ fn parse_push_args(mut arguments: impl Iterator<Item = String>) -> Result<PushAr
             "--cache" => sessions.cache = value()?.into(),
             "--watch" => watch = true,
             "--stream-cards" => stream_cards = true,
+            "--t3-db" => t3_db = Some(value()?.into()),
             "--since" => since = Some(value()?.parse()?),
             "--max-rate" => {
                 max_rate =
@@ -1191,6 +1195,7 @@ fn parse_push_args(mut arguments: impl Iterator<Item = String>) -> Result<PushAr
             credential,
             sessions,
             stream_cards,
+            t3_db,
             since,
             max_rate,
             state,
@@ -2883,8 +2888,8 @@ fn analytics_usage() -> String {
      Bounded continuations skip native admission, keep the original source ceiling, and read remaining owners from the current Index. The next sweep picks up later sources and changes behind the cursor.\n\
      --watch uses a minimum spacing of 2 s between chunk attempts; failures exit visibly. Ctrl-C/SIGTERM stops the wait.\n\
      \n\
-     Usage: semon analytics materialize --t3-db PATH [--cache PATH]\n\
-     Publishes one local T3 snapshot of hourly owner interactions, historical waits and historical runs.\n\
+     Usage: semon analytics materialize --t3-db PATH [--machines DIR [--no-local] [--exclude-machine NAME ...]] [--cache PATH]\n\
+     Publishes local and optionally received T3 metadata for hourly owner interactions, historical waits, and runs.\n\
      \n\
      Usage: semon analytics materialize --antigravity-conversations DIR --t3-db PATH --t3-provider-instance ID [--t3-provider-instance ID ...] [--t3-executed-model-writer SHA] [--antigravity-transcript-account DIR [--antigravity-transcript-conversation ID]] [--cache PATH]\n\
      Publishes one origin-local managed Antigravity metadata snapshot. Pass the complete set of provider instances for the snapshot.\n\
@@ -2951,10 +2956,11 @@ fn usage() -> String {
          run over Model Context Protocol on stdin and stdout; no listener. Native queries read\n\
          the log files modified within the window, --since (30d by default), or all of them with --all.\n\
          \n\
-         Advanced: semon push [--receiver URL] [--watch] [--since DATE|DURATION] [--max-rate KiB/s] [--stream-cards] [--state PATH] {home_options} [--claude-json PATH] [--proc-root PATH] [--cache PATH]\n\
+         Advanced: semon push [--receiver URL] [--watch] [--since DATE|DURATION] [--max-rate KiB/s] [--stream-cards] [--t3-db PATH] [--state PATH] {home_options} [--claude-json PATH] [--proc-root PATH] [--cache PATH]\n\
          Sends the session logs' input files, redacted, and this machine's facts to a push-protocol receiver\n\
          (docs/push-protocol.md), appending as they grow. Run semon pair URL CODE first. --watch keeps going:\n\
          new lines every 2 s, facts every 10 s. --stream-cards includes typed cards in full facts.\n\
+         --t3-db PATH (or SEMON_T3_DB) sends T3 metadata once or every five minutes with --watch.\n\
          --since sends inputs modified since YYYY-MM-DD (UTC) or a rolling duration such as 7d.\n\
          --max-rate caps average append body upload speed in KiB/s, unlimited by default.\n\
          \n\
@@ -3079,10 +3085,6 @@ mod tests {
             (
                 vec!["--machines", "dir", "--machine", "home"],
                 "--machine is not supported",
-            ),
-            (
-                vec!["--machines", "dir", "--t3-db", "db"],
-                "--machines is exclusive",
             ),
             (
                 vec!["--machines", "dir", "--antigravity-conversations", "logs"],

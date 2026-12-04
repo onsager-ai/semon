@@ -1022,7 +1022,10 @@ fn answer(shared: &Shared, slot: &mut Slot, connection: &mut Connection, head: &
             &machine,
             reply.status,
             reply.body["code"].as_str(),
-            matches!(endpoint, Endpoint::Append | Endpoint::Facts),
+            matches!(
+                endpoint,
+                Endpoint::Append | Endpoint::Facts | Endpoint::T3Telemetry
+            ),
         );
     }
     let rebuilding = reply.status == 503 && reply.body["code"] == crate::wire::RECEIVER_REBUILDING;

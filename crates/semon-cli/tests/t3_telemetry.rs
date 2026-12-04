@@ -487,3 +487,136 @@ fn standalone_t3_materialization_publishes_and_replaces_only_its_machine() {
         ])
     );
 }
+
+#[test]
+fn t3_materialization_combines_three_hosts_and_only_replaces_changed_snapshots() {
+    use semon_push::{
+        receiver::T3_TELEMETRY_FILE,
+        wire::{T3_TELEMETRY_VERSION, T3TelemetryPush},
+    };
+
+    let home = fixture::Fixture::new();
+    home.write("empty-proc/sys/kernel/hostname", b"hp-code-2\n");
+    home.write("machine-id", b"11111111111111111111111111111111\n");
+    let machine_id_path = home.root.join("machine-id");
+    let store = home.root.join("state/analytics-store");
+    let local_db = home.root.join("local.sqlite");
+    Connection::open(&local_db)
+        .unwrap()
+        .execute_batch(SCHEMA)
+        .unwrap();
+    let snapshot = semon_sessions::read_t3_telemetry(&local_db, None, false).unwrap();
+    let hp_code_1 = "machine-aaaaaaaaaaaaaaaa";
+    let t3_sg = "machine-bbbbbbbbbbbbbbbb";
+    let local_mirror = "machine-cccccccccccccccc";
+    home.write(
+        "received/enrollment/registry.json",
+        json!({
+            "format": semon_sessions::received_registry::RECEIVER_FORMAT,
+            "machines": [
+                {"id":hp_code_1, "directory":hp_code_1, "owner_name":"hp-code-1"},
+                {"id":t3_sg, "directory":t3_sg, "owner_name":null},
+                {"id":local_mirror, "directory":local_mirror, "owner_name":"Local mirror"}
+            ]
+        })
+        .to_string()
+        .as_bytes(),
+    );
+    let write_snapshot = |id, payload: &T3TelemetryPush| {
+        home.write(
+            &format!("received/machines/{id}/{T3_TELEMETRY_FILE}"),
+            &serde_json::to_vec(payload).unwrap(),
+        );
+    };
+    let mut updated = T3TelemetryPush {
+        version: T3_TELEMETRY_VERSION,
+        observed_at_ms: 1,
+        snapshot,
+    };
+    for (id, hostname, host_id) in [
+        (hp_code_1, "remote-host", "a".repeat(64)),
+        (t3_sg, "t3-sg", "b".repeat(64)),
+        (
+            local_mirror,
+            "hp-code-2",
+            "36e593bd7b71bfcd0d3796c23b8e5cf47b9366f55925f9ed2678324efdeda747".into(),
+        ),
+    ] {
+        home.write(
+            &format!("received/machines/{id}/facts.json"),
+            &serde_json::to_vec(&semon_sessions::Facts {
+                version: semon_sessions::FACTS_VERSION,
+                hostname: hostname.into(),
+                host_id: Some(format!("host-id:{host_id}")),
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+        write_snapshot(id, &updated);
+    }
+    let materialize = || {
+        let output = home
+            .command(env!("CARGO_BIN_EXE_semon"))
+            .env("SEMON_HOST_ID_PATH", &machine_id_path)
+            .env("SEMON_PRICING_REFRESH", "off")
+            .args(["analytics", "materialize", "--all", "--proc-root"])
+            .arg(home.root.join("empty-proc"))
+            .arg("--cache")
+            .arg(home.root.join("state/index.json"))
+            .arg("--t3-db")
+            .arg(&local_db)
+            .arg("--machines")
+            .arg(home.root.join("received"))
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(output.status.success(), "{stderr}");
+        assert!(
+            stderr.contains("its stable identity matches the local machine"),
+            "{stderr}"
+        );
+        semon_asi::read_manifest(&store).unwrap().unwrap()
+    };
+    let first = materialize();
+    assert_eq!(first.schema_version, 9);
+    assert_eq!(
+        query(
+            &home,
+            "SELECT machine_key FROM dim_t3_source ORDER BY machine_key"
+        ),
+        json!([["hp-code-1"], ["hp-code-2"], ["t3-sg"]])
+    );
+    let hours = "SELECT machine_key, count(*), sum(typed_messages)
+        FROM fact_t3_owner_interaction_hour GROUP BY machine_key ORDER BY machine_key";
+    assert_eq!(
+        query(&home, hours),
+        json!([["hp-code-1", 4, 3], ["hp-code-2", 4, 3], ["t3-sg", 4, 3]])
+    );
+    assert_eq!(materialize().generation, first.generation);
+
+    updated.observed_at_ms += 1;
+    updated.snapshot.interactions.clear();
+    updated
+        .snapshot
+        .interactions
+        .push(semon_asi::projection::t3::InteractionHour {
+            hour_start: 1796083200000,
+            first_at: 1796083200000,
+            latest_at: 1796083200000,
+            typed_messages: 1,
+            user_input_issued: 0,
+            user_input_answered: 0,
+            secret_prompts: 0,
+            secret_saved: 0,
+        });
+    write_snapshot(hp_code_1, &updated);
+    let replaced = materialize();
+    assert_eq!(replaced.generation, first.generation + 1);
+    assert_eq!(
+        query(&home, hours),
+        json!([["hp-code-1", 1, 1], ["hp-code-2", 4, 3], ["t3-sg", 4, 3]])
+    );
+    updated.observed_at_ms += 1;
+    write_snapshot(hp_code_1, &updated);
+    assert_eq!(materialize().generation, replaced.generation);
+}

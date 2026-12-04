@@ -255,6 +255,61 @@ fn pair_fixture(dir: &Path) -> String {
     token
 }
 
+#[test]
+fn push_cli_sends_t3_metadata_to_the_authenticated_size_limited_route() {
+    use semon_push::{
+        receiver::{MAX_BODY_BYTES, T3_TELEMETRY_FILE},
+        wire::T3TelemetryPush,
+    };
+    use std::io::{Read, Write};
+
+    let mut fixture = Fixture::new();
+    let token = pair_fixture(&fixture.dir());
+    fixture.write("token", token.as_bytes());
+    private(&fixture.path("token"));
+    let url = fixture.start_receiver();
+    let path = fixture.path("home/t3.sqlite");
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute_batch(include_str!(
+            "../../../tests/fixtures/compatibility/t3-telemetry.sql"
+        ))
+        .unwrap();
+    let pushed = fixture
+        .push_command(&url)
+        .arg("--t3-db")
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert_ok(&pushed, "T3 telemetry push");
+    let body = String::from_utf8(fixture.copy(T3_TELEMETRY_FILE)).unwrap();
+    assert!(!body.contains("PRIVATE_FIXTURE_BODY"));
+    let payload: T3TelemetryPush = serde_json::from_str(&body).unwrap();
+    payload.validate().unwrap();
+    assert!(!payload.snapshot.threads.is_empty());
+    let facts: serde_json::Value = serde_json::from_slice(&fixture.copy("facts.json")).unwrap();
+    assert!(facts.get("snapshot").is_none());
+    assert!(facts.get("t3_telemetry").is_none());
+
+    let route = "/v1/push/t3-telemetry";
+    assert!(http(&url, route, "", Some(&body)).starts_with("HTTP/1.1 401"));
+    let address = url.strip_prefix("http://").unwrap();
+    let mut socket = std::net::TcpStream::connect(address).unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(20)))
+        .unwrap();
+    write!(
+        socket,
+        "POST {route} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\nAuthorization: Bearer {token}\r\nContent-Length: {}\r\n\r\n",
+        MAX_BODY_BYTES + 1
+    ).unwrap();
+    socket.shutdown(std::net::Shutdown::Write).unwrap();
+    let mut reply = String::new();
+    socket.read_to_string(&mut reply).unwrap();
+    assert!(reply.starts_with("HTTP/1.1 413"), "{reply}");
+    assert_eq!(fixture.copy(T3_TELEMETRY_FILE), body.as_bytes());
+}
+
 #[cfg(feature = "asi-query")]
 #[test]
 fn push_carries_only_typed_card_text_in_facts_and_query_merges_hosts() {
@@ -651,9 +706,18 @@ fn push_watch_ships_through_rebuilds_on_both_hosts_and_viewer_serves_history() {
         replace: true,
     };
     let facts = semon_sessions::Facts::default();
+    let telemetry = semon_push::wire::T3TelemetryPush {
+        version: semon_push::wire::T3_TELEMETRY_VERSION,
+        observed_at_ms: 1,
+        snapshot: Default::default(),
+    };
     for (route, payload) in [
         ("/v1/push/append", serde_json::to_string(&replace).unwrap()),
         ("/v1/push/facts", serde_json::to_string(&facts).unwrap()),
+        (
+            "/v1/push/t3-telemetry",
+            serde_json::to_string(&telemetry).unwrap(),
+        ),
     ] {
         let reply = http(&url, route, &push_headers, Some(&payload));
         let (head, body) = reply.split_once("\r\n\r\n").unwrap();
