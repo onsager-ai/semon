@@ -700,43 +700,16 @@ pub(crate) fn source_relative(
         _ => return None,
     };
     let relative = source.path.strip_prefix(home).ok()?.to_str()?;
-    (source
-        .path
-        .extension()
-        .is_some_and(|extension| extension == "jsonl")
-        && crate::is_input_path(harness, relative))
-    .then(|| relative.to_owned())
+    crate::inputs::accepts_log(options, harness, relative).then(|| relative.to_owned())
 }
 
 pub(crate) fn source_state(source: &CatalogSource) -> &'static str {
-    // Catalog state compares the native file's identity and observation stamp.
-    // It needs the secure input handle, without opening archive manifests or
-    // preparing a logical transcript reader for this metadata-only fence.
-    let Ok(file) = crate::open_input(&source.path) else {
+    // Compare carrier identity and the observed logical length without
+    // opening a seal manifest or reading any archived content.
+    let Ok(observed) = crate::sealed::LogFile::stat_at(&source.path) else {
         return "unavailable";
     };
-    let Ok(metadata) = file.metadata() else {
-        return "unavailable";
-    };
-    #[cfg(unix)]
-    let identity = {
-        use std::os::unix::fs::MetadataExt;
-        (metadata.dev(), metadata.ino())
-    };
-    #[cfg(not(unix))]
-    let identity = (0, 0);
-    let modified = metadata
-        .modified()
-        .ok()
-        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-        .map(|time| time.as_nanos());
-    if identity == (source.dev, source.ino)
-        && source
-            .changed_ns
-            .is_some_and(|token| Some(token) == crate::events::change_time_ns(&metadata))
-        && metadata.len() == source.size
-        && modified == Some(source.modified_ns)
-    {
+    if observed.changed_ns.is_some() && observed == crate::source_carrier::ledger(source).stat {
         if source.size > source.offset {
             "incomplete"
         } else {
@@ -1893,6 +1866,129 @@ mod tests {
     impl Drop for Fixture {
         fn drop(&mut self) {
             fs::remove_dir_all(&self.root).unwrap();
+        }
+    }
+
+    #[test]
+    fn local_codex_rollouts_use_the_same_catalog_and_transcript_when_compressed() {
+        const ID: &str = "12345678-1234-4123-8123-123456789012";
+        let mut baseline = None;
+        for carrier in ["plain", "compressed", "both"] {
+            let mut fixture = Fixture::new();
+            fixture.options.facts = None;
+            let relative = format!("archived_sessions/rollout-2026-10-01T00-00-00-{ID}.jsonl");
+            let path = fixture.options.codex_home.join(&relative);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let bytes = [
+                json!({"type":"session_meta","timestamp":"2026-10-01T00:00:00Z","payload":{"id":ID,"cwd":"/synthetic/project"}}),
+                json!({"type":"turn_context","timestamp":"2026-10-01T00:00:00Z","payload":{"model":"gpt-6-sol"}}),
+                json!({"type":"response_item","timestamp":"2026-10-01T00:00:00Z","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"compressed fixture prompt"}]}}),
+                json!({"type":"synthetic_padding","payload":"x".repeat(384 * 1024)}),
+                json!({"type":"response_item","timestamp":"2026-10-01T00:00:01Z","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"compressed fixture answer"}]}}),
+                json!({"type":"token_usage_record","timestamp":"2026-10-01T00:00:01Z","payload":{"thread_id":ID,"session_id":ID,"turn_id":"turn-one","response_id":"response-one","usage":{"input_tokens":10,"output_tokens":5,"total_tokens":15,"cached_input_tokens":0,"cache_write_input_tokens":0,"reasoning_output_tokens":0}}}),
+            ].iter().map(Value::to_string).collect::<Vec<_>>().join("\n") + "\n";
+            if carrier != "compressed" {
+                fs::write(&path, &bytes).unwrap();
+            }
+            if carrier != "plain" {
+                // Exercise concatenated frames, including a boundary within a record.
+                let (first, last) = bytes.as_bytes().split_at(bytes.len() / 2);
+                let mut encoded = zstd::stream::encode_all(first, 1).unwrap();
+                encoded.extend(zstd::stream::encode_all(last, 1).unwrap());
+                let compressed = path.with_extension("jsonl.zst");
+                fs::write(&compressed, &encoded).unwrap();
+                assert_eq!(
+                    crate::codex_id_from_filename(&compressed).as_deref(),
+                    Some(ID)
+                );
+                encoded.pop();
+                let corrupt = path.with_file_name("rollout-corrupt.jsonl.zst");
+                fs::write(&corrupt, encoded).unwrap();
+                assert!(matches!(
+                    crate::sealed::LogFile::open(&corrupt),
+                    Err(error) if error.kind() == io::ErrorKind::InvalidData
+                ));
+            }
+            let evidence = crate::native_evidence::NativeEvidence::for_source_key(
+                "local",
+                fixture.options.clone(),
+            );
+            let complete = (0..64).any(|_| {
+                evidence
+                    .refresh_catalog(
+                        &mut crate::viewer::lock(&evidence.storage.work),
+                        crate::model::now_ms(),
+                    )
+                    .unwrap()
+            });
+            evidence.retire();
+            assert!(complete, "{carrier} Catalog did not finish");
+            let (status, page) = fixture.body("harness=codex&limit=16");
+            assert_eq!(status, 200, "{carrier}: {page}");
+            assert_eq!(
+                page["items"].as_array().unwrap().len(),
+                1,
+                "{carrier}: {page}"
+            );
+
+            let identity = session_catalog_identity(&fixture.options, "local", ID)
+                .unwrap()
+                .unwrap();
+            assert_eq!(identity.catalog_key, ID);
+            assert_eq!(identity.native_id.as_deref(), Some(ID));
+            assert_eq!(identity.source_refs.len(), 1);
+            let source = &identity.source_refs[0].source;
+            assert_eq!(source.native_id, ID);
+            assert_eq!(source.offset, bytes.len() as u64);
+            assert_eq!(
+                source.path,
+                if carrier == "compressed" {
+                    format!("{relative}.zst")
+                } else {
+                    relative
+                }
+            );
+            let transcript = crate::session_transcript_range_with_mode(
+                &fixture.options,
+                "local",
+                &format!("sid={ID}&limit=32"),
+                None,
+                crate::SessionSourceReadMode::LocalOrPinnedProvider,
+            );
+            assert_eq!(
+                transcript.status,
+                200,
+                "{carrier}: {}",
+                String::from_utf8_lossy(&transcript.body)
+            );
+            let transcript: Value = serde_json::from_slice(&transcript.body).unwrap();
+            let texts = transcript["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|entry| entry["text"].as_str())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                texts,
+                ["compressed fixture prompt", "compressed fixture answer"]
+            );
+            let actual = (source.prefix_sha256, source.tail_sha256, texts.len());
+            if let Some(expected) = baseline {
+                assert_eq!(actual, expected, "{carrier}");
+            } else {
+                baseline = Some(actual);
+            }
+            if carrier == "compressed" {
+                let archive = crate::archive::Archive::new(crate::archive::standalone_dir(
+                    &fixture.options.cache,
+                ));
+                let inventory = archive.recovery_inventory().unwrap();
+                assert_eq!(inventory.len(), 1);
+                let native = inventory[0].native.as_ref().unwrap();
+                assert_eq!(native.path, source.path);
+                assert_eq!(native.ledger.offset, source.offset);
+                assert_eq!(native.ledger.prefix, source.prefix_sha256);
+            }
         }
     }
 

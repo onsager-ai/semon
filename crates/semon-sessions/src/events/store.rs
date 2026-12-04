@@ -979,7 +979,7 @@ pub(crate) fn audit_catalog_sources(
             }
             continue;
         }
-        if !input.path.ends_with(".jsonl") {
+        if !crate::inputs::accepts_log(options, input.root.as_str(), &input.path) {
             continue;
         }
         let path = input.full_path(options);
@@ -987,7 +987,7 @@ pub(crate) fn audit_catalog_sources(
         let recorded = ledger_row(&tx, &key).map_err(io::Error::other)?;
         if match recorded.as_ref() {
             Some((_, ledger)) => super::Stat::of(&path).ok().as_ref() != Some(&ledger.stat),
-            None => true,
+            None => !super::Stat::catalog_carrier_unavailable(&path),
         } {
             changed.insert(key.clone());
         }
@@ -1033,6 +1033,7 @@ pub(crate) fn audit_catalog_sources(
             let recorded = ledger_row(&tx, &path).map_err(io::Error::other)?;
             if (row.harness == "codex"
                 && !machine.codex_rollout_is_current(options, Path::new(&path)))
+                || !crate::inputs::preferred_carrier(Path::new(&path))
                 || saved_runtime != expected.as_deref()
                 || match recorded.as_ref() {
                     Some((_, ledger)) => {
@@ -5360,7 +5361,7 @@ impl ArchivedIndex {
                 hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
             })
             && self.parser_version == CACHE_VERSION
-            && crate::is_input_path(&self.source.root, &self.source.path)
+            && crate::inputs::native_log_path(&self.source.root, &self.source.path)
             && !self.source.native_id.is_empty()
             && self.source.native_id.len() <= 256
             && self.stat == ledger.stat
@@ -8150,7 +8151,7 @@ mod tests {
         let inputs = crate::inputs::inputs(options)
             .unwrap()
             .into_iter()
-            .filter(|input| input.path.ends_with(".jsonl"))
+            .filter(|input| crate::inputs::current_log(options, input))
             .collect::<Vec<_>>();
         let mut cache = crate::events::EventCache::open_scoped(&options.cache).unwrap();
         let mut rows = Vec::new();

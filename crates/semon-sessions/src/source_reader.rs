@@ -11,6 +11,8 @@ pub const SESSION_SOURCE_CHUNK_MAX: usize = 128 * 1024;
 /// and native identity, and bind the consumed prefix to an independently
 /// verified source generation before reading. Partial prefixes without that
 /// proof are unavailable, rather than permission to read a different object.
+/// Offsets and prefix proofs address logical JSONL bytes, including when the
+/// local carrier is compressed.
 ///
 /// Implementations enforce bounded I/O deadlines and cancellation according to
 /// their host policy. `expected_generation`, when present, must match before

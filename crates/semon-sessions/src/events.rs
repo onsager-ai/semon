@@ -726,7 +726,8 @@ impl FileIndex {
     }
 }
 
-/// A file as last stat'ed: its identity, size and modified time.
+/// A carrier's identity and timestamps, plus its length in the byte view
+/// consumed by the caller. For a compressed rollout this is the decoded size.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Stat {
     pub(crate) dev: u64,
@@ -738,7 +739,21 @@ pub(crate) struct Stat {
 
 impl Stat {
     pub(crate) fn of(path: &Path) -> io::Result<Self> {
-        Self::from_metadata(&fs::metadata(path)?)
+        if crate::inputs::compressed_log(path) {
+            LogFile::stat_at(path)
+        } else {
+            Self::from_metadata(&fs::metadata(path)?)
+        }
+    }
+
+    /// Catalog inventory ignores an invalid compressed stream or one with
+    /// a plain sibling. Other I/O errors still leave selection unresolved.
+    pub(crate) fn catalog_carrier_unavailable(path: &Path) -> bool {
+        if !crate::inputs::compressed_log(path) {
+            return false;
+        }
+        !crate::inputs::preferred_carrier(path)
+            || Self::of(path).is_err_and(|error| error.kind() == io::ErrorKind::InvalidData)
     }
 
     /// Physical identity and length alone are not a byte proof.
@@ -1713,7 +1728,7 @@ impl EventCache {
     ) -> io::Result<()> {
         let paths = inputs
             .iter()
-            .filter(|input| input.path.ends_with(".jsonl"))
+            .filter(|input| crate::inputs::accepts_log(options, input.root.as_str(), &input.path))
             .map(|input| input.full_path(options).to_string_lossy().into_owned())
             .collect::<Vec<_>>();
         self.store
@@ -1747,7 +1762,7 @@ impl EventCache {
                 .is_err_and(|error| error.kind() == io::ErrorKind::NotFound);
             let deselected = input.root == crate::InputRoot::Codex
                 && !machine.codex_rollout_is_current(options, &path);
-            if !absent && !deselected {
+            if !absent && !deselected && !Stat::catalog_carrier_unavailable(&path) {
                 return Err(io::Error::new(
                     io::ErrorKind::WouldBlock,
                     "selected source cannot be qualified",
@@ -2212,7 +2227,8 @@ impl EventCache {
             .into_iter()
             .find_map(|root| {
                 let relative = path.strip_prefix(root.home(options)).ok()?.to_str()?;
-                crate::is_input_path(root.as_str(), relative).then(|| (root, relative.to_owned()))
+                crate::inputs::accepts_log(options, root.as_str(), relative)
+                    .then(|| (root, relative.to_owned()))
             });
             let Some((root, relative)) = binding else {
                 continue;
@@ -3219,7 +3235,7 @@ pub(crate) fn replay_archive_history(
 ) -> io::Result<()> {
     if let Some(stat) = live.filter(|stat| stat.size >= chain.length) {
         let mut log = LogFile::open(path)?;
-        if !stat.is_prefix_of(&Stat::from_metadata(&log.metadata()?)?) {
+        if !stat.is_prefix_of(&log.stat()?) {
             return Err(io::Error::other("original changed during archive replay"));
         }
         let (prefix, _) = consumed_hashes(&mut log, chain.length)?;
@@ -3379,7 +3395,7 @@ fn scan_file_inner(
         // the next check see a change.
         let started = cache.scan_measurements.start();
         let mut file = LogFile::open(path)?;
-        let stat = Stat::from_metadata(&file.metadata()?)?;
+        let stat = file.stat()?;
         let stat = match rebuild_boundary {
             Some(boundary) if boundary.is_prefix_of(&stat) => {
                 file.limit_to(boundary.size);
@@ -3719,7 +3735,9 @@ fn scan_file_inner(
         };
         // A byte slice must retain one exact physical generation across its
         // checkpoint. Untrusted changes never qualify the continuation proof.
-        if bounded && Stat::of(path).ok().as_ref() != Some(&stat) {
+        if (bounded || crate::inputs::compressed_log(path))
+            && Stat::of(path).ok().as_ref() != Some(&stat)
+        {
             if last {
                 return Err(io::Error::new(
                     io::ErrorKind::WouldBlock,

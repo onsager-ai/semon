@@ -1196,7 +1196,6 @@ impl SessionSourceReader for Local<'_> {
         offset: u64,
         max: usize,
     ) -> io::Result<crate::SessionSourceRange> {
-        use crate::events::Stat;
         use crate::source_carrier::{FailureStage, RevisionReason, ledger, mismatch, recheck};
         let path = self
             .references
@@ -1225,7 +1224,7 @@ impl SessionSourceReader for Local<'_> {
         {
             return Err(invalid());
         }
-        let before = Stat::from_metadata(&file.metadata()?)?;
+        let before = file.stat()?;
         let reason = mismatch(&ledger.stat, &before);
         let rejected = |reason, stage, cause| {
             if matches!(
@@ -1397,10 +1396,7 @@ impl SessionSourceReader for Local<'_> {
         #[cfg(feature = "test-hooks")]
         crate::test_hooks::run(self.options, "local_source_after_read");
         recheck(path, &file, &before).map_err(|cause| {
-            let after = file
-                .metadata()
-                .ok()
-                .and_then(|metadata| Stat::from_metadata(&metadata).ok());
+            let after = file.stat().ok();
             crate::events::store::chunk_proofs::log_header_rejection(
                 &path.to_string_lossy(),
                 FailureStage::Recheck,
@@ -1466,7 +1462,7 @@ pub(crate) fn with_source_reader<T>(
             .map_err(|_| invalid())?
             .to_str()
             .ok_or_else(invalid)?;
-        if !crate::is_input_path(harness, relative) {
+        if !crate::inputs::accepts_log(options, harness, relative) {
             return Err(invalid());
         }
         references.insert(

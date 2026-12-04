@@ -100,7 +100,7 @@ fn prepare(
             .usage_total = Some(Tokens::default());
     }
     let file = crate::sealed::LogFile::open(Path::new(path))?;
-    if Stat::from_metadata(&file.metadata()?)? != ledger.stat {
+    if file.stat()? != ledger.stat {
         return Err(io::ErrorKind::WouldBlock.into());
     }
     let db = Connection::open_with_flags(&store.path, OpenFlags::SQLITE_OPEN_READ_ONLY)

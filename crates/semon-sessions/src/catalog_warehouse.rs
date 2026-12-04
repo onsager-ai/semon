@@ -70,8 +70,7 @@ impl crate::SessionSourceReader for ArchiveReader<'_> {
             )
         };
         let root = crate::InputRoot::parse(&source.root).ok_or_else(unavailable)?;
-        if !crate::is_input_path(&source.root, &source.path)
-            || !source.path.ends_with(".jsonl")
+        if !crate::inputs::accepts_log(self.options, &source.root, &source.path)
             || offset > source.offset
             || max_bytes > crate::SESSION_SOURCE_CHUNK_MAX
         {
@@ -149,7 +148,10 @@ const RECEIPTS: &str =
     LEFT JOIN session_source_mutations a ON a.source_path=c.path
     ORDER BY paths.key";
 
-fn carrier_unavailable(error: &std::io::Error) -> bool {
+fn carrier_unavailable(path: &std::path::Path, error: &std::io::Error) -> bool {
+    if crate::inputs::compressed_log(path) && error.kind() == std::io::ErrorKind::InvalidData {
+        return true;
+    }
     #[cfg(unix)]
     if matches!(error.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) {
         return true;
@@ -232,7 +234,7 @@ impl<'a> Source<'a> {
         let mut inputs: BTreeSet<_> = crate::inputs(options)
             .map_err(index)?
             .into_iter()
-            .filter(|input| input.path.ends_with(".jsonl"))
+            .filter(|input| crate::inputs::current_log(options, input))
             .collect();
         if let Some(facts) = facts.filter(|facts| facts.version == crate::facts::FACTS_VERSION) {
             if let Some(mut paths) = facts.codex_rollouts {
@@ -254,11 +256,10 @@ impl<'a> Source<'a> {
         for input in inputs {
             let full = input.full_path(options);
             let Some(path) = full.to_str() else { continue };
-            let observed =
-                crate::open_input(&full).and_then(|file| Stat::from_metadata(&file.metadata()?));
+            let observed = crate::sealed::LogFile::stat_at(&full);
             let availability = match observed {
                 Ok(stat) => Availability::Expected(Some(stat)),
-                Err(error) if carrier_unavailable(&error) => Availability::Unavailable,
+                Err(error) if carrier_unavailable(&full, &error) => Availability::Unavailable,
                 Err(error) => return Err(index(error)),
             };
             source.inventory.insert(path.to_owned(), availability);
@@ -281,9 +282,8 @@ impl<'a> Source<'a> {
         if self.provider_only() {
             return Ok(Availability::Expected(None));
         }
-        match crate::open_input(std::path::Path::new(carrier))
-            .and_then(|file| Stat::from_metadata(&file.metadata()?))
-        {
+        let carrier = std::path::Path::new(carrier);
+        match crate::sealed::LogFile::stat_at(carrier) {
             Ok(stat) => Ok(Availability::Expected(Some(stat))),
             Err(error)
                 if error.kind() == std::io::ErrorKind::NotFound
@@ -291,7 +291,7 @@ impl<'a> Source<'a> {
             {
                 Ok(Availability::Expected(None))
             }
-            Err(error) if carrier_unavailable(&error) => Ok(Availability::Unavailable),
+            Err(error) if carrier_unavailable(carrier, &error) => Ok(Availability::Unavailable),
             Err(error) => Err(index(error)),
         }
     }
@@ -788,9 +788,7 @@ impl<'a> Snapshot<'a> {
                 let observed = if selected::stable_or_grown(&observed, &committed.stat)
                     && observed != committed.stat
                 {
-                    crate::open_input(std::path::Path::new(&path))
-                        .and_then(|file| Stat::from_metadata(&file.metadata()?))
-                        .unwrap_or(observed)
+                    crate::sealed::LogFile::stat_at(std::path::Path::new(&path)).unwrap_or(observed)
                 } else {
                     observed
                 };
@@ -2655,7 +2653,7 @@ pub(super) fn host_source_proof(
     use crate::CatalogIdentityError as Error;
     let namespace = Namespace::new(source_key).map_err(|_| Error::InvalidArguments)?;
     let root = crate::InputRoot::parse(harness).ok_or(Error::InvalidArguments)?;
-    if relative.len() > 4096 || !crate::is_input_path(harness, relative) {
+    if relative.len() > 4096 || !crate::inputs::accepts_log(options, harness, relative) {
         return Err(Error::InvalidArguments);
     }
     let carrier = root.home(options).join(relative);

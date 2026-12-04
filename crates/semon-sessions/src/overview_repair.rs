@@ -811,7 +811,7 @@ fn source_refs(options: &Options, rows: &[CatalogRow]) -> io::Result<Vec<crate::
                 .strip_prefix(home)
                 .ok()
                 .and_then(|path| path.to_str())
-                .filter(|path| crate::is_input_path(&row.harness, path))
+                .filter(|path| crate::inputs::accepts_log(options, &row.harness, path))
                 .ok_or_else(|| failure("Native producer source is outside this machine"))?;
             let reference = crate::SessionSourceRef {
                 root: row.harness.clone(),

@@ -8,12 +8,15 @@
 //!   metadata;
 //! - `claude/sessions/<pid>.json`: a running Claude process's record;
 //! - `codex/sessions/**/*.jsonl` and `codex/archived_sessions/**/*.jsonl`: Codex rollouts.
-//! - Native `.jsonl.zst` equivalents: the pusher verifies and publishes their
-//!   logical bytes at the corresponding `.jsonl` path before native indexing.
+//! - Local Codex rollouts also support `.jsonl.zst`. The pusher verifies native
+//!   compressed equivalents and publishes their logical bytes at the `.jsonl` path.
 
 #[cfg(test)]
 thread_local! { pub(crate) static DISCOVERY_ENTRIES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) }; }
-use std::{fs, io, path::PathBuf};
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+};
 
 use crate::Options;
 
@@ -73,9 +76,9 @@ impl Input {
 const MAX_PATH: usize = 1024;
 const MAX_DEPTH: usize = 12;
 
-/// Whether `rel` is a path under `root` ("claude" or "codex") that the
-/// builder reads. Pure: it touches no file. Rejects an absolute path, an
-/// empty, `.` or `..` component, a backslash or control character, and
+/// Whether `rel` is a plain native input or sidecar under `root`. This also
+/// defines the receiver's mirror allowlist. Pure: it touches no file. Rejects
+/// absolute paths, empty, `.` or `..` components, backslashes, control characters, and
 /// anything outside the input patterns.
 pub fn is_input_path(root: &str, rel: &str) -> bool {
     let Some(root) = InputRoot::parse(root) else {
@@ -137,14 +140,53 @@ fn archive_input_path(root: &str, rel: &str) -> bool {
             .is_some_and(|plain| plain.ends_with(".jsonl") && is_input_path(root, plain))
 }
 
+pub(crate) fn compressed_log(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.ends_with(".jsonl.zst"))
+}
+
+pub(crate) fn native_log_path(root: &str, rel: &str) -> bool {
+    (rel.ends_with(".jsonl") && is_input_path(root, rel))
+        || (root == "codex" && archive_input_path(root, rel))
+}
+
+pub(crate) fn accepts_log(options: &Options, root: &str, rel: &str) -> bool {
+    native_log_path(root, rel) && (options.facts.is_none() || rel.ends_with(".jsonl"))
+}
+
+pub(crate) fn preferred_carrier(path: &Path) -> bool {
+    !compressed_log(path)
+        || !fs::symlink_metadata(path.with_extension("")).is_ok_and(|meta| meta.is_file())
+}
+
+pub(crate) fn current_log(options: &Options, input: &Input) -> bool {
+    accepts_log(options, input.root.as_str(), &input.path)
+        && preferred_carrier(&input.full_path(options))
+}
+
 /// Pinned Codex stores active and archived rollouts beneath these roots.
-/// Native compressed archives are transport inputs; the pusher publishes their
-/// verified logical JSONL bytes under the corresponding uncompressed path.
 pub(crate) fn codex_rollout_dirs(options: &Options) -> [PathBuf; 2] {
     [
         options.codex_home.join("sessions"),
         options.codex_home.join("archived_sessions"),
     ]
+}
+
+pub(crate) fn codex_rollout_files(options: &Options) -> io::Result<Vec<PathBuf>> {
+    let mut found = Vec::new();
+    for (dir, top) in codex_rollout_dirs(options)
+        .iter()
+        .zip(["sessions", "archived_sessions"])
+    {
+        walk(InputRoot::Codex, dir, top.to_owned(), &mut found, false)?;
+    }
+    found.sort();
+    Ok(found
+        .into_iter()
+        .filter(|input| current_log(options, input))
+        .map(|input| input.full_path(options))
+        .collect())
 }
 
 /// A traversal cursor owned by the native producer. Each step bounds both
@@ -280,14 +322,14 @@ impl Discovery {
             let kind = entry.file_type()?;
             if kind.is_dir() && relative.split('/').count() < MAX_DEPTH {
                 self.open(options, root, relative)?;
-            } else if kind.is_file()
-                && relative.ends_with(".jsonl")
-                && is_input_path(root.as_str(), &relative)
-            {
-                page.inputs.push(Input {
+            } else if kind.is_file() {
+                let input = Input {
                     root,
                     path: relative,
-                });
+                };
+                if current_log(options, &input) {
+                    page.inputs.push(input);
+                }
             }
         }
         page.inputs.sort();
@@ -398,6 +440,7 @@ mod discovery_tests {
                 claude_home: root.join("claude"),
                 codex_home: root.join("codex"),
                 copilot_home: root.join("copilot"),
+                cache: root.join("cache"),
                 ..Options::default()
             };
             Self { root, options }
@@ -415,7 +458,7 @@ mod discovery_tests {
     }
     #[test]
     fn transport_discovers_compressed_native_logs_without_broadening_mirror_targets() {
-        let fixture = Fixture::new();
+        let mut fixture = Fixture::new();
         for path in [
             "claude/projects/project/history.jsonl.zst",
             "codex/sessions/2026/rollout.jsonl.zst",
@@ -440,6 +483,40 @@ mod discovery_tests {
             assert!(!is_input_path(input.root.as_str(), &input.path));
         }
         assert!(!archive_input_path("codex", "sessions/../auth.jsonl.zst"));
+
+        let page = Discovery::default().next(&fixture.options, 32, 64).unwrap();
+        assert!(page.complete);
+        assert_eq!(
+            page.inputs
+                .into_iter()
+                .map(|input| input.path)
+                .collect::<Vec<_>>(),
+            [
+                "archived_sessions/old.jsonl.zst",
+                "sessions/2026/rollout.jsonl.zst"
+            ]
+        );
+        fixture.write("codex/sessions/2026/rollout.jsonl");
+        let page = Discovery::default().next(&fixture.options, 32, 64).unwrap();
+        assert_eq!(
+            page.inputs
+                .into_iter()
+                .map(|input| input.path)
+                .collect::<Vec<_>>(),
+            [
+                "archived_sessions/old.jsonl.zst",
+                "sessions/2026/rollout.jsonl"
+            ]
+        );
+        fixture.options.facts = Some(fixture.root.join("receiver-facts.json"));
+        let page = Discovery::default().next(&fixture.options, 32, 64).unwrap();
+        assert_eq!(
+            page.inputs
+                .into_iter()
+                .map(|input| input.path)
+                .collect::<Vec<_>>(),
+            ["sessions/2026/rollout.jsonl"]
+        );
     }
 
     #[test]

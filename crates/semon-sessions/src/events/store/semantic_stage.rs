@@ -2309,7 +2309,10 @@ impl SqliteStore {
             });
             let physical = match (Stat::of(Path::new(&path)), captured.as_ref()) {
                 (Ok(stat), Some(expected)) => stat == expected.stat,
-                (Ok(stat), None) => withdrawn && negative.as_ref().is_some_and(|w| w.stat == stat),
+                (Ok(stat), None) => {
+                    !crate::inputs::preferred_carrier(Path::new(&path))
+                        || (withdrawn && negative.as_ref().is_some_and(|w| w.stat == stat))
+                }
                 (Err(error), Some(expected)) if error.kind() == io::ErrorKind::NotFound => {
                     archived_index(&tx, &path)
                         .map_err(failure)?
@@ -2318,7 +2321,11 @@ impl SqliteStore {
                             .map_err(failure)?
                             .is_some()
                 }
-                (Err(error), None) if error.kind() == io::ErrorKind::NotFound => true,
+                (Err(error), None) => {
+                    error.kind() == io::ErrorKind::NotFound
+                        || (error.kind() == io::ErrorKind::InvalidData
+                            && crate::inputs::compressed_log(Path::new(&path)))
+                }
                 _ => false,
             };
             let typed:Option<Option<String>>=tx.query_row("SELECT CASE WHEN octet_length(metadata)<=1048576 THEN metadata END FROM catalog_semantic_inputs WHERE source_path=?1",[&path],|r|r.get(0)).optional().map_err(failure)?;
@@ -2572,12 +2579,19 @@ fn acknowledge_source(c: &Transaction<'_>, path: &str) -> rusqlite::Result<()> {
         .is_some_and(|w| w.path == path && w.runtime == runtime && w.current().unwrap_or(false));
     let physical = match (Stat::of(Path::new(path)), captured.as_ref()) {
         (Ok(stat), Some(ledger)) => stat == ledger.stat,
-        (Ok(stat), None) => withdrawn && negative.as_ref().is_some_and(|w| w.stat == stat),
+        (Ok(stat), None) => {
+            !crate::inputs::preferred_carrier(Path::new(path))
+                || (withdrawn && negative.as_ref().is_some_and(|w| w.stat == stat))
+        }
         (Err(e), Some(ledger)) if e.kind() == io::ErrorKind::NotFound => {
             archived_index(c, path)?.is_some_and(|proof| proof.matches(ledger))
                 || standalone_archive_source(c, path, ledger)?.is_some()
         }
-        (Err(e), None) if e.kind() == io::ErrorKind::NotFound => true,
+        (Err(error), None) => {
+            error.kind() == io::ErrorKind::NotFound
+                || (error.kind() == io::ErrorKind::InvalidData
+                    && crate::inputs::compressed_log(Path::new(path)))
+        }
         _ => false,
     };
     let typed:Option<Option<String>>=c.query_row("SELECT CASE WHEN octet_length(metadata)<=1048576 THEN metadata END FROM catalog_semantic_inputs WHERE source_path=?1",[path],|r|r.get(0)).optional()?;

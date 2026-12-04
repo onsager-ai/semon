@@ -1149,6 +1149,18 @@ fn indexed_stamp(cache: &EventCache, path: &Path, before: Stamp) -> Stamp {
 }
 
 fn stamp_of(path: &Path) -> Stamp {
+    if crate::inputs::compressed_log(path) {
+        return events::Stat::of(path).map_or_else(
+            |_| Stamp::default(),
+            |stat| Stamp {
+                dev: stat.dev,
+                ino: stat.ino,
+                size: stat.size,
+                modified_ns: stat.modified_ns,
+                changed_ns: stat.changed_ns,
+            },
+        );
+    }
     let Ok(meta) = fs::metadata(path) else {
         return Stamp::default();
     };
@@ -1299,10 +1311,9 @@ fn scan(
     selected: Option<&[crate::inputs::Input]>,
 ) -> io::Result<(Vec<SourceFile>, BTreeSet<String>, std::time::Duration)> {
     if selected.is_some_and(|inputs| {
-        inputs.iter().any(|input| {
-            !crate::is_input_path(input.root.as_str(), &input.path)
-                || !input.path.ends_with(".jsonl")
-        })
+        inputs
+            .iter()
+            .any(|input| !crate::inputs::accepts_log(options, input.root.as_str(), &input.path))
     }) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -1430,11 +1441,11 @@ fn scan(
                 .map(|input| input.full_path(options)),
         );
     } else {
-        for root in crate::inputs::codex_rollout_dirs(options) {
-            file_list(&root, &mut paths, "jsonl")?;
-        }
+        paths = crate::inputs::codex_rollout_files(options)?;
     }
-    paths.retain(|path| machine.codex_rollout_is_current(options, path));
+    paths.retain(|path| {
+        crate::inputs::preferred_carrier(path) && machine.codex_rollout_is_current(options, path)
+    });
     for path in paths {
         if archived.iter().any(|native| native.full_path() == path) && !path.try_exists()? {
             continue;

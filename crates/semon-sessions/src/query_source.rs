@@ -74,8 +74,7 @@ fn source_changed() -> io::Error {
 // A concurrent append can be retried; a changed consumed prefix still refuses.
 fn changed_source(proof: &Proof, file: &mut LogFile) -> io::Error {
     if file
-        .metadata()
-        .and_then(|metadata| Stat::from_metadata(&metadata))
+        .stat()
         .is_ok_and(|after| proof.ledger.resumes(&after, file))
     {
         source_changed()
@@ -480,9 +479,8 @@ impl Records<'_> {
     fn recheck(&self, path: &Path, file: &LogFile, before: &Stat) -> io::Result<()> {
         crate::source_carrier::recheck(path, file, before).map_err(|_| {
             let reason = file
-                .metadata()
+                .stat()
                 .ok()
-                .and_then(|metadata| Stat::from_metadata(&metadata).ok())
                 .and_then(|after| crate::source_carrier::mismatch(before, &after))
                 .unwrap_or(crate::source_carrier::RevisionReason::Identity);
             self.reject_revision(reason)
@@ -621,7 +619,7 @@ impl Records<'_> {
             }
             self.verify(path, proof)?;
             let mut file = LogFile::open(path)?;
-            let before = Stat::from_metadata(&file.metadata()?)?;
+            let before = file.stat()?;
             let qualified = matches!(
                 self.mode,
                 crate::SessionSourceReadMode::LocalOrPinnedProvider
@@ -639,7 +637,7 @@ impl Records<'_> {
             if qualified {
                 self.recheck(path, &file, &before)?;
             }
-            if Stat::from_metadata(&file.metadata()?)? != before {
+            if file.stat()? != before {
                 return Err(changed_source(proof, &mut file));
             }
             self.checked_evidence
@@ -767,7 +765,7 @@ impl Records<'_> {
             }
             result => result?,
         };
-        let before = Stat::from_metadata(&file.metadata()?)?;
+        let before = file.stat()?;
         let mut checked = self.checked.lock().map_err(|_| unavailable())?;
         if let Some(prior) = checked.get(path)
             && matches!(
@@ -808,7 +806,7 @@ impl Records<'_> {
             let valid = unchanged || proof.ledger.resumes(&before, &mut file);
             #[cfg(any(test, feature = "test-hooks"))]
             crate::test_hooks::run_cache(&self.sources.cache, "query_source_after_verify");
-            if Stat::from_metadata(&file.metadata()?)? != before {
+            if file.stat()? != before {
                 return Err(changed_source(proof, &mut file));
             }
             if !valid {
@@ -906,7 +904,7 @@ impl Records<'_> {
                 continue;
             }
             let mut file = LogFile::open(path)?;
-            let before = Stat::from_metadata(&file.metadata()?)?;
+            let before = file.stat()?;
             let qualified = matches!(
                 self.mode,
                 crate::SessionSourceReadMode::LocalOrPinnedProvider
@@ -928,7 +926,7 @@ impl Records<'_> {
             if qualified {
                 self.recheck(path, &file, &before)?;
             }
-            if Stat::from_metadata(&file.metadata()?)? != before {
+            if file.stat()? != before {
                 return Err(changed_source(proof, &mut file));
             }
         }
@@ -940,7 +938,7 @@ impl Records<'_> {
         {
             let proof = self.sources.proofs.get(path).ok_or_else(unavailable)?;
             let mut file = LogFile::open(path)?;
-            let before = Stat::from_metadata(&file.metadata()?)?;
+            let before = file.stat()?;
             let qualified = matches!(
                 self.mode,
                 crate::SessionSourceReadMode::LocalOrPinnedProvider
@@ -958,7 +956,7 @@ impl Records<'_> {
             if qualified {
                 self.recheck(path, &file, &before)?;
             }
-            if Stat::from_metadata(&file.metadata()?)? != before {
+            if file.stat()? != before {
                 return Err(changed_source(proof, &mut file));
             }
         }
@@ -1051,7 +1049,7 @@ impl Records<'_> {
             }
             result => result?,
         };
-        let before = Stat::from_metadata(&file.metadata()?)?;
+        let before = file.stat()?;
         if reused {
             let named = match std::fs::symlink_metadata(path) {
                 Err(error)
@@ -1064,7 +1062,7 @@ impl Records<'_> {
                 }
                 result => result?,
             };
-            if !named.is_file() || Stat::from_metadata(&named)? != before {
+            if !named.is_file() || file.logical_stat(&named)? != before {
                 return Err(unavailable());
             }
         }
@@ -1137,7 +1135,7 @@ impl Records<'_> {
         if qualified {
             self.recheck(path, &file, &before)?;
         }
-        if Stat::from_metadata(&file.metadata()?)? != before {
+        if file.stat()? != before {
             return Err(changed_source(proof, &mut file));
         }
         if !qualified && before.changed_ns.is_none() && !proof.ledger.resumes(&before, &mut file) {

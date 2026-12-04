@@ -1005,7 +1005,7 @@ pub(in super::super) fn retained_record_at(
         "copilot" => &options.copilot_home,
         _ => return Err(ReadError::RetainedUnverified),
     };
-    if !crate::is_input_path(&identity.harness, &address.path) {
+    if !crate::inputs::accepts_log(options, &identity.harness, &address.path) {
         return Ok(None);
     }
     let full_path = home.join(&address.path);

@@ -303,10 +303,10 @@ fn is_original(input: &Input) -> bool {
 fn local_inventory(options: &Options) -> io::Result<BTreeMap<Input, Original>> {
     crate::inputs(options)?
         .into_iter()
-        .filter(is_original)
+        .filter(|input| crate::inputs::current_log(options, input))
         .map(|input| {
             let path = input.full_path(options);
-            let stat = Stat::from_metadata(&crate::open_input(&path)?.metadata()?)?;
+            let stat = LogFile::stat_at(&path)?;
             Ok((
                 input,
                 Original {
@@ -334,7 +334,7 @@ fn standalone_input(options: &Options, path: &str) -> Option<Input> {
                 .strip_prefix(root.home(options))
                 .ok()?
                 .to_str()?;
-            (path.ends_with(".jsonl") && crate::is_input_path(root.as_str(), path)).then(|| Input {
+            crate::inputs::accepts_log(options, root.as_str(), path).then(|| Input {
                 root,
                 path: path.to_owned(),
             })
@@ -525,7 +525,7 @@ fn original_proof(
     ledger: Option<&Ledger>,
 ) -> io::Result<[u8; 32]> {
     let mut log = LogFile::open(path)?;
-    let stat = Stat::from_metadata(&log.metadata()?)?;
+    let stat = log.stat()?;
     if !observed.is_prefix_of(&stat) {
         return Err(boundary_changed(path));
     }
@@ -555,7 +555,7 @@ fn original_proof(
     } else {
         hash_bytes(&mut log, expected.size, &mut hash, path)?;
     }
-    let current = Stat::from_metadata(&crate::open_input(path)?.metadata()?)?;
+    let current = LogFile::stat_at(path)?;
     if !stat.is_prefix_of(&current) || (current.size == stat.size && current != stat) {
         return Err(boundary_changed(path));
     }

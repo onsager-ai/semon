@@ -20,7 +20,7 @@ pub fn codex_native_id_prefix(path: &Path, accepted_bytes: u64) -> io::Result<Op
         id: String,
     }
     let mut file = crate::sealed::LogFile::open(path)?;
-    if accepted_bytes > file.metadata()?.len() {
+    if accepted_bytes > file.stat()?.size {
         return Ok(None);
     }
     let mut bytes = Vec::new();

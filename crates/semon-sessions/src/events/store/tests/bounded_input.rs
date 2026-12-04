@@ -283,6 +283,51 @@ fn new_incarnation(store: &mut SqliteStore) {
 }
 
 #[test]
+fn compressed_codex_rollouts_materialize_the_same_asi_facts_and_lineage() {
+    let (root, options, rows, native) = fixture("compressed-codex-analytics", 4);
+    let mut compressed = options.clone();
+    compressed.cache = root.join("compressed-index.json");
+    compressed.codex_home = root.join("compressed-codex");
+    for row in rows.iter().filter(|row| row.harness == "codex") {
+        for source in &row.sources {
+            let relative = source.path.strip_prefix(&options.codex_home).unwrap();
+            let target = compressed
+                .codex_home
+                .join(relative)
+                .with_extension("jsonl.zst");
+            fs::create_dir_all(target.parent().unwrap()).unwrap();
+            let encoded =
+                zstd::stream::encode_all(fs::File::open(&source.path).unwrap(), 1).unwrap();
+            fs::write(target, encoded).unwrap();
+        }
+    }
+    let (mut compressed_index, _) = opened(&crate::events::EventCache::path(&compressed.cache));
+    republish(&mut compressed_index, &compressed);
+    let mut plain_store = Store::open_with_clock(&root.join("plain-asi"), clock()).unwrap();
+    let mut compressed_store =
+        Store::open_with_clock(&root.join("compressed-asi"), clock()).unwrap();
+    for (store, options) in [
+        (&mut plain_store, &options),
+        (&mut compressed_store, &compressed),
+    ] {
+        drain(
+            store,
+            &mut ObservedInput::open(options),
+            InputBudget::default(),
+        );
+        assert_eq!(store.live_map().len(), 4);
+        assert!(
+            store
+                .live_map()
+                .contains_key(&format!("{NAMESPACE}/codex/native-cx-03"))
+        );
+    }
+    assert_eq!(live_rows(&plain_store), live_rows(&compressed_store));
+    drop((native, compressed_index, plain_store, compressed_store));
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn bounded_cold_live_rows_equal_one_shot_with_oversize_and_exact_fit() {
     let (root, options, rows, mut native) = fixture("bounded-cold", 6);
     let large = rows.iter().find(|row| row.key == "native-cl-00").unwrap();

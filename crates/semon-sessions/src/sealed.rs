@@ -45,6 +45,8 @@ use std::os::unix::fs::MetadataExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+mod compressed;
+
 /// The plain bytes in one frame of a segment.
 pub const FRAME_BYTES: usize = 1 << 20;
 /// What a segment's frame may claim at most when read back.
@@ -493,10 +495,11 @@ struct Loaded {
     segments: Vec<Option<OpenSegment>>,
 }
 
-/// A log opened for reading: [`Read`] and [`Seek`] over its bytes, sealed
-/// or not, at the offsets of the plain file. See the module docs.
+/// A native log opened for reading. [`Read`] and [`Seek`] use logical JSONL
+/// bytes, including for a sealed log or a compressed rollout.
 pub struct LogFile {
     file: fs::File,
+    compressed: Option<compressed::Compressed>,
     dir: PathBuf,
     birth: Birth,
     pos: u64,
@@ -510,8 +513,12 @@ impl LogFile {
     pub fn open(path: &Path) -> io::Result<Self> {
         let file = crate::open_input(path)?;
         let birth = Birth::of(&file.metadata()?);
+        let compressed = crate::inputs::compressed_log(path)
+            .then(|| compressed::Compressed::open(path, &file))
+            .transpose()?;
         let mut log = Self {
             file,
+            compressed,
             dir: seal_dir(path),
             birth,
             pos: 0,
@@ -521,7 +528,9 @@ impl LogFile {
         };
         // A manifest that can't be read yet counts as none: the sealed range
         // reads as NULs, which reads it again and fails then.
-        log.install(read_manifest(&log.dir).ok().flatten());
+        if log.compressed.is_none() {
+            log.install(read_manifest(&log.dir).ok().flatten());
+        }
         Ok(log)
     }
 
@@ -530,9 +539,32 @@ impl LogFile {
         self.limit = Some(length);
     }
 
-    /// The plain file's metadata: the log's length, inode and modified time.
+    /// The carrier's filesystem metadata.
     pub fn metadata(&self) -> io::Result<fs::Metadata> {
         self.file.metadata()
+    }
+
+    pub(crate) fn stat(&self) -> io::Result<crate::events::Stat> {
+        self.logical_stat(&self.metadata()?)
+    }
+
+    pub(crate) fn logical_stat(&self, metadata: &fs::Metadata) -> io::Result<crate::events::Stat> {
+        let physical = crate::events::Stat::from_metadata(metadata)?;
+        match &self.compressed {
+            Some(compressed) => compressed.logical_stat(physical),
+            None => Ok(physical),
+        }
+    }
+
+    /// Observe the named carrier without loading a seal manifest.
+    pub(crate) fn stat_at(path: &Path) -> io::Result<crate::events::Stat> {
+        let file = crate::open_input(path)?;
+        if crate::inputs::compressed_log(path) {
+            compressed::Compressed::open(path, &file)?
+                .logical_stat(crate::events::Stat::from_metadata(&file.metadata()?)?)
+        } else {
+            crate::events::Stat::from_metadata(&file.metadata()?)
+        }
     }
 
     fn install(&mut self, manifest: Option<Manifest>) {
@@ -658,6 +690,13 @@ impl Read for LogFile {
         if buf.is_empty() {
             return Ok(0);
         }
+        if let Some(compressed) = &mut self.compressed {
+            let count = compressed.read_at(&self.file, self.pos, buf)?;
+            self.pos += count as u64;
+            #[cfg(test)]
+            crate::events::SOURCE_READ_BYTES.with(|bytes| bytes.set(bytes.get() + count as u64));
+            return Ok(count);
+        }
         let mut reloaded = false;
         loop {
             if self.bound_end().is_some() {
@@ -700,7 +739,10 @@ impl Seek for LogFile {
             SeekFrom::End(delta) => {
                 let end = match self.limit {
                     Some(limit) => limit,
-                    None => self.file.metadata()?.len(),
+                    None => match &self.compressed {
+                        Some(compressed) => compressed.len(),
+                        None => self.file.metadata()?.len(),
+                    },
                 };
                 end.checked_add_signed(delta)
             }

@@ -317,10 +317,7 @@ pub(crate) fn mismatch(expected: &Stat, actual: &Stat) -> Option<RevisionReason>
 /// file. Call after block verification, before exposing any of those bytes.
 pub(crate) fn recheck(path: &Path, file: &LogFile, before: &Stat) -> io::Result<()> {
     let named = std::fs::symlink_metadata(path)?;
-    if !named.is_file()
-        || Stat::from_metadata(&file.metadata()?)? != *before
-        || Stat::from_metadata(&named)? != *before
-    {
+    if !named.is_file() || file.stat()? != *before || file.logical_stat(&named)? != *before {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "local source changed during read",

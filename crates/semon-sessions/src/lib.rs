@@ -648,8 +648,14 @@ fn codex_meta_payload(record: &Value) -> Option<&Value> {
     .then(|| &record["payload"])
 }
 
+fn native_jsonl_stem(path: &Path) -> Option<&str> {
+    let name = path.file_name()?.to_str()?;
+    name.strip_suffix(".jsonl.zst")
+        .or_else(|| path.file_stem()?.to_str())
+}
+
 fn codex_id_from_filename(path: &Path) -> Option<String> {
-    let stem = path.file_stem()?.to_str()?.strip_prefix("rollout-")?;
+    let stem = native_jsonl_stem(path)?.strip_prefix("rollout-")?;
     let id = stem
         .len()
         .checked_sub(36)
@@ -1081,11 +1087,7 @@ fn collect_native_tree(options: &Options, index: &mut events::EventCache) -> io:
             }
         }
     }
-    let mut codex_files = Vec::new();
-    for root in inputs::codex_rollout_dirs(options) {
-        file_list(&root, &mut codex_files, "jsonl")?;
-    }
-    for path in codex_files {
+    for path in inputs::codex_rollout_files(options)? {
         if !machine.codex_rollout_is_current(options, &path) {
             continue;
         }
@@ -1094,6 +1096,7 @@ fn collect_native_tree(options: &Options, index: &mut events::EventCache) -> io:
         }
         let (meta, metadata_unreadable) = match codex_meta(&path) {
             Ok(meta) => (meta, false),
+            Err(_) if inputs::compressed_log(&path) => continue,
             Err(_) => (None, true),
         };
         let id = meta
@@ -1101,10 +1104,7 @@ fn collect_native_tree(options: &Options, index: &mut events::EventCache) -> io:
             .and_then(|meta| field(meta, "id"))
             .map(str::to_owned)
             .or_else(|| codex_id_from_filename(&path))
-            .or_else(|| {
-                path.file_stem()
-                    .map(|stem| stem.to_string_lossy().into_owned())
-            })
+            .or_else(|| native_jsonl_stem(&path).map(str::to_owned))
             .unwrap_or_default();
         let key = format!("codex:{id}");
         let is_agent = meta.as_ref().is_some_and(|meta| {

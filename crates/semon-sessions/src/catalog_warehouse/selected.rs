@@ -695,7 +695,7 @@ pub(super) fn relative<'a>(options: &Options, harness: &str, path: &'a str) -> O
         _ => return None,
     };
     let relative = Path::new(path).strip_prefix(home).ok()?.to_str()?;
-    crate::is_input_path(harness, relative).then_some(relative)
+    crate::inputs::accepts_log(options, harness, relative).then_some(relative)
 }
 
 fn position(row: &rusqlite::Row<'_>, source: i64) -> rusqlite::Result<(Position, Option<String>)> {
@@ -3040,8 +3040,7 @@ impl<'a> PrefixReader<'a> {
     ) -> Result<Self, ReadError> {
         let file = crate::sealed::LogFile::open(Path::new(&member.carrier))
             .map_err(|_| ReadError::Restart)?;
-        let observed = Stat::from_metadata(&file.metadata().map_err(|_| ReadError::Restart)?)
-            .map_err(|_| ReadError::Restart)?;
+        let observed = file.stat().map_err(|_| ReadError::Restart)?;
         if member.changed_local.map_or_else(
             || !stable_or_grown(&member.current.stat, &observed),
             |expected| expected != observed || observed.size < member.current.offset,

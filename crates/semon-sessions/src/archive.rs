@@ -141,8 +141,7 @@ impl NativeSource {
     pub(crate) fn allowed(&self, options: &crate::Options) -> bool {
         crate::InputRoot::parse(&self.root).is_some_and(|root| {
             root.home(options) == &self.home
-                && crate::is_input_path(&self.root, &self.path)
-                && self.path.ends_with(".jsonl")
+                && crate::inputs::accepts_log(options, &self.root, &self.path)
         })
     }
 }
@@ -454,7 +453,7 @@ impl Archive {
         native: &NativeSource,
     ) -> io::Result<Option<Admitted>> {
         let path = native.full_path();
-        let before = crate::events::Stat::from_metadata(&log.metadata()?)?;
+        let before = log.stat()?;
         if !same_generation(&native.ledger, before) {
             return Ok(None);
         }
@@ -1533,8 +1532,7 @@ fn read_manifest(dir: &Path) -> io::Result<Manifest> {
             .chains
             .iter()
             .find(|chain| chain.chain_id == native.chain_id);
-        if !crate::is_input_path(&native.root, &native.path)
-            || !native.path.ends_with(".jsonl")
+        if !crate::inputs::native_log_path(&native.root, &native.path)
             || native.native_id.is_empty()
             || native.native_id.len() > 256
             || native.ledger.offset != native.ledger.stat.size

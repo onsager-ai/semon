@@ -797,7 +797,7 @@ impl NativeEvidence {
                 )?;
             }
             for input in page.inputs {
-                if !input.path.ends_with(".jsonl") {
+                if !crate::inputs::accepts_log(&self.options, input.root.as_str(), &input.path) {
                     continue;
                 }
                 let modified = fs::metadata(input.full_path(&self.options))
@@ -2328,12 +2328,6 @@ pub(crate) fn source_input(path: &Path, options: &Options) -> Option<crate::Inpu
 }
 
 pub(crate) fn catalog_input(path: &Path, options: &Options) -> Option<crate::inputs::Input> {
-    if path
-        .extension()
-        .is_none_or(|extension| extension != "jsonl")
-    {
-        return None;
-    }
     [
         crate::inputs::InputRoot::Claude,
         crate::inputs::InputRoot::Codex,
@@ -2346,10 +2340,12 @@ pub(crate) fn catalog_input(path: &Path, options: &Options) -> Option<crate::inp
             .ok()?
             .to_str()?
             .replace(std::path::MAIN_SEPARATOR, "/");
-        crate::inputs::is_input_path(root.as_str(), &relative).then_some(crate::inputs::Input {
-            root,
-            path: relative,
-        })
+        crate::inputs::accepts_log(options, root.as_str(), &relative).then_some(
+            crate::inputs::Input {
+                root,
+                path: relative,
+            },
+        )
     })
 }
 
@@ -2558,7 +2554,12 @@ impl Snapshot {
             &mut watched,
         );
         for root in crate::inputs::codex_rollout_dirs(options) {
-            watch_tree(&root, &[".jsonl"], &mut watched);
+            let suffixes: &[_] = if options.facts.is_none() {
+                &[".jsonl", ".jsonl.zst"]
+            } else {
+                &[".jsonl"]
+            };
+            watch_tree(&root, suffixes, &mut watched);
         }
         watch_tree(
             &options.codex_home.join("thread-writer-locks"),
