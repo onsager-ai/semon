@@ -59,10 +59,10 @@ WITH args AS (
 ), period_usage AS (
     SELECT u.*, coalesce(input_tokens, 0) + coalesce(output_tokens, 0) + cache_read_tokens
                + cache_write_5m_tokens + cache_write_1h_tokens AS tokens,
-           CASE WHEN starts_with(model_key, 'onsager/codex/') THEN substring(model_key, 15)
-                WHEN starts_with(model_key, 'onsager/auto/') THEN substring(model_key, 14)
-                WHEN starts_with(model_key, 'group/auto-') THEN substring(model_key, 12)
-                WHEN starts_with(model_key, 'codex/') THEN substring(model_key, 7)
+           CASE WHEN starts_with(model_key, 'onsager/codex/') THEN substr(model_key, 15)
+                WHEN starts_with(model_key, 'onsager/auto/') THEN substr(model_key, 14)
+                WHEN starts_with(model_key, 'group/auto-') THEN substr(model_key, 12)
+                WHEN starts_with(model_key, 'codex/') THEN substr(model_key, 7)
                 ELSE model_key END AS base_model
     FROM usage u CROSS JOIN bounds
     WHERE ts <= now_utc AND ts >= CASE WHEN spend THEN today - INTERVAL '89 days'
