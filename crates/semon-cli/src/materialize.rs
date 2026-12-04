@@ -93,6 +93,33 @@ pub(crate) fn run_received(args: MaterializeArgs, received: ReceivedArgs) -> Res
                 }
                 lock.write_received_status(&skipped)
                     .map_err(|error| format!("writing received-status.json: {error}"))?;
+                let time_left = || {
+                    !stop.is_stopped()
+                        && args
+                            .max_wall_time
+                            .is_none_or(|limit| started.elapsed() < limit)
+                };
+                // All origin writers have joined. Use the receiver metadata lock
+                // for one store-wide pass, even when no origin was selected.
+                if !args.watch
+                    && time_left()
+                    && semon_asi::read_manifest(&root)
+                        .map_err(|error| error.to_string())?
+                        .is_some()
+                {
+                    let mut store = semon_asi::Store::open_with_lock(lock, semon_asi::SystemClock)
+                        .map_err(|error| format!("analytics writer refused: {error}"))?;
+                    if time_left() {
+                        store
+                            .compact(&semon_asi::CompactionPolicy::default())
+                            .map_err(|error| format!("analytics compaction: {error}"))?;
+                    }
+                    if time_left() {
+                        store
+                            .retire()
+                            .map_err(|error| format!("analytics retirement: {error}"))?;
+                    }
+                }
             }
             if last_skipped.as_ref() != Some(&skipped) {
                 let progress = if more_work {

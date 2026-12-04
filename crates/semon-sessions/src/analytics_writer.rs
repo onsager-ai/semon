@@ -112,6 +112,7 @@ pub enum AnalyticsWriterStatus {
 
 struct State {
     stop: bool,
+    retire_on_stop: bool,
     notifications: u64,
     consumed: u64,
     committed_batches: usize,
@@ -150,6 +151,7 @@ impl Shared {
         Self {
             state: Mutex::new(State {
                 stop: false,
+                retire_on_stop: false,
                 notifications: 0,
                 consumed: 0,
                 committed_batches: 0,
@@ -185,7 +187,7 @@ impl Shared {
 /// An owned local writer thread. Dropping it stops and joins the thread.
 pub struct Handle {
     shared: Arc<Shared>,
-    thread: Option<JoinHandle<()>>,
+    thread: Option<JoinHandle<Result<(), String>>>,
     resume_drain: bool,
 }
 
@@ -272,7 +274,13 @@ impl Handle {
     /// Stops future scheduling and joins without flushing, retirement, or a
     /// partially-started generation.
     pub fn stop_and_join(mut self) {
-        self.shutdown();
+        let _ = self.shutdown(false);
+    }
+
+    /// Finish a successful one-shot drain with retirement under the writer's
+    /// existing store lock. The drain already attempted bounded compaction.
+    pub fn retire_and_join(mut self) -> Result<(), String> {
+        self.shutdown(true)
     }
 
     #[cfg(test)]
@@ -455,21 +463,23 @@ impl Handle {
         assert_eq!(state.status, expected);
     }
 
-    fn shutdown(&mut self) {
+    fn shutdown(&mut self, retire: bool) -> Result<(), String> {
         {
             let mut state = lock(&self.shared.state);
             state.stop = true;
+            state.retire_on_stop = retire;
             self.shared.changed.notify_all();
         }
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+        match self.thread.take() {
+            Some(thread) => thread.join().map_err(|_| "analytics writer panicked")?,
+            None => Ok(()),
         }
     }
 }
 
 impl Drop for Handle {
     fn drop(&mut self) {
-        self.shutdown();
+        let _ = self.shutdown(false);
     }
 }
 
@@ -631,13 +641,15 @@ impl Owner {
         for session in &mut sessions {
             session.session.machine_display_name = config.machine_display_name.clone();
         }
-        semon_asi::publish::publish_managed_antigravity(
+        let generation = semon_asi::publish::publish_managed_antigravity(
             &mut store,
             &config.namespace,
             sessions,
             target_versions(),
         )
-        .map_err(|error| error.to_string())
+        .map_err(|error| error.to_string())?;
+        maintain_snapshot(&mut store, &config.compaction_policy)?;
+        Ok(generation)
     }
 
     /// Read and publish one metadata-only snapshot of this machine's T3 database.
@@ -654,8 +666,15 @@ impl Owner {
         let snapshot =
             crate::t3_telemetry::read(path, home.as_deref().map(Path::new), use_local_git)
                 .map_err(|error| error.to_string())?;
-        semon_asi::publish::publish_t3_snapshot(&mut store, &machine, snapshot, target_versions())
-            .map_err(|error| error.to_string())
+        let generation = semon_asi::publish::publish_t3_snapshot(
+            &mut store,
+            &machine,
+            snapshot,
+            target_versions(),
+        )
+        .map_err(|error| error.to_string())?;
+        maintain_snapshot(&mut store, &config.compaction_policy)?;
+        Ok(generation)
     }
 
     fn bind(
@@ -702,6 +721,16 @@ impl Owner {
         }
         Ok((self.clock, store))
     }
+}
+
+fn maintain_snapshot(store: &mut LocalStore, policy: &CompactionPolicy) -> Result<(), String> {
+    store
+        .compact(policy)
+        .map_err(|error| format!("analytics compaction: {error}"))?;
+    store
+        .retire()
+        .map_err(|error| format!("analytics retirement: {error}"))?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1129,7 +1158,8 @@ fn run<C, I>(
     mut input: Option<I>,
     open_input: impl Fn(&AnalyticsWriterConfig) -> rusqlite::Result<I>,
     resumes_replay: ReplayCheck,
-) where
+) -> Result<(), String>
+where
     C: Clock,
     I: AnalyticsInput<Error = SqliteError>,
 {
@@ -1301,6 +1331,13 @@ fn run<C, I>(
         shared.changed.notify_all();
     }
     set_status(&shared, AnalyticsWriterStatus::Stopped);
+    let retire = lock(&shared.state).retire_on_stop;
+    if retire && let Some(store) = &mut store {
+        store
+            .retire()
+            .map_err(|error| format!("analytics retirement: {error}"))?;
+    }
+    Ok(())
 }
 
 fn target_versions() -> Versions {

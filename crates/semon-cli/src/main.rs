@@ -4,7 +4,7 @@ use std::{
     num::{NonZeroU64, NonZeroUsize},
     path::{Path, PathBuf},
     process::ExitCode,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 #[cfg(feature = "asi-query")]
@@ -1738,6 +1738,7 @@ fn run_materialize(mut args: MaterializeArgs) -> Result<(), String> {
     if !args.watch {
         config.interval = std::time::Duration::ZERO;
     }
+    let started = Instant::now();
     let writer = owner.start_warehouse(config, options.clone())?;
 
     let stop = semon_push::Stop::new();
@@ -1761,7 +1762,17 @@ fn run_materialize(mut args: MaterializeArgs) -> Result<(), String> {
         }
         Ok(())
     })();
-    writer.stop_and_join();
+    if !args.watch
+        && result.is_ok()
+        && !stop.is_stopped()
+        && args
+            .max_wall_time
+            .is_none_or(|limit| started.elapsed() < limit)
+    {
+        writer.retire_and_join()?;
+    } else {
+        writer.stop_and_join();
+    }
     if args.watch {
         if stop.is_stopped() {
             eprintln!("semon analytics materialize: stopped");
