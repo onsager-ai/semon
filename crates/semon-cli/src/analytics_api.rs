@@ -18,7 +18,7 @@ const REPORT_SQL: &str = concat!(
     include_str!("analytics_spend.sql"),
     include_str!("analytics_completeness.sql"),
 );
-const CONFIG_LIMIT: u64 = 128 * 1024;
+pub(crate) const CONFIG_LIMIT: u64 = 128 * 1024;
 const FACTS_LIMIT: u64 = 16 * 1024 * 1024;
 
 pub(crate) struct Reports {
@@ -28,6 +28,7 @@ pub(crate) struct Reports {
     machines: Option<PathBuf>,
     lane_map: Option<PathBuf>,
     pilot_events: Option<PathBuf>,
+    triage_dir: Option<PathBuf>,
 }
 
 impl Reports {
@@ -48,10 +49,16 @@ impl Reports {
             machines,
             lane_map: settings.lane_map.or_else(|| env_path("SEMON_LANE_MAP")),
             pilot_events: crate::analytics_pilot_attempts::source_path(settings.pilot_events),
+            triage_dir: settings
+                .triage_dir
+                .or_else(|| env_path("SEMON_PROMPT_TRIAGE_DIR")),
         })
     }
 
-    fn hostnames<'a>(&self, manifest: &'a semon_asi::Manifest) -> BTreeMap<&'a str, String> {
+    pub(crate) fn hostnames<'a>(
+        &self,
+        manifest: &'a semon_asi::Manifest,
+    ) -> BTreeMap<&'a str, String> {
         let local = semon_sessions::observed_local_hostname(&semon_sessions::Options::default());
         let staged = self.store_root.join("received-indexes");
         let incoming = self.machines.as_ref().map(|dir| dir.join("machines"));
@@ -69,10 +76,51 @@ impl Reports {
         hosts
     }
 
-    pub(crate) fn report(&self, report: AnalyticsReport) -> Result<Value, Value> {
-        let manifest = admit_report_store(&self.index_path, &self.store_root)
+    pub(crate) fn manifest(&self) -> Result<semon_asi::Manifest, Value> {
+        admit_report_store(&self.index_path, &self.store_root)
             .map_err(|_| unavailable("store"))?
-            .ok_or_else(|| unavailable("store"))?;
+            .ok_or_else(|| unavailable("store"))
+    }
+
+    pub(crate) fn query(
+        &self,
+        manifest: &semon_asi::Manifest,
+        request: &Request,
+    ) -> Result<QueryResult, Value> {
+        let result = query::run(&self.executable, &self.store_root, request)
+            .map_err(|failure| unavailable(&failure.error.code))?;
+        if result.truncated || result.snapshot != manifest.generation.to_string() {
+            return Err(unavailable("snapshot"));
+        }
+        Ok(result)
+    }
+
+    pub(crate) fn t3_snapshots(
+        &self,
+        manifest: &semon_asi::Manifest,
+    ) -> Result<BTreeMap<String, semon_asi::projection::t3::Snapshot>, Value> {
+        crate::analytics_t3_snapshots::load(
+            &self.store_root,
+            &self.index_path,
+            self.machines.as_deref(),
+            manifest,
+        )
+    }
+
+    pub(crate) fn lanes(&self) -> Result<crate::analytics_t3_snapshots::LaneMap, Value> {
+        crate::analytics_t3_snapshots::LaneMap::load(self.lane_map.as_deref())
+    }
+
+    pub(crate) fn pilot_events(&self) -> Option<&Path> {
+        self.pilot_events.as_deref()
+    }
+
+    pub(crate) fn triage_dir(&self) -> Option<&Path> {
+        self.triage_dir.as_deref()
+    }
+
+    pub(crate) fn report(&self, report: AnalyticsReport) -> Result<Value, Value> {
+        let manifest = self.manifest()?;
         let hosts = json!(self.hostnames(&manifest));
         let spend = report == AnalyticsReport::Spend;
         let lanes = if spend {
@@ -102,11 +150,7 @@ impl Reports {
             &lanes,
             quota.as_ref(),
         );
-        let result = query::run(&self.executable, &self.store_root, &request)
-            .map_err(|failure| unavailable(&failure.error.code))?;
-        if result.truncated || result.snapshot != manifest.generation.to_string() {
-            return Err(unavailable("snapshot"));
-        }
+        let result = self.query(&manifest, &request)?;
         render_report(result, spend, quota).ok_or_else(|| unavailable("report"))
     }
 }
@@ -141,6 +185,22 @@ impl ViewerAnalytics for Reports {
             .ok()?;
             (result.snapshot == manifest.generation.to_string()).then_some(result)
         })
+    }
+
+    fn tasks(&self, params: &BTreeMap<String, String>) -> Result<Value, Value> {
+        crate::analytics_tasks::report(
+            self,
+            params,
+            semon_asi::Clock::now_ms(&semon_asi::SystemClock),
+        )
+    }
+
+    fn communication(&self, params: &BTreeMap<String, String>) -> Result<Value, Value> {
+        crate::analytics_communication::report(
+            self,
+            params,
+            semon_asi::Clock::now_ms(&semon_asi::SystemClock),
+        )
     }
 }
 
@@ -188,7 +248,7 @@ fn quota_cache_path() -> Option<PathBuf> {
     })
 }
 
-fn read_json(path: &Path, limit: u64) -> io::Result<Value> {
+pub(crate) fn read_json(path: &Path, limit: u64) -> io::Result<Value> {
     serde_json::from_slice(&read_regular_file(path, limit)?).map_err(io::Error::other)
 }
 
@@ -238,10 +298,10 @@ fn received_hostname(root: &Path, id: &str) -> Option<String> {
     (!host.is_empty() && !host.eq_ignore_ascii_case(id)).then(|| host.to_owned())
 }
 
-fn read_lanes(path: &Path) -> io::Result<Value> {
+pub(crate) fn read_lanes(path: &Path) -> io::Result<Value> {
     let lanes = read_json(path, CONFIG_LIMIT)?;
     if !lanes.is_object()
-        || ["projects", "repos"].iter().any(|key| {
+        || ["threads", "projects", "repos"].iter().any(|key| {
             lanes.get(key).is_some_and(|entries| {
                 entries.as_object().is_none_or(|entries| {
                     entries

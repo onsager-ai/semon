@@ -175,6 +175,7 @@ pub(crate) fn read(path: &Path, home: Option<&Path>, use_local_git: bool) -> io:
         snapshot.prompt_triage = read_prompt_triage(
             &state.join("agent-workbench/prompt-triage"),
             DateTime::<Utc>::from(SystemTime::now()),
+            30,
         );
     }
     Ok(snapshot)
@@ -337,11 +338,16 @@ struct TriageAuditRow {
     reason: Option<String>,
 }
 
-fn read_prompt_triage(dir: &Path, now: DateTime<Utc>) -> Vec<PromptTriageEntry> {
+/// Read the UTC-dated, metadata-only AWB prompt triage audit files.
+pub fn read_prompt_triage(dir: &Path, now: DateTime<Utc>, days: u64) -> Vec<PromptTriageEntry> {
     const MAX_LINE_BYTES: u64 = 4096;
+    const MAX_FILE_BYTES: u64 = 6 * 1024 * 1024;
+    if !std::fs::symlink_metadata(dir).is_ok_and(|metadata| metadata.is_dir()) {
+        return Vec::new();
+    }
     let mut newest = BTreeMap::new();
     let mut sequence = 0_u64;
-    for days_ago in 0..30 {
+    for days_ago in 0..days {
         let Some(date) = now.date_naive().checked_sub_days(Days::new(days_ago)) else {
             break;
         };
@@ -352,6 +358,9 @@ fn read_prompt_triage(dir: &Path, now: DateTime<Utc>) -> Vec<PromptTriageEntry> 
         let Ok(metadata) = file.metadata() else {
             continue;
         };
+        if metadata.len() > MAX_FILE_BYTES {
+            continue;
+        }
         let mut reader = BufReader::new(file.take(metadata.len()));
         let mut line = Vec::new();
         loop {
@@ -565,7 +574,7 @@ mod tests {
             scratch.0.join("2026-11-30.jsonl"),
         )
         .unwrap();
-        let rows = read_prompt_triage(&scratch.0, now);
+        let rows = read_prompt_triage(&scratch.0, now, 30);
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].action, "drop-candidate");
         assert_eq!(rows[1].message_id.as_deref(), Some("wb:1"));
