@@ -641,15 +641,14 @@ impl Owner {
         for session in &mut sessions {
             session.session.machine_display_name = config.machine_display_name.clone();
         }
-        let generation = semon_asi::publish::publish_managed_antigravity(
+        semon_asi::publish::publish_managed_antigravity(
             &mut store,
             &config.namespace,
             sessions,
             target_versions(),
         )
         .map_err(|error| error.to_string())?;
-        maintain_snapshot(&mut store, &config.compaction_policy)?;
-        Ok(generation)
+        maintain_snapshot(&mut store, &config.compaction_policy)
     }
 
     /// Read and publish one metadata-only snapshot of this machine's T3 database.
@@ -666,15 +665,9 @@ impl Owner {
         let snapshot =
             crate::t3_telemetry::read(path, home.as_deref().map(Path::new), use_local_git)
                 .map_err(|error| error.to_string())?;
-        let generation = semon_asi::publish::publish_t3_snapshot(
-            &mut store,
-            &machine,
-            snapshot,
-            target_versions(),
-        )
-        .map_err(|error| error.to_string())?;
-        maintain_snapshot(&mut store, &config.compaction_policy)?;
-        Ok(generation)
+        semon_asi::publish::publish_t3_snapshot(&mut store, &machine, snapshot, target_versions())
+            .map_err(|error| error.to_string())?;
+        maintain_snapshot(&mut store, &config.compaction_policy)
     }
 
     fn bind(
@@ -723,14 +716,14 @@ impl Owner {
     }
 }
 
-fn maintain_snapshot(store: &mut LocalStore, policy: &CompactionPolicy) -> Result<(), String> {
+fn maintain_snapshot(store: &mut LocalStore, policy: &CompactionPolicy) -> Result<u64, String> {
     store
         .compact(policy)
         .map_err(|error| format!("analytics compaction: {error}"))?;
     store
         .retire()
         .map_err(|error| format!("analytics retirement: {error}"))?;
-    Ok(())
+    Ok(store.manifest().generation)
 }
 
 #[cfg(test)]

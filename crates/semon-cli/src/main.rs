@@ -1742,11 +1742,8 @@ fn run_materialize(mut args: MaterializeArgs) -> Result<(), String> {
     let writer = owner.start_warehouse(config, options.clone())?;
 
     let stop = semon_push::Stop::new();
-    if args.watch {
-        interrupt::stop_on_signal(&stop);
-    }
-    let result = (|| {
-        let progress = match drain_warehouse(&writer, &options, &stop)? {
+    let report = |batches| {
+        let progress = match batches {
             Some(batches) => format!("partial batches={batches} more_work=true"),
             None if bounded => "idle more_work=false".into(),
             None => "idle".into(),
@@ -1755,35 +1752,42 @@ fn run_materialize(mut args: MaterializeArgs) -> Result<(), String> {
             "analytics materialized: namespace={namespace} store={} status={progress}",
             store_root.display()
         );
-        while args.watch && !stop.sleep(std::time::Duration::from_secs(2)) {
+    };
+    if !args.watch {
+        let batches = drain_warehouse(&writer, &options, &stop)?;
+        if !stop.is_stopped()
+            && args
+                .max_wall_time
+                .is_none_or(|limit| started.elapsed() < limit)
+        {
+            writer.retire_and_join()?;
+        } else {
+            writer.stop_and_join();
+        }
+        report(batches);
+        return Ok(());
+    }
+
+    interrupt::stop_on_signal(&stop);
+    let result = (|| {
+        report(drain_warehouse(&writer, &options, &stop)?);
+        while !stop.sleep(std::time::Duration::from_secs(2)) {
             semon_sessions::admit_warehouse(&options, || stop.is_stopped())
                 .map_err(|error| format!("Index admission: {error}"))?;
             let _ = publish_materialization(&writer, &stop)?;
         }
         Ok(())
     })();
-    if !args.watch
-        && result.is_ok()
-        && !stop.is_stopped()
-        && args
-            .max_wall_time
-            .is_none_or(|limit| started.elapsed() < limit)
+    writer.stop_and_join();
+    if stop.is_stopped() {
+        eprintln!("semon analytics materialize: stopped");
+    }
+    if interrupt::received()
+        && let Err(error) = &result
     {
-        writer.retire_and_join()?;
-    } else {
-        writer.stop_and_join();
+        eprintln!("semon: {error}");
     }
-    if args.watch {
-        if stop.is_stopped() {
-            eprintln!("semon analytics materialize: stopped");
-        }
-        if interrupt::received()
-            && let Err(error) = &result
-        {
-            eprintln!("semon: {error}");
-        }
-        interrupt::raise_received();
-    }
+    interrupt::raise_received();
     result
 }
 

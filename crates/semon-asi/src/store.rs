@@ -45,6 +45,7 @@ const LIVE_DIR: &str = "live";
 
 /// A file leaves the store this long after the first generation that no longer names it.
 pub const RETIREMENT_DELAY_MS: i64 = 10 * 60 * 1000;
+const UNSTAMPED_UNPUBLICATION: i64 = i64::MAX;
 
 /// Source of the time used to stamp unpublication and source loss; injectable for tests.
 pub trait Clock {
@@ -193,7 +194,8 @@ pub struct Manifest {
     pub durable_revision: u64,
     /// Live sessions whose native source is gone, by `session_uid`.
     pub source_missing: BTreeMap<String, SourceMissing>,
-    /// Files no generation names any more, with the time of the first such generation.
+    /// Files no longer named by the current generation, with a UTC timestamp
+    /// taken after unpublication. `i64::MAX` marks an unconfirmed timestamp.
     pub unpublished: BTreeMap<String, i64>,
 }
 
@@ -830,18 +832,28 @@ impl<C: Clock> Store<C> {
     /// name and fsynced, renamed into place, and the directory is fsynced. The
     /// rename is the publication: from there on this store holds the new manifest
     /// and live map even if the directory fsync fails, so no later generation can
-    /// reuse a number a reader may already see. Unpublication is stamped with the
-    /// time of this publication, not of staging.
+    /// reuse a number a reader may already see.
     pub(crate) fn install(&mut self, staged: Staged) -> Result<()> {
         let Staged {
             mut manifest,
             live,
             dropped,
         } = staged;
-        let now = self.clock.now_ms();
         for path in dropped {
-            manifest.unpublished.entry(path).or_insert(now);
+            manifest
+                .unpublished
+                .entry(path)
+                .or_insert(UNSTAMPED_UNPUBLICATION);
         }
+        self.publish_manifest(manifest, live)?;
+        self.stamp_unpublication()
+    }
+
+    fn publish_manifest(
+        &mut self,
+        manifest: Manifest,
+        live: Option<HashMap<String, i64>>,
+    ) -> Result<()> {
         let temporary = self.analytics.join(MANIFEST_TMP);
         let mut file = File::create(&temporary)?;
         file.write_all(&serde_json::to_vec_pretty(&manifest)?)?;
@@ -856,6 +868,27 @@ impl<C: Clock> Store<C> {
         #[cfg(test)]
         self.inject(Fault::AfterRename)?;
         sync_dir(&self.analytics)
+    }
+
+    fn stamp_unpublication(&mut self) -> Result<()> {
+        if !self
+            .manifest
+            .unpublished
+            .values()
+            .any(|&at| at == UNSTAMPED_UNPUBLICATION)
+        {
+            return Ok(());
+        }
+        // Readers could acquire the old manifest until the rename completed.
+        // If the writer stopped after the rename, start the grace period here.
+        let now = self.clock.now_ms();
+        let mut manifest = self.manifest.clone();
+        for at in manifest.unpublished.values_mut() {
+            if *at == UNSTAMPED_UNPUBLICATION {
+                *at = now;
+            }
+        }
+        self.publish_manifest(manifest, None)
     }
 
     #[cfg(test)]
@@ -889,12 +922,13 @@ impl<C: Clock> Store<C> {
     /// their paths. The files go first: a crash leaves entries that the next call
     /// clears, not a manifest that names deleted files.
     pub fn retire(&mut self) -> Result<Vec<String>> {
+        self.stamp_unpublication()?;
         let now = self.clock.now_ms();
         let due: Vec<String> = self
             .manifest
             .unpublished
             .iter()
-            .filter(|(_, at)| **at + RETIREMENT_DELAY_MS <= now)
+            .filter(|(_, at)| now.saturating_sub(**at) >= RETIREMENT_DELAY_MS)
             .map(|(path, _)| path.clone())
             .collect();
         if due.is_empty() {
@@ -911,11 +945,7 @@ impl<C: Clock> Store<C> {
         for path in &due {
             manifest.unpublished.remove(path);
         }
-        self.install(Staged {
-            manifest,
-            live: None,
-            dropped: Vec::new(),
-        })?;
+        self.publish_manifest(manifest, None)?;
         Ok(due)
     }
 }
@@ -1599,6 +1629,67 @@ mod tests {
             Some(store.manifest())
         );
         assert!(store.retire().unwrap().is_empty());
+    }
+
+    #[test]
+    fn retirement_grace_starts_after_the_manifest_rename() {
+        struct RenameClock {
+            root: PathBuf,
+            base: Arc<TestClock>,
+        }
+
+        impl Clock for RenameClock {
+            fn now_ms(&self) -> i64 {
+                // Simulate a 30-second write of generation 2. The earlier time
+                // is observable for as long as readers can open generation 1.
+                let generation = read_manifest(&self.root).unwrap().unwrap().generation;
+                self.base.now_ms() + if generation >= 2 { 30_000 } else { 0 }
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let clock = TestClock::new(1_000_000);
+        let mut store = open(dir.path(), &clock);
+        store.publish(&update(&[(S1, 1)], "a", 0)).unwrap();
+        drop(store);
+
+        let rename_clock = RenameClock {
+            root: dir.path().to_owned(),
+            base: Arc::clone(&clock),
+        };
+        let mut store = Store::open_with_clock(dir.path(), rename_clock).unwrap();
+        store.publish(&update(&[(S1, 1)], "b", 0)).unwrap();
+        let retired = "live/g1.parquet";
+        let manifest = read_manifest(dir.path()).unwrap().unwrap();
+        assert_eq!(manifest.unpublished[retired], 1_030_000);
+
+        clock.advance(RETIREMENT_DELAY_MS - 1);
+        assert!(store.retire().unwrap().is_empty());
+        assert!(store.analytics_dir().join(retired).is_file());
+        clock.advance(1);
+        assert_eq!(store.retire().unwrap(), vec![retired.to_owned()]);
+    }
+
+    #[test]
+    fn retirement_recovers_an_unstamped_file_after_a_failed_publication() {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = TestClock::new(0);
+        let mut store = open(dir.path(), &clock);
+        store.publish(&update(&[(S1, 1)], "a", 0)).unwrap();
+        store.fault = Some(Fault::AfterRename);
+        assert!(store.publish(&update(&[(S1, 1)], "b", 0)).is_err());
+        drop(store);
+
+        clock.advance(RETIREMENT_DELAY_MS);
+        let mut store = open(dir.path(), &clock);
+        let retired = "live/g1.parquet";
+        assert!(store.retire().unwrap().is_empty());
+        assert!(store.analytics_dir().join(retired).is_file());
+        let manifest = read_manifest(dir.path()).unwrap().unwrap();
+        assert_eq!(manifest.unpublished[retired], RETIREMENT_DELAY_MS);
+
+        clock.advance(RETIREMENT_DELAY_MS);
+        assert_eq!(store.retire().unwrap(), vec![retired.to_owned()]);
     }
 
     #[test]

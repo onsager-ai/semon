@@ -332,12 +332,23 @@ fn local_materializers_preserve_origins_in_a_shared_store() {
     assert_eq!(machines.len(), 3);
     for (args, message) in modes {
         let (due, fresh) = seed_unpublished_dimensions(&store);
-        if args.first() == Some(&"--t3-db") {
+        let snapshot = !args.is_empty();
+        if snapshot {
             seed_compactable_labels(&store);
         }
+        let before = semon_asi::read_manifest(&store).unwrap().unwrap();
         let stdout = assert_success(materialize_with(&home, args));
         assert!(stdout.contains(message), "{stdout}");
         let manifest = semon_asi::read_manifest(&store).unwrap().unwrap();
+        if snapshot {
+            assert_eq!(manifest.generation, before.generation + 2);
+            let reported = stdout
+                .lines()
+                .find(|line| line.starts_with(message))
+                .and_then(|line| line.rsplit_once(" generation="))
+                .map(|(_, generation)| generation.parse::<u64>().unwrap());
+            assert_eq!(reported, Some(manifest.generation), "{stdout}");
+        }
         assert_retirement(&store, &manifest, &due, &fresh);
         assert!(
             manifest
@@ -348,6 +359,24 @@ fn local_materializers_preserve_origins_in_a_shared_store() {
         assert_eq!(manifest.origin_identities, shared.origin_identities);
         assert_eq!(live_rows(&store)["dim_machine"], machines);
     }
+}
+
+#[test]
+fn local_oneshot_does_not_report_success_when_retirement_fails() {
+    let home = receiver_fixture();
+    let store = home.root.join("state/analytics-store");
+    assert_success(materialize(&home));
+    let (due, _) = seed_unpublished_dimensions(&store);
+    let due = store.join("analytics").join(due);
+    fs::remove_file(&due).unwrap();
+    fs::create_dir(due).unwrap();
+
+    let output = materialize(&home);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(!output.status.success());
+    assert!(stderr.contains("analytics retirement"), "{stderr}");
+    assert!(!stdout.contains("analytics materialized"), "{stdout}");
 }
 
 #[test]
