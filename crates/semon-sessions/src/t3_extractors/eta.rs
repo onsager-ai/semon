@@ -25,6 +25,7 @@ static DURATION: LazyLock<Regex> = LazyLock::new(|| {
 });
 static DURATION_CUE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)(?:\b(?:in|eta)\s*:?\s*~?\s*|~\s*)$").unwrap());
+static SENTENCE_BREAK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[.!?]\s+").unwrap());
 static PRIVATE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r#"(?ix)
@@ -146,8 +147,8 @@ impl Extractor for EtaExtractor {
         let line = body_lines(body).find(|line| {
             self.gate(line) && (ABSOLUTE.is_match(line) || relative_minutes(line).is_some())
         })?;
-        let sentence = line
-            .split_inclusive(['!', '?'])
+        let sentence = SENTENCE_BREAK
+            .split(line)
             .find(|text| ABSOLUTE.is_match(text) || relative_minutes(text).is_some())?;
         let scrubbed = PRIVATE.replace_all(sentence.trim(), "[REDACTED]");
         Some(scrubbed.chars().take(240).collect())
@@ -368,7 +369,7 @@ mod tests {
     #[test]
     fn fallback_redacts_before_truncation() {
         let text = format!(
-            "> ETA: 09:00Z quoted\nETA: in 5m {} https://example.com/private /home/name/private ./local/file C:\\private\\file 123e4567-e89b-12d3-a456-426614174000 deadbeef token=shortvalue ghp_123example",
+            "> ETA: 09:00Z quoted\nUnrelated sentence. ETA: in 5m {} https://example.com/private /home/name/private ./local/file C:\\private\\file 123e4567-e89b-12d3-a456-426614174000 deadbeef token=shortvalue ghp_123example",
             "a ".repeat(15)
         );
         let redacted = EtaExtractor.redact_for_fallback(&text).unwrap();
