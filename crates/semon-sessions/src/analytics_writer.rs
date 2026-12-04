@@ -490,24 +490,16 @@ impl Handle {
 
     #[cfg(test)]
     pub(crate) fn wait_for_store_refusal(&self, expected: u64) {
-        let mut state = lock(&self.shared.state);
-        while !(state.store_attempts >= expected
-            && state.waiting
-            && matches!(state.status, AnalyticsWriterStatus::Refused { .. }))
-            && !state.stop
-        {
-            state = self
-                .shared
-                .changed
-                .wait(state)
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-        }
-        assert_eq!(state.store_attempts, expected);
-        assert!(state.waiting);
-        assert!(matches!(
-            state.status,
-            AnalyticsWriterStatus::Refused { .. }
-        ));
+        wait_for_test_state(
+            &self.shared,
+            |state| {
+                state.store_attempts >= expected
+                    && state.waiting
+                    && matches!(state.status, AnalyticsWriterStatus::Refused { .. })
+            },
+            "store refusal",
+        );
+        assert_eq!(lock(&self.shared.state).store_attempts, expected);
     }
 
     #[cfg(test)]

@@ -509,10 +509,12 @@ The writer's pure transition table is the authority for chain ownership:
 - **Compaction.** The writer groups files by table and date. More than 16
   level-0 files or more than 30% dead rows in a level-1 file makes it eligible.
   An older dated partition can also merge multiple files. Level-1 output
-  preserves row generations and sorts by namespace and time. CLI maintenance
-  selects and writes staged output without the analytics writer lock, then
-  checks the partition version under the lock before installing it. A concurrent
-  publication of that date defers the installation to a later pass.
+  preserves row generations and sorts by namespace and time. Received session
+  passes use this lower threshold when they publish a batch or run in watch
+  mode. Idle received one-shots still use the ordinary maintenance thresholds.
+  CLI maintenance selects and writes staged output without the analytics writer
+  lock, then checks the partition version under the lock before installing it.
+  A concurrent publication of that date defers the installation to a later pass.
 - **Retirement.** A file leaves the store 10 minutes after the first
   published generation that no longer names it. Queries hold a snapshot for at
   most their deadline plus fetch time, well under that. Watch mode schedules

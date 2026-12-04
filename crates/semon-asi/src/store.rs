@@ -360,6 +360,12 @@ impl Manifest {
             .filter(move |file| file.table == table)
     }
 
+    pub(crate) fn stamp_unpublished_at(&mut self, now: i64) {
+        for at in self.unpublished.values_mut() {
+            at.get_or_insert(now);
+        }
+    }
+
     /// Preserve published machine identity and refuse a second origin for the same machine.
     /// The published key also serves as evidence for older local publications.
     pub fn check_origin_identity(
@@ -1172,9 +1178,7 @@ impl<C: Clock> Store<C> {
         // If the writer stopped after the rename, start the grace period here.
         let now = self.clock.now_ms();
         let mut manifest = self.manifest.clone();
-        for at in manifest.unpublished.values_mut() {
-            at.get_or_insert(now);
-        }
+        manifest.stamp_unpublished_at(now);
         self.publish_manifest(manifest, None)
     }
 
@@ -1209,7 +1213,7 @@ impl<C: Clock> Store<C> {
         }
         let mut parents = BTreeSet::new();
         for path in &due {
-            let target = match checked_path(&self.analytics, path) {
+            let target = match checked_file_path(&self.analytics, path, true) {
                 Err(Error::Io(error)) if error.kind() == ErrorKind::NotFound => continue,
                 result => result?,
             };
@@ -1234,9 +1238,7 @@ impl<C: Clock> Store<C> {
         for path in &due {
             manifest.unpublished.remove(path);
         }
-        for at in manifest.unpublished.values_mut() {
-            at.get_or_insert(now);
-        }
+        manifest.stamp_unpublished_at(now);
         self.publish_manifest(manifest, None)?;
         Ok(due)
     }
@@ -1766,6 +1768,12 @@ fn validate_files(files: &[FileEntry], generation: u64, dt: Option<&str>) -> Res
 }
 
 pub(crate) fn checked_path(analytics: &Path, relative: &str) -> Result<PathBuf> {
+    checked_file_path(analytics, relative, false)
+}
+
+// Retirement passes directory leaves to unlink so a failed removal reports the
+// filesystem error. All intermediate components must still be real directories.
+fn checked_file_path(analytics: &Path, relative: &str, allow_directory: bool) -> Result<PathBuf> {
     let mut path = analytics.to_owned();
     let mut components = Path::new(relative).components().peekable();
     if !fs::symlink_metadata(&path)?.is_dir() {
@@ -1777,9 +1785,12 @@ pub(crate) fn checked_path(analytics: &Path, relative: &str) -> Result<PathBuf> 
         };
         path.push(part);
         let kind = fs::symlink_metadata(&path)?.file_type();
-        if (components.peek().is_some() && !kind.is_dir())
-            || (components.peek().is_none() && !kind.is_file())
-        {
+        let allowed = if components.peek().is_some() {
+            kind.is_dir()
+        } else {
+            kind.is_file() || (allow_directory && kind.is_dir())
+        };
+        if !allowed {
             return Err(Error::invalid("unsafe published file or directory"));
         }
     }
@@ -2751,6 +2762,35 @@ mod tests {
             ])
         );
         assert!(store.analytics_dir().join(pending).is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn retirement_refuses_symlinked_leaves_and_directories() {
+        use std::os::unix::fs::symlink;
+
+        for leaf in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let clock = TestClock::new(0);
+            let mut store = open(dir.path(), &clock);
+            store.publish(&update(&[(S1, 1)], "a", 0)).unwrap();
+            store.publish(&update(&[(S1, 1)], "b", 0)).unwrap();
+            clock.advance(RETIREMENT_DELAY_MS);
+            let due = store.analytics_dir().join("live/dt=1970-01-01/g1.parquet");
+            let at = if leaf {
+                due.as_path()
+            } else {
+                due.parent().unwrap()
+            };
+            let outside = dir.path().join("outside-analytics");
+            fs::rename(at, &outside).unwrap();
+            symlink(&outside, at).unwrap();
+
+            let before = fs::read(&due).unwrap();
+            assert!(matches!(store.retire(), Err(Error::Invalid(_))));
+            assert!(fs::symlink_metadata(at).unwrap().is_symlink());
+            assert_eq!(fs::read(&due).unwrap(), before);
+        }
     }
 
     #[test]

@@ -1,5 +1,6 @@
 use super::super::tests::{
-    catalog_fixture_projection, catalog_native_fixture, catalog_write, opened, scratch,
+    catalog_fixture_projection, catalog_native_fixture, catalog_write, opened,
+    partition_generations, scratch,
 };
 use super::*;
 use crate::SqliteAnalyticsInput;
@@ -13,6 +14,7 @@ use arrow::{
     util::display::array_value_to_string,
 };
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+use semon_asi::schema::{GEN_COLUMN, PartitionKind, SESSION_COLUMN, SESSION_GEN_COLUMN, table};
 use semon_asi::{AnalyticsInput, Clock, InputBudget, Reconciliation, SessionChange};
 use std::{
     fs::File,
@@ -61,29 +63,37 @@ fn append_claude_step(options: &crate::Options, suffix: &str) {
 }
 
 fn live_fact_rows(root: &std::path::Path, manifest: &semon_asi::Manifest) -> Vec<String> {
-    let live = semon_asi::read_live_map(root, manifest).unwrap();
+    let analytics = root.join("analytics");
+    let live: BTreeMap<_, _> = manifest
+        .partitions
+        .iter()
+        .map(|(dt, reference)| {
+            (
+                dt.as_str(),
+                partition_generations(&analytics.join(&reference.live_map)),
+            )
+        })
+        .collect();
     let partitions = semon_asi::store::read_partitions(root, manifest).unwrap();
     let mut rows = Vec::new();
-    for file in manifest
-        .global_files
+    for (dt, file) in partitions
         .iter()
-        .chain(
-            partitions
-                .values()
-                .flat_map(|partition| partition.files.iter()),
-        )
-        .filter(|file| file.table.starts_with("fact_"))
+        .flat_map(|(dt, partition)| partition.files.iter().map(move |file| (dt, file)))
+        .filter(|(_, file)| file.table.starts_with("fact_"))
     {
-        let path = root.join("analytics").join(&file.path);
+        let live_column = match table(&file.table).unwrap().partition {
+            PartitionKind::EventTime(_) => GEN_COLUMN,
+            PartitionKind::SessionGrain(_) => SESSION_GEN_COLUMN,
+            PartitionKind::None => unreachable!("partition file without a date grain"),
+        };
+        let generations_by_session = &live[dt.as_str()][live_column];
+        let path = analytics.join(&file.path);
         let builder = ParquetRecordBatchReaderBuilder::try_new(File::open(path).unwrap()).unwrap();
         for batch in builder.build().unwrap() {
             let batch = batch.unwrap();
             let schema = batch.schema();
-            let (Ok(session), Ok(generation)) =
-                (schema.index_of("session_uid"), schema.index_of("_gen"))
-            else {
-                continue;
-            };
+            let session = schema.index_of(SESSION_COLUMN).unwrap();
+            let generation = schema.index_of(GEN_COLUMN).unwrap();
             let sessions = batch
                 .column(session)
                 .as_any()
@@ -95,7 +105,8 @@ fn live_fact_rows(root: &std::path::Path, manifest: &semon_asi::Manifest) -> Vec
                 .downcast_ref::<Int64Array>()
                 .unwrap();
             for row in 0..batch.num_rows() {
-                if live.get(sessions.value(row)) != Some(&generations.value(row)) {
+                if generations_by_session.get(sessions.value(row)) != Some(&generations.value(row))
+                {
                     continue;
                 }
                 let values = (0..batch.num_columns())
@@ -426,17 +437,8 @@ fn analytics_writer_second_failed_reload_latches_after_one_notification() {
     handle.wait_for_publishes(1);
     handle.wait_for_idle_wait();
     let manifest = semon_asi::read_manifest(&store_root).unwrap().unwrap();
-    let partitions = semon_asi::store::read_partitions(&store_root, &manifest).unwrap();
-    let dimension = manifest
-        .global_files
-        .iter()
-        .chain(
-            partitions
-                .values()
-                .flat_map(|partition| partition.files.iter()),
-        )
-        .find(|file| file.table == "dim_session")
-        .unwrap();
+    // Publication reads the current global dimensions before merging new rows.
+    let dimension = manifest.files_of("dim_machine").next().unwrap();
     std::fs::write(
         store_root.join("analytics").join(&dimension.path),
         b"corrupt synthetic parquet",

@@ -5,7 +5,7 @@ use std::sync::{
     atomic::{AtomicI64, Ordering},
 };
 
-use arrow::array::{Array, Int64Array, StringArray, TimestampMillisecondArray};
+use arrow::array::{Int64Array, StringArray, TimestampMillisecondArray};
 use arrow::util::display::array_value_to_string;
 use parquet::arrow::arrow_reader::{ParquetRecordBatchReader, ParquetRecordBatchReaderBuilder};
 use semon_asi::schema::{GEN_COLUMN, Kind, PartitionKind, SESSION_COLUMN, SESSION_GEN_COLUMN};
@@ -166,43 +166,12 @@ fn drain(store: &mut Store<TestClock>, input: &mut ObservedInput, budget: InputB
 }
 
 type Rows = BTreeMap<String, BTreeMap<Vec<Option<String>>, usize>>;
-type Generations = BTreeMap<&'static str, BTreeMap<String, i64>>;
 
 fn parquet_batches(path: &Path) -> ParquetRecordBatchReader {
     ParquetRecordBatchReaderBuilder::try_new(fs::File::open(path).unwrap())
         .unwrap()
         .build()
         .unwrap()
-}
-
-fn partition_generations(path: &Path) -> Generations {
-    let mut live = BTreeMap::from([
-        (GEN_COLUMN, BTreeMap::new()),
-        (SESSION_GEN_COLUMN, BTreeMap::new()),
-    ]);
-    for batch in parquet_batches(path) {
-        let batch = batch.unwrap();
-        let uids = batch
-            .column_by_name(SESSION_COLUMN)
-            .unwrap()
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .unwrap();
-        for (column, generations) in &mut live {
-            let stamps = batch
-                .column_by_name(column)
-                .unwrap()
-                .as_any()
-                .downcast_ref::<Int64Array>()
-                .unwrap();
-            for row in 0..batch.num_rows() {
-                if stamps.is_valid(row) {
-                    generations.insert(uids.value(row).to_owned(), stamps.value(row));
-                }
-            }
-        }
-    }
-    live
 }
 
 // Compare actual live Parquet rows, including dimensions, ignoring only the

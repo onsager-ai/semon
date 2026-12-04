@@ -662,6 +662,16 @@ impl Materialization<'_> {
                 .is_none_or(|limit| started.elapsed() < limit)
         {
             let control = work_control(stop, progress, "compacting analytics partitions".into());
+            // Keep ordinary maintenance on idle one-shots. Coalesce small
+            // cold partitions during publication or periodic watch passes.
+            let policy = if args.watch.is_none() && batches == 0 {
+                semon_asi::CompactionPolicy {
+                    cold_partition_max_files: usize::MAX,
+                    ..Default::default()
+                }
+            } else {
+                semon_asi::CompactionPolicy::default()
+            };
             let cancelled = || {
                 control.is_stopped()
                     || args
@@ -671,7 +681,7 @@ impl Materialization<'_> {
             let result = semon_asi::compact_off_lock(
                 root,
                 &SystemClock,
-                &semon_asi::CompactionPolicy::default(),
+                &policy,
                 args.lock_wait,
                 cancelled,
                 || control.tick(),

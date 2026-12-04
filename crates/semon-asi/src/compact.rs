@@ -204,6 +204,11 @@ pub fn compact_off_lock(
         current.unpublished.entry(path).or_default();
     }
     commit_manifest(&analytics, &current)?;
+    if current.unpublished.values().any(Option::is_none) {
+        // Start the grace period after the replacement manifest is visible.
+        current.stamp_unpublished_at(clock.now_ms());
+        commit_manifest(&analytics, &current)?;
+    }
     drop(lock);
     Ok(Some(current.generation))
 }
@@ -783,6 +788,9 @@ mod tests {
         );
         assert_eq!(READS.with(|reads| reads.get()), 0);
         let store = Store::open_with_clock(dir.path(), clock).unwrap();
+        let unpublished = &store.manifest().unpublished;
+        assert!(!unpublished.is_empty());
+        assert!(unpublished.values().all(|at| *at == Some(store.now_ms())));
         assert_eq!(levels(&store, 1).len(), 1);
         assert!(levels(&store, 0).is_empty());
         assert_eq!(live_steps(&store).len(), 2);
