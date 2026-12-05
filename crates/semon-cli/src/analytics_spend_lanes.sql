@@ -1,5 +1,5 @@
 , day_usage AS (
-    SELECT DISTINCT lane_key FROM priced_raw WHERE lane_key IS NOT NULL
+    SELECT DISTINCT lane_key FROM priced_raw WHERE lane_key IS NOT NULL AND ts <= epoch_ms(CAST($1 AS BIGINT))
 ), lane_hosts AS (
     SELECT lane_key, lower(coalesce(json_extract_string(hosts, concat('/', lane_key.machine)),
            m.display_name, lane_key.machine)) AS host

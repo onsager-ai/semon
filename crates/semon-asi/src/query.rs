@@ -1,5 +1,4 @@
-//! Local, body-free SQL execution. Every public request is run in a disposable
-//! `semon asi query-worker` process; embedding the engine in a server is not supported.
+//! Local, body-free SQL execution in bounded subprocesses.
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -14,6 +13,10 @@ mod ast;
 mod engine;
 #[cfg(unix)]
 mod process;
+#[cfg(unix)]
+mod warm;
+#[cfg(unix)]
+pub use warm::{WorkerPool, warm_worker_stdio};
 
 pub use crate::reference::{FUNCTIONS, SEMANTIC_VIEWS, SemanticView};
 

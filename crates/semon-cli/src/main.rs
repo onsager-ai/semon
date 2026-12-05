@@ -41,6 +41,10 @@ fn main() -> ExitCode {
     if env::args().skip(1).eq(["asi", "query-worker"]) {
         return ExitCode::from(semon_asi::query::worker_stdio() as u8);
     }
+    #[cfg(all(feature = "asi-query", unix))]
+    if env::args().skip(1).eq(["asi", "query-worker", "--warm"]) {
+        return ExitCode::from(semon_asi::query::warm_worker_stdio() as u8);
+    }
     match parse_args().and_then(run) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
@@ -1758,10 +1762,12 @@ fn run_receive(args: ReceiveArgs) -> Result<(), String> {
                 std::sync::Arc::new(semon_push::read_token::Access(options.dir.clone())),
             );
             #[cfg(feature = "asi-query")]
-            let viewer = viewer.with_analytics(std::sync::Arc::new(analytics_api::Reports::new(
-                analytics,
-                Some(options.dir.clone()),
-            )?));
+            let viewer = {
+                let reports = analytics_api::Reports::new(analytics, Some(options.dir.clone()))?;
+                #[cfg(unix)]
+                let reports = reports.with_warm_workers();
+                viewer.with_analytics(std::sync::Arc::new(reports))
+            };
             let server = server.with_viewer(viewer)?;
             let address = server
                 .local_addr()

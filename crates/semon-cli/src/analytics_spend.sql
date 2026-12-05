@@ -102,9 +102,11 @@
     GROUP BY l.last_turn, now_utc, quota_observed
 
 )
+/* report watermark */
 SELECT 'cost' AS section, CAST(to_json(c) AS VARCHAR) AS payload FROM costs c
 UNION ALL SELECT 'quota', CAST(to_json(q) AS VARCHAR) FROM quota q
 UNION ALL SELECT 'freshness', CAST(to_json(f) AS VARCHAR) FROM freshness f
 UNION ALL SELECT 'host_provider', CAST(to_json(h) AS VARCHAR) FROM host_provider h
 UNION ALL SELECT 't3_source', CAST(to_json(t) AS VARCHAR) FROM t3_sources t
 UNION ALL SELECT 'source_freshness', CAST(to_json(s) AS VARCHAR) FROM source_freshness s
+/* watermark result */
