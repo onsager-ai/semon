@@ -476,6 +476,38 @@ Grain: One UTC day, machine, harness and activity provider. Kind: `dimension`.
 | `steps` | `integer` | false | `number` | `rows` |  | Exclusive steps included in activity. |
 | `turns` | `integer` | false | `number` | `rows` |  | Managed Antigravity turns included in activity. |
 
+### `agg_task_usage`
+
+Grain: One live exclusive step or managed Google turn for task attribution. Kind: `dimension`. Hive partition column: `dt` (UTC attribution date, text).
+
+| Column | Type | Nullable | Class | Unit | Values | Description |
+| --- | --- | --- | --- | --- | --- | --- |
+| `session_uid` | `text` | false | `key` |  |  | Qualified native session UID. |
+| `machine_key` | `text` | false | `key` |  |  | Machine owning the native session. |
+| `harness_key` | `text` | false | `key` |  |  | Native harness. |
+| `native_session_id` | `text` | false | `key` |  |  | Origin-local native session identifier. |
+| `thread_id` | `text` | true | `key` |  |  | T3 thread bound to the managed turn. |
+| `attributed_at` | `timestamp_ms_utc` | false | `time` |  |  | Exact attribution time, from the step or turn start. |
+| `as_of` | `timestamp_ms_utc` | false | `time` |  |  | Exact catalog lookup time, from the step start or turn end when available. |
+| `is_turn` | `boolean` | false | `enum` |  |  | True for managed Google turns. |
+| `eligible_google_id` | `text` | true | `key` |  |  | Google model ID for a turn eligible for catalog pricing. |
+| `model_key` | `text` | true | `key` |  |  | Execution model used for step pricing. |
+| `model_alias` | `text` | true | `name` |  |  | Execution model alias used for step pricing. |
+| `provider` | `text` | false | `name` |  |  | Native billing provider. |
+| `speed` | `text` | true | `name` |  |  | Reported pricing speed. |
+| `service_tier` | `text` | true | `name` |  |  | Reported service tier. |
+| `split_unknown` | `boolean` | false | `enum` |  |  | Cache write TTL split is unknown. |
+| `cache_unknown` | `boolean` | false | `enum` |  |  | Cached input split is unknown. |
+| `prompt_size_tokens` | `integer` | true | `number` | `tokens` |  | Exact prompt size used to select a context tier. |
+| `input_tokens` | `integer` | false | `number` | `tokens` |  | Uncached input before the cache proxy split. |
+| `output_tokens` | `integer` | false | `number` | `tokens` |  | Output quantity for pricing. |
+| `cache_read_tokens` | `integer` | false | `number` | `tokens` |  | Cache read quantity for pricing. |
+| `cache_write_5m_tokens` | `integer` | false | `number` | `tokens` |  | Five-minute cache write quantity. |
+| `cache_write_1h_tokens` | `integer` | false | `number` | `tokens` |  | One-hour cache write quantity. |
+| `web_search_requests` | `integer` | false | `number` | `requests` |  | Billed web searches. |
+| `tokens` | `integer` | false | `number` | `tokens` |  | Total tokens for task attribution, including unpriced usage. |
+| `override_usd` | `float` | true | `number` | `usd` |  | Verified custody cost, used only if catalog pricing is unavailable. |
+
 ## Semantic views
 
 ### `v_price_wide`

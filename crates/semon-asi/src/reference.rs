@@ -8,10 +8,10 @@ use std::fmt::Write;
 use crate::schema::{
     ACTIVITY, ASI_SCHEMA_VERSION, COMPACTION_TRIGGER, COMPUTATION_STATUS, CONTEXT_BAND, Class,
     Column, DIM_SESSION, FACT_LABEL, FACT_STEP, FACT_TURN, FAST_MODE, INITIATOR, Kind,
-    PARENT_METHOD, PRICE_SOURCE, PRICE_UNIT, RATE_KIND, RATE_STATUS, ROLE, SOURCE_STATUS, STATUS,
-    STEP_COVERAGE, T3_RUN_STATUS, T3_THREAD_ROLE, T3_WAIT_KIND, T3_WAIT_STATUS, TARGET_TYPE,
-    TRIGGER, Table, Type, USAGE_COVERAGE, USAGE_OWNER, V9_FACT_SESSION, WASTE_KIND,
-    table as schema_table,
+    PARENT_METHOD, PRICE_SOURCE, PRICE_UNIT, PartitionKind, RATE_KIND, RATE_STATUS, ROLE,
+    SOURCE_STATUS, STATUS, STEP_COVERAGE, T3_RUN_STATUS, T3_THREAD_ROLE, T3_WAIT_KIND,
+    T3_WAIT_STATUS, TARGET_TYPE, TRIGGER, Table, Type, USAGE_COVERAGE, USAGE_OWNER,
+    V9_FACT_SESSION, WASTE_KIND, table as schema_table,
 };
 
 use crate::read_pricing::{
@@ -658,14 +658,19 @@ pub fn markdown() -> String {
     for definition in crate::schema::TABLES {
         writeln!(
             output,
-            "\n### `{}`\n\nGrain: {} Kind: `{}`.{}",
+            "\n### `{}`\n\nGrain: {} Kind: `{}`.{}{}",
             definition.name,
             definition.grain,
             kind_name(definition.kind),
             definition
                 .sort_time
                 .map(|time| format!(" Sort time: `{time}`."))
-                .unwrap_or_default()
+                .unwrap_or_default(),
+            if definition.partition == PartitionKind::DerivedDt {
+                " Hive partition column: `dt` (UTC attribution date, text)."
+            } else {
+                ""
+            }
         )
         .unwrap();
         output.push_str("\n| Column | Type | Nullable | Class | Unit | Values | Description |\n| --- | --- | --- | --- | --- | --- | --- |\n");
@@ -814,6 +819,9 @@ fn push_table_json(output: &mut String, table: &Table, indent: usize) {
         Some(value) => push_json(output, value),
         None => output.push_str("null"),
     };
+    if table.partition == PartitionKind::DerivedDt {
+        output.push_str(", \"hive_partition_column\": \"dt\"");
+    }
     output.push_str(", \"columns\": [");
     for (index, column) in table.columns.iter().enumerate() {
         if index > 0 {

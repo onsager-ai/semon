@@ -450,7 +450,11 @@ fn project_row(
     // and the local report rollups stay within the origin.
     if matches!(
         table.name,
-        "fact_label" | "dim_price_override" | "agg_usage_daily" | "agg_activity_daily"
+        "fact_label"
+            | "dim_price_override"
+            | "agg_usage_daily"
+            | "agg_activity_daily"
+            | "agg_task_usage"
     ) {
         return Err(GovernanceError::Denied);
     }
@@ -636,7 +640,11 @@ fn known_export_field(name: &str) -> bool {
         && schema::TABLES.iter().any(|table| {
             !matches!(
                 table.name,
-                "fact_label" | "dim_price_override" | "agg_usage_daily" | "agg_activity_daily"
+                "fact_label"
+                    | "dim_price_override"
+                    | "agg_usage_daily"
+                    | "agg_activity_daily"
+                    | "agg_task_usage"
             ) && table
                 .column(name)
                 .is_some_and(|column| column.class != Class::Body)
@@ -1225,14 +1233,19 @@ mod tests {
         for destination in [Destination::Receiver, Destination::Hub] {
             let grant = authority(destination, &["machine_key"]);
             let row = object(serde_json::json!({"machine_key": "box"}));
-            for table in ["agg_usage_daily", "agg_activity_daily"] {
+            for table in ["agg_usage_daily", "agg_activity_daily", "agg_task_usage"] {
                 assert!(matches!(
                     project_row(&grant, table, &row),
                     Err(GovernanceError::Denied)
                 ));
             }
         }
-        for field in ["override_usd", "has_override", "last_ingest"] {
+        for field in [
+            "override_usd",
+            "has_override",
+            "last_ingest",
+            "attributed_at",
+        ] {
             assert!(!known_export_field(field), "{field}");
         }
     }

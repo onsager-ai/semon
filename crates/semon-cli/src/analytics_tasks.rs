@@ -365,7 +365,7 @@ fn spend_request(windows: &[Value], hosts: &str) -> Request {
     let max_dt =
         semon_asi::schema::dt_from_ms(windows.iter().filter_map(|w| w["ended"].as_i64()).max());
     Request {
-        query: SQL.to_owned(),
+        query: semon_asi::read_pricing::task_usage_query(SQL),
         params: vec![
             json!(json!(windows).to_string()),
             json!(hosts),
@@ -687,6 +687,13 @@ pub(crate) fn report(
             hosts.insert(origin, host.clone());
         }
     }
+    if !tasks.is_empty() && !manifest.task_usage_current() {
+        return Err(unavailable("task_usage"));
+    }
+    let hosts: Vec<_> = hosts
+        .into_iter()
+        .map(|(machine_key, host)| json!({"machine_key": machine_key, "host": host}))
+        .collect();
     load_spend(&mut tasks, &json!(hosts).to_string(), |request| {
         backend.query(&manifest, request)
     })?;
@@ -1008,3 +1015,7 @@ mod tests {
         assert_eq!(active_minutes(&task, [&run, &run].into_iter()), 3.0);
     }
 }
+
+#[cfg(test)]
+#[path = "analytics_tasks_tests.rs"]
+mod spend_tests;

@@ -2,8 +2,11 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
+use std::sync::Arc;
 
-use arrow::array::{Array, BooleanArray, Float64Array};
+use arrow::array::{
+    Array, BooleanArray, Float64Array, Int64Array, StringArray, TimestampMillisecondArray,
+};
 use arrow::compute::{concat_batches, filter_record_batch};
 use arrow::record_batch::RecordBatch;
 use serde::{Deserialize, Serialize};
@@ -12,12 +15,12 @@ use crate::parquet_io::{int_column, read_batches, string_column, visit_batches};
 use crate::projection::{Cell, Row};
 use crate::publish::rows_to_batch;
 use crate::schema::{
-    AGG_ACTIVITY_DAILY, AGG_USAGE_DAILY, DIM_PRICE, DIM_PRICE_OVERRIDE, DIM_SESSION, FACT_STEP,
-    GEN_COLUMN, SESSION_COLUMN, UNKNOWN_DT, dt_from_ms,
+    AGG_ACTIVITY_DAILY, AGG_TASK_USAGE, AGG_USAGE_DAILY, DIM_PRICE, DIM_PRICE_OVERRIDE,
+    DIM_SESSION, FACT_STEP, GEN_COLUMN, SESSION_COLUMN, UNKNOWN_DT, dt_from_ms,
 };
 use crate::store::{
     LiveIndex, LivePartition, Manifest, TableBatch, checked_path, read_partition,
-    read_partition_live, time_column, write_level0,
+    read_partition_live, task_usage_dt, time_column, write_level0,
 };
 use crate::{Error, Result};
 
@@ -75,6 +78,24 @@ pub(crate) fn stale_days(manifest: &Manifest) -> BTreeSet<String> {
                     || manifest.rollup_days.get(*dt).is_none_or(|day| {
                         day.source_generation != source_generation(&reference.live_map)
                     }))
+        })
+        .map(|(dt, _)| dt.clone())
+        .collect()
+}
+
+pub(crate) fn stale_task_usage_days(manifest: &Manifest) -> BTreeSet<String> {
+    let written: HashMap<_, _> = manifest
+        .files_of(AGG_TASK_USAGE.name)
+        .filter_map(|file| Some((task_usage_dt(file)?, file.generation)))
+        .collect();
+    manifest
+        .partitions
+        .iter()
+        .filter(|(dt, reference)| {
+            dt.as_str() != UNKNOWN_DT
+                && written
+                    .get(dt.as_str())
+                    .is_none_or(|&generation| generation < source_generation(&reference.live_map))
         })
         .map(|(dt, _)| dt.clone())
         .collect()
@@ -238,6 +259,7 @@ pub(crate) fn override_days(
 struct Session {
     machine: String,
     harness: String,
+    native_id: String,
 }
 
 fn event_is_live(live: &LivePartition, uid: &str, generation: i64) -> bool {
@@ -303,13 +325,16 @@ pub(crate) fn changed_session_days(
         let ids = string_column(&item.batch, SESSION_COLUMN)?;
         let machines = string_column(&item.batch, "machine_key")?;
         let harnesses = string_column(&item.batch, "harness_key")?;
+        let native_ids = string_column(&item.batch, "native_session_id")?;
         for (row, uid) in ids.iter().enumerate() {
             let Some(uid) = uid.filter(|uid| candidates.contains(uid)) else {
                 continue;
             };
             let old = previous.remove(uid);
             if old.is_none_or(|old| {
-                old.machine != machines.value(row) || old.harness != harnesses.value(row)
+                old.machine != machines.value(row)
+                    || old.harness != harnesses.value(row)
+                    || old.native_id != native_ids.value(row)
             }) {
                 changed.insert(uid.to_owned());
             }
@@ -357,12 +382,19 @@ fn read_session_rows(
             let path = checked_path(analytics, &file.path)?;
             visit_batches(
                 &path,
-                Some(&[SESSION_COLUMN, GEN_COLUMN, "machine_key", "harness_key"]),
+                Some(&[
+                    SESSION_COLUMN,
+                    GEN_COLUMN,
+                    "machine_key",
+                    "harness_key",
+                    "native_session_id",
+                ]),
                 |batch| {
                     let ids = string_column(&batch, SESSION_COLUMN)?;
                     let generations = int_column(&batch, GEN_COLUMN)?;
                     let machines = string_column(&batch, "machine_key")?;
                     let harnesses = string_column(&batch, "harness_key")?;
+                    let native_ids = string_column(&batch, "native_session_id")?;
                     for row in 0..batch.num_rows() {
                         let uid = ids.value(row);
                         if needed.contains(uid)
@@ -374,6 +406,7 @@ fn read_session_rows(
                                 Session {
                                     machine: machines.value(row).to_owned(),
                                     harness: harnesses.value(row).to_owned(),
+                                    native_id: native_ids.value(row).to_owned(),
                                 },
                             );
                         }
@@ -499,10 +532,106 @@ fn usage_row(dt: &str, key: UsageKey, usage: Usage) -> Row {
     row
 }
 
+struct TaskRow {
+    session_uid: String,
+    thread_id: Option<String>,
+    attributed_at: i64,
+    as_of: i64,
+    is_turn: bool,
+    eligible_google_id: Option<String>,
+    model_key: Option<String>,
+    model_alias: Option<String>,
+    provider: String,
+    speed: Option<String>,
+    service_tier: Option<String>,
+    split_unknown: bool,
+    cache_unknown: bool,
+    prompt_size_tokens: Option<i64>,
+    quantities: [i64; 6],
+    tokens: i64,
+    override_usd: Option<f64>,
+}
+
+fn task_batch(mut rows: Vec<TaskRow>, sessions: &HashMap<String, Session>) -> Result<RecordBatch> {
+    rows.sort_unstable_by(|a, b| (&a.session_uid, a.as_of).cmp(&(&b.session_uid, b.as_of)));
+    let rows = rows.as_slice();
+    let session = |row: &TaskRow| &sessions[&row.session_uid];
+    let times = |get: fn(&TaskRow) -> i64| {
+        Arc::new(
+            TimestampMillisecondArray::from_iter_values(rows.iter().map(get)).with_timezone("UTC"),
+        )
+    };
+    let quantities = (0..STEP_QUANTITIES.len()).map(|i| {
+        Arc::new(Int64Array::from_iter_values(
+            rows.iter().map(|r| r.quantities[i]),
+        )) as arrow::array::ArrayRef
+    });
+    let mut columns: Vec<arrow::array::ArrayRef> = vec![
+        Arc::new(StringArray::from_iter_values(
+            rows.iter().map(|r| r.session_uid.as_str()),
+        )),
+        Arc::new(StringArray::from_iter_values(
+            rows.iter().map(|r| session(r).machine.as_str()),
+        )),
+        Arc::new(StringArray::from_iter_values(
+            rows.iter().map(|r| session(r).harness.as_str()),
+        )),
+        Arc::new(StringArray::from_iter_values(
+            rows.iter().map(|r| session(r).native_id.as_str()),
+        )),
+        Arc::new(StringArray::from_iter(
+            rows.iter().map(|r| r.thread_id.as_deref()),
+        )),
+        times(|r| r.attributed_at),
+        times(|r| r.as_of),
+        Arc::new(BooleanArray::from_iter(
+            rows.iter().map(|r| Some(r.is_turn)),
+        )),
+        Arc::new(StringArray::from_iter(
+            rows.iter().map(|r| r.eligible_google_id.as_deref()),
+        )),
+        Arc::new(StringArray::from_iter(
+            rows.iter().map(|r| r.model_key.as_deref()),
+        )),
+        Arc::new(StringArray::from_iter(
+            rows.iter().map(|r| r.model_alias.as_deref()),
+        )),
+        Arc::new(StringArray::from_iter_values(
+            rows.iter().map(|r| r.provider.as_str()),
+        )),
+        Arc::new(StringArray::from_iter(
+            rows.iter().map(|r| r.speed.as_deref()),
+        )),
+        Arc::new(StringArray::from_iter(
+            rows.iter().map(|r| r.service_tier.as_deref()),
+        )),
+        Arc::new(BooleanArray::from_iter(
+            rows.iter().map(|r| Some(r.split_unknown)),
+        )),
+        Arc::new(BooleanArray::from_iter(
+            rows.iter().map(|r| Some(r.cache_unknown)),
+        )),
+        Arc::new(Int64Array::from_iter(
+            rows.iter().map(|r| r.prompt_size_tokens),
+        )),
+    ];
+    columns.extend(quantities);
+    columns.extend([
+        Arc::new(Int64Array::from_iter_values(rows.iter().map(|r| r.tokens)))
+            as arrow::array::ArrayRef,
+        Arc::new(Float64Array::from_iter(rows.iter().map(|r| r.override_usd))),
+    ]);
+    Ok(RecordBatch::try_new(
+        Arc::new(AGG_TASK_USAGE.arrow_schema()),
+        columns,
+    )?)
+}
+
 #[derive(Default)]
 struct Daily {
     usage: BTreeMap<UsageKey, Usage>,
     activity: BTreeMap<(String, String, String), Activity>,
+    tasks: Option<Vec<TaskRow>>,
 }
 
 impl Daily {
@@ -597,6 +726,27 @@ impl Daily {
                 nonzero: quantities.map(|value| value != 0),
                 has_override: custody.is_some(),
             };
+            if let Some(tasks) = &mut self.tasks {
+                tasks.push(TaskRow {
+                    session_uid: uid.to_owned(),
+                    thread_id: None,
+                    attributed_at: ts,
+                    as_of: ts,
+                    is_turn: false,
+                    eligible_google_id: None,
+                    model_key: Some(key.model.clone()),
+                    model_alias: key.alias.clone(),
+                    provider: provider.value(row).to_owned(),
+                    speed: key.speed.clone(),
+                    service_tier: key.service_tier.clone(),
+                    split_unknown: key.split_unknown,
+                    cache_unknown,
+                    prompt_size_tokens: Some(prompt),
+                    quantities,
+                    tokens,
+                    override_usd: custody,
+                });
+            }
             self.usage
                 .entry(key)
                 .or_default()
@@ -616,6 +766,8 @@ impl Daily {
         let started = time_column(batch, "started_at")?;
         let ended = time_column(batch, "ended_at")?;
         let runs = string_column(batch, "run_id")?;
+        let threads = string_column(batch, "thread_id")?;
+        let prompt = int_column(batch, "prompt_size_tokens")?;
         let executed = string_column(batch, "executed_model")?;
         let selected = string_column(batch, "selected_model")?;
         let status = string_column(batch, "usage_status")?;
@@ -701,6 +853,31 @@ impl Daily {
             } else {
                 ts
             };
+            // The raw turn view keeps unpriced managed turns in attribution totals.
+            if let Some(tasks) = &mut self.tasks
+                && session.is_some()
+                && threads.is_valid(row)
+            {
+                tasks.push(TaskRow {
+                    session_uid: uid.to_owned(),
+                    thread_id: optional_text(threads, row),
+                    attributed_at: ts,
+                    as_of,
+                    is_turn: true,
+                    eligible_google_id: eligible.then(|| google_id.to_owned()),
+                    model_key: None,
+                    model_alias: None,
+                    provider: "google".into(),
+                    speed: optional_text(speeds, row),
+                    service_tier: optional_text(tiers, row),
+                    split_unknown: false,
+                    cache_unknown: false,
+                    prompt_size_tokens: prompt.is_valid(row).then(|| prompt.value(row)),
+                    quantities: [fresh, generated, read, 0, 0, 0],
+                    tokens,
+                    override_usd: None,
+                });
+            }
             let key = UsageKey {
                 machine: session.map(|session| session.machine.clone()),
                 harness: "antigravity".into(),
@@ -751,17 +928,33 @@ fn bool_column<'a>(batch: &'a RecordBatch, name: &str) -> Result<&'a BooleanArra
         .ok_or_else(|| Error::invalid(format!("column {name} is missing or not boolean")))
 }
 
+pub(crate) enum RefreshDays {
+    Facts {
+        sessions: BTreeSet<String>,
+        pricing: BTreeSet<String>,
+    },
+    Overrides(BTreeSet<String>),
+}
+
 pub(crate) fn refresh(
     analytics: &Path,
     manifest: &mut Manifest,
     index: &LiveIndex,
     pending: &[(String, Option<String>)],
-    session_days: BTreeSet<String>,
-    usage_days: BTreeSet<String>,
+    refresh: RefreshDays,
 ) -> Result<()> {
     let mut stale = stale_days(manifest);
-    stale.extend(session_days);
-    let dates: BTreeSet<_> = stale.union(&usage_days).cloned().collect();
+    let (usage_days, task_days) = match refresh {
+        RefreshDays::Facts { sessions, pricing } => {
+            let mut task_days = stale_task_usage_days(manifest);
+            task_days.extend(sessions.iter().cloned());
+            stale.extend(sessions);
+            (pricing, task_days)
+        }
+        RefreshDays::Overrides(days) => (days.clone(), days),
+    };
+    let usage_days: BTreeSet<_> = stale.union(&usage_days).cloned().collect();
+    let dates: BTreeSet<_> = usage_days.union(&task_days).cloned().collect();
     if dates.is_empty() {
         return Ok(());
     }
@@ -786,10 +979,25 @@ pub(crate) fn refresh(
     let overrides = read_overrides(analytics, manifest)?;
     let mut usage = Vec::new();
     let mut activity = Vec::new();
+    if !task_days.is_empty() {
+        manifest.global_files.retain(|file| {
+            if file.table == AGG_TASK_USAGE.name
+                && task_usage_dt(file).is_some_and(|dt| task_days.contains(dt))
+            {
+                manifest.unpublished.entry(file.path.clone()).or_default();
+                false
+            } else {
+                true
+            }
+        });
+    }
     for (dt, entries) in &live {
         let reference = &manifest.partitions[dt];
         let partition = read_partition(analytics, manifest.generation, dt, reference)?;
-        let mut daily = Daily::default();
+        let mut daily = Daily {
+            tasks: task_days.contains(dt).then(Vec::new),
+            ..Daily::default()
+        };
         for file in &partition.files {
             let columns = match file.table.as_str() {
                 "fact_step" => &[
@@ -820,6 +1028,8 @@ pub(crate) fn refresh(
                     "started_at",
                     "ended_at",
                     "run_id",
+                    "thread_id",
+                    "prompt_size_tokens",
                     "executed_model",
                     "selected_model",
                     "usage_status",
@@ -842,6 +1052,19 @@ pub(crate) fn refresh(
                     daily.turns(&batch, entries, &sessions)
                 }
             })?;
+        }
+        if let Some(tasks) = daily.tasks {
+            let generation = manifest.generation;
+            manifest.global_files.push(write_level0(
+                analytics,
+                &AGG_TASK_USAGE,
+                &task_batch(tasks, &sessions)?,
+                format!("{}/dt={dt}/g{generation}.parquet", AGG_TASK_USAGE.name),
+                generation,
+            )?);
+        }
+        if !usage_days.contains(dt) {
+            continue;
         }
         let latest_turn_ms = daily
             .activity
@@ -884,7 +1107,7 @@ pub(crate) fn refresh(
         let dates = if table.name == AGG_ACTIVITY_DAILY.name {
             &stale
         } else {
-            &dates
+            &usage_days
         };
         if dates.is_empty() {
             continue;

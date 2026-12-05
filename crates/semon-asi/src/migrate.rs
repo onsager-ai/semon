@@ -235,8 +235,10 @@ pub fn migrate_v9_to_v10(
         &mut manifest,
         &rollup_index,
         &[],
-        BTreeSet::new(),
-        BTreeSet::new(),
+        crate::rollups::RefreshDays::Facts {
+            sessions: BTreeSet::new(),
+            pricing: BTreeSet::new(),
+        },
     )?;
     copy_sidecars(&from, &to, &source, &analytics)?;
     commit_manifest(&analytics, &manifest)?;
@@ -355,7 +357,7 @@ fn visit_live(
 fn v9_table(name: &str) -> Option<&'static Table> {
     match name {
         "fact_session" => Some(&V9_FACT_SESSION),
-        "dim_price_override" | "agg_usage_daily" | "agg_activity_daily" => None,
+        "dim_price_override" | "agg_usage_daily" | "agg_activity_daily" | "agg_task_usage" => None,
         _ => storage_table(name),
     }
 }
@@ -1209,6 +1211,8 @@ pub(crate) mod tests {
             (3, 1, 3, 3)
         );
         let mut store = Store::open_with_clock(&destination, TestClock::new(0)).unwrap();
+        assert!(store.manifest().task_usage_current());
+        assert_eq!(store.manifest().files_of("agg_task_usage").count(), 2);
         let checkpoint: serde_json::Value =
             serde_json::from_str(&store.manifest().checkpoints["m"]).unwrap();
         assert_eq!(

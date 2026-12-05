@@ -1,5 +1,19 @@
 use super::*;
-use std::fs;
+use std::{fs, path::Path};
+
+fn report_at(
+    path: Option<&Path>,
+    params: &BTreeMap<String, String>,
+    load_runs: impl FnOnce(i64) -> Option<QueryResult>,
+    now: DateTime<Utc>,
+) -> Result<Value, Value> {
+    super::report_at(
+        &PilotEvents::new(path.map(Path::to_path_buf)),
+        params,
+        load_runs,
+        now,
+    )
+}
 
 const DISPATCHED: &str = "2026-12-03T00:00:00Z";
 const STOPPED: &str = "2026-12-03T01:00:00Z";
@@ -325,5 +339,36 @@ fn rejects_invalid_query_params_before_reading_sources() {
     for days in ["1", "90"] {
         let params = BTreeMap::from([("days".into(), days.into())]);
         assert!(report_at(None, &params, no_query, now()).is_ok());
+    }
+}
+
+#[test]
+fn pilot_cache_reuses_parsed_events_and_evicts_a_changed_or_missing_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pilot-events.jsonl");
+    let events = PilotEvents::new(Some(path.clone()));
+    fs::write(&path, dispatch("first").to_string()).unwrap();
+    let first = events.load().unwrap().unwrap();
+    assert!(Arc::ptr_eq(&first, &events.load().unwrap().unwrap()));
+
+    let replacement = dir.path().join("replacement");
+    fs::write(&replacement, dispatch("second").to_string()).unwrap();
+    fs::rename(&replacement, &path).unwrap();
+    let second = events.load().unwrap().unwrap();
+    assert!(!Arc::ptr_eq(&first, &second));
+    assert_eq!(second.attempts[0].attempt_id, "second");
+
+    fs::remove_file(&path).unwrap();
+    assert!(events.load().unwrap().is_none());
+    assert!(events.cached.lock().unwrap().is_none());
+
+    #[cfg(unix)]
+    {
+        fs::write(&path, dispatch("third").to_string()).unwrap();
+        assert!(events.load().unwrap().is_some());
+        fs::rename(&path, &replacement).unwrap();
+        std::os::unix::fs::symlink(replacement, &path).unwrap();
+        assert!(events.load().is_err());
+        assert!(events.cached.lock().unwrap().is_none());
     }
 }

@@ -91,35 +91,21 @@ macro_rules! token_cost {
     };
 }
 
-macro_rules! step_cost_sql {
-    ($input:literal, $result:literal $(, $tail:expr)*) => {
-        concat!(
-            "WITH usage_facts AS NOT MATERIALIZED (", $input, r#"
-), distinct_selectors AS (
-    -- Keep dt in every selector so the date filter reaches both fact scans.
-    SELECT DISTINCT dt, provider, model_key, model_alias, service_tier, speed, split_unknown, cache_unknown
-    FROM usage_facts
-), selector_models AS (
-    SELECT f.*,
-        provider = 'google' OR starts_with(model_key, 'google/') AS google_step,
+// Shared step selectors and component math for raw, daily and matched task usage.
+macro_rules! step_selector_models {
+    () => {
+        r#"provider = 'google' OR starts_with(model_key, 'google/') AS google_step,
         starts_with(model_key, 'onsager/codex/') AS codex_gateway,
         contains(model_key, '/') AS routed,
         CASE WHEN starts_with(model_key, 'google/') THEN substr(model_key, 8) ELSE model_key END AS google_id,
         CASE WHEN starts_with(model_key, 'group/auto-') THEN substr(model_key, 12)
-             ELSE split_part(model_key, '/', -1) END AS native_id
-    FROM distinct_selectors f
-), selector_candidates AS (
-    SELECT f.dt, f.provider AS f_provider, f.model_key AS f_model_key, f.model_alias AS f_model_alias,
-        f.service_tier AS f_service_tier, f.speed AS f_speed,
-        f.split_unknown AS f_split_unknown, f.cache_unknown AS f_cache_unknown,
-        epoch_ms(p.valid_from) AS valid_from_ms, epoch_ms(p.valid_to) AS valid_to_ms,
-        p.provider AS rate_provider,
-        p.* EXCLUDE (provider, model, model_alias, is_proxy, service_tier, valid_from, valid_to),
-        2 * CASE WHEN p.model = f.native_id THEN 1 WHEN p.model = f.model_alias THEN 2 ELSE 3 END
-            + CASE WHEN p.service_tier IS NULL THEN 1 ELSE 0 END AS preference
-    FROM selector_models f
-    JOIN v_price_wide p ON (p.service_tier IS NULL OR p.service_tier = f.service_tier)
-        AND CASE
+             ELSE split_part(model_key, '/', -1) END AS native_id "#
+    };
+}
+
+macro_rules! step_catalog_match {
+    () => {
+        r#"CASE
             WHEN f.google_step THEN
                 f.provider = 'google' AND f.service_tier = 'standard' AND f.speed IS NULL
                 AND NOT f.split_unknown AND NOT f.cache_unknown
@@ -131,7 +117,103 @@ macro_rules! step_cost_sql {
                 p.provider <> 'google' AND NOT p.is_proxy
                 AND (f.routed OR p.provider = f.provider)
                 AND (p.model = f.native_id OR p.model = f.model_alias OR p.model_alias = f.model_alias)
-            END
+            END "#
+    };
+}
+
+macro_rules! step_preference {
+    () => {
+        r#"2 * CASE WHEN p.model = f.native_id THEN 1 WHEN p.model = f.model_alias THEN 2 ELSE 3 END
+            + CASE WHEN p.service_tier IS NULL THEN 1 ELSE 0 END "#
+    };
+}
+
+macro_rules! step_prompt_long {
+    () => {
+        r#"f.prompt_size_tokens > CASE WHEN f.speed = 'fast' AND p.has_fast
+            THEN coalesce(p.fast_threshold, p.std_threshold) ELSE p.std_threshold END "#
+    };
+}
+
+macro_rules! step_gateway {
+    () => {
+        r#"(starts_with(f.model_key, 'onsager/codex/') OR starts_with(f.model_key, 'onsager/auto/')
+            OR starts_with(f.model_key, 'group/auto-')) "#
+    };
+}
+
+macro_rules! cache_split {
+    () => {
+        r#"CASE WHEN cache_unknown THEN input_tokens / 2.0 ELSE input_tokens END AS fresh_tokens,
+        cache_read_tokens + CASE WHEN cache_unknown THEN input_tokens / 2.0 ELSE 0 END AS cached_tokens "#
+    };
+}
+
+macro_rules! step_list_usd {
+    () => {
+        r#"CASE WHEN usage_known AND as_of IS NOT NULL AND has_rate
+                  AND (NOT cache_unknown OR input_tokens > 0 OR cache_read_tokens > 0
+                       OR cache_write_5m_tokens > 0 OR cache_write_1h_tokens > 0
+                       OR output_tokens > 0 OR web_search_requests > 0)
+             THEN list_input + list_read + list_write_5m + list_write_1h + list_output + list_web END "#
+    };
+}
+
+macro_rules! step_rates {
+    () => {
+        concat!(
+            selected_rate!("input"),
+            selected_rate!("output"),
+            selected_rate!("cache_read"),
+            selected_rate!("cache_write_5m"),
+            selected_rate!("cache_write_1h"),
+            "CASE WHEN ambiguous THEN NULL ELSE r_web_search END AS r_web,\n",
+        )
+    };
+}
+
+macro_rules! step_components {
+    () => {
+        concat!(
+            token_cost!("fresh_tokens", "r_input", "list_input"),
+            token_cost!("cached_tokens", "r_cache_read", "list_read"),
+            token_cost!("cache_write_5m_tokens", "r_cache_write_5m", "list_write_5m"),
+            token_cost!("cache_write_1h_tokens", "r_cache_write_1h", "list_write_1h"),
+            token_cost!("output_tokens", "r_output", "list_output"),
+            r#"
+        CASE WHEN web_search_requests = 0 THEN 0.0 ELSE web_search_requests * r_web END AS list_web,
+        r_input IS NOT NULL OR r_cache_read IS NOT NULL OR r_cache_write_5m IS NOT NULL
+            OR r_cache_write_1h IS NOT NULL OR r_output IS NOT NULL OR r_web IS NOT NULL AS has_rate
+"#,
+        )
+    };
+}
+
+macro_rules! step_cost_sql {
+    ($input:literal, $result:literal $(, $tail:expr)*) => {
+        concat!(
+            "WITH usage_facts AS NOT MATERIALIZED (", $input, r#"
+), distinct_selectors AS (
+    -- Keep dt in every selector so the date filter reaches both fact scans.
+    SELECT DISTINCT dt, provider, model_key, model_alias, service_tier, speed, split_unknown, cache_unknown
+    FROM usage_facts
+), selector_models AS (
+    SELECT f.*,
+"#,
+            step_selector_models!(),
+            r#"
+    FROM distinct_selectors f
+), selector_candidates AS (
+    SELECT f.dt, f.provider AS f_provider, f.model_key AS f_model_key, f.model_alias AS f_model_alias,
+        f.service_tier AS f_service_tier, f.speed AS f_speed,
+        f.split_unknown AS f_split_unknown, f.cache_unknown AS f_cache_unknown,
+        epoch_ms(p.valid_from) AS valid_from_ms, epoch_ms(p.valid_to) AS valid_to_ms,
+        p.provider AS rate_provider,
+        p.* EXCLUDE (provider, model, model_alias, is_proxy, service_tier, valid_from, valid_to),
+        "#, step_preference!(), r#" AS preference
+    FROM selector_models f
+    JOIN v_price_wide p ON (p.service_tier IS NULL OR p.service_tier = f.service_tier)
+        AND "#, step_catalog_match!(), r#"
 ), selector_points AS (
     -- The active candidates can change at any start or end in the catalog.
     SELECT dt, f_provider, f_model_key, f_model_alias, f_service_tier, f_speed, f_split_unknown,
@@ -175,11 +257,9 @@ macro_rules! step_cost_sql {
 ), matched AS (
     SELECT f.*, p.* EXCLUDE (dt, f_provider, f_model_key, f_model_alias, f_service_tier,
         f_speed, f_split_unknown, f_cache_unknown, seg_from, seg_to, ambiguous),
-        (starts_with(f.model_key, 'onsager/codex/') OR starts_with(f.model_key, 'onsager/auto/')
-            OR starts_with(f.model_key, 'group/auto-')) AS gateway,
+        "#, step_gateway!(), r#" AS gateway,
         coalesce(p.ambiguous, false) AS ambiguous,
-        f.prompt_size_tokens > CASE WHEN f.speed = 'fast' AND p.has_fast
-            THEN coalesce(p.fast_threshold, p.std_threshold) ELSE p.std_threshold END AS prompt_long
+        "#, step_prompt_long!(), r#" AS prompt_long
     FROM usage_facts f LEFT JOIN resolved_rates p ON f.dt = p.dt
         AND f.provider IS NOT DISTINCT FROM p.f_provider
         AND f.model_key IS NOT DISTINCT FROM p.f_model_key
@@ -194,40 +274,25 @@ macro_rules! step_cost_sql {
 ), rates AS (
     SELECT *,
 "#,
-            selected_rate!("input"),
-            selected_rate!("output"),
-            selected_rate!("cache_read"),
-            selected_rate!("cache_write_5m"),
-            selected_rate!("cache_write_1h"),
+            step_rates!(),
             r#"
-        CASE WHEN ambiguous THEN NULL ELSE r_web_search END AS r_web,
         coalesce(prompt_long AND
             CASE WHEN speed = 'fast' AND fast_mode = 'fast_rates' THEN fast_long_missing
                  WHEN speed = 'fast' AND NOT has_fast THEN false
                  ELSE std_long_missing END, false) AS long_missing,
-        CASE WHEN cache_unknown THEN input_tokens / 2.0 ELSE input_tokens END AS fresh_tokens,
-        cache_read_tokens + CASE WHEN cache_unknown THEN input_tokens / 2.0 ELSE 0 END AS cached_tokens
+"#,
+            cache_split!(),
+            r#"
     FROM matched
 ), components AS (
     SELECT *,
 "#,
-            token_cost!("fresh_tokens", "r_input", "list_input"),
-            token_cost!("cached_tokens", "r_cache_read", "list_read"),
-            token_cost!("cache_write_5m_tokens", "r_cache_write_5m", "list_write_5m"),
-            token_cost!("cache_write_1h_tokens", "r_cache_write_1h", "list_write_1h"),
-            token_cost!("output_tokens", "r_output", "list_output"),
+            step_components!(),
             r#"
-        CASE WHEN web_search_requests = 0 THEN 0.0 ELSE web_search_requests * r_web END AS list_web,
-        r_input IS NOT NULL OR r_cache_read IS NOT NULL OR r_cache_write_5m IS NOT NULL
-            OR r_cache_write_1h IS NOT NULL OR r_output IS NOT NULL OR r_web IS NOT NULL AS has_rate
     FROM rates
 ), list_cost AS (
     SELECT *,
-        CASE WHEN usage_known AND as_of IS NOT NULL AND has_rate
-                  AND (NOT cache_unknown OR input_tokens > 0 OR cache_read_tokens > 0
-                       OR cache_write_5m_tokens > 0 OR cache_write_1h_tokens > 0
-                       OR output_tokens > 0 OR web_search_requests > 0)
-             THEN list_input + list_read + list_write_5m + list_write_1h + list_output + list_web END AS list_usd,
+        "#, step_list_usd!(), r#" AS list_usd,
         CASE WHEN as_of IS NULL THEN 'missing_timestamp'
              WHEN NOT usage_known THEN 'missing_usage_inputs'
              WHEN ambiguous THEN 'ambiguous_model'
@@ -292,12 +357,35 @@ LEFT JOIN dim_price_override o
 );
 
 // Both turn grains use the same catalog eligibility and interval join.
+macro_rules! turn_catalog_rates {
+    () => {
+        "p.std_input IS NOT NULL AND p.std_cache_read IS NOT NULL AND p.std_output IS NOT NULL"
+    };
+}
+
+macro_rules! turn_cost {
+    ($fresh:literal, $cached:literal, $generated:literal) => {
+        concat!(
+            "(",
+            $fresh,
+            " + ",
+            $cached,
+            " + ",
+            $generated,
+            ") / 1000000.0"
+        )
+    };
+}
+
 macro_rules! turn_catalog_match {
     () => {
-        r#"p.provider = 'google' AND p.model = t.eligible_google_id AND p.service_tier = t.service_tier
-        AND p.std_input IS NOT NULL AND p.std_cache_read IS NOT NULL AND p.std_output IS NOT NULL
+        concat!(
+            "p.provider = 'google' AND p.model = t.eligible_google_id AND p.service_tier = t.service_tier AND ",
+            turn_catalog_rates!(),
+            r#"
         AND epoch_ms(p.valid_from) <= epoch_ms(t.as_of)
         AND epoch_ms(t.as_of) < coalesce(CAST(epoch_ms(p.valid_to) AS HUGEINT), 9223372036854775808)"#
+        )
     };
 }
 
@@ -339,11 +427,120 @@ SELECT turn_uid, session_uid, initiator, started_at, ended_at, step_count, provi
     thread_id, provider_instance_id, duration_ms, selected_model, executed_model, usage_scope, usage_status,
     input_tokens, output_tokens, cached_input_tokens, cache_creation_tokens, reasoning_tokens, has_subagents,
     provider, model_alias, speed, service_tier, prompt_size_tokens, _gen, dt, as_of, price_version,
-    (fresh + cached + generated) / 1000000.0 AS usd_est,
+    "#,
+    turn_cost!("fresh", "cached", "generated"),
+    r#" AS usd_est,
     fresh / 1000000.0 AS input_usd, cached / 1000000.0 AS cache_read_usd,
     CASE WHEN fresh IS NOT NULL THEN CAST(0 AS DOUBLE) END AS cache_write_usd,
     generated / 1000000.0 AS output_usd
 FROM charges
+"#
+);
+
+/// Insert pricing for the report's materialized `matched_usage` CTE.
+pub fn task_usage_query(template: &str) -> String {
+    template.replace("/* task pricing */", TASK_USAGE_PRICE_CTES)
+}
+
+// Each matched row has one family and an attribution ID, even if several
+// windows overlap it.
+const TASK_USAGE_PRICE_CTES: &str = concat!(
+    r#"
+, task_models AS (
+    SELECT f.*,
+    "#,
+    step_selector_models!(),
+    r#"
+    FROM matched_usage f
+), task_lookup AS (
+    -- Expand the OR on model names into hash keys. The catalog key can be
+    -- either a model ID or an alias. Suppress duplicate routes to the same rate.
+    SELECT f.*, k.kind = 2 AS lookup_alias,
+        CASE
+            WHEN k.kind = 0 THEN CASE
+                WHEN f.is_turn THEN f.eligible_google_id
+                WHEN f.google_step THEN f.google_id
+                WHEN f.codex_gateway THEN f.model_key
+                ELSE f.native_id END
+            WHEN NOT f.is_turn AND NOT f.google_step AND NOT f.codex_gateway
+                 AND (k.kind = 2 OR f.model_alias IS DISTINCT FROM f.native_id)
+            THEN f.model_alias
+        END AS lookup_key
+    FROM task_models f CROSS JOIN (VALUES (0), (1), (2)) k(kind)
+), catalog_lookup AS (
+    SELECT p.*, k.is_alias AS lookup_alias,
+        CASE WHEN k.is_alias THEN p.model_alias ELSE p.model END AS lookup_key
+    FROM v_price_wide p CROSS JOIN (VALUES (false), (true)) k(is_alias)
+), task_candidates AS (
+    SELECT f.usage_id, f.is_turn, p.provider AS rate_provider,
+        "#,
+    step_preference!(),
+    r#" AS preference,
+        "#,
+    step_prompt_long!(),
+    r#" AS prompt_long,
+        p.* EXCLUDE (provider, model, model_alias, is_proxy, service_tier,
+                     valid_from, valid_to, lookup_alias, lookup_key)
+    FROM task_lookup f JOIN catalog_lookup p
+      ON p.lookup_alias = f.lookup_alias AND p.lookup_key = f.lookup_key
+     AND p.valid_from <= f.as_of AND (p.valid_to IS NULL OR f.as_of < p.valid_to)
+     AND (NOT f.lookup_alias OR (p.model IS DISTINCT FROM f.native_id
+                                AND p.model IS DISTINCT FROM f.model_alias))
+     AND CASE WHEN f.is_turn THEN
+         p.provider = 'google' AND p.service_tier = f.service_tier AND "#,
+    turn_catalog_rates!(),
+    r#"
+     ELSE (p.service_tier IS NULL OR p.service_tier = f.service_tier)
+         AND "#,
+    step_catalog_match!(),
+    r#"
+     END
+), task_preferred AS (
+    SELECT * FROM task_candidates
+    QUALIFY is_turn OR preference = min(preference) OVER (PARTITION BY usage_id, rate_provider)
+), task_resolved AS (
+    SELECT * EXCLUDE (is_turn, preference, rate_provider),
+        NOT is_turn AND count(*) OVER (PARTITION BY usage_id) > 1 AS ambiguous
+    FROM task_preferred
+    QUALIFY is_turn OR row_number() OVER (PARTITION BY usage_id ORDER BY rate_provider) = 1
+), task_rates AS (
+    SELECT f.*, p.* EXCLUDE (usage_id, ambiguous),
+        true AS usage_known, coalesce(p.ambiguous, false) AS ambiguous,
+        "#,
+    step_gateway!(),
+    r#" AS gateway,
+        "#,
+    cache_split!(),
+    r#",
+        "#,
+    step_rates!(),
+    r#"
+        f.input_tokens * p.std_input AS turn_fresh,
+        f.cache_read_tokens * p.std_cache_read AS turn_cached,
+        f.output_tokens * p.std_output AS turn_generated
+    FROM matched_usage f LEFT JOIN task_resolved p ON f.usage_id = p.usage_id
+), task_components AS (
+    SELECT *,
+        "#,
+    step_components!(),
+    r#"
+    FROM task_rates
+), task_list_cost AS (
+    SELECT *,
+        CASE WHEN is_turn THEN "#,
+    turn_cost!("turn_fresh", "turn_cached", "turn_generated"),
+    r#"
+             ELSE "#,
+    step_list_usd!(),
+    r#" END AS list_usd
+    FROM task_components
+), priced_usage AS (
+    SELECT attributed_ms, host, family, tokens,
+        CASE WHEN NOT is_turn AND NOT cache_unknown AND NOT gateway
+             THEN coalesce(list_usd, override_usd) END AS exact,
+        coalesce(list_usd, override_usd) AS usd
+    FROM task_list_cost
+)
 "#
 );
 

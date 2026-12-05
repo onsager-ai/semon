@@ -333,7 +333,7 @@ fn task_and_communication_reports_join_three_body_free_hosts() {
     let generation = store.manifest().generation.to_string();
     drop(store);
 
-    let sql = include_str!("../src/analytics_tasks.sql");
+    let sql = semon_asi::read_pricing::task_usage_query(include_str!("../src/analytics_tasks.sql"));
     let usage_time = DateTime::parse_from_rfc3339("2026-10-03T07:49:53.321Z")
         .unwrap()
         .timestamp_millis();
@@ -341,7 +341,7 @@ fn task_and_communication_reports_join_three_body_free_hosts() {
     query.params = vec![json!(json!([
         {"task_index":0, "host":local_host, "family":"manager", "opened":usage_time-100, "ended":usage_time+100},
         {"task_index":1, "host":local_host, "family":"manager", "opened":usage_time+10_000, "ended":usage_time+20_000},
-    ]).to_string()), json!("{}"), json!("2026-10-03"), json!("2026-10-03")];
+    ]).to_string()), json!("[]"), json!("2026-10-03"), json!("2026-10-03")];
     let spend = semon_asi::query::run(Path::new(SEMON), &root, &query).unwrap();
     assert_eq!(spend.asi_schema_version, 10);
     assert_eq!(spend.rows.len(), 2);

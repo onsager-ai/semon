@@ -256,7 +256,7 @@ fn select<'a>(
             .iter()
             .copied()
             .chain([&crate::provenance::TABLE])
-            .filter(|table| table.is_partitioned())
+            .filter(|table| table.uses_live_map())
         {
             let mut files: Vec<_> = partition
                 .files
@@ -395,7 +395,7 @@ fn live_flags(batch: &RecordBatch, table: &Table, live: &LivePartition) -> Resul
                 .and_then(|entry| match table.partition {
                     PartitionKind::EventTime(_) => entry.event_gen,
                     PartitionKind::SessionGrain(_) => entry.session_gen,
-                    PartitionKind::None => None,
+                    PartitionKind::None | PartitionKind::DerivedDt => None,
                 })
                 == Some(generations.value(row))
         })
