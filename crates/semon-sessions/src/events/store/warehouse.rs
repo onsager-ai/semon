@@ -185,12 +185,11 @@ pub(super) fn analytics_retirement(
         tx,
         "INSERT INTO meta VALUES('warehouse_analytics_revision',?1),
            (?2,(SELECT json_object('source',d.source,'harness',d.harness,'id',?4,
-                         'lineage',d.lineage,'owner',g.owner=d.source,'peers',(
+                         'lineage',d.lineage,'peers',(
                            SELECT json_group_array(m.source) FROM lineage_member root
                            CROSS JOIN lineage_member m ON m.component=root.component
                            WHERE root.source=d.source AND m.source<>d.source))
-                FROM dim_session d JOIN lineage_member m USING(source)
-                JOIN lineage_group g ON g.id=m.component WHERE d.source=?3))
+                FROM dim_session d WHERE d.source=?3))
          ON CONFLICT(key) DO UPDATE SET value=excluded.value",
         params![
             revision.to_string(),

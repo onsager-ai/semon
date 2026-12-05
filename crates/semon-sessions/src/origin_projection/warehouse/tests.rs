@@ -11,7 +11,7 @@ use semon_asi::{Store, Versions, project, publish_cycle};
 use serde_json::json;
 
 use super::*;
-use crate::origin_projection::SqliteAnalyticsInput;
+use crate::origin_projection::{InventoryWalks, SqliteAnalyticsInput};
 
 const NAMESPACE: &str = "fixture";
 const BUDGET: InputBudget = InputBudget {
@@ -1816,6 +1816,15 @@ fn single_source_lifecycle_changes_stay_incremental() {
         let fixture = Fixture::new(operation);
         let path = fixture.seed("changed");
         let unaffected = fixture.seed("unaffected");
+        if matches!(operation, "identical" | "replace") {
+            // Keep the replacement edit outside both 4 KiB end windows.
+            let padding = "x".repeat(8192);
+            let content = fs::read_to_string(&path).unwrap().replace(
+                "PRIVATE-P4-FIXTURE",
+                &format!("{padding}PRIVATE-P4-FIXTURE{padding}"),
+            );
+            fs::write(&path, content).unwrap();
+        }
         fixture.admit();
         let mut input = fixture.open();
         let initial = input.read_admitted(None, InputBudget::default()).unwrap();
@@ -1896,6 +1905,9 @@ fn single_source_lifecycle_changes_stay_incremental() {
             let (next_source, next_ledger) = source_at_path(&input);
             assert_ne!(next_source, source, "{operation}");
             assert_ne!(next_ledger.prefix, ledger.prefix, "{operation}");
+            if operation == "replace" {
+                assert_eq!(next_ledger.tail, ledger.tail);
+            }
         }
         let mut checkpoint = encode_checkpoint(&checkpoint).unwrap();
         let mut admitted = Vec::new();
@@ -1944,6 +1956,131 @@ fn single_source_lifecycle_changes_stay_incremental() {
             "{operation}"
         );
     }
+}
+
+#[test]
+fn delta_resumes_after_a_paged_source_retirement() {
+    let fixture = Fixture::new("paged-source-retirements");
+    let first = fixture.seed("first");
+    let second = fixture.seed("second");
+    fixture.admit();
+    let initial = fixture
+        .open()
+        .read_admitted(None, InputBudget::default())
+        .unwrap();
+    assert!(initial.complete);
+    let mut checkpoint = decode_checkpoint(&initial.checkpoint).unwrap();
+    checkpoint.inventory_walks = Default::default();
+    let mut checkpoint = encode_checkpoint(&checkpoint).unwrap();
+
+    fs::remove_file(first).unwrap();
+    fs::remove_file(second).unwrap();
+    let namespace = Namespace::new("local").unwrap();
+    let mut producer = sqlite::open_index(&fixture.options, &namespace).unwrap();
+    producer.begin_full_scan().unwrap();
+    producer.retain(&BTreeSet::new(), &mut false);
+
+    let mut missing = BTreeSet::new();
+    for complete in [false, true] {
+        let batch = fixture
+            .open()
+            .read_admitted(Some(&checkpoint), BUDGET)
+            .unwrap();
+        assert_eq!(batch.complete, complete);
+        assert_eq!(batch.reconciliation, Reconciliation::Incremental);
+        let [SessionChange::SourceMissing { session_uid, .. }] = batch.changes.as_slice() else {
+            panic!("expected one source retirement, got {:?}", batch.changes);
+        };
+        assert!(missing.insert(session_uid.clone()));
+        checkpoint = batch.checkpoint;
+        let saved = decode_checkpoint(&checkpoint).unwrap();
+        assert_eq!(saved.inventory_walks, InventoryWalks::default());
+        if !complete {
+            assert!(matches!(
+                saved.cursor,
+                Cursor::WarehouseDelta { after_owner, after_ts: Some(0), .. } if after_owner < 0
+            ));
+        }
+    }
+    assert_eq!(
+        missing,
+        BTreeSet::from([
+            "fixture/claude/first".into(),
+            "fixture/claude/second".into()
+        ])
+    );
+}
+
+#[test]
+fn delta_reports_a_live_alias_withdrawn_before_the_merge_is_published() {
+    let fixture = Fixture::new("withdraw-unpublished-lineage-member");
+    let root = fixture.seed("a-original");
+    let continued = fixture.seed("z-resumed");
+    fixture.admit();
+    let mut store = Store::open(&fixture.root.join("warehouse-analytics")).unwrap();
+    let publish = |store: &mut Store| {
+        assert!(
+            publish_cycle(
+                store,
+                &mut fixture.open(),
+                NAMESPACE,
+                Versions::default(),
+                InputBudget::default(),
+            )
+            .unwrap()
+            .complete
+        );
+    };
+    publish(&mut store);
+    let uid = "fixture/claude/z-resumed";
+    assert!(store.live_map().contains_key(uid));
+    let mut checkpoint = decode_checkpoint(&store.manifest().checkpoints[NAMESPACE]).unwrap();
+    checkpoint.inventory_walks = Default::default();
+    let checkpoint = encode_checkpoint(&checkpoint).unwrap();
+
+    let mut log = OpenOptions::new().append(true).open(&root).unwrap();
+    writeln!(
+        log,
+        "{}",
+        json!({"type":"continued-in", "sessionId":"a-original", "continuedInSessionId":"z-resumed",
+               "timestamp":"2026-11-24T00:02:00Z"})
+    )
+    .unwrap();
+    drop(log);
+    fixture.admit();
+    let merged = fixture
+        .open()
+        .read_admitted(Some(&checkpoint), InputBudget::default())
+        .unwrap();
+    assert!(merged.changes.iter().any(
+        |change| matches!(change, SessionChange::Removed { session_uid } if session_uid == uid)
+    ));
+
+    fs::remove_file(continued).unwrap();
+    let namespace = Namespace::new("local").unwrap();
+    let mut producer = sqlite::open_index(&fixture.options, &namespace).unwrap();
+    producer.begin_full_scan().unwrap();
+    producer.retain(
+        &BTreeSet::from([root.to_string_lossy().into_owned()]),
+        &mut false,
+    );
+    let retired = fixture
+        .open()
+        .read_admitted(Some(&checkpoint), InputBudget::default())
+        .unwrap();
+    assert!(retired.complete);
+    assert_eq!(retired.reconciliation, Reconciliation::Incremental);
+    assert_eq!(
+        decode_checkpoint(&retired.checkpoint)
+            .unwrap()
+            .inventory_walks,
+        InventoryWalks::default()
+    );
+    assert!(retired.changes.iter().any(
+        |change| matches!(change, SessionChange::SourceMissing { session_uid, .. } if session_uid == uid)
+    ));
+    publish(&mut store);
+    assert!(store.manifest().source_missing.contains_key(uid));
 }
 
 #[test]

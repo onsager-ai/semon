@@ -5,7 +5,7 @@ WITH RECURSIVE amendments AS MATERIALIZED (
     FROM meta WHERE key>?4 AND key<=?5
 ), retired AS MATERIALIZED (
     SELECT revision,value->>'source' source,value->>'harness' harness,value->>'id' native_id,
-           value->>'lineage' lineage,value->>'owner' was_owner,value->'peers' peers
+           value->>'lineage' lineage,value->'peers' peers
     FROM amendments WHERE json_type(value)='object'
 ), changed(source) AS (
     SELECT source FROM warehouse_prefix WHERE revision>?2 AND revision<=?3 AND NOT superseded
@@ -74,7 +74,8 @@ WITH RECURSIVE amendments AS MATERIALIZED (
     CROSS JOIN dim_session d ON d.source=k.owner
     CROSS JOIN warehouse_source s ON s.source=k.owner AND s.origin=?1
     UNION ALL
-    SELECT r.harness,r.native_id,CASE WHEN r.was_owner THEN r.revision END FROM retired r
+    -- A retired member may have been published before it joined a lineage.
+    SELECT r.harness,r.native_id,r.revision FROM retired r
     CROSS JOIN warehouse_source s ON s.source=r.source AND s.origin=?1
 ), canonical AS (
     -- A changed source may have lost the native-identity ranking. Resolve

@@ -25,7 +25,7 @@ use super::{
     SessionEvidence, Status, UNKNOWN_REPO_KEY, WarehouseVersions, decode_checkpoint,
     encode_checkpoint,
     magpie::{CacheUnknown, ReceiptPairs},
-    params, project_compactions, project_session, session_uid,
+    params, project_compactions, project_session, session_uid, warehouse_delta_cursor_in_bounds,
 };
 
 /// Admit the configured current native logs. Discovery is bounded by sources
@@ -483,7 +483,12 @@ impl WarehouseAnalyticsInput {
                 ..
             } if valid_revision(*base)
                 && *through <= self.revision
-                && *after_owner <= self.through =>
+                && warehouse_delta_cursor_in_bounds(
+                    *base,
+                    *through,
+                    *after_owner,
+                    self.through,
+                ) =>
             {
                 let before = after_ts
                     .filter(|_| can_resume_page)
