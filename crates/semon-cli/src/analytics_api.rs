@@ -14,8 +14,12 @@ use serde_json::{Value, json};
 
 use crate::{AnalyticsReport, AnalyticsSettings, ReportAdmission, admit_report_store};
 
-const REPORT_SQL: &str = concat!(
+const SPEND_SQL: &str = concat!(
+    include_str!("analytics_report_common.sql"),
     include_str!("analytics_spend.sql"),
+);
+const COMPLETENESS_SQL: &str = concat!(
+    include_str!("analytics_report_common.sql"),
     include_str!("analytics_completeness.sql"),
 );
 pub(crate) const CONFIG_LIMIT: u64 = 128 * 1024;
@@ -88,9 +92,21 @@ impl Reports {
         manifest: &semon_asi::Manifest,
         request: &Request,
     ) -> Result<QueryResult, Value> {
+        let result = self.query_snapshot(manifest, request)?;
+        if result.truncated {
+            return Err(unavailable("snapshot"));
+        }
+        Ok(result)
+    }
+
+    pub(crate) fn query_snapshot(
+        &self,
+        manifest: &semon_asi::Manifest,
+        request: &Request,
+    ) -> Result<QueryResult, Value> {
         let result = query::run(&self.executable, &self.store_root, request)
             .map_err(|failure| unavailable(&failure.error.code))?;
-        if result.truncated || result.snapshot != manifest.generation.to_string() {
+        if result.snapshot != manifest.generation.to_string() {
             return Err(unavailable("snapshot"));
         }
         Ok(result)
@@ -149,7 +165,7 @@ impl Reports {
             .duration_since(UNIX_EPOCH)
             .map_err(|_| unavailable("clock"))?;
         let request = report_request(
-            now.as_millis() as u64,
+            now.as_millis() as i64,
             spend,
             &hosts,
             &lanes,
@@ -226,32 +242,37 @@ pub(crate) fn unavailable(detail: &str) -> Value {
 }
 
 fn report_request(
-    now_ms: u64,
+    now_ms: i64,
     spend: bool,
     hosts: &Value,
     lanes: &Value,
     quota: Option<&Value>,
 ) -> Request {
-    const DAY_MS: u64 = 86_400_000;
+    const DAY_MS: i64 = 86_400_000;
     let today = now_ms - now_ms % DAY_MS;
     let window_start = if spend {
-        today.saturating_sub(89 * DAY_MS)
+        today - 89 * DAY_MS
     } else {
-        now_ms.saturating_sub(DAY_MS)
+        now_ms - DAY_MS
     };
-    let dt = |ms| semon_asi::schema::dt_from_ms(i64::try_from(ms).ok());
-    Request {
-        query: REPORT_SQL.to_owned(),
-        params: vec![
-            json!(now_ms),
-            json!(hosts.to_string()),
+    let dt = |ms: i64| semon_asi::schema::dt_from_ms(Some(ms.max(0)));
+    let mut params = vec![
+        json!(now_ms),
+        json!(hosts.to_string()),
+        json!(dt(window_start)),
+        json!(dt(now_ms)),
+        json!(window_start),
+    ];
+    if spend {
+        params.extend([
             json!(lanes.to_string()),
-            json!(u8::from(spend)),
             quota.map_or(Value::Null, |cache| cache["fetched_at_utc"].clone()),
-            json!(dt(window_start)),
-            json!(dt(now_ms)),
             json!(dt(today)),
-        ],
+        ]);
+    }
+    Request {
+        query: if spend { SPEND_SQL } else { COMPLETENESS_SQL }.to_owned(),
+        params,
         timeout_ms: 8_000,
         limit: 10_000,
         max_bytes: 4 * 1024 * 1024,
@@ -445,6 +466,7 @@ fn render_report(result: QueryResult, spend: bool, cached: Option<Value>) -> Opt
     let mut sources = BTreeMap::new();
     let mut freshness = Value::Null;
     let mut quota = Value::Null;
+    let mut pricing_24h = None;
     let mut periods = BTreeMap::new();
     let mut groups: BTreeMap<String, Vec<Value>> = BTreeMap::new();
     for row in result.rows {
@@ -453,6 +475,7 @@ fn render_report(result: QueryResult, spend: bool, cached: Option<Value>) -> Opt
         match section.as_str()? {
             "freshness" => freshness = value,
             "quota" => quota = quota_report(value, cached.clone())?,
+            "pricing_24h" => pricing_24h = Some(value),
             "host_provider" => hosts.push(value),
             "t3_source" => t3_sources.push(value),
             "source_freshness" => {
@@ -490,7 +513,11 @@ fn render_report(result: QueryResult, spend: bool, cached: Option<Value>) -> Opt
             .cmp(&(b["host"].as_str(), b["provider"].as_str()))
     });
     t3_sources.sort_by(|a, b| a["host"].as_str().cmp(&b["host"].as_str()));
-    let pricing = coverage(periods.get("24h")?);
+    let pricing = coverage(if spend {
+        periods.get("24h")?
+    } else {
+        pricing_24h.as_ref()?
+    });
     let completeness = json!({
         "schema": "semon-analytics-completeness/v1",
         "generated_at_utc": freshness["generated_at_utc"],
@@ -634,6 +661,10 @@ mod tests {
         assert_eq!(request.limit, 10_000);
         assert_eq!(request.timeout_ms, 8_000);
         assert!(!request.query.contains("host:/path"));
-        assert!(request.params[2].as_str().unwrap().contains("host:/path"));
+        assert!(request.params[5].as_str().unwrap().contains("host:/path"));
     }
 }
+
+#[cfg(test)]
+#[path = "analytics_api_tests.rs"]
+mod report_tests;

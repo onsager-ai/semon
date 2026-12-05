@@ -297,7 +297,7 @@ pub(crate) fn evidence_request(
             json!(now),
             json!(u8::from(tasks)),
             json!(chief),
-            json!(json!(pilot_keys).to_string()),
+            json!(serde_json::to_string(pilot_keys).expect("pilot keys serialize")),
         ],
         timeout_ms: 8_000,
         limit: 10_000,

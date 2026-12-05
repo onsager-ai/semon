@@ -1,4 +1,4 @@
--- The host mapping is the same as analytics_spend.sql. T3 thread families are
+-- The host mapping is the same as analytics_report_common.sql. T3 thread families are
 -- host-scoped; sessions reach them through native run links or T3 turn IDs.
 WITH args AS (
     SELECT CAST($1 AS STRUCT(task_index BIGINT, host VARCHAR, family VARCHAR,
