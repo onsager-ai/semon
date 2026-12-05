@@ -452,7 +452,7 @@ pub fn task_usage_cost_macro() -> String {
         r#"
 CREATE MACRO task_usage_cost(from_dt, to_dt, from_ms, to_ms, dates) AS TABLE (
     WITH matched_usage AS MATERIALIZED (
-        SELECT u.*, row_number() OVER () AS usage_id
+        SELECT u.*
         FROM agg_task_usage u
         WHERE u.dt BETWEEN from_dt AND to_dt AND list_contains(dates, u.dt)
           AND epoch_ms(u.attributed_at) BETWEEN CAST(from_ms AS BIGINT) AND CAST(to_ms AS BIGINT)
@@ -465,15 +465,42 @@ CREATE MACRO task_usage_cost(from_dt, to_dt, from_ms, to_ms, dates) AS TABLE (
     )
 }
 
-// The input supplies a unique usage ID so each row resolves its own catalog rate.
+// Active catalog intervals and prompt thresholds partition inputs into
+// equivalence classes. Only selectors take part in catalog resolution.
 const TASK_USAGE_PRICE_CTES: &str = concat!(
     r#"
-, task_models AS (
+, task_catalog AS MATERIALIZED (
+    SELECT * FROM v_price_wide
+), catalog_boundaries AS (
+    SELECT valid_from AS catalog_start FROM task_catalog
+    UNION
+    SELECT valid_to FROM task_catalog WHERE valid_to IS NOT NULL
+), prompt_thresholds AS (
+    SELECT std_threshold AS prompt_floor FROM task_catalog WHERE std_threshold IS NOT NULL
+    UNION
+    SELECT fast_threshold FROM task_catalog WHERE fast_threshold IS NOT NULL
+), catalog_ranges AS (
+    SELECT catalog_start, lead(catalog_start) OVER (ORDER BY catalog_start) AS catalog_end FROM catalog_boundaries
+), prompt_ranges AS (
+    SELECT prompt_floor, lead(prompt_floor) OVER (ORDER BY prompt_floor) AS prompt_ceiling FROM prompt_thresholds
+), bucketed_usage AS MATERIALIZED (
+    SELECT f.*, c.catalog_start, t.prompt_floor
+    FROM matched_usage f
+    LEFT JOIN catalog_ranges c ON f.as_of >= c.catalog_start AND (c.catalog_end IS NULL OR f.as_of < c.catalog_end)
+    LEFT JOIN prompt_ranges t ON f.prompt_size_tokens > t.prompt_floor
+                             AND (t.prompt_ceiling IS NULL OR f.prompt_size_tokens <= t.prompt_ceiling)
+), task_selectors AS MATERIALIZED (
+    SELECT *, row_number() OVER () AS selector_id FROM (
+        SELECT DISTINCT is_turn, eligible_google_id, model_key, model_alias, provider, speed,
+            service_tier, split_unknown, cache_unknown, catalog_start, prompt_floor
+        FROM bucketed_usage
+    ) AS selectors
+), task_models AS (
     SELECT f.*,
     "#,
     step_selector_models!(),
     r#"
-    FROM matched_usage f
+    FROM task_selectors f
 ), task_lookup AS (
     -- Expand the OR on model names into hash keys. The catalog key can be
     -- either a model ID or an alias. Suppress duplicate routes to the same rate.
@@ -492,20 +519,19 @@ const TASK_USAGE_PRICE_CTES: &str = concat!(
 ), catalog_lookup AS (
     SELECT p.*, k.is_alias AS lookup_alias,
         CASE WHEN k.is_alias THEN p.model_alias ELSE p.model END AS lookup_key
-    FROM v_price_wide p CROSS JOIN (VALUES (false), (true)) k(is_alias)
+    FROM task_catalog p CROSS JOIN (VALUES (false), (true)) k(is_alias)
 ), task_candidates AS (
-    SELECT f.usage_id, f.is_turn, p.provider AS rate_provider,
+    SELECT f.selector_id, f.is_turn, f.speed, p.provider AS rate_provider,
         "#,
     step_preference!(),
     r#" AS preference,
-        "#,
-    step_prompt_long!(),
-    r#" AS prompt_long,
+        f.prompt_floor >= CASE WHEN f.speed = 'fast' AND p.has_fast
+            THEN coalesce(p.fast_threshold, p.std_threshold) ELSE p.std_threshold END AS prompt_long,
         p.* EXCLUDE (provider, model, model_alias, is_proxy, service_tier,
                      valid_from, valid_to, lookup_alias, lookup_key)
     FROM task_lookup f JOIN catalog_lookup p
       ON p.lookup_alias = f.lookup_alias AND p.lookup_key = f.lookup_key
-     AND p.valid_from <= f.as_of AND (p.valid_to IS NULL OR f.as_of < p.valid_to)
+     AND p.valid_from <= f.catalog_start AND (p.valid_to IS NULL OR f.catalog_start < p.valid_to)
      AND (NOT f.lookup_alias OR (p.model IS DISTINCT FROM f.native_id
                                 AND p.model IS DISTINCT FROM f.model_alias))
      AND CASE WHEN f.is_turn THEN
@@ -519,28 +545,47 @@ const TASK_USAGE_PRICE_CTES: &str = concat!(
      END
 ), task_preferred AS (
     SELECT * FROM task_candidates
-    QUALIFY is_turn OR preference = min(preference) OVER (PARTITION BY usage_id, rate_provider)
+    QUALIFY is_turn OR preference = min(preference) OVER (PARTITION BY selector_id, rate_provider)
 ), task_resolved AS (
     SELECT * EXCLUDE (is_turn, preference, rate_provider),
-        NOT is_turn AND count(*) OVER (PARTITION BY usage_id) > 1 AS ambiguous
+        NOT is_turn AND count(*) OVER (PARTITION BY selector_id) > 1 AS ambiguous
     FROM task_preferred
-    QUALIFY is_turn OR row_number() OVER (PARTITION BY usage_id ORDER BY rate_provider) = 1
+    QUALIFY is_turn OR row_number() OVER (PARTITION BY selector_id ORDER BY rate_provider) = 1
+), task_selected_rates AS (
+    SELECT
+        "#,
+    step_rates!(),
+    r#"
+        selector_id, std_input, std_cache_read, std_output
+    FROM task_resolved
+), task_rated_usage AS (
+    SELECT f.*, p.* EXCLUDE (selector_id)
+    FROM bucketed_usage f JOIN task_selectors s
+      ON f.is_turn IS NOT DISTINCT FROM s.is_turn
+     AND f.eligible_google_id IS NOT DISTINCT FROM s.eligible_google_id
+     AND f.model_key IS NOT DISTINCT FROM s.model_key
+     AND f.model_alias IS NOT DISTINCT FROM s.model_alias
+     AND f.provider IS NOT DISTINCT FROM s.provider
+     AND f.speed IS NOT DISTINCT FROM s.speed
+     AND f.service_tier IS NOT DISTINCT FROM s.service_tier
+     AND f.split_unknown IS NOT DISTINCT FROM s.split_unknown
+     AND f.cache_unknown IS NOT DISTINCT FROM s.cache_unknown
+     AND f.catalog_start IS NOT DISTINCT FROM s.catalog_start
+     AND f.prompt_floor IS NOT DISTINCT FROM s.prompt_floor
+    LEFT JOIN task_selected_rates p ON s.selector_id = p.selector_id
 ), task_rates AS (
-    SELECT f.*, p.* EXCLUDE (usage_id, ambiguous),
-        true AS usage_known, coalesce(p.ambiguous, false) AS ambiguous,
+    SELECT f.*,
+        true AS usage_known,
         "#,
     step_gateway!(),
     r#" AS gateway,
         "#,
     cache_split!(),
     r#",
-        "#,
-    step_rates!(),
-    r#"
-        f.input_tokens * p.std_input AS turn_fresh,
-        f.cache_read_tokens * p.std_cache_read AS turn_cached,
-        f.output_tokens * p.std_output AS turn_generated
-    FROM matched_usage f LEFT JOIN task_resolved p ON f.usage_id = p.usage_id
+        f.input_tokens * f.std_input AS turn_fresh,
+        f.cache_read_tokens * f.std_cache_read AS turn_cached,
+        f.output_tokens * f.std_output AS turn_generated
+    FROM task_rated_usage f
 ), task_components AS (
     SELECT *,
         "#,

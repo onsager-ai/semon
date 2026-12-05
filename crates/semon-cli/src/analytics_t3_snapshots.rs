@@ -38,6 +38,91 @@ pub(crate) type Snapshots = BTreeMap<String, Arc<Snapshot>>;
 #[derive(Default)]
 pub(crate) struct SnapshotCache(Mutex<VecDeque<CachedSnapshot>>);
 
+type ShardStamps = Vec<(PathBuf, FileStamp)>;
+
+#[derive(PartialEq)]
+enum SnapshotStamps {
+    File(FileStamp),
+    Window(ShardStamps),
+}
+
+impl SnapshotStamps {
+    fn bytes(&self) -> u64 {
+        match self {
+            Self::File(stamp) => stamp.len,
+            Self::Window(stamps) => stamps.iter().map(|(_, stamp)| stamp.len).sum(),
+        }
+    }
+
+    fn same_files(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::File(_), Self::File(_)) => true,
+            (Self::Window(a), Self::Window(b)) => a
+                .iter()
+                .map(|(path, _)| path)
+                .eq(b.iter().map(|(path, _)| path)),
+            _ => false,
+        }
+    }
+}
+
+struct CachedSnapshot {
+    path: PathBuf,
+    stamps: SnapshotStamps,
+    snapshot: Arc<Snapshot>,
+}
+
+const MAX_INPUT_BYTES: u64 = 48 * 1024 * 1024;
+
+fn open_stamped(path: &Path) -> io::Result<(File, FileStamp)> {
+    // The descriptor-bound open also refuses links in parent directories.
+    let file = semon_sessions::open_read_only_input(path)?;
+    let stamp = FileStamp::regular(&fs::symlink_metadata(path)?)?;
+    if stamp != FileStamp::regular(&file.metadata()?)? {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok((file, stamp))
+}
+
+// Match the local sidecar reader's UTC shard selection and context days.
+fn local_shard_stamps(root: &Path, since: i64, through: i64) -> io::Result<Option<ShardStamps>> {
+    let dir = root.join("t3-telemetry");
+    match fs::symlink_metadata(&dir) {
+        Ok(metadata) if metadata.is_dir() => {}
+        Ok(_) => return Err(io::ErrorKind::InvalidInput.into()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    }
+    let day = |ms| DateTime::<Utc>::from_timestamp_millis(ms).map(|time| time.date_naive());
+    let from = day(since.saturating_sub(DAY_MS));
+    let through = day(through.saturating_add(DAY_MS));
+    let mut paths = vec![dir.join("open-tasks.json.zst")];
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let date = name
+            .to_str()
+            .and_then(|name| name.strip_prefix("dt=")?.strip_suffix(".json.zst"))
+            .filter(|date| date.len() == 10)
+            .and_then(|date| date.parse::<chrono::NaiveDate>().ok());
+        if date.is_some_and(|date| {
+            from.is_none_or(|from| date >= from) && through.is_none_or(|through| date <= through)
+        }) {
+            paths.push(entry.path());
+        }
+    }
+    paths.sort_unstable();
+    let mut stamps = Vec::new();
+    for path in paths {
+        match open_stamped(&path) {
+            Ok((_, stamp)) => stamps.push((path, stamp)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(Some(stamps))
+}
+
 struct CachedSnapshot {
     path: PathBuf,
     stamp: FileStamp,
@@ -45,60 +130,89 @@ struct CachedSnapshot {
 }
 
 impl SnapshotCache {
-    pub(crate) fn load(
+    fn load_stamped(
         &self,
         path: &Path,
-        decode: impl FnOnce(&File) -> io::Result<Snapshot>,
-    ) -> io::Result<Option<Arc<Snapshot>>> {
+        stamps: SnapshotStamps,
+        decode: impl FnOnce(&SnapshotStamps) -> io::Result<Snapshot>,
+    ) -> io::Result<Arc<Snapshot>> {
         const MAX_ENTRIES: usize = 32;
-        const MAX_INPUT_BYTES: u64 = 48 * 1024 * 1024;
-        // The descriptor-bound open also refuses links in parent directories.
-        let input = semon_sessions::open_read_only_input(path).and_then(|file| {
-            let stamp = FileStamp::regular(&fs::symlink_metadata(path)?)?;
-            if stamp != FileStamp::regular(&file.metadata()?)? {
-                return Err(io::ErrorKind::InvalidData.into());
-            }
-            Ok((file, stamp))
-        });
         let mut entries = self
             .0
             .lock()
             .map_err(|_| io::Error::other("snapshot cache"))?;
         let previous = entries
             .iter()
-            .position(|entry| entry.path == path)
+            .position(|entry| entry.path == path && entry.stamps.same_files(&stamps))
             .and_then(|index| entries.remove(index));
-        let (file, stamp) = match input {
+        if let Some(entry) = previous.filter(|entry| entry.stamps == stamps) {
+            let snapshot = Arc::clone(&entry.snapshot);
+            entries.push_back(entry);
+            return Ok(snapshot);
+        }
+        let snapshot = Arc::new(decode(&stamps)?);
+        let bytes = stamps.bytes();
+        if bytes <= MAX_INPUT_BYTES {
+            let mut retained: u64 = entries.iter().map(|entry| entry.stamps.bytes()).sum();
+            while entries.len() >= MAX_ENTRIES || retained + bytes > MAX_INPUT_BYTES {
+                retained -= entries
+                    .pop_front()
+                    .expect("cache has entries to evict")
+                    .stamps
+                    .bytes();
+            }
+            entries.push_back(CachedSnapshot {
+                path: path.to_owned(),
+                stamps,
+                snapshot: Arc::clone(&snapshot),
+            });
+        }
+        Ok(snapshot)
+    }
+
+    pub(crate) fn load(
+        &self,
+        path: &Path,
+        decode: impl FnOnce(&File) -> io::Result<Snapshot>,
+    ) -> io::Result<Option<Arc<Snapshot>>> {
+        let (file, stamp) = match open_stamped(path) {
             Ok(input) => input,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error),
         };
-        if let Some(entry) = previous.filter(|entry| entry.stamp == stamp) {
-            let snapshot = Arc::clone(&entry.snapshot);
-            entries.push_back(entry);
-            return Ok(Some(snapshot));
-        }
-
-        let snapshot = Arc::new(decode(&file)?);
-        if stamp != FileStamp::regular(&file.metadata()?)? {
-            return Err(io::ErrorKind::InvalidData.into());
-        }
-        if stamp.len <= MAX_INPUT_BYTES {
-            let mut retained = entries.iter().map(|entry| entry.stamp.len).sum::<u64>();
-            while entries.len() >= MAX_ENTRIES || retained + stamp.len > MAX_INPUT_BYTES {
-                retained -= entries
-                    .pop_front()
-                    .expect("cache has entries to evict")
-                    .stamp
-                    .len;
+        self.load_stamped(path, SnapshotStamps::File(stamp), |_| {
+            let snapshot = decode(&file)?;
+            if stamp != FileStamp::regular(&file.metadata()?)? {
+                return Err(io::ErrorKind::InvalidData.into());
             }
-            entries.push_back(CachedSnapshot {
-                path: path.to_owned(),
-                stamp,
-                snapshot: Arc::clone(&snapshot),
-            });
-        }
-        Ok(Some(snapshot))
+            Ok(snapshot)
+        })
+        .map(Some)
+    }
+
+    fn load_local(
+        &self,
+        root: &Path,
+        since: i64,
+        through: i64,
+    ) -> io::Result<Option<Arc<Snapshot>>> {
+        let Some(stamps) = local_shard_stamps(root, since, through)? else {
+            return self.load(&root.join(t3_sidecar::HOT_FILE), t3_sidecar::decode_hot);
+        };
+        self.load_stamped(root, SnapshotStamps::Window(stamps), |stamps| {
+            let snapshot = t3_sidecar::load_local_t3_sidecar_shards(root, since, through)?
+                .ok_or(io::ErrorKind::InvalidData)?;
+            // An update during decoding must never be associated with an old stamp.
+            if local_shard_stamps(root, since, through)?
+                .map(SnapshotStamps::Window)
+                .as_ref()
+                != Some(stamps)
+            {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            Ok(snapshot)
+        })
+        .map(Some)
     }
 }
 
@@ -112,12 +226,9 @@ pub(crate) fn load_window(
     through_ms: i64,
 ) -> Result<Snapshots, Value> {
     let mut snapshots = BTreeMap::new();
-    let local = match t3_sidecar::load_local_t3_sidecar_shards(root, since_ms, through_ms) {
-        Ok(Some(snapshot)) => Ok(Some(Arc::new(snapshot))),
-        Ok(None) => snapshots_cache.load(&root.join(t3_sidecar::HOT_FILE), t3_sidecar::decode_hot),
-        Err(error) => Err(error),
-    }
-    .map_err(|_| unavailable("t3_telemetry"))?;
+    let local = snapshots_cache
+        .load_local(root, since_ms, through_ms)
+        .map_err(|_| unavailable("t3_telemetry"))?;
     if let Some(local) = local {
         snapshots.insert(local_host(), local);
     }
@@ -180,7 +291,7 @@ impl LaneMap {
             .unwrap_or("unattributed")
     }
 
-    pub(crate) fn chief(&self, threads: &Threads) -> Option<String> {
+    pub(crate) fn explicit_chief(&self) -> Option<String> {
         valid_id(&self.0["chief_pm"]["thread"])
             .or_else(|| {
                 std::env::var("SEMON_CHIEF_PM_THREAD")
@@ -188,6 +299,10 @@ impl LaneMap {
                     .filter(|id| valid_token(id))
             })
             .or_else(configured_chief)
+    }
+
+    pub(crate) fn chief(&self, threads: &Threads) -> Option<String> {
+        self.explicit_chief()
             .or_else(|| {
                 threads.0.iter().find_map(|(host, entries)| {
                     entries
@@ -396,6 +511,8 @@ pub(crate) fn evidence_request(
             json!(chief),
             json!(packed_keys),
             json!(u8::from(base_evidence)),
+            Value::Null,
+            json!(0),
         ],
         timeout_ms: 8_000,
         limit: 10_000,
@@ -415,6 +532,7 @@ pub(crate) struct Evidence<'a> {
     pub first: Option<i64>,
     pub second: Option<i64>,
     pub count: Option<u64>,
+    pub requested: Option<i64>,
 }
 
 pub(crate) fn evidence(result: &QueryResult) -> Result<Vec<Evidence<'_>>, Value> {
@@ -433,7 +551,18 @@ pub(crate) fn evidence(result: &QueryResult) -> Result<Vec<Evidence<'_>>, Value>
             .map(Value::as_array)
             .collect::<Option<_>>()
             .ok_or_else(invalid)?;
-        let [thread, item, text, extra, flag, first, second, count] = columns.as_slice() else {
+        let [
+            thread,
+            item,
+            text,
+            extra,
+            flag,
+            first,
+            second,
+            count,
+            requested,
+        ] = columns.as_slice()
+        else {
             return Err(invalid());
         };
         if columns.iter().any(|column| column.len() != thread.len()) {
@@ -451,6 +580,7 @@ pub(crate) fn evidence(result: &QueryResult) -> Result<Vec<Evidence<'_>>, Value>
                 first: first[index].as_i64(),
                 second: second[index].as_i64(),
                 count: count[index].as_u64(),
+                requested: requested[index].as_i64(),
             });
         }
     }
@@ -460,6 +590,42 @@ pub(crate) fn evidence(result: &QueryResult) -> Result<Vec<Evidence<'_>>, Value>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_shard_cache_hits_and_invalidates_on_mtime_and_size() {
+        // An uncompressed zstd block containing the same sidecar JSON as the writer.
+        let json = br#"{"wb_messages":[],"eta_extracts":[],"prompt_triage":[]}"#;
+        let frame = |padding: usize| {
+            let len = (json.len() + padding) as u8;
+            let mut bytes = vec![0x28, 0xb5, 0x2f, 0xfd, 0x20, len];
+            bytes.extend_from_slice(&((u32::from(len) << 3) | 1).to_le_bytes()[..3]);
+            bytes.extend_from_slice(json);
+            bytes.extend(std::iter::repeat_n(b' ', padding));
+            bytes
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("t3-telemetry");
+        fs::create_dir(&dir).unwrap();
+        let shard = dir.join("dt=1970-01-01.json.zst");
+        fs::write(&shard, frame(0)).unwrap();
+        let cache = SnapshotCache::default();
+        let load = || cache.load_local(temp.path(), 0, DAY_MS).unwrap().unwrap();
+
+        let first = load();
+        assert!(Arc::ptr_eq(&first, &load()));
+        File::open(&shard)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH)
+            .unwrap();
+        let next = load();
+        assert!(!Arc::ptr_eq(&first, &next));
+        fs::write(&shard, frame(1)).unwrap();
+        File::open(&shard)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH)
+            .unwrap();
+        assert!(!Arc::ptr_eq(&next, &load()));
+    }
 
     #[test]
     fn snapshot_cache_invalidates_replaced_removed_and_symlinked_files() {

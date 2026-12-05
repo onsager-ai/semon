@@ -261,6 +261,7 @@ pub(crate) struct Reports {
     triage_dir: Option<PathBuf>,
     manifest_cache: ManifestCache,
     snapshots_cache: SnapshotCache,
+    pub(crate) task_cache: crate::analytics_tasks::TaskCache,
 }
 
 impl Reports {
@@ -288,6 +289,7 @@ impl Reports {
                 .or_else(|| env_path("SEMON_PROMPT_TRIAGE_DIR")),
             manifest_cache: ManifestCache::default(),
             snapshots_cache: SnapshotCache::default(),
+            task_cache: crate::analytics_tasks::TaskCache::default(),
         })
     }
 

@@ -228,3 +228,125 @@ fn task_usage_matches_raw_attribution_and_prices_at_exact_timestamps() {
     assert!((after[0].exact - 8.9).abs() < 1e-9);
     assert!((after[0].combined - 11.98).abs() < 1e-9);
 }
+
+#[test]
+fn task_pricing_retains_distinct_thresholds_and_overrides_per_fact() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(FIXTURE).unwrap();
+    db.execute_batch(&format!("CREATE VIEW v_price_wide AS {V_PRICE_WIDE_SQL}"))
+        .unwrap();
+    db.execute_batch(
+        "INSERT INTO agg_task_usage
+         SELECT u.* REPLACE (epoch_ms(129600010 + bump) AS as_of,
+                           epoch_ms(129600010 + bump) AS attributed_at,
+                           prompt AS prompt_size_tokens, 5 AS input_tokens, 5 AS tokens,
+                           8.0 AS override_usd)
+         FROM agg_task_usage u
+         CROSS JOIN (VALUES (0, 199), (1, 200), (2, 201), (3, 250)) f(bump, prompt)
+         WHERE attributed_at = epoch_ms(129600002) AND model_key = 'openai/reasoning';
+         INSERT INTO agg_task_usage
+         SELECT u.* REPLACE (epoch_ms(129600020 + bump) AS attributed_at,
+                           replacement_usd AS override_usd)
+         FROM agg_task_usage u
+         CROSS JOIN (VALUES (0, 0.25), (1, 0.75)) f(bump, replacement_usd)
+         WHERE model_key = 'custody-model';",
+    )
+    .unwrap();
+    let windows = [129_600_010_i64, 129_600_011, 129_600_012, 129_600_013, 129_600_020, 129_600_021]
+        .into_iter()
+        .enumerate()
+        .map(|(i, at)| json!({"task_index": i, "host": "host-a", "family": "manager", "opened": at, "ended": at}))
+        .collect::<Vec<_>>();
+    let actual = run(
+        &db,
+        &spend_request(&windows, r#"[{"machine_key":"origin-a","host":"host-a"}]"#),
+    );
+    assert_eq!(actual.len(), 6);
+    for (row, exact) in actual.iter().zip([1.0_f64, 1.0, 2.0, 2.0, 0.25, 0.75]) {
+        assert_eq!(row.rows, 1);
+        assert_eq!(row.exact.to_bits(), exact.to_bits());
+        assert_eq!(row.combined.to_bits(), exact.to_bits());
+    }
+}
+
+#[test]
+fn narrowed_evidence_preserves_family_runs_pilot_matches_and_waits() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(
+        "CREATE TABLE dim_t3_thread AS SELECT *, 'work' AS workspace_root, 'repo' AS repo_key
+         FROM (VALUES
+             ('host', 'manager', NULL, 'manager'),
+             ('host', 'child', 'manager', 'subagent'),
+             ('host', 'other', NULL, 'manager'),
+             ('host', 'pilot', 'other', 'subagent'),
+             ('host', 'unrelated', 'other', 'subagent'),
+             ('another-host', 'child', 'manager', 'subagent'),
+             ('host', 'chief', NULL, 'manager')
+         ) t(machine_key, thread_id, root_thread_id, thread_role);
+         CREATE TABLE fact_t3_run AS SELECT *, epoch_ms(stamp) AS requested_at,
+                epoch_ms(stamp + 1) AS started_at, epoch_ms(stamp + 2) AS completed_at,
+                'done' AS status, 'model' AS executed_model, 1 AS ordinal
+         FROM (VALUES ('host', 'child', 'base', 5),
+                      ('host', 'pilot', 'pilot-id', 15),
+                      ('host', 'unrelated', 'outside', 6),
+                      ('another-host', 'child', 'wrong-host', 7))
+         r(machine_key, thread_id, run_id, stamp);
+         CREATE TABLE fact_t3_wait AS SELECT 'host' AS machine_key, 'chief' AS thread_id,
+             'request' AS request_id, 'user_input' AS kind, 'pending' AS status,
+             epoch_ms(11) AS issued_at, NULL::TIMESTAMP AS resolved_at, false AS has_answers;",
+    )
+    .unwrap();
+    let keys = EvidenceKeys {
+        parents: vec![("host".into(), "manager".into(), "manager".into())],
+        pilots: vec!["r:pilot-id".into(), "t:child".into()],
+        all_threads: false,
+    };
+    let lookup = |request: Request| {
+        let sql = format!(
+            "SELECT kind, host, unnest(thread_ids), unnest(item_ids), unnest(requested_times) FROM ({})",
+            request.query
+        );
+        let mut stmt = db.prepare(&sql).unwrap();
+        for (index, param) in request.params.iter().enumerate() {
+            match param {
+                Value::Null => stmt.raw_bind_parameter(index + 1, None::<String>),
+                Value::Number(n) => stmt.raw_bind_parameter(index + 1, n.as_i64().unwrap()),
+                Value::String(s) => stmt.raw_bind_parameter(index + 1, s),
+                _ => unreachable!(),
+            }
+            .unwrap();
+        }
+        let mut rows = stmt.raw_query();
+        let mut output = BTreeSet::new();
+        while let Some(r) = rows.next().unwrap() {
+            output.insert((
+                r.get::<_, String>(0).unwrap(),
+                r.get::<_, String>(1).unwrap(),
+                r.get::<_, String>(2).unwrap(),
+                r.get::<_, Option<String>>(3).unwrap(),
+                r.get::<_, Option<i64>>(4).unwrap(),
+            ));
+        }
+        output
+    };
+    let mut wide = task_evidence_request(&keys, &keys.pilots, true);
+    wide.params[7] = Value::Null;
+    let expected = lookup(wide)
+        .into_iter()
+        .filter(|(kind, host, thread, _, _)| {
+            kind == "pilot_run"
+                || (host == "host" && ["manager", "child", "chief"].contains(&thread.as_str()))
+        })
+        .collect::<BTreeSet<_>>();
+    let actual = lookup(task_evidence_request(&keys, &keys.pilots, true));
+    assert_eq!(actual, expected);
+    assert_eq!(actual.iter().filter(|row| row.0 == "run").count(), 1);
+    assert_eq!(actual.iter().filter(|row| row.0 == "pilot_run").count(), 3);
+    assert!(actual.contains(&(
+        "pilot_run".into(),
+        "host".into(),
+        "pilot".into(),
+        Some("pilot-id".into()),
+        Some(15)
+    )));
+}
