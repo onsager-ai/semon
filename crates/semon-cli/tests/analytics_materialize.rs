@@ -1669,7 +1669,11 @@ fn shared_capped_pass_publishes_the_second_origins_delta() {
         &["--batch-sessions", "1", "--max-batches", "1"],
     ]
     .concat();
-    assert!(assert_success(materialize_with(&home, &capped)).contains("more_work=true"));
+    let stdout = assert_success(materialize_with(&home, &capped));
+    assert!(
+        stdout.contains("status=complete batches=1 more_work=false"),
+        "{stdout}"
+    );
     let after = publication_generations(&store);
     assert_eq!(after.len(), before.len() + 1);
     assert!(after.keys().any(|uid| uid.ends_with(id)));
