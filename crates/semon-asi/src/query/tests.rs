@@ -926,7 +926,7 @@ fn v9_migration_preserves_curated_values_and_session_shape() {
     let health = run(concat!(
         "WITH root_session AS (SELECT session_uid, machine_key FROM dim_session WHERE session_uid = ?),
         family AS (SELECT session_uid FROM root_session),
-        steps AS (SELECT s.* FROM v_step_cost s JOIN family USING (session_uid)),
+        steps AS (SELECT s.* FROM fact_step s JOIN family USING (session_uid)),
         compactions AS (
             SELECT c.session_uid, c.compaction_uid, epoch_ms(c.ts) AS ts_ms, c.trigger, c.pre_tokens
             FROM fact_compaction c JOIN family USING (session_uid)
