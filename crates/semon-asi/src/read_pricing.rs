@@ -94,31 +94,31 @@ macro_rules! token_cost {
 macro_rules! step_cost_sql {
     ($input:literal, $result:literal) => {
         concat!(
-            "WITH usage_facts AS (", $input, r#"
-), models AS (
+            "WITH usage_facts AS NOT MATERIALIZED (", $input, r#"
+), distinct_selectors AS (
+    -- Keep dt in every selector so the date filter reaches both fact scans.
+    SELECT DISTINCT dt, provider, model_key, model_alias, service_tier, speed, split_unknown, cache_unknown
+    FROM usage_facts
+), selector_models AS (
     SELECT f.*,
         provider = 'google' OR starts_with(model_key, 'google/') AS google_step,
         starts_with(model_key, 'onsager/codex/') AS codex_gateway,
-        (starts_with(model_key, 'onsager/codex/') OR starts_with(model_key, 'onsager/auto/')
-            OR starts_with(model_key, 'group/auto-')) AS gateway,
         contains(model_key, '/') AS routed,
         CASE WHEN starts_with(model_key, 'google/') THEN substr(model_key, 8) ELSE model_key END AS google_id,
         CASE WHEN starts_with(model_key, 'group/auto-') THEN substr(model_key, 12)
              ELSE split_part(model_key, '/', -1) END AS native_id
-    FROM usage_facts f
-), candidates AS (
-    SELECT f.*,
-        p.price_version, p.provider AS rate_provider, p.has_fast, p.fast_mode, p.fast_multiplier, p.r_web_search, p.std_threshold, p.fast_threshold, p.std_long_missing, p.fast_long_missing,
-        p.std_input, p.std_output, p.std_cache_read, p.std_cache_write_5m, p.std_cache_write_1h,
-        p.std_long_input, p.std_long_output, p.std_long_cache_read, p.std_long_cache_write_5m, p.std_long_cache_write_1h,
-        p.fast_input, p.fast_output, p.fast_cache_read, p.fast_cache_write_5m, p.fast_cache_write_1h,
-        p.fast_long_input, p.fast_long_output, p.fast_long_cache_read, p.fast_long_cache_write_5m, p.fast_long_cache_write_1h,
+    FROM distinct_selectors f
+), selector_candidates AS (
+    SELECT f.dt, f.provider AS f_provider, f.model_key AS f_model_key, f.model_alias AS f_model_alias,
+        f.service_tier AS f_service_tier, f.speed AS f_speed,
+        f.split_unknown AS f_split_unknown, f.cache_unknown AS f_cache_unknown,
+        epoch_ms(p.valid_from) AS valid_from_ms, epoch_ms(p.valid_to) AS valid_to_ms,
+        p.provider AS rate_provider,
+        p.* EXCLUDE (provider, model, model_alias, is_proxy, service_tier, valid_from, valid_to),
         2 * CASE WHEN p.model = f.native_id THEN 1 WHEN p.model = f.model_alias THEN 2 ELSE 3 END
             + CASE WHEN p.service_tier IS NULL THEN 1 ELSE 0 END AS preference
-    FROM models f
-    LEFT JOIN v_price_wide p ON epoch_ms(p.valid_from) <= epoch_ms(f.as_of)
-        AND (p.valid_to IS NULL OR epoch_ms(f.as_of) < epoch_ms(p.valid_to))
-        AND (p.service_tier IS NULL OR p.service_tier = f.service_tier)
+    FROM selector_models f
+    JOIN v_price_wide p ON (p.service_tier IS NULL OR p.service_tier = f.service_tier)
         AND CASE
             WHEN f.google_step THEN
                 f.provider = 'google' AND f.service_tier = 'standard' AND f.speed IS NULL
@@ -132,14 +132,65 @@ macro_rules! step_cost_sql {
                 AND (f.routed OR p.provider = f.provider)
                 AND (p.model = f.native_id OR p.model = f.model_alias OR p.model_alias = f.model_alias)
             END
-    QUALIFY preference = min(preference) OVER (PARTITION BY dt, session_uid, fact_id, p.provider)
+), selector_points AS (
+    -- The active candidates can change at any start or end in the catalog.
+    SELECT dt, f_provider, f_model_key, f_model_alias, f_service_tier, f_speed, f_split_unknown,
+        f_cache_unknown, valid_from_ms AS boundary
+    FROM selector_candidates
+    UNION
+    SELECT dt, f_provider, f_model_key, f_model_alias, f_service_tier, f_speed, f_split_unknown,
+        f_cache_unknown, valid_to_ms AS boundary
+    FROM selector_candidates WHERE valid_to_ms IS NOT NULL
+), selector_segments AS (
+    SELECT dt, f_provider, f_model_key, f_model_alias, f_service_tier, f_speed, f_split_unknown,
+        f_cache_unknown, boundary AS seg_from,
+        lead(boundary) OVER (
+            PARTITION BY dt, f_provider, f_model_key, f_model_alias, f_service_tier, f_speed,
+                f_split_unknown, f_cache_unknown ORDER BY boundary
+        ) AS seg_to
+    FROM selector_points
+), segment_candidates AS (
+    SELECT p.* EXCLUDE (valid_from_ms, valid_to_ms), s.seg_from, s.seg_to
+    FROM selector_segments s JOIN selector_candidates p ON s.dt = p.dt
+        AND s.f_provider IS NOT DISTINCT FROM p.f_provider
+        AND s.f_model_key IS NOT DISTINCT FROM p.f_model_key
+        AND s.f_model_alias IS NOT DISTINCT FROM p.f_model_alias
+        AND s.f_service_tier IS NOT DISTINCT FROM p.f_service_tier
+        AND s.f_speed IS NOT DISTINCT FROM p.f_speed
+        AND s.f_split_unknown IS NOT DISTINCT FROM p.f_split_unknown
+        AND s.f_cache_unknown IS NOT DISTINCT FROM p.f_cache_unknown
+        AND p.valid_from_ms <= s.seg_from AND (p.valid_to_ms IS NULL OR s.seg_from < p.valid_to_ms)
+    QUALIFY preference = min(preference) OVER (
+        PARTITION BY p.dt, p.f_provider, p.f_model_key, p.f_model_alias, p.f_service_tier, p.f_speed,
+            p.f_split_unknown, p.f_cache_unknown, s.seg_from, p.rate_provider
+    )
+), resolved_rates AS (
+    -- Resolve preference within each provider before counting tied candidates.
+    SELECT * EXCLUDE (preference), count(rate_provider) OVER (PARTITION BY dt, f_provider,
+        f_model_key, f_model_alias, f_service_tier, f_speed, f_split_unknown, f_cache_unknown,
+        seg_from) > 1 AS ambiguous
+    FROM segment_candidates
+    QUALIFY row_number() OVER (PARTITION BY dt, f_provider, f_model_key, f_model_alias,
+        f_service_tier, f_speed, f_split_unknown, f_cache_unknown, seg_from ORDER BY rate_provider) = 1
 ), matched AS (
-    -- Apply precedence within each provider before checking ambiguity across providers.
-    SELECT *, count(rate_provider) OVER (PARTITION BY dt, session_uid, fact_id) > 1 AS ambiguous,
-        prompt_size_tokens > CASE WHEN speed = 'fast' AND has_fast
-                                 THEN coalesce(fast_threshold, std_threshold) ELSE std_threshold END AS prompt_long
-    FROM candidates
-    QUALIFY row_number() OVER (PARTITION BY dt, session_uid, fact_id ORDER BY rate_provider) = 1
+    SELECT f.*, p.* EXCLUDE (dt, f_provider, f_model_key, f_model_alias, f_service_tier,
+        f_speed, f_split_unknown, f_cache_unknown, seg_from, seg_to, ambiguous),
+        (starts_with(f.model_key, 'onsager/codex/') OR starts_with(f.model_key, 'onsager/auto/')
+            OR starts_with(f.model_key, 'group/auto-')) AS gateway,
+        coalesce(p.ambiguous, false) AS ambiguous,
+        f.prompt_size_tokens > CASE WHEN f.speed = 'fast' AND p.has_fast
+            THEN coalesce(p.fast_threshold, p.std_threshold) ELSE p.std_threshold END AS prompt_long
+    FROM usage_facts f LEFT JOIN resolved_rates p ON f.dt = p.dt
+        AND f.provider IS NOT DISTINCT FROM p.f_provider
+        AND f.model_key IS NOT DISTINCT FROM p.f_model_key
+        AND f.model_alias IS NOT DISTINCT FROM p.f_model_alias
+        AND f.service_tier IS NOT DISTINCT FROM p.f_service_tier
+        AND f.speed IS NOT DISTINCT FROM p.f_speed
+        AND f.split_unknown IS NOT DISTINCT FROM p.f_split_unknown
+        AND f.cache_unknown IS NOT DISTINCT FROM p.f_cache_unknown
+        AND p.seg_from <= epoch_ms(f.as_of)
+        -- An exclusive upper bound above BIGINT keeps open intervals hash-joinable.
+        AND epoch_ms(f.as_of) < coalesce(CAST(p.seg_to AS HUGEINT), 9223372036854775808)
 ), rates AS (
     SELECT *,
 "#,
@@ -234,8 +285,9 @@ SELECT f.dt, f.fact_id AS step_uid, f.session_uid, f.model_key, f.usage_owner, f
          WHEN NOT f.cache_unknown THEN f.list_output END AS output_usd,
     CASE WHEN NOT f.cache_unknown AND o.step_uid IS NULL THEN f.list_web END AS web_search_usd
 FROM list_cost f
-LEFT JOIN dim_price_override o ON f.list_usd IS NULL AND NOT f.cache_unknown
-    AND o.step_uid = f.fact_id AND o.evidence_sha256 = f.evidence_sha256
+LEFT JOIN dim_price_override o
+    ON o.step_uid = CASE WHEN f.list_usd IS NULL AND NOT f.cache_unknown THEN f.fact_id END
+    AND o.evidence_sha256 = f.evidence_sha256
 "#
 );
 
@@ -249,6 +301,13 @@ WITH usage_facts AS (
 ), models AS (
     SELECT *, CASE WHEN starts_with(raw_model, 'google/') THEN substr(raw_model, 8) ELSE raw_model END AS google_id
     FROM usage_facts
+), eligible AS (
+    SELECT *, CASE WHEN google_id IN ('gemini-4-neon', 'gemini-4-hydrogen', 'gemini-4-argon')
+        AND usage_status = 'complete' AND coalesce(cache_creation_tokens, 0) = 0
+        AND input_tokens IS NOT NULL AND cached_input_tokens IS NOT NULL AND output_tokens IS NOT NULL
+        AND input_tokens >= cached_input_tokens AND output_tokens >= coalesce(reasoning_tokens, 0)
+        AND as_of IS NOT NULL AND speed IS NULL THEN google_id END AS eligible_google_id
+    FROM models
 ), charges AS (
     SELECT t.turn_uid, t.session_uid, t.initiator, t.started_at, t.ended_at, t.step_count,
         t.provider_turn_id, t.run_id, t.thread_id, t.provider_instance_id, t.duration_ms,
@@ -259,17 +318,12 @@ WITH usage_facts AS (
         (t.input_tokens - t.cached_input_tokens) * p.std_input AS fresh,
         t.cached_input_tokens * p.std_cache_read AS cached,
         t.output_tokens * p.std_output AS generated
-    FROM models t
+    FROM eligible t
     LEFT JOIN v_price_wide p ON
-        t.google_id IN ('gemini-4-neon', 'gemini-4-hydrogen', 'gemini-4-argon')
-        AND t.usage_status = 'complete' AND coalesce(t.cache_creation_tokens, 0) = 0
-        AND t.input_tokens IS NOT NULL AND t.cached_input_tokens IS NOT NULL AND t.output_tokens IS NOT NULL
-        AND t.input_tokens >= t.cached_input_tokens AND t.output_tokens >= coalesce(t.reasoning_tokens, 0)
-        AND t.as_of IS NOT NULL
-        AND p.provider = 'google' AND p.model = t.google_id AND p.service_tier = t.service_tier
-        AND t.speed IS NULL AND p.std_input IS NOT NULL AND p.std_cache_read IS NOT NULL AND p.std_output IS NOT NULL
+        p.provider = 'google' AND p.model = t.eligible_google_id AND p.service_tier = t.service_tier
+        AND p.std_input IS NOT NULL AND p.std_cache_read IS NOT NULL AND p.std_output IS NOT NULL
         AND epoch_ms(p.valid_from) <= epoch_ms(t.as_of)
-        AND (p.valid_to IS NULL OR epoch_ms(t.as_of) < epoch_ms(p.valid_to))
+        AND epoch_ms(t.as_of) < coalesce(CAST(epoch_ms(p.valid_to) AS HUGEINT), 9223372036854775808)
 )
 SELECT turn_uid, session_uid, initiator, started_at, ended_at, step_count, provider_turn_id, run_id,
     thread_id, provider_instance_id, duration_ms, selected_model, executed_model, usage_scope, usage_status,
