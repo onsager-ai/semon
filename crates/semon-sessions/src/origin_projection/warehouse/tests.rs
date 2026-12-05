@@ -481,7 +481,9 @@ fn delta_maps_both_moved_codex_sources_and_a_loser_only_change_to_one_owner() {
         )
         .unwrap();
     let mut input = fixture.open();
-    let owners = input.delta(revision - 1, revision, None, 2).unwrap();
+    let owners = input
+        .delta(revision - 1, revision, None, &BTreeSet::new(), 2)
+        .unwrap();
     assert_eq!(owners.len(), 1);
     assert_eq!(owners[0].source, archive_source);
     assert!(
@@ -738,7 +740,6 @@ fn invalid_checkpoint_or_transform_targets_restart_inventory() {
     for (path, value) in [
         ("/namespace", json!("other")),
         ("/incarnation", json!("00000000000000000000000000000000")),
-        ("/cache_receipts", json!("previous")),
         ("/warehouse_versions/schema", json!(7)),
         ("/warehouse_versions/targets/rules", json!(0)),
         ("/warehouse_versions/targets/transform", json!(0)),
@@ -1247,6 +1248,136 @@ fn magpie_receipts_change_warehouse_billing_evidence() {
         })
         .collect();
     assert_eq!(logical_rows(&flagged), logical_rows(&expected));
+}
+
+#[test]
+fn changed_magpie_receipts_only_reproject_their_owners() {
+    let fixture = Fixture::new("magpie-incremental");
+    fixture.seed("routed");
+    fixture.seed("direct");
+    fixture.admit();
+    let mut input = fixture.open();
+    input.cache_unknown = CacheUnknown::default();
+    let initial = input.read_admitted(None, InputBudget::default()).unwrap();
+    assert!(initial.complete);
+    let revision = input.revision;
+
+    let routing = fixture.root.join("routing");
+    fs::create_dir(&routing).unwrap();
+    let receipt = routing.join("receipts.jsonl");
+    let read = |checkpoint: &str, response: Option<&str>| {
+        if let Some(response) = response {
+            fs::write(
+                &receipt,
+                json!({"session":"routed","responseId":response,"cache_unknown":true}).to_string(),
+            )
+            .unwrap();
+        } else if receipt.exists() {
+            fs::remove_file(&receipt).unwrap();
+        }
+        let mut input = fixture.open();
+        input.cache_unknown = CacheUnknown::load(&routing);
+        let batch = input.read_admitted(Some(checkpoint), BUDGET).unwrap();
+        assert!(batch.complete);
+        assert_eq!(batch.reconciliation, Reconciliation::Incremental);
+        assert!(matches!(
+            decode_checkpoint(&batch.checkpoint).unwrap().cursor,
+            Cursor::Incremental { after } if after == revision
+        ));
+        batch
+    };
+    let assert_routed = |batch: &AdmittedBatch, flagged| {
+        assert!(matches!(
+            batch.changes.as_slice(),
+            [SessionChange::SourceRestored { .. }, SessionChange::Admitted(session)]
+                if session.session.native_session_id == "routed"
+                    && session.steps[0].billing.cache_unknown == flagged
+        ));
+    };
+    let added = read(&initial.checkpoint, Some("routed-1"));
+    assert_routed(&added, true);
+    let unchanged = read(&added.checkpoint, Some("routed-1"));
+    assert!(unchanged.changes.is_empty());
+    assert_eq!(unchanged.checkpoint, added.checkpoint);
+    let changed = read(&added.checkpoint, Some("replacement"));
+    assert_routed(&changed, false);
+    let removed = read(&added.checkpoint, None);
+    assert_routed(&removed, false);
+
+    let mut legacy = decode_checkpoint(&initial.checkpoint).unwrap();
+    legacy.cache_receipts = CacheReceipts::Fingerprint(String::new());
+    let upgraded = read(&encode_checkpoint(&legacy).unwrap(), Some("routed-1"));
+    assert_routed(&upgraded, true);
+    assert_eq!(upgraded.checkpoint, added.checkpoint);
+}
+
+#[test]
+fn a_receipt_only_delta_resumes_with_pinned_receipts() {
+    let fixture = Fixture::new("magpie-paginated");
+    fixture.seed("first");
+    fixture.seed("second");
+    fixture.admit();
+    let mut input = fixture.open();
+    input.cache_unknown = CacheUnknown::default();
+    let initial = input.read_admitted(None, InputBudget::default()).unwrap();
+    assert!(initial.complete);
+
+    let routing = fixture.root.join("routing");
+    fs::create_dir(&routing).unwrap();
+    let receipt = routing.join("receipts.jsonl");
+    fs::write(
+        &receipt,
+        concat!(
+            "{\"session\":\"first\",\"responseId\":\"first-1\",\"cache_unknown\":true}\n",
+            "{\"session\":\"second\",\"responseId\":\"second-1\",\"cache_unknown\":true}\n",
+        ),
+    )
+    .unwrap();
+    input.cache_unknown = CacheUnknown::load(&routing);
+    let first = input
+        .read_admitted(Some(&initial.checkpoint), BUDGET)
+        .unwrap();
+    assert!(!first.complete);
+    assert!(matches!(
+        decode_checkpoint(&first.checkpoint).unwrap().cursor,
+        Cursor::WarehouseDelta { base, through, .. } if base == through
+    ));
+
+    fs::remove_file(receipt).unwrap();
+    let mut resumed = fixture.open();
+    resumed.cache_unknown = CacheUnknown::load(&routing);
+    let second = resumed
+        .read_admitted(Some(&first.checkpoint), BUDGET)
+        .unwrap();
+    assert!(!second.complete);
+    let admitted = |batch: &AdmittedBatch| {
+        let [_, SessionChange::Admitted(session)] = batch.changes.as_slice() else {
+            panic!("expected one admitted session");
+        };
+        assert!(session.steps[0].billing.cache_unknown);
+        session.session.native_session_id.clone()
+    };
+    assert_ne!(admitted(&first), admitted(&second));
+    let reverted = resumed
+        .read_admitted(Some(&second.checkpoint), InputBudget::default())
+        .unwrap();
+    assert!(reverted.complete);
+    assert_eq!(reverted.reconciliation, Reconciliation::Incremental);
+    let flags: BTreeMap<_, _> = reverted
+        .changes
+        .into_iter()
+        .filter_map(|change| match change {
+            SessionChange::Admitted(session) => Some((
+                session.session.native_session_id,
+                session.steps[0].billing.cache_unknown,
+            )),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        flags,
+        BTreeMap::from([("first".into(), false), ("second".into(), false)])
+    );
 }
 
 #[test]

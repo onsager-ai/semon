@@ -13,7 +13,10 @@ pub use warehouse::{
 };
 pub use worker_outcome::worker_tasks;
 
-use std::{collections::BTreeMap, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use semon_asi::input::{
@@ -119,7 +122,9 @@ impl AnalyticsInput for SqliteAnalyticsInput {
                 let previous = match previous {
                     Some(previous)
                         if previous.incarnation == incarnation
-                            && previous.cache_receipts == cache_unknown.fingerprint() =>
+                            && previous
+                                .cache_receipts
+                                .matches_fingerprint(cache_unknown.fingerprint()) =>
                     {
                         Some(validate_cursor(tx, previous.cursor, current)?)
                     }
@@ -208,7 +213,9 @@ impl AnalyticsInput for SqliteAnalyticsInput {
                     checkpoint: encode_checkpoint(&Checkpoint {
                         namespace: namespace.clone(),
                         incarnation: incarnation.into(),
-                        cache_receipts: cache_unknown.fingerprint().into(),
+                        cache_receipts: CacheReceipts::Fingerprint(
+                            cache_unknown.fingerprint().into(),
+                        ),
                         warehouse_versions: None,
                         cursor: phase,
                     })?,
@@ -428,10 +435,30 @@ fn read_session(
 struct Checkpoint {
     namespace: String,
     incarnation: String,
-    cache_receipts: String,
+    cache_receipts: CacheReceipts,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     warehouse_versions: Option<WarehouseVersions>,
     cursor: Cursor,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(untagged)]
+enum CacheReceipts {
+    Fingerprint(String),
+    Pairs(magpie::ReceiptPairs),
+}
+
+impl CacheReceipts {
+    fn matches_fingerprint(&self, fingerprint: &str) -> bool {
+        matches!(self, Self::Fingerprint(saved) if saved == fingerprint)
+    }
+
+    fn pairs(&self) -> Option<&magpie::ReceiptPairs> {
+        match self {
+            Self::Fingerprint(_) => None,
+            Self::Pairs(pairs) => Some(pairs),
+        }
+    }
 }
 
 #[derive(PartialEq, serde::Serialize, serde::Deserialize)]
@@ -464,6 +491,8 @@ enum Cursor {
         after_owner: i64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         after_ts: Option<i64>,
+        #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+        receipt_sessions: BTreeSet<String>,
     },
 }
 
@@ -496,8 +525,13 @@ fn decode_checkpoint(value: &str) -> rusqlite::Result<Checkpoint> {
                 base,
                 through,
                 after_owner,
+                receipt_sessions,
                 ..
-            } => *base >= 0 && base < through && *after_owner > 0,
+            } => {
+                *base >= 0
+                    && (base < through || (base == through && !receipt_sessions.is_empty()))
+                    && *after_owner > 0
+            }
         }
     {
         return Err(rusqlite::Error::InvalidQuery);

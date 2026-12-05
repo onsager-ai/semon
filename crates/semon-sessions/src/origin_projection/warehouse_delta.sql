@@ -28,6 +28,11 @@ WITH RECURSIVE changed(source) AS (
     UNION
     SELECT owner FROM shared
     UNION
+    SELECT g.owner FROM json_each(?9) receipt
+    CROSS JOIN dim_session d INDEXED BY session_native ON d.harness='claude' AND d.native_id=receipt.value
+    CROSS JOIN lineage_member m ON m.source=d.source
+    CROSS JOIN lineage_group g ON g.id=m.component
+    UNION
     SELECT child.source FROM members m CROSS JOIN dim_session d USING(source)
     CROSS JOIN dim_session child ON child.harness='codex' AND child.parent_id=d.native_id
     WHERE d.harness='codex'

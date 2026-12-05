@@ -19,11 +19,12 @@ use crate::{
 };
 
 use super::{
-    AdmittedBatch, AnalyticsInput, Checkpoint, Connection, Cursor, InputBudget, OpenFlags,
-    OptionalExtension, ParentMethod, Reconciliation, Repo, Role, Session, SessionChange,
+    AdmittedBatch, AnalyticsInput, CacheReceipts, Checkpoint, Connection, Cursor, InputBudget,
+    OpenFlags, OptionalExtension, ParentMethod, Reconciliation, Repo, Role, Session, SessionChange,
     SessionEvidence, Status, UNKNOWN_REPO_KEY, WarehouseVersions, decode_checkpoint,
-    encode_checkpoint, magpie::CacheUnknown, params, project_compactions, project_session,
-    session_uid,
+    encode_checkpoint,
+    magpie::{CacheUnknown, ReceiptPairs},
+    params, project_compactions, project_session, session_uid,
 };
 
 /// Admit the configured current native logs. Discovery is bounded by sources
@@ -456,13 +457,16 @@ impl WarehouseAnalyticsInput {
     fn resume_bounds(&self, saved: &Checkpoint) -> Option<Drain> {
         if saved.namespace != self.namespace
             || saved.incarnation != self.incarnation
-            || saved.cache_receipts != self.cache_unknown.fingerprint()
             || saved.warehouse_versions.as_ref()?.schema != semon_asi::schema::ASI_SCHEMA_VERSION
         {
             return None;
         }
         let valid_revision = |revision| (self.invalidated_at..=self.revision).contains(&revision);
         let same_versions = saved.warehouse_versions.as_ref() == Some(&self.versions());
+        let can_resume_page = saved.cache_receipts.pairs().is_some()
+            || saved
+                .cache_receipts
+                .matches_fingerprint(self.cache_unknown.fingerprint());
         match &saved.cursor {
             Cursor::Incremental { after } if same_versions && valid_revision(*after) => {
                 Some(Drain::Delta {
@@ -476,13 +480,14 @@ impl WarehouseAnalyticsInput {
                 through,
                 after_owner,
                 after_ts,
+                ..
             } if same_versions
                 && valid_revision(*base)
                 && *through <= self.revision
                 && *after_owner <= self.through =>
             {
                 let before = after_ts
-                    .filter(|_| same_versions)
+                    .filter(|_| can_resume_page)
                     .map(|ts| (ts, *after_owner));
                 Some(Drain::Delta {
                     base: *base,
@@ -501,6 +506,7 @@ impl WarehouseAnalyticsInput {
                 last_ts,
             } if same_versions
                 && valid_revision(*snapshot)
+                && can_resume_page
                 && (self.bounded_drain || *snapshot == self.revision) =>
             {
                 let ceiling = through
@@ -581,11 +587,14 @@ impl WarehouseAnalyticsInput {
         base: i64,
         through: i64,
         before: Option<(i64, i64)>,
+        receipt_sessions: &BTreeSet<String>,
         limit: i64,
     ) -> rusqlite::Result<Vec<Owner>> {
-        if base == through {
+        if base == through && receipt_sessions.is_empty() {
             return Ok(Vec::new());
         }
+        let receipts =
+            serde_json::to_string(receipt_sessions).map_err(|_| rusqlite::Error::InvalidQuery)?;
         let (last_ts, source) = before.map_or((None, 0), |(ts, source)| (Some(ts), source));
         self.connection
             .prepare_cached(&format!(
@@ -601,7 +610,8 @@ impl WarehouseAnalyticsInput {
                     format!("warehouse_analytics_change/{through:020}"),
                     last_ts,
                     source,
-                    limit
+                    limit,
+                    receipts
                 ],
                 Owner::from_row,
             )?
@@ -629,14 +639,45 @@ impl AnalyticsInput for WarehouseAnalyticsInput {
             return Err(rusqlite::Error::InvalidQuery);
         }
         let saved = checkpoint.map(decode_checkpoint).transpose()?;
-        let drain = saved
+        let resume = saved
             .as_ref()
-            .and_then(|saved| self.resume_bounds(saved))
-            .unwrap_or(Drain::Inventory {
+            .and_then(|saved| self.resume_bounds(saved).map(|drain| (saved, drain)));
+        let drain = resume.map_or(
+            Drain::Inventory {
                 snapshot: self.revision,
                 ceiling: self.through,
                 before: None,
-            });
+            },
+            |(_, drain)| drain,
+        );
+        // Project every page of an unfinished drain with the same receipts.
+        // A later snapshot diffs from those receipts once the drain commits.
+        let current_receipts = &self.cache_unknown.pairs;
+        let mut receipts = current_receipts;
+        let mut receipt_sessions = BTreeSet::new();
+        if let Some((saved, drain)) = resume {
+            let previous = saved.cache_receipts.pairs();
+            match drain {
+                Drain::Inventory { .. }
+                | Drain::Delta {
+                    before: Some(_), ..
+                } => {
+                    receipts = previous.unwrap_or(current_receipts);
+                    if let Cursor::WarehouseDelta {
+                        receipt_sessions: sessions,
+                        ..
+                    } = &saved.cursor
+                    {
+                        receipt_sessions.clone_from(sessions);
+                    }
+                }
+                Drain::Delta { before: None, .. } => {
+                    // A fingerprint-only checkpoint has no receipt keys to
+                    // subtract. Reproject the current receipt owners once.
+                    receipt_sessions = current_receipts.changed_sessions(previous);
+                }
+            }
+        }
         let versions = self.versions();
         let limit =
             i64::try_from(budget.max_sessions).map_err(|_| rusqlite::Error::InvalidQuery)?;
@@ -652,7 +693,7 @@ impl AnalyticsInput for WarehouseAnalyticsInput {
                 base,
                 through,
                 before,
-            } => self.delta(base, through, before, page_size)?,
+            } => self.delta(base, through, before, &receipt_sessions, page_size)?,
         };
         let mut changes = Vec::new();
         let mut after_owner = None;
@@ -661,7 +702,7 @@ impl AnalyticsInput for WarehouseAnalyticsInput {
         for owner in owners.iter().take(budget.max_sessions) {
             self.control.check_sqlite()?;
             let uid = owner.uid(&self.namespace);
-            match self.read_session(owner, uid.clone())? {
+            match self.read_session(owner, uid.clone(), receipts)? {
                 Some(session) => {
                     if visited != 0 && session.steps.len() > budget.max_steps.saturating_sub(steps)
                     {
@@ -727,15 +768,17 @@ impl AnalyticsInput for WarehouseAnalyticsInput {
                     through,
                     after_owner: owner.source,
                     after_ts: Some(owner.last_ts),
+                    receipt_sessions,
                 }
             }
         };
-        let complete =
-            finished && matches!(cursor, Cursor::Incremental { after } if after == self.revision);
+        let complete = finished
+            && receipts == current_receipts
+            && matches!(cursor, Cursor::Incremental { after } if after == self.revision);
         let checkpoint = encode_checkpoint(&Checkpoint {
             namespace: self.namespace.clone(),
             incarnation: self.incarnation.clone(),
-            cache_receipts: self.cache_unknown.fingerprint().into(),
+            cache_receipts: CacheReceipts::Pairs(receipts.clone()),
             warehouse_versions: Some(versions),
             cursor,
         })?;
@@ -867,6 +910,7 @@ impl WarehouseAnalyticsInput {
         &self,
         owner: &Owner,
         uid: String,
+        receipts: &ReceiptPairs,
     ) -> rusqlite::Result<Option<semon_asi::input::AdmittedSession>> {
         let members = self.members(owner.source)?;
         if members.is_empty() {
@@ -919,9 +963,9 @@ impl WarehouseAnalyticsInput {
             for step in &mut inputs.usage[first_step..] {
                 if let (ActivityStepId::Claude(message), Usage::Claude(usage)) =
                     (&step.id, &mut step.usage)
-                    && (self.cache_unknown.contains(&member.native_id, message)
+                    && (receipts.contains(&member.native_id, message)
                         || (member.native_id != owner.native_id
-                            && self.cache_unknown.contains(&owner.native_id, message)))
+                            && receipts.contains(&owner.native_id, message)))
                 {
                     usage.billing.cache_unknown = true;
                 }
