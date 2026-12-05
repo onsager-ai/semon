@@ -47,13 +47,10 @@ fn fixture() -> (
     (dir, store, scratch, db, manifest)
 }
 
-#[test]
-fn hive_dates_remain_text_and_prune_both_file_scans() {
+fn dated_step_update() -> crate::store::Update {
     use arrow::array::TimestampMillisecondArray;
     use std::sync::Arc;
 
-    let dir = tempfile::tempdir().unwrap();
-    let mut store = Store::open_with_clock(dir.path(), TestClock::new(0)).unwrap();
     let mut data = update(&[("m1/claude/a", 3)], "dated", 0);
     data.tables[0].batch = crate::testutil::replace_column(
         &data.tables[0].batch,
@@ -63,6 +60,14 @@ fn hive_dates_remain_text_and_prune_both_file_scans() {
                 .with_timezone("UTC"),
         ),
     );
+    data
+}
+
+#[test]
+fn hive_dates_remain_text_and_prune_both_file_scans() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open_with_clock(dir.path(), TestClock::new(0)).unwrap();
+    let mut data = dated_step_update();
     store.publish(&data).unwrap();
     let scratch = tempfile::tempdir().unwrap();
     let db = engine::setup(dir.path(), store.manifest(), scratch.path(), "1GiB").unwrap();
@@ -86,15 +91,6 @@ fn hive_dates_remain_text_and_prune_both_file_scans() {
         .unwrap();
     assert_eq!(plan.matches("1/3").count(), 2, "{plan}");
 
-    let priced_plan: String = db
-        .query_row(
-            "EXPLAIN SELECT sum(usd_est) FROM v_step_cost WHERE dt BETWEEN $1 AND $2",
-            ["1970-01-01", "1970-01-01"],
-            |row| row.get(1),
-        )
-        .unwrap();
-    assert_eq!(priced_plan.matches("1/3").count(), 2, "{priced_plan}");
-
     let pinned = store.manifest().clone();
     data.removed_sessions.push("m1/claude/a".to_owned());
     data.touched_sessions.clear();
@@ -112,6 +108,80 @@ fn hive_dates_remain_text_and_prune_both_file_scans() {
         .unwrap();
     assert_eq!(current, 0);
     assert_eq!(pinned.partitions.len(), 3);
+}
+
+#[test]
+fn step_pricing_hash_joins_resolved_rates_and_prunes_hive_scans() {
+    use crate::input::{Price, PriceUnit, RateKind};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open_with_clock(dir.path(), TestClock::new(0)).unwrap();
+    store.publish(&dated_step_update()).unwrap();
+    store
+        .publish_prices(
+            "fixture",
+            &[Price {
+                price_version: "fixture".into(),
+                provider: "openai".into(),
+                model: "example".into(),
+                model_alias: "example".into(),
+                is_proxy: false,
+                rate_status: "available",
+                fast_mode: "standard",
+                fast_multiplier: None,
+                source: "models_dev".into(),
+                rate_kind: RateKind::Input,
+                tier: None,
+                speed: None,
+                service_tier: None,
+                threshold_tokens: None,
+                unit: PriceUnit::Mtok,
+                usd_per_unit: 1.0,
+                valid_from: 0,
+                valid_to: None,
+                learned_at: 0,
+            }],
+        )
+        .unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let db = engine::setup(dir.path(), store.manifest(), scratch.path(), "1GiB").unwrap();
+    let plan: String = db
+        .query_row(
+            "EXPLAIN (FORMAT JSON) SELECT sum(exact_usd) FROM v_step_cost WHERE dt BETWEEN $1 AND $2",
+            ["1969-12-31", "1970-01-01"],
+            |row| row.get(1),
+        )
+        .unwrap();
+    let tree: Value = serde_json::from_str(&plan).unwrap();
+    let mut nodes: Vec<_> = tree.as_array().unwrap().iter().collect();
+    let mut pricing_joins = 0;
+    let mut partitioned_scans = 0;
+    while let Some(node) = nodes.pop() {
+        let info = &node["extra_info"];
+        let projections = info["Projections"].to_string();
+        if matches!(info["Join Type"].as_str(), Some("LEFT" | "RIGHT"))
+            && (info["Conditions"].to_string().contains("f_model_key")
+                || info["Condition"].to_string().contains("f_model_key"))
+        {
+            assert_eq!(node["name"], "HASH_JOIN", "{plan}");
+            pricing_joins += 1;
+        }
+        if node["name"] == "WINDOW" {
+            assert!(
+                !projections.contains("session_uid")
+                    && !projections.contains("fact_id")
+                    && !projections.contains("step_uid"),
+                "{plan}"
+            );
+        }
+        if info["Function"] == "READ_PARQUET" && !projections.contains("valid_from") {
+            assert_eq!(info["Scanning Files"], "1/3", "{plan}");
+            partitioned_scans += 1;
+        }
+        nodes.extend(node["children"].as_array().unwrap());
+    }
+    assert_eq!(pricing_joins, 1, "{plan}");
+    assert!(partitioned_scans >= 2, "{plan}");
 }
 
 #[test]

@@ -137,6 +137,29 @@ fn catalog() -> EffectiveTable {
                  "amount": 10.0, "source": "models_dev"}
             ]
         }));
+    for (provider, intervals) in [
+        (
+            "openai",
+            json!([
+                {"valid_from": 100, "valid_to": 300, "learned_at": 100,
+                 "amount": 1.0, "source": "models_dev"},
+                {"valid_from": 500, "valid_to": null, "learned_at": 500,
+                 "amount": 3.0, "source": "models_dev"}
+            ]),
+        ),
+        (
+            "anthropic",
+            json!([
+                {"valid_from": 200, "valid_to": 400, "learned_at": 200,
+                 "amount": 2.0, "source": "models_dev"}
+            ]),
+        ),
+    ] {
+        fixture["history"][provider]["dated-overlap"] = json!([{
+            "selector": {"fast": false, "threshold": null, "kind": "input"},
+            "intervals": intervals
+        }]);
+    }
     serde_json::from_value(fixture).unwrap()
 }
 
@@ -402,6 +425,46 @@ fn codex_gateway_and_per_provider_alias_precedence_match_rust() {
     fixture.assert_step("zero-no-rate", "openai", "nonexistent", &empty, false);
     empty.speed = Some("fast".into());
     fixture.assert_step("zero-no-fast-rate", "openai", "sentinel", &empty, false);
+}
+
+#[test]
+fn dated_provider_overlap_and_gap_match_rust_at_each_boundary() {
+    let fixture = Fixture::new();
+    let cases = [
+        (99, None, Some("missing_model")),
+        (100, Some(1.0), None),
+        (199, Some(1.0), None),
+        (200, None, Some("ambiguous_model")),
+        (299, None, Some("ambiguous_model")),
+        (300, Some(2.0), None),
+        (399, Some(2.0), None),
+        (400, None, Some("missing_model")),
+        (499, None, Some("missing_model")),
+        (500, Some(3.0), None),
+    ];
+    for (at, usd, reason) in cases {
+        let id = format!("dated-overlap-{at}");
+        fixture.assert_step(
+            &id,
+            "openai",
+            "gateway/dated-overlap",
+            &BillingUsage {
+                timestamp: Some(at),
+                input: 1_000_000,
+                ..Default::default()
+            },
+            usd.is_some(),
+        );
+        let (_, actual_reason, exact_usd, proxy_usd) = fixture.classification(&id);
+        assert_eq!(actual_reason.as_deref(), reason, "{id}");
+        same_amount(&id, usd, exact_usd);
+        assert_eq!(proxy_usd, None, "{id}");
+    }
+    let rows: usize = fixture
+        .db
+        .query_row("SELECT count(*) FROM v_step_cost", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(rows, cases.len());
 }
 
 #[test]
@@ -1025,12 +1088,14 @@ fn published_catalog_and_overrides_power_the_query_worker() {
         }])
         .unwrap();
 
+    let mut request = query::Request::new(
+        "SELECT list_usd, exact_usd, proxy_usd, price_basis FROM v_step_cost ORDER BY step_uid",
+    );
+    request.timeout_ms = 10_000;
     let result = query::run(
         std::path::Path::new(env!("CARGO_BIN_EXE_semon")),
         root.path(),
-        &query::Request::new(
-            "SELECT list_usd, exact_usd, proxy_usd, price_basis FROM v_step_cost ORDER BY step_uid",
-        ),
+        &request,
     )
     .unwrap();
     let rows = result.rows;
