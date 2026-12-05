@@ -43,6 +43,7 @@ fn dependencies(name: &str) -> &'static [&'static str] {
         "v_price_wide" => &["_asi_active_price"],
         "v_step_cost" => &["fact_step", "v_price_wide", "dim_price_override"],
         "v_turn_cost" => &["fact_turn", "v_price_wide"],
+        "task_usage_cost" => &["agg_task_usage", "v_price_wide"],
         "v_usage_daily_cost" => &["agg_usage_daily", "v_price_wide"],
         "v_transcript_step_cost" => &["fact_antigravity_transcript_step", "v_price_wide"],
         "v_session_cost" => &["dim_session", "v_step_cost", "v_turn_cost"],
@@ -172,6 +173,7 @@ fn register(
                         Type::Float => "DOUBLE",
                         Type::Boolean => "BOOLEAN",
                         Type::Timestamp => "TIMESTAMPTZ",
+                        Type::IntegerList => "BIGINT[]",
                     };
                     format!("NULL::{ty} AS \"{}\"", col.name)
                 })
@@ -241,6 +243,10 @@ fn register(
         db.execute_batch(&format!("CREATE VIEW {} AS {sql}", view.name))
             .map_err(classify)?;
     }
+    if required.contains("task_usage_cost") {
+        db.execute_batch(&crate::read_pricing::task_usage_cost_macro())
+            .map_err(classify)?;
+    }
     db.execute_batch("SET enable_external_access=false; SET lock_configuration=true;")
         .map_err(classify)?;
     Ok(())
@@ -253,6 +259,7 @@ fn all_views() -> BTreeSet<String> {
             .iter()
             .map(|table| table.name.to_owned())
             .chain(SEMANTIC_VIEWS.iter().map(|view| view.name.to_owned()))
+            .chain(["task_usage_cost".to_owned()])
             .collect(),
     )
 }
@@ -738,6 +745,35 @@ mod provenance_tests {
                 .map(Result::unwrap)
                 .collect();
             assert_eq!(registered, expected, "{sql}");
+        }
+    }
+
+    #[test]
+    fn curated_report_dependencies_exclude_native_facts_and_custody() {
+        let root = tempfile::tempdir().unwrap();
+        let scratch = tempfile::tempdir().unwrap();
+        for spend in [true, false] {
+            let db = open(scratch.path(), "1GiB").unwrap();
+            let mut sql = String::from("SELECT 1 FROM task_usage_cost('1970-01-01', '1970-01-01', 0, 0, list_value('1970-01-01'))
+                 CROSS JOIN agg_session_activity CROSS JOIN agg_activity_daily
+                 CROSS JOIN dim_machine CROSS JOIN fact_t3_run CROSS JOIN dim_t3_source");
+            if spend {
+                sql.push_str(" CROSS JOIN v_usage_daily_cost CROSS JOIN dim_t3_thread");
+            }
+            let required = required_views(ast::check(&db, &sql).unwrap());
+            for forbidden in [
+                "fact_step",
+                "fact_turn",
+                "dim_session",
+                "_asi_live",
+                "dim_price_override",
+            ] {
+                assert!(!required.contains(forbidden));
+            }
+            assert!(required.contains("agg_task_usage"));
+            assert!(required.contains("agg_session_activity"));
+            register(&db, root.path(), &Manifest::empty(), &required).unwrap();
+            drop(db.prepare(&sql).unwrap());
         }
     }
 

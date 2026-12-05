@@ -454,6 +454,7 @@ fn project_row(
             | "dim_price_override"
             | "agg_usage_daily"
             | "agg_activity_daily"
+            | "agg_session_activity"
             | "agg_task_usage"
     ) {
         return Err(GovernanceError::Denied);
@@ -644,6 +645,7 @@ fn known_export_field(name: &str) -> bool {
                     | "dim_price_override"
                     | "agg_usage_daily"
                     | "agg_activity_daily"
+                    | "agg_session_activity"
                     | "agg_task_usage"
             ) && table
                 .column(name)
@@ -722,6 +724,9 @@ fn validate_value(
             .as_str()
             .is_some_and(|text| text.len() <= 4096 && !text.as_bytes().contains(&0)),
         Type::Integer | Type::Timestamp => value.as_i64().is_some(),
+        Type::IntegerList => value
+            .as_array()
+            .is_some_and(|items| items.iter().all(|item| item.as_i64().is_some())),
         Type::Float => value.as_f64().is_some_and(f64::is_finite),
         Type::Boolean => value.as_bool().is_some(),
     };
@@ -1233,7 +1238,12 @@ mod tests {
         for destination in [Destination::Receiver, Destination::Hub] {
             let grant = authority(destination, &["machine_key"]);
             let row = object(serde_json::json!({"machine_key": "box"}));
-            for table in ["agg_usage_daily", "agg_activity_daily", "agg_task_usage"] {
+            for table in [
+                "agg_usage_daily",
+                "agg_activity_daily",
+                "agg_session_activity",
+                "agg_task_usage",
+            ] {
                 assert!(matches!(
                     project_row(&grant, table, &row),
                     Err(GovernanceError::Denied)

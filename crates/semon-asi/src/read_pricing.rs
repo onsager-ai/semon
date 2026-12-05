@@ -2,7 +2,9 @@
 
 #[cfg(feature = "query-engine")]
 #[doc(hidden)]
-pub use duckdb::{Connection, Error as DuckdbError, Row as DuckdbRow, params};
+pub use duckdb::{
+    Connection, Error as DuckdbError, Row as DuckdbRow, Statement as DuckdbStatement, params,
+};
 
 /// One wide row per model and uniform catalog interval.
 pub const V_PRICE_WIDE_SQL: &str = r#"
@@ -442,8 +444,28 @@ pub fn task_usage_query(template: &str) -> String {
     template.replace("/* task pricing */", TASK_USAGE_PRICE_CTES)
 }
 
-// Each matched row has one family and an attribution ID, even if several
-// windows overlap it.
+/// Range-scoped usage pricing for curated reports. The date arguments are
+/// applied inside the materialized input so only the selected Hive files bind
+/// to the catalog join.
+pub fn task_usage_cost_macro() -> String {
+    task_usage_query(
+        r#"
+CREATE MACRO task_usage_cost(from_dt, to_dt, from_ms, to_ms, dates) AS TABLE (
+    WITH matched_usage AS MATERIALIZED (
+        SELECT u.*, row_number() OVER () AS usage_id
+        FROM agg_task_usage u
+        WHERE u.dt BETWEEN from_dt AND to_dt AND list_contains(dates, u.dt)
+          AND epoch_ms(u.attributed_at) BETWEEN CAST(from_ms AS BIGINT) AND CAST(to_ms AS BIGINT)
+    )
+    /* task pricing */
+    SELECT dt, attributed_at, machine_key, session_uid, harness_key, native_session_id, thread_id,
+           repo_key, is_turn, model_key, tokens, exact, usd FROM priced_usage
+)
+"#,
+    )
+}
+
+// The input supplies a unique usage ID so each row resolves its own catalog rate.
 const TASK_USAGE_PRICE_CTES: &str = concat!(
     r#"
 , task_models AS (
@@ -535,7 +557,7 @@ const TASK_USAGE_PRICE_CTES: &str = concat!(
     r#" END AS list_usd
     FROM task_components
 ), priced_usage AS (
-    SELECT attributed_ms, host, family, tokens,
+    SELECT *,
         CASE WHEN NOT is_turn AND NOT cache_unknown AND NOT gateway
              THEN coalesce(list_usd, override_usd) END AS exact,
         coalesce(list_usd, override_usd) AS usd

@@ -62,6 +62,7 @@ pub fn step_evidence_sha256(row: &Row) -> Result<String> {
             Cell::Float(value) => hash_fixed(&mut hash, 2, value.map(f64::to_be_bytes)),
             Cell::Boolean(value) => hash_fixed(&mut hash, 3, value.map(|v| [u8::from(v)])),
             Cell::Timestamp(value) => hash_fixed(&mut hash, 4, value.map(i64::to_be_bytes)),
+            Cell::IntegerList(_) => return Err(Error::invalid("invalid custody evidence type")),
         }
     }
     Ok(hex::encode(hash.finalize()))

@@ -476,6 +476,27 @@ Grain: One UTC day, machine, harness and activity provider. Kind: `dimension`.
 | `steps` | `integer` | false | `number` | `rows` |  | Exclusive steps included in activity. |
 | `turns` | `integer` | false | `number` | `rows` |  | Managed Antigravity turns included in activity. |
 
+### `agg_session_activity`
+
+Grain: One UTC day, machine, harness, activity provider and native session. Kind: `dimension`.
+
+| Column | Type | Nullable | Class | Unit | Values | Description |
+| --- | --- | --- | --- | --- | --- | --- |
+| `dt` | `text` | false | `key` |  |  | UTC fact date. |
+| `machine_key` | `text` | false | `key` |  |  | Machine owning the native session. |
+| `harness_key` | `text` | false | `key` |  |  | Native harness. |
+| `provider` | `text` | false | `key` |  |  | Report provider, including Kiro inferred from Claude usage. |
+| `session_uid` | `text` | false | `key` |  |  | Qualified native session UID. |
+| `min_ts` | `timestamp_ms_utc` | true | `time` |  |  | Oldest activity in this session slice. |
+| `max_ts` | `timestamp_ms_utc` | true | `time` |  |  | Latest activity in this session slice. |
+| `last_ingest` | `timestamp_ms_utc` | true | `time` |  |  | Latest source observation, including nonexclusive usage. |
+| `has_step` | `boolean` | false | `enum` |  |  | Includes exclusive non-Antigravity activity. |
+| `has_turn` | `boolean` | false | `enum` |  |  | Includes managed Antigravity activity. |
+| `has_cache_unknown` | `boolean` | false | `enum` |  |  | Includes a step with an unknown cache split. |
+| `exclusive_non_ag_step_count` | `integer` | false | `number` | `rows` |  | Exclusive non-Antigravity steps. |
+| `turn_count` | `integer` | false | `number` | `rows` |  | Managed Antigravity turns. |
+| `event_ms` | `integer_list` | false | `time` |  |  | Activity timestamps in UTC milliseconds for exact partial-day counts and freshness. |
+
 ### `agg_task_usage`
 
 Grain: One live exclusive step or managed Google turn for task attribution. Kind: `dimension`. Hive partition column: `dt` (UTC attribution date, text).
@@ -483,15 +504,16 @@ Grain: One live exclusive step or managed Google turn for task attribution. Kind
 | Column | Type | Nullable | Class | Unit | Values | Description |
 | --- | --- | --- | --- | --- | --- | --- |
 | `session_uid` | `text` | false | `key` |  |  | Qualified native session UID. |
-| `machine_key` | `text` | false | `key` |  |  | Machine owning the native session. |
-| `harness_key` | `text` | false | `key` |  |  | Native harness. |
-| `native_session_id` | `text` | false | `key` |  |  | Origin-local native session identifier. |
+| `machine_key` | `text` | true | `key` |  |  | Machine owning the linked native session. |
+| `harness_key` | `text` | true | `key` |  |  | Harness of the linked native session. |
+| `native_session_id` | `text` | true | `key` |  |  | Origin-local native session identifier, when linked. |
 | `thread_id` | `text` | true | `key` |  |  | T3 thread bound to the managed turn. |
+| `repo_key` | `text` | true | `key` |  |  | Step repository, or the native session repository for a managed turn. |
 | `attributed_at` | `timestamp_ms_utc` | false | `time` |  |  | Exact attribution time, from the step or turn start. |
 | `as_of` | `timestamp_ms_utc` | false | `time` |  |  | Exact catalog lookup time, from the step start or turn end when available. |
 | `is_turn` | `boolean` | false | `enum` |  |  | True for managed Google turns. |
 | `eligible_google_id` | `text` | true | `key` |  |  | Google model ID for a turn eligible for catalog pricing. |
-| `model_key` | `text` | true | `key` |  |  | Execution model used for step pricing. |
+| `model_key` | `text` | true | `key` |  |  | Execution model used for reporting and pricing. |
 | `model_alias` | `text` | true | `name` |  |  | Execution model alias used for step pricing. |
 | `provider` | `text` | false | `name` |  |  | Native billing provider. |
 | `speed` | `text` | true | `name` |  |  | Reported pricing speed. |
@@ -856,6 +878,7 @@ Grain: One live exclusive step or managed Google turn for task attribution. Kind
 - `list_value`
 - `list_sort`
 - `struct_pack`
+- `task_usage_cost`
 - `json_extract`
 - `json_extract_string`
 - `json_valid`

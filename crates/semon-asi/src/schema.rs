@@ -5,6 +5,8 @@
 //! Timestamps are UTC milliseconds and enums are closed sets. Analytics holds no
 //! `body` column; the class exists so that no table can gain one unnoticed.
 
+use std::sync::Arc;
+
 use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
 
 /// Bumped on any change to a table, column, type, class or enum set. A store whose
@@ -69,6 +71,7 @@ pub enum Type {
     Boolean,
     /// UTC milliseconds.
     Timestamp,
+    IntegerList,
 }
 
 impl Type {
@@ -79,6 +82,9 @@ impl Type {
             Self::Float => DataType::Float64,
             Self::Boolean => DataType::Boolean,
             Self::Timestamp => DataType::Timestamp(TimeUnit::Millisecond, Some("UTC".into())),
+            Self::IntegerList => {
+                DataType::List(Arc::new(Field::new("item", DataType::Int64, true)))
+            }
         }
     }
 }
@@ -1391,6 +1397,49 @@ pub static AGG_ACTIVITY_DAILY: Table = Table {
     ],
 };
 
+pub static AGG_SESSION_ACTIVITY: Table = Table {
+    name: "agg_session_activity",
+    grain: "One UTC day, machine, harness, activity provider and native session.",
+    kind: Kind::Dimension,
+    sort_time: None,
+    partition: PartitionKind::None,
+    columns: &[
+        key("dt", "UTC fact date."),
+        key("machine_key", "Machine owning the native session."),
+        key("harness_key", "Native harness."),
+        key(
+            "provider",
+            "Report provider, including Kiro inferred from Claude usage.",
+        ),
+        key("session_uid", "Qualified native session UID."),
+        ts_opt("min_ts", "Oldest activity in this session slice."),
+        ts_opt("max_ts", "Latest activity in this session slice."),
+        ts_opt(
+            "last_ingest",
+            "Latest source observation, including nonexclusive usage.",
+        ),
+        flag("has_step", "Includes exclusive non-Antigravity activity."),
+        flag("has_turn", "Includes managed Antigravity activity."),
+        flag(
+            "has_cache_unknown",
+            "Includes a step with an unknown cache split.",
+        ),
+        num(
+            "exclusive_non_ag_step_count",
+            "rows",
+            "Exclusive non-Antigravity steps.",
+        ),
+        num("turn_count", "rows", "Managed Antigravity turns."),
+        col(
+            "event_ms",
+            Type::IntegerList,
+            false,
+            Class::Time,
+            "Activity timestamps in UTC milliseconds for exact partial-day counts and freshness.",
+        ),
+    ],
+};
+
 pub static AGG_TASK_USAGE: Table = Table {
     name: "agg_task_usage",
     grain: "One live exclusive step or managed Google turn for task attribution.",
@@ -1399,13 +1448,17 @@ pub static AGG_TASK_USAGE: Table = Table {
     partition: PartitionKind::DerivedDt,
     columns: &[
         key("session_uid", "Qualified native session UID."),
-        key("machine_key", "Machine owning the native session."),
-        key("harness_key", "Native harness."),
-        key(
+        key_opt("machine_key", "Machine owning the linked native session."),
+        key_opt("harness_key", "Harness of the linked native session."),
+        key_opt(
             "native_session_id",
-            "Origin-local native session identifier.",
+            "Origin-local native session identifier, when linked.",
         ),
         key_opt("thread_id", "T3 thread bound to the managed turn."),
+        key_opt(
+            "repo_key",
+            "Step repository, or the native session repository for a managed turn.",
+        ),
         ts(
             "attributed_at",
             "Exact attribution time, from the step or turn start.",
@@ -1419,7 +1472,10 @@ pub static AGG_TASK_USAGE: Table = Table {
             "eligible_google_id",
             "Google model ID for a turn eligible for catalog pricing.",
         ),
-        key_opt("model_key", "Execution model used for step pricing."),
+        key_opt(
+            "model_key",
+            "Execution model used for reporting and pricing.",
+        ),
         label_opt(
             "model_alias",
             "Execution model alias used for step pricing.",
@@ -1469,7 +1525,7 @@ pub static AGG_TASK_USAGE: Table = Table {
     ],
 };
 
-pub static TABLES: [&Table; 24] = [
+pub static TABLES: [&Table; 25] = [
     &FACT_STEP,
     &FACT_TOOL_CALL,
     &FACT_TURN,
@@ -1493,6 +1549,7 @@ pub static TABLES: [&Table; 24] = [
     &FACT_T3_RUN,
     &AGG_USAGE_DAILY,
     &AGG_ACTIVITY_DAILY,
+    &AGG_SESSION_ACTIVITY,
     &AGG_TASK_USAGE,
 ];
 
@@ -1533,6 +1590,7 @@ mod tests {
             "fact_t3_run",
             "agg_usage_daily",
             "agg_activity_daily",
+            "agg_session_activity",
             "agg_task_usage",
         ] {
             assert!(names.contains(expected), "missing {expected}");
@@ -1582,7 +1640,10 @@ mod tests {
                     );
                 }
                 match column.class {
-                    Class::Time => assert_eq!(column.data_type, Type::Timestamp, "{id}"),
+                    Class::Time => assert!(
+                        matches!(column.data_type, Type::Timestamp | Type::IntegerList),
+                        "{id}"
+                    ),
                     Class::Number => assert!(
                         matches!(column.data_type, Type::Integer | Type::Float),
                         "{id}"

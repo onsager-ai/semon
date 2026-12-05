@@ -357,7 +357,11 @@ fn visit_live(
 fn v9_table(name: &str) -> Option<&'static Table> {
     match name {
         "fact_session" => Some(&V9_FACT_SESSION),
-        "dim_price_override" | "agg_usage_daily" | "agg_activity_daily" | "agg_task_usage" => None,
+        "dim_price_override"
+        | "agg_usage_daily"
+        | "agg_activity_daily"
+        | "agg_session_activity"
+        | "agg_task_usage" => None,
         _ => storage_table(name),
     }
 }

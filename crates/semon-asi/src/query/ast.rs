@@ -656,15 +656,23 @@ fn walk(
                 "subquery",
                 "column_name_alias",
             ],
-            "TABLE_FUNCTION" => &[
-                "type",
-                "alias",
-                "sample",
-                "query_location",
-                "function",
-                "column_name_alias",
-                "with_ordinality",
-            ],
+            "TABLE_FUNCTION" => {
+                if value["function"]["function_name"]
+                    .as_str()
+                    .is_some_and(|name| name.eq_ignore_ascii_case("task_usage_cost"))
+                {
+                    tables.insert("task_usage_cost".to_owned());
+                }
+                &[
+                    "type",
+                    "alias",
+                    "sample",
+                    "query_location",
+                    "function",
+                    "column_name_alias",
+                    "with_ordinality",
+                ]
+            }
             "EXPRESSION_LIST" => &[
                 "type",
                 "alias",

@@ -72,6 +72,13 @@ pub(crate) fn sample(
                 Type::Integer => Arc::new(Int64Array::from_iter_values(
                     rows.iter().map(|(_, row)| *row as i64),
                 )),
+                Type::IntegerList => Arc::new(arrow::array::ListArray::from_iter_primitive::<
+                    arrow::datatypes::Int64Type,
+                    _,
+                    _,
+                >(
+                    rows.iter().map(|_| Some(std::iter::empty::<Option<i64>>())),
+                )),
                 Type::Float => Arc::new(Float64Array::from(vec![1.5; rows.len()])),
                 Type::Boolean => Arc::new(BooleanArray::from(vec![true; rows.len()])),
                 Type::Timestamp => Arc::new(
