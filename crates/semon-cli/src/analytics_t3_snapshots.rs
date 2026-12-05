@@ -123,12 +123,6 @@ fn local_shard_stamps(root: &Path, since: i64, through: i64) -> io::Result<Optio
     Ok(Some(stamps))
 }
 
-struct CachedSnapshot {
-    path: PathBuf,
-    stamp: FileStamp,
-    snapshot: Arc<Snapshot>,
-}
-
 impl SnapshotCache {
     fn load_stamped(
         &self,
