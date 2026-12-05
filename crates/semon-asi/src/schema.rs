@@ -9,13 +9,37 @@ use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
 
 /// Bumped on any change to a table, column, type, class or enum set. A store whose
 /// manifest carries another version is refused (asi-store.md, Version bumps).
-pub const ASI_SCHEMA_VERSION: u32 = 9;
+pub const ASI_SCHEMA_VERSION: u32 = 10;
 
 /// Name of the generation column the writer appends to every file.
 pub const GEN_COLUMN: &str = "_gen";
 
 /// Name of the column that scopes a row to a session, and is looked up in the live map.
 pub const SESSION_COLUMN: &str = "session_uid";
+
+pub const DT_COLUMN: &str = "dt";
+pub const UNKNOWN_DT: &str = "unknown";
+pub const SESSION_GEN_COLUMN: &str = "session_gen";
+pub const EVENT_DIGEST_COLUMN: &str = "event_sha256";
+
+pub fn dt_from_ms(ms: Option<i64>) -> String {
+    let Some(date) = ms.and_then(chrono::DateTime::from_timestamp_millis) else {
+        return UNKNOWN_DT.to_owned();
+    };
+    let date = date.format("%Y-%m-%d").to_string();
+    if date.len() == 10 && date.as_bytes()[0].is_ascii_digit() {
+        date
+    } else {
+        UNKNOWN_DT.to_owned()
+    }
+}
+
+pub fn is_valid_dt(dt: &str) -> bool {
+    dt == UNKNOWN_DT
+        || (dt.len() == 10
+            && chrono::NaiveDate::parse_from_str(dt, "%Y-%m-%d")
+                .is_ok_and(|date| date.format("%Y-%m-%d").to_string() == dt))
+}
 
 /// What a column is for. Every column declares one; `Column::new` takes it as an
 /// argument, so a missing class does not compile.
@@ -106,6 +130,13 @@ pub enum Kind {
     OriginSnapshot,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PartitionKind {
+    None,
+    EventTime(&'static str),
+    SessionGrain(&'static str),
+}
+
 #[derive(Debug)]
 pub struct Table {
     pub name: &'static str,
@@ -113,10 +144,15 @@ pub struct Table {
     pub kind: Kind,
     /// The `Time` column that orders level-1 files after the namespace.
     pub sort_time: Option<&'static str>,
+    pub partition: PartitionKind,
     pub columns: &'static [Column],
 }
 
 impl Table {
+    pub fn is_partitioned(&self) -> bool {
+        self.partition != PartitionKind::None
+    }
+
     pub fn column(&self, name: &str) -> Option<&Column> {
         self.columns.iter().find(|column| column.name == name)
     }
@@ -141,11 +177,13 @@ impl Table {
     }
 }
 
-/// Schema of `analytics/live/g{generation}.parquet`.
+/// Schema of `analytics/live/dt={dt}/g{generation}.parquet`.
 pub fn live_map_schema() -> Schema {
     Schema::new(vec![
         Field::new(SESSION_COLUMN, DataType::Utf8, false),
-        Field::new(GEN_COLUMN, DataType::Int64, false),
+        Field::new(GEN_COLUMN, DataType::Int64, true),
+        Field::new(SESSION_GEN_COLUMN, DataType::Int64, true),
+        Field::new(EVENT_DIGEST_COLUMN, DataType::Utf8, true),
     ])
 }
 
@@ -318,6 +356,7 @@ pub static FACT_STEP: Table = Table {
     grain: "One model invocation.",
     kind: Kind::Session,
     sort_time: Some("ts"),
+    partition: PartitionKind::EventTime("ts"),
     columns: &[
         key("step_uid", "Step UID."),
         key("turn_uid", "Turn UID."),
@@ -455,6 +494,7 @@ pub static FACT_TOOL_CALL: Table = Table {
     grain: "One tool call.",
     kind: Kind::Session,
     sort_time: Some("ts"),
+    partition: PartitionKind::EventTime("ts"),
     columns: &[
         key("session_uid", "Session UID."),
         key("step_uid", "Step UID of the requesting step."),
@@ -474,6 +514,7 @@ pub static FACT_TURN: Table = Table {
     grain: "One turn.",
     kind: Kind::Session,
     sort_time: Some("started_at"),
+    partition: PartitionKind::EventTime("started_at"),
     columns: &[
         key("turn_uid", "Turn UID."),
         key("session_uid", "Session UID."),
@@ -553,6 +594,7 @@ pub static FACT_ANTIGRAVITY_RUN: Table = Table {
     grain: "One attributed completed T3 run.",
     kind: Kind::Session,
     sort_time: Some("started_at"),
+    partition: PartitionKind::EventTime("started_at"),
     columns: &[
         key("session_uid", "Historical native session UID."),
         key("run_id", "Origin-local T3 run ID."),
@@ -582,6 +624,7 @@ pub static FACT_ANTIGRAVITY_TRANSCRIPT_STEP: Table = Table {
     grain: "One completed native Antigravity planner response or checkpoint.",
     kind: Kind::Session,
     sort_time: Some("observed_at"),
+    partition: PartitionKind::EventTime("observed_at"),
     columns: &[
         key("session_uid", "Qualified native session UID."),
         int_key("step_index", "Native step index within the session."),
@@ -618,6 +661,7 @@ pub static FACT_SESSION: Table = Table {
     grain: "One session (aggregate grain).",
     kind: Kind::Session,
     sort_time: Some("started_at"),
+    partition: PartitionKind::SessionGrain("started_at"),
     columns: &[
         key("session_uid", "Session UID."),
         int_key_opt("date_key", "UTC start date as yyyymmdd; key into dim_date."),
@@ -731,6 +775,7 @@ pub static FACT_COMPACTION: Table = Table {
     grain: "One compaction.",
     kind: Kind::Session,
     sort_time: Some("ts"),
+    partition: PartitionKind::EventTime("ts"),
     columns: &[
         key("compaction_uid", "Compaction UID."),
         key("session_uid", "Session UID."),
@@ -757,6 +802,7 @@ pub static FACT_LABEL: Table = Table {
     grain: "One label assertion.",
     kind: Kind::Append,
     sort_time: Some("created_at"),
+    partition: PartitionKind::None,
     columns: &[
         key("label_id", "Durable label ID."),
         en("target_type", TARGET_TYPE, "Kind of the labelled target."),
@@ -776,6 +822,7 @@ pub static DIM_MACHINE: Table = Table {
     grain: "One machine namespace.",
     kind: Kind::Dimension,
     sort_time: None,
+    partition: PartitionKind::None,
     columns: &[
         key("machine_key", "Namespace; the machine's configured name."),
         label("display_name", "Display name."),
@@ -787,6 +834,7 @@ pub static DIM_HARNESS: Table = Table {
     grain: "One harness.",
     kind: Kind::Dimension,
     sort_time: None,
+    partition: PartitionKind::None,
     columns: &[
         key("harness_key", "Harness identifier."),
         label("display_name", "Display name."),
@@ -798,6 +846,7 @@ pub static DIM_TOOL: Table = Table {
     grain: "One tool name.",
     kind: Kind::Dimension,
     sort_time: None,
+    partition: PartitionKind::None,
     columns: &[
         key("tool_key", "Tool name as the harness reports it."),
         label("display_name", "Display name."),
@@ -809,6 +858,7 @@ pub static DIM_DATE: Table = Table {
     grain: "One UTC calendar day.",
     kind: Kind::Dimension,
     sort_time: None,
+    partition: PartitionKind::None,
     columns: &[
         int_key("date_key", "yyyymmdd."),
         ts("day_start", "Start of the day."),
@@ -823,8 +873,9 @@ pub static DIM_DATE: Table = Table {
 pub static DIM_SESSION: Table = Table {
     name: "dim_session",
     grain: "One session.",
-    kind: Kind::Dimension,
-    sort_time: None,
+    kind: Kind::Session,
+    sort_time: Some("started_at"),
+    partition: PartitionKind::SessionGrain("started_at"),
     columns: &[
         key("session_uid", "Session UID."),
         key("machine_key", "Key into dim_machine."),
@@ -881,6 +932,7 @@ pub static DIM_REPO: Table = Table {
     grain: "One repository identity.",
     kind: Kind::Dimension,
     sort_time: None,
+    partition: PartitionKind::None,
     columns: &[
         key(
             "repo_key",
@@ -903,6 +955,7 @@ pub static DIM_MODEL: Table = Table {
     grain: "One immutable model identity.",
     kind: Kind::Dimension,
     sort_time: None,
+    partition: PartitionKind::None,
     columns: &[
         key("model_key", "Model identifier as the harness reports it."),
         label("model", "Model name."),
@@ -915,6 +968,7 @@ pub static DIM_PRICE: Table = Table {
     grain: "One rate of one price version (SCD2).",
     kind: Kind::Dimension,
     sort_time: None,
+    partition: PartitionKind::None,
     columns: &[
         key("price_version", "Price version."),
         label("provider", "Provider name."),
@@ -949,6 +1003,7 @@ pub static DIM_T3_SOURCE: Table = Table {
     grain: "One materialized T3 SQLite origin per machine key.",
     kind: Kind::OriginSnapshot,
     sort_time: None,
+    partition: PartitionKind::None,
     columns: &[
         key("machine_key", "Hostname of the T3 SQLite origin."),
         ts_opt(
@@ -972,6 +1027,7 @@ pub static DIM_T3_THREAD: Table = Table {
     grain: "One T3 thread per machine key and thread ID.",
     kind: Kind::OriginSnapshot,
     sort_time: None,
+    partition: PartitionKind::None,
     columns: &[
         key("machine_key", "Hostname of the T3 SQLite origin."),
         key("thread_id", "Origin-local T3 app thread ID."),
@@ -1015,6 +1071,7 @@ pub static FACT_T3_OWNER_INTERACTION_HOUR: Table = Table {
     grain: "One machine and UTC hour with observed owner interactions.",
     kind: Kind::OriginSnapshot,
     sort_time: None,
+    partition: PartitionKind::None,
     columns: &[
         key("machine_key", "Hostname of the T3 SQLite origin."),
         ts("hour_start", "Start of the UTC hour."),
@@ -1052,6 +1109,7 @@ pub static FACT_T3_WAIT: Table = Table {
     grain: "One runtime request per machine key and request ID.",
     kind: Kind::OriginSnapshot,
     sort_time: None,
+    partition: PartitionKind::None,
     columns: &[
         key("machine_key", "Hostname of the T3 SQLite origin."),
         key("request_id", "Origin-local T3 runtime request ID."),
@@ -1078,6 +1136,7 @@ pub static FACT_T3_RUN: Table = Table {
     grain: "One historical T3 run per machine key and run ID.",
     kind: Kind::OriginSnapshot,
     sort_time: None,
+    partition: PartitionKind::None,
     columns: &[
         key("machine_key", "Hostname of the T3 SQLite origin."),
         key("run_id", "Origin-local T3 run ID."),
@@ -1113,7 +1172,29 @@ pub static FACT_T3_RUN: Table = Table {
     ],
 };
 
-pub static TABLES: [&Table; 21] = [
+pub static DIM_PRICE_OVERRIDE: Table = Table {
+    name: "dim_price_override",
+    grain: "One verified custody price override per step and evidence digest",
+    kind: Kind::Dimension,
+    sort_time: None,
+    partition: PartitionKind::None,
+    columns: &[
+        key("step_uid", "Stable analytics step identity"),
+        key("evidence_sha256", "SHA-256 of the typed step evidence"),
+        real("usd_est", "usd", "Verified total cost"),
+        real_opt("input_usd", "usd", "Verified input cost"),
+        real_opt("cache_read_usd", "usd", "Verified cache read cost"),
+        real_opt("cache_write_usd", "usd", "Verified cache write cost"),
+        real_opt("output_usd", "usd", "Verified output cost"),
+        key(
+            "override_version",
+            "Version of the verified custody override",
+        ),
+        label("override_source", "Source of the verified custody override"),
+    ],
+};
+
+pub static TABLES: [&Table; 22] = [
     &FACT_STEP,
     &FACT_TOOL_CALL,
     &FACT_TURN,
@@ -1130,6 +1211,7 @@ pub static TABLES: [&Table; 21] = [
     &DIM_REPO,
     &DIM_MODEL,
     &DIM_PRICE,
+    &DIM_PRICE_OVERRIDE,
     &DIM_T3_SOURCE,
     &DIM_T3_THREAD,
     &FACT_T3_OWNER_INTERACTION_HOUR,

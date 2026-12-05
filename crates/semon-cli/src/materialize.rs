@@ -576,7 +576,7 @@ impl Materialization<'_> {
         &self,
         stop: &Stop,
         retirement: Option<&RetirementDeadline>,
-        progress: Option<&mut WatchProgress>,
+        mut progress: Option<&mut WatchProgress>,
         warned: &mut BTreeSet<String>,
         last_status: &mut Option<PassStatus>,
     ) -> Result<bool, String> {
@@ -598,7 +598,7 @@ impl Materialization<'_> {
                 stop,
                 started,
                 retirement,
-                progress,
+                progress: progress.as_deref_mut(),
             },
             &mut skipped,
             warned,
@@ -651,13 +651,45 @@ impl Materialization<'_> {
                         .map_err(|error| format!("analytics retirement: {error}"))?;
                 }
                 write_metadata(store.writer_lock())?;
-                if time_left() {
-                    store
-                        .compact(&semon_asi::CompactionPolicy::default())
-                        .map_err(|error| format!("analytics compaction: {error}"))?;
-                }
+                drop(store);
             } else {
                 write_metadata(&lock)?;
+            }
+        }
+        if !stop.is_stopped()
+            && args
+                .max_wall_time
+                .is_none_or(|limit| started.elapsed() < limit)
+        {
+            let control = work_control(stop, progress, "compacting analytics partitions".into());
+            // Keep ordinary maintenance on idle one-shots. Coalesce small
+            // cold partitions during publication or periodic watch passes.
+            let policy = if args.watch.is_none() && batches == 0 {
+                semon_asi::CompactionPolicy {
+                    cold_partition_max_files: usize::MAX,
+                    ..Default::default()
+                }
+            } else {
+                semon_asi::CompactionPolicy::default()
+            };
+            let cancelled = || {
+                control.is_stopped()
+                    || args
+                        .max_wall_time
+                        .is_some_and(|limit| started.elapsed() >= limit)
+            };
+            let result = semon_asi::compact_off_lock(
+                root,
+                &SystemClock,
+                &policy,
+                args.lock_wait,
+                cancelled,
+                || control.tick(),
+            );
+            if let Err(error) = result
+                && !matches!(error, semon_asi::Error::WriterBusy)
+            {
+                return Err(format!("analytics compaction: {error}"));
             }
         }
         let status = (batches, more_work, skipped);
@@ -1281,6 +1313,7 @@ fn drain_targets<'a>(
         config.input_budget = args.input_budget;
         config.control = control.clone();
         config.live_only = live_only;
+        config.compact_after_publish = false;
         // A bounded pass gives each origin one batch before returning to an
         // unfinished origin. The global budget counts only input batches.
         config.max_batches = max_batches.map(|_| NonZeroUsize::MIN);

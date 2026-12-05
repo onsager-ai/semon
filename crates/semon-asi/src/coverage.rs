@@ -1,7 +1,7 @@
 //! Read-only coverage aggregation over one published analytics snapshot.
 
 use std::collections::{BTreeMap, HashMap};
-use std::path::{Component, Path, PathBuf};
+use std::path::Path;
 
 use arrow::array::Array;
 use serde::Serialize;
@@ -9,7 +9,10 @@ use serde::Serialize;
 use crate::error::{Error, Result};
 use crate::parquet_io::{int_column, string_column, visit_batches};
 use crate::schema::{FACT_SESSION, GEN_COLUMN, SESSION_COLUMN};
-use crate::store::{Manifest, Versions, read_live_map, read_manifest};
+use crate::store::{
+    LivePartition, Manifest, Versions, checked_path, read_live_map, read_manifest,
+    read_partition_live, read_partitions,
+};
 
 const COVERAGE_COLUMNS: &[&str] = &[
     SESSION_COLUMN,
@@ -75,15 +78,27 @@ pub fn read(root: &Path) -> Result<Option<CoverageReport>> {
     let Some(manifest) = read_manifest(root)? else {
         return Ok(None);
     };
-    validate_live_map(root, &manifest)?;
     let live = read_live_map(root, &manifest)?;
     validate_source_missing(&manifest, &live)?;
     let mut groups = BTreeMap::new();
-    for entry in manifest.files_of(FACT_SESSION.name) {
-        let path = published_file(root, &entry.path, FACT_SESSION.name)?;
-        visit_batches(&path, Some(COVERAGE_COLUMNS), |batch| {
-            aggregate_batch(&batch, &live, &mut groups)
-        })?;
+    let analytics = root.join("analytics");
+    for (dt, partition) in read_partitions(root, &manifest)? {
+        let entries = read_partition_live(
+            &analytics,
+            manifest.generation,
+            &dt,
+            &manifest.partitions[&dt],
+        )?;
+        for entry in partition
+            .files
+            .iter()
+            .filter(|file| file.table == FACT_SESSION.name)
+        {
+            let path = checked_path(&analytics, &entry.path)?;
+            visit_batches(&path, Some(COVERAGE_COLUMNS), |batch| {
+                aggregate_batch(&batch, &entries, &mut groups)
+            })?;
+        }
     }
     Ok(Some(CoverageReport {
         scope: "PUBLISHED live-row coverage",
@@ -99,26 +114,6 @@ pub fn read(root: &Path) -> Result<Option<CoverageReport>> {
     }))
 }
 
-fn validate_live_map(root: &Path, manifest: &Manifest) -> Result<()> {
-    match &manifest.live_map {
-        Some(path) => {
-            published_file(root, path, "live")?;
-        }
-        None if manifest.generation > 0
-            || manifest
-                .files
-                .iter()
-                .any(|file| file.table.starts_with("fact_")) =>
-        {
-            return Err(Error::invalid(
-                "published manifest has facts or a generation but no live-map reference",
-            ));
-        }
-        None => {}
-    }
-    Ok(())
-}
-
 fn validate_source_missing(manifest: &Manifest, live: &HashMap<String, i64>) -> Result<()> {
     if let Some(uid) = manifest
         .source_missing
@@ -132,37 +127,9 @@ fn validate_source_missing(manifest: &Manifest, live: &HashMap<String, i64>) -> 
     Ok(())
 }
 
-fn published_file(root: &Path, relative: &str, table: &str) -> Result<PathBuf> {
-    let relative = Path::new(relative);
-    let mut components = relative.components();
-    let parent = components.next();
-    let file = components.next();
-    if !matches!(parent, Some(Component::Normal(parent)) if parent.to_str() == Some(table))
-        || !matches!(file, Some(Component::Normal(_)))
-        || components.next().is_some()
-        || relative
-            .extension()
-            .and_then(|extension| extension.to_str())
-            != Some("parquet")
-    {
-        return Err(Error::invalid(format!(
-            "published {table} path is invalid: {relative}",
-            relative = relative.display()
-        )));
-    }
-    let analytics = root.join("analytics").canonicalize()?;
-    let path = analytics.join(relative).canonicalize()?;
-    if !path.starts_with(&analytics) {
-        return Err(Error::invalid(format!(
-            "published {table} path escapes the analytics directory"
-        )));
-    }
-    Ok(path)
-}
-
 fn aggregate_batch(
     batch: &arrow::record_batch::RecordBatch,
-    live: &HashMap<String, i64>,
+    live: &LivePartition,
     groups: &mut BTreeMap<CoverageKey, CoverageTotals>,
 ) -> Result<()> {
     let session_uids = string_column(batch, SESSION_COLUMN)?;
@@ -179,7 +146,11 @@ fn aggregate_batch(
     let unclassified_steps = int_column(batch, "unclassified_step_count")?;
 
     for row in 0..batch.num_rows() {
-        if live.get(session_uids.value(row)) != Some(&generations.value(row)) {
+        if live
+            .get(session_uids.value(row))
+            .and_then(|entry| entry.session_gen)
+            != Some(generations.value(row))
+        {
             continue;
         }
         let key = CoverageKey {
@@ -480,7 +451,7 @@ mod tests {
             ))
             .unwrap();
         let mut manifest = read_manifest(directory.path()).unwrap().unwrap();
-        manifest.live_map = None;
+        manifest.partitions.values_mut().next().unwrap().live_map = "live/invalid.parquet".into();
         std::fs::write(
             directory.path().join("analytics/manifest.json"),
             serde_json::to_vec(&manifest).unwrap(),
@@ -488,7 +459,11 @@ mod tests {
         .unwrap();
 
         let error = read(directory.path()).unwrap_err();
-        assert!(error.to_string().contains("no live-map reference"));
+        assert!(
+            error
+                .to_string()
+                .contains("invalid analytics partition reference")
+        );
     }
 
     #[test]

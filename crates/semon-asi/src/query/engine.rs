@@ -1,4 +1,5 @@
-use std::path::{Component, Path};
+use std::collections::{BTreeMap, HashMap};
+use std::path::Path;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -9,8 +10,10 @@ use serde_json::{Value, json};
 
 use super::{Column, DATA_NOTICE, Failure, QueryResult, Request, ast};
 use crate::reference::SEMANTIC_VIEWS;
-use crate::schema::{ASI_SCHEMA_VERSION, Kind, TABLES, Type};
-use crate::store::{Manifest, read_manifest};
+use crate::schema::{ASI_SCHEMA_VERSION, PartitionKind, TABLES, Type};
+use crate::store::{
+    Manifest, PartitionManifest, all_files, checked_path, read_manifest, read_partitions,
+};
 
 fn quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "''"))
@@ -30,35 +33,30 @@ fn snapshot(root: &Path) -> Result<Manifest, Failure> {
         .ok_or_else(Failure::unavailable)
 }
 
-fn paths(root: &Path, manifest: &Manifest) -> Result<Vec<(String, String)>, Failure> {
-    let analytics = root
-        .join("analytics")
-        .canonicalize()
-        .map_err(|_| Failure::unavailable())?;
-    manifest
-        .files
-        .iter()
-        .filter(|file| TABLES.iter().any(|table| table.name == file.table))
+const HIVE_DT: &str = ", hive_partitioning=true, hive_types={'dt': VARCHAR}";
+
+fn paths<'a>(
+    root: &Path,
+    manifest: &'a Manifest,
+    partitions: &'a BTreeMap<String, PartitionManifest>,
+) -> Result<HashMap<&'a str, String>, Failure> {
+    let analytics = root.join("analytics");
+    all_files(manifest, partitions)
+        .filter(|file| crate::schema::table(&file.table).is_some())
         .map(|file| file.path.as_str())
-        .chain(manifest.live_map.as_deref())
+        .chain(
+            manifest
+                .partitions
+                .values()
+                .map(|reference| reference.live_map.as_str()),
+        )
         .map(|relative| {
-            let path = Path::new(relative);
-            if path.extension().and_then(|s| s.to_str()) != Some("parquet")
-                || path
-                    .components()
-                    .any(|c| !matches!(c, Component::Normal(_)))
-            {
-                return Err(Failure::unavailable());
-            }
-            let canonical = analytics
-                .join(path)
+            let path = checked_path(&analytics, relative)
+                .map_err(|_| Failure::unavailable())?
                 .canonicalize()
                 .map_err(|_| Failure::unavailable())?;
-            if !canonical.starts_with(&analytics) {
-                return Err(Failure::unavailable());
-            }
-            let text = canonical.to_str().ok_or_else(Failure::unavailable)?;
-            Ok((relative.to_owned(), quote(text)))
+            let text = path.to_str().ok_or_else(Failure::unavailable)?;
+            Ok((relative, quote(text)))
         })
         .collect()
 }
@@ -69,7 +67,8 @@ pub(super) fn setup(
     scratch: &Path,
     memory: &str,
 ) -> Result<Connection, Failure> {
-    let files = paths(root, manifest)?;
+    let partitions = read_partitions(root, manifest).map_err(|_| Failure::unavailable())?;
+    let files = paths(root, manifest, &partitions)?;
     let config = Config::default()
         .enable_autoload_extension(false)
         .and_then(|c| c.threads(2))
@@ -79,26 +78,29 @@ pub(super) fn setup(
     let db = Connection::open_in_memory_with_flags(config).map_err(classify)?;
     db.execute_batch(&format!("SET storage_compatibility_version='latest'; SET threads=2; SET memory_limit={memory}; SET temp_directory={scratch}; SET max_temp_directory_size='1GiB'; SET autoinstall_known_extensions=false; SET autoload_known_extensions=false; SET allow_community_extensions=false; LOAD parquet; LOAD json; SET allowed_paths=[{paths}];",
         memory=quote(memory), scratch=quote(scratch.to_str().ok_or_else(Failure::unavailable)?),
-        paths=files.iter().map(|(_, p)| p.as_str()).collect::<Vec<_>>().join(",")))
+        paths=files.values().map(String::as_str).collect::<Vec<_>>().join(",")))
         .map_err(classify)?;
-    let resolve = |name: &str| -> Result<&str, Failure> {
-        files
-            .iter()
-            .find(|(relative, _)| relative == name)
-            .map(|(_, path)| path.as_str())
-            .ok_or_else(Failure::unavailable)
-    };
-    let live = match &manifest.live_map {
-        Some(path) => format!("SELECT * FROM read_parquet({})", resolve(path)?),
-        None => "SELECT NULL::VARCHAR AS session_uid, NULL::BIGINT AS _gen WHERE false".into(),
+    let live = if manifest.partitions.is_empty() {
+        "SELECT NULL::VARCHAR AS session_uid, NULL::BIGINT AS _gen, NULL::BIGINT AS session_gen, NULL::VARCHAR AS event_sha256, NULL::VARCHAR AS dt WHERE false".to_owned()
+    } else {
+        let paths = manifest
+            .partitions
+            .values()
+            .map(|reference| files[reference.live_map.as_str()].as_str())
+            .collect::<Vec<_>>()
+            .join(",");
+        format!("SELECT * FROM read_parquet([{paths}]{HIVE_DT})")
     };
     db.execute_batch(&format!("CREATE VIEW _asi_live AS {live}"))
         .map_err(classify)?;
+    let mut by_table: HashMap<&str, Vec<&str>> = HashMap::new();
+    for file in all_files(manifest, &partitions) {
+        if let Some(path) = files.get(file.path.as_str()) {
+            by_table.entry(&file.table).or_default().push(path);
+        }
+    }
     for table in TABLES {
-        let list = manifest
-            .files_of(table.name)
-            .map(|file| resolve(&file.path))
-            .collect::<Result<Vec<_>, _>>()?;
+        let list = by_table.remove(table.name).unwrap_or_default();
         let source = if list.is_empty() {
             let columns = table
                 .columns
@@ -114,18 +116,33 @@ pub(super) fn setup(
                     format!("NULL::{ty} AS \"{}\"", col.name)
                 })
                 .chain(std::iter::once("NULL::BIGINT AS _gen".into()))
+                .chain(
+                    table
+                        .is_partitioned()
+                        .then_some("NULL::VARCHAR AS dt".into()),
+                )
                 .collect::<Vec<_>>()
                 .join(",");
             format!("SELECT {columns} WHERE false")
         } else {
-            format!("SELECT * FROM read_parquet([{}])", list.join(","))
+            let hive = if table.is_partitioned() { HIVE_DT } else { "" };
+            format!("SELECT * FROM read_parquet([{}]{hive})", list.join(","))
         };
-        let query = if matches!(table.kind, Kind::Session) {
-            format!(
-                "SELECT f.* FROM ({source}) f SEMI JOIN _asi_live l ON f.session_uid=l.session_uid AND f._gen=l._gen"
-            )
-        } else {
-            source
+        let query = match table.partition {
+            PartitionKind::None => source,
+            partition => {
+                let generation = match partition {
+                    PartitionKind::EventTime(_) => "_gen",
+                    PartitionKind::SessionGrain(_) => "session_gen",
+                    PartitionKind::None => unreachable!(),
+                };
+                // The live map is unique by (dt, session_uid). An inner join
+                // preserves fact cardinality and lets DuckDB infer file filters
+                // on both scans from the dt equality.
+                format!(
+                    "SELECT f.* FROM ({source}) f INNER JOIN _asi_live l ON f.dt=l.dt AND f.session_uid=l.session_uid AND f._gen=l.{generation}"
+                )
+            }
         };
         db.execute_batch(&format!("CREATE VIEW {} AS {query}", table.name))
             .map_err(classify)?;
@@ -521,18 +538,19 @@ mod provenance_tests {
         store
             .publish(&crate::testutil::update(&[("origin/claude/a", 1)], "a", 0))
             .unwrap();
+        let partitions = read_partitions(directory.path(), store.manifest()).unwrap();
         assert!(
-            !paths(directory.path(), store.manifest())
+            !paths(directory.path(), store.manifest(), &partitions)
                 .unwrap()
-                .iter()
-                .any(|(path, _)| path.starts_with("provenance/"))
+                .keys()
+                .any(|path| path.starts_with("provenance/"))
         );
         assert!(!TABLES.iter().any(|table| table.name == "provenance"));
         let scratch = tempfile::tempdir().unwrap();
         let db = setup(directory.path(), store.manifest(), scratch.path(), "1GiB").unwrap();
         for sql in [
             "SELECT * FROM provenance",
-            "SELECT * FROM read_parquet('analytics/provenance/g1.parquet')",
+            "SELECT * FROM read_parquet('analytics/provenance/dt=1970-01-01/g1.parquet')",
         ] {
             let failure =
                 execute_snapshot(&db, store.manifest(), &Request::new(sql), Instant::now())

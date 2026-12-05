@@ -7255,6 +7255,46 @@ mod tests {
         ASYNC, Kind, Links, PIN, RateLimitWindow, RateLimits, SENDS, STDIN, SignalKind, UNKNOWN,
     };
 
+    pub(super) type Generations = BTreeMap<&'static str, BTreeMap<String, i64>>;
+
+    pub(super) fn partition_generations(path: &Path) -> Generations {
+        use arrow::array::{Array, Int64Array, StringArray};
+        use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+        use semon_asi::schema::{GEN_COLUMN, SESSION_COLUMN, SESSION_GEN_COLUMN};
+
+        let mut live = BTreeMap::from([
+            (GEN_COLUMN, BTreeMap::new()),
+            (SESSION_GEN_COLUMN, BTreeMap::new()),
+        ]);
+        let reader = ParquetRecordBatchReaderBuilder::try_new(fs::File::open(path).unwrap())
+            .unwrap()
+            .build()
+            .unwrap();
+        for batch in reader {
+            let batch = batch.unwrap();
+            let uids = batch
+                .column_by_name(SESSION_COLUMN)
+                .unwrap()
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            for (column, generations) in &mut live {
+                let stamps = batch
+                    .column_by_name(column)
+                    .unwrap()
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap();
+                for row in 0..batch.num_rows() {
+                    if stamps.is_valid(row) {
+                        generations.insert(uids.value(row).to_owned(), stamps.value(row));
+                    }
+                }
+            }
+        }
+        live
+    }
+
     pub(super) fn scratch(name: &str) -> PathBuf {
         let root = std::env::temp_dir().join(format!(
             "semon-store-{name}-{}-{}",

@@ -48,6 +48,64 @@ fn fixture() -> (
 }
 
 #[test]
+fn hive_dates_remain_text_and_prune_both_file_scans() {
+    use arrow::array::TimestampMillisecondArray;
+    use std::sync::Arc;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open_with_clock(dir.path(), TestClock::new(0)).unwrap();
+    let mut data = update(&[("m1/claude/a", 3)], "dated", 0);
+    data.tables[0].batch = crate::testutil::replace_column(
+        &data.tables[0].batch,
+        "ts",
+        Arc::new(
+            TimestampMillisecondArray::from(vec![Some(0), Some(86_400_000), None])
+                .with_timezone("UTC"),
+        ),
+    );
+    store.publish(&data).unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let db = engine::setup(dir.path(), store.manifest(), scratch.path(), "1GiB").unwrap();
+    let dates: Vec<(String, String)> = db
+        .prepare("SELECT dt, typeof(dt) FROM fact_step ORDER BY dt")
+        .unwrap()
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(
+        dates,
+        ["1970-01-01", "1970-01-02", "unknown"].map(|dt| (dt.to_owned(), "VARCHAR".to_owned()))
+    );
+    let plan: String = db
+        .query_row(
+            "EXPLAIN SELECT count(*) FROM fact_step WHERE dt BETWEEN '1970-01-01' AND '1970-01-01'",
+            [],
+            |row| row.get(1),
+        )
+        .unwrap();
+    assert_eq!(plan.matches("1/3").count(), 2, "{plan}");
+
+    let pinned = store.manifest().clone();
+    data.removed_sessions.push("m1/claude/a".to_owned());
+    data.touched_sessions.clear();
+    data.tables.clear();
+    data.provenance.clear();
+    store.publish(&data).unwrap();
+    store.retire().unwrap();
+    let previous: i64 = db
+        .query_row("SELECT count(*) FROM fact_step", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(previous, 3);
+    let newer = engine::setup(dir.path(), store.manifest(), scratch.path(), "1GiB").unwrap();
+    let current: i64 = newer
+        .query_row("SELECT count(*) FROM fact_step", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(current, 0);
+    assert_eq!(pinned.partitions.len(), 3);
+}
+
+#[test]
 fn refusal_classes_are_checked_recursively_before_binding() {
     let (_dir, _store, _scratch, db, _) = fixture();
     let raw = ast::serialize_sql(&db, "SELECT count(*) FROM fact_step").unwrap();
@@ -400,7 +458,7 @@ fn bad_input_schema_and_snapshot_paths_refuse() {
         "store_unavailable"
     );
     let (dir, _store, scratch, _db, mut manifest) = fixture();
-    manifest.live_map = Some("../outside.parquet".into());
+    manifest.partitions.values_mut().next().unwrap().live_map = "../outside.parquet".into();
     assert_eq!(
         engine::setup(dir.path(), &manifest, scratch.path(), "1GiB")
             .unwrap_err()

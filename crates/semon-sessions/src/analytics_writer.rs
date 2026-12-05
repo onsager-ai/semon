@@ -116,6 +116,8 @@ pub struct AnalyticsWriterConfig {
     pub live_only: bool,
     /// Bounded policy used for one compaction attempt after each publication.
     pub compaction_policy: CompactionPolicy,
+    /// The CLI runs its own off-lock maintenance after releasing this writer.
+    pub compact_after_publish: bool,
     pub retirement: RetirementSchedule,
     pub control: crate::ProgressControl,
 }
@@ -139,6 +141,7 @@ impl AnalyticsWriterConfig {
             max_wall_time: None,
             live_only: false,
             compaction_policy: CompactionPolicy::default(),
+            compact_after_publish: true,
             retirement: RetirementSchedule::Periodic,
             control: crate::ProgressControl::default(),
         }
@@ -487,24 +490,16 @@ impl Handle {
 
     #[cfg(test)]
     pub(crate) fn wait_for_store_refusal(&self, expected: u64) {
-        let mut state = lock(&self.shared.state);
-        while !(state.store_attempts >= expected
-            && state.waiting
-            && matches!(state.status, AnalyticsWriterStatus::Refused { .. }))
-            && !state.stop
-        {
-            state = self
-                .shared
-                .changed
-                .wait(state)
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-        }
-        assert_eq!(state.store_attempts, expected);
-        assert!(state.waiting);
-        assert!(matches!(
-            state.status,
-            AnalyticsWriterStatus::Refused { .. }
-        ));
+        wait_for_test_state(
+            &self.shared,
+            |state| {
+                state.store_attempts >= expected
+                    && state.waiting
+                    && matches!(state.status, AnalyticsWriterStatus::Refused { .. })
+            },
+            "store refusal",
+        );
+        assert_eq!(lock(&self.shared.state).store_attempts, expected);
     }
 
     #[cfg(test)]
@@ -1449,11 +1444,16 @@ where
             Operation::Compact => {
                 #[cfg(test)]
                 compact_started(&shared);
-                match store.as_mut().expect("opened store").compact_with_progress(
-                    &config.compaction_policy,
-                    || config.control.is_stopped(),
-                    || config.control.tick(),
-                ) {
+                let compaction = if config.compact_after_publish {
+                    store.as_mut().expect("opened store").compact_with_progress(
+                        &config.compaction_policy,
+                        || config.control.is_stopped(),
+                        || config.control.tick(),
+                    )
+                } else {
+                    Ok(None)
+                };
+                match compaction {
                     Ok(_) => {
                         let chain = scheduler.active.as_ref().expect("active compaction chain");
                         let budget_reached = config
@@ -2706,19 +2706,41 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
+    fn seed_retired_dimension(store: &mut Store<Arc<ManualClock>>) -> String {
+        use arrow::array::{ArrayRef, StringArray};
+        use arrow::record_batch::RecordBatch;
+
+        let table = &semon_asi::schema::DIM_HARNESS;
+        let batch = RecordBatch::try_new(
+            Arc::new(table.arrow_schema()),
+            vec![
+                Arc::new(StringArray::from(vec!["claude"])) as ArrayRef,
+                Arc::new(StringArray::from(vec!["Claude"])),
+            ],
+        )
+        .unwrap();
+        let update = semon_asi::Update {
+            tables: vec![semon_asi::TableBatch { table, batch }],
+            ..Default::default()
+        };
+        store.publish(&update).unwrap();
+        let path = store
+            .manifest()
+            .files_of(table.name)
+            .next()
+            .unwrap()
+            .path
+            .clone();
+        store.publish(&update).unwrap();
+        path
+    }
+
     #[test]
     fn compaction_recovery_retires_newly_due_files_before_retrying() {
         let root = temp_root("compact-reload-retirement");
         let clock = Arc::new(ManualClock(std::sync::atomic::AtomicI64::new(0)));
         let mut store = Store::open_with_clock(&root, Arc::clone(&clock)).unwrap();
-        store.publish(&semon_asi::Update::default()).unwrap();
-        let old_live = store.manifest().live_map.clone().unwrap();
-        store
-            .publish(&semon_asi::Update {
-                removed_sessions: vec!["machine/claude/session".to_owned()],
-                ..Default::default()
-            })
-            .unwrap();
+        let old_live = seed_retired_dimension(&mut store);
         let old_file = store.analytics_dir().join(&old_live);
         assert!(store.retire().unwrap().is_empty());
         assert!(old_file.is_file());
@@ -2827,14 +2849,7 @@ mod tests {
         let store_root = root.join("store");
         let clock = Arc::new(ManualClock(std::sync::atomic::AtomicI64::new(0)));
         let mut store = Store::open_with_clock(&store_root, Arc::clone(&clock)).unwrap();
-        store.publish(&semon_asi::Update::default()).unwrap();
-        let old_live = store.manifest().live_map.clone().unwrap();
-        store
-            .publish(&semon_asi::Update {
-                removed_sessions: vec!["machine/claude/session".to_owned()],
-                ..Default::default()
-            })
-            .unwrap();
+        let old_live = seed_retired_dimension(&mut store);
         let blocked = store.analytics_dir().join(&old_live);
         fs::remove_file(&blocked).unwrap();
         fs::create_dir(&blocked).unwrap();

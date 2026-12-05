@@ -4,13 +4,14 @@
 //! ```text
 //! {root}/analytics.lock                    single-writer file lock
 //! {root}/analytics/manifest.json           the current generation
-//! {root}/analytics/{table}/g{gen}.parquet  rows with a `_gen` column
-//! {root}/analytics/live/g{gen}.parquet     session_uid -> _gen
+//! {root}/analytics/{table}/dt={dt}/g{gen}.parquet  rows with a `_gen` column
+//! {root}/analytics/live/dt={dt}/g{gen}.parquet     date-local generations
+//! {root}/analytics/manifests/dt={dt}/v{ver}.json    date-local file references
 //! ```
 //!
-//! A row of a session table is live when the live map maps its `session_uid` to its
-//! `_gen`. A session is recomputed whole, so a newer generation makes the older rows
-//! dead without touching their files.
+//! Event rows bind to their UTC date's event generation. Session-grain rows
+//! bind to a separate generation for the same session in its home date.
+//! Unchanged event slices keep their data files and existing generation.
 //!
 //! Once the manifest rename has happened the generation is published, whatever
 //! follows: the writer adopts it in memory before the directory fsync, so a failure
@@ -23,17 +24,21 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use arrow::array::{Int64Array, StringArray};
+use arrow::array::{Array, Int64Array, StringArray, TimestampMillisecondArray, UInt32Array};
+use arrow::compute::take_record_batch;
 use arrow::record_batch::RecordBatch;
+use arrow::row::{RowConverter, SortField};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::error::{Error, Result};
 use crate::parquet_io::{int_column, read_batches, string_column, with_generation, write_file};
 use crate::schema::{
-    ASI_SCHEMA_VERSION, GEN_COLUMN, Kind, SESSION_COLUMN, TABLES, Table, live_map_schema, table,
+    ASI_SCHEMA_VERSION, EVENT_DIGEST_COLUMN, GEN_COLUMN, Kind, PartitionKind, SESSION_COLUMN,
+    SESSION_GEN_COLUMN, TABLES, Table, UNKNOWN_DT, dt_from_ms, is_valid_dt, live_map_schema, table,
 };
 
-const ANALYTICS_DIR: &str = "analytics";
+pub(crate) const ANALYTICS_DIR: &str = "analytics";
 const LOCK_FILE: &str = "analytics.lock";
 const MANIFEST_FILE: &str = "manifest.json";
 const MANIFEST_TMP: &str = "manifest.json.tmp";
@@ -212,13 +217,101 @@ pub type SourceCheckpoints = BTreeMap<String, BTreeMap<String, SourceCheckpoint>
 
 /// What readers see: the files, the live map and the checkpoints of one generation.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct Manifest {
+pub(crate) struct FlatManifest {
     pub generation: u64,
     pub schema_version: u32,
     pub versions: Versions,
     pub files: Vec<FileEntry>,
     /// Relative path of the live map; absent before the first publish.
     pub live_map: Option<String>,
+    /// Opaque per-namespace input checkpoint (incarnation, snapshot and cursor).
+    pub checkpoints: BTreeMap<String, String>,
+    /// Durable producer identities, independent of native index rebuilds.
+    #[serde(default)]
+    pub origin_incarnations: BTreeMap<String, String>,
+    /// Stable machine identifiers and receiver enrollments by published namespace.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub origin_identities: BTreeMap<String, OriginIdentity>,
+    /// The T3 snapshots published under each machine key.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub t3_snapshots: BTreeMap<String, T3SnapshotCheckpoint>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub source_checkpoints: SourceCheckpoints,
+    /// Last durable revision exported to `fact_label`.
+    pub durable_revision: u64,
+    /// Live sessions whose native source is gone, by `session_uid`.
+    pub source_missing: BTreeMap<String, SourceMissing>,
+}
+
+impl FlatManifest {
+    pub(crate) fn files_of<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a FileEntry> {
+        self.files.iter().filter(move |file| file.table == name)
+    }
+
+    pub(crate) fn read_live(&self, analytics: &Path) -> Result<HashMap<String, i64>> {
+        let mut live = HashMap::new();
+        if let Some(path) = &self.live_map {
+            let path = checked_path(analytics, path)?;
+            for batch in read_batches(&path, Some(&[SESSION_COLUMN, GEN_COLUMN]))? {
+                let sessions = string_column(&batch, SESSION_COLUMN)?;
+                let generations = int_column(&batch, GEN_COLUMN)?;
+                for (uid, generation) in sessions.iter().zip(generations.iter()) {
+                    let (Some(uid), Some(generation)) = (uid, generation) else {
+                        return Err(Error::invalid("null v9/v5 live row"));
+                    };
+                    if generation <= 0
+                        || generation as u64 > self.generation
+                        || live.insert(uid.to_owned(), generation).is_some()
+                    {
+                        return Err(Error::invalid("invalid v9/v5 live generation"));
+                    }
+                }
+            }
+        }
+        Ok(live)
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct PartitionRef {
+    pub partition_version: u64,
+    pub live_map: String,
+    pub manifest_path: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct PartitionManifest {
+    pub dt: String,
+    pub partition_version: u64,
+    pub files: Vec<FileEntry>,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct LiveEntry {
+    pub event_gen: Option<i64>,
+    pub session_gen: Option<i64>,
+    pub event_digest: Option<String>,
+}
+
+pub(crate) type LivePartition = BTreeMap<String, LiveEntry>;
+
+#[derive(Default)]
+pub(crate) struct LiveIndex {
+    pub(crate) by_dt: BTreeMap<String, LivePartition>,
+    session_dt: HashMap<String, String>,
+    event_dts: HashMap<String, BTreeSet<String>>,
+    pub(crate) session_live: HashMap<String, i64>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct Manifest {
+    pub generation: u64,
+    pub schema_version: u32,
+    pub versions: Versions,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_price_version: Option<String>,
+    pub global_files: Vec<FileEntry>,
+    pub partitions: BTreeMap<String, PartitionRef>,
     /// Opaque per-namespace input checkpoint (incarnation, snapshot and cursor).
     pub checkpoints: BTreeMap<String, String>,
     /// Durable producer identities, independent of native index rebuilds.
@@ -247,8 +340,9 @@ impl Manifest {
             generation: 0,
             schema_version: ASI_SCHEMA_VERSION,
             versions: Versions::default(),
-            files: Vec::new(),
-            live_map: None,
+            active_price_version: None,
+            global_files: Vec::new(),
+            partitions: BTreeMap::new(),
             checkpoints: BTreeMap::new(),
             origin_incarnations: BTreeMap::new(),
             origin_identities: BTreeMap::new(),
@@ -261,7 +355,15 @@ impl Manifest {
     }
 
     pub fn files_of<'a>(&'a self, table: &'a str) -> impl Iterator<Item = &'a FileEntry> {
-        self.files.iter().filter(move |file| file.table == table)
+        self.global_files
+            .iter()
+            .filter(move |file| file.table == table)
+    }
+
+    pub(crate) fn stamp_unpublished_at(&mut self, now: i64) {
+        for at in self.unpublished.values_mut() {
+            at.get_or_insert(now);
+        }
     }
 
     /// Preserve published machine identity and refuse a second origin for the same machine.
@@ -390,7 +492,8 @@ pub struct Update {
 /// A generation whose files are on disk but whose manifest is not yet current.
 pub(crate) struct Staged {
     pub manifest: Manifest,
-    pub live: Option<HashMap<String, i64>>,
+    dirty: BTreeMap<String, PartitionUpdate>,
+    sessions: Vec<(String, Option<String>)>,
     /// Files the current manifest names that this one drops; stamped at installation.
     pub dropped: Vec<String>,
 }
@@ -473,7 +576,9 @@ impl WriterLock {
 
     /// Create a store root if needed and acquire its writer lock without recovery.
     pub fn acquire(root: &Path) -> Result<Self> {
-        create_durable_dir(root)?;
+        if !root.is_dir() {
+            create_durable_dir(root)?;
+        }
         let file = OpenOptions::new()
             .create(true)
             .truncate(false)
@@ -576,7 +681,9 @@ pub struct Store<C: Clock = SystemClock> {
     pub(crate) analytics: PathBuf,
     pub(crate) clock: C,
     pub(crate) manifest: Manifest,
-    pub(crate) live: HashMap<String, i64>,
+    index: LiveIndex,
+    recovery_needed: std::cell::Cell<bool>,
+    pub(crate) partitions: BTreeMap<String, PartitionManifest>,
     origin_identity: Option<(String, OriginIdentity)>,
     #[cfg(test)]
     pub(crate) fault: Option<Fault>,
@@ -600,17 +707,22 @@ impl<C: Clock> Store<C> {
         let analytics = lock.root.join(ANALYTICS_DIR);
         create_durable_dir(&analytics)?;
         let manifest = read_manifest_in(&analytics)?.unwrap_or_else(Manifest::empty);
-        let live = match &manifest.live_map {
-            Some(path) => read_live_map_file(&analytics.join(path))?,
-            None => HashMap::new(),
-        };
-        crate::provenance::validate(&analytics, &manifest, &live)?;
-        discard_uncommitted(&analytics, manifest.generation)?;
+        let partitions = read_partitions_in(&analytics, &manifest)?;
+        let index = LiveIndex::read(&analytics, &manifest)?;
+        crate::provenance::validate(
+            &analytics,
+            &partitions,
+            &index.by_dt,
+            index.session_live.len(),
+        )?;
+        discard_uncommitted(&analytics, &manifest)?;
         Ok(Self {
             analytics,
             clock,
             manifest,
-            live,
+            index,
+            recovery_needed: std::cell::Cell::new(false),
+            partitions,
             origin_identity: None,
             #[cfg(test)]
             fault: None,
@@ -683,7 +795,7 @@ impl<C: Clock> Store<C> {
     }
 
     pub fn live_map(&self) -> &HashMap<String, i64> {
-        &self.live
+        &self.index.session_live
     }
 
     /// Reloads the published manifest and its matching live map while retaining
@@ -702,11 +814,14 @@ impl<C: Clock> Store<C> {
                 ));
             }
         };
-        let live = match &manifest.live_map {
-            Some(path) => read_live_map_file(&self.analytics.join(path))?,
-            None => HashMap::new(),
-        };
-        crate::provenance::validate(&self.analytics, &manifest, &live)?;
+        let partitions = read_partitions_in(&self.analytics, &manifest)?;
+        let index = LiveIndex::read(&self.analytics, &manifest)?;
+        crate::provenance::validate(
+            &self.analytics,
+            &partitions,
+            &index.by_dt,
+            index.session_live.len(),
+        )?;
         for (namespace, incarnation) in &self.manifest.origin_incarnations {
             if manifest
                 .origin_incarnations
@@ -721,8 +836,11 @@ impl<C: Clock> Store<C> {
                 .origin_incarnations
                 .insert(namespace.clone(), incarnation.clone());
         }
+        discard_uncommitted(&self.analytics, &manifest)?;
+        self.recovery_needed.set(false);
         self.manifest = manifest;
-        self.live = live;
+        self.index = index;
+        self.partitions = partitions;
         Ok(())
     }
 
@@ -802,79 +920,96 @@ impl<C: Clock> Store<C> {
                 batch: crate::provenance::batch(&update.provenance)?,
             });
         }
-        discard_uncommitted(&self.analytics, self.manifest.generation)?;
-        // Validate all batches before writing any file in this generation.
-        for item in &tables {
-            with_generation(item.table, &item.batch, 0)?;
-        }
         let generation = self.manifest.generation + 1;
         let stamp = generation as i64;
-        let mut files = self.manifest.files.clone();
-        let mut written = Vec::new();
-        for item in &tables {
-            let table = item.table;
-            if matches!(table.kind, Kind::Dimension | Kind::OriginSnapshot) {
-                files.retain(|file| file.table != table.name);
-                if table.kind == Kind::OriginSnapshot && item.batch.num_rows() == 0 {
-                    continue;
-                }
-            } else if item.batch.num_rows() == 0 {
-                continue;
+        let mut manifest = self.manifest.clone();
+        let mut dropped = Vec::new();
+        let mut incoming = Incoming::default();
+        for (index, item) in tables.iter().enumerate() {
+            with_generation(item.table, &item.batch, 0)?;
+            if item.table.is_partitioned() {
+                incoming.add(index, item, &touched)?;
             }
-            if table.kind == Kind::Session {
-                let sessions = string_column(&item.batch, SESSION_COLUMN)?;
-                if let Some(stray) = sessions.iter().flatten().find(|s| !touched.contains(s)) {
-                    return Err(Error::invalid(format!(
-                        "{} holds rows of {stray}, which is not a touched session",
-                        table.name
-                    )));
-                }
-            }
-            let path = format!("{}/g{generation}.parquet", table.name);
-            let batch = with_generation(table, &item.batch, stamp)?;
-            create_durable_dir(&self.analytics.join(table.name))?;
-            let out = write_file(&self.analytics.join(&path), &batch)?;
-            let entry = FileEntry {
-                table: table.name.to_owned(),
-                path,
-                level: 0,
-                generation,
-                min_row_gen: generation,
-                max_row_gen: generation,
-                rows: out.rows,
-                bytes: out.bytes,
-                memory: out.memory,
-                dead: None,
-            };
-            written.push(entry.clone());
-            files.push(entry);
         }
-
-        // The rows these sessions had until now die. A compacted file whose generation
-        // range holds one of those generations has an unknown dead count from here on.
-        let dying: BTreeSet<i64> = update
+        let mut dirty = BTreeMap::new();
+        let mut sessions = Vec::new();
+        for uid in update
             .touched_sessions
             .iter()
             .chain(&update.removed_sessions)
-            .filter_map(|session| self.live.get(session))
-            .copied()
-            .collect();
-        for file in &mut files {
-            let session_table = file.table == crate::provenance::TABLE.name
-                || table(&file.table).is_some_and(|t| t.kind == Kind::Session);
-            let (low, high) = (file.min_row_gen as i64, file.max_row_gen as i64);
-            if file.level == 1 && session_table && dying.range(low..=high).next().is_some() {
-                file.dead = None;
+        {
+            let session_dt = touched
+                .contains(uid.as_str())
+                .then(|| incoming.session_dt(uid));
+            sessions.push((uid.clone(), session_dt.clone()));
+            let old_event_dates = self.index.event_dts.get(uid).into_iter().flatten();
+            let new_events = incoming.events.get(uid);
+            let days: BTreeSet<&str> = old_event_dates
+                .map(String::as_str)
+                .chain(
+                    new_events
+                        .into_iter()
+                        .flat_map(|days| days.keys().map(String::as_str)),
+                )
+                .chain(self.index.session_dt.get(uid).map(String::as_str))
+                .chain(session_dt.as_deref())
+                .collect();
+            for dt in days {
+                let old = self.index.by_dt.get(dt).and_then(|live| live.get(uid));
+                let event = new_events.and_then(|days| days.get(dt));
+                let digest = event.map(|slice| slice.digest(&tables)).transpose()?;
+                let event_changed =
+                    digest.as_ref() != old.and_then(|entry| entry.event_digest.as_ref());
+                let session_gen = (session_dt.as_deref() == Some(dt)).then_some(stamp);
+                let old_session_gen = old.and_then(|entry| entry.session_gen);
+                if !event_changed && old_session_gen == session_gen {
+                    continue;
+                }
+                let change = dirty
+                    .entry(dt.to_owned())
+                    .or_insert_with(|| self.partition_update(dt));
+                let entry = LiveEntry {
+                    session_gen,
+                    event_digest: digest,
+                    event_gen: if event_changed {
+                        event.map(|_| stamp)
+                    } else {
+                        old.and_then(|entry| entry.event_gen)
+                    },
+                };
+                if let Some(old) = old {
+                    for file in &mut change.manifest.files {
+                        let dying = match storage_table(&file.table).map(|t| t.partition) {
+                            Some(PartitionKind::EventTime(_)) if event_changed => old.event_gen,
+                            Some(PartitionKind::SessionGrain(_))
+                                if old_session_gen != session_gen =>
+                            {
+                                old.session_gen
+                            }
+                            _ => None,
+                        };
+                        if file.level == 1
+                            && dying.is_some_and(|stamp| {
+                                (file.min_row_gen..=file.max_row_gen).contains(&(stamp as u64))
+                            })
+                        {
+                            file.dead = None;
+                        }
+                    }
+                }
+                if event_changed && let Some(event) = event {
+                    change.add_rows(event);
+                }
+                if session_gen.is_some()
+                    && let Some(rows) = incoming.sessions.get(uid)
+                {
+                    change.add_rows(rows);
+                }
+                change.entries.insert(uid.clone(), entry);
             }
         }
 
-        let mut live = self.live.clone();
-        for session in &update.touched_sessions {
-            live.insert(session.clone(), stamp);
-        }
-        for session in &update.removed_sessions {
-            live.remove(session);
-        }
+        let removed: HashSet<_> = update.removed_sessions.iter().collect();
         let mut source_missing = self.manifest.source_missing.clone();
         for session in update
             .removed_sessions
@@ -884,28 +1019,60 @@ impl<C: Clock> Store<C> {
             source_missing.remove(session);
         }
         source_missing.extend(update.source_missing.clone());
-        if let Some(stray) = source_missing.keys().find(|s| !live.contains_key(*s)) {
+        if let Some(stray) = source_missing.keys().find(|uid| {
+            removed.contains(uid)
+                || !(touched.contains(uid.as_str()) || self.live_map().contains_key(*uid))
+        }) {
             return Err(Error::invalid(format!(
                 "{stray} is marked source-missing but is not a live session"
             )));
         }
 
-        let live_map = if touched.is_empty()
-            && update.removed_sessions.is_empty()
-            && self.manifest.live_map.is_some()
-        {
-            self.manifest.live_map.clone()
-        } else {
-            let path = format!("{LIVE_DIR}/g{generation}.parquet");
-            create_durable_dir(&self.analytics.join(LIVE_DIR))?;
-            write_live_map(&self.analytics.join(&path), &live)?;
-            sync_dir(&self.analytics.join(LIVE_DIR))?;
-            Some(path)
-        };
-        sync_parents(
-            &self.analytics,
-            written.iter().map(|file| file.path.as_str()),
-        )?;
+        self.prepare_files()?;
+        for item in tables.iter().filter(|item| !item.table.is_partitioned()) {
+            if matches!(item.table.kind, Kind::Dimension | Kind::OriginSnapshot) {
+                manifest.global_files.retain(|file| {
+                    if file.table == item.table.name {
+                        dropped.push(file.path.clone());
+                        false
+                    } else {
+                        true
+                    }
+                });
+            }
+            if item.batch.num_rows() != 0 || item.table.kind == Kind::Dimension {
+                let path = format!("{}/g{generation}.parquet", item.table.name);
+                manifest.global_files.push(write_level0(
+                    &self.analytics,
+                    item.table,
+                    &item.batch,
+                    path,
+                    generation,
+                )?);
+            }
+        }
+        for (dt, change) in &mut dirty {
+            for (index, rows) in &change.rows {
+                let item = &tables[*index];
+                let batch = take_record_batch(&item.batch, &UInt32Array::from(rows.clone()))?;
+                let path = format!("{}/dt={dt}/g{generation}.parquet", item.table.name);
+                change.manifest.files.push(write_level0(
+                    &self.analytics,
+                    item.table,
+                    &batch,
+                    path,
+                    generation,
+                )?);
+            }
+            let live_path = format!("{LIVE_DIR}/dt={dt}/g{generation}.parquet");
+            let mut live = self.index.by_dt.get(dt).cloned().unwrap_or_default();
+            apply_live_delta(&mut live, &change.entries);
+            write_live_map(&self.analytics.join(&live_path), &live)?;
+            let reference = write_partition(&self.analytics, &change.manifest, live_path)?;
+            if let Some(old) = manifest.partitions.insert(dt.clone(), reference) {
+                dropped.extend([old.live_map, old.manifest_path]);
+            }
+        }
 
         let mut checkpoints = self.manifest.checkpoints.clone();
         checkpoints.extend(update.checkpoints.clone());
@@ -913,27 +1080,45 @@ impl<C: Clock> Store<C> {
         t3_snapshots.extend(update.t3_snapshot.clone());
         let mut source_checkpoints = self.manifest.source_checkpoints.clone();
         extend_source_checkpoints(&mut source_checkpoints, update.source_checkpoints.clone());
-        let dropped = self.dropped_paths(&files, live_map.as_deref());
-        let manifest = Manifest {
-            generation,
-            schema_version: ASI_SCHEMA_VERSION,
-            versions: update.versions.clone(),
-            unpublished: self.manifest.unpublished.clone(),
-            files,
-            live_map,
-            checkpoints,
-            origin_incarnations: self.manifest.origin_incarnations.clone(),
-            origin_identities,
-            t3_snapshots,
-            source_checkpoints,
-            durable_revision: update.durable_revision,
-            source_missing,
-        };
+        manifest.generation = generation;
+        manifest.versions = update.versions.clone();
+        manifest.origin_identities = origin_identities;
+        manifest.checkpoints = checkpoints;
+        manifest.t3_snapshots = t3_snapshots;
+        manifest.source_checkpoints = source_checkpoints;
+        manifest.durable_revision = update.durable_revision;
+        manifest.source_missing = source_missing;
         Ok(Staged {
             manifest,
-            live: Some(live),
+            dirty,
+            sessions,
             dropped,
         })
+    }
+
+    pub(crate) fn prepare_files(&self) -> Result<()> {
+        if self.recovery_needed.replace(true) {
+            discard_uncommitted(&self.analytics, &self.manifest)?;
+        }
+        Ok(())
+    }
+
+    fn partition_update(&self, dt: &str) -> PartitionUpdate {
+        let mut manifest = self
+            .partitions
+            .get(dt)
+            .cloned()
+            .unwrap_or_else(|| PartitionManifest {
+                dt: dt.to_owned(),
+                partition_version: 0,
+                files: Vec::new(),
+            });
+        manifest.partition_version += 1;
+        PartitionUpdate {
+            manifest,
+            entries: BTreeMap::new(),
+            rows: BTreeMap::new(),
+        }
     }
 
     /// Makes a staged generation current: the manifest is written under a temporary
@@ -944,31 +1129,41 @@ impl<C: Clock> Store<C> {
     pub(crate) fn install(&mut self, staged: Staged) -> Result<()> {
         let Staged {
             mut manifest,
-            live,
+            dirty,
+            sessions,
             dropped,
         } = staged;
         for path in dropped {
             manifest.unpublished.entry(path).or_default();
         }
-        self.publish_manifest(manifest, live)?;
+        self.publish_manifest(manifest, Some((dirty, sessions)))?;
         self.stamp_unpublication()
     }
 
-    fn publish_manifest(
-        &mut self,
-        manifest: Manifest,
-        live: Option<HashMap<String, i64>>,
-    ) -> Result<()> {
+    fn publish_manifest(&mut self, manifest: Manifest, changes: Option<LiveChanges>) -> Result<()> {
         let temporary = self.analytics.join(MANIFEST_TMP);
-        let mut file = File::create(&temporary)?;
-        file.write_all(&serde_json::to_vec_pretty(&manifest)?)?;
-        file.sync_all()?;
+        write_manifest_temporary(&self.analytics, &manifest)?;
         #[cfg(test)]
         self.inject(Fault::BeforeRename)?;
         fs::rename(&temporary, self.analytics.join(MANIFEST_FILE))?;
         self.manifest = manifest;
-        if let Some(live) = live {
-            self.live = live;
+        if let Some((dirty, sessions)) = changes {
+            self.recovery_needed.set(false);
+            for (dt, change) in dirty {
+                self.index.install(&dt, change.entries);
+                self.partitions.insert(dt, change.manifest);
+            }
+            for (uid, dt) in sessions {
+                if let Some(dt) = dt {
+                    self.index.session_dt.insert(uid.clone(), dt);
+                    self.index
+                        .session_live
+                        .insert(uid, self.manifest.generation as i64);
+                } else {
+                    self.index.session_dt.remove(&uid);
+                    self.index.session_live.remove(&uid);
+                }
+            }
         }
         #[cfg(test)]
         self.inject(Fault::AfterRename)?;
@@ -983,9 +1178,7 @@ impl<C: Clock> Store<C> {
         // If the writer stopped after the rename, start the grace period here.
         let now = self.clock.now_ms();
         let mut manifest = self.manifest.clone();
-        for at in manifest.unpublished.values_mut() {
-            at.get_or_insert(now);
-        }
+        manifest.stamp_unpublished_at(now);
         self.publish_manifest(manifest, None)
     }
 
@@ -998,29 +1191,12 @@ impl<C: Clock> Store<C> {
         Ok(())
     }
 
-    /// The files the current manifest names that a manifest naming `files` and
-    /// `live_map` drops.
-    pub(crate) fn dropped_paths(&self, files: &[FileEntry], live_map: Option<&str>) -> Vec<String> {
-        let named: HashSet<&str> = files
-            .iter()
-            .map(|file| file.path.as_str())
-            .chain(live_map)
-            .collect();
-        self.manifest
-            .files
-            .iter()
-            .map(|file| file.path.as_str())
-            .chain(self.manifest.live_map.as_deref())
-            .filter(|path| !named.contains(path))
-            .map(str::to_owned)
-            .collect()
-    }
-
     /// Deletes files whose unpublication grace period has elapsed and returns their
     /// paths. Unlinking first frees space for the manifest update, which removes due
     /// entries and starts the grace period for unstamped entries. A failed update
     /// leaves the due entries for the next call to clear.
     pub fn retire(&mut self) -> Result<Vec<String>> {
+        crate::compact::retire_staging(&self.analytics)?;
         let now = self.clock.now_ms();
         let due: Vec<String> = self
             .manifest
@@ -1037,7 +1213,10 @@ impl<C: Clock> Store<C> {
         }
         let mut parents = BTreeSet::new();
         for path in &due {
-            let target = self.analytics.join(path);
+            let target = match checked_file_path(&self.analytics, path, true) {
+                Err(Error::Io(error)) if error.kind() == ErrorKind::NotFound => continue,
+                result => result?,
+            };
             if let Some(parent) = target.parent() {
                 parents.insert(parent.to_path_buf());
             }
@@ -1059,9 +1238,7 @@ impl<C: Clock> Store<C> {
         for path in &due {
             manifest.unpublished.remove(path);
         }
-        for at in manifest.unpublished.values_mut() {
-            at.get_or_insert(now);
-        }
+        manifest.stamp_unpublished_at(now);
         self.publish_manifest(manifest, None)?;
         Ok(due)
     }
@@ -1101,8 +1278,7 @@ pub fn read_manifest_with_mtime(root: &Path) -> Result<Option<(Manifest, SystemT
     }
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes)?;
-    let manifest = serde_json::from_slice(&bytes)?;
-    validate_manifest_version(&manifest)?;
+    let manifest = decode_manifest(&bytes)?;
     Ok(Some((manifest, metadata.modified()?)))
 }
 
@@ -1196,107 +1372,556 @@ fn qualify_store(
         return Ok(None);
     };
     let analytics = root.join(ANALYTICS_DIR);
-    for relative in manifest
-        .files
-        .iter()
-        .map(|file| file.path.as_str())
-        .chain(manifest.live_map.as_deref())
-    {
-        let relative = Path::new(relative);
-        if relative
-            .components()
-            .any(|component| !matches!(component, std::path::Component::Normal(_)))
-        {
-            return Err(Error::invalid("unsafe published path"));
-        }
-        let path = analytics.join(relative);
-        let metadata = fs::symlink_metadata(&path)?;
-        if !metadata.is_file() {
-            return Err(Error::invalid("unsafe published file"));
-        }
-        for parent in path
-            .ancestors()
-            .skip(1)
-            .take_while(|parent| *parent != root)
-        {
-            if !fs::symlink_metadata(parent)?.is_dir() {
-                return Err(Error::invalid("unsafe published directory"));
-            }
-        }
-    }
-    for file in &manifest.files {
-        if fs::metadata(analytics.join(&file.path))?.len() != file.bytes {
+    let partitions = read_partitions_in(&analytics, &manifest)?;
+    for file in all_files(&manifest, &partitions) {
+        let path = checked_path(&analytics, &file.path)?;
+        if fs::metadata(path)?.len() != file.bytes {
             return Err(Error::invalid("published file size differs from manifest"));
         }
     }
-    let live = read_live_map(root, &manifest)?;
-    check_ownership(&manifest, &live)?;
-    crate::provenance::validate(&root.join(ANALYTICS_DIR), &manifest, &live)?;
+    let index = LiveIndex::read(&analytics, &manifest)?;
+    check_ownership(&manifest, &index.session_live)?;
+    crate::provenance::validate(
+        &analytics,
+        &partitions,
+        &index.by_dt,
+        index.session_live.len(),
+    )?;
     Ok(Some(manifest))
 }
 
-/// The live map a manifest names: `session_uid -> _gen`.
-pub fn read_live_map(root: &Path, manifest: &Manifest) -> Result<HashMap<String, i64>> {
-    match &manifest.live_map {
-        Some(path) => read_live_map_file(&root.join(ANALYTICS_DIR).join(path)),
-        None => Ok(HashMap::new()),
+pub(crate) type Indices = BTreeMap<usize, Vec<u32>>;
+type LiveChanges = (
+    BTreeMap<String, PartitionUpdate>,
+    Vec<(String, Option<String>)>,
+);
+
+struct PartitionUpdate {
+    manifest: PartitionManifest,
+    entries: LivePartition,
+    rows: Indices,
+}
+
+impl PartitionUpdate {
+    fn add_rows(&mut self, slice: &Slice) {
+        for (index, rows) in &slice.0 {
+            self.rows.entry(*index).or_default().extend(rows);
+        }
     }
 }
 
-fn read_manifest_in(analytics: &Path) -> Result<Option<Manifest>> {
+#[derive(Default)]
+pub(crate) struct Slice(pub(crate) Indices);
+
+impl Slice {
+    pub(crate) fn digest(&self, tables: &[TableBatch]) -> Result<String> {
+        let mut hash = Sha256::new();
+        let mut groups: Vec<_> = self.0.iter().collect();
+        groups.sort_by_key(|(index, _)| tables[**index].table.name);
+        for (index, rows) in groups {
+            let item = &tables[*index];
+            let converter = RowConverter::new(
+                item.batch
+                    .schema()
+                    .fields()
+                    .iter()
+                    .map(|field| SortField::new(field.data_type().clone()))
+                    .collect(),
+            )?;
+            let batch = take_record_batch(&item.batch, &UInt32Array::from(rows.clone()))?;
+            let encoded = converter.convert_columns(batch.columns())?;
+            let mut rows: Vec<_> = encoded.iter().collect();
+            rows.sort_unstable();
+            hash.update((item.table.name.len() as u64).to_le_bytes());
+            hash.update(item.table.name.as_bytes());
+            hash.update((rows.len() as u64).to_le_bytes());
+            for row in rows {
+                let bytes = row.as_ref();
+                hash.update((bytes.len() as u64).to_le_bytes());
+                hash.update(bytes);
+            }
+        }
+        Ok(format!("{:x}", hash.finalize()))
+    }
+}
+
+#[derive(Default)]
+struct Incoming {
+    events: HashMap<String, BTreeMap<String, Slice>>,
+    sessions: HashMap<String, Slice>,
+    starts: HashMap<String, (Option<String>, Option<String>)>,
+}
+
+impl Incoming {
+    fn add(&mut self, index: usize, item: &TableBatch, touched: &HashSet<&str>) -> Result<()> {
+        let uids = string_column(&item.batch, SESSION_COLUMN)?;
+        let time = match item.table.partition {
+            PartitionKind::EventTime(name) => Some(time_column(&item.batch, name)?),
+            PartitionKind::SessionGrain(name)
+                if item.table.name != crate::provenance::TABLE.name =>
+            {
+                Some(time_column(&item.batch, name)?)
+            }
+            _ => None,
+        };
+        for (row, uid) in uids.iter().enumerate() {
+            let uid = uid.filter(|uid| touched.contains(uid)).ok_or_else(|| {
+                Error::invalid(format!(
+                    "{} holds a row without a touched session",
+                    item.table.name
+                ))
+            })?;
+            let dt = dt_from_ms(time.and_then(|ts| ts.is_valid(row).then(|| ts.value(row))));
+            let slice = match item.table.partition {
+                PartitionKind::EventTime(_) => self
+                    .events
+                    .entry(uid.to_owned())
+                    .or_default()
+                    .entry(dt)
+                    .or_default(),
+                PartitionKind::SessionGrain(_) => {
+                    if dt != UNKNOWN_DT {
+                        let starts = self.starts.entry(uid.to_owned()).or_default();
+                        match item.table.name {
+                            "dim_session" => starts.0 = Some(dt),
+                            "fact_session" => starts.1 = Some(dt),
+                            _ => {}
+                        }
+                    }
+                    self.sessions.entry(uid.to_owned()).or_default()
+                }
+                PartitionKind::None => unreachable!("only partitioned tables are routed"),
+            };
+            slice.0.entry(index).or_default().push(row as u32);
+        }
+        Ok(())
+    }
+
+    fn session_dt(&self, uid: &str) -> String {
+        choose_session_dt(
+            self.starts.get(uid),
+            self.events
+                .get(uid)
+                .and_then(|dates| dates.keys().next().map(String::as_str)),
+        )
+    }
+}
+
+pub(crate) fn choose_session_dt(
+    starts: Option<&(Option<String>, Option<String>)>,
+    earliest: Option<&str>,
+) -> String {
+    starts
+        .and_then(|(dim, fact)| dim.as_deref().or(fact.as_deref()))
+        .or(earliest)
+        .unwrap_or(UNKNOWN_DT)
+        .to_owned()
+}
+
+pub(crate) fn time_column<'a>(
+    batch: &'a RecordBatch,
+    name: &str,
+) -> Result<&'a TimestampMillisecondArray> {
+    batch
+        .column_by_name(name)
+        .and_then(|column| column.as_any().downcast_ref())
+        .ok_or_else(|| Error::invalid(format!("column {name} is missing or not a UTC timestamp")))
+}
+
+pub(crate) fn storage_table(name: &str) -> Option<&'static Table> {
+    if name == crate::provenance::TABLE.name {
+        Some(&crate::provenance::TABLE)
+    } else {
+        table(name)
+    }
+}
+
+pub(crate) fn all_files<'a>(
+    manifest: &'a Manifest,
+    partitions: &'a BTreeMap<String, PartitionManifest>,
+) -> impl Iterator<Item = &'a FileEntry> {
+    manifest
+        .global_files
+        .iter()
+        .chain(partitions.values().flat_map(|partition| &partition.files))
+}
+
+impl<C: Clock> Store<C> {
+    pub fn files_of<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a FileEntry> {
+        self.files().filter(move |file| file.table == name)
+    }
+
+    pub fn files(&self) -> impl Iterator<Item = &FileEntry> {
+        all_files(&self.manifest, &self.partitions)
+    }
+
+    pub(crate) fn partition_live(&self, dt: &str) -> &LivePartition {
+        &self.index.by_dt[dt]
+    }
+
+    pub(crate) fn compaction_stage(
+        &self,
+        mut manifest: Manifest,
+        partition: Option<PartitionManifest>,
+        dropped: Vec<String>,
+    ) -> Result<Staged> {
+        let mut dirty = BTreeMap::new();
+        let mut dropped = dropped;
+        if let Some(partition) = partition {
+            let dt = partition.dt.clone();
+            let old = &manifest.partitions[&dt];
+            let reference = write_partition(&self.analytics, &partition, old.live_map.clone())?;
+            dropped.push(old.manifest_path.clone());
+            manifest.partitions.insert(dt.clone(), reference);
+            dirty.insert(
+                dt,
+                PartitionUpdate {
+                    manifest: partition,
+                    entries: BTreeMap::new(),
+                    rows: BTreeMap::new(),
+                },
+            );
+        }
+        Ok(Staged {
+            manifest,
+            dirty,
+            sessions: Vec::new(),
+            dropped,
+        })
+    }
+}
+
+impl LiveIndex {
+    pub(crate) fn read(analytics: &Path, manifest: &Manifest) -> Result<Self> {
+        let mut index = Self::default();
+        for (dt, reference) in &manifest.partitions {
+            let entries = read_partition_live(analytics, manifest.generation, dt, reference)?;
+            for (uid, entry) in &entries {
+                if let Some(generation) = entry.session_gen {
+                    if index.session_live.insert(uid.clone(), generation).is_some() {
+                        return Err(Error::invalid(
+                            "live session appears in multiple session partitions",
+                        ));
+                    }
+                    index.session_dt.insert(uid.clone(), dt.clone());
+                }
+            }
+            index.install(dt, entries);
+        }
+        if index
+            .event_dts
+            .keys()
+            .any(|uid| !index.session_live.contains_key(uid))
+        {
+            return Err(Error::invalid("live event has no live session"));
+        }
+        Ok(index)
+    }
+
+    fn install(&mut self, dt: &str, delta: LivePartition) {
+        let entries = self.by_dt.entry(dt.to_owned()).or_default();
+        for (uid, entry) in &delta {
+            if entry.event_gen.is_some() {
+                self.event_dts
+                    .entry(uid.clone())
+                    .or_default()
+                    .insert(dt.to_owned());
+            } else if let Some(days) = self.event_dts.get_mut(uid) {
+                days.remove(dt);
+                if days.is_empty() {
+                    self.event_dts.remove(uid);
+                }
+            }
+        }
+        apply_live_delta(entries, &delta);
+    }
+}
+
+fn apply_live_delta(entries: &mut LivePartition, delta: &LivePartition) {
+    for (uid, entry) in delta {
+        if entry.event_gen.is_none() && entry.session_gen.is_none() {
+            entries.remove(uid);
+        } else {
+            entries.insert(uid.clone(), entry.clone());
+        }
+    }
+}
+
+/// Return the session-grain generations named by the pinned root manifest.
+pub fn read_live_map(root: &Path, manifest: &Manifest) -> Result<HashMap<String, i64>> {
+    Ok(LiveIndex::read(&root.join(ANALYTICS_DIR), manifest)?.session_live)
+}
+
+pub fn read_partitions(
+    root: &Path,
+    manifest: &Manifest,
+) -> Result<BTreeMap<String, PartitionManifest>> {
+    read_partitions_in(&root.join(ANALYTICS_DIR), manifest)
+}
+
+pub(crate) fn read_partitions_in(
+    analytics: &Path,
+    manifest: &Manifest,
+) -> Result<BTreeMap<String, PartitionManifest>> {
+    manifest
+        .partitions
+        .iter()
+        .map(|(dt, reference)| {
+            let partition = read_partition(analytics, manifest.generation, dt, reference)?;
+            Ok((dt.clone(), partition))
+        })
+        .collect()
+}
+
+fn partition_path(dt: &str, version: u64) -> String {
+    format!("manifests/dt={dt}/v{version}.json")
+}
+
+fn validate_partition_ref(generation: u64, dt: &str, reference: &PartitionRef) -> Result<()> {
+    if !is_valid_dt(dt)
+        || reference.partition_version == 0
+        || reference.manifest_path != partition_path(dt, reference.partition_version)
+        || !reference
+            .live_map
+            .strip_prefix(&format!("live/dt={dt}/"))
+            .and_then(|name| name.strip_prefix('g'))
+            .and_then(|name| name.strip_suffix(".parquet"))
+            .and_then(|stamp| stamp.parse::<u64>().ok())
+            .is_some_and(|stamp| stamp > 0 && stamp <= generation)
+    {
+        return Err(Error::invalid("invalid analytics partition reference"));
+    }
+    Ok(())
+}
+
+pub(crate) fn read_partition(
+    analytics: &Path,
+    generation: u64,
+    dt: &str,
+    reference: &PartitionRef,
+) -> Result<PartitionManifest> {
+    validate_partition_ref(generation, dt, reference)?;
+    let path = checked_path(analytics, &reference.manifest_path)?;
+    let partition: PartitionManifest = serde_json::from_slice(&fs::read(path)?)?;
+    if partition.dt != dt || partition.partition_version != reference.partition_version {
+        return Err(Error::invalid(
+            "analytics partition identity differs from root manifest",
+        ));
+    }
+    validate_files(&partition.files, generation, Some(dt))?;
+    Ok(partition)
+}
+
+pub(crate) fn write_partition(
+    analytics: &Path,
+    partition: &PartitionManifest,
+    live_map: String,
+) -> Result<PartitionRef> {
+    let manifest_path = partition_path(&partition.dt, partition.partition_version);
+    let path = analytics.join(&manifest_path);
+    let dir = path.parent().expect("partition manifest has a directory");
+    if partition.partition_version == 1 {
+        create_durable_dir(dir)?;
+    }
+    let mut file = File::create(&path)?;
+    file.write_all(&serde_json::to_vec(partition)?)?;
+    file.sync_all()?;
+    sync_dir(dir)?;
+    Ok(PartitionRef {
+        manifest_path,
+        partition_version: partition.partition_version,
+        live_map,
+    })
+}
+
+fn validate_files(files: &[FileEntry], generation: u64, dt: Option<&str>) -> Result<()> {
+    let mut seen = HashSet::new();
+    for file in files {
+        let Some(table) = storage_table(&file.table) else {
+            return Err(Error::invalid("unknown analytics table in manifest"));
+        };
+        let directory = dt.map_or_else(
+            || format!("{}/", table.name),
+            |dt| format!("{}/dt={dt}/", table.name),
+        );
+        let name = file.path.strip_prefix(&directory);
+        if table.is_partitioned() != dt.is_some()
+            || !name.is_some_and(|name| {
+                name.ends_with(".parquet")
+                    && !name.contains(['/', '\\'])
+                    && generation_of(name) == Some(file.generation)
+            })
+            || !seen.insert(&file.path)
+            || file.generation > generation
+            || file.min_row_gen > file.max_row_gen
+            || file.max_row_gen > file.generation
+            || file.level > 1
+            || file.dead.is_some_and(|dead| dead > file.rows)
+        {
+            return Err(Error::invalid(format!(
+                "invalid analytics file entry {}",
+                file.path
+            )));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn checked_path(analytics: &Path, relative: &str) -> Result<PathBuf> {
+    checked_file_path(analytics, relative, false)
+}
+
+// Retirement passes directory leaves to unlink so a failed removal reports the
+// filesystem error. All intermediate components must still be real directories.
+fn checked_file_path(analytics: &Path, relative: &str, allow_directory: bool) -> Result<PathBuf> {
+    let mut path = analytics.to_owned();
+    let mut components = Path::new(relative).components().peekable();
+    if !fs::symlink_metadata(&path)?.is_dir() {
+        return Err(Error::invalid("unsafe analytics directory"));
+    }
+    while let Some(component) = components.next() {
+        let std::path::Component::Normal(part) = component else {
+            return Err(Error::invalid("unsafe published path"));
+        };
+        path.push(part);
+        let kind = fs::symlink_metadata(&path)?.file_type();
+        let allowed = if components.peek().is_some() {
+            kind.is_dir()
+        } else {
+            kind.is_file() || (allow_directory && kind.is_dir())
+        };
+        if !allowed {
+            return Err(Error::invalid("unsafe published file or directory"));
+        }
+    }
+    Ok(path)
+}
+
+pub(crate) fn read_manifest_in(analytics: &Path) -> Result<Option<Manifest>> {
     let bytes = match fs::read(analytics.join(MANIFEST_FILE)) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.into()),
     };
-    let value: serde_json::Value = serde_json::from_slice(&bytes)?;
-    if value.get("origin_incarnations").is_none() {
-        return Err(Error::invalid(
-            "analytics schema version lacks producer identity",
-        ));
-    }
-    let manifest: Manifest = serde_json::from_value(value)?;
-    validate_manifest_version(&manifest)?;
-    Ok(Some(manifest))
+    decode_manifest(&bytes).map(Some)
 }
 
-fn validate_manifest_version(manifest: &Manifest) -> Result<()> {
-    if manifest.schema_version != ASI_SCHEMA_VERSION {
+fn decode_manifest(bytes: &[u8]) -> Result<Manifest> {
+    let value: serde_json::Value = serde_json::from_slice(bytes)?;
+    let version = value
+        .get("schema_version")
+        .and_then(serde_json::Value::as_u64);
+    if version != Some(u64::from(ASI_SCHEMA_VERSION)) {
         return Err(Error::invalid(format!(
-            "analytics schema version {} is not {ASI_SCHEMA_VERSION}; run `semon analytics export` then `semon analytics reset`",
-            manifest.schema_version
+            "analytics schema version {version:?} is not {ASI_SCHEMA_VERSION}; use semon analytics migrate-v9-to-v10 for a v9 store"
         )));
     }
-    Ok(())
+    let manifest: Manifest = serde_json::from_value(value)?;
+    validate_files(&manifest.global_files, manifest.generation, None)?;
+    for (dt, reference) in &manifest.partitions {
+        validate_partition_ref(manifest.generation, dt, reference)?;
+    }
+    Ok(manifest)
 }
 
-fn write_live_map(path: &Path, live: &HashMap<String, i64>) -> Result<()> {
-    let mut entries: Vec<(&String, &i64)> = live.iter().collect();
-    entries.sort();
-    let sessions =
-        StringArray::from_iter_values(entries.iter().map(|(session, _)| session.as_str()));
-    let generations = Int64Array::from_iter_values(entries.iter().map(|(_, stamp)| **stamp));
+fn write_level0(
+    analytics: &Path,
+    table: &Table,
+    batch: &RecordBatch,
+    path: String,
+    generation: u64,
+) -> Result<FileEntry> {
+    let output = analytics.join(&path);
+    let dir = output.parent().expect("table file has a directory");
+    create_durable_dir(dir)?;
+    let batch = with_generation(table, batch, generation as i64)?;
+    let out = write_file(&output, &batch)?;
+    sync_dir(dir)?;
+    Ok(FileEntry {
+        table: table.name.to_owned(),
+        path,
+        level: 0,
+        generation,
+        min_row_gen: generation,
+        max_row_gen: generation,
+        rows: out.rows,
+        bytes: out.bytes,
+        memory: out.memory,
+        dead: None,
+    })
+}
+
+pub(crate) fn write_live_map(path: &Path, live: &LivePartition) -> Result<()> {
+    let dir = path.parent().expect("live map has a directory");
+    create_durable_dir(dir)?;
+    let sessions = StringArray::from_iter_values(live.keys().map(String::as_str));
+    let event_gens = Int64Array::from_iter(live.values().map(|entry| entry.event_gen));
+    let session_gens = Int64Array::from_iter(live.values().map(|entry| entry.session_gen));
+    let digests = StringArray::from_iter(live.values().map(|entry| entry.event_digest.as_deref()));
     let batch = RecordBatch::try_new(
         Arc::new(live_map_schema()),
-        vec![Arc::new(sessions), Arc::new(generations)],
+        vec![
+            Arc::new(sessions),
+            Arc::new(event_gens),
+            Arc::new(session_gens),
+            Arc::new(digests),
+        ],
     )?;
     write_file(path, &batch)?;
-    Ok(())
+    sync_dir(dir)
 }
 
-fn read_live_map_file(path: &Path) -> Result<HashMap<String, i64>> {
-    let mut live = HashMap::new();
-    for batch in read_batches(path, None)? {
+pub(crate) fn read_partition_live(
+    analytics: &Path,
+    generation: u64,
+    dt: &str,
+    reference: &PartitionRef,
+) -> Result<LivePartition> {
+    validate_partition_ref(generation, dt, reference)?;
+    let path = checked_path(analytics, &reference.live_map)?;
+    let mut live = LivePartition::new();
+    for batch in read_batches(&path, None)? {
+        if batch.schema().as_ref() != &live_map_schema() {
+            return Err(Error::invalid("invalid analytics live partition schema"));
+        }
         let sessions = string_column(&batch, SESSION_COLUMN)?;
-        let generations = int_column(&batch, GEN_COLUMN)?;
+        let event = int_column(&batch, GEN_COLUMN)?;
+        let session = int_column(&batch, SESSION_GEN_COLUMN)?;
+        let digest = string_column(&batch, EVENT_DIGEST_COLUMN)?;
         for row in 0..batch.num_rows() {
-            live.insert(sessions.value(row).to_owned(), generations.value(row));
+            let event_gen = event.is_valid(row).then(|| event.value(row));
+            let session_gen = session.is_valid(row).then(|| session.value(row));
+            let event_digest = digest.is_valid(row).then(|| digest.value(row).to_owned());
+            let uid = sessions.value(row);
+            if live
+                .last_key_value()
+                .is_some_and(|(last, _)| last.as_str() >= uid)
+                || (event_gen.is_none() && session_gen.is_none())
+                || event_gen.is_some() != event_digest.is_some()
+                || [event_gen, session_gen]
+                    .into_iter()
+                    .flatten()
+                    .any(|stamp| stamp <= 0 || stamp as u64 > generation)
+                || event_digest
+                    .as_ref()
+                    .is_some_and(|s| s.len() != 64 || !s.bytes().all(|b| b.is_ascii_hexdigit()))
+            {
+                return Err(Error::invalid("invalid analytics live partition entry"));
+            }
+            live.insert(
+                uid.to_owned(),
+                LiveEntry {
+                    event_gen,
+                    session_gen,
+                    event_digest,
+                },
+            );
         }
     }
     Ok(live)
 }
 
-fn create_durable_dir(path: &Path) -> Result<()> {
+pub(crate) fn create_durable_dir(path: &Path) -> Result<()> {
     if !path.is_absolute() {
         return create_durable_dir(&std::env::current_dir()?.join(path));
     }
@@ -1315,17 +1940,16 @@ pub(crate) fn sync_dir(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Fsyncs the directory of each relative path.
-pub(crate) fn sync_parents<'a>(
-    analytics: &Path,
-    paths: impl Iterator<Item = &'a str>,
-) -> Result<()> {
-    let dirs: BTreeSet<PathBuf> = paths
-        .filter_map(|path| analytics.join(path).parent().map(Path::to_path_buf))
-        .collect();
-    for dir in dirs {
-        sync_dir(&dir)?;
-    }
+pub(crate) fn commit_manifest(analytics: &Path, manifest: &Manifest) -> Result<()> {
+    write_manifest_temporary(analytics, manifest)?;
+    fs::rename(analytics.join(MANIFEST_TMP), analytics.join(MANIFEST_FILE))?;
+    sync_dir(analytics)
+}
+
+fn write_manifest_temporary(analytics: &Path, manifest: &Manifest) -> Result<()> {
+    let mut file = File::create(analytics.join(MANIFEST_TMP))?;
+    file.write_all(&serde_json::to_vec_pretty(manifest)?)?;
+    file.sync_all()?;
     Ok(())
 }
 
@@ -1341,36 +1965,74 @@ fn generation_of(name: &str) -> Option<u64> {
 
 /// Generation numbers only grow, and the writer lock is held, so a file of a later
 /// generation than the manifest's is the leftover of a publish that never committed.
-pub(crate) fn discard_uncommitted(analytics: &Path, committed: u64) -> Result<()> {
+pub(crate) fn discard_uncommitted(analytics: &Path, committed: &Manifest) -> Result<()> {
     match fs::remove_file(analytics.join(MANIFEST_TMP)) {
         Ok(()) => {}
         Err(error) if error.kind() == ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
     }
-    let dirs = TABLES
-        .iter()
-        .map(|table| table.name)
-        .chain([LIVE_DIR, crate::provenance::TABLE.name]);
+    let dirs = TABLES.iter().map(|table| table.name).chain([
+        LIVE_DIR,
+        "manifests",
+        crate::provenance::TABLE.name,
+    ]);
     for dir in dirs {
-        let entries = match fs::read_dir(analytics.join(dir)) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == ErrorKind::NotFound => continue,
-            Err(error) => return Err(error.into()),
-        };
-        for entry in entries {
+        let path = analytics.join(dir);
+        discard_directory(&path, committed.generation, true, generation_of)?;
+        if !path.exists() {
+            continue;
+        }
+        for entry in fs::read_dir(&path)? {
             let entry = entry?;
             let name = entry.file_name();
-            if name
-                .to_str()
-                .and_then(generation_of)
-                .is_some_and(|generation| generation > committed)
-            {
-                fs::remove_file(entry.path())?;
+            let Some(dt) = name.to_str().and_then(|name| name.strip_prefix("dt=")) else {
+                continue;
+            };
+            if !is_valid_dt(dt) || !entry.file_type()?.is_dir() {
+                continue;
+            }
+            if dir == "manifests" {
+                let version = committed
+                    .partitions
+                    .get(dt)
+                    .map_or(0, |reference| reference.partition_version);
+                discard_directory(&entry.path(), version, false, |name| {
+                    name.strip_prefix('v')?.strip_suffix(".json")?.parse().ok()
+                })?;
+            } else {
+                discard_directory(&entry.path(), committed.generation, false, generation_of)?;
             }
         }
-        // A previous attempt may have removed files but failed before syncing.
-        // Sync even an unchanged directory before allowing generation reuse.
-        sync_dir(&analytics.join(dir))?;
+    }
+    Ok(())
+}
+
+fn discard_directory(
+    path: &Path,
+    committed: u64,
+    optional: bool,
+    version: impl Fn(&str) -> Option<u64>,
+) -> Result<()> {
+    let entries = match fs::read_dir(path) {
+        Ok(entries) => entries,
+        Err(error) if optional && error.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    let mut removed = false;
+    for entry in entries {
+        let entry = entry?;
+        if entry
+            .file_name()
+            .to_str()
+            .and_then(&version)
+            .is_some_and(|found| found > committed)
+        {
+            fs::remove_file(entry.path())?;
+            removed = true;
+        }
+    }
+    if removed {
+        sync_dir(path)?;
     }
     Ok(())
 }
@@ -1388,12 +2050,12 @@ mod tests {
     const S2: &str = "m1/claude/s2";
 
     #[test]
-    fn v9_manifest_without_source_checkpoints_loads() {
+    fn manifest_without_source_checkpoints_loads() {
         let dir = tempfile::tempdir().unwrap();
         let analytics = dir.path().join(ANALYTICS_DIR);
         fs::create_dir(&analytics).unwrap();
         let manifest = serde_json::to_value(Manifest::empty()).unwrap();
-        assert_eq!(manifest["schema_version"], 9);
+        assert_eq!(manifest["schema_version"], 10);
         assert!(manifest.get("source_checkpoints").is_none());
         fs::write(analytics.join(MANIFEST_FILE), manifest.to_string()).unwrap();
         let (loaded, _) = read_manifest_with_mtime(dir.path()).unwrap().unwrap();
@@ -1442,7 +2104,7 @@ mod tests {
     fn g2_bytes(dir: &Path) -> Vec<(String, Vec<u8>)> {
         let mut files = Vec::new();
         for table in ["fact_step", "fact_session", "live"] {
-            let path = dir.join(format!("analytics/{table}/g2.parquet"));
+            let path = dir.join(format!("analytics/{table}/dt=1970-01-01/g2.parquet"));
             files.push((table.to_owned(), fs::read(path).unwrap()));
         }
         files
@@ -1613,16 +2275,19 @@ mod tests {
         let manifest = read_manifest(dir.path()).unwrap().unwrap();
         assert_eq!(&manifest, store.manifest());
         assert_eq!(manifest.generation, 1);
-        assert_eq!(manifest.live_map.as_deref(), Some("live/g1.parquet"));
-        let step = manifest.files_of("fact_step").next().unwrap();
-        assert_eq!(step.path, "fact_step/g1.parquet");
+        assert_eq!(
+            manifest.partitions["1970-01-01"].live_map,
+            "live/dt=1970-01-01/g1.parquet"
+        );
+        let step = store.files_of("fact_step").next().unwrap();
+        assert_eq!(step.path, "fact_step/dt=1970-01-01/g1.parquet");
         assert_eq!((step.level, step.rows), (0, 3));
         assert_eq!((step.min_row_gen, step.max_row_gen), (1, 1));
         let on_disk = fs::metadata(dir.path().join("analytics").join(&step.path)).unwrap();
         assert_eq!(step.bytes, on_disk.len());
         assert!(
             dir.path()
-                .join("analytics/fact_session/g1.parquet")
+                .join("analytics/fact_session/dt=1970-01-01/g1.parquet")
                 .is_file()
         );
 
@@ -1630,6 +2295,105 @@ mod tests {
         assert_eq!(
             live,
             HashMap::from([(S1.to_owned(), 1), (S2.to_owned(), 1)])
+        );
+    }
+
+    const DAY: i64 = 86_400_000;
+
+    fn set_times(update: &mut Update, table: &str, column: &str, times: Vec<Option<i64>>) {
+        let item = update
+            .tables
+            .iter_mut()
+            .find(|item| item.table.name == table)
+            .unwrap();
+        item.batch = replace_column(
+            &item.batch,
+            column,
+            Arc::new(TimestampMillisecondArray::from(times).with_timezone("UTC")),
+        );
+    }
+
+    #[test]
+    fn a_late_multiday_update_rewrites_only_changed_events_and_session_grain() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = open(dir.path(), &TestClock::new(10 * DAY));
+        let mut original = update(&[(S1, 3)], "stable", 0);
+        original.tables.push(TableBatch {
+            table: &crate::schema::DIM_SESSION,
+            batch: sample(&crate::schema::DIM_SESSION, &[(S1, 1)], "stable", 0),
+        });
+        set_times(
+            &mut original,
+            "fact_step",
+            "ts",
+            vec![Some(0), Some(DAY), Some(3 * DAY)],
+        );
+        store.publish(&original).unwrap();
+        let untouched = store.manifest().partitions["1970-01-02"].clone();
+        let home_steps = store
+            .files_of("fact_step")
+            .find(|file| file.path.contains("dt=1970-01-01"))
+            .unwrap()
+            .clone();
+        let mut late = original.clone();
+        set_times(
+            &mut late,
+            "fact_step",
+            "ts",
+            vec![Some(0), Some(DAY), Some(2 * DAY)],
+        );
+        store.publish(&late).unwrap();
+
+        assert_eq!(store.manifest().partitions["1970-01-02"], untouched);
+        assert_eq!(store.partition_live("1970-01-01")[S1].event_gen, Some(1));
+        assert_eq!(store.partition_live("1970-01-01")[S1].session_gen, Some(2));
+        assert_eq!(store.partition_live("1970-01-03")[S1].event_gen, Some(2));
+        assert!(store.partition_live("1970-01-04").is_empty());
+        assert_eq!(
+            store
+                .files_of("fact_step")
+                .filter(|file| file.path.contains("dt=1970-01-01"))
+                .collect::<Vec<_>>(),
+            vec![&home_steps],
+        );
+        assert_eq!(store.files_of("dim_session").count(), 2);
+        assert_eq!(live_steps(&store).len(), 3);
+
+        drop(store);
+        let mut store = open(dir.path(), &TestClock::new(10 * DAY));
+        store
+            .publish(&Update {
+                removed_sessions: vec![S1.into()],
+                ..Update::default()
+            })
+            .unwrap();
+        assert!(store.live_map().is_empty());
+        assert!(live_steps(&store).is_empty());
+        assert!(store.index.by_dt.values().all(BTreeMap::is_empty));
+    }
+
+    #[test]
+    fn session_and_events_move_from_unknown_when_dates_arrive() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = open(dir.path(), &TestClock::new(0));
+        let mut change = update(&[(S1, 1)], "stable", 0);
+        set_times(&mut change, "fact_step", "ts", vec![None]);
+        set_times(&mut change, "fact_session", "started_at", vec![None]);
+        store.publish(&change).unwrap();
+        assert_eq!(store.index.session_dt[S1], UNKNOWN_DT);
+        assert_eq!(store.partition_live(UNKNOWN_DT)[S1].event_gen, Some(1));
+
+        set_times(&mut change, "fact_step", "ts", vec![Some(2 * DAY)]);
+        set_times(&mut change, "fact_session", "started_at", vec![Some(DAY)]);
+        store.publish(&change).unwrap();
+        assert!(store.partition_live(UNKNOWN_DT).is_empty());
+        assert_eq!(store.index.session_dt[S1], "1970-01-02");
+        assert_eq!(store.partition_live("1970-01-02")[S1].session_gen, Some(2));
+        assert_eq!(store.partition_live("1970-01-03")[S1].event_gen, Some(2));
+        assert_eq!(live_steps(&store).len(), 1);
+        assert_eq!(
+            crate::provenance::read(dir.path(), store.manifest()).unwrap()[S1].0,
+            2
         );
     }
 
@@ -1667,7 +2431,10 @@ mod tests {
         // Generation 1's live map is dropped; its fact files stay named (level 0).
         assert_eq!(
             store.manifest().unpublished,
-            BTreeMap::from([("live/g1.parquet".to_owned(), Some(1_005))])
+            BTreeMap::from([
+                ("live/dt=1970-01-01/g1.parquet".to_owned(), Some(1_005)),
+                ("manifests/dt=1970-01-01/v1.json".to_owned(), Some(1_005)),
+            ])
         );
     }
 
@@ -1683,7 +2450,10 @@ mod tests {
         store.install(staged).unwrap();
         assert_eq!(
             store.manifest().unpublished,
-            BTreeMap::from([("live/g1.parquet".to_owned(), Some(8_000))])
+            BTreeMap::from([
+                ("live/dt=1970-01-01/g1.parquet".to_owned(), Some(8_000)),
+                ("manifests/dt=1970-01-01/v1.json".to_owned(), Some(8_000)),
+            ])
         );
     }
 
@@ -1698,8 +2468,16 @@ mod tests {
         // Everything of generation 2 is on disk, but the manifest is not renamed.
         let staged = store.stage(&update(&[(S1, 5)], "new", 0)).unwrap();
         assert_eq!(staged.manifest.generation, 2);
-        assert!(dir.path().join("analytics/fact_step/g2.parquet").is_file());
-        assert!(dir.path().join("analytics/live/g2.parquet").is_file());
+        assert!(
+            dir.path()
+                .join("analytics/fact_step/dt=1970-01-01/g2.parquet")
+                .is_file()
+        );
+        assert!(
+            dir.path()
+                .join("analytics/live/dt=1970-01-01/g2.parquet")
+                .is_file()
+        );
         assert_eq!(read_manifest(dir.path()).unwrap().unwrap().generation, 1);
         drop(staged);
         drop(store);
@@ -1707,8 +2485,16 @@ mod tests {
         let mut store = open(dir.path(), &clock);
         assert_eq!(store.manifest().generation, 1);
         assert_eq!(live_steps(&store), before);
-        assert!(!dir.path().join("analytics/fact_step/g2.parquet").exists());
-        assert!(!dir.path().join("analytics/live/g2.parquet").exists());
+        assert!(
+            !dir.path()
+                .join("analytics/fact_step/dt=1970-01-01/g2.parquet")
+                .exists()
+        );
+        assert!(
+            !dir.path()
+                .join("analytics/live/dt=1970-01-01/g2.parquet")
+                .exists()
+        );
         assert_eq!(store.publish(&update(&[(S1, 1)], "again", 0)).unwrap(), 2);
     }
 
@@ -1811,7 +2597,7 @@ mod tests {
         // reported after manifest rename; the durable manifest remains source
         // of truth for the next publication's checkpoint.
         store.manifest = Manifest::empty();
-        store.live.clear();
+        store.index = LiveIndex::default();
         store.reload_manifest().unwrap();
 
         assert_eq!(store.manifest(), &expected);
@@ -1835,15 +2621,21 @@ mod tests {
         let mut store = open(dir.path(), &clock);
         store.publish(&update(&[(S1, 1)], "a", 0)).unwrap();
         store.publish(&update(&[(S1, 1)], "b", 0)).unwrap();
-        let old_live = dir.path().join("analytics/live/g1.parquet");
-        let current_live = dir.path().join("analytics/live/g2.parquet");
+        let old_live = dir.path().join("analytics/live/dt=1970-01-01/g1.parquet");
+        let current_live = dir.path().join("analytics/live/dt=1970-01-01/g2.parquet");
 
         clock.advance(RETIREMENT_DELAY_MS - 1);
         assert!(store.retire().unwrap().is_empty());
         assert!(old_live.is_file());
 
         clock.advance(1);
-        assert_eq!(store.retire().unwrap(), vec!["live/g1.parquet".to_owned()]);
+        assert_eq!(
+            store.retire().unwrap(),
+            vec![
+                "live/dt=1970-01-01/g1.parquet",
+                "manifests/dt=1970-01-01/v1.json"
+            ]
+        );
         assert!(!old_live.exists());
         assert!(current_live.is_file());
         assert!(store.manifest().unpublished.is_empty());
@@ -1882,7 +2674,7 @@ mod tests {
         };
         let mut store = Store::open_with_clock(dir.path(), rename_clock).unwrap();
         store.publish(&update(&[(S1, 1)], "b", 0)).unwrap();
-        let retired = "live/g1.parquet";
+        let retired = "live/dt=1970-01-01/g1.parquet";
         let manifest = read_manifest(dir.path()).unwrap().unwrap();
         assert_eq!(manifest.unpublished[retired], Some(1_030_000));
 
@@ -1890,7 +2682,10 @@ mod tests {
         assert!(store.retire().unwrap().is_empty());
         assert!(store.analytics_dir().join(retired).is_file());
         clock.advance(1);
-        assert_eq!(store.retire().unwrap(), vec![retired.to_owned()]);
+        assert_eq!(
+            store.retire().unwrap(),
+            vec![retired, "manifests/dt=1970-01-01/v1.json"]
+        );
     }
 
     #[test]
@@ -1905,14 +2700,17 @@ mod tests {
 
         clock.advance(RETIREMENT_DELAY_MS);
         let mut store = open(dir.path(), &clock);
-        let retired = "live/g1.parquet";
+        let retired = "live/dt=1970-01-01/g1.parquet";
         assert!(store.retire().unwrap().is_empty());
         assert!(store.analytics_dir().join(retired).is_file());
         let manifest = read_manifest(dir.path()).unwrap().unwrap();
         assert_eq!(manifest.unpublished[retired], Some(RETIREMENT_DELAY_MS));
 
         clock.advance(RETIREMENT_DELAY_MS);
-        assert_eq!(store.retire().unwrap(), vec![retired.to_owned()]);
+        assert_eq!(
+            store.retire().unwrap(),
+            vec![retired, "manifests/dt=1970-01-01/v1.json"]
+        );
     }
 
     #[test]
@@ -1930,12 +2728,12 @@ mod tests {
                 .unwrap();
         assert_eq!(
             json["unpublished"],
-            serde_json::json!({"live/g1.parquet": 0, "live/g2.parquet": null})
+            serde_json::json!({"live/dt=1970-01-01/g1.parquet": 0, "live/dt=1970-01-01/g2.parquet": null, "manifests/dt=1970-01-01/v1.json": 0, "manifests/dt=1970-01-01/v2.json": null})
         );
         drop(store);
 
-        let due = "live/g1.parquet";
-        let pending = "live/g2.parquet";
+        let due = "live/dt=1970-01-01/g1.parquet";
+        let pending = "live/dt=1970-01-01/g2.parquet";
         let mut store = open(dir.path(), &clock);
         let before = store.manifest().clone();
         assert_eq!(before.unpublished[due], Some(0));
@@ -1948,13 +2746,51 @@ mod tests {
         assert!(store.analytics_dir().join(pending).is_file());
         assert_eq!(read_manifest(dir.path()).unwrap(), Some(before));
 
-        assert_eq!(store.retire().unwrap(), vec![due.to_owned()]);
+        assert_eq!(
+            store.retire().unwrap(),
+            vec![due, "manifests/dt=1970-01-01/v1.json"]
+        );
         let manifest = read_manifest(dir.path()).unwrap().unwrap();
         assert_eq!(
             manifest.unpublished,
-            BTreeMap::from([(pending.to_owned(), Some(RETIREMENT_DELAY_MS))])
+            BTreeMap::from([
+                (pending.to_owned(), Some(RETIREMENT_DELAY_MS)),
+                (
+                    "manifests/dt=1970-01-01/v2.json".to_owned(),
+                    Some(RETIREMENT_DELAY_MS)
+                )
+            ])
         );
         assert!(store.analytics_dir().join(pending).is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn retirement_refuses_symlinked_leaves_and_directories() {
+        use std::os::unix::fs::symlink;
+
+        for leaf in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let clock = TestClock::new(0);
+            let mut store = open(dir.path(), &clock);
+            store.publish(&update(&[(S1, 1)], "a", 0)).unwrap();
+            store.publish(&update(&[(S1, 1)], "b", 0)).unwrap();
+            clock.advance(RETIREMENT_DELAY_MS);
+            let due = store.analytics_dir().join("live/dt=1970-01-01/g1.parquet");
+            let at = if leaf {
+                due.as_path()
+            } else {
+                due.parent().unwrap()
+            };
+            let outside = dir.path().join("outside-analytics");
+            fs::rename(at, &outside).unwrap();
+            symlink(&outside, at).unwrap();
+
+            let before = fs::read(&due).unwrap();
+            assert!(matches!(store.retire(), Err(Error::Invalid(_))));
+            assert!(fs::symlink_metadata(at).unwrap().is_symlink());
+            assert_eq!(fs::read(&due).unwrap(), before);
+        }
     }
 
     #[test]
@@ -2154,7 +2990,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(rows.len(), 3);
-        let file = store.manifest().files_of("fact_step").next().unwrap();
+        let file = store.files_of("fact_step").next().unwrap();
         let read =
             crate::parquet_io::read_batches(&store.analytics_dir().join(&file.path), None).unwrap();
         let five = crate::parquet_io::int_column(&read[0], "cache_write_5m_tokens").unwrap();

@@ -39,6 +39,24 @@ fn validate_header(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Recover a migration's private copy before opening it read-only for backup.
+pub(crate) fn checkpoint_staged(path: &Path) -> Result<()> {
+    validate_header(path)?;
+    let conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .map_err(sql)?;
+    conn.busy_timeout(std::time::Duration::ZERO).map_err(sql)?;
+    let busy: i64 = conn
+        .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))
+        .map_err(sql)?;
+    if busy != 0 {
+        return Err(Error::invalid("staged durable SQLite checkpoint is busy"));
+    }
+    conn.close().map_err(|(_, error)| sql(error))
+}
+
 fn identifier(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 128

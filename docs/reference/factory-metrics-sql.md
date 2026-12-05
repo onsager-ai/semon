@@ -1,6 +1,6 @@
 # Factory digest SQL
 
-Run these queries against the ASI v9 store on each T3 origin after
+Run these queries against the ASI v10 store on each T3 origin after
 `semon analytics materialize --t3-db PATH`. Pass a SQL block to
 `semon query sql --query '…'` or save it as a file and run
 `semon query sql --query "$(cat query.sql)"`. Check `truncated` in the
