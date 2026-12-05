@@ -40,6 +40,16 @@ pub struct RollupDay {
     pub latest_turn_ms: Option<i64>,
 }
 
+impl RollupDay {
+    pub(crate) fn covers_prompt_thresholds(&self, current: &[i64]) -> bool {
+        current.iter().all(|threshold| {
+            self.rollup_prompt_thresholds
+                .binary_search(threshold)
+                .is_ok()
+        })
+    }
+}
+
 fn source_generation(path: &str) -> u64 {
     path.rsplit('/')
         .next()
@@ -339,7 +349,11 @@ fn read_session_rows(
                 reference,
             )?)
         };
-        for file in partition.files_of(DIM_SESSION.name) {
+        for file in partition
+            .files
+            .iter()
+            .filter(|file| file.table == DIM_SESSION.name)
+        {
             let path = checked_path(analytics, &file.path)?;
             visit_batches(
                 &path,
@@ -627,7 +641,7 @@ impl Daily {
                 activity.last_ingest = activity.last_ingest.max(Some(ts));
                 activity.turns += 1;
             }
-            if providers.value(row) != "google" {
+            if !providers.is_valid(row) || providers.value(row) != "google" {
                 continue;
             }
             let model = if executed.is_valid(row) {
@@ -661,7 +675,8 @@ impl Daily {
             let eligible = matches!(
                 google_id,
                 "gemini-4-neon" | "gemini-4-hydrogen" | "gemini-4-argon"
-            ) && status.value(row) == "complete"
+            ) && status.is_valid(row)
+                && status.value(row) == "complete"
                 && made == 0
                 && input.is_valid(row)
                 && cached.is_valid(row)
@@ -742,11 +757,11 @@ pub(crate) fn refresh(
     index: &LiveIndex,
     pending: &[(String, Option<String>)],
     session_days: BTreeSet<String>,
-    override_days: BTreeSet<String>,
+    usage_days: BTreeSet<String>,
 ) -> Result<()> {
     let mut stale = stale_days(manifest);
     stale.extend(session_days);
-    let dates: BTreeSet<_> = stale.union(&override_days).cloned().collect();
+    let dates: BTreeSet<_> = stale.union(&usage_days).cloned().collect();
     if dates.is_empty() {
         return Ok(());
     }

@@ -503,9 +503,10 @@ fn report_request(
     let mut sql = if spend { SPEND_SQL } else { COMPLETENESS_SQL }.to_owned();
     if !manifest.rollup_days.is_empty() && manifest.rollups_current() {
         let activity_start = semon_asi::schema::dt_from_ms(Some(now_ms - 7 * DAY_MS));
+        let to = dt(now_ms);
         sql = sql.replace(
             "/* activity_floor */ true",
-            &format!("dt >= '{activity_start}'"),
+            &format!("dt BETWEEN '{activity_start}' AND '{to}'"),
         );
         sql = sql.replace(
             "/* historical_activity */",
@@ -542,7 +543,6 @@ fn report_request(
                 exact.extend([dt(last_turn - 5 * 3_600_000), dt(last_turn - 7 * DAY_MS)]);
             }
             let from = dt(window_start);
-            let to = dt(today);
             let mut raw_days = Vec::new();
             let mut daily_days = Vec::new();
             for (date, day) in manifest.rollup_days.range(from.clone()..=to.clone()) {
@@ -570,7 +570,10 @@ fn report_request(
                     )
                 } else {
                     (
-                        constant_days(&daily_days, true),
+                        format!(
+                            "dt BETWEEN '{from}' AND '{to}' AND {}",
+                            constant_days(&daily_days, true)
+                        ),
                         constant_days(&daily_days, false),
                     )
                 };

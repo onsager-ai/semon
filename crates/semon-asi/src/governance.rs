@@ -446,9 +446,12 @@ fn project_row(
     if table.name == "fact_antigravity_transcript_step" {
         return Err(GovernanceError::Denied);
     }
-    // Label assertions require taxonomy admission (#592). Price overrides
-    // contain valuations from local custody and never cross an export boundary.
-    if matches!(table.name, "fact_label" | "dim_price_override") {
+    // Label assertions require taxonomy admission (#592). Custody valuations
+    // and the local report rollups stay within the origin.
+    if matches!(
+        table.name,
+        "fact_label" | "dim_price_override" | "agg_usage_daily" | "agg_activity_daily"
+    ) {
         return Err(GovernanceError::Denied);
     }
 
@@ -631,10 +634,12 @@ fn valid_source(source: &Source, scope: &Scope) -> bool {
 fn known_export_field(name: &str) -> bool {
     !origin_local_identifier(name)
         && schema::TABLES.iter().any(|table| {
-            !matches!(table.name, "fact_label" | "dim_price_override")
-                && table
-                    .column(name)
-                    .is_some_and(|column| column.class != Class::Body)
+            !matches!(
+                table.name,
+                "fact_label" | "dim_price_override" | "agg_usage_daily" | "agg_activity_daily"
+            ) && table
+                .column(name)
+                .is_some_and(|column| column.class != Class::Body)
         })
 }
 
@@ -1213,6 +1218,23 @@ mod tests {
 
     fn object(value: Value) -> Map<String, Value> {
         value.as_object().cloned().unwrap()
+    }
+
+    #[test]
+    fn daily_rollups_are_denied_at_export_boundaries() {
+        for destination in [Destination::Receiver, Destination::Hub] {
+            let grant = authority(destination, &["machine_key"]);
+            let row = object(serde_json::json!({"machine_key": "box"}));
+            for table in ["agg_usage_daily", "agg_activity_daily"] {
+                assert!(matches!(
+                    project_row(&grant, table, &row),
+                    Err(GovernanceError::Denied)
+                ));
+            }
+        }
+        for field in ["override_usd", "has_override", "last_ingest"] {
+            assert!(!known_export_field(field), "{field}");
+        }
     }
 
     #[test]

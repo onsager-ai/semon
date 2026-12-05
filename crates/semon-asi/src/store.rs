@@ -17,6 +17,7 @@
 //! follows: the writer adopts it in memory before the directory fsync, so a failure
 //! there is reported but never lets the next publish reuse a visible generation.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{ErrorKind, Read, Write};
@@ -381,14 +382,8 @@ impl Manifest {
             .is_err()
             && self
                 .price_prompt_thresholds
-                .as_ref()
-                .is_some_and(|current| {
-                    current.iter().all(|threshold| {
-                        day.rollup_prompt_thresholds
-                            .binary_search(threshold)
-                            .is_ok()
-                    })
-                })
+                .as_deref()
+                .is_some_and(|current| day.covers_prompt_thresholds(current))
     }
 
     pub(crate) fn stamp_unpublished_at(&mut self, now: i64) {
@@ -1034,13 +1029,33 @@ impl<C: Clock> Store<C> {
         Ok(())
     }
 
-    /// Backfill missing or stale report rollups from the published v10 Parquet.
+    /// Rebuild missing or stale rollups, including usage buckets missing active price thresholds.
     pub fn sync_rollups(&mut self) -> Result<u64> {
-        if self.manifest.rollups_current() {
+        let hydrate_metadata = self.manifest.price_prompt_thresholds.is_none()
+            && self
+                .manifest
+                .files_of(crate::schema::DIM_PRICE.name)
+                .next()
+                .is_some();
+        let mut manifest = Cow::Borrowed(&self.manifest);
+        if hydrate_metadata {
+            crate::rollups::ensure_price_metadata(&self.analytics, manifest.to_mut())?;
+        }
+        let thresholds = manifest
+            .price_prompt_thresholds
+            .as_deref()
+            .unwrap_or_default();
+        let usage_days: BTreeSet<_> = manifest
+            .rollup_days
+            .iter()
+            .filter(|(_, day)| !day.covers_prompt_thresholds(thresholds))
+            .map(|(dt, _)| dt.clone())
+            .collect();
+        if !hydrate_metadata && usage_days.is_empty() && manifest.rollups_current() {
             return Ok(self.manifest.generation);
         }
         self.prepare_files()?;
-        let mut manifest = self.manifest.clone();
+        let mut manifest = manifest.into_owned();
         manifest.generation += 1;
         crate::rollups::refresh(
             &self.analytics,
@@ -1048,7 +1063,7 @@ impl<C: Clock> Store<C> {
             &self.index,
             &[],
             BTreeSet::new(),
-            BTreeSet::new(),
+            usage_days,
         )?;
         self.publish_manifest(manifest, None)?;
         self.recovery_needed.set(false);
@@ -2335,6 +2350,10 @@ mod tests {
         assert_eq!(generation, before.generation + 1);
         assert_eq!(reopened.manifest.partitions, before.partitions);
         assert_eq!(reopened.manifest.rollup_days, original.rollup_days);
+        assert_eq!(
+            reopened.manifest.price_prompt_thresholds.as_deref(),
+            Some(&[][..])
+        );
         assert!(reopened.manifest.rollups_current());
         assert_eq!(reopened.sync_rollups().unwrap(), generation);
     }
