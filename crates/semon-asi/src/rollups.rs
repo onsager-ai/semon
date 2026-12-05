@@ -36,8 +36,7 @@ const STEP_QUANTITIES: [&str; 6] = [
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct RollupDay {
-    /// Fact visibility changes when the partition's live map changes. Compaction
-    /// changes the partition manifest but preserves the live map and report rows.
+    /// Generation of the live map that last changed this day's rollup inputs.
     pub source_generation: u64,
     pub rollup_prompt_thresholds: Vec<i64>,
     #[serde(default)]
@@ -55,7 +54,7 @@ impl RollupDay {
     }
 }
 
-fn source_generation(path: &str) -> u64 {
+pub(crate) fn live_generation(path: &str) -> u64 {
     path.rsplit('/')
         .next()
         .and_then(|name| {
@@ -65,6 +64,14 @@ fn source_generation(path: &str) -> u64 {
                 .ok()
         })
         .expect("validated partition live map")
+}
+
+pub(crate) fn source_generation(manifest: &Manifest, dt: &str, live_map: &str) -> u64 {
+    manifest
+        .rollup_input_generations
+        .get(dt)
+        .copied()
+        .unwrap_or_else(|| live_generation(live_map))
 }
 
 pub(crate) fn stale_days(manifest: &Manifest) -> BTreeSet<String> {
@@ -78,7 +85,8 @@ pub(crate) fn stale_days(manifest: &Manifest) -> BTreeSet<String> {
             dt.as_str() != UNKNOWN_DT
                 && (!files_exist
                     || manifest.rollup_days.get(*dt).is_none_or(|day| {
-                        day.source_generation != source_generation(&reference.live_map)
+                        day.source_generation
+                            != source_generation(manifest, dt, &reference.live_map)
                     }))
         })
         .map(|(dt, _)| dt.clone())
@@ -101,7 +109,7 @@ pub(crate) fn stale_task_usage_days(manifest: &Manifest) -> BTreeSet<String> {
             dt.as_str() != UNKNOWN_DT
                 && (old_projection
                     || written.get(dt.as_str()).is_none_or(|&generation| {
-                        generation < source_generation(&reference.live_map)
+                        generation < source_generation(manifest, dt, &reference.live_map)
                     }))
         })
         .map(|(dt, _)| dt.clone())
@@ -308,7 +316,7 @@ fn read_sessions(
             needed.entry(dt).or_default().insert(uid);
         }
     }
-    read_session_rows(analytics, manifest, index, dirty, needed)
+    read_session_rows(analytics, manifest, index, dirty, needed, pending)
 }
 
 /// Session labels can change independently of the session's stable event
@@ -319,26 +327,36 @@ pub(crate) fn changed_session_days(
     index: &LiveIndex,
     sessions: &[(String, Option<String>)],
     tables: &[TableBatch],
-    changed_live_days: impl Fn(&str) -> bool,
+    changed_event_days: &BTreeSet<String>,
 ) -> Result<BTreeSet<String>> {
     let mut needed: BTreeMap<&str, HashSet<&str>> = BTreeMap::new();
+    let mut candidates = HashSet::new();
     for (uid, next_dt) in sessions {
-        if next_dt.is_some()
-            && let Some(dt) = index.session_dt.get(uid)
+        let old_dt = index.session_dt.get(uid);
+        if (next_dt.is_some() || old_dt.is_some())
             && index.event_dts.get(uid).is_some_and(|dates| {
                 dates
                     .iter()
-                    .any(|dt| dt != UNKNOWN_DT && !changed_live_days(dt))
+                    .any(|dt| dt != UNKNOWN_DT && !changed_event_days.contains(dt))
             })
         {
-            needed.entry(dt).or_default().insert(uid);
+            candidates.insert(uid.as_str());
+            if let Some(dt) = old_dt {
+                needed.entry(dt).or_default().insert(uid);
+            }
         }
     }
-    if needed.is_empty() {
+    if candidates.is_empty() {
         return Ok(BTreeSet::new());
     }
-    let candidates: HashSet<_> = needed.values().flatten().copied().collect();
-    let mut previous = read_session_rows(analytics, manifest, index, &BTreeMap::new(), needed)?;
+    let mut previous = read_session_rows(
+        analytics,
+        manifest,
+        index,
+        &BTreeMap::new(),
+        needed,
+        &HashMap::new(),
+    )?;
     let mut changed = BTreeSet::new();
     if let Some(item) = tables
         .iter()
@@ -368,7 +386,7 @@ pub(crate) fn changed_session_days(
     Ok(changed
         .iter()
         .flat_map(|uid| &index.event_dts[uid])
-        .filter(|dt| dt.as_str() != UNKNOWN_DT && !changed_live_days(dt))
+        .filter(|dt| dt.as_str() != UNKNOWN_DT && !changed_event_days.contains(*dt))
         .cloned()
         .collect())
 }
@@ -379,6 +397,7 @@ fn read_session_rows(
     index: &LiveIndex,
     dirty: &BTreeMap<String, LivePartition>,
     needed: BTreeMap<&str, HashSet<&str>>,
+    pending: &HashMap<&str, Option<&str>>,
 ) -> Result<HashMap<String, Session>> {
     let mut sessions = HashMap::new();
     for (dt, needed) in needed {
@@ -423,10 +442,17 @@ fn read_session_rows(
                     let repos = string_column(&batch, "repo_key")?;
                     for row in 0..batch.num_rows() {
                         let uid = ids.value(row);
-                        if needed.contains(uid)
-                            && live.get(uid).and_then(|entry| entry.session_gen)
-                                == Some(generations.value(row))
-                        {
+                        if !needed.contains(uid) {
+                            continue;
+                        }
+                        // The session row can be staged on a day whose rollups
+                        // are current, so its in-memory live entry can be older.
+                        let generation = if pending.contains_key(uid) {
+                            Some(manifest.generation as i64)
+                        } else {
+                            live.get(uid).and_then(|entry| entry.session_gen)
+                        };
+                        if generation == Some(generations.value(row)) {
                             sessions.insert(
                                 uid.to_owned(),
                                 Session {
@@ -1193,7 +1219,7 @@ pub(crate) fn refresh(
         manifest.rollup_days.insert(
             dt.clone(),
             RollupDay {
-                source_generation: source_generation(&reference.live_map),
+                source_generation: source_generation(manifest, dt, &reference.live_map),
                 rollup_prompt_thresholds: thresholds.to_vec(),
                 price_boundaries: boundaries.to_vec(),
                 latest_turn_ms,
