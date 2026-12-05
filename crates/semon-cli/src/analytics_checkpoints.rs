@@ -178,7 +178,7 @@ fn read_remotes(
     };
     let mut ids: BTreeMap<_, _> = registered
         .into_iter()
-        .map(|entry| (entry.id, (true, entry.owner_name)))
+        .map(|entry| (entry.id, (entry.active, entry.owner_name)))
         .collect();
     for id in manifest
         .origin_identities
@@ -493,6 +493,41 @@ mod tests {
         assert_eq!(missing(), BTreeSet::from(["alpha/unknown".into()]));
         write(T3_TELEMETRY_FILE, b"{}", now);
         assert!(missing().is_empty());
+    }
+
+    #[test]
+    fn unpaired_machines_are_not_monitored_but_active_pairings_are() {
+        const ACTIVE: &str = "machine-123456789abcdeff";
+        const UNPAIRED: &str = "machine-223456789abcdeff";
+        const REPAIRED: &str = "machine-323456789abcdeff";
+        let receiver = tempfile::tempdir().unwrap();
+        fs::create_dir(receiver.path().join("enrollment")).unwrap();
+        fs::write(
+            receiver.path().join("enrollment/registry.json"),
+            json!({
+                "format": received_registry::RECEIVER_FORMAT,
+                "machines": [
+                    {"id": ACTIVE, "directory": ACTIVE, "owner_name": "active"},
+                    {"id": UNPAIRED, "directory": UNPAIRED, "owner_name": "unpaired"},
+                    {"id": REPAIRED, "directory": REPAIRED, "owner_name": "repaired"}
+                ],
+                "simple_pair": {"tokens": [
+                    {"enrollment_id": ACTIVE, "revoked_at": null},
+                    {"enrollment_id": UNPAIRED, "revoked_at": 1},
+                    {"enrollment_id": REPAIRED, "revoked_at": 1},
+                    {"enrollment_id": REPAIRED, "revoked_at": null}
+                ]}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let remotes =
+            read_remotes(&Manifest::empty(), receiver.path(), Some(receiver.path())).unwrap();
+        let missing = missing_heartbeats(remotes.into_values(), 1_000_000_000);
+        assert_eq!(
+            missing,
+            BTreeSet::from(["active/unknown".into(), "repaired/unknown".into(),])
+        );
     }
 
     #[test]

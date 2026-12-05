@@ -6486,6 +6486,7 @@ mod tests {
                 id: id.clone(),
                 directory: id.clone(),
                 owner_name: None,
+                active: true,
             });
         }
         assert!(crate::received_registry::validate_machines(&machines));
