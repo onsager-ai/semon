@@ -76,7 +76,8 @@ const FIXTURE: &str = "
         FROM (VALUES ('custody', 'digest', 0.125::DOUBLE), ('start', 'different-evidence', 9.0),
                      ('cache', 'digest', 8.0)) o(step_uid, evidence_sha256, usd_est);
     CREATE TABLE dim_price AS
-        SELECT provider, model, model_alias, is_proxy, service_tier, rate_kind, tier, threshold_tokens,
+        SELECT provider, model, model_alias, is_proxy, service_tier::VARCHAR AS service_tier,
+               rate_kind, tier, threshold_tokens,
                usd_per_unit::DOUBLE AS usd_per_unit, epoch_ms(start_ms) AS valid_from,
                epoch_ms(end_ms) AS valid_to, NULL::VARCHAR AS speed, 'standard' AS fast_mode,
                NULL::DOUBLE AS fast_multiplier, 'available' AS rate_status, 'fixture' AS price_version
