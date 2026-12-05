@@ -2,7 +2,8 @@
 -- host-scoped; sessions reach them through native run links or T3 turn IDs.
 WITH args AS (
     SELECT CAST($1 AS STRUCT(task_index BIGINT, host VARCHAR, family VARCHAR,
-                            opened BIGINT, ended BIGINT)[]) AS windows, $2 AS hosts
+                            opened BIGINT, ended BIGINT)[]) AS windows,
+           CAST($2 AS STRUCT(machine_key VARCHAR, host VARCHAR)[]) AS hosts
 ), windows AS (
     SELECT w.task_index, w.host, w.family, w.opened, w.ended
     FROM (SELECT unnest(windows) AS w FROM args) AS expanded
@@ -16,12 +17,6 @@ WITH args AS (
     QUALIFY row_number() OVER (
         PARTITION BY lower(ltrim(rtrim(th.machine_key))), th.thread_id ORDER BY th.updated_at DESC, th.machine_key
     ) = 1
-), sessions AS (
-    SELECT s.session_uid, s.native_session_id, s.harness_key, lower(ltrim(rtrim(coalesce(
-        json_extract_string(CAST(hosts AS VARCHAR), concat('/', s.machine_key)),
-        m.display_name, s.machine_key
-    )))) AS host
-    FROM dim_session s LEFT JOIN dim_machine m ON m.machine_key = s.machine_key CROSS JOIN args
 ), native_links AS (
     SELECT lower(ltrim(rtrim(r.machine_key))) AS host, r.provider, r.native_session_id, r.thread_id
     FROM fact_t3_run r
@@ -32,29 +27,43 @@ WITH args AS (
         PARTITION BY lower(ltrim(rtrim(r.machine_key))), r.provider, r.native_session_id
         ORDER BY r.requested_at DESC, r.machine_key, r.run_id
     ) = 1
-), raw_usage AS (
-    SELECT f.step_uid AS id, epoch_ms(f.ts) AS ts, th.host, th.family,
-           f.exact_usd AS exact, coalesce(f.exact_usd, f.proxy_usd) AS usd,
-           f.input_tokens + f.output_tokens + f.cache_read_tokens + f.cache_write_5m_tokens
-               + f.cache_write_1h_tokens AS tokens
-    FROM v_step_cost f JOIN sessions s ON s.session_uid = f.session_uid
-    JOIN native_links r ON r.host = s.host AND r.native_session_id = s.native_session_id
-                      AND r.provider = s.harness_key
-    JOIN families th ON th.host = r.host AND th.thread_id = r.thread_id
-    WHERE f.usage_owner = 'exclusive' AND s.harness_key <> 'antigravity'
-      AND f.dt BETWEEN CAST($3 AS VARCHAR) AND CAST($4 AS VARCHAR)
+), task_links AS (
+    SELECT r.host, r.provider, r.native_session_id AS link_id, th.family, false AS is_turn
+    FROM native_links r JOIN families th ON th.host = r.host AND th.thread_id = r.thread_id
     UNION ALL
-    SELECT t.turn_uid, epoch_ms(t.started_at), th.host, th.family, NULL, t.usd_est,
-           greatest(0, t.input_tokens - coalesce(t.cached_input_tokens, 0) - coalesce(t.cache_creation_tokens, 0))
-               + coalesce(t.output_tokens, 0) + coalesce(t.cached_input_tokens, 0) + coalesce(t.cache_creation_tokens, 0)
-    FROM v_turn_cost t JOIN sessions s ON s.session_uid = t.session_uid
-    JOIN families th ON th.host = s.host AND th.thread_id = t.thread_id
-    WHERE t.dt BETWEEN CAST($3 AS VARCHAR) AND CAST($4 AS VARCHAR)
+    SELECT th.host, NULL, th.thread_id, th.family, true FROM families th
+), explicit_hosts AS (
+    SELECT h.machine_key, h.host FROM (SELECT unnest(hosts) AS h FROM args)
+), known_hosts AS (
+    -- Resolve hostnames at machine grain before visiting the usage rows.
+    SELECT coalesce(h.machine_key, m.machine_key) AS machine_key,
+           lower(ltrim(rtrim(coalesce(h.host, m.display_name, m.machine_key)))) AS host
+    FROM dim_machine m FULL JOIN explicit_hosts h ON h.machine_key = m.machine_key
+), usage_hosts AS (
+    SELECT u.*, epoch_ms(u.attributed_at) AS attributed_ms,
+           coalesce(m.host, lower(ltrim(rtrim(u.machine_key)))) AS host
+    FROM agg_task_usage u LEFT JOIN known_hosts m ON m.machine_key = u.machine_key
+    WHERE u.dt BETWEEN CAST($3 AS VARCHAR) AND CAST($4 AS VARCHAR)
+), matched_usage AS MATERIALIZED (
+    -- The semijoin keeps each attributed fact once for pricing even when
+    -- several task windows share it. The final join counts it in each window.
+    SELECT u.attributed_ms, u.as_of, u.host, l.family, u.is_turn, u.eligible_google_id,
+           u.model_key, u.model_alias, u.provider, u.speed, u.service_tier, u.split_unknown,
+           u.cache_unknown, u.prompt_size_tokens, u.input_tokens, u.output_tokens,
+           u.cache_read_tokens, u.cache_write_5m_tokens, u.cache_write_1h_tokens,
+           u.web_search_requests, u.tokens, u.override_usd,
+           row_number() OVER () AS usage_id
+    FROM usage_hosts u JOIN task_links l ON l.host = u.host AND l.is_turn = u.is_turn
+         AND l.link_id = CASE WHEN u.is_turn THEN u.thread_id ELSE u.native_session_id END
+         AND l.provider IS NOT DISTINCT FROM CASE WHEN NOT u.is_turn THEN u.harness_key END
+    SEMI JOIN windows w ON w.host = u.host AND w.family = l.family
+                        AND u.attributed_ms BETWEEN w.opened AND w.ended
 )
+/* task pricing */
 SELECT w.task_index, coalesce(sum(p.tokens), 0) AS tokens,
        coalesce(sum(p.exact), 0.0) AS exact_usd, coalesce(sum(p.usd), 0.0) AS exact_plus_proxy_usd,
        coalesce(sum(p.tokens) FILTER (WHERE p.usd IS NOT NULL), 0) AS priced_tokens,
-       count(p.id) AS attributed_usage_rows
-FROM windows w LEFT JOIN raw_usage p ON p.host = w.host AND p.family = w.family
-                                 AND p.ts BETWEEN w.opened AND w.ended
+       count(p.attributed_ms) AS attributed_usage_rows
+FROM windows w LEFT JOIN priced_usage p ON p.host = w.host AND p.family = w.family
+                                       AND p.attributed_ms BETWEEN w.opened AND w.ended
 GROUP BY w.task_index ORDER BY w.task_index

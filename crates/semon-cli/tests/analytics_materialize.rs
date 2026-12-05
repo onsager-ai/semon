@@ -1848,7 +1848,8 @@ fn live_rows(root: &Path) -> BTreeMap<String, Vec<Vec<String>>> {
                         let name = match table.partition {
                             semon_asi::schema::PartitionKind::EventTime(_) => "_gen",
                             semon_asi::schema::PartitionKind::SessionGrain(_) => "session_gen",
-                            semon_asi::schema::PartitionKind::None => unreachable!(),
+                            semon_asi::schema::PartitionKind::None
+                            | semon_asi::schema::PartitionKind::DerivedDt => unreachable!(),
                         };
                         if live[dt.unwrap()][name].get(uids.value(row))
                             != Some(&generations.value(row))

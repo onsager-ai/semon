@@ -84,7 +84,9 @@ fn live_fact_rows(root: &std::path::Path, manifest: &semon_asi::Manifest) -> Vec
         let live_column = match table(&file.table).unwrap().partition {
             PartitionKind::EventTime(_) => GEN_COLUMN,
             PartitionKind::SessionGrain(_) => SESSION_GEN_COLUMN,
-            PartitionKind::None => unreachable!("partition file without a date grain"),
+            PartitionKind::None | PartitionKind::DerivedDt => {
+                unreachable!("partition file without a date grain")
+            }
         };
         let generations_by_session = &live[dt.as_str()][live_column];
         let path = analytics.join(&file.path);

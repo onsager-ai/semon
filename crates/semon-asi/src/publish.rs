@@ -876,8 +876,8 @@ mod tests {
         SourceWitness, Status, Step, ToolCall, UNKNOWN_REPO_KEY, UsageOwner,
     };
     use crate::schema::{
-        AGG_ACTIVITY_DAILY, AGG_USAGE_DAILY, DIM_PRICE, DIM_REPO, DIM_TOOL, FACT_STEP,
-        FACT_TOOL_CALL, Kind,
+        AGG_ACTIVITY_DAILY, AGG_TASK_USAGE, AGG_USAGE_DAILY, DIM_PRICE, DIM_REPO, DIM_TOOL,
+        FACT_STEP, FACT_TOOL_CALL, Kind,
     };
     use crate::store::{Fault, Store, read_live_map, read_manifest};
     use crate::testutil::{FACT_TABLES, TestClock, all_rows, live_steps, update};
@@ -2121,6 +2121,7 @@ mod tests {
         let authored_dimension = |file: &&crate::store::FileEntry| {
             file.table != AGG_USAGE_DAILY.name
                 && file.table != AGG_ACTIVITY_DAILY.name
+                && file.table != AGG_TASK_USAGE.name
                 && crate::schema::table(&file.table)
                     .is_some_and(|table| table.kind == Kind::Dimension)
         };
@@ -2527,7 +2528,8 @@ mod tests {
                                     crate::schema::PartitionKind::SessionGrain(_) => {
                                         entry.session_gen
                                     }
-                                    crate::schema::PartitionKind::None => unreachable!(),
+                                    crate::schema::PartitionKind::None
+                                    | crate::schema::PartitionKind::DerivedDt => unreachable!(),
                                 }
                             });
                             (generation == Some(generations.value(index))).then_some(row)

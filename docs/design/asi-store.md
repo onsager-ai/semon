@@ -410,6 +410,18 @@ tables.
     `semon analytics refresh-rollups [--cache PATH]` backfills a v10 store
     directly from its current Parquet facts. Materialization and v9 migration
     also populate the derived files.
+  - Task attribution reads `agg_task_usage`, with one live-resolved Parquet
+    file per UTC attribution date. The projection embeds native session
+    linkage and exact token quantities and timestamps. Tasks match host,
+    thread family and inclusive millisecond windows before resolving the
+    active catalog. Managed turns use start time for attribution and end
+    time for pricing when available. Ineligible managed turns still count
+    toward attribution coverage. Publish and refresh-rollups populate
+    changed or missing date files from Parquet, and v9 migration builds them
+    in the destination. A catalog-only publish leaves these files in place.
+    Custody replacement refreshes dates whose overrides change. The
+    projection contains conditional custody prices and cannot cross the
+    Receiver or Hub export boundary.
   - The active price catalog records sub-day interval dates and prompt
     thresholds in the manifest. Spend reads exact facts on those interval
     dates, on dates with buckets that lack a current threshold, and on dates

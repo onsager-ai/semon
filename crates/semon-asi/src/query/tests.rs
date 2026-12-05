@@ -212,6 +212,177 @@ fn step_pricing_hash_joins_resolved_rates_and_prunes_hive_scans() {
 }
 
 #[test]
+fn task_usage_prunes_hive_files_and_hash_joins_catalog_after_matching() {
+    use crate::input::{Price, PriceUnit, RateKind};
+    use crate::read_pricing::task_usage_query;
+    use crate::schema::{DIM_T3_THREAD, FACT_T3_RUN};
+    use crate::store::TableBatch;
+    use crate::testutil::{replace_column, sample};
+    use arrow::array::{BooleanArray, Int64Array, StringArray};
+    use std::sync::Arc;
+
+    const UID: &str = "m1/claude/a";
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open_with_clock(dir.path(), TestClock::new(0)).unwrap();
+    let mut data = dated_step_update(vec![Some(0), Some(86_400_000), Some(172_800_000)]);
+    for (column, value) in [
+        ("model_key", "example"),
+        ("model_alias", "example"),
+        ("provider", "openai"),
+    ] {
+        data.tables[0].batch = replace_column(
+            &data.tables[0].batch,
+            column,
+            Arc::new(StringArray::from(vec![value; 3])),
+        );
+    }
+    data.tables[0].batch = replace_column(
+        &data.tables[0].batch,
+        "input_tokens",
+        Arc::new(Int64Array::from(vec![10_i64; 3])),
+    );
+    data.tables[0].batch = replace_column(
+        &data.tables[0].batch,
+        "cache_unknown",
+        Arc::new(BooleanArray::from(vec![false; 3])),
+    );
+    for (column, value) in [
+        ("machine_key", "origin"),
+        ("native_session_id", "native"),
+        ("harness_key", "claude"),
+    ] {
+        data.tables[1].batch = replace_column(
+            &data.tables[1].batch,
+            column,
+            Arc::new(StringArray::from(vec![value])),
+        );
+    }
+    for (table, columns) in [
+        (
+            &DIM_T3_THREAD,
+            &[
+                ("machine_key", "host"),
+                ("thread_id", "worker"),
+                ("root_thread_id", "manager"),
+            ][..],
+        ),
+        (
+            &FACT_T3_RUN,
+            &[
+                ("machine_key", "host"),
+                ("thread_id", "worker"),
+                ("provider", "claude"),
+                ("native_session_id", "native"),
+            ][..],
+        ),
+    ] {
+        let mut batch = sample(table, &[(UID, 1)], "t3", 0);
+        for &(column, value) in columns {
+            batch = replace_column(&batch, column, Arc::new(StringArray::from(vec![value])));
+        }
+        data.tables.push(TableBatch { table, batch });
+    }
+    store.publish(&data).unwrap();
+    store
+        .publish_prices(
+            "fixture",
+            &[Price {
+                price_version: "fixture".into(),
+                provider: "openai".into(),
+                model: "example".into(),
+                model_alias: "example".into(),
+                is_proxy: false,
+                rate_status: "available",
+                fast_mode: "standard",
+                fast_multiplier: None,
+                source: "models_dev".into(),
+                rate_kind: RateKind::Input,
+                tier: None,
+                speed: None,
+                service_tier: None,
+                threshold_tokens: None,
+                unit: PriceUnit::Mtok,
+                usd_per_unit: 2.0,
+                valid_from: 0,
+                valid_to: None,
+                learned_at: 0,
+            }],
+        )
+        .unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let db = engine::setup(dir.path(), store.manifest(), scratch.path(), "1GiB").unwrap();
+    let sql = task_usage_query(include_str!("../../../semon-cli/src/analytics_tasks.sql"));
+    assert!(sql.len() <= MAX_SQL_BYTES);
+    let params = [
+        r#"[{"task_index":0,"host":"host","family":"manager","opened":0,"ended":0}]"#,
+        r#"[{"machine_key":"origin","host":" HOST "}]"#,
+        "1970-01-01",
+        "1970-01-01",
+    ];
+    let plan: String = db
+        .query_row(
+            &format!("EXPLAIN (FORMAT JSON) {sql}"),
+            duckdb::params_from_iter(params),
+            |row| row.get(1),
+        )
+        .unwrap();
+    let tree: Value = serde_json::from_str(&plan).unwrap();
+    let mut nodes: Vec<_> = tree.as_array().unwrap().iter().collect();
+    let mut usage_scans = 0;
+    let mut catalog_scans = 0;
+    let mut catalog_joins = 0;
+    while let Some(node) = nodes.pop() {
+        let info = &node["extra_info"];
+        if info["Function"] == "READ_PARQUET" {
+            let projections = info["Projections"].to_string();
+            if projections.contains("attributed_at") {
+                assert_eq!(info["Scanning Files"], "1/3", "{plan}");
+                usage_scans += 1;
+            } else if projections.contains("valid_from") {
+                catalog_scans += 1;
+            } else {
+                assert!(
+                    projections.contains("requested_at") || projections.contains("updated_at"),
+                    "unexpected Parquet scan: {info}"
+                );
+            }
+        }
+        if info["Conditions"].to_string().contains("lookup_key") {
+            assert_eq!(node["name"], "HASH_JOIN", "{plan}");
+            catalog_joins += 1;
+        }
+        nodes.extend(node["children"].as_array().unwrap());
+    }
+    assert_eq!(
+        (usage_scans, catalog_scans, catalog_joins),
+        (1, 1, 1),
+        "{plan}"
+    );
+
+    // The selective registration path must be able to answer from the root
+    // manifest alone, without opening the native file lists or live maps.
+    let analytics = dir.path().join("analytics");
+    std::fs::rename(
+        analytics.join("manifests"),
+        analytics.join("unopened-manifests"),
+    )
+    .unwrap();
+    std::fs::rename(analytics.join("live"), analytics.join("unopened-live")).unwrap();
+    let request = Request {
+        query: sql,
+        params: params.map(|p| json!(p)).into(),
+        limit: 10,
+        timeout_ms: 10_000,
+        max_bytes: 100_000,
+    };
+    let result = engine::execute(dir.path(), &request, std::time::Instant::now()).unwrap();
+    assert_eq!(result.rows.len(), 1);
+    assert_eq!(result.rows[0][1], 10);
+    assert_eq!(result.rows[0][5], 1);
+    assert!((result.rows[0][2].as_f64().unwrap() - 0.00002).abs() < 1e-9);
+}
+
+#[test]
 fn managed_daily_usage_prices_cross_midnight_turns_at_their_end_time() {
     use std::sync::Arc;
 
@@ -295,6 +466,27 @@ fn managed_daily_usage_prices_cross_midnight_turns_at_their_end_time() {
     assert!((raw - 0.00002).abs() < 1e-9);
     assert!((raw - daily).abs() < 1e-9);
     assert_eq!(tokens, 10);
+
+    let projected: (String, i64, i64, String, i64) = db
+        .query_row(
+            "SELECT dt, epoch_ms(attributed_at), epoch_ms(as_of), eligible_google_id, tokens
+         FROM agg_task_usage WHERE is_turn",
+            [],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        projected,
+        ("1970-01-01".into(), 0, cutover, "gemini-4-neon".into(), 10)
+    );
 }
 
 #[test]
@@ -1097,13 +1289,16 @@ fn v9_migration_preserves_curated_values_and_session_shape() {
     assert_eq!(claude.1["semon_steps_24h"], 1);
     assert_eq!(claude.1["semon_steps_7d"], 2);
 
+    let tasks_sql = crate::read_pricing::task_usage_query(include_str!(
+        "../../../semon-cli/src/analytics_tasks.sql"
+    ));
     let tasks = run(
-        include_str!("../../../semon-cli/src/analytics_tasks.sql"),
+        &tasks_sql,
         vec![
             json!(
                 "[{\"task_index\":0,\"host\":\"m\",\"family\":\"task-thread\",\"opened\":0,\"ended\":86400001}]"
             ),
-            json!("{}"),
+            json!("[]"),
             json!("1970-01-01"),
             json!("1970-01-02"),
         ],

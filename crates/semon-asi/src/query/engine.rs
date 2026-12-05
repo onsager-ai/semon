@@ -63,7 +63,7 @@ fn dependencies(name: &str) -> &'static [&'static str] {
 fn required_views(mut views: BTreeSet<String>) -> BTreeSet<String> {
     let mut pending: Vec<_> = views.iter().cloned().collect();
     while let Some(name) = pending.pop() {
-        if crate::schema::table(&name).is_some_and(|table| table.is_partitioned()) {
+        if crate::schema::table(&name).is_some_and(|table| table.uses_live_map()) {
             views.insert("_asi_live".to_owned());
         }
         for &dependency in dependencies(&name) {
@@ -189,12 +189,12 @@ fn register(
             format!("SELECT * FROM read_parquet([{}]{hive})", list.join(","))
         };
         let query = match table.partition {
-            PartitionKind::None => source,
+            PartitionKind::None | PartitionKind::DerivedDt => source,
             partition => {
                 let generation = match partition {
                     PartitionKind::EventTime(_) => "_gen",
                     PartitionKind::SessionGrain(_) => "session_gen",
-                    PartitionKind::None => unreachable!(),
+                    PartitionKind::None | PartitionKind::DerivedDt => unreachable!(),
                 };
                 // The live map is unique by (dt, session_uid). An inner join
                 // preserves fact cardinality and lets DuckDB infer file filters

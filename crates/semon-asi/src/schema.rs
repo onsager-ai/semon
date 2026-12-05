@@ -135,6 +135,8 @@ pub enum PartitionKind {
     None,
     EventTime(&'static str),
     SessionGrain(&'static str),
+    /// Live-resolved, date-partitioned output referenced by the root manifest.
+    DerivedDt,
 }
 
 #[derive(Debug)]
@@ -151,6 +153,13 @@ pub struct Table {
 impl Table {
     pub fn is_partitioned(&self) -> bool {
         self.partition != PartitionKind::None
+    }
+
+    pub fn uses_live_map(&self) -> bool {
+        matches!(
+            self.partition,
+            PartitionKind::EventTime(_) | PartitionKind::SessionGrain(_)
+        )
     }
 
     pub fn column(&self, name: &str) -> Option<&Column> {
@@ -1382,7 +1391,85 @@ pub static AGG_ACTIVITY_DAILY: Table = Table {
     ],
 };
 
-pub static TABLES: [&Table; 23] = [
+pub static AGG_TASK_USAGE: Table = Table {
+    name: "agg_task_usage",
+    grain: "One live exclusive step or managed Google turn for task attribution.",
+    kind: Kind::Dimension,
+    sort_time: None,
+    partition: PartitionKind::DerivedDt,
+    columns: &[
+        key("session_uid", "Qualified native session UID."),
+        key("machine_key", "Machine owning the native session."),
+        key("harness_key", "Native harness."),
+        key(
+            "native_session_id",
+            "Origin-local native session identifier.",
+        ),
+        key_opt("thread_id", "T3 thread bound to the managed turn."),
+        ts(
+            "attributed_at",
+            "Exact attribution time, from the step or turn start.",
+        ),
+        ts(
+            "as_of",
+            "Exact catalog lookup time, from the step start or turn end when available.",
+        ),
+        flag("is_turn", "True for managed Google turns."),
+        key_opt(
+            "eligible_google_id",
+            "Google model ID for a turn eligible for catalog pricing.",
+        ),
+        key_opt("model_key", "Execution model used for step pricing."),
+        label_opt(
+            "model_alias",
+            "Execution model alias used for step pricing.",
+        ),
+        label("provider", "Native billing provider."),
+        label_opt("speed", "Reported pricing speed."),
+        label_opt("service_tier", "Reported service tier."),
+        flag("split_unknown", "Cache write TTL split is unknown."),
+        flag("cache_unknown", "Cached input split is unknown."),
+        num_opt(
+            "prompt_size_tokens",
+            "tokens",
+            "Exact prompt size used to select a context tier.",
+        ),
+        num(
+            "input_tokens",
+            "tokens",
+            "Uncached input before the cache proxy split.",
+        ),
+        num("output_tokens", "tokens", "Output quantity for pricing."),
+        num(
+            "cache_read_tokens",
+            "tokens",
+            "Cache read quantity for pricing.",
+        ),
+        num(
+            "cache_write_5m_tokens",
+            "tokens",
+            "Five-minute cache write quantity.",
+        ),
+        num(
+            "cache_write_1h_tokens",
+            "tokens",
+            "One-hour cache write quantity.",
+        ),
+        num("web_search_requests", "requests", "Billed web searches."),
+        num(
+            "tokens",
+            "tokens",
+            "Total tokens for task attribution, including unpriced usage.",
+        ),
+        real_opt(
+            "override_usd",
+            "usd",
+            "Verified custody cost, used only if catalog pricing is unavailable.",
+        ),
+    ],
+};
+
+pub static TABLES: [&Table; 24] = [
     &FACT_STEP,
     &FACT_TOOL_CALL,
     &FACT_TURN,
@@ -1406,6 +1493,7 @@ pub static TABLES: [&Table; 23] = [
     &FACT_T3_RUN,
     &AGG_USAGE_DAILY,
     &AGG_ACTIVITY_DAILY,
+    &AGG_TASK_USAGE,
 ];
 
 pub fn table(name: &str) -> Option<&'static Table> {
@@ -1445,6 +1533,7 @@ mod tests {
             "fact_t3_run",
             "agg_usage_daily",
             "agg_activity_daily",
+            "agg_task_usage",
         ] {
             assert!(names.contains(expected), "missing {expected}");
         }

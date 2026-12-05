@@ -1,8 +1,10 @@
 //! Fold AWB pilot events and enrich them with body-free T3 run metadata.
 use std::{
     collections::{BTreeMap, HashMap, hash_map::Entry},
-    io,
-    path::{Path, PathBuf},
+    fs,
+    io::{self, Read},
+    path::PathBuf,
+    sync::{Arc, Mutex},
     time::SystemTime,
 };
 
@@ -11,7 +13,7 @@ use semon_asi::query::{self, QueryResult, Request};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::analytics_api::{env_path, read_regular_file};
+use crate::analytics_api::{FileStamp, env_path};
 
 const PILOT_EVENTS_MAX_BYTES: u64 = 32 * 1024 * 1024;
 
@@ -99,7 +101,7 @@ impl<'a> Filters<'a> {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 struct Dispatch {
     lane: String,
     job_kind: String,
@@ -138,7 +140,7 @@ enum Verdict {
     Blocked,
 }
 
-#[derive(Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 struct Handback {
     attempt_outcome: Outcome,
     failure_reason: Option<FailureReason>,
@@ -154,6 +156,7 @@ enum Event {
     Handback(Handback),
 }
 
+#[derive(Clone)]
 struct Attempt {
     host: String,
     attempt_id: String,
@@ -196,11 +199,12 @@ struct Unjoined {
     attempt_n: Option<u64>,
 }
 
-fn fold(
-    input: &[u8],
-    filters: &Filters<'_>,
-    start: DateTime<Utc>,
-) -> (Vec<Attempt>, Vec<Unjoined>) {
+struct Events {
+    attempts: Vec<Attempt>,
+    unjoined: Vec<(Option<DateTime<Utc>>, Unjoined)>,
+}
+
+fn fold(input: &[u8]) -> Events {
     let mut positions = HashMap::new();
     let mut attempts = Vec::<Attempt>::new();
     let mut unjoined = Vec::new();
@@ -272,20 +276,17 @@ fn fold(
             }
             _ => Some("malformed"),
         };
-        if let Some(reason) = reason
-            && timestamp.is_none_or(|ts| ts >= start)
-            && filters
-                .host
-                .is_none_or(|host| diagnostic.host.as_deref() == Some(host))
-        {
-            unjoined.push(Unjoined {
-                reason,
-                ..diagnostic
-            });
+        if let Some(reason) = reason {
+            unjoined.push((
+                timestamp,
+                Unjoined {
+                    reason,
+                    ..diagnostic
+                },
+            ));
         }
     }
-    attempts.retain(|attempt| filters.retains(attempt, start));
-    (attempts, unjoined)
+    Events { attempts, unjoined }
 }
 
 fn apply_handback(
@@ -390,31 +391,31 @@ pub(crate) struct TaskDispatches(Vec<Attempt>);
 
 impl TaskDispatches {
     pub(crate) fn load(
-        path: Option<&Path>,
+        events: &PilotEvents,
         openings: &std::collections::BTreeSet<(&str, &str)>,
         start_ms: i64,
     ) -> Result<Self, Value> {
         if openings.is_empty() {
             return Ok(Self(vec![]));
         }
-        let content = read_events(path)?;
-        let params = BTreeMap::new();
-        let filters = Filters::parse(&params)?;
-        let (mut attempts, _) = fold(
-            content.as_deref().unwrap_or_default(),
-            &filters,
-            DateTime::from_timestamp_millis(start_ms)
-                .expect("task dispatch window within UTC range"),
-        );
-        attempts.retain_mut(|attempt| {
-            attempt.host = crate::analytics_t3_snapshots::normalize(&attempt.host);
-            attempt
-                .dispatch
-                .parent_thread_id
-                .as_deref()
-                .is_some_and(|parent| openings.contains(&(attempt.host.as_str(), parent)))
-                && attempt.has_t3_ids()
-        });
+        let content = events.load()?;
+        let attempts = content
+            .iter()
+            .flat_map(|events| &events.attempts)
+            .filter_map(|attempt| {
+                let parent = attempt.dispatch.parent_thread_id.as_deref()?;
+                if attempt.dispatched_at.timestamp_millis() < start_ms || !attempt.has_t3_ids() {
+                    return None;
+                }
+                let host = crate::analytics_t3_snapshots::normalize(&attempt.host);
+                openings
+                    .contains(&(host.as_str(), parent))
+                    .then(|| Attempt {
+                        host,
+                        ..attempt.clone()
+                    })
+            })
+            .collect();
         Ok(Self(attempts))
     }
 
@@ -482,18 +483,69 @@ impl T3Run {
     }
 }
 
-fn read_events(path: Option<&Path>) -> Result<Option<Vec<u8>>, Value> {
-    match path
-        .map(|path| read_regular_file(path, PILOT_EVENTS_MAX_BYTES))
-        .transpose()
-    {
-        Ok(content) => Ok(content),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(_) => Err(crate::asi_error(
-            "capability_unavailable",
-            "Pilot events unavailable",
-            "pilot_events",
-        )),
+pub(crate) struct PilotEvents {
+    path: Option<PathBuf>,
+    cached: Mutex<Option<(FileStamp, Arc<Events>)>>,
+}
+
+impl PilotEvents {
+    pub(crate) fn new(path: Option<PathBuf>) -> Self {
+        Self {
+            path,
+            cached: Mutex::new(None),
+        }
+    }
+
+    fn load(&self) -> Result<Option<Arc<Events>>, Value> {
+        fn unavailable() -> Value {
+            crate::asi_error(
+                "capability_unavailable",
+                "Pilot events unavailable",
+                "pilot_events",
+            )
+        }
+
+        let Some(path) = &self.path else {
+            return Ok(None);
+        };
+        let mut cache = self.cached.lock().map_err(|_| unavailable())?;
+        let previous = cache.take();
+        let path_stamp = || FileStamp::regular(&fs::symlink_metadata(path)?);
+        let stamp = match path_stamp() {
+            Ok(stamp) => stamp,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err(unavailable()),
+        };
+        // Match the named file and the descriptor, refusing symlinked inputs.
+        let read = || -> io::Result<Arc<Events>> {
+            let file = semon_sessions::open_read_only_input(path)?;
+            let descriptor = || FileStamp::regular(&file.metadata()?);
+            if stamp.len > PILOT_EVENTS_MAX_BYTES || stamp != descriptor()? {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            if let Some((_, events)) = previous.filter(|(stored, _)| *stored == stamp) {
+                return Ok(events);
+            }
+            let mut bytes = Vec::new();
+            (&file)
+                .take(PILOT_EVENTS_MAX_BYTES + 1)
+                .read_to_end(&mut bytes)?;
+            if bytes.len() as u64 > PILOT_EVENTS_MAX_BYTES
+                || stamp != descriptor()?
+                || stamp != path_stamp()?
+            {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            Ok(Arc::new(fold(&bytes)))
+        };
+        match read() {
+            Ok(events) => {
+                *cache = Some((stamp, Arc::clone(&events)));
+                Ok(Some(events))
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(_) => Err(unavailable()),
+        }
     }
 }
 
@@ -544,15 +596,15 @@ fn format_ms(ms: Option<i64>) -> Option<String> {
 }
 
 pub(crate) fn report(
-    path: Option<&Path>,
+    events: &PilotEvents,
     params: &BTreeMap<String, String>,
     load_runs: impl FnOnce(i64) -> Option<QueryResult>,
 ) -> Result<Value, Value> {
-    report_at(path, params, load_runs, SystemTime::now().into())
+    report_at(events, params, load_runs, SystemTime::now().into())
 }
 
 fn report_at(
-    path: Option<&Path>,
+    events: &PilotEvents,
     params: &BTreeMap<String, String>,
     load_runs: impl FnOnce(i64) -> Option<QueryResult>,
     now: DateTime<Utc>,
@@ -564,9 +616,24 @@ fn report_at(
         .and_then(|day| day.and_hms_opt(0, 0, 0))
         .expect("UTC window within 90 days")
         .and_utc();
-    let content = read_events(path)?;
-    let (attempts, unjoined) = fold(content.as_deref().unwrap_or_default(), &filters, start);
-    let t3 = if attempts.iter().any(Attempt::has_t3_ids) {
+    let content = events.load()?;
+    let attempts: Vec<_> = content
+        .iter()
+        .flat_map(|events| &events.attempts)
+        .filter(|attempt| filters.retains(attempt, start))
+        .collect();
+    let unjoined: Vec<_> = content
+        .iter()
+        .flat_map(|events| &events.unjoined)
+        .filter(|(ts, diagnostic)| {
+            ts.is_none_or(|ts| ts >= start)
+                && filters
+                    .host
+                    .is_none_or(|host| diagnostic.host.as_deref() == Some(host))
+        })
+        .map(|(_, diagnostic)| diagnostic)
+        .collect();
+    let t3 = if attempts.iter().any(|attempt| attempt.has_t3_ids()) {
         load_runs(start.timestamp_millis() - 86_400_000).and_then(|result| {
             let runs = result
                 .rows

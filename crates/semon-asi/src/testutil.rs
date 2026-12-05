@@ -80,7 +80,7 @@ pub(crate) fn sample(
                             PartitionKind::EventTime(name) | PartitionKind::SessionGrain(name) => {
                                 name == column.name
                             }
-                            PartitionKind::None => false,
+                            PartitionKind::None | PartitionKind::DerivedDt => false,
                         };
                         if column.nullable && !partition_time && row % 2 == 0 {
                             None
@@ -237,7 +237,7 @@ pub(crate) fn rows_of(
     let mut rows = BTreeMap::new();
     let mut live_by_dt = HashMap::new();
     for file in all_files(manifest, &partitions).filter(|file| file.table == table.name) {
-        let live = if table.is_partitioned() {
+        let live = if table.uses_live_map() {
             let dt = file
                 .path
                 .split('/')
@@ -264,7 +264,7 @@ pub(crate) fn rows_of(
                     let expected = live.get(session).and_then(|entry| match table.partition {
                         PartitionKind::EventTime(_) => entry.event_gen,
                         PartitionKind::SessionGrain(_) => entry.session_gen,
-                        PartitionKind::None => unreachable!(),
+                        PartitionKind::None | PartitionKind::DerivedDt => unreachable!(),
                     });
                     if expected != Some(int_column(&batch, "_gen")?.value(row)) {
                         continue;
