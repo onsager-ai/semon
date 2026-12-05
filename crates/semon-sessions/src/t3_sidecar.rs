@@ -18,7 +18,7 @@ use crate::ProgressControl;
 
 const DIRECTORY: &str = "t3-telemetry";
 const OPEN_TASKS: &str = "open-tasks.json.zst";
-const HOT_FILE: &str = "local-t3-telemetry.json";
+pub const HOT_FILE: &str = "local-t3-telemetry.json";
 const HOT_LIMIT: usize = 4_500_000;
 pub(crate) const RETAIN_DAYS: i64 = 185;
 const DAY_MS: i64 = 86_400_000;
@@ -315,11 +315,26 @@ pub fn load_local_t3_sidecar_window(
     since_ms: i64,
     through_ms: i64,
 ) -> io::Result<Option<Snapshot>> {
+    match load_local_t3_sidecar_shards(root, since_ms, through_ms)? {
+        Some(snapshot) => Ok(Some(snapshot)),
+        None => open_optional(&root.join(HOT_FILE))?
+            .as_ref()
+            .map(decode_hot)
+            .transpose(),
+    }
+}
+
+/// Read window shards, returning `None` when only the hot sidecar may exist.
+pub fn load_local_t3_sidecar_shards(
+    root: &Path,
+    since_ms: i64,
+    through_ms: i64,
+) -> io::Result<Option<Snapshot>> {
     let dir = root.join(DIRECTORY);
     match fs::symlink_metadata(&dir) {
         Ok(metadata) if metadata.is_dir() => {}
         Ok(_) => return Err(io::ErrorKind::InvalidInput.into()),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return read_hot(root),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),
     }
     let from = day(since_ms.saturating_sub(DAY_MS));
@@ -366,17 +381,13 @@ pub fn load_local_t3_sidecar_window(
     Ok(Some(snapshot))
 }
 
-fn read_hot(root: &Path) -> io::Result<Option<Snapshot>> {
+/// Decode an already opened local hot sidecar under its existing size limit.
+pub fn decode_hot(file: &fs::File) -> io::Result<Snapshot> {
     const LIMIT: u64 = 6 * 1024 * 1024;
-    let Some(file) = open_optional(&root.join(HOT_FILE))? else {
-        return Ok(None);
-    };
     if file.metadata()?.len() > LIMIT {
         return Err(io::ErrorKind::InvalidData.into());
     }
-    serde_json::from_reader(BufReader::new(file.take(LIMIT)))
-        .map(Some)
-        .map_err(io::Error::other)
+    serde_json::from_reader(BufReader::new(file.take(LIMIT))).map_err(io::Error::other)
 }
 
 fn read_shard(path: &Path) -> io::Result<Option<Daily>> {

@@ -200,3 +200,90 @@ fn report_rollups_keep_period_edges_lane_prices_and_completeness() {
         })
     );
 }
+
+#[test]
+fn admission_cache_rechecks_the_manifest_namespace_entries_and_published_files() {
+    use std::os::unix::fs::symlink;
+
+    let temp = tempfile::tempdir().unwrap();
+    let state = temp.path().canonicalize().unwrap();
+    let index = state.join("sessions-index.sqlite3");
+    let root = state.join("analytics-store");
+    let analytics = root.join("analytics");
+    let received = root.join("received-indexes");
+    fs::create_dir_all(analytics.join("dim_price")).unwrap();
+    fs::create_dir(&received).unwrap();
+
+    let identity = json!({
+        "format": "semon-producer-1",
+        "namespace": format!("origin-{}", "a".repeat(64)),
+        "origin_incarnation": format!("producer-{}", "b".repeat(64)),
+    });
+    let namespace = state.join(ANALYTICS_NAMESPACE_FILE);
+    fs::write(&namespace, identity.to_string()).unwrap();
+    let manifest_path = analytics.join("manifest.json");
+    let data = analytics.join("dim_price/g1.parquet");
+    fs::write(&data, b"data").unwrap();
+
+    let mut manifest = Manifest::empty();
+    manifest.generation = 1;
+    manifest.global_files.push(semon_asi::store::FileEntry {
+        table: "dim_price".into(),
+        path: "dim_price/g1.parquet".into(),
+        level: 0,
+        generation: 1,
+        min_row_gen: 1,
+        max_row_gen: 1,
+        rows: 1,
+        bytes: 4,
+        memory: 4,
+        dead: None,
+    });
+    fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+
+    let cache = ManifestCache::default();
+    let first = cache.load(&index, &root).unwrap();
+    assert!(Arc::ptr_eq(&first, &cache.load(&index, &root).unwrap()));
+    manifest.generation = 2;
+    let stage = analytics.join("next.json");
+    fs::write(&stage, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    fs::rename(&stage, &manifest_path).unwrap();
+    let next = cache.load(&index, &root).unwrap();
+    assert_eq!(next.generation, 2);
+    assert!(!Arc::ptr_eq(&first, &next));
+
+    // Even an empty enrolled state changes the exact entry set.
+    let machine = received.join("machine-1234567890abcdef");
+    fs::create_dir(&machine).unwrap();
+    let with_machine = cache.load(&index, &root).unwrap();
+    assert!(!Arc::ptr_eq(&next, &with_machine));
+    let machine_namespace = machine.join(ANALYTICS_NAMESPACE_FILE);
+    fs::write(&machine_namespace, identity.to_string()).unwrap();
+    assert!(cache.load(&index, &root).is_err(), "duplicate namespace");
+    fs::remove_file(&machine_namespace).unwrap();
+    cache.load(&index, &root).unwrap();
+
+    symlink(&namespace, &machine_namespace).unwrap();
+    assert!(cache.load(&index, &root).is_err(), "symlinked namespace");
+    fs::remove_file(&machine_namespace).unwrap();
+    fs::remove_dir(&machine).unwrap();
+    cache.load(&index, &root).unwrap();
+
+    fs::rename(&manifest_path, &stage).unwrap();
+    symlink(&stage, &manifest_path).unwrap();
+    assert!(cache.load(&index, &root).is_err(), "symlinked manifest");
+    fs::rename(&stage, &manifest_path).unwrap();
+    cache.load(&index, &root).unwrap();
+
+    fs::write(&data, b"changed size").unwrap();
+    assert!(cache.load(&index, &root).is_err(), "corrupt published file");
+    fs::write(&data, b"data").unwrap();
+    cache.load(&index, &root).unwrap();
+    let moved = analytics.join("backup.parquet");
+    fs::rename(&data, &moved).unwrap();
+    symlink(&moved, &data).unwrap();
+    assert!(
+        cache.load(&index, &root).is_err(),
+        "symlinked published file"
+    );
+}

@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -35,19 +35,60 @@ fn snapshot(root: &Path) -> Result<Manifest, Failure> {
 
 const HIVE_DT: &str = ", hive_partitioning=true, hive_types={'dt': VARCHAR}";
 
+// These are the direct relations in the trusted view bodies. Registration
+// follows the existing dependency order in SEMANTIC_VIEWS.
+fn dependencies(name: &str) -> &'static [&'static str] {
+    match name {
+        "_asi_active_price" => &["dim_price"],
+        "v_price_wide" => &["_asi_active_price"],
+        "v_step_cost" => &["fact_step", "v_price_wide", "dim_price_override"],
+        "v_turn_cost" => &["fact_turn", "v_price_wide"],
+        "v_transcript_step_cost" => &["fact_antigravity_transcript_step", "v_price_wide"],
+        "v_session_cost" => &["dim_session", "v_step_cost", "v_turn_cost"],
+        "fact_session" => &[
+            "dim_session",
+            "fact_step",
+            "v_session_cost",
+            "_asi_active_price",
+        ],
+        "cost_by_day" => &["v_step_cost"],
+        "step_failure" => &["fact_step", "fact_tool_call"],
+        "lane_session" => &["dim_session"],
+        "current_label" => &["fact_label"],
+        _ => &[],
+    }
+}
+
+fn required_views(mut views: BTreeSet<String>) -> BTreeSet<String> {
+    let mut pending: Vec<_> = views.iter().cloned().collect();
+    while let Some(name) = pending.pop() {
+        if crate::schema::table(&name).is_some_and(|table| table.is_partitioned()) {
+            views.insert("_asi_live".to_owned());
+        }
+        for &dependency in dependencies(&name) {
+            if views.insert(dependency.to_owned()) {
+                pending.push(dependency.to_owned());
+            }
+        }
+    }
+    views
+}
+
 fn paths<'a>(
     root: &Path,
     manifest: &'a Manifest,
     partitions: &'a BTreeMap<String, PartitionManifest>,
+    required: &BTreeSet<String>,
 ) -> Result<HashMap<&'a str, String>, Failure> {
     let analytics = root.join("analytics");
     all_files(manifest, partitions)
-        .filter(|file| crate::schema::table(&file.table).is_some())
+        .filter(|file| required.contains(&file.table))
         .map(|file| file.path.as_str())
         .chain(
             manifest
                 .partitions
                 .values()
+                .filter(|_| required.contains("_asi_live"))
                 .map(|reference| reference.live_map.as_str()),
         )
         .map(|relative| {
@@ -61,14 +102,7 @@ fn paths<'a>(
         .collect()
 }
 
-pub(super) fn setup(
-    root: &Path,
-    manifest: &Manifest,
-    scratch: &Path,
-    memory: &str,
-) -> Result<Connection, Failure> {
-    let partitions = read_partitions(root, manifest).map_err(|_| Failure::unavailable())?;
-    let files = paths(root, manifest, &partitions)?;
+fn open(scratch: &Path, memory: &str) -> Result<Connection, Failure> {
     let config = Config::default()
         .enable_autoload_extension(false)
         .and_then(|c| c.threads(2))
@@ -76,30 +110,55 @@ pub(super) fn setup(
         .and_then(|c| c.with("allow_community_extensions", "false"))
         .map_err(classify)?;
     let db = Connection::open_in_memory_with_flags(config).map_err(classify)?;
-    db.execute_batch(&format!("SET storage_compatibility_version='latest'; SET threads=2; SET memory_limit={memory}; SET temp_directory={scratch}; SET max_temp_directory_size='1GiB'; SET autoinstall_known_extensions=false; SET autoload_known_extensions=false; SET allow_community_extensions=false; LOAD parquet; LOAD json; SET allowed_paths=[{paths}];",
-        memory=quote(memory), scratch=quote(scratch.to_str().ok_or_else(Failure::unavailable)?),
-        paths=files.values().map(String::as_str).collect::<Vec<_>>().join(",")))
+    db.execute_batch(&format!("SET storage_compatibility_version='latest'; SET threads=2; SET memory_limit={memory}; SET temp_directory={scratch}; SET max_temp_directory_size='1GiB'; SET autoinstall_known_extensions=false; SET autoload_known_extensions=false; SET allow_community_extensions=false; LOAD parquet; LOAD json;",
+        memory=quote(memory), scratch=quote(scratch.to_str().ok_or_else(Failure::unavailable)?)))
         .map_err(classify)?;
-    let live = if manifest.partitions.is_empty() {
-        "SELECT NULL::VARCHAR AS session_uid, NULL::BIGINT AS _gen, NULL::BIGINT AS session_gen, NULL::VARCHAR AS event_sha256, NULL::VARCHAR AS dt WHERE false".to_owned()
+    Ok(db)
+}
+
+fn register(
+    db: &Connection,
+    root: &Path,
+    manifest: &Manifest,
+    required: &BTreeSet<String>,
+) -> Result<(), Failure> {
+    let partitions = if required.contains("_asi_live") {
+        read_partitions(root, manifest).map_err(|_| Failure::unavailable())?
     } else {
-        let paths = manifest
-            .partitions
-            .values()
-            .map(|reference| files[reference.live_map.as_str()].as_str())
-            .collect::<Vec<_>>()
-            .join(",");
-        format!("SELECT * FROM read_parquet([{paths}]{HIVE_DT})")
+        BTreeMap::new()
     };
-    db.execute_batch(&format!("CREATE VIEW _asi_live AS {live}"))
-        .map_err(classify)?;
+    let files = paths(root, manifest, &partitions, required)?;
+    db.execute_batch(&format!(
+        "SET allowed_paths=[{}];",
+        files
+            .values()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join(",")
+    ))
+    .map_err(classify)?;
+    if required.contains("_asi_live") {
+        let live = if manifest.partitions.is_empty() {
+            "SELECT NULL::VARCHAR AS session_uid, NULL::BIGINT AS _gen, NULL::BIGINT AS session_gen, NULL::VARCHAR AS event_sha256, NULL::VARCHAR AS dt WHERE false".to_owned()
+        } else {
+            let paths = manifest
+                .partitions
+                .values()
+                .map(|reference| files[reference.live_map.as_str()].as_str())
+                .collect::<Vec<_>>()
+                .join(",");
+            format!("SELECT * FROM read_parquet([{paths}]{HIVE_DT})")
+        };
+        db.execute_batch(&format!("CREATE VIEW _asi_live AS {live}"))
+            .map_err(classify)?;
+    }
     let mut by_table: HashMap<&str, Vec<&str>> = HashMap::new();
     for file in all_files(manifest, &partitions) {
         if let Some(path) = files.get(file.path.as_str()) {
             by_table.entry(&file.table).or_default().push(path);
         }
     }
-    for table in TABLES {
+    for table in TABLES.iter().filter(|table| required.contains(table.name)) {
         let list = by_table.remove(table.name).unwrap_or_default();
         let source = if list.is_empty() {
             let columns = table
@@ -147,20 +206,48 @@ pub(super) fn setup(
         db.execute_batch(&format!("CREATE VIEW {} AS {query}", table.name))
             .map_err(classify)?;
     }
-    let active_price = manifest.active_price_version.as_deref().map_or_else(
-        || "false".to_owned(),
-        |version| format!("price_version = {}", quote(version)),
-    );
-    db.execute_batch(&format!(
-        "CREATE VIEW _asi_active_price AS SELECT * FROM dim_price WHERE {active_price}"
-    ))
-    .map_err(classify)?;
-    for view in SEMANTIC_VIEWS {
+    if required.contains("_asi_active_price") {
+        let active_price = manifest.active_price_version.as_deref().map_or_else(
+            || "false".to_owned(),
+            |version| format!("price_version = {}", quote(version)),
+        );
+        db.execute_batch(&format!(
+            "CREATE VIEW _asi_active_price AS SELECT * FROM dim_price WHERE {active_price}"
+        ))
+        .map_err(classify)?;
+    }
+    for view in SEMANTIC_VIEWS
+        .iter()
+        .filter(|view| required.contains(view.name))
+    {
         db.execute_batch(&format!("CREATE VIEW {} AS {}", view.name, view.sql))
             .map_err(classify)?;
     }
     db.execute_batch("SET enable_external_access=false; SET lock_configuration=true;")
         .map_err(classify)?;
+    Ok(())
+}
+
+#[cfg(test)]
+fn all_views() -> BTreeSet<String> {
+    required_views(
+        TABLES
+            .iter()
+            .map(|table| table.name.to_owned())
+            .chain(SEMANTIC_VIEWS.iter().map(|view| view.name.to_owned()))
+            .collect(),
+    )
+}
+
+#[cfg(test)]
+pub(super) fn setup(
+    root: &Path,
+    manifest: &Manifest,
+    scratch: &Path,
+    memory: &str,
+) -> Result<Connection, Failure> {
+    let db = open(scratch, memory)?;
+    register(&db, root, manifest, &all_views())?;
     Ok(db)
 }
 
@@ -204,15 +291,28 @@ pub(super) fn execute(
 ) -> Result<QueryResult, Failure> {
     let manifest = snapshot(root)?;
     let scratch = tempfile::tempdir().map_err(|_| Failure::unavailable())?;
-    let db = setup(root, &manifest, scratch.path(), "1GiB")?;
-    execute_snapshot(&db, &manifest, request, started)
+    let db = open(scratch.path(), "1GiB")?;
+    execute_query(&db, &manifest, request, started, |tables| {
+        register(&db, root, &manifest, &required_views(tables))
+    })
 }
 
+#[cfg(test)]
 pub(super) fn execute_snapshot(
     db: &Connection,
     manifest: &Manifest,
     request: &Request,
     started: Instant,
+) -> Result<QueryResult, Failure> {
+    execute_query(db, manifest, request, started, |_| Ok(()))
+}
+
+fn execute_query(
+    db: &Connection,
+    manifest: &Manifest,
+    request: &Request,
+    started: Instant,
+    register_views: impl FnOnce(BTreeSet<String>) -> Result<(), Failure>,
 ) -> Result<QueryResult, Failure> {
     let deadline = started + Duration::from_millis(request.timeout_ms);
     if Instant::now() >= deadline {
@@ -220,7 +320,7 @@ pub(super) fn execute_snapshot(
     }
     let _watchdog = Watchdog::start(db, deadline);
     let result = (|| {
-        ast::check(db, &request.query)?;
+        register_views(ast::check(db, &request.query)?)?;
         let params = request
             .params
             .iter()
@@ -538,6 +638,92 @@ mod provenance_tests {
     use super::*;
 
     #[test]
+    fn registers_only_the_query_dependency_closure() {
+        let root = tempfile::tempdir().unwrap();
+        let scratch = tempfile::tempdir().unwrap();
+        let manifest = Manifest::empty();
+        for (sql, expected) in [
+            ("SELECT 1", &[][..]),
+            (
+                "SELECT * FROM \"DIM_T3_THREAD\" CROSS JOIN fact_t3_run CROSS JOIN fact_t3_wait CROSS JOIN dim_t3_source",
+                &[
+                    "dim_t3_thread",
+                    "dim_t3_source",
+                    "fact_t3_run",
+                    "fact_t3_wait",
+                ][..],
+            ),
+            (
+                "SELECT * FROM v_step_cost",
+                &[
+                    "_asi_live",
+                    "_asi_active_price",
+                    "dim_price",
+                    "dim_price_override",
+                    "fact_step",
+                    "v_price_wide",
+                    "v_step_cost",
+                ],
+            ),
+            (
+                "SELECT * FROM v_turn_cost",
+                &[
+                    "_asi_live",
+                    "_asi_active_price",
+                    "dim_price",
+                    "fact_turn",
+                    "v_price_wide",
+                    "v_turn_cost",
+                ],
+            ),
+            (
+                "SELECT * FROM fact_session",
+                &[
+                    "_asi_live",
+                    "_asi_active_price",
+                    "dim_price",
+                    "dim_price_override",
+                    "dim_session",
+                    "fact_session",
+                    "fact_step",
+                    "fact_turn",
+                    "v_price_wide",
+                    "v_session_cost",
+                    "v_step_cost",
+                    "v_turn_cost",
+                ],
+            ),
+            (
+                "WITH fact_step AS (SELECT * FROM fact_t3_run), v_turn_cost AS (SELECT * FROM fact_step) SELECT * FROM v_turn_cost",
+                &["fact_t3_run"],
+            ),
+            (
+                "WITH fact_step AS (SELECT count(*) AS n FROM fact_step) SELECT n FROM fact_step",
+                &["_asi_live", "fact_step"],
+            ),
+            (
+                "SELECT (WITH fact_t3_run AS (SELECT 1 AS n) SELECT n FROM fact_t3_run), (SELECT count(*) FROM fact_t3_run)",
+                &["fact_t3_run"],
+            ),
+        ] {
+            let db = open(scratch.path(), "1GiB").unwrap();
+            let required = required_views(ast::check(&db, sql).unwrap());
+            let expected: BTreeSet<_> = expected.iter().map(|name| (*name).to_owned()).collect();
+            assert_eq!(required, expected, "{sql}");
+            register(&db, root.path(), &manifest, &required).unwrap();
+            drop(db.prepare(sql).unwrap());
+            let registered: BTreeSet<String> = db
+                .prepare("SELECT view_name FROM duckdb_views() WHERE NOT internal")
+                .unwrap()
+                .query_map([], |row| row.get(0))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect();
+            assert_eq!(registered, expected, "{sql}");
+        }
+    }
+
+    #[test]
     fn local_provenance_is_neither_queryable_nor_an_allowed_file() {
         let directory = tempfile::tempdir().unwrap();
         let mut store =
@@ -548,10 +734,15 @@ mod provenance_tests {
             .unwrap();
         let partitions = read_partitions(directory.path(), store.manifest()).unwrap();
         assert!(
-            !paths(directory.path(), store.manifest(), &partitions)
-                .unwrap()
-                .keys()
-                .any(|path| path.starts_with("provenance/"))
+            !paths(
+                directory.path(),
+                store.manifest(),
+                &partitions,
+                &all_views()
+            )
+            .unwrap()
+            .keys()
+            .any(|path| path.starts_with("provenance/"))
         );
         assert!(!TABLES.iter().any(|table| table.name == "provenance"));
         let scratch = tempfile::tempdir().unwrap();

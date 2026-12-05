@@ -2,7 +2,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use semon_asi::{
-    projection::t3::{EtaExtract, Snapshot, WbMessage, valid_token},
+    projection::t3::{EtaExtract, WbMessage, valid_token},
     query::{MAX_REQUEST_BYTES, QueryResult, Request},
 };
 use serde_json::{Value, json};
@@ -11,8 +11,8 @@ use crate::{
     analytics_api::{Reports, unavailable},
     analytics_pilot_attempts::{T3Run, TaskDispatches, median},
     analytics_t3_snapshots::{
-        DAY_MS, Evidence, Filters, Threads, evidence, evidence_request, invalid, messages, minutes,
-        timestamp,
+        DAY_MS, Evidence, Filters, Snapshots, Threads, evidence, evidence_request, invalid,
+        messages, minutes, timestamp,
     },
 };
 
@@ -158,7 +158,7 @@ impl Task<'_> {
     }
 }
 
-fn extracts(snapshots: &BTreeMap<String, Snapshot>) -> Extracts<'_> {
+fn extracts(snapshots: &Snapshots) -> Extracts<'_> {
     snapshots
         .iter()
         .flat_map(|(host, snapshot)| {
@@ -312,18 +312,27 @@ fn active_minutes<'a>(task: &Task<'_>, runs: impl Iterator<Item = &'a T3Run>) ->
     .sum()
 }
 
-fn load_pilot_runs(
+fn load_task_evidence(
     keys: &[String],
     since: i64,
     now: i64,
     mut query: impl FnMut(&Request) -> Result<QueryResult, Value>,
-    runs: &mut Vec<T3Run>,
+    mut accept: impl FnMut(QueryResult) -> Result<(), Value>,
 ) -> Result<(), Value> {
     let mut remaining = keys;
-    while !remaining.is_empty() {
-        let mut size = remaining.len().min(5_000);
+    let mut base_evidence = true;
+    while base_evidence || !remaining.is_empty() {
+        let mut size = remaining.len();
         let result = loop {
-            let request = evidence_request(since, since, now, true, None, &remaining[..size]);
+            let request = evidence_request(
+                since,
+                since,
+                now,
+                true,
+                None,
+                &remaining[..size],
+                base_evidence,
+            );
             if serde_json::to_vec(&request)
                 .expect("request serializes")
                 .len()
@@ -333,22 +342,19 @@ fn load_pilot_runs(
                 if !result.truncated {
                     break result;
                 }
-                // A thread key can match many runs. Retry a smaller slice
-                // before accepting any rows from an oversized result.
-                if size == 1 {
+                // A thread key can match many runs. Discard partial results
+                // and retry with fewer keys, keeping base evidence in one call.
+                if size == 0 || (size == 1 && !base_evidence) {
                     return Err(unavailable("snapshot"));
                 }
-            } else if size == 1 {
+            } else if size == 1 && !base_evidence {
                 return Err(unavailable("pilot_keys"));
             }
             size /= 2;
         };
-        runs.extend(
-            evidence(&result)?
-                .into_iter()
-                .filter_map(T3Run::from_task_evidence),
-        );
+        accept(result)?;
         remaining = &remaining[size..];
+        base_evidence = false;
     }
     Ok(())
 }
@@ -569,10 +575,27 @@ pub(crate) fn report(
         .map(|(host, row)| (host, row.thread_id.as_str()))
         .collect();
     let dispatches = TaskDispatches::load(backend.pilot_events(), &parents, dispatch_start)?;
-    let result = backend.query(
-        &manifest,
-        &evidence_request(since, since, now, true, None, &[]),
+    let mut base = None;
+    let mut pilot_runs = Vec::new();
+    load_task_evidence(
+        &dispatches.keys(),
+        since,
+        now,
+        |request| backend.query_snapshot(&manifest, request),
+        |result| {
+            pilot_runs.extend(
+                evidence(&result)?
+                    .into_iter()
+                    .filter(|row| row.kind == "pilot_run")
+                    .filter_map(T3Run::from_task_evidence),
+            );
+            if base.is_none() {
+                base = Some(result);
+            }
+            Ok(())
+        },
     )?;
+    let result = base.ok_or_else(|| unavailable("snapshot"))?;
     let rows = evidence(&result)?;
     let mut threads = Threads::from_snapshots(&snapshots);
     for row in rows.iter().filter(|row| row.kind == "thread") {
@@ -584,18 +607,12 @@ pub(crate) fn report(
         .copied()
         .collect();
     let mut runs: Vec<_> = rows
-        .iter()
+        .into_iter()
         .filter(|row| row.kind == "run")
-        .filter_map(|row| T3Run::from_task_evidence(*row))
+        .filter_map(T3Run::from_task_evidence)
         .collect();
     let base_run_count = runs.len();
-    load_pilot_runs(
-        &dispatches.keys(),
-        since,
-        now,
-        |request| backend.query_snapshot(&manifest, request),
-        &mut runs,
-    )?;
+    runs.extend(pilot_runs);
     let mut by_family = BTreeMap::<_, Vec<_>>::new();
     for run in &runs[..base_run_count] {
         if threads.is_subagent(&run.machine_key, &run.thread_id) {
@@ -862,56 +879,53 @@ mod tests {
     }
 
     #[test]
-    fn pilot_lookup_batches_cover_all_keys_and_keep_complete_evidence() {
-        let keys: Vec<_> = (0..2_219)
+    fn combined_task_evidence_fits_thousands_of_keys_and_keeps_base_and_pilot_runs() {
+        let keys: Vec<_> = (0..2_501)
             .map(|index| format!("r:00000000-0000-4000-8000-{index:012}"))
             .collect();
+        let measured = evidence_request(0, 0, MINUTE, true, None, &keys[..2_219], true);
+        let bytes = serde_json::to_vec(&measured).unwrap().len();
+        assert!((80_000..95_000).contains(&bytes), "{bytes} request bytes");
+
         let long_keys: Vec<_> = keys.iter().map(|key| key.repeat(7)).collect();
         for (keys, expected_queries, truncate_first) in [
             (keys.as_slice(), Some(1), false),
             (keys.as_slice(), Some(3), true),
             (long_keys.as_slice(), None, false),
         ] {
-            let mut queried = Vec::<String>::new();
             let mut queries = 0;
-            let mut runs = Vec::new();
-            load_pilot_runs(
+            let mut results = Vec::new();
+            load_task_evidence(
                 keys,
                 0,
                 MINUTE,
                 |request| {
                     queries += 1;
                     assert!(serde_json::to_vec(request).unwrap().len() <= MAX_REQUEST_BYTES);
-                    let batch: Vec<String> =
-                        serde_json::from_str(request.params[5].as_str().unwrap()).unwrap();
-                    let truncated = truncate_first && queries == 1;
-                    let rows = vec![vec![
-                        json!("run"),
-                        json!("host"),
-                        json!(vec!["worker"; batch.len()]),
-                        json!(batch.iter().map(|key| &key[2..]).collect::<Vec<_>>()),
-                        json!(vec!["completed"; batch.len()]),
-                        json!(vec!["model"; batch.len()]),
-                        json!(vec![Value::Null; batch.len()]),
-                        json!(vec![0; batch.len()]),
-                        json!(vec![MINUTE; batch.len()]),
-                        json!(vec![1; batch.len()]),
-                    ]];
-                    if !truncated {
-                        queried.extend(batch);
+                    let batch = request.params[5].as_str().unwrap().split(',');
+                    let mut rows = Vec::new();
+                    if request.params[6] == json!(1) {
+                        rows.push(run_evidence_row("run", &["base"]));
                     }
+                    rows.push(run_evidence_row(
+                        "pilot_run",
+                        &batch.map(|key| &key[2..]).collect::<Vec<_>>(),
+                    ));
                     Ok(QueryResult {
                         asi_schema_version: semon_asi::schema::ASI_SCHEMA_VERSION,
                         snapshot: "1".into(),
                         columns: Vec::new(),
                         row_count: rows.len(),
                         rows,
-                        truncated,
+                        truncated: truncate_first && queries == 1,
                         elapsed_ms: 0,
                         data_notice: String::new(),
                     })
                 },
-                &mut runs,
+                |result| {
+                    results.push(result);
+                    Ok(())
+                },
             )
             .unwrap();
             if let Some(expected) = expected_queries {
@@ -919,16 +933,38 @@ mod tests {
             } else {
                 assert!(queries > 1);
             }
-            assert_eq!(queried.as_slice(), keys);
-            assert_eq!(runs.len(), keys.len());
-            for (run, key) in runs.iter().zip(keys) {
+            let rows: Vec<_> = results
+                .iter()
+                .flat_map(|result| evidence(result).unwrap())
+                .collect();
+            assert_eq!(rows.iter().filter(|row| row.kind == "run").count(), 1);
+            assert_eq!(rows[0].item, Some("base"));
+            for (row, key) in rows[1..].iter().zip(keys) {
+                assert_eq!(row.kind, "pilot_run");
+                let run = T3Run::from_task_evidence(*row).unwrap();
                 assert_eq!(run.run_id, key[2..]);
                 assert_eq!(run.machine_key, "host");
                 assert_eq!(run.thread_id, "worker");
                 assert_eq!(run.started_ms, Some(0));
                 assert_eq!(run.completed_ms, Some(MINUTE));
             }
+            assert_eq!(rows.len(), 1 + keys.len());
         }
+    }
+
+    fn run_evidence_row(kind: &str, ids: &[&str]) -> Vec<Value> {
+        vec![
+            json!(kind),
+            json!("host"),
+            json!(vec!["worker"; ids.len()]),
+            json!(ids),
+            json!(vec!["completed"; ids.len()]),
+            json!(vec!["model"; ids.len()]),
+            json!(vec![Value::Null; ids.len()]),
+            json!(vec![0; ids.len()]),
+            json!(vec![MINUTE; ids.len()]),
+            json!(vec![1; ids.len()]),
+        ]
     }
 
     #[test]

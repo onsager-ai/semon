@@ -969,7 +969,8 @@ pub(crate) fn received_report_snapshots(
     machines: &Path,
     cache: &Path,
     manifest: &semon_asi::Manifest,
-) -> Result<Vec<(String, semon_asi::projection::t3::Snapshot)>, String> {
+    snapshots_cache: &crate::analytics_t3_snapshots::SnapshotCache,
+) -> Result<crate::analytics_t3_snapshots::Snapshots, String> {
     let local = Options {
         cache: cache.to_owned(),
         ..Options::default()
@@ -1004,7 +1005,16 @@ pub(crate) fn received_report_snapshots(
     Ok(sources
         .into_iter()
         .filter(|(host, _)| host != &local_host && counts[host] == 1)
-        .filter_map(|(host, source)| Some((host, read_received_t3(source).ok()??.snapshot)))
+        .filter_map(|(host, source)| {
+            let snapshot = snapshots_cache
+                .load(&source.t3_telemetry_path(), |file| {
+                    decode_received_t3(file)
+                        .map(|payload| payload.snapshot)
+                        .map_err(io::Error::other)
+                })
+                .ok()??;
+            Some((host, snapshot))
+        })
         .collect())
 }
 
@@ -1015,6 +1025,10 @@ fn read_received_t3(source: &ReceivedAnalyticsSource) -> Result<Option<T3Telemet
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.to_string()),
     };
+    decode_received_t3(&file).map(Some)
+}
+
+fn decode_received_t3(file: &std::fs::File) -> Result<T3TelemetryPush, String> {
     if file.metadata().map_err(|error| error.to_string())?.len() > MAX_BODY_BYTES as u64 {
         return Err("file exceeds 6 MiB".into());
     }
@@ -1028,7 +1042,7 @@ fn read_received_t3(source: &ReceivedAnalyticsSource) -> Result<Option<T3Telemet
     let payload: T3TelemetryPush =
         serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
     payload.validate()?;
-    Ok(Some(payload))
+    Ok(payload)
 }
 
 fn received_display_label(source: &ReceivedAnalyticsSource) -> &str {
