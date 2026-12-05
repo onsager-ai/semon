@@ -191,6 +191,7 @@ impl Registry {
                     id: id.into(),
                     directory: id.into(),
                     owner_name: name.map(str::to_owned),
+                    active: true,
                 });
         }
         Ok(())

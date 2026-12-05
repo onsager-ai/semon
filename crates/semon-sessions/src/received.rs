@@ -585,6 +585,7 @@ mod tests {
             id: format!("machine-{}", "a".repeat(16)),
             directory: "machine-aaaaaaaaaaaaaaaa".into(),
             owner_name: None,
+            active: true,
         };
         fs::create_dir_all(root.join("input/enrollment")).unwrap();
         fs::write(

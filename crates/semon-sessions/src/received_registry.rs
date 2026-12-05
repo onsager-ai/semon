@@ -13,6 +13,14 @@ pub struct ReceivedMachine {
     /// Immutable name of the existing machines/<name>/ directory.
     pub directory: String,
     pub owner_name: Option<String>,
+    /// Whether this machine currently has a usable pairing token. Derived from
+    /// simple_pair metadata and never written into the registry.
+    #[serde(default = "default_active", skip_serializing)]
+    pub active: bool,
+}
+
+fn default_active() -> bool {
+    true
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -65,10 +73,75 @@ pub fn machines_from_bytes(bytes: &[u8]) -> io::Result<Vec<ReceivedMachine>> {
             "unsupported receiver registry format; keep retained logs unchanged and re-enroll in a new receiver directory",
         ));
     }
-    let machines: Vec<ReceivedMachine> =
+    let mut machines: Vec<ReceivedMachine> =
         serde_json::from_value(value["machines"].clone()).map_err(io::Error::other)?;
+    let mut token_presence = BTreeSet::new();
+    let mut active_tokens = BTreeSet::new();
+    if let Some(tokens) = value["simple_pair"]["tokens"].as_array() {
+        for token in tokens {
+            let Some(id) = token["enrollment_id"].as_str() else {
+                continue;
+            };
+            token_presence.insert(id.to_owned());
+            if token
+                .get("revoked_at")
+                .is_none_or(serde_json::Value::is_null)
+            {
+                active_tokens.insert(id.to_owned());
+            }
+        }
+    }
+    for machine in &mut machines {
+        if token_presence.contains(&machine.id) {
+            machine.active = active_tokens.contains(&machine.id);
+        }
+    }
     if !validate_machines(&machines) {
         return Err(invalid("invalid receiver machine records"));
     }
     Ok(machines)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pairing_activity_is_derived_without_exposing_token_data() {
+        let id = "machine-123456789abcdeff";
+        let bytes = serde_json::json!({
+            "format": RECEIVER_FORMAT,
+            "machines": [{"id": id, "directory": id, "owner_name": null}],
+            "simple_pair": {"tokens": [
+                {"enrollment_id": id, "revoked_at": 1, "sha256": "secret-hash"}
+            ]}
+        })
+        .to_string();
+        let machine = machines_from_bytes(bytes.as_bytes()).unwrap().remove(0);
+        assert!(!machine.active);
+        let serialized = serde_json::to_string(&machine).unwrap();
+        assert!(!serialized.contains("secret-hash"));
+
+        let bytes = serde_json::json!({
+            "format": RECEIVER_FORMAT,
+            "machines": [{"id": id, "directory": id, "owner_name": null}],
+            "simple_pair": {"tokens": [
+                {"enrollment_id": id, "revoked_at": 1},
+                {"enrollment_id": id, "revoked_at": null}
+            ]}
+        })
+        .to_string();
+        assert!(machines_from_bytes(bytes.as_bytes()).unwrap()[0].active);
+    }
+
+    #[test]
+    fn registries_without_pairing_tokens_keep_machines_active() {
+        let id = "machine-123456789abcdeff";
+        let bytes = serde_json::json!({
+            "format": RECEIVER_FORMAT,
+            "machines": [{"id": id, "directory": id, "owner_name": null}]
+        })
+        .to_string();
+        assert!(machines_from_bytes(bytes.as_bytes()).unwrap()[0].active);
+    }
 }
