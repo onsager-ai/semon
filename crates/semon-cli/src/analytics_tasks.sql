@@ -51,8 +51,7 @@ WITH args AS (
            u.model_key, u.model_alias, u.provider, u.speed, u.service_tier, u.split_unknown,
            u.cache_unknown, u.prompt_size_tokens, u.input_tokens, u.output_tokens,
            u.cache_read_tokens, u.cache_write_5m_tokens, u.cache_write_1h_tokens,
-           u.web_search_requests, u.tokens, u.override_usd,
-           row_number() OVER () AS usage_id
+           u.web_search_requests, u.tokens, u.override_usd
     FROM usage_hosts u JOIN task_links l ON l.host = u.host AND l.is_turn = u.is_turn
          AND l.link_id = CASE WHEN u.is_turn THEN u.thread_id ELSE u.native_session_id END
          AND l.provider IS NOT DISTINCT FROM CASE WHEN NOT u.is_turn THEN u.harness_key END

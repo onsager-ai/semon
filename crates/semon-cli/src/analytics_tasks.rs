@@ -1,7 +1,11 @@
 //! Fold AWB task lifecycles and attribute activity within their T3 windows.
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    sync::{Arc, Mutex},
+};
 
 use semon_asi::{
+    Manifest,
     projection::t3::{EtaExtract, WbMessage, valid_token},
     query::{MAX_REQUEST_BYTES, QueryResult, Request},
 };
@@ -83,7 +87,7 @@ impl Eta {
     }
 }
 
-#[derive(Default, serde::Deserialize)]
+#[derive(Clone, Copy, Default, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Spend {
     tokens: u64,
@@ -91,6 +95,163 @@ struct Spend {
     exact_plus_proxy_usd: f64,
     priced_tokens: u64,
     attributed_usage_rows: u64,
+}
+
+type FileIdentity = (String, u64);
+
+fn published_files(manifest: &Manifest, tables: &[&str]) -> Vec<FileIdentity> {
+    let mut files: Vec<_> = manifest
+        .global_files
+        .iter()
+        .filter(|file| tables.contains(&file.table.as_str()))
+        .map(|file| (file.path.clone(), file.generation))
+        .collect();
+    files.sort_unstable();
+    files
+}
+
+#[derive(Eq, PartialEq)]
+struct SpendInputs {
+    hosts: String,
+    active_price: Option<String>,
+    files: Vec<FileIdentity>,
+}
+
+impl SpendInputs {
+    fn new(manifest: &Manifest, hosts: &str) -> Self {
+        Self {
+            hosts: hosts.to_owned(),
+            active_price: manifest.active_price_version.clone(),
+            files: published_files(
+                manifest,
+                &["dim_price", "dim_machine", "dim_t3_thread", "fact_t3_run"],
+            ),
+        }
+    }
+}
+
+#[derive(Eq, Ord, PartialEq, PartialOrd)]
+struct SpendWindow {
+    opened: i64,
+    ended: i64,
+    host: String,
+    family: String,
+    files: Vec<FileIdentity>,
+}
+
+impl SpendWindow {
+    fn closed(task: &Task<'_>, now: i64, usage: &BTreeMap<&str, FileIdentity>) -> Option<Self> {
+        let ended = task.closed.filter(|&ended| ended < now)?;
+        let opened = task.opened();
+        let from = semon_asi::schema::dt_from_ms(Some(opened));
+        let through = semon_asi::schema::dt_from_ms(Some(ended));
+        if from == semon_asi::schema::UNKNOWN_DT || through == semon_asi::schema::UNKNOWN_DT {
+            return None;
+        }
+        let files = usage
+            .range::<str, _>((
+                std::ops::Bound::Included(from.as_str()),
+                std::ops::Bound::Included(through.as_str()),
+            ))
+            .map(|(_, file)| file.clone())
+            .collect();
+        Some(Self {
+            opened,
+            ended,
+            host: task.opening.0.into(),
+            family: task.family.into(),
+            files,
+        })
+    }
+}
+
+#[derive(Default)]
+struct SpendCache {
+    inputs: Option<SpendInputs>,
+    windows: BTreeMap<SpendWindow, Spend>,
+}
+
+impl SpendCache {
+    fn select(&mut self, inputs: SpendInputs) {
+        if self.inputs.as_ref() != Some(&inputs) {
+            self.inputs = Some(inputs);
+            self.windows.clear();
+        }
+    }
+
+    fn insert(&mut self, key: SpendWindow, spend: Spend) {
+        const MAX_WINDOWS: usize = 4096;
+        self.windows.insert(key, spend);
+        if self.windows.len() > MAX_WINDOWS {
+            self.windows.pop_first();
+        }
+    }
+}
+
+#[derive(Default, Eq, PartialEq)]
+struct EvidenceKeys {
+    parents: Vec<(String, String, String)>,
+    pilots: Vec<String>,
+    all_threads: bool,
+}
+
+struct CachedEvidence {
+    files: Vec<FileIdentity>,
+    keys: EvidenceKeys,
+    results: Arc<Vec<QueryResult>>,
+}
+
+#[derive(Default)]
+pub(crate) struct TaskCache {
+    spend: Mutex<SpendCache>,
+    evidence: Mutex<VecDeque<CachedEvidence>>,
+}
+
+impl TaskCache {
+    fn evidence(
+        &self,
+        manifest: &Manifest,
+        keys: EvidenceKeys,
+        query: impl FnMut(&Request) -> Result<QueryResult, Value>,
+    ) -> Result<Arc<Vec<QueryResult>>, Value> {
+        let files = published_files(manifest, &["dim_t3_thread", "fact_t3_run", "fact_t3_wait"]);
+        {
+            let mut entries = self
+                .evidence
+                .lock()
+                .map_err(|_| unavailable("t3_evidence"))?;
+            if let Some(index) = entries
+                .iter()
+                .position(|entry| entry.files == files && entry.keys == keys)
+            {
+                let entry = entries.remove(index).expect("entry exists");
+                let results = Arc::clone(&entry.results);
+                entries.push_back(entry);
+                return Ok(results);
+            }
+        }
+        let mut parts = Vec::new();
+        load_task_evidence(&keys, query, |result| {
+            // Reject invalid packed evidence before storing it.
+            evidence(&result)?;
+            parts.push(result);
+            Ok(())
+        })?;
+        let results = Arc::new(parts);
+        let mut entries = self
+            .evidence
+            .lock()
+            .map_err(|_| unavailable("t3_evidence"))?;
+        if entries.len() == 4 {
+            entries.pop_front();
+        }
+        entries.push_back(CachedEvidence {
+            files,
+            keys,
+            results: Arc::clone(&results),
+        });
+        Ok(results)
+    }
 }
 
 struct Task<'a> {
@@ -312,32 +473,42 @@ fn active_minutes<'a>(task: &Task<'_>, runs: impl Iterator<Item = &'a T3Run>) ->
     .sum()
 }
 
+fn task_evidence_request(keys: &EvidenceKeys, pilots: &[String], base: bool) -> Request {
+    let mut request = evidence_request(0, 0, 0, true, None, pilots, base);
+    if base {
+        let parents: Vec<_> = keys
+            .parents
+            .iter()
+            .map(|(host, thread, family)| json!({"host": host, "thread": thread, "family": family}))
+            .collect();
+        request.params[7] = json!(json!(parents).to_string());
+        request.params[8] = json!(u8::from(keys.all_threads));
+    }
+    request
+}
+
 fn load_task_evidence(
-    keys: &[String],
-    since: i64,
-    now: i64,
+    keys: &EvidenceKeys,
     mut query: impl FnMut(&Request) -> Result<QueryResult, Value>,
     mut accept: impl FnMut(QueryResult) -> Result<(), Value>,
 ) -> Result<(), Value> {
-    let mut remaining = keys;
+    let mut remaining = keys.pilots.as_slice();
     let mut base_evidence = true;
     while base_evidence || !remaining.is_empty() {
         let mut size = remaining.len();
         let result = loop {
-            let request = evidence_request(
-                since,
-                since,
-                now,
-                true,
-                None,
-                &remaining[..size],
-                base_evidence,
-            );
-            if serde_json::to_vec(&request)
-                .expect("request serializes")
-                .len()
-                <= MAX_REQUEST_BYTES
-            {
+            let mut request = task_evidence_request(keys, &remaining[..size], base_evidence);
+            let request_len = |request: &Request| {
+                serde_json::to_vec(request)
+                    .expect("request serializes")
+                    .len()
+            };
+            if base_evidence && size == 0 && request_len(&request) > MAX_REQUEST_BYTES {
+                // Keep exact attribution even when the parent list cannot fit
+                // on the query wire. NULL requests the full base lookup.
+                request.params[7] = Value::Null;
+            }
+            if request_len(&request) <= MAX_REQUEST_BYTES {
                 let result = query(&request)?;
                 if !result.truncated {
                     break result;
@@ -381,22 +552,53 @@ fn spend_request(windows: &[Value], hosts: &str) -> Request {
 fn load_spend(
     tasks: &mut [Task<'_>],
     hosts: &str,
+    manifest: &Manifest,
+    now: i64,
+    cache: &Mutex<SpendCache>,
     query: impl Fn(&Request) -> Result<QueryResult, Value>,
 ) -> Result<(), Value> {
-    let mut offset = 0;
-    while offset < tasks.len() {
-        let mut windows: Vec<_> = tasks[offset..]
-            .iter()
-            .take(500)
-            .enumerate()
-            .map(|(i, task)| {
-                json!({
-                    "task_index": i, "host": task.opening.0, "family": task.family,
-                    "opened": task.opened(), "ended": task.end,
-                })
-            })
-            .collect();
+    if tasks.is_empty() {
+        return Ok(());
+    }
+    let usage: BTreeMap<_, _> = manifest
+        .files_of("agg_task_usage")
+        .filter_map(|file| {
+            let (date, _) = file
+                .path
+                .strip_prefix("agg_task_usage/dt=")?
+                .split_once('/')?;
+            Some((date, (file.path.clone(), file.generation)))
+        })
+        .collect();
+    let mut missing = Vec::new();
+    {
+        let mut cache = cache.lock().map_err(|_| unavailable("task_spend"))?;
+        cache.select(SpendInputs::new(manifest, hosts));
+        for (index, task) in tasks.iter_mut().enumerate() {
+            let key = SpendWindow::closed(task, now, &usage);
+            if let Some(spend) = key.as_ref().and_then(|key| cache.windows.get(key)) {
+                task.spend = *spend;
+            } else {
+                missing.push((index, key));
+            }
+        }
+    }
+    let mut missing = missing.into_iter();
+    let mut batch: Vec<_> = missing.by_ref().take(500).collect();
+    while !batch.is_empty() {
+        let mut size = batch.len();
         let request = loop {
+            let windows: Vec<_> = batch[..size]
+                .iter()
+                .enumerate()
+                .map(|(task_index, (index, _))| {
+                    let task = &tasks[*index];
+                    json!({
+                        "task_index": task_index, "host": task.opening.0, "family": task.family,
+                        "opened": task.opened(), "ended": task.end,
+                    })
+                })
+                .collect();
             let request = spend_request(&windows, hosts);
             if serde_json::to_vec(&request)
                 .expect("request serializes")
@@ -405,28 +607,35 @@ fn load_spend(
             {
                 break request;
             }
-            if windows.len() == 1 {
+            if size == 1 {
                 return Err(unavailable("task_windows"));
             }
-            windows.truncate(windows.len() / 2);
+            size /= 2;
         };
         let result = query(&request)?;
-        if result.rows.len() != windows.len() {
+        if result.rows.len() != size {
             return Err(unavailable("task_spend"));
         }
-        for (index, row) in result.rows.into_iter().enumerate() {
+        let mut cache = cache.lock().map_err(|_| unavailable("task_spend"))?;
+        cache.select(SpendInputs::new(manifest, hosts));
+        for (index, ((task_index, key), row)) in batch.drain(..size).zip(result.rows).enumerate() {
             let [id, tokens, exact, combined, priced, attributed]: [Value; 6] =
                 row.try_into().map_err(|_| unavailable("task_spend"))?;
             if id.as_u64() != Some(index as u64) {
                 return Err(unavailable("task_spend"));
             }
-            tasks[offset + index].spend = serde_json::from_value(json!({
+            let spend = serde_json::from_value(json!({
                 "tokens": tokens, "exactUsd": exact, "exactPlusProxyUsd": combined,
                 "pricedTokens": priced, "attributedUsageRows": attributed,
             }))
             .map_err(|_| unavailable("task_spend"))?;
+            tasks[task_index].spend = spend;
+            if let Some(key) = key {
+                cache.insert(key, spend);
+            }
         }
-        offset += windows.len();
+        let fill = 500 - batch.len();
+        batch.extend(missing.by_ref().take(fill));
     }
     Ok(())
 }
@@ -575,42 +784,60 @@ pub(crate) fn report(
         .map(|(host, row)| (host, row.thread_id.as_str()))
         .collect();
     let dispatches = TaskDispatches::load(backend.pilot_events(), &parents, dispatch_start)?;
-    let mut base = None;
-    let mut pilot_runs = Vec::new();
-    load_task_evidence(
-        &dispatches.keys(),
-        since,
-        now,
-        |request| backend.query_snapshot(&manifest, request),
-        |result| {
-            pilot_runs.extend(
-                evidence(&result)?
-                    .into_iter()
-                    .filter(|row| row.kind == "pilot_run")
-                    .filter_map(T3Run::from_task_evidence),
-            );
-            if base.is_none() {
-                base = Some(result);
-            }
-            Ok(())
-        },
-    )?;
-    let result = base.ok_or_else(|| unavailable("snapshot"))?;
-    let rows = evidence(&result)?;
+    let chief_needed = openings.iter().any(|(&id, &(_, opening))| {
+        let replies = after(&replies, id, opening.observed_at);
+        !replies.iter().any(|(_, row)| row.kind == "result")
+            && replies
+                .iter()
+                .any(|(_, row)| row.kind == "decision-request")
+    });
+    let explicit_chief = chief_needed.then(|| lanes.explicit_chief()).flatten();
+    let all_threads = chief_needed && explicit_chief.is_none();
     let mut threads = Threads::from_snapshots(&snapshots);
-    for row in rows.iter().filter(|row| row.kind == "thread") {
-        threads.apply(*row);
-    }
-    let waits: Vec<_> = rows
-        .iter()
-        .filter(|row| row.kind == "wait")
-        .copied()
-        .collect();
-    let mut runs: Vec<_> = rows
+    let parents = openings
+        .values()
+        .map(|(host, row)| {
+            (
+                *host,
+                row.thread_id.as_str(),
+                threads.family(host, &row.thread_id),
+            )
+        })
+        .collect::<BTreeSet<_>>()
         .into_iter()
-        .filter(|row| row.kind == "run")
-        .filter_map(T3Run::from_task_evidence)
+        .map(|(host, thread, family)| (host.into(), thread.into(), family.into()))
         .collect();
+    let parts = backend.task_cache.evidence(
+        &manifest,
+        EvidenceKeys {
+            parents,
+            pilots: dispatches.keys(),
+            all_threads,
+        },
+        |request| backend.query_snapshot(&manifest, request),
+    )?;
+    let mut waits = Vec::new();
+    let mut runs = Vec::new();
+    let mut pilot_runs = Vec::new();
+    for part in parts.iter() {
+        for row in evidence(part)? {
+            match row.kind {
+                "thread" => threads.apply(row),
+                "wait" if row.first.is_some_and(|issued| issued <= now) => waits.push(row),
+                "run"
+                    if row.requested.is_some_and(|requested| requested <= now)
+                        && row.first.is_some_and(|started| started <= now)
+                        && row.second.is_none_or(|ended| ended >= since) =>
+                {
+                    runs.extend(T3Run::from_task_evidence(row));
+                }
+                "pilot_run" if row.requested.is_some_and(|requested| requested <= now) => {
+                    pilot_runs.extend(T3Run::from_task_evidence(row));
+                }
+                _ => {}
+            }
+        }
+    }
     let base_run_count = runs.len();
     runs.extend(pilot_runs);
     let mut by_family = BTreeMap::<_, Vec<_>>::new();
@@ -632,7 +859,7 @@ pub(crate) fn report(
             .or_default()
             .push(run);
     }
-    let chief = lanes.chief(&threads);
+    let chief = explicit_chief.or_else(|| all_threads.then(|| lanes.chief(&threads)).flatten());
     let extracts = extracts(&snapshots);
     let evidence = TaskEvidence {
         replies: &replies,
@@ -694,9 +921,14 @@ pub(crate) fn report(
         .into_iter()
         .map(|(machine_key, host)| json!({"machine_key": machine_key, "host": host}))
         .collect();
-    load_spend(&mut tasks, &json!(hosts).to_string(), |request| {
-        backend.query(&manifest, request)
-    })?;
+    load_spend(
+        &mut tasks,
+        &json!(hosts).to_string(),
+        &manifest,
+        now,
+        &backend.task_cache.spend,
+        |request| backend.query(&manifest, request),
+    )?;
     Ok(render(
         &tasks,
         now,
@@ -726,6 +958,167 @@ mod tests {
             eta_at: None,
             goal_id: None,
         }
+    }
+
+    fn published(table: &str, path: &str, generation: u64) -> semon_asi::FileEntry {
+        semon_asi::FileEntry {
+            table: table.into(),
+            path: path.into(),
+            generation,
+            level: 0,
+            min_row_gen: generation,
+            max_row_gen: generation,
+            rows: 1,
+            bytes: 1,
+            memory: 1,
+            dead: None,
+        }
+    }
+
+    fn query_result(rows: Vec<Vec<Value>>) -> QueryResult {
+        QueryResult {
+            asi_schema_version: semon_asi::schema::ASI_SCHEMA_VERSION,
+            snapshot: "1".into(),
+            row_count: rows.len(),
+            rows,
+            columns: Vec::new(),
+            truncated: false,
+            elapsed_ms: 0,
+            data_notice: String::new(),
+        }
+    }
+
+    #[test]
+    fn closed_spend_reuses_only_matching_window_inputs() {
+        let opening = message("task", 3);
+        let other_opening = message("task", 4);
+        let closed = message("result", 12);
+        let evidence = TaskEvidence {
+            replies: &Replies::from([("closed", vec![("host", &closed)])]),
+            extracts: &Extracts::new(),
+            waits: &[],
+            threads: &Threads::default(),
+            chief: None,
+        };
+        let now = 2 * DAY_MS;
+        let mut tasks = [
+            lifecycle("closed", ("host", &opening), "lane", &evidence, now),
+            lifecycle("open", ("host", &opening), "lane", &evidence, now),
+        ];
+        let mut manifest = Manifest::empty();
+        manifest.global_files = vec![
+            published(
+                "agg_task_usage",
+                "agg_task_usage/dt=1970-01-01/g1.parquet",
+                1,
+            ),
+            published(
+                "agg_task_usage",
+                "agg_task_usage/dt=1970-01-03/g1.parquet",
+                1,
+            ),
+            published("dim_price", "dim_price/g1.parquet", 1),
+            published("dim_t3_thread", "dim_t3_thread/g1.parquet", 1),
+            published("fact_t3_run", "fact_t3_run/g1.parquet", 1),
+            published("dim_machine", "dim_machine/g1.parquet", 1),
+        ];
+        let cache = Mutex::default();
+        let run = |tasks: &mut [Task<'_>], manifest: &Manifest, hosts, clock, expected: &[i64]| {
+            let looked_up = std::cell::RefCell::new(Vec::new());
+            load_spend(tasks, hosts, manifest, clock, &cache, |request| {
+                let windows: Vec<Value> =
+                    serde_json::from_str(request.params[0].as_str().unwrap()).unwrap();
+                looked_up.borrow_mut().extend(
+                    windows
+                        .iter()
+                        .map(|window| window["ended"].as_i64().unwrap()),
+                );
+                Ok(query_result(
+                    windows
+                        .iter()
+                        .enumerate()
+                        .map(|(i, _)| {
+                            vec![
+                                json!(i),
+                                json!(7),
+                                json!(0.5),
+                                json!(0.75),
+                                json!(6),
+                                json!(3),
+                            ]
+                        })
+                        .collect(),
+                ))
+            })
+            .unwrap();
+            assert_eq!(looked_up.into_inner(), expected);
+            assert!(tasks.iter().all(|task| task.spend.tokens == 7
+                && task.spend.exact_usd == 0.5
+                && task.spend.exact_plus_proxy_usd == 0.75
+                && task.spend.priced_tokens == 6
+                && task.spend.attributed_usage_rows == 3));
+        };
+        run(&mut tasks, &manifest, "[]", now, &[12, now]);
+        manifest.global_files[1].path = "agg_task_usage/dt=1970-01-03/g2.parquet".into();
+        manifest.generation += 1;
+        run(&mut tasks, &manifest, "[]", now, &[now]);
+        for index in [0, 2, 3, 4, 5] {
+            manifest.global_files[index].generation += 1;
+            run(&mut tasks, &manifest, "[]", now, &[12, now]);
+        }
+        manifest.active_price_version = Some("another-price".into());
+        run(&mut tasks, &manifest, "[]", now, &[12, now]);
+        run(&mut tasks, &manifest, "[{}]", now, &[12, now]);
+        tasks[0].opening.1 = &other_opening;
+        run(&mut tasks, &manifest, "[{}]", now, &[12, now]);
+        tasks[0].closed = Some(13);
+        tasks[0].end = 13;
+        run(&mut tasks, &manifest, "[{}]", now, &[13, now]);
+        run(&mut tasks, &manifest, "[{}]", now, &[now]);
+    }
+
+    #[test]
+    fn task_evidence_cache_tracks_requested_keys_and_published_files() {
+        let mut manifest = Manifest::empty();
+        manifest.global_files = vec![
+            published("dim_t3_thread", "dim_t3_thread/g1.parquet", 1),
+            published("fact_t3_run", "fact_t3_run/g1.parquet", 1),
+            published("fact_t3_wait", "fact_t3_wait/g1.parquet", 1),
+            published("dim_price", "dim_price/g1.parquet", 1),
+        ];
+        let cache = TaskCache::default();
+        let lookups = std::cell::Cell::new(0);
+        let load = |manifest: &Manifest, parent: &str, pilot: &str| {
+            cache
+                .evidence(
+                    manifest,
+                    EvidenceKeys {
+                        parents: vec![("host".into(), parent.into(), parent.into())],
+                        pilots: vec![pilot.into()],
+                        all_threads: false,
+                    },
+                    |_| {
+                        lookups.set(lookups.get() + 1);
+                        Ok(query_result(vec![run_evidence_row("pilot_run", &[pilot])]))
+                    },
+                )
+                .unwrap()
+        };
+        let first = load(&manifest, "manager", "r:worker");
+        manifest.generation += 1;
+        manifest.global_files[3].generation += 1;
+        assert!(Arc::ptr_eq(&first, &load(&manifest, "manager", "r:worker")));
+        assert_eq!(lookups.get(), 1);
+        assert!(!Arc::ptr_eq(&first, &load(&manifest, "manager", "r:other")));
+        assert!(!Arc::ptr_eq(&first, &load(&manifest, "other", "r:worker")));
+        for index in 0..3 {
+            manifest.global_files[index].generation += 1;
+            assert!(!Arc::ptr_eq(
+                &first,
+                &load(&manifest, "manager", "r:worker")
+            ));
+        }
+        assert_eq!(lookups.get(), 6);
     }
 
     #[test]
@@ -780,6 +1173,7 @@ mod tests {
             first: Some(MINUTE),
             second: None,
             count: None,
+            requested: None,
         }];
         let evidence = TaskEvidence {
             replies: &replies,
@@ -890,9 +1284,9 @@ mod tests {
         let keys: Vec<_> = (0..2_501)
             .map(|index| format!("r:00000000-0000-4000-8000-{index:012}"))
             .collect();
-        let measured = evidence_request(0, 0, MINUTE, true, None, &keys[..2_219], true);
+        let measured = task_evidence_request(&EvidenceKeys::default(), &keys[..2_219], true);
         let bytes = serde_json::to_vec(&measured).unwrap().len();
-        assert!((80_000..95_000).contains(&bytes), "{bytes} request bytes");
+        assert!((80_000..100_000).contains(&bytes), "{bytes} request bytes");
 
         let long_keys: Vec<_> = keys.iter().map(|key| key.repeat(7)).collect();
         for (keys, expected_queries, truncate_first) in [
@@ -903,9 +1297,10 @@ mod tests {
             let mut queries = 0;
             let mut results = Vec::new();
             load_task_evidence(
-                keys,
-                0,
-                MINUTE,
+                &EvidenceKeys {
+                    pilots: keys.to_vec(),
+                    ..EvidenceKeys::default()
+                },
                 |request| {
                     queries += 1;
                     assert!(serde_json::to_vec(request).unwrap().len() <= MAX_REQUEST_BYTES);
@@ -971,6 +1366,7 @@ mod tests {
             json!(vec![0; ids.len()]),
             json!(vec![MINUTE; ids.len()]),
             json!(vec![1; ids.len()]),
+            json!(vec![0; ids.len()]),
         ]
     }
 
@@ -1010,6 +1406,7 @@ mod tests {
             first: Some(-MINUTE),
             second: Some(4 * MINUTE),
             count: Some(1),
+            requested: Some(-MINUTE),
         })
         .unwrap();
         assert_eq!(active_minutes(&task, [&run, &run].into_iter()), 3.0);
