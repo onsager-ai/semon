@@ -5,15 +5,15 @@ use std::{
 };
 
 use chrono::{DateTime, Utc};
-use semon_asi::projection::t3::{PromptTriageEntry, Snapshot};
+use semon_asi::projection::t3::PromptTriageEntry;
 use serde_json::{Value, json};
 
 use crate::{
     analytics_api::Reports,
     analytics_pilot_attempts::median,
     analytics_t3_snapshots::{
-        DAY_MS, Evidence, Filters, LaneMap, Threads, evidence, evidence_request, local_host,
-        messages, minutes, timestamp,
+        DAY_MS, Evidence, Filters, LaneMap, Snapshots, Threads, evidence, evidence_request,
+        local_host, messages, minutes, timestamp,
     },
     analytics_tasks::is_response,
 };
@@ -140,11 +140,7 @@ impl<'a> ReportRows<'a> {
         [&mut self.summary[bucket], &mut counts[bucket]]
     }
 
-    fn collect_messages(
-        &mut self,
-        context: &Context<'a>,
-        snapshots: &'a BTreeMap<String, Snapshot>,
-    ) {
+    fn collect_messages(&mut self, context: &Context<'a>, snapshots: &'a Snapshots) {
         let mut answers = BTreeMap::<&str, Vec<i64>>::new();
         let messages = messages(snapshots);
         for (_, row) in &messages {
@@ -338,7 +334,7 @@ fn audit(dir: Option<&Path>, window: &Window, days: i64) -> Vec<PromptTriageEntr
 fn triage<'a>(
     rows: &mut ReportRows<'a>,
     context: &Context<'a>,
-    snapshots: &'a BTreeMap<String, Snapshot>,
+    snapshots: &'a Snapshots,
     local: &'a str,
     audit: &[PromptTriageEntry],
 ) -> Value {
@@ -395,6 +391,7 @@ pub(crate) fn report(
         false,
         chief.as_deref(),
         &[],
+        true,
     );
     let result = backend.query(&manifest, &request)?;
     let rows = evidence(&result)?;
@@ -481,10 +478,11 @@ mod tests {
         assert_eq!(audit.len(), 1);
         let snapshots = BTreeMap::from([(
             "local".to_owned(),
-            Snapshot {
+            semon_asi::projection::t3::Snapshot {
                 prompt_triage: audit.clone(),
-                ..Snapshot::default()
-            },
+                ..Default::default()
+            }
+            .into(),
         )]);
         let params = BTreeMap::new();
         let filters = Filters::parse(&params, 7, &[]).unwrap();

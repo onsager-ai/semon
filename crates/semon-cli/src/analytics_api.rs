@@ -1,18 +1,27 @@
 //! Curated, body-free reports shared by the CLI and receiver.
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     env,
+    ffi::OsString,
     fs::{self, OpenOptions},
     io::{self, Read},
     path::{Path, PathBuf},
+    sync::{Arc, Mutex},
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use semon_asi::query::{self, QueryResult, Request};
+use semon_asi::{
+    Manifest,
+    query::{self, QueryResult, Request},
+};
 use semon_sessions::ViewerAnalytics;
 use serde_json::{Value, json};
 
-use crate::{AnalyticsReport, AnalyticsSettings, ReportAdmission, admit_report_store};
+use crate::{
+    ANALYTICS_NAMESPACE_FILE, AnalyticsReport, AnalyticsSettings, ReportAdmission,
+    admit_report_store,
+    analytics_t3_snapshots::{SnapshotCache, Snapshots},
+};
 
 const SPEND_SQL: &str = concat!(
     include_str!("analytics_report_common.sql"),
@@ -25,6 +34,223 @@ const COMPLETENESS_SQL: &str = concat!(
 pub(crate) const CONFIG_LIMIT: u64 = 128 * 1024;
 pub(crate) const FACTS_LIMIT: u64 = 16 * 1024 * 1024;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct FileStamp {
+    pub(crate) len: u64,
+    modified: SystemTime,
+    #[cfg(unix)]
+    unix: (u64, u64, i64, i64),
+}
+
+impl FileStamp {
+    pub(crate) fn regular(metadata: &fs::Metadata) -> io::Result<Self> {
+        if !metadata.is_file() {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        Ok(Self {
+            len: metadata.len(),
+            modified: metadata.modified()?,
+            // ctime also notices in-place edits that restore mtime.
+            #[cfg(unix)]
+            unix: (
+                metadata.dev(),
+                metadata.ino(),
+                metadata.ctime(),
+                metadata.ctime_nsec(),
+            ),
+        })
+    }
+}
+
+fn named_file(path: &Path) -> io::Result<Option<FileStamp>> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => FileStamp::regular(&metadata).map(Some),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn real_directory(path: &Path) -> io::Result<()> {
+    if !fs::symlink_metadata(path)?.is_dir() {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(())
+}
+
+#[derive(Debug, Eq, PartialEq)]
+struct AdmissionInputs {
+    files: Vec<Option<FileStamp>>,
+    received: Option<BTreeSet<OsString>>,
+}
+
+impl AdmissionInputs {
+    fn read(index: &Path, root: &Path) -> io::Result<Self> {
+        let ancestors: Vec<_> = root
+            .ancestors()
+            .filter(|path| !path.as_os_str().is_empty())
+            .collect();
+        for path in ancestors.into_iter().rev() {
+            real_directory(path)?;
+        }
+        let analytics = root.join("analytics");
+        real_directory(&analytics)?;
+        let state = index.parent().ok_or(io::ErrorKind::InvalidInput)?;
+        let mut files = vec![
+            named_file(&analytics.join("manifest.json"))?,
+            named_file(&state.join(ANALYTICS_NAMESPACE_FILE))?,
+            named_file(&root.join("analytics.lock"))?,
+        ];
+        let received = root.join("received-indexes");
+        match real_directory(&received) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok(Self {
+                    files,
+                    received: None,
+                });
+            }
+            Err(error) => return Err(error),
+        }
+        let entries = fs::read_dir(&received)?
+            .map(|entry| entry.map(|entry| entry.file_name()))
+            .collect::<io::Result<BTreeSet<_>>>()?;
+        for name in &entries {
+            if name.to_str().is_some_and(semon_sessions::machine_id::valid) {
+                let dir = received.join(name);
+                real_directory(&dir)?;
+                files.push(named_file(&dir.join(ANALYTICS_NAMESPACE_FILE))?);
+            }
+        }
+        Ok(Self {
+            files,
+            received: Some(entries),
+        })
+    }
+}
+
+// Shared admission validates published files, including private provenance and
+// the live map. Recheck these paths even when the custody files are unchanged.
+struct PublishedInputs(Vec<(PathBuf, Option<FileStamp>)>);
+
+impl PublishedInputs {
+    fn read(root: &Path, manifest: &Manifest) -> Option<Self> {
+        let analytics = root.join("analytics");
+        // Stamp the partition manifests before using their file lists.
+        let mut inputs = Self::stamp(
+            &analytics,
+            manifest
+                .partitions
+                .values()
+                .map(|reference| analytics.join(&reference.manifest_path))
+                .collect(),
+        )?;
+        let partitions = semon_asi::store::read_partitions(root, manifest).ok()?;
+        inputs.extend(Self::stamp(
+            &analytics,
+            manifest
+                .global_files
+                .iter()
+                .chain(partitions.values().flat_map(|partition| &partition.files))
+                .map(|file| analytics.join(&file.path))
+                .chain(
+                    manifest
+                        .partitions
+                        .values()
+                        .map(|reference| analytics.join(&reference.live_map)),
+                )
+                .collect(),
+        )?);
+        Some(Self(inputs))
+    }
+
+    fn stamp(
+        analytics: &Path,
+        files: BTreeSet<PathBuf>,
+    ) -> Option<Vec<(PathBuf, Option<FileStamp>)>> {
+        let dirs: BTreeSet<_> = files
+            .iter()
+            .flat_map(|path| {
+                path.ancestors()
+                    .skip(1)
+                    .take_while(|parent| *parent != analytics)
+            })
+            .collect();
+        // Sort parents before children, so a symlinked directory is always
+        // refused before considering any file beneath it.
+        let mut inputs = Vec::with_capacity(files.len() + dirs.len());
+        for dir in dirs {
+            real_directory(dir).ok()?;
+            inputs.push((dir.to_owned(), None));
+        }
+        for path in files {
+            let stamp = named_file(&path).ok()??;
+            inputs.push((path, Some(stamp)));
+        }
+        Some(inputs)
+    }
+
+    fn unchanged(&self) -> bool {
+        self.0.iter().all(|(path, stamp)| match stamp {
+            Some(_) => named_file(path).is_ok_and(|actual| actual == *stamp),
+            None => real_directory(path).is_ok(),
+        })
+    }
+}
+
+struct AdmittedManifest {
+    inputs: AdmissionInputs,
+    published: PublishedInputs,
+    manifest: Arc<Manifest>,
+}
+
+#[derive(Default)]
+struct ManifestCache(Mutex<Option<AdmittedManifest>>);
+
+impl ManifestCache {
+    fn load(&self, index: &Path, root: &Path) -> Result<Arc<Manifest>, Value> {
+        let error = || unavailable("store");
+        let mut cache = self.0.lock().map_err(|_| error())?;
+        let inputs = AdmissionInputs::read(index, root);
+        if let Ok(inputs) = &inputs
+            && let Some(cached) = &*cache
+            && &cached.inputs == inputs
+            && cached.published.unchanged()
+        {
+            return Ok(Arc::clone(&cached.manifest));
+        }
+        *cache = None;
+        let maybe_published = inputs.as_ref().ok().and_then(|inputs| {
+            if inputs.received.is_none() {
+                return Some((None, PublishedInputs(Vec::new())));
+            }
+            let (snapshot, _) = semon_asi::store::read_manifest_with_mtime(root).ok()??;
+            let published = PublishedInputs::read(root, &snapshot)?;
+            Some((Some(snapshot), published))
+        });
+        let (manifest, _) = admit_report_store(index, root, ReportAdmission::Data)
+            .map_err(|_| error())?
+            .ok_or_else(error)?;
+        let inputs = inputs.map_err(|_| error())?;
+        let manifest = Arc::new(manifest);
+        if let Some((before, published)) = maybe_published
+            && before
+                .as_ref()
+                .is_none_or(|before| before == manifest.as_ref())
+            && AdmissionInputs::read(index, root).is_ok_and(|after| after == inputs)
+            && published.unchanged()
+        {
+            *cache = Some(AdmittedManifest {
+                inputs,
+                published,
+                manifest: Arc::clone(&manifest),
+            });
+        }
+        Ok(manifest)
+    }
+}
+
 pub(crate) struct Reports {
     executable: PathBuf,
     index_path: PathBuf,
@@ -33,6 +259,8 @@ pub(crate) struct Reports {
     lane_map: Option<PathBuf>,
     pilot_events: Option<PathBuf>,
     triage_dir: Option<PathBuf>,
+    manifest_cache: ManifestCache,
+    snapshots_cache: SnapshotCache,
 }
 
 impl Reports {
@@ -56,6 +284,8 @@ impl Reports {
             triage_dir: settings
                 .triage_dir
                 .or_else(|| env_path("SEMON_PROMPT_TRIAGE_DIR")),
+            manifest_cache: ManifestCache::default(),
+            snapshots_cache: SnapshotCache::default(),
         })
     }
 
@@ -80,11 +310,8 @@ impl Reports {
         hosts
     }
 
-    pub(crate) fn manifest(&self) -> Result<semon_asi::Manifest, Value> {
-        admit_report_store(&self.index_path, &self.store_root, ReportAdmission::Data)
-            .map_err(|_| unavailable("store"))?
-            .map(|(manifest, _)| manifest)
-            .ok_or_else(|| unavailable("store"))
+    pub(crate) fn manifest(&self) -> Result<Arc<Manifest>, Value> {
+        self.manifest_cache.load(&self.index_path, &self.store_root)
     }
 
     pub(crate) fn query(
@@ -117,8 +344,9 @@ impl Reports {
         manifest: &semon_asi::Manifest,
         since_ms: i64,
         through_ms: i64,
-    ) -> Result<BTreeMap<String, semon_asi::projection::t3::Snapshot>, Value> {
+    ) -> Result<Snapshots, Value> {
         crate::analytics_t3_snapshots::load_window(
+            &self.snapshots_cache,
             &self.store_root,
             &self.index_path,
             self.machines.as_deref(),

@@ -1,5 +1,11 @@
 //! Body-free T3 inputs and shared attribution for curated analytics reports.
-use std::{collections::BTreeMap, path::Path};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    fs::{self, File},
+    io,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+};
 
 use chrono::{DateTime, SecondsFormat, Utc};
 use semon_asi::{
@@ -7,9 +13,10 @@ use semon_asi::{
     projection::t3::{Snapshot, WbMessage, valid_token},
     query::{self, QueryResult, Request},
 };
+use semon_sessions::t3_sidecar;
 use serde_json::{Value, json};
 
-use crate::analytics_api::{read_lanes, unavailable};
+use crate::analytics_api::{FileStamp, read_lanes, unavailable};
 
 pub(crate) const DAY_MS: i64 = 86_400_000;
 
@@ -26,25 +33,103 @@ pub(crate) fn normalize(host: &str) -> String {
     host.trim().to_lowercase()
 }
 
+pub(crate) type Snapshots = BTreeMap<String, Arc<Snapshot>>;
+
+#[derive(Default)]
+pub(crate) struct SnapshotCache(Mutex<VecDeque<CachedSnapshot>>);
+
+struct CachedSnapshot {
+    path: PathBuf,
+    stamp: FileStamp,
+    snapshot: Arc<Snapshot>,
+}
+
+impl SnapshotCache {
+    pub(crate) fn load(
+        &self,
+        path: &Path,
+        decode: impl FnOnce(&File) -> io::Result<Snapshot>,
+    ) -> io::Result<Option<Arc<Snapshot>>> {
+        const MAX_ENTRIES: usize = 32;
+        const MAX_INPUT_BYTES: u64 = 48 * 1024 * 1024;
+        // The descriptor-bound open also refuses links in parent directories.
+        let input = semon_sessions::open_read_only_input(path).and_then(|file| {
+            let stamp = FileStamp::regular(&fs::symlink_metadata(path)?)?;
+            if stamp != FileStamp::regular(&file.metadata()?)? {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            Ok((file, stamp))
+        });
+        let mut entries = self
+            .0
+            .lock()
+            .map_err(|_| io::Error::other("snapshot cache"))?;
+        let previous = entries
+            .iter()
+            .position(|entry| entry.path == path)
+            .and_then(|index| entries.remove(index));
+        let (file, stamp) = match input {
+            Ok(input) => input,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        if let Some(entry) = previous.filter(|entry| entry.stamp == stamp) {
+            let snapshot = Arc::clone(&entry.snapshot);
+            entries.push_back(entry);
+            return Ok(Some(snapshot));
+        }
+
+        let snapshot = Arc::new(decode(&file)?);
+        if stamp != FileStamp::regular(&file.metadata()?)? {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        if stamp.len <= MAX_INPUT_BYTES {
+            let mut retained = entries.iter().map(|entry| entry.stamp.len).sum::<u64>();
+            while entries.len() >= MAX_ENTRIES || retained + stamp.len > MAX_INPUT_BYTES {
+                retained -= entries
+                    .pop_front()
+                    .expect("cache has entries to evict")
+                    .stamp
+                    .len;
+            }
+            entries.push_back(CachedSnapshot {
+                path: path.to_owned(),
+                stamp,
+                snapshot: Arc::clone(&snapshot),
+            });
+        }
+        Ok(Some(snapshot))
+    }
+}
+
 pub(crate) fn load_window(
+    snapshots_cache: &SnapshotCache,
     root: &Path,
     cache: &Path,
     machines: Option<&Path>,
     manifest: &Manifest,
     since_ms: i64,
     through_ms: i64,
-) -> Result<BTreeMap<String, Snapshot>, Value> {
+) -> Result<Snapshots, Value> {
     let mut snapshots = BTreeMap::new();
-    let local =
-        semon_sessions::t3_sidecar::load_local_t3_sidecar_window(root, since_ms, through_ms)
-            .map_err(|_| unavailable("t3_telemetry"))?;
+    let local = match t3_sidecar::load_local_t3_sidecar_shards(root, since_ms, through_ms) {
+        Ok(Some(snapshot)) => Ok(Some(Arc::new(snapshot))),
+        Ok(None) => snapshots_cache.load(&root.join(t3_sidecar::HOT_FILE), t3_sidecar::decode_hot),
+        Err(error) => Err(error),
+    }
+    .map_err(|_| unavailable("t3_telemetry"))?;
     if let Some(local) = local {
         snapshots.insert(local_host(), local);
     }
     if let Some(machines) = machines {
         snapshots.extend(
-            crate::materialize::received_report_snapshots(machines, cache, manifest)
-                .map_err(|_| unavailable("t3_telemetry"))?,
+            crate::materialize::received_report_snapshots(
+                machines,
+                cache,
+                manifest,
+                snapshots_cache,
+            )
+            .map_err(|_| unavailable("t3_telemetry"))?,
         );
     }
     Ok(snapshots)
@@ -155,7 +240,7 @@ struct Thread {
 }
 
 impl Threads {
-    pub(crate) fn from_snapshots(snapshots: &BTreeMap<String, Snapshot>) -> Self {
+    pub(crate) fn from_snapshots(snapshots: &Snapshots) -> Self {
         let mut threads = Self::default();
         for (host, snapshot) in snapshots {
             for thread in &snapshot.threads {
@@ -216,7 +301,7 @@ impl Threads {
     }
 }
 
-pub(crate) fn messages(snapshots: &BTreeMap<String, Snapshot>) -> Vec<(&str, &WbMessage)> {
+pub(crate) fn messages(snapshots: &Snapshots) -> Vec<(&str, &WbMessage)> {
     let mut rows: Vec<_> = snapshots
         .iter()
         .flat_map(|(host, snapshot)| {
@@ -288,7 +373,19 @@ pub(crate) fn evidence_request(
     tasks: bool,
     chief: Option<&str>,
     pilot_keys: &[String],
+    base_evidence: bool,
 ) -> Request {
+    // Keep common IDs compact on the JSON wire. Send a JSON array for IDs
+    // needing escaping so even commas, quotes, and whitespace round-trip.
+    let packed_keys = if !pilot_keys.is_empty()
+        && pilot_keys.iter().all(|key| {
+            key.bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b":-._".contains(&byte))
+        }) {
+        pilot_keys.join(",")
+    } else {
+        serde_json::to_string(pilot_keys).expect("pilot keys serialize")
+    };
     Request {
         query: include_str!("analytics_communication.sql").to_owned(),
         params: vec![
@@ -297,7 +394,8 @@ pub(crate) fn evidence_request(
             json!(now),
             json!(u8::from(tasks)),
             json!(chief),
-            json!(serde_json::to_string(pilot_keys).expect("pilot keys serialize")),
+            json!(packed_keys),
+            json!(u8::from(base_evidence)),
         ],
         timeout_ms: 8_000,
         limit: 10_000,
@@ -357,4 +455,39 @@ pub(crate) fn evidence(result: &QueryResult) -> Result<Vec<Evidence<'_>>, Value>
         }
     }
     Ok(rows)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snapshot_cache_invalidates_replaced_removed_and_symlinked_files() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("t3-telemetry.json");
+        let cache = SnapshotCache::default();
+        fs::write(&path, serde_json::to_vec(&Snapshot::default()).unwrap()).unwrap();
+        let first = cache.load(&path, t3_sidecar::decode_hot).unwrap().unwrap();
+        let hit = cache
+            .load(&path, |_| panic!("unchanged snapshot was decoded twice"))
+            .unwrap()
+            .unwrap();
+        assert!(Arc::ptr_eq(&first, &hit));
+
+        let stage = temp.path().join("stage.json");
+        fs::write(&stage, b"{}").unwrap();
+        fs::rename(&stage, &path).unwrap();
+        assert!(cache.load(&path, t3_sidecar::decode_hot).is_err());
+        fs::write(&path, serde_json::to_vec(&Snapshot::default()).unwrap()).unwrap();
+        let next = cache.load(&path, t3_sidecar::decode_hot).unwrap().unwrap();
+        assert!(!Arc::ptr_eq(&first, &next));
+
+        fs::rename(&path, &stage).unwrap();
+        symlink(&stage, &path).unwrap();
+        assert!(cache.load(&path, t3_sidecar::decode_hot).is_err());
+        fs::remove_file(&path).unwrap();
+        assert!(cache.load(&path, t3_sidecar::decode_hot).unwrap().is_none());
+    }
 }

@@ -357,6 +357,7 @@ fn task_and_communication_reports_join_three_body_free_hosts() {
         json!(0),
         json!("chief"),
         json!("[]"),
+        json!(1),
     ];
     let communication = semon_asi::query::run(Path::new(SEMON), &root, &query).unwrap();
     assert_eq!(communication.asi_schema_version, 10);
@@ -369,9 +370,19 @@ fn task_and_communication_reports_join_three_body_free_hosts() {
         "job_kind":"repo-change", "tier":"sol", "model":"fixture",
         "parent_thread_id":"manager", "child_run_id":"worker-run", "child_thread_id":"worker"
     });
+    let mut events = format!("{dispatch}\n");
+    for index in 0..2_500 {
+        use std::fmt::Write;
+
+        let mut other = dispatch.clone();
+        other["attempt_id"] = json!(format!("unmatched-{index}"));
+        other["child_run_id"] = json!(format!("00000000-0000-4000-8000-{index:012}"));
+        other["child_thread_id"] = Value::Null;
+        writeln!(events, "{other}").unwrap();
+    }
     home.write(
         "semon-state/agent-workbench/pilot-events.jsonl",
-        format!("{dispatch}\n").as_bytes(),
+        events.as_bytes(),
     );
     home.write(
         "semon-state/agent-workbench/lane-map.json",

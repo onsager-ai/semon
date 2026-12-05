@@ -2130,13 +2130,22 @@ fn admit_report_store(
     }
     #[cfg(not(feature = "asi-query"))]
     let _ = admission;
-    let manifest = if store_root.join("received-indexes").exists() {
-        semon_sessions::analytics::qualify_shared(store_root)
-            .map_err(|error| format!("analytics coverage: {error}"))?
-    } else {
-        admit_coverage_store(index_path, store_root)?;
-        semon_asi::read_manifest(store_root)
-            .map_err(|error| format!("analytics coverage: {error}"))?
+    let received = store_root.join("received-indexes");
+    let manifest = match std::fs::symlink_metadata(&received) {
+        Ok(metadata) if metadata.is_dir() => semon_sessions::analytics::qualify_shared(store_root)
+            .map_err(|error| format!("analytics coverage: {error}"))?,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            admit_coverage_store(index_path, store_root)?;
+            semon_asi::read_manifest(store_root)
+                .map_err(|error| format!("analytics coverage: {error}"))?
+        }
+        Err(error) => return Err(format!("analytics coverage: {error}")),
+        Ok(_) => {
+            return Err(format!(
+                "analytics coverage refuses {}: not a real directory",
+                received.display()
+            ));
+        }
     };
     Ok(manifest.map(|manifest| (manifest, None)))
 }
@@ -2173,6 +2182,18 @@ fn admit_coverage_store(
                     directory.display()
                 ));
             }
+        }
+    }
+    let manifest = store_root.join("analytics/manifest.json");
+    match std::fs::symlink_metadata(&manifest) {
+        Ok(metadata) if metadata.is_file() => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(format!("analytics coverage: {error}")),
+        Ok(_) => {
+            return Err(format!(
+                "analytics coverage refuses {}: not a regular file",
+                manifest.display()
+            ));
         }
     }
     semon_sessions::read_analytics_namespace(state_dir)
