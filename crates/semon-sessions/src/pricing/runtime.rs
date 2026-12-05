@@ -1,8 +1,6 @@
 //! Public reference data only: no provider credentials or native source access.
 mod backfill;
 
-#[cfg(test)]
-pub(crate) use backfill::backfill_at;
 pub use backfill::{BackfillStats, backfill_history};
 
 use super::history::{self, History, Kind, Rates, Selector};

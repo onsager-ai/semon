@@ -1219,7 +1219,10 @@ mod tests {
         let mut unpriced = old.steps[0].clone();
         unpriced.step_uid = format!("{}/s/unpriced", old.session_uid);
         old.steps.push(unpriced);
-        let dead = old.clone();
+        let mut dead = old.clone();
+        // V10 reuses identical event rows across session generations. Change an
+        // event field outside the billing evidence so both generations are written.
+        dead.steps[0].ok = Some(false);
         let receipt = export_v5_pricing_fixture(&bundle, [dead, old.clone()], |generation, row| {
             (row == 0).then_some(if generation == 1 { 10.0 } else { 0.125 })
         });
@@ -1250,11 +1253,12 @@ mod tests {
         );
         assert!(overrides[0].override_version.starts_with("custody-v5:"));
 
-        let step_file = receipt
+        let mut step_files = receipt
             .files
             .iter()
-            .find(|file| file.path.starts_with("analytics/fact_step/"))
-            .unwrap();
+            .filter(|file| file.path.starts_with("analytics/fact_step/"));
+        let step_file = step_files.next().unwrap();
+        assert_eq!(step_files.count(), 1);
         fs::write(bundle.join(&step_file.path), b"changed").unwrap();
         assert!(HistoricalPrices::read(&bundle, NAMESPACE, "producer").is_err());
     }
