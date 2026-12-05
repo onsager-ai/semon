@@ -172,15 +172,32 @@ fn analytics_amendment(tx: &Transaction<'_>, source: i64) -> rusqlite::Result<()
     )
 }
 
-pub(super) fn analytics_invalidate(tx: &Transaction<'_>, source: i64) -> rusqlite::Result<()> {
+pub(super) fn analytics_retirement(
+    tx: &Transaction<'_>,
+    source: i64,
+    native_id: &str,
+) -> rusqlite::Result<()> {
     let revision = next_revision(tx)?;
     clear_amendment(tx, source)?;
+    // The dimension and component can disappear before a reader sees this
+    // revision. Keep their old identity and member keys in the delta log.
     put(
         tx,
         "INSERT INTO meta VALUES('warehouse_analytics_revision',?1),
-                                ('warehouse_analytics_invalidated_at',?1)
+           (?2,(SELECT json_object('source',d.source,'harness',d.harness,'id',?4,
+                         'lineage',d.lineage,'owner',g.owner=d.source,'peers',(
+                           SELECT json_group_array(m.source) FROM lineage_member root
+                           CROSS JOIN lineage_member m ON m.component=root.component
+                           WHERE root.source=d.source AND m.source<>d.source))
+                FROM dim_session d JOIN lineage_member m USING(source)
+                JOIN lineage_group g ON g.id=m.component WHERE d.source=?3))
          ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-        [revision.to_string()],
+        params![
+            revision.to_string(),
+            format!("warehouse_analytics_change/{revision:020}"),
+            source,
+            native_id
+        ],
     )
 }
 
@@ -300,7 +317,7 @@ pub(super) fn write(
     path: &str,
     ledger: &Ledger,
     index: &FileIndex,
-    append: bool,
+    append_from: Option<&Ledger>,
     previous_sidecar: Option<&crate::native_sidecar::ClaudeSidecar>,
     measurements: &mut Measurements,
 ) -> rusqlite::Result<()> {
@@ -320,8 +337,19 @@ pub(super) fn write(
     #[cfg(test)]
     let fact_started = SCALE_TIMING.with(|timing| timing.get().map(|_| std::time::Instant::now()));
     let encoded_ledger = json(ledger)?;
-    let (source, retired, ledger_changed) =
-        source(tx, path, batch.harness, &encoded_ledger, append)?;
+    let (source, retired, ledger_changed) = source(
+        tx,
+        path,
+        batch.harness,
+        &encoded_ledger,
+        append_from.is_some(),
+    )?;
+    let stat_rebind = append_from.is_some_and(|old| {
+        old.can_rebind_stat(&ledger.stat)
+            && old.offset == ledger.offset
+            && old.prefix == ledger.prefix
+            && old.tail == ledger.tail
+    });
     let cursor: Option<(i64, i64)> = tx
         .prepare_cached("SELECT pos,sidecar_revision FROM maintenance_cursor WHERE source=?1")?
         .query_row([source], |row| Ok((row.get(0)?, row.get(1)?)))
@@ -434,7 +462,7 @@ pub(super) fn write(
          WHERE maintenance_cursor.pos<>excluded.pos OR maintenance_cursor.sidecar_revision<>excluded.sidecar_revision
             OR maintenance_cursor.eof_witness IS NOT excluded.eof_witness",
     )?.execute(params![source,int(ledger.offset),sidecar_revision,eof_witness])?;
-    if !prefix_changed && (metadata_changed != 0 || ledger_changed) {
+    if !prefix_changed && (metadata_changed != 0 || (ledger_changed && !stat_rebind)) {
         analytics_amendment(tx, source)?;
     }
     measurements.record("warehouse_maintenance", started, 1);

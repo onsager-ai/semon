@@ -856,8 +856,18 @@ impl Ledger {
         self.stat.dev == stat.dev
             && self.stat.ino == stat.ino
             && self.offset <= stat.size
-            && consumed_hashes(file, self.offset)
-                .is_ok_and(|(prefix, tail)| prefix == self.prefix && tail == self.tail)
+            && self.matches_consumed_bytes(file)
+    }
+
+    fn matches_consumed_bytes(&self, file: &mut LogFile) -> bool {
+        consumed_hashes(file, self.offset)
+            .is_ok_and(|(prefix, tail)| prefix == self.prefix && tail == self.tail)
+    }
+
+    pub(super) fn can_rebind_stat(&self, stat: &Stat) -> bool {
+        (self.stat.dev, self.stat.ino) != (stat.dev, stat.ino)
+            && self.offset == self.stat.size
+            && self.offset == stat.size
     }
 }
 
@@ -3439,7 +3449,13 @@ fn scan_file_inner(
                     .as_ref()
                     .and_then(|store| store.append_evidence(&key).ok().flatten())
                     .is_some_and(|evidence| evidence.qualifies(&ledger.stat, &stat));
-            if ledger.stat == stat || evidence || ledger.resumes(&stat, &mut file) {
+            // Receive may install the same complete log at a new inode.
+            // A partial final line has native semantics outside this proof.
+            if ledger.stat == stat
+                || evidence
+                || ledger.resumes(&stat, &mut file)
+                || (ledger.can_rebind_stat(&stat) && ledger.matches_consumed_bytes(&mut file))
+            {
                 match cache.base(&key, ledger)? {
                     Base::Found(index) => {
                         cache.require_usage_store(&index)?;

@@ -398,12 +398,13 @@ impl WarehouseAnalyticsInput {
         }
         sqlite::qualify(&connection, &storage_namespace)
             .map_err(|_| rusqlite::Error::InvalidQuery)?;
+        // A paused cursor can still refer to the highest source after it retires.
         let (incarnation, revision, invalidated_at, through) = connection.query_row(
             &format!(
                 "SELECT (SELECT value FROM meta WHERE key='incarnation'),
                         {},
                         coalesce((SELECT CAST(value AS INTEGER) FROM meta WHERE key='warehouse_analytics_invalidated_at'),0),
-                        coalesce((SELECT max(source) FROM warehouse_current),0)",
+                        coalesce((SELECT max(source) FROM warehouse_source),0)",
                 store::warehouse::ANALYTICS_REVISION
             ),
             [],
@@ -564,7 +565,7 @@ impl WarehouseAnalyticsInput {
         let mut statement = self.connection.prepare_cached(&format!(
             "SELECT d.source,d.harness,d.native_id,d.lineage,d.parent_id,
                     coalesce(json_extract(header.metadata,'$.guardian_review'),0),
-                    coalesce(d.last_ts,0)
+                    coalesce(d.last_ts,0),0
              FROM dim_session d
              LEFT JOIN fact_session_observation header ON header.source=d.source
                  AND header.pos=-1 AND header.block=0 AND header.kind='header' AND header.occurrence=0
@@ -727,6 +728,15 @@ impl AnalyticsInput for WarehouseAnalyticsInput {
         for owner in owners.iter().take(budget.max_sessions) {
             self.control.check_sqlite()?;
             let uid = owner.uid(&self.namespace);
+            if owner.missing {
+                changes.push(SessionChange::SourceMissing {
+                    session_uid: uid,
+                    retained_at_origin: false,
+                });
+                after_owner = Some(owner);
+                visited += 1;
+                continue;
+            }
             match self.read_session(owner, uid.clone(), receipts)? {
                 Some(session) => {
                     if visited != 0 && session.steps.len() > budget.max_steps.saturating_sub(steps)
@@ -826,6 +836,7 @@ struct Owner {
     parent_id: Option<String>,
     guardian: bool,
     last_ts: i64,
+    missing: bool,
 }
 
 impl Owner {
@@ -838,6 +849,7 @@ impl Owner {
             parent_id: row.get(4)?,
             guardian: row.get(5)?,
             last_ts: row.get(6)?,
+            missing: row.get(7)?,
         })
     }
 

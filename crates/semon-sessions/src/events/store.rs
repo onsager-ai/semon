@@ -6836,7 +6836,7 @@ fn write_index_changes_measured(
         path,
         ledger,
         index,
-        changes.is_some(),
+        changes.and(expected),
         previous_sidecar.as_ref(),
         measurements,
     )?;

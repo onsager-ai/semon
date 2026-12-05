@@ -107,8 +107,10 @@ pub(super) fn maintain(
         )?;
     }
     let session = dimension(tx, source)?.ok_or(rusqlite::Error::InvalidQuery)?;
-    if old.as_ref().is_some_and(|old| old.id != session.id) {
-        super::analytics_invalidate(tx, source)?;
+    if let Some(old) = &old
+        && old.id != session.id
+    {
+        super::analytics_retirement(tx, source, &old.id)?;
     }
     if old.is_none() {
         admit_member(tx, source, &session)?;
@@ -325,7 +327,7 @@ fn retire(tx: &Transaction<'_>, source: i64, spawn: &mut SpawnKeys) -> rusqlite:
     let Some(session) = dimension(tx, source)? else {
         return super::clear_amendment(tx, source);
     };
-    super::analytics_invalidate(tx, source)?;
+    super::analytics_retirement(tx, source, &session.id)?;
     super::identity::retire(tx, source)?;
     let old = component(tx, source)?;
     if !session.lineage {
