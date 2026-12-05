@@ -1088,12 +1088,14 @@ fn published_catalog_and_overrides_power_the_query_worker() {
         }])
         .unwrap();
 
+    let mut request = query::Request::new(
+        "SELECT list_usd, exact_usd, proxy_usd, price_basis FROM v_step_cost ORDER BY step_uid",
+    );
+    request.timeout_ms = 10_000;
     let result = query::run(
         std::path::Path::new(env!("CARGO_BIN_EXE_semon")),
         root.path(),
-        &query::Request::new(
-            "SELECT list_usd, exact_usd, proxy_usd, price_basis FROM v_step_cost ORDER BY step_uid",
-        ),
+        &request,
     )
     .unwrap();
     let rows = result.rows;
