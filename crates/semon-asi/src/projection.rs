@@ -28,6 +28,7 @@ pub enum Cell {
     Float(Option<f64>),
     Boolean(Option<bool>),
     Timestamp(Option<i64>),
+    IntegerList(Vec<i64>),
 }
 
 pub type Row = BTreeMap<&'static str, Cell>;
@@ -611,6 +612,7 @@ pub(crate) fn validate(table_name: &str, row: &Row) -> Result<()> {
             Cell::Float(value) => (Type::Float, value.is_none()),
             Cell::Boolean(value) => (Type::Boolean, value.is_none()),
             Cell::Timestamp(value) => (Type::Timestamp, value.is_none()),
+            Cell::IntegerList(_) => (Type::IntegerList, false),
         };
         if kind != column.data_type || (null && !column.nullable) {
             return Err(Error::Invalid(format!(

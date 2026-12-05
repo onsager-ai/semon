@@ -291,6 +291,7 @@ pub const FUNCTIONS: &[&str] = &[
     "list_value",
     "list_sort",
     "struct_pack",
+    "task_usage_cost",
     "json_extract",
     "json_extract_string",
     "json_valid",
@@ -744,6 +745,7 @@ fn type_name(data_type: Type) -> &'static str {
         Type::Float => "float",
         Type::Boolean => "boolean",
         Type::Timestamp => "timestamp_ms_utc",
+        Type::IntegerList => "integer_list",
     }
 }
 fn display_unit(unit: &str) -> String {

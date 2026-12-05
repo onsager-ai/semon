@@ -359,6 +359,25 @@ fn task_usage_prunes_hive_files_and_hash_joins_catalog_after_matching() {
         "{plan}"
     );
 
+    let report_plan: String = db
+        .query_row(
+            "EXPLAIN (FORMAT JSON) SELECT sum(usd) FROM task_usage_cost(?, ?, ?, ?, list_value(?))",
+            duckdb::params![
+                "1970-01-01",
+                "1970-01-03",
+                0_i64,
+                2 * 86_400_000_i64,
+                "1970-01-01"
+            ],
+            |row| row.get(1),
+        )
+        .unwrap();
+    assert!(
+        report_plan.contains(r#""Scanning Files": "1/3""#),
+        "{report_plan}"
+    );
+    assert!(report_plan.contains("HASH_JOIN"), "{report_plan}");
+
     // The selective registration path must be able to answer from the root
     // manifest alone, without opening the native file lists or live maps.
     let analytics = dir.path().join("analytics");
@@ -1008,6 +1027,7 @@ fn curated_report_request(
     hosts: &str,
     lanes: &str,
     quota: Value,
+    projected: bool,
 ) -> Request {
     const SPEND: &str = concat!(
         include_str!("../../../semon-cli/src/analytics_report_common.sql"),
@@ -1017,7 +1037,37 @@ fn curated_report_request(
         include_str!("../../../semon-cli/src/analytics_report_common.sql"),
         include_str!("../../../semon-cli/src/analytics_completeness.sql")
     );
-    let mut request = Request::new(if spend { SPEND } else { COMPLETENESS });
+    let (activity, pricing, lanes_sql) = if projected {
+        (
+            include_str!("../../../semon-cli/src/analytics_report_activity.sql"),
+            include_str!("../../../semon-cli/src/analytics_report_pricing.sql"),
+            include_str!("../../../semon-cli/src/analytics_spend_lanes.sql"),
+        )
+    } else {
+        (
+            include_str!("../../../semon-cli/src/analytics_report_activity_raw.sql"),
+            include_str!("../../../semon-cli/src/analytics_report_pricing_raw.sql"),
+            include_str!("../../../semon-cli/src/analytics_spend_lanes_raw.sql"),
+        )
+    };
+    let sql = if spend { SPEND } else { COMPLETENESS }
+        .replace("/* report activity */", activity)
+        .replace("/* report pricing */", pricing)
+        .replace("/* spend lanes */", lanes_sql)
+        .replace(
+            "/* lane key columns */",
+            if projected { "lane_key" } else { "id, is_turn" },
+        )
+        .replace("/* exact pricing dates */", "'1970-01-01', '1970-01-02'");
+    let sql = if spend && projected {
+        sql.replace(
+            "/* pricing lane key */",
+            include_str!("../../../semon-cli/src/analytics_spend_lane_key.sql"),
+        )
+    } else {
+        sql
+    };
+    let mut request = Request::new(sql);
     let day_ms = 86_400_000;
     let today = now_ms - now_ms.rem_euclid(day_ms);
     let window_start = if spend {
@@ -1109,6 +1159,7 @@ fn curated_analytics_prices_and_compares_published_usage_grains() {
             r#"{"origin-f":"build.example"}"#,
             r#"{"projects":{"build.example:/work/~main":"project lane"},"repos":{"github.com/acme/app":"repo override","github.com/acme/tools":"repo lane","aux":"slug lane"}}"#,
             json!("2026-12-02T11:00:00Z"),
+            false,
         );
         engine::execute_snapshot(&db, &manifest, &request, Instant::now())
             .unwrap()
@@ -1231,6 +1282,14 @@ fn v9_migration_preserves_curated_values_and_session_shape() {
     )
     .unwrap();
 
+    crate::Store::publish_prices_with_lock(
+        crate::WriterLock::acquire(&current).unwrap(),
+        "current",
+        &[],
+        Some(&custody),
+    )
+    .unwrap();
+
     let snapshot = crate::read_manifest(&current).unwrap().unwrap();
     let scratch = tempfile::tempdir().unwrap();
     let db = engine::setup(&current, &snapshot, scratch.path(), "1GiB").unwrap();
@@ -1260,8 +1319,8 @@ fn v9_migration_preserves_curated_values_and_session_shape() {
     assert_eq!(session_value("reported_usd"), 1.5);
     assert_eq!(session_value("usd_est"), 4.5);
 
-    let report = |spend| {
-        let request = curated_report_request(86_400_001, spend, "{}", "{}", Value::Null);
+    let report = |spend, projected| {
+        let request = curated_report_request(86_400_001, spend, "{}", "{}", Value::Null, projected);
         engine::execute_snapshot(&db, &snapshot, &request, Instant::now())
             .unwrap()
             .rows
@@ -1274,20 +1333,22 @@ fn v9_migration_preserves_curated_values_and_session_shape() {
             })
             .collect::<Vec<_>>()
     };
-    let spending = report(true);
-    let daily = spending
-        .iter()
-        .find(|(_, value)| value["label"] == "24h")
-        .unwrap();
-    assert_eq!(daily.1["exact_usd"], 1.5);
-    assert_eq!(daily.1["priced_steps"], 1);
-    let completeness = report(false);
-    let claude = completeness
-        .iter()
-        .find(|(section, value)| section == "host_provider" && value["provider"] == "claude")
-        .unwrap();
-    assert_eq!(claude.1["semon_steps_24h"], 1);
-    assert_eq!(claude.1["semon_steps_7d"], 2);
+    for projected in [false, true] {
+        let spending = report(true, projected);
+        let daily = spending
+            .iter()
+            .find(|(_, value)| value["label"] == "24h")
+            .unwrap();
+        assert_eq!(daily.1["exact_usd"], 1.5);
+        assert_eq!(daily.1["priced_steps"], 1);
+        let completeness = report(false, projected);
+        let claude = completeness
+            .iter()
+            .find(|(section, value)| section == "host_provider" && value["provider"] == "claude")
+            .unwrap();
+        assert_eq!(claude.1["semon_steps_24h"], 1);
+        assert_eq!(claude.1["semon_steps_7d"], 2);
+    }
 
     let tasks_sql = crate::read_pricing::task_usage_query(include_str!(
         "../../../semon-cli/src/analytics_tasks.sql"

@@ -313,6 +313,8 @@ pub struct Manifest {
     pub active_price_version: Option<String>,
     #[serde(default)]
     pub midday_price_dts: Vec<String>,
+    #[serde(default)]
+    pub midday_price_boundaries: BTreeMap<String, Vec<i64>>,
     /// Absent only before the first refresh of a v10 snapshot.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub price_prompt_thresholds: Option<Vec<i64>>,
@@ -350,6 +352,7 @@ impl Manifest {
             versions: Versions::default(),
             active_price_version: None,
             midday_price_dts: Vec::new(),
+            midday_price_boundaries: BTreeMap::new(),
             price_prompt_thresholds: None,
             rollup_days: BTreeMap::new(),
             global_files: Vec::new(),
@@ -383,13 +386,26 @@ impl Manifest {
 
     /// Whether each bucket on this date still has a uniform catalog selector.
     pub fn rollup_pricing_safe(&self, dt: &str, day: &crate::RollupDay) -> bool {
-        self.midday_price_dts
-            .binary_search_by(|date| date.as_str().cmp(dt))
-            .is_err()
+        self.covers_midday_prices(dt, day)
             && self
                 .price_prompt_thresholds
                 .as_deref()
                 .is_some_and(|current| day.covers_prompt_thresholds(current))
+    }
+
+    fn covers_midday_prices(&self, dt: &str, day: &crate::RollupDay) -> bool {
+        if self
+            .midday_price_dts
+            .binary_search_by(|date| date.as_str().cmp(dt))
+            .is_err()
+        {
+            return true;
+        }
+        self.midday_price_boundaries.get(dt).is_some_and(|current| {
+            current
+                .iter()
+                .all(|boundary| day.price_boundaries.binary_search(boundary).is_ok())
+        })
     }
 
     pub(crate) fn stamp_unpublished_at(&mut self, now: i64) {
@@ -1036,7 +1052,7 @@ impl<C: Clock> Store<C> {
 
     /// Rebuild missing or stale rollups, including usage buckets missing active price thresholds.
     pub fn sync_rollups(&mut self) -> Result<u64> {
-        let hydrate_metadata = self.manifest.price_prompt_thresholds.is_none()
+        let hydrate_metadata = !crate::rollups::has_price_metadata(&self.manifest)
             && self
                 .manifest
                 .files_of(crate::schema::DIM_PRICE.name)
@@ -1053,7 +1069,9 @@ impl<C: Clock> Store<C> {
         let usage_days: BTreeSet<_> = manifest
             .rollup_days
             .iter()
-            .filter(|(_, day)| !day.covers_prompt_thresholds(thresholds))
+            .filter(|(dt, day)| {
+                !day.covers_prompt_thresholds(thresholds) || !manifest.covers_midday_prices(dt, day)
+            })
             .map(|(dt, _)| dt.clone())
             .collect();
         if !hydrate_metadata
@@ -1148,7 +1166,11 @@ impl<C: Clock> Store<C> {
         for (index, item) in tables.iter().enumerate() {
             if matches!(
                 item.table.name,
-                "agg_usage_daily" | "agg_activity_daily" | "agg_task_usage" | "dim_price_override"
+                "agg_usage_daily"
+                    | "agg_activity_daily"
+                    | "agg_session_activity"
+                    | "agg_task_usage"
+                    | "dim_price_override"
             ) {
                 return Err(Error::invalid(
                     "use the dedicated publisher for derived tables or price overrides",
@@ -2093,6 +2115,11 @@ fn decode_manifest(bytes: &[u8]) -> Result<Manifest> {
         .iter()
         .any(|dt| dt == UNKNOWN_DT || !is_valid_dt(dt))
         || !strictly_sorted(&manifest.midday_price_dts)
+        || manifest.midday_price_boundaries.iter().any(|(dt, times)| {
+            manifest.midday_price_dts.binary_search(dt).is_err()
+                || times.is_empty()
+                || !crate::rollups::valid_boundaries(dt, times)
+        })
         || manifest
             .price_prompt_thresholds
             .as_ref()
@@ -2103,6 +2130,7 @@ fn decode_manifest(bytes: &[u8]) -> Result<Manifest> {
                 || day.source_generation == 0
                 || day.source_generation > manifest.generation
                 || !strictly_sorted(&day.rollup_prompt_thresholds)
+                || !crate::rollups::valid_boundaries(dt, &day.price_boundaries)
                 || day
                     .latest_turn_ms
                     .is_some_and(|ts| dt_from_ms(Some(ts)) != *dt)
@@ -2344,7 +2372,7 @@ mod tests {
 
     #[test]
     fn rollups_follow_dirty_fact_days_and_backfill_without_rewriting_facts() {
-        use crate::schema::{AGG_ACTIVITY_DAILY, AGG_USAGE_DAILY};
+        use crate::schema::{AGG_ACTIVITY_DAILY, AGG_SESSION_ACTIVITY, AGG_USAGE_DAILY};
 
         let dir = tempfile::tempdir().unwrap();
         let mut store = Store::open_with_clock(dir.path(), TestClock::new(0)).unwrap();
@@ -2367,7 +2395,7 @@ mod tests {
         assert_eq!(rows.iter().map(RecordBatch::num_rows).sum::<usize>(), 7);
 
         store.publish_prices("new-catalog", &[]).unwrap();
-        for table in [&AGG_USAGE_DAILY, &AGG_ACTIVITY_DAILY] {
+        for table in [&AGG_USAGE_DAILY, &AGG_ACTIVITY_DAILY, &AGG_SESSION_ACTIVITY] {
             assert_eq!(
                 store.manifest.files_of(table.name).next().unwrap(),
                 original.files_of(table.name).next().unwrap(),
@@ -2378,7 +2406,10 @@ mod tests {
         before.midday_price_dts.clear();
         before.price_prompt_thresholds = None;
         before.global_files.retain(|file| {
-            file.table != AGG_USAGE_DAILY.name && file.table != AGG_ACTIVITY_DAILY.name
+            !matches!(
+                file.table.as_str(),
+                "agg_usage_daily" | "agg_activity_daily" | "agg_session_activity"
+            )
         });
         commit_manifest(&store.analytics, &before).unwrap();
         drop(store);
@@ -2395,6 +2426,79 @@ mod tests {
         );
         assert!(reopened.manifest.rollups_current());
         assert_eq!(reopened.sync_rollups().unwrap(), generation);
+    }
+
+    #[test]
+    fn midday_catalog_changes_wait_for_incremental_usage_refresh() {
+        use crate::schema::{AGG_ACTIVITY_DAILY, AGG_SESSION_ACTIVITY, AGG_USAGE_DAILY};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open_with_clock(dir.path(), TestClock::new(0)).unwrap();
+        let noon = 12 * 3_600_000;
+        let mut first = update(&[(S1, 2)], "before", 0);
+        first.tables[0].batch = replace_column(
+            &first.tables[0].batch,
+            "ts",
+            Arc::new(TimestampMillisecondArray::from(vec![noon - 1, noon]).with_timezone("UTC")),
+        );
+        store.publish(&first).unwrap();
+        let before = store.manifest.clone();
+        let date = "1970-01-01";
+        store
+            .publish_prices(
+                "midday",
+                &[crate::input::Price {
+                    price_version: "midday".into(),
+                    provider: "openai".into(),
+                    model: "model".into(),
+                    model_alias: "model".into(),
+                    is_proxy: false,
+                    rate_status: "available",
+                    fast_mode: "standard",
+                    fast_multiplier: None,
+                    source: "models_dev".into(),
+                    rate_kind: crate::input::RateKind::Input,
+                    tier: None,
+                    speed: None,
+                    service_tier: None,
+                    threshold_tokens: None,
+                    unit: crate::input::PriceUnit::Mtok,
+                    usd_per_unit: 2.0,
+                    valid_from: noon,
+                    valid_to: None,
+                    learned_at: 0,
+                }],
+            )
+            .unwrap();
+        let published = store.manifest();
+        assert_eq!(published.midday_price_boundaries[date], vec![noon]);
+        assert!(!published.rollup_pricing_safe(date, &published.rollup_days[date]));
+        for table in [
+            AGG_ACTIVITY_DAILY.name,
+            AGG_SESSION_ACTIVITY.name,
+            AGG_TASK_USAGE.name,
+            AGG_USAGE_DAILY.name,
+        ] {
+            assert!(published.files_of(table).eq(before.files_of(table)));
+        }
+
+        store.sync_rollups().unwrap();
+        let refreshed = store.manifest();
+        assert_eq!(refreshed.partitions, before.partitions);
+        assert!(refreshed.rollup_pricing_safe(date, &refreshed.rollup_days[date]));
+        for table in [
+            AGG_ACTIVITY_DAILY.name,
+            AGG_SESSION_ACTIVITY.name,
+            AGG_TASK_USAGE.name,
+        ] {
+            assert!(refreshed.files_of(table).eq(before.files_of(table)));
+        }
+        let file = refreshed.files_of(AGG_USAGE_DAILY.name).next().unwrap();
+        let mut as_of = BTreeSet::new();
+        for batch in read_batches(&store.analytics.join(&file.path), None).unwrap() {
+            as_of.extend(time_column(&batch, "as_of").unwrap().iter().flatten());
+        }
+        assert_eq!(as_of, BTreeSet::from([0, noon]));
     }
 
     #[test]
@@ -2633,7 +2737,11 @@ mod tests {
             let path = dir.join(format!("analytics/{table}/dt=1970-01-01/g2.parquet"));
             files.push((table.to_owned(), fs::read(path).unwrap()));
         }
-        for table in ["agg_usage_daily", "agg_activity_daily"] {
+        for table in [
+            "agg_usage_daily",
+            "agg_activity_daily",
+            "agg_session_activity",
+        ] {
             let path = dir.join(format!("analytics/{table}/g2.parquet"));
             files.push((table.to_owned(), fs::read(path).unwrap()));
         }
@@ -2959,6 +3067,7 @@ mod tests {
             store.manifest().unpublished,
             BTreeMap::from([
                 ("agg_activity_daily/g1.parquet".to_owned(), Some(1_005)),
+                ("agg_session_activity/g1.parquet".to_owned(), Some(1_005)),
                 (
                     "agg_task_usage/dt=1970-01-01/g1.parquet".to_owned(),
                     Some(1_005)
@@ -2984,6 +3093,7 @@ mod tests {
             store.manifest().unpublished,
             BTreeMap::from([
                 ("agg_activity_daily/g1.parquet".to_owned(), Some(8_000)),
+                ("agg_session_activity/g1.parquet".to_owned(), Some(8_000)),
                 (
                     "agg_task_usage/dt=1970-01-01/g1.parquet".to_owned(),
                     Some(8_000)
@@ -3176,6 +3286,7 @@ mod tests {
             store.retire().unwrap(),
             vec![
                 "agg_activity_daily/g1.parquet",
+                "agg_session_activity/g1.parquet",
                 "agg_task_usage/dt=1970-01-01/g1.parquet",
                 "agg_usage_daily/g1.parquet",
                 "live/dt=1970-01-01/g1.parquet",
@@ -3232,6 +3343,7 @@ mod tests {
             store.retire().unwrap(),
             vec![
                 "agg_activity_daily/g1.parquet",
+                "agg_session_activity/g1.parquet",
                 "agg_task_usage/dt=1970-01-01/g1.parquet",
                 "agg_usage_daily/g1.parquet",
                 retired,
@@ -3263,6 +3375,7 @@ mod tests {
             store.retire().unwrap(),
             vec![
                 "agg_activity_daily/g1.parquet",
+                "agg_session_activity/g1.parquet",
                 "agg_task_usage/dt=1970-01-01/g1.parquet",
                 "agg_usage_daily/g1.parquet",
                 retired,
@@ -3288,6 +3401,7 @@ mod tests {
             json["unpublished"],
             serde_json::json!({
                 "agg_activity_daily/g1.parquet": 0, "agg_activity_daily/g2.parquet": null,
+                "agg_session_activity/g1.parquet": 0, "agg_session_activity/g2.parquet": null,
                 "agg_task_usage/dt=1970-01-01/g1.parquet": 0, "agg_task_usage/dt=1970-01-01/g2.parquet": null,
                 "agg_usage_daily/g1.parquet": 0, "agg_usage_daily/g2.parquet": null,
                 "live/dt=1970-01-01/g1.parquet": 0, "live/dt=1970-01-01/g2.parquet": null,
@@ -3314,6 +3428,7 @@ mod tests {
             store.retire().unwrap(),
             vec![
                 "agg_activity_daily/g1.parquet",
+                "agg_session_activity/g1.parquet",
                 "agg_task_usage/dt=1970-01-01/g1.parquet",
                 "agg_usage_daily/g1.parquet",
                 due,
@@ -3326,6 +3441,10 @@ mod tests {
             BTreeMap::from([
                 (
                     "agg_activity_daily/g2.parquet".to_owned(),
+                    Some(RETIREMENT_DELAY_MS)
+                ),
+                (
+                    "agg_session_activity/g2.parquet".to_owned(),
                     Some(RETIREMENT_DELAY_MS)
                 ),
                 (

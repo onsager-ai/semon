@@ -80,10 +80,8 @@ fn run_report(db: &Connection, spend: bool) -> Value {
     run_fixture_report(db, spend, fixture_request(spend, &Manifest::empty()))
 }
 
-fn run_fixture_report(db: &Connection, spend: bool, request: Request) -> Value {
-    assert!(request.query.len() <= query::MAX_SQL_BYTES);
-    let mut statement = db.prepare(&request.query).unwrap();
-    for (index, param) in request.params.iter().enumerate() {
+fn bind_report(statement: &mut semon_asi::read_pricing::DuckdbStatement<'_>, params: &[Value]) {
+    for (index, param) in params.iter().enumerate() {
         match param {
             Value::String(value) => statement.raw_bind_parameter(index + 1, value.as_str()),
             Value::Number(value) => {
@@ -94,6 +92,12 @@ fn run_fixture_report(db: &Connection, spend: bool, request: Request) -> Value {
         }
         .unwrap();
     }
+}
+
+fn run_fixture_report(db: &Connection, spend: bool, request: Request) -> Value {
+    assert!(request.query.len() <= query::MAX_SQL_BYTES);
+    let mut statement = db.prepare(&request.query).unwrap();
+    bind_report(&mut statement, &request.params);
     statement.raw_execute().unwrap();
     let mut cursor = statement.raw_query();
     let mut rows = Vec::new();
@@ -124,7 +128,10 @@ fn run_fixture_report(db: &Connection, spend: bool, request: Request) -> Value {
 /// Here the same report executes against raw SQL and known daily input buckets.
 #[test]
 fn daily_report_matches_raw_at_boundaries_and_after_price_publications() {
-    use semon_asi::read_pricing::{V_PRICE_WIDE_SQL, V_STEP_COST_SQL, V_USAGE_DAILY_COST_SQL};
+    use semon_asi::read_pricing::{
+        V_PRICE_WIDE_SQL, V_STEP_COST_SQL, V_TURN_COST_SQL, V_USAGE_DAILY_COST_SQL,
+        task_usage_cost_macro,
+    };
     use semon_asi::store::{FileEntry, PartitionRef};
 
     let db = Connection::open_in_memory().unwrap();
@@ -142,6 +149,8 @@ fn daily_report_matches_raw_at_boundaries_and_after_price_publications() {
             ('interior',   '2026-11-19 12:00:00.000', 13),
             ('custody',    '2026-11-20 12:00:00.000', 17),
             ('prev-start', '2026-11-26 00:00:00.000', 19),
+            ('prev-after', '2026-11-26 00:00:00.001', 29),
+            ('after-midnight', '2026-12-03 00:00:00.001', 31),
             ('after-7d',   '2026-11-26 12:00:00.001', 21),
             ('prev-end',   '2026-12-02 23:59:59.999', 23),
             ('prev-before','2026-11-25 23:59:59.999', 25),
@@ -184,25 +193,99 @@ fn daily_report_matches_raw_at_boundaries_and_after_price_publications() {
                 sum(f.input_tokens) AS tokens, count(*)::BIGINT AS row_count
          FROM fact_step f LEFT JOIN dim_price_override o USING (step_uid, evidence_sha256)
          WHERE usage_owner = 'exclusive' GROUP BY ALL;
+         DROP VIEW v_turn_cost;
+         ALTER TABLE fact_turn ADD COLUMN initiator VARCHAR;
+         ALTER TABLE fact_turn ADD COLUMN ended_at TIMESTAMP;
+         ALTER TABLE fact_turn ADD COLUMN step_count BIGINT;
+         ALTER TABLE fact_turn ADD COLUMN provider_turn_id VARCHAR;
+         ALTER TABLE fact_turn ADD COLUMN provider_instance_id VARCHAR;
+         ALTER TABLE fact_turn ADD COLUMN duration_ms BIGINT;
+         ALTER TABLE fact_turn ADD COLUMN usage_scope VARCHAR;
+         ALTER TABLE fact_turn ADD COLUMN usage_status VARCHAR DEFAULT 'complete';
+         ALTER TABLE fact_turn ADD COLUMN reasoning_tokens BIGINT;
+         ALTER TABLE fact_turn ADD COLUMN has_subagents BOOLEAN;
+         ALTER TABLE fact_turn ADD COLUMN provider VARCHAR DEFAULT 'google';
+         ALTER TABLE fact_turn ADD COLUMN model_alias VARCHAR;
+         ALTER TABLE fact_turn ADD COLUMN speed VARCHAR;
+         ALTER TABLE fact_turn ADD COLUMN service_tier VARCHAR DEFAULT 'standard';
+         ALTER TABLE fact_turn ADD COLUMN prompt_size_tokens BIGINT;
+         ALTER TABLE fact_turn ADD COLUMN _gen BIGINT;
+         INSERT INTO fact_turn SELECT * REPLACE ('orphan' AS turn_uid, 'missing' AS session_uid)
+         FROM fact_turn WHERE turn_uid = 'boundary';
+         UPDATE fact_turn SET executed_model = 'google/gemini-4-neon' WHERE turn_uid <> 'boundary';
+         UPDATE fact_turn SET ended_at = started_at + INTERVAL '1 minute' WHERE turn_uid = 'managed';
+         INSERT INTO dim_price SELECT dim_price.* REPLACE ('google' AS provider, 'gemini-4-neon' AS model,
+                 'gemini-4-neon' AS model_alias, 'standard' AS service_tier, kind AS rate_kind)
+         FROM dim_price CROSS JOIN (VALUES ('input'), ('cache_read'), ('output')) rates(kind)
+         WHERE provider = 'openai';
+         CREATE TABLE agg_task_usage AS
+         SELECT f.dt, f.session_uid, s.machine_key, s.harness_key, s.native_session_id, NULL::VARCHAR AS thread_id,
+                f.repo_key, f.ts AS attributed_at, f.ts AS as_of, false AS is_turn, NULL::VARCHAR AS eligible_google_id,
+                f.model_key, f.model_alias, f.provider, f.speed, f.service_tier, f.split_unknown, f.cache_unknown,
+                f.prompt_size_tokens, f.input_tokens, f.output_tokens, f.cache_read_tokens, f.cache_write_5m_tokens,
+                f.cache_write_1h_tokens, f.web_search_requests,
+                f.input_tokens + f.output_tokens + f.cache_read_tokens + f.cache_write_5m_tokens + f.cache_write_1h_tokens AS tokens,
+                o.usd_est AS override_usd
+         FROM fact_step f JOIN dim_session s USING (session_uid)
+         LEFT JOIN dim_price_override o USING (step_uid, evidence_sha256)
+         WHERE f.usage_owner = 'exclusive' AND s.harness_key <> 'antigravity'
+         UNION ALL
+         SELECT t.dt, t.session_uid, s.machine_key, s.harness_key, s.native_session_id, t.thread_id, s.repo_key,
+                t.started_at, coalesce(t.ended_at, t.started_at), true,
+                CASE WHEN t.executed_model = 'google/gemini-4-neon' THEN 'gemini-4-neon' END,
+                coalesce(t.executed_model, t.selected_model), NULL, t.provider, t.speed, t.service_tier,
+                false, false, t.prompt_size_tokens, t.input_tokens - t.cached_input_tokens,
+                t.output_tokens, t.cached_input_tokens, 0, 0, 0, t.input_tokens + t.output_tokens, NULL
+         FROM fact_turn t LEFT JOIN dim_session s USING (session_uid) WHERE run_id IS NOT NULL;
+         CREATE TABLE agg_session_activity AS
+         SELECT dt, machine_key, harness_key, provider, session_uid,
+                count(*) FILTER (WHERE active AND NOT is_turn) > 0 AS has_step,
+                count(*) FILTER (WHERE active AND is_turn) > 0 AS has_turn,
+                count(*) FILTER (WHERE active AND NOT is_turn) AS exclusive_non_ag_step_count,
+                count(*) FILTER (WHERE active AND is_turn) AS turn_count,
+                min(ts) FILTER (WHERE active) AS min_ts, max(ts) FILTER (WHERE active) AS max_ts,
+                coalesce(list(epoch_ms(ts) ORDER BY ts) FILTER (WHERE active), []::BIGINT[]) AS event_ms
+         FROM (
+             SELECT f.dt, s.machine_key, s.harness_key, s.session_uid,
+                    CASE WHEN s.harness_key = 'claude' AND f.cache_unknown THEN 'kiro' ELSE s.harness_key END AS provider,
+                    f.ts, f.usage_owner = 'exclusive' AND s.harness_key <> 'antigravity' AS active, false AS is_turn
+             FROM fact_step f JOIN dim_session s USING (session_uid)
+             UNION ALL
+             SELECT t.dt, s.machine_key, s.harness_key, s.session_uid, 'antigravity', t.started_at, true, true
+             FROM fact_turn t JOIN dim_session s USING (session_uid) WHERE t.run_id IS NOT NULL
+         ) observations GROUP BY ALL;
          CREATE TABLE agg_activity_daily AS
-         SELECT dt, 'origin' AS machine_key,
-                CASE WHEN s.harness_key = 'claude' AND f.cache_unknown THEN 'kiro' ELSE s.harness_key END AS provider,
-                max(ts) FILTER (WHERE usage_owner = 'exclusive') AS last_step,
-                NULL::TIMESTAMP AS last_turn, max(ts) AS last_ingest
-         FROM fact_step f JOIN dim_session s USING (session_uid) GROUP BY ALL;",
+         SELECT dt, machine_key, provider, max(last_step) AS last_step,
+                max(last_turn) AS last_turn, max(last_ingest) AS last_ingest
+         FROM (
+             SELECT f.dt, s.machine_key,
+                    CASE WHEN s.harness_key = 'claude' AND f.cache_unknown THEN 'kiro' ELSE s.harness_key END AS provider,
+                    f.ts AS last_ingest, CASE WHEN usage_owner = 'exclusive' THEN ts END AS last_step,
+                    NULL::TIMESTAMP AS last_turn
+             FROM fact_step f JOIN dim_session s USING (session_uid)
+             UNION ALL
+             SELECT t.dt, s.machine_key, 'antigravity', t.started_at, NULL, t.started_at
+             FROM fact_turn t JOIN dim_session s USING (session_uid) WHERE t.run_id IS NOT NULL
+         ) observations GROUP BY ALL;",
     ).unwrap();
     for (name, sql) in [
         ("v_price_wide", V_PRICE_WIDE_SQL),
         ("v_step_cost", V_STEP_COST_SQL),
+        ("v_turn_cost", V_TURN_COST_SQL),
         ("v_usage_daily_cost", V_USAGE_DAILY_COST_SQL),
     ] {
         db.execute_batch(&format!("CREATE VIEW {name} AS {sql}"))
             .unwrap();
     }
+    db.execute_batch(&task_usage_cost_macro()).unwrap();
     let mut manifest = Manifest::empty();
     manifest.generation = 1;
     manifest.price_prompt_thresholds = Some(vec![]);
-    for table in ["agg_usage_daily", "agg_activity_daily"] {
+    for table in [
+        "agg_usage_daily",
+        "agg_activity_daily",
+        "agg_session_activity",
+    ] {
         manifest.global_files.push(FileEntry {
             table: table.into(),
             path: format!("{table}/g1.parquet"),
@@ -229,11 +312,17 @@ fn daily_report_matches_raw_at_boundaries_and_after_price_publications() {
                 manifest_path: format!("manifests/dt={dt}/v1.json"),
             },
         );
+        manifest.global_files.push(FileEntry {
+            table: "agg_task_usage".into(),
+            path: format!("agg_task_usage/dt={dt}/g1.parquet"),
+            ..manifest.global_files[0].clone()
+        });
         manifest.rollup_days.insert(
             dt,
             semon_asi::RollupDay {
                 source_generation: 1,
                 rollup_prompt_thresholds: vec![],
+                price_boundaries: vec![],
                 latest_turn_ms: None,
             },
         );
@@ -246,32 +335,53 @@ fn daily_report_matches_raw_at_boundaries_and_after_price_publications() {
         }
     };
 
-    let routes_midday_to_raw = |manifest: &Manifest| {
+    let uses_exact = |manifest: &Manifest, dt: &str| {
         let request = fixture_request(true, manifest);
-        assert!(
-            request
-                .query
-                .contains("FROM v_usage_daily_cost WHERE dt IN")
-        );
-        assert!(request.query.contains("FROM priced_facts WHERE dt <> $9"));
-        !request.params.iter().any(|param| param == "2026-11-15")
+        assert!(request.query.contains("FROM task_usage_cost("));
+        assert!(request.query.contains("FROM v_usage_daily_cost"));
+        request.params.iter().any(|param| param == dt)
     };
-    assert!(!routes_midday_to_raw(&manifest));
+    assert!(!uses_exact(&manifest, "2026-11-15"));
     compare(&manifest);
 
     db.execute_batch(
-        "UPDATE dim_price SET valid_to = TIMESTAMP '2026-11-15 12:00:00';
+        "UPDATE dim_price SET valid_to = TIMESTAMP '2026-11-15 12:00:00' WHERE provider = 'openai';
          INSERT INTO dim_price SELECT * REPLACE (TIMESTAMP '2026-11-15 12:00:00' AS valid_from,
-             NULL::TIMESTAMP AS valid_to, 700000.0 AS usd_per_unit) FROM dim_price;",
+             NULL::TIMESTAMP AS valid_to, 700000.0 AS usd_per_unit) FROM dim_price
+         WHERE provider = 'openai';",
     )
     .unwrap();
     manifest.midday_price_dts = vec!["2026-11-15".into()];
-    assert!(routes_midday_to_raw(&manifest));
+    let boundary = 1_794_744_000_000;
+    manifest
+        .midday_price_boundaries
+        .insert("2026-11-15".into(), vec![boundary]);
+    assert!(uses_exact(&manifest, "2026-11-15"));
+    compare(&manifest);
+
+    db.execute_batch(
+        "DELETE FROM agg_usage_daily WHERE dt = '2026-11-15';
+         INSERT INTO agg_usage_daily
+         SELECT dt, is_turn, provider, model_key, model_alias, speed, service_tier, split_unknown,
+             cache_unknown, true,
+             CASE WHEN attributed_at < TIMESTAMP '2026-11-15 12:00:00'
+                  THEN TIMESTAMP '2026-11-15' ELSE TIMESTAMP '2026-11-15 12:00:00' END,
+             eligible_google_id, override_usd IS NOT NULL, prompt_size_tokens, override_usd, input_tokens,
+             output_tokens, cache_read_tokens, cache_write_5m_tokens, cache_write_1h_tokens,
+             web_search_requests, tokens, 1
+         FROM agg_task_usage WHERE dt = '2026-11-15';"
+    ).unwrap();
+    manifest
+        .rollup_days
+        .get_mut("2026-11-15")
+        .unwrap()
+        .price_boundaries = vec![boundary];
+    assert!(!uses_exact(&manifest, "2026-11-15"));
     compare(&manifest);
 
     db.execute_batch(
         "INSERT INTO dim_price SELECT * REPLACE ('long_context' AS tier, 200 AS threshold_tokens,
-             1200000.0 AS usd_per_unit) FROM dim_price WHERE valid_to IS NULL;",
+             1200000.0 AS usd_per_unit) FROM dim_price WHERE provider = 'openai' AND valid_to IS NULL;",
     )
     .unwrap();
     manifest.price_prompt_thresholds = Some(vec![200]);
@@ -290,17 +400,47 @@ fn daily_report_matches_raw_at_boundaries_and_after_price_publications() {
 
     db.execute_batch(
         "UPDATE dim_price_override SET usd_est = 0.25;
-         UPDATE agg_usage_daily SET override_usd = 0.25 WHERE has_override;",
+         UPDATE agg_usage_daily SET override_usd = 0.25 WHERE has_override;
+         UPDATE agg_task_usage SET override_usd = 0.25 WHERE override_usd IS NOT NULL;",
     )
     .unwrap();
     compare(&manifest);
     db.execute_batch(
         "INSERT INTO dim_price SELECT * REPLACE ('custody-model' AS model, 'custody-model' AS model_alias,
              TIMESTAMP '1970-01-01' AS valid_from, 900000.0 AS usd_per_unit)
-         FROM dim_price WHERE tier IS NULL AND valid_to IS NULL;",
+         FROM dim_price WHERE provider = 'openai' AND tier IS NULL AND valid_to IS NULL;",
     ).unwrap();
     // The aggregate still has the custody sum. The catalog takes precedence.
     compare(&manifest);
+
+    let expected = [run_report(&db, true), run_report(&db, false)];
+    db.execute_batch("DROP VIEW v_step_cost; DROP VIEW v_turn_cost;
+         DROP TABLE fact_step; DROP TABLE fact_turn; DROP TABLE dim_session; DROP TABLE dim_price_override;")
+        .unwrap();
+    for (spend, expected) in [true, false].into_iter().zip(expected) {
+        let request = fixture_request(spend, &manifest);
+        let mut statement = db
+            .prepare(&format!("EXPLAIN (FORMAT JSON) {}", request.query))
+            .unwrap();
+        bind_report(&mut statement, &request.params);
+        statement.raw_execute().unwrap();
+        let mut cursor = statement.raw_query();
+        let plan: String = cursor.next().unwrap().unwrap().get(1).unwrap();
+        assert!(plan.contains("agg_task_usage"));
+        assert!(plan.contains("HASH_JOIN"));
+        assert!(plan.contains("agg_session_activity"));
+        for forbidden in [
+            "fact_step",
+            "fact_turn",
+            "dim_session",
+            "_asi_live",
+            "dim_price_override",
+        ] {
+            assert!(!plan.contains(forbidden), "{forbidden}");
+        }
+        let actual = run_fixture_report(&db, spend, request);
+        assert_report_close(&expected, &actual, "$");
+    }
 
     // Even a complete 90-day catalog fits the worker's SQL cap.
     let safe_day = manifest.rollup_days["2026-11-19"].clone();
@@ -314,11 +454,22 @@ fn daily_report_matches_raw_at_boundaries_and_after_price_publications() {
                 manifest_path: format!("manifests/dt={dt}/v1.json"),
             },
         );
-        manifest.rollup_days.insert(dt, safe_day.clone());
+        if !manifest.rollup_days.contains_key(&dt) {
+            manifest.global_files.push(FileEntry {
+                table: "agg_task_usage".into(),
+                path: format!("agg_task_usage/dt={dt}/g1.parquet"),
+                ..manifest.global_files[0].clone()
+            });
+            manifest.rollup_days.insert(dt, safe_day.clone());
+        }
     }
     let request = fixture_request(true, &manifest);
-    assert!(request.params.len() > 80);
+    assert!(request.params.len() < 25);
     assert!(request.query.len() <= query::MAX_SQL_BYTES);
+    manifest.price_prompt_thresholds = Some(vec![1_000_000]);
+    let exact = fixture_request(true, &manifest);
+    assert_eq!(exact.params.len(), 98);
+    assert!(exact.query.len() <= query::MAX_SQL_BYTES);
 }
 
 fn assert_report_close(expected: &Value, actual: &Value, path: &str) {
@@ -343,6 +494,24 @@ fn assert_report_close(expected: &Value, actual: &Value, path: &str) {
         }
         _ => assert_eq!(expected, actual, "{path}"),
     }
+}
+
+#[test]
+fn publish_prices_accepts_an_explicit_custody_bundle() {
+    let command = crate::parse_publish_prices_args(
+        ["--custody-bundle", "/fixture/v5-export"]
+            .into_iter()
+            .map(str::to_owned),
+    )
+    .unwrap();
+    let crate::Command::PublishPrices {
+        custody: Some(bundle),
+        ..
+    } = command
+    else {
+        panic!("missing custody bundle");
+    };
+    assert_eq!(bundle, PathBuf::from("/fixture/v5-export"));
 }
 
 #[test]
@@ -445,6 +614,7 @@ fn admission_cache_rechecks_the_manifest_namespace_entries_and_published_files()
     let analytics = root.join("analytics");
     let received = root.join("received-indexes");
     fs::create_dir_all(analytics.join("dim_price")).unwrap();
+    fs::create_dir_all(analytics.join("agg_session_activity")).unwrap();
     fs::create_dir(&received).unwrap();
 
     let identity = json!({
@@ -456,7 +626,9 @@ fn admission_cache_rechecks_the_manifest_namespace_entries_and_published_files()
     fs::write(&namespace, identity.to_string()).unwrap();
     let manifest_path = analytics.join("manifest.json");
     let data = analytics.join("dim_price/g1.parquet");
+    let activity_data = analytics.join("agg_session_activity/g1.parquet");
     fs::write(&data, b"data").unwrap();
+    fs::write(&activity_data, b"data").unwrap();
 
     let mut manifest = Manifest::empty();
     manifest.generation = 1;
@@ -472,6 +644,11 @@ fn admission_cache_rechecks_the_manifest_namespace_entries_and_published_files()
         memory: 4,
         dead: None,
     });
+    manifest.global_files.push(semon_asi::store::FileEntry {
+        table: "agg_session_activity".into(),
+        path: "agg_session_activity/g1.parquet".into(),
+        ..manifest.global_files[0].clone()
+    });
     fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
 
     let cache = ManifestCache::default();
@@ -484,6 +661,14 @@ fn admission_cache_rechecks_the_manifest_namespace_entries_and_published_files()
     let next = cache.load(&index, &root).unwrap();
     assert_eq!(next.generation, 2);
     assert!(!Arc::ptr_eq(&first, &next));
+
+    fs::remove_file(&activity_data).unwrap();
+    assert!(
+        cache.load(&index, &root).is_err(),
+        "missing session activity projection"
+    );
+    fs::write(&activity_data, b"data").unwrap();
+    cache.load(&index, &root).unwrap();
 
     // Even an empty enrolled state changes the exact entry set.
     let machine = received.join("machine-1234567890abcdef");

@@ -8,8 +8,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use arrow::array::{
-    Array, ArrayRef, BooleanArray, Float64Array, Int64Array, StringArray, TimestampMillisecondArray,
+    Array, ArrayRef, BooleanArray, Float64Array, Int64Array, ListArray, StringArray,
+    TimestampMillisecondArray,
 };
+use arrow::datatypes::Int64Type;
 use arrow::record_batch::RecordBatch;
 use sha2::{Digest, Sha256};
 
@@ -803,6 +805,15 @@ fn cells_to_array(data_type: Type, cells: Vec<&Cell>) -> crate::Result<ArrayRef>
                 })
                 .collect::<crate::Result<Vec<_>>>()?,
         ))),
+        Type::IntegerList => Ok(Arc::new(ListArray::from_iter_primitive::<Int64Type, _, _>(
+            cells
+                .into_iter()
+                .map(|cell| match cell {
+                    Cell::IntegerList(values) => Ok(Some(values.iter().copied().map(Some))),
+                    _ => Err(Error::invalid("projection cell has the wrong type")),
+                })
+                .collect::<crate::Result<Vec<_>>>()?,
+        ))),
         Type::Timestamp => Ok(Arc::new(
             TimestampMillisecondArray::from(
                 cells
@@ -848,6 +859,14 @@ pub(crate) fn batch_columns_to_rows<'a>(
                 Type::Boolean => array.as_any().downcast_ref::<BooleanArray>().map(|array| {
                     Cell::Boolean((!array.is_null(index)).then(|| array.value(index)))
                 }),
+                Type::IntegerList => array
+                    .as_any()
+                    .downcast_ref::<ListArray>()
+                    .and_then(|array| {
+                        let values = array.value(index);
+                        let values = values.as_any().downcast_ref::<Int64Array>()?;
+                        Some(Cell::IntegerList(values.values().to_vec()))
+                    }),
                 Type::Timestamp => array
                     .as_any()
                     .downcast_ref::<TimestampMillisecondArray>()
@@ -876,8 +895,8 @@ mod tests {
         SourceWitness, Status, Step, ToolCall, UNKNOWN_REPO_KEY, UsageOwner,
     };
     use crate::schema::{
-        AGG_ACTIVITY_DAILY, AGG_TASK_USAGE, AGG_USAGE_DAILY, DIM_PRICE, DIM_REPO, DIM_TOOL,
-        FACT_STEP, FACT_TOOL_CALL, Kind,
+        AGG_ACTIVITY_DAILY, AGG_SESSION_ACTIVITY, AGG_TASK_USAGE, AGG_USAGE_DAILY, DIM_PRICE,
+        DIM_REPO, DIM_TOOL, FACT_STEP, FACT_TOOL_CALL, Kind,
     };
     use crate::store::{Fault, Store, read_live_map, read_manifest};
     use crate::testutil::{FACT_TABLES, TestClock, all_rows, live_steps, update};
@@ -2122,6 +2141,7 @@ mod tests {
             file.table != AGG_USAGE_DAILY.name
                 && file.table != AGG_ACTIVITY_DAILY.name
                 && file.table != AGG_TASK_USAGE.name
+                && file.table != AGG_SESSION_ACTIVITY.name
                 && crate::schema::table(&file.table)
                     .is_some_and(|table| table.kind == Kind::Dimension)
         };

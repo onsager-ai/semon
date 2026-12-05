@@ -503,88 +503,84 @@ fn report_request(
         ]);
     }
     let mut sql = if spend { SPEND_SQL } else { COMPLETENESS_SQL }.to_owned();
-    if !manifest.rollup_days.is_empty() && manifest.rollups_current() {
-        let activity_start = semon_asi::schema::dt_from_ms(Some(now_ms - 7 * DAY_MS));
+    let current = !manifest.rollup_days.is_empty()
+        && manifest.rollups_current()
+        && manifest.task_usage_current();
+    let (activity, pricing, lane_sql) = if current {
+        (
+            include_str!("analytics_report_activity.sql"),
+            include_str!("analytics_report_pricing.sql"),
+            include_str!("analytics_spend_lanes.sql"),
+        )
+    } else {
+        (
+            include_str!("analytics_report_activity_raw.sql"),
+            include_str!("analytics_report_pricing_raw.sql"),
+            include_str!("analytics_spend_lanes_raw.sql"),
+        )
+    };
+    sql = sql
+        .replace("/* report activity */", activity)
+        .replace("/* report pricing */", pricing)
+        .replace("/* spend lanes */", lane_sql);
+    if spend {
+        let columns = if current { "lane_key" } else { "id, is_turn" };
+        sql = sql.replace("/* lane key columns */", columns);
+    }
+    if current && spend {
+        sql = sql.replace(
+            "/* pricing lane key */",
+            include_str!("analytics_spend_lane_key.sql"),
+        );
+        let mut exact: BTreeSet<String> = [
+            today,
+            today - DAY_MS,
+            today - 2 * DAY_MS,
+            now_ms - 7 * DAY_MS,
+            now_ms - 30 * DAY_MS,
+            window_start,
+        ]
+        .into_iter()
+        .map(dt)
+        .collect();
+        // Today's cutoff and the historical quota anchor can require exact timestamps.
+        if let Some(last_turn) = manifest
+            .rollup_days
+            .range(..dt(today))
+            .rev()
+            .find_map(|(_, day)| day.latest_turn_ms)
+        {
+            exact.extend([dt(last_turn - 5 * 3_600_000), dt(last_turn - 7 * DAY_MS)]);
+        }
+        let from = dt(window_start);
         let to = dt(now_ms);
-        sql = sql.replace(
-            "/* activity_floor */ true",
-            &format!("dt BETWEEN '{activity_start}' AND '{to}'"),
-        );
-        sql = sql.replace(
-            "/* historical_activity */",
-            &format!(
-                "UNION ALL SELECT lower(coalesce(json_extract_string(hosts, concat('/', a.machine_key)),
-                    m.display_name, a.machine_key)), a.provider, 0, 0, 0, 0, 0, 0,
-                    epoch_ms(epoch_ms(a.last_step)), epoch_ms(epoch_ms(a.last_turn)),
-                    epoch_ms(epoch_ms(a.last_ingest))
-                 FROM agg_activity_daily a LEFT JOIN dim_machine m ON a.machine_key = m.machine_key
-                 CROSS JOIN bounds WHERE a.dt < '{activity_start}'",
-            ),
-        );
-        if spend {
-            let mut exact: BTreeSet<String> = [
-                today,
-                today - DAY_MS,
-                today - 2 * DAY_MS,
-                now_ms - 7 * DAY_MS,
-                now_ms - 30 * DAY_MS,
-                window_start,
-            ]
-            .into_iter()
-            .map(dt)
-            .collect();
-            // Today's last turn may fall after the cutoff. If the anchor is
-            // today its edges are already exact. Otherwise its exact timestamp
-            // comes from the newest completed day with a managed turn.
-            if let Some(last_turn) = manifest
-                .rollup_days
-                .range(..dt(today))
-                .rev()
-                .find_map(|(_, day)| day.latest_turn_ms)
-            {
-                exact.extend([dt(last_turn - 5 * 3_600_000), dt(last_turn - 7 * DAY_MS)]);
-            }
-            let from = dt(window_start);
-            let mut daily_days = Vec::new();
-            for (date, day) in manifest.rollup_days.range(from.clone()..=to.clone()) {
-                if !exact.contains(date) && manifest.rollup_pricing_safe(date, day) {
-                    params.push(json!(date));
-                    daily_days.push(format!("${}", params.len()));
-                }
-            }
-            if daily_days.is_empty() {
-                sql = sql.replace(
-                    "/* raw_pricing_days */ true",
-                    &format!("dt BETWEEN '{from}' AND '{to}'"),
-                );
-            } else {
-                // DuckDB 1.5.6 propagates individual comparisons across the
-                // date joins to both Hive scans. IN and NOT IN leave scans unpruned.
-                let raw = daily_days
-                    .iter()
-                    .map(|param| format!("dt <> {param}"))
-                    .collect::<Vec<_>>()
-                    .join(" AND ");
-                let daily = daily_days.join(", ");
-                sql = sql.replace("/* raw_pricing_days */ true", &raw);
-                sql = sql.replace(
-                    "/* daily_usage */",
-                    &format!(
-                        "UNION ALL SELECT NULL, NULL, dt, NULL, NULL, CAST(dt AS TIMESTAMP),
-                            is_turn, NULL, NULL, exact_usd, coalesce(exact_usd, proxy_usd, turn_usd),
-                            tokens, row_count
-                         FROM v_usage_daily_cost WHERE dt IN ({daily})",
-                    ),
-                );
+        for (date, day) in manifest.rollup_days.range(from.clone()..=to.clone()) {
+            if !manifest.rollup_pricing_safe(date, day) {
+                exact.insert(date.clone());
             }
         }
+        let dates = exact
+            .range(from..=to)
+            .map(|date| {
+                params.push(json!(date));
+                format!("${}", params.len())
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        sql = sql.replace("/* exact pricing dates */", &dates).replace(
+            "/* daily usage */",
+            &format!(
+                "UNION ALL SELECT dt, CAST(dt AS TIMESTAMP), is_turn, NULL, NULL, exact_usd,
+                coalesce(exact_usd, proxy_usd, turn_usd), tokens, row_count, NULL
+             FROM v_usage_daily_cost
+             WHERE dt BETWEEN CAST($3 AS VARCHAR) AND CAST($4 AS VARCHAR) AND dt NOT IN ({dates})"
+            ),
+        );
     }
-    if !spend {
-        let from = dt(window_start);
-        let to = dt(today);
+    if current && !spend {
         sql = sql.replace(
-            "/* raw_pricing_days */ true",
-            &format!("dt BETWEEN '{from}' AND '{to}'"),
+            "/* exact pricing dates */",
+            "CAST($3 AS VARCHAR), CAST($4 AS VARCHAR)",
         );
     }
     Request {
