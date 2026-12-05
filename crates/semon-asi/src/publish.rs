@@ -365,6 +365,9 @@ pub fn publish_t3_snapshot<C: Clock>(
     } else {
         false
     };
+    if crate::t3_storage::needs_upgrade(store.manifest()) {
+        store.sync_rollups()?;
+    }
     let mut source = store
         .manifest()
         .source_checkpoints
@@ -391,25 +394,13 @@ pub fn publish_t3_snapshot<C: Clock>(
         store.refresh_source_checkpoints(source_checkpoints)?;
         return Ok(store.manifest().generation);
     }
-    let machine_key = Cell::Text(Some(machine.to_owned()));
-    let mut tables = Vec::new();
-    for (table, observations) in crate::projection::t3::project(machine, snapshot, now) {
-        let mut rows = stored_rows(store, table)?;
-        rows.retain(|row| row.get("machine_key") != Some(&machine_key));
-        rows.extend(observations);
-        tables.push(TableBatch {
-            table,
-            batch: rows_to_batch(table, &rows)?,
-        });
-    }
-    store.publish(&Update {
-        tables,
-        t3_snapshot: Some((machine.to_owned(), checkpoint)),
+    store.publish_t3(
+        machine,
+        checkpoint,
+        crate::projection::t3::project(machine, snapshot, now),
         source_checkpoints,
-        durable_revision: store.manifest().durable_revision,
         versions,
-        ..Update::default()
-    })
+    )
 }
 
 fn update_for_batch<C: Clock>(
@@ -532,7 +523,6 @@ fn update_for_batch<C: Clock>(
         removed_sessions: removed.into_iter().collect(),
         source_missing,
         source_restored: source_restored.into_iter().collect(),
-        t3_snapshot: None,
         checkpoints,
         source_checkpoints,
         durable_revision,
@@ -829,7 +819,7 @@ fn cells_to_array(data_type: Type, cells: Vec<&Cell>) -> crate::Result<ArrayRef>
     }
 }
 
-fn batch_to_rows(table: &'static Table, batch: &RecordBatch) -> crate::Result<Vec<Row>> {
+pub(crate) fn batch_to_rows(table: &'static Table, batch: &RecordBatch) -> crate::Result<Vec<Row>> {
     batch_columns_to_rows(table.name, table.columns.iter(), batch)
 }
 

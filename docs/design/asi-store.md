@@ -385,7 +385,8 @@ tables.
     `session_uid`, the event generation `_gen`, `session_gen`, and
     `event_sha256`. The event and session generations advance independently.
     The root manifest names one versioned `manifests/dt={dt}/v{version}.json`
-    and live map per date, plus the unpartitioned files. It pins the opaque input
+    and live map per date, plus files that resolve independently of the session
+    live map. It pins the opaque input
     checkpoints, the durable revision, and machine identities along with the
     files. A publication fsyncs its files before atomically replacing the root
     manifest, then fsyncs the directory.
@@ -524,10 +525,18 @@ The writer's pure transition table is the authority for chain ownership:
   and origin-local [T3 thread metadata](../reference/asi-schema.md#dim_t3_thread).
   It also adds [Copilot coverage](../copilot-cli.md) to the common session facts.
   Run `semon analytics materialize --t3-db PATH` on the machine that owns
-  the T3 SQLite database. Each read-only snapshot replaces the five T3 tables'
-  rows for that hostname. The source dimension records materialized origins,
-  including those with no observations. Hourly facts contain observed hours and
-  roll up by `machine_key` and `date_key`. See the
+  the T3 SQLite database. Each read-only snapshot replaces that machine's
+  changed files. The source dimension uses one file per machine, including
+  machines with no observations. Threads use their creation date, runs their
+  request date, waits their issue date, and interactions their hour's date.
+  All dates are UTC. File names carry the machine key's digest, date and
+  normalized row digest. The root manifest lists every active file and retains
+  file identities for slices with the same rows. SQL reads the existing columns
+  across those files.
+  On materialize or `semon analytics refresh-rollups`, the writer converts
+  existing v10 flat T3 files from their published rows and atomically publishes
+  the replacement manifest. The superseded files follow ordinary retirement.
+  Hourly facts roll up by `machine_key` and `date_key`. See the
   [factory digest SQL](../reference/factory-metrics-sql.md) for lane and Worker
   metrics. The managed Antigravity flags select
   the separate Antigravity materialization mode.

@@ -132,7 +132,7 @@ pub enum Kind {
     Append,
     /// Rewritten whole by every publish that touches it.
     Dimension,
-    /// A complete snapshot replaced by machine key, independent of sessions.
+    /// A complete machine snapshot published as independent file slices.
     OriginSnapshot,
 }
 
@@ -157,6 +157,18 @@ pub struct Table {
 }
 
 impl Table {
+    /// UTC date column for dated origin snapshot slices. Source coverage is
+    /// sliced by machine only. These keys do not add Hive columns to SQL.
+    pub(crate) fn snapshot_date_column(&self) -> Option<&'static str> {
+        match self.name {
+            "dim_t3_thread" => Some("created_at"),
+            "fact_t3_owner_interaction_hour" => Some("hour_start"),
+            "fact_t3_wait" => Some("issued_at"),
+            "fact_t3_run" => Some("requested_at"),
+            _ => None,
+        }
+    }
+
     pub fn is_partitioned(&self) -> bool {
         self.partition != PartitionKind::None
     }

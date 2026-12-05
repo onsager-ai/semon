@@ -21,7 +21,7 @@ pub mod t3;
 
 /// One typed schema cell. `None` remains distinct from zero and an empty
 /// string, so callers cannot accidentally turn an unrecorded value into one.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
 pub enum Cell {
     Text(Option<String>),
     Integer(Option<i64>),

@@ -25,6 +25,7 @@ pub mod store;
 
 mod parquet_io;
 mod rollups;
+mod t3_storage;
 pub use rollups::RollupDay;
 
 #[cfg(all(test, feature = "duckdb-tests"))]

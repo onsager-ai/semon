@@ -374,6 +374,9 @@ fn daily_report_matches_raw_at_boundaries_and_after_price_publications() {
     let mut changed = inputs();
     changed.generation += 1;
     assert!(cache.get(&changed, now).is_none());
+    let mut changed = inputs();
+    changed.lanes = json!({"projects": {"host:/work/repo": "renamed"}});
+    assert!(cache.get(&changed, now).is_none());
     let edge = run_at(NOW_MS, &inputs());
     assert_eq!(spend_watermark(&edge), Some(NOW_MS + 1));
 

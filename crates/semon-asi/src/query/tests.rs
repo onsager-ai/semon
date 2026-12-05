@@ -214,14 +214,13 @@ fn step_pricing_hash_joins_resolved_rates_and_prunes_hive_scans() {
 #[test]
 fn task_usage_prunes_hive_files_and_hash_joins_catalog_after_matching() {
     use crate::input::{Price, PriceUnit, RateKind};
+    use crate::projection::t3::{Run, Snapshot, Thread};
+    use crate::publish::publish_t3_snapshot;
     use crate::read_pricing::task_usage_query;
-    use crate::schema::{DIM_T3_THREAD, FACT_T3_RUN};
-    use crate::store::TableBatch;
-    use crate::testutil::{replace_column, sample};
+    use crate::testutil::replace_column;
     use arrow::array::{BooleanArray, Int64Array, StringArray};
     use std::sync::Arc;
 
-    const UID: &str = "m1/claude/a";
     let dir = tempfile::tempdir().unwrap();
     let mut store = Store::open_with_clock(dir.path(), TestClock::new(0)).unwrap();
     let mut data = dated_step_update(vec![Some(0), Some(86_400_000), Some(172_800_000)]);
@@ -257,32 +256,43 @@ fn task_usage_prunes_hive_files_and_hash_joins_catalog_after_matching() {
             Arc::new(StringArray::from(vec![value])),
         );
     }
-    for (table, columns) in [
-        (
-            &DIM_T3_THREAD,
-            &[
-                ("machine_key", "host"),
-                ("thread_id", "worker"),
-                ("root_thread_id", "manager"),
-            ][..],
-        ),
-        (
-            &FACT_T3_RUN,
-            &[
-                ("machine_key", "host"),
-                ("thread_id", "worker"),
-                ("provider", "claude"),
-                ("native_session_id", "native"),
-            ][..],
-        ),
-    ] {
-        let mut batch = sample(table, &[(UID, 1)], "t3", 0);
-        for &(column, value) in columns {
-            batch = replace_column(&batch, column, Arc::new(StringArray::from(vec![value])));
-        }
-        data.tables.push(TableBatch { table, batch });
-    }
     store.publish(&data).unwrap();
+    publish_t3_snapshot(
+        &mut store,
+        "host",
+        None,
+        Snapshot {
+            threads: vec![Thread {
+                thread_id: "worker".into(),
+                project_id: "project".into(),
+                parent_thread_id: Some("manager".into()),
+                root_thread_id: Some("manager".into()),
+                relationship_to_parent: Some("subagent".into()),
+                repo_key: "unknown".into(),
+                project_title: None,
+                workspace_root: None,
+                created_at: 0,
+                updated_at: 0,
+            }],
+            runs: vec![Run {
+                run_id: "run".into(),
+                thread_id: "worker".into(),
+                ordinal: 1,
+                provider: "claude".into(),
+                provider_instance_id: None,
+                native_session_id: Some("native".into()),
+                status: "completed".into(),
+                selected_model: None,
+                executed_model: None,
+                requested_at: 0,
+                started_at: None,
+                completed_at: None,
+            }],
+            ..Snapshot::default()
+        },
+        crate::Versions::default(),
+    )
+    .unwrap();
     store
         .publish_prices(
             "fixture",

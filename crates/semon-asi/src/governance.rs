@@ -1579,6 +1579,12 @@ mod tests {
                 let grant = authority(destination, &fields);
                 let projected = project_derived_row(&grant, table, &row).unwrap();
                 assert_eq!(projected.fields, row);
+                let mut with_storage_date = row.clone();
+                with_storage_date.insert("dt".into(), "2026-12-05".into());
+                assert!(matches!(
+                    project_derived_row(&grant, table, &with_storage_date),
+                    Err(GovernanceError::InvalidRow)
+                ));
                 let wire = serialize_governed_row(&projected).unwrap();
                 for id in [
                     "request_id",

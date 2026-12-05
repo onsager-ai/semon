@@ -100,10 +100,9 @@ struct Spend {
 type FileIdentity = (String, u64);
 
 fn published_files(manifest: &Manifest, tables: &[&str]) -> Vec<FileIdentity> {
-    let mut files: Vec<_> = manifest
-        .global_files
+    let mut files: Vec<_> = tables
         .iter()
-        .filter(|file| tables.contains(&file.table.as_str()))
+        .flat_map(|table| manifest.files_of(table))
         .map(|file| (file.path.clone(), file.generation))
         .collect();
     files.sort_unstable();
@@ -1134,9 +1133,18 @@ mod tests {
         let mut manifest = Manifest::empty();
         manifest.global_files = vec![
             published("dim_t3_thread", "dim_t3_thread/g1.parquet", 1),
-            published("fact_t3_run", "fact_t3_run/g1.parquet", 1),
+            published(
+                "fact_t3_run",
+                "fact_t3_run/g1-mhost-2026-12-04-digest.parquet",
+                1,
+            ),
             published("fact_t3_wait", "fact_t3_wait/g1.parquet", 1),
             published("dim_price", "dim_price/g1.parquet", 1),
+            published(
+                "fact_t3_run",
+                "fact_t3_run/g1-mhost-2026-12-05-digest.parquet",
+                1,
+            ),
         ];
         let cache = TaskCache::default();
         let lookups = std::cell::Cell::new(0);
@@ -1163,14 +1171,14 @@ mod tests {
         assert_eq!(lookups.get(), 1);
         assert!(!Arc::ptr_eq(&first, &load(&manifest, "manager", "r:other")));
         assert!(!Arc::ptr_eq(&first, &load(&manifest, "other", "r:worker")));
-        for index in 0..3 {
+        for index in [0, 1, 2, 4] {
             manifest.global_files[index].generation += 1;
             assert!(!Arc::ptr_eq(
                 &first,
                 &load(&manifest, "manager", "r:worker")
             ));
         }
-        assert_eq!(lookups.get(), 6);
+        assert_eq!(lookups.get(), 7);
     }
 
     #[test]

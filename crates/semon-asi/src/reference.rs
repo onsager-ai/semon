@@ -674,6 +674,13 @@ pub fn markdown() -> String {
             }
         )
         .unwrap();
+        if definition.kind == Kind::OriginSnapshot {
+            output.push_str("\nStorage slices use `machine_key`");
+            if let Some(column) = definition.snapshot_date_column() {
+                write!(output, " and the UTC date of `{column}`").unwrap();
+            }
+            output.push_str(".\n");
+        }
         output.push_str("\n| Column | Type | Nullable | Class | Unit | Values | Description |\n| --- | --- | --- | --- | --- | --- | --- |\n");
         for column in definition.columns {
             writeln!(
@@ -823,6 +830,14 @@ fn push_table_json(output: &mut String, table: &Table, indent: usize) {
     };
     if table.partition == PartitionKind::DerivedDt {
         output.push_str(", \"hive_partition_column\": \"dt\"");
+    }
+    if table.kind == Kind::OriginSnapshot {
+        output.push_str(", \"storage_slice\": {\"machine\": \"machine_key\"");
+        if let Some(column) = table.snapshot_date_column() {
+            output.push_str(", \"utc_date_of\": ");
+            push_json(output, column);
+        }
+        output.push('}');
     }
     output.push_str(", \"columns\": [");
     for (index, column) in table.columns.iter().enumerate() {
