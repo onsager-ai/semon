@@ -600,6 +600,11 @@ pauses work at `--thermal-pause-c` (default 75 °C) or on a read failure and
 resumes at or below `--thermal-resume-c` (default 65 °C). It continues sending
 watchdog notifications while paused.
 
+On rollback, restore the analytics store and its origin checkpoints together
+with the matching SQLite Index and Magpie receipt state for that binary.
+Mismatched checkpoints can trigger a full inventory walk. See the
+[checkpoint monitoring reference](docs/reference/analytics-checkpoints.md).
+
 `semon analytics coverage` reads one already-published analytics snapshot without
 starting the writer or taking its lock. It groups live `fact_session` rows by their
 recorded transform, rules, price and taxonomy versions plus source/computation

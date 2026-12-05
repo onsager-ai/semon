@@ -1190,6 +1190,7 @@ fn checkpoints_serve_shared_and_local_metadata_with_read_auth() {
     assert_eq!(empty.status, 200, "{}", empty.body);
     assert_eq!(empty.body["asiSnapshot"], "0");
     assert_eq!(empty.body["sources"], json!([]));
+    assert_eq!(empty.body["inventoryWalks"], json!([]));
     assert!(empty.body["storeUpdatedAt"].is_null());
     for key in ["t", "%74"] {
         let url = format!("{ROUTE}?{key}={token}");
@@ -1277,6 +1278,11 @@ fn checkpoints_serve_shared_and_local_metadata_with_read_auth() {
                 origin.clone(),
                 json!({
                     "namespace": origin, "incarnation": "c".repeat(32), "cache_receipts": "",
+                    "warehouse_versions": {"schema": ASI_SCHEMA_VERSION, "targets": versions},
+                    "inventory_walks": {
+                        "started": 3, "fallbacks": 2,
+                        "last_started_at_ms": now, "last_fallback_at_ms": now,
+                    },
                     "cursor": {"phase": "incremental", "after": 0},
                 })
                 .to_string(),
@@ -1346,7 +1352,7 @@ fn checkpoints_serve_shared_and_local_metadata_with_read_auth() {
         let reply = receiver.request_with_headers("GET", ROUTE, host, [headers]);
         assert_eq!(reply.status, 200, "{}", reply.body);
         let report = reply.body;
-        assert_eq!(report.as_object().unwrap().len(), 6);
+        assert_eq!(report.as_object().unwrap().len(), 7);
         assert_eq!(report["schema"], "semon-analytics-checkpoints/v1");
         assert_eq!(report["asiSnapshot"], generation.to_string());
         for key in ["observedAt", "storeUpdatedAt"] {
@@ -1355,6 +1361,21 @@ fn checkpoints_serve_shared_and_local_metadata_with_read_auth() {
             assert!(stamp.ends_with('Z'));
             DateTime::parse_from_rfc3339(stamp).unwrap();
         }
+        let inventory = report["inventoryWalks"].as_array().unwrap();
+        assert_eq!(inventory.len(), 2);
+        let remote_inventory = inventory
+            .iter()
+            .find(|row| row["host"] == "remote test")
+            .unwrap();
+        assert_eq!(remote_inventory["started"], 3);
+        assert_eq!(remote_inventory["fallbacks"], 2);
+        let fallback_at = remote_inventory["lastFallbackAt"].as_str().unwrap();
+        assert_eq!(
+            DateTime::parse_from_rfc3339(fallback_at)
+                .unwrap()
+                .timestamp_millis(),
+            now - now.rem_euclid(1000)
+        );
         let rows = report["sources"].as_array().unwrap();
         assert!(rows.windows(2).all(|pair| {
             fn key(row: &Value) -> (&str, &str) {

@@ -7,6 +7,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use semon_asi::{Clock, SystemClock};
 use sha2::{Digest, Sha256};
 
 use crate::{
@@ -246,6 +247,7 @@ pub struct WarehouseAnalyticsInput {
     options: Options,
     machine: MachineFacts,
     cache_unknown: CacheUnknown,
+    opened_at_ms: i64,
     repo_cache: RefCell<BTreeMap<String, Repo>>,
     bounded_drain: bool,
 }
@@ -358,11 +360,7 @@ impl WarehouseAnalyticsInput {
             return Ok(None);
         };
         let input = input.with_bounded_drain(true);
-        Ok(
-            (saved.warehouse_versions.as_ref() == Some(&input.versions())
-                && input.resume_bounds(&saved).is_some())
-            .then_some(input),
-        )
+        Ok(input.resume_bounds(&saved).is_ok().then_some(input))
     }
 
     fn open_snapshot(
@@ -429,6 +427,7 @@ impl WarehouseAnalyticsInput {
             options: options.clone(),
             machine,
             cache_unknown: CacheUnknown::open(),
+            opened_at_ms: SystemClock.now_ms(),
             repo_cache: RefCell::new(BTreeMap::new()),
             bounded_drain: false,
         }))
@@ -454,42 +453,41 @@ impl WarehouseAnalyticsInput {
         }
     }
 
-    fn resume_bounds(&self, saved: &Checkpoint) -> Option<Drain> {
-        if saved.namespace != self.namespace
-            || saved.incarnation != self.incarnation
-            || saved.warehouse_versions.as_ref()?.schema != semon_asi::schema::ASI_SCHEMA_VERSION
-        {
-            return None;
+    fn resume_bounds(&self, saved: &Checkpoint) -> Result<Drain, &'static str> {
+        if saved.namespace != self.namespace {
+            return Err("checkpoint_namespace_mismatch");
+        }
+        if saved.incarnation != self.incarnation {
+            return Err("index_incarnation_mismatch");
+        }
+        if saved.warehouse_versions.as_ref() != Some(&self.versions()) {
+            return Err("warehouse_versions_mismatch");
         }
         let valid_revision = |revision| (self.invalidated_at..=self.revision).contains(&revision);
-        let same_versions = saved.warehouse_versions.as_ref() == Some(&self.versions());
         let can_resume_page = saved.cache_receipts.pairs().is_some()
             || saved
                 .cache_receipts
                 .matches_fingerprint(self.cache_unknown.fingerprint());
         match &saved.cursor {
-            Cursor::Incremental { after } if same_versions && valid_revision(*after) => {
-                Some(Drain::Delta {
-                    base: *after,
-                    through: self.revision,
-                    before: None,
-                })
-            }
+            Cursor::Incremental { after } if valid_revision(*after) => Ok(Drain::Delta {
+                base: *after,
+                through: self.revision,
+                before: None,
+            }),
             Cursor::WarehouseDelta {
                 base,
                 through,
                 after_owner,
                 after_ts,
                 ..
-            } if same_versions
-                && valid_revision(*base)
+            } if valid_revision(*base)
                 && *through <= self.revision
                 && *after_owner <= self.through =>
             {
                 let before = after_ts
                     .filter(|_| can_resume_page)
                     .map(|ts| (ts, *after_owner));
-                Some(Drain::Delta {
+                Ok(Drain::Delta {
                     base: *base,
                     through: if before.is_some() {
                         *through
@@ -504,30 +502,36 @@ impl WarehouseAnalyticsInput {
                 through,
                 after,
                 last_ts,
-            } if same_versions
-                && valid_revision(*snapshot)
-                && can_resume_page
-                && (self.bounded_drain || *snapshot == self.revision) =>
-            {
-                let ceiling = through
-                    .strip_prefix("warehouse-source-desc/")?
-                    .strip_suffix("/~")?
-                    .parse::<i64>()
-                    .ok()?;
-                let inverted = after
-                    .strip_prefix(&inventory_key(ceiling, ""))?
-                    .parse::<i64>()
-                    .ok()?;
-                let before = i64::MAX.checked_sub(inverted)?;
-                (before > 0 && before <= ceiling && ceiling <= self.through).then_some(
-                    Drain::Inventory {
-                        snapshot: *snapshot,
-                        ceiling,
-                        before: Some((before, *last_ts)),
-                    },
-                )
+            } if valid_revision(*snapshot) => {
+                if !can_resume_page {
+                    return Err("receipt_fingerprint_mismatch");
+                }
+                if !self.bounded_drain && *snapshot != self.revision {
+                    return Err("inventory_snapshot_changed");
+                }
+                let bounds = || {
+                    let ceiling = through
+                        .strip_prefix("warehouse-source-desc/")?
+                        .strip_suffix("/~")?
+                        .parse::<i64>()
+                        .ok()?;
+                    let inverted = after
+                        .strip_prefix(&inventory_key(ceiling, ""))?
+                        .parse::<i64>()
+                        .ok()?;
+                    let before = i64::MAX.checked_sub(inverted)?;
+                    (before > 0 && before <= ceiling && ceiling <= self.through)
+                        .then_some((ceiling, before))
+                };
+                let (ceiling, before) = bounds().ok_or("inventory_cursor_out_of_bounds")?;
+                Ok(Drain::Inventory {
+                    snapshot: *snapshot,
+                    ceiling,
+                    before: Some((before, *last_ts)),
+                })
             }
-            _ => None,
+            Cursor::Replay { .. } => Err("checkpoint_cursor_mismatch"),
+            _ => Err("checkpoint_revision_or_cursor_out_of_bounds"),
         }
     }
 
@@ -639,23 +643,44 @@ impl AnalyticsInput for WarehouseAnalyticsInput {
             return Err(rusqlite::Error::InvalidQuery);
         }
         let saved = checkpoint.map(decode_checkpoint).transpose()?;
+        let mut inventory_walks = saved
+            .as_ref()
+            .filter(|saved| saved.namespace == self.namespace)
+            .map(|saved| saved.inventory_walks)
+            .unwrap_or_default();
         let resume = saved
             .as_ref()
+            .ok_or("checkpoint_missing")
             .and_then(|saved| self.resume_bounds(saved).map(|drain| (saved, drain)));
-        let drain = resume.map_or(
-            Drain::Inventory {
-                snapshot: self.revision,
-                ceiling: self.through,
-                before: None,
-            },
-            |(_, drain)| drain,
-        );
+        let drain = match resume {
+            Ok((_, drain)) => drain,
+            Err(reason) => {
+                inventory_walks.started = inventory_walks.started.saturating_add(1);
+                inventory_walks.last_started_at_ms = Some(self.opened_at_ms);
+                let event = if saved.is_some() {
+                    inventory_walks.fallbacks = inventory_walks.fallbacks.saturating_add(1);
+                    inventory_walks.last_fallback_at_ms = Some(self.opened_at_ms);
+                    "full_inventory_fallback"
+                } else {
+                    "full_inventory_start"
+                };
+                eprintln!(
+                    "semon analytics materialize: {event} origin={:?} reason={reason}",
+                    self.namespace
+                );
+                Drain::Inventory {
+                    snapshot: self.revision,
+                    ceiling: self.through,
+                    before: None,
+                }
+            }
+        };
         // Project every page of an unfinished drain with the same receipts.
         // A later snapshot diffs from those receipts once the drain commits.
         let current_receipts = &self.cache_unknown.pairs;
         let mut receipts = current_receipts;
         let mut receipt_sessions = BTreeSet::new();
-        if let Some((saved, drain)) = resume {
+        if let Ok((saved, drain)) = resume {
             let previous = saved.cache_receipts.pairs();
             match drain {
                 Drain::Inventory { .. }
@@ -780,6 +805,7 @@ impl AnalyticsInput for WarehouseAnalyticsInput {
             incarnation: self.incarnation.clone(),
             cache_receipts: CacheReceipts::Pairs(receipts.clone()),
             warehouse_versions: Some(versions),
+            inventory_walks,
             cursor,
         })?;
         Ok(AdmittedBatch {

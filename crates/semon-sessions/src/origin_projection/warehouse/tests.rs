@@ -756,6 +756,8 @@ fn invalid_checkpoint_or_transform_targets_restart_inventory() {
             matches!(checkpoint.cursor, Cursor::Inventory { .. }),
             "{path}"
         );
+        assert_eq!(checkpoint.inventory_walks.fallbacks, 1, "{path}");
+        assert!(checkpoint.inventory_walks.last_fallback_at_ms.is_some());
         assert!(
             matches!(
                 batch.changes.as_slice(),
@@ -1261,6 +1263,9 @@ fn changed_magpie_receipts_only_reproject_their_owners() {
     let initial = input.read_admitted(None, InputBudget::default()).unwrap();
     assert!(initial.complete);
     let revision = input.revision;
+    let initial_status = decode_checkpoint(&initial.checkpoint).unwrap();
+    assert_eq!(initial_status.inventory_walks.started, 1);
+    assert_eq!(initial_status.inventory_walks.fallbacks, 0);
 
     let routing = fixture.root.join("routing");
     fs::create_dir(&routing).unwrap();
@@ -1280,8 +1285,12 @@ fn changed_magpie_receipts_only_reproject_their_owners() {
         let batch = input.read_admitted(Some(checkpoint), BUDGET).unwrap();
         assert!(batch.complete);
         assert_eq!(batch.reconciliation, Reconciliation::Incremental);
+        let previous = decode_checkpoint(checkpoint).unwrap();
+        let next = decode_checkpoint(&batch.checkpoint).unwrap();
+        assert_eq!(next.incarnation, initial_status.incarnation);
+        assert_eq!(next.inventory_walks, previous.inventory_walks);
         assert!(matches!(
-            decode_checkpoint(&batch.checkpoint).unwrap().cursor,
+            next.cursor,
             Cursor::Incremental { after } if after == revision
         ));
         batch
@@ -1299,6 +1308,19 @@ fn changed_magpie_receipts_only_reproject_their_owners() {
     let unchanged = read(&added.checkpoint, Some("routed-1"));
     assert!(unchanged.changes.is_empty());
     assert_eq!(unchanged.checkpoint, added.checkpoint);
+    let rotated = routing.join("rotated.jsonl");
+    fs::rename(&receipt, &rotated).unwrap();
+    let mut rotated_input = fixture.open();
+    rotated_input.cache_unknown = CacheUnknown::load(&routing);
+    let rotation = rotated_input
+        .read_admitted(Some(&added.checkpoint), BUDGET)
+        .unwrap();
+    assert!(rotation.complete);
+    assert!(rotation.changes.is_empty());
+    assert_eq!(rotation.reconciliation, Reconciliation::Incremental);
+    assert_eq!(rotation.checkpoint, added.checkpoint);
+    fs::rename(rotated, &receipt).unwrap();
+
     let changed = read(&added.checkpoint, Some("replacement"));
     assert_routed(&changed, false);
     let removed = read(&added.checkpoint, None);
@@ -1306,9 +1328,16 @@ fn changed_magpie_receipts_only_reproject_their_owners() {
 
     let mut legacy = decode_checkpoint(&initial.checkpoint).unwrap();
     legacy.cache_receipts = CacheReceipts::Fingerprint(String::new());
+    legacy.inventory_walks = Default::default();
     let upgraded = read(&encode_checkpoint(&legacy).unwrap(), Some("routed-1"));
     assert_routed(&upgraded, true);
-    assert_eq!(upgraded.checkpoint, added.checkpoint);
+    assert!(
+        decode_checkpoint(&upgraded.checkpoint)
+            .unwrap()
+            .cache_receipts
+            .pairs()
+            .is_some()
+    );
 }
 
 #[test]
