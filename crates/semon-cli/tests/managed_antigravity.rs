@@ -153,7 +153,7 @@ fn native_transcript_adds_scoped_usage_to_a_populated_v6_store() {
         String::from_utf8_lossy(&result.stderr)
     );
     let uid = format!("{origin}/antigravity/fixture-next");
-    let sql = "SELECT session_uid, step_index, step_kind, executed_model, input_tokens, cache_read_tokens, output_tokens, cache_write_tokens, reasoning_tokens, usd_est FROM fact_antigravity_transcript_step ORDER BY step_index";
+    let sql = "SELECT t.session_uid, t.step_index, step_kind, executed_model, input_tokens, cache_read_tokens, output_tokens, cache_write_tokens, reasoning_tokens, p.usd_est FROM fact_antigravity_transcript_step t JOIN v_transcript_step_cost p USING (dt, session_uid, step_index) ORDER BY t.step_index";
     let expected = json!([
         [
             uid,
@@ -588,7 +588,7 @@ fn antigravity_wal_sources_reach_peirce_through_materialize_and_sql() {
             assert_eq!(actual["selected_model"], expected[1]);
             assert_eq!(actual["usage_status"], expected[3]);
             assert!(actual["executed_model"].is_null());
-            assert!(actual["usd_est"].is_null());
+            assert!(actual.get("usd_est").is_none());
             timing_population.1 += usize::from(!actual["duration_ms"].is_null());
         }
 
@@ -646,7 +646,7 @@ fn antigravity_wal_sources_reach_peirce_through_materialize_and_sql() {
             assert_eq!(qualified["usage_scope"], "main_agent");
             assert_eq!(qualified["has_subagents"], false);
             assert!(qualified["input_tokens"].is_null());
-            assert!(qualified["usd_est"].is_null());
+            assert!(qualified.get("usd_est").is_none());
 
             // A refused native identity supplies no replacement generation.
             native[0]
@@ -701,7 +701,7 @@ fn antigravity_prices_turns_using_the_executed_model_or_run_selection() {
     .unwrap();
 
     materialize(local, true);
-    let turns = query(local, "SELECT * FROM fact_turn", "[]");
+    let turns = query(local, "SELECT * FROM v_turn_cost", "[]");
     let turns = keyed(&turns, "provider_turn_id");
     let selected = &turns["fixture-turn/1"];
     assert_eq!(selected["selected_model"], "google/gemini-4-neon");
@@ -718,7 +718,11 @@ fn antigravity_prices_turns_using_the_executed_model_or_run_selection() {
     let rates = query(
         local,
         "SELECT model, count(*), count(DISTINCT price_version) FROM dim_price
-         WHERE provider = 'google' AND service_tier = 'standard' GROUP BY model ORDER BY model",
+         WHERE provider = 'google' AND service_tier = 'standard'
+           AND model IN ('gemini-4-hydrogen', 'gemini-4-neon')
+           AND valid_from <= TIMESTAMPTZ '2026-11-29 00:03:15+00'
+           AND (valid_to IS NULL OR valid_to > TIMESTAMPTZ '2026-11-29 00:03:15+00')
+         GROUP BY model ORDER BY model",
         "[]",
     );
     assert_eq!(

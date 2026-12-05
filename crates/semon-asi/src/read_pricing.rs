@@ -1,5 +1,4 @@
-//! Read-time pricing view bodies for the partitioned store. The v9 query
-//! engine continues to register its existing semantic views.
+//! Read-time pricing view bodies for the partitioned store.
 
 #[cfg(feature = "query-engine")]
 #[doc(hidden)]
@@ -99,10 +98,13 @@ macro_rules! step_cost_sql {
 ), models AS (
     SELECT f.*,
         provider = 'google' OR starts_with(model_key, 'google/') AS google_step,
-        starts_with(model_key, 'onsager/codex/') AS gateway,
+        starts_with(model_key, 'onsager/codex/') AS codex_gateway,
+        (starts_with(model_key, 'onsager/codex/') OR starts_with(model_key, 'onsager/auto/')
+            OR starts_with(model_key, 'group/auto-')) AS gateway,
         contains(model_key, '/') AS routed,
         CASE WHEN starts_with(model_key, 'google/') THEN substr(model_key, 8) ELSE model_key END AS google_id,
-        split_part(model_key, '/', -1) AS native_id
+        CASE WHEN starts_with(model_key, 'group/auto-') THEN substr(model_key, 12)
+             ELSE split_part(model_key, '/', -1) END AS native_id
     FROM usage_facts f
 ), candidates AS (
     SELECT f.*,
@@ -111,16 +113,18 @@ macro_rules! step_cost_sql {
         p.std_long_input, p.std_long_output, p.std_long_cache_read, p.std_long_cache_write_5m, p.std_long_cache_write_1h,
         p.fast_input, p.fast_output, p.fast_cache_read, p.fast_cache_write_5m, p.fast_cache_write_1h,
         p.fast_long_input, p.fast_long_output, p.fast_long_cache_read, p.fast_long_cache_write_5m, p.fast_long_cache_write_1h,
-        CASE WHEN p.model = f.native_id THEN 1 WHEN p.model = f.model_alias THEN 2 ELSE 3 END AS preference
+        2 * CASE WHEN p.model = f.native_id THEN 1 WHEN p.model = f.model_alias THEN 2 ELSE 3 END
+            + CASE WHEN p.service_tier IS NULL THEN 1 ELSE 0 END AS preference
     FROM models f
     LEFT JOIN v_price_wide p ON epoch_ms(p.valid_from) <= epoch_ms(f.as_of)
         AND (p.valid_to IS NULL OR epoch_ms(f.as_of) < epoch_ms(p.valid_to))
+        AND (p.service_tier IS NULL OR p.service_tier = f.service_tier)
         AND CASE
             WHEN f.google_step THEN
                 f.provider = 'google' AND f.service_tier = 'standard' AND f.speed IS NULL
                 AND NOT f.split_unknown AND NOT f.cache_unknown
                 AND p.provider = 'google' AND p.model = f.google_id AND p.service_tier = 'standard'
-            WHEN f.gateway THEN
+            WHEN f.codex_gateway THEN
                 p.provider = 'proxy:openai' AND p.is_proxy
                 AND NOT contains(substr(f.model_key, 15), '/') AND p.model = f.model_key
             ELSE
@@ -128,14 +132,14 @@ macro_rules! step_cost_sql {
                 AND (f.routed OR p.provider = f.provider)
                 AND (p.model = f.native_id OR p.model = f.model_alias OR p.model_alias = f.model_alias)
             END
-    QUALIFY preference = min(preference) OVER (PARTITION BY session_uid, fact_id, p.provider)
+    QUALIFY preference = min(preference) OVER (PARTITION BY dt, session_uid, fact_id, p.provider)
 ), matched AS (
     -- Apply precedence within each provider before checking ambiguity across providers.
-    SELECT *, count(rate_provider) OVER (PARTITION BY session_uid, fact_id) > 1 AS ambiguous,
+    SELECT *, count(rate_provider) OVER (PARTITION BY dt, session_uid, fact_id) > 1 AS ambiguous,
         prompt_size_tokens > CASE WHEN speed = 'fast' AND has_fast
                                  THEN coalesce(fast_threshold, std_threshold) ELSE std_threshold END AS prompt_long
     FROM candidates
-    QUALIFY row_number() OVER (PARTITION BY session_uid, fact_id ORDER BY rate_provider) = 1
+    QUALIFY row_number() OVER (PARTITION BY dt, session_uid, fact_id ORDER BY rate_provider) = 1
 ), rates AS (
     SELECT *,
 "#,
@@ -194,7 +198,8 @@ macro_rules! step_cost_sql {
 /// Step-grain estimates, including publication-independent custody overrides.
 pub const V_STEP_COST_SQL: &str = step_cost_sql!(
     r#"
-    SELECT step_uid AS fact_id, session_uid, model_key, model_alias, provider, ts AS as_of, speed, service_tier,
+    SELECT dt, step_uid AS fact_id, session_uid, model_key, model_alias, provider,
+        date_key, repo_key, ts AS as_of, speed, service_tier, context_tokens, reasoning_tokens,
         prompt_size_tokens, split_unknown, cache_unknown, usage_owner, evidence_sha256,
         input_tokens, cache_read_tokens, cache_write_5m_tokens, cache_write_1h_tokens, output_tokens,
         web_search_requests, input_tokens IS NOT NULL AND cache_read_tokens IS NOT NULL
@@ -203,12 +208,14 @@ pub const V_STEP_COST_SQL: &str = step_cost_sql!(
     FROM fact_step
 "#,
     r#"
-SELECT f.fact_id AS step_uid, f.session_uid, f.model_key, f.usage_owner, f.as_of AS ts,
-    f.split_unknown, f.cache_unknown,
+SELECT f.dt, f.fact_id AS step_uid, f.session_uid, f.model_key, f.usage_owner, f.as_of AS ts,
+    f.date_key, f.repo_key, f.provider, f.model_alias, f.speed, f.service_tier, f.prompt_size_tokens,
+    f.input_tokens, f.output_tokens, f.cache_read_tokens, f.cache_write_5m_tokens, f.cache_write_1h_tokens,
+    f.context_tokens, f.reasoning_tokens, f.web_search_requests, f.split_unknown, f.cache_unknown,
+    f.list_usd,
     CASE WHEN NOT f.cache_unknown THEN coalesce(f.list_usd, o.usd_est) END AS usd_est,
-    CASE WHEN o.step_uid IS NOT NULL THEN o.usd_est
-         WHEN NOT f.cache_unknown AND NOT f.gateway THEN f.list_usd END AS exact_usd,
-    CASE WHEN f.cache_unknown OR f.gateway THEN f.list_usd END AS proxy_usd,
+    CASE WHEN NOT f.cache_unknown AND NOT f.gateway THEN coalesce(f.list_usd, o.usd_est) END AS exact_usd,
+    CASE WHEN f.cache_unknown OR f.gateway THEN coalesce(f.list_usd, o.usd_est) END AS proxy_usd,
     CASE WHEN o.step_uid IS NOT NULL THEN 'custody'
          WHEN f.list_usd IS NULL THEN 'unpriced'
          WHEN f.cache_unknown THEN 'proxy_cache_50_50'
@@ -235,18 +242,20 @@ LEFT JOIN dim_price_override o ON f.list_usd IS NULL AND NOT f.cache_unknown
 /// Managed Antigravity turn pricing uses inclusive input/output counters.
 pub const V_TURN_COST_SQL: &str = r#"
 WITH usage_facts AS (
-    SELECT t.turn_uid, t.session_uid, t.usage_status,
-        t.input_tokens, t.cached_input_tokens, t.output_tokens, t.cache_creation_tokens, t.reasoning_tokens,
-        coalesce(t.executed_model, t.selected_model) AS raw_model,
-        coalesce(t.ended_at, t.started_at) AS as_of,
-        'standard' AS service_tier, NULL AS speed
-    FROM fact_turn t JOIN dim_session s ON t.session_uid = s.session_uid
-    WHERE s.harness_key = 'antigravity' AND t.run_id IS NOT NULL
+    SELECT t.*, coalesce(t.executed_model, t.selected_model) AS raw_model,
+        coalesce(t.ended_at, t.started_at) AS as_of
+    FROM fact_turn t
+    WHERE t.provider = 'google' AND t.run_id IS NOT NULL
 ), models AS (
     SELECT *, CASE WHEN starts_with(raw_model, 'google/') THEN substr(raw_model, 8) ELSE raw_model END AS google_id
     FROM usage_facts
 ), charges AS (
-    SELECT t.turn_uid, t.session_uid, t.as_of, p.price_version,
+    SELECT t.turn_uid, t.session_uid, t.initiator, t.started_at, t.ended_at, t.step_count,
+        t.provider_turn_id, t.run_id, t.thread_id, t.provider_instance_id, t.duration_ms,
+        t.selected_model, t.executed_model, t.usage_scope, t.usage_status, t.input_tokens, t.output_tokens,
+        t.cached_input_tokens, t.cache_creation_tokens, t.reasoning_tokens, t.has_subagents,
+        t.provider, t.model_alias, t.speed, t.service_tier, t.prompt_size_tokens, t._gen, t.dt, t.as_of,
+        p.price_version,
         (t.input_tokens - t.cached_input_tokens) * p.std_input AS fresh,
         t.cached_input_tokens * p.std_cache_read AS cached,
         t.output_tokens * p.std_output AS generated
@@ -262,7 +271,10 @@ WITH usage_facts AS (
         AND epoch_ms(p.valid_from) <= epoch_ms(t.as_of)
         AND (p.valid_to IS NULL OR epoch_ms(t.as_of) < epoch_ms(p.valid_to))
 )
-SELECT turn_uid, session_uid, as_of, price_version,
+SELECT turn_uid, session_uid, initiator, started_at, ended_at, step_count, provider_turn_id, run_id,
+    thread_id, provider_instance_id, duration_ms, selected_model, executed_model, usage_scope, usage_status,
+    input_tokens, output_tokens, cached_input_tokens, cache_creation_tokens, reasoning_tokens, has_subagents,
+    provider, model_alias, speed, service_tier, prompt_size_tokens, _gen, dt, as_of, price_version,
     (fresh + cached + generated) / 1000000.0 AS usd_est,
     fresh / 1000000.0 AS input_usd, cached / 1000000.0 AS cache_read_usd,
     CASE WHEN fresh IS NOT NULL THEN CAST(0 AS DOUBLE) END AS cache_write_usd,
@@ -273,10 +285,8 @@ FROM charges
 /// Native transcript observations are separate from managed billing turns.
 pub const V_TRANSCRIPT_STEP_COST_SQL: &str = step_cost_sql!(
     r#"
-    SELECT step_index AS fact_id, session_uid, executed_model AS model_key, executed_model AS model_alias,
-        'google' AS provider, observed_at AS as_of, CAST(NULL AS VARCHAR) AS speed, 'standard' AS service_tier,
-        CASE WHEN input_tokens IS NOT NULL AND cache_read_tokens IS NOT NULL
-             THEN input_tokens + cache_read_tokens END AS prompt_size_tokens,
+    SELECT dt, step_index AS fact_id, session_uid, executed_model AS model_key, model_alias,
+        provider, observed_at AS as_of, speed, service_tier, prompt_size_tokens,
         false AS split_unknown, false AS cache_unknown,
         input_tokens, cache_read_tokens, coalesce(cache_write_tokens, 0) AS cache_write_5m_tokens,
         0 AS cache_write_1h_tokens, output_tokens, 0 AS web_search_requests,
@@ -285,7 +295,7 @@ pub const V_TRANSCRIPT_STEP_COST_SQL: &str = step_cost_sql!(
     FROM fact_antigravity_transcript_step
 "#,
     r#"
-SELECT session_uid, fact_id AS step_index, as_of AS observed_at, price_version, list_usd AS usd_est,
+SELECT dt, session_uid, fact_id AS step_index, as_of AS observed_at, price_version, list_usd AS usd_est,
     CASE WHEN usage_known THEN list_input END AS input_usd,
     CASE WHEN usage_known THEN list_read END AS cache_read_usd,
     CASE WHEN usage_known THEN list_write_5m + list_write_1h END AS cache_write_usd,
@@ -300,12 +310,57 @@ WITH exclusive_usage AS (
     SELECT session_uid, usd_est, exact_usd, proxy_usd
     FROM v_step_cost WHERE usage_owner = 'exclusive'
     UNION ALL
-    SELECT session_uid, usd_est, usd_est AS exact_usd, NULL AS proxy_usd
+    SELECT session_uid, usd_est, NULL AS exact_usd, NULL AS proxy_usd
     FROM v_turn_cost
 ), totals AS (
-    SELECT session_uid, sum(usd_est) AS usd_est, sum(exact_usd) AS exact_usd, sum(proxy_usd) AS proxy_usd
+    SELECT session_uid, sum(usd_est) AS usd_est, sum(exact_usd) AS exact_usd, sum(proxy_usd) AS proxy_usd,
+        count(*) FILTER (WHERE usd_est IS NULL) AS unpriced_steps
     FROM exclusive_usage GROUP BY session_uid
 )
-SELECT s.session_uid, s.reported_usd, t.usd_est, t.exact_usd, t.proxy_usd
+SELECT s.session_uid, s.reported_usd, t.usd_est, t.exact_usd, t.proxy_usd, t.unpriced_steps
 FROM dim_session s LEFT JOIN totals t ON s.session_uid = t.session_uid
+"#;
+
+/// The native session aggregate retains its v9 column order and scalar types.
+pub const FACT_SESSION_VIEW_SQL: &str = r#"
+WITH step_totals AS (
+    SELECT session_uid,
+        sum(input_tokens) FILTER (WHERE usage_owner = 'exclusive') AS input_tokens,
+        sum(output_tokens) FILTER (WHERE usage_owner = 'exclusive') AS output_tokens,
+        sum(cache_read_tokens) FILTER (WHERE usage_owner = 'exclusive') AS cache_read_tokens,
+        sum(cache_write_5m_tokens) FILTER (WHERE usage_owner = 'exclusive') AS cache_write_5m_tokens,
+        sum(cache_write_1h_tokens) FILTER (WHERE usage_owner = 'exclusive') AS cache_write_1h_tokens,
+        sum(reasoning_tokens) FILTER (WHERE usage_owner = 'exclusive') AS reasoning_tokens,
+        count(*) FILTER (WHERE usage_owner = 'exclusive' AND reasoning_tokens IS NULL) AS missing_reasoning,
+        sum(web_search_requests) FILTER (WHERE usage_owner = 'exclusive') AS web_search_requests,
+        sum(model_ms) AS model_ms,
+        count(*) FILTER (WHERE model_ms IS NULL) AS missing_model_ms,
+        count(*) FILTER (WHERE ok = false) AS failure_count
+    FROM fact_step GROUP BY session_uid
+)
+SELECT s.session_uid,
+    CAST(strftime(s.started_at, '%Y%m%d') AS BIGINT) AS date_key,
+    s.started_at, s.ended_at,
+    CASE WHEN s.step_coverage = 'response' THEN CAST(coalesce(f.input_tokens, 0) AS BIGINT) END AS input_tokens,
+    CASE WHEN s.step_coverage = 'response' THEN CAST(coalesce(f.output_tokens, 0) AS BIGINT) END AS output_tokens,
+    CASE WHEN s.step_coverage = 'response' THEN CAST(coalesce(f.cache_read_tokens, 0) AS BIGINT) END AS cache_read_tokens,
+    CASE WHEN s.step_coverage = 'response' THEN CAST(coalesce(f.cache_write_5m_tokens, 0) AS BIGINT) END AS cache_write_5m_tokens,
+    CASE WHEN s.step_coverage = 'response' THEN CAST(coalesce(f.cache_write_1h_tokens, 0) AS BIGINT) END AS cache_write_1h_tokens,
+    CASE WHEN s.step_coverage = 'response' AND coalesce(f.missing_reasoning, 0) = 0
+         THEN CAST(coalesce(f.reasoning_tokens, 0) AS BIGINT) END AS reasoning_tokens,
+    CASE WHEN s.step_coverage = 'response' THEN CAST(coalesce(f.web_search_requests, 0) AS BIGINT) END AS web_search_requests,
+    CASE WHEN s.step_coverage = 'response' AND coalesce(c.unpriced_steps, 0) = 0 THEN coalesce(c.usd_est, 0.0) END AS usd_est,
+    s.reported_usd,
+    CASE WHEN s.ended_at >= s.started_at THEN epoch_ms(s.ended_at) - epoch_ms(s.started_at) END AS wall_ms,
+    CASE WHEN s.step_coverage = 'response' AND coalesce(f.missing_model_ms, 0) = 0
+         THEN CAST(coalesce(f.model_ms, 0) AS BIGINT) END AS model_ms,
+    s.step_count, coalesce(f.failure_count, 0) AS failure_count,
+    s.step_coverage, s.usage_coverage, s.source_status, s.computation_status,
+    s.exclusive_step_count, s.unknown_step_count, s.unclassified_step_count,
+    s.taxonomy_version, s.transform_version, s.rules_version,
+    coalesce((SELECT max(price_version) FROM _asi_active_price), 'unpriced') AS price_version
+FROM dim_session s
+LEFT JOIN step_totals f ON s.session_uid = f.session_uid
+LEFT JOIN v_session_cost c ON s.session_uid = c.session_uid
+WHERE s.trajectory_id IS NULL
 "#;

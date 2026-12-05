@@ -155,7 +155,7 @@ fn standalone_t3_materialization_publishes_and_replaces_only_its_machine() {
         normal_live
     );
     for table in [
-        "fact_session",
+        "dim_session",
         "fact_antigravity_run",
         "fact_antigravity_transcript_step",
     ] {

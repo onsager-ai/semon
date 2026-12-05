@@ -86,6 +86,15 @@ fn hive_dates_remain_text_and_prune_both_file_scans() {
         .unwrap();
     assert_eq!(plan.matches("1/3").count(), 2, "{plan}");
 
+    let priced_plan: String = db
+        .query_row(
+            "EXPLAIN SELECT sum(usd_est) FROM v_step_cost WHERE dt BETWEEN $1 AND $2",
+            ["1970-01-01", "1970-01-01"],
+            |row| row.get(1),
+        )
+        .unwrap();
+    assert_eq!(priced_plan.matches("1/3").count(), 2, "{priced_plan}");
+
     let pinned = store.manifest().clone();
     data.removed_sessions.push("m1/claude/a".to_owned());
     data.touched_sessions.clear();
@@ -141,6 +150,8 @@ fn refusal_classes_are_checked_recursively_before_binding() {
         ("SELECT * FROM information_schema.tables", "qualified"),
         ("SELECT * FROM sqlite_master", "sqlite_master"),
         ("SELECT * FROM _asi_live", "_asi_live"),
+        ("SELECT * FROM _asi_active_price", "_asi_active_price"),
+        ("SELECT * FROM _asi_active_price", "_asi_active_price"),
         ("SELECT * FROM (SELECT getenv('HOME'))", "getenv"),
         (
             "WITH hidden AS (SELECT * FROM read_csv('/outside/x')) SELECT * FROM hidden",
@@ -241,7 +252,7 @@ fn accepted_forms_and_configuration_lock() {
     );
     for sql in [
         "SELECT count(*) FROM fact_step",
-        "SELECT date_key, sum(usd_est) FROM fact_step GROUP BY date_key ORDER BY 1 LIMIT 5",
+        "SELECT date_key, sum(usd_est) FROM v_step_cost GROUP BY date_key ORDER BY 1 LIMIT 5",
         "SELECT * FROM fact_step WHERE ok IS NULL OR input_tokens BETWEEN 1 AND 9",
         "WITH c AS (SELECT session_uid FROM fact_step) SELECT count(*) FROM c",
         "WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM c WHERE i<5) SELECT max(i) FROM c",
@@ -250,6 +261,7 @@ fn accepted_forms_and_configuration_lock() {
         "SELECT 1::BIGINT, 1.25::DECIMAL(8,2)",
         "SELECT row_number() OVER (ORDER BY step_uid) FROM fact_step",
         "SELECT ';', $$;$$ /* ; */; -- ;\n",
+        "SELECT * FROM fact_session",
         "SELECT * FROM cost_by_day",
         "SELECT * FROM step_failure",
         "SELECT * FROM lane_session",
@@ -269,7 +281,7 @@ fn requested_route_pilot_reads_measured_post_cutover_rows() {
         "CREATE OR REPLACE VIEW dim_session AS SELECT * FROM (VALUES
              ('cx', 'codex'), ('cl', 'claude'), ('ag', 'antigravity')
          ) v(session_uid, harness_key);
-         CREATE OR REPLACE VIEW fact_step AS
+         CREATE OR REPLACE VIEW v_step_cost AS
          SELECT session_uid, model_key, CAST(ts AS TIMESTAMPTZ) AS ts, usage_owner,
                 input_tokens, cache_read_tokens, cache_write_5m_tokens,
                 0 AS cache_write_1h_tokens, output_tokens, 0 AS web_search_requests,
@@ -640,9 +652,10 @@ fn curated_analytics_prices_and_compares_published_usage_grains() {
          v(provider,native_session_id,run_id);
          CREATE OR REPLACE VIEW fact_step AS
          SELECT step_uid, session_uid, model_key, CAST(ts AS TIMESTAMPTZ) AS ts,
-                cache_unknown, input_tokens, CAST(usd_est AS DOUBLE) AS usd_est, repo_key,
-                usage_owner, 'v1' AS price_version, input_tokens AS prompt_size_tokens,
-                NULL::VARCHAR AS speed, NULL::VARCHAR AS service_tier,
+                substr(ts, 1, 10) AS dt, cache_unknown, input_tokens, repo_key, usage_owner,
+                CASE WHEN model_key = 'gpt-example' THEN CAST(usd_est AS DOUBLE) END AS exact_usd,
+                CASE WHEN step_uid = 'auto' THEN 4.0 WHEN step_uid = 'midpoint' THEN 3.0
+                     WHEN step_uid = 'gateway' THEN CAST(usd_est AS DOUBLE) END AS proxy_usd,
                 CASE WHEN step_uid = 'partial' THEN 1 ELSE 0 END AS output_tokens,
                 0 AS cache_read_tokens, 0 AS cache_write_5m_tokens,
                 0 AS cache_write_1h_tokens, 0 AS web_search_requests
@@ -656,32 +669,23 @@ fn curated_analytics_prices_and_compares_published_usage_grains() {
             ('partial','cl','claude-example','2026-12-01T11:00:00Z',false,100,NULL,'github.com/acme/tools','exclusive'),
             ('after','cx','gpt-example','2026-12-01T13:00:00Z',false,100,9,'github.com/acme/app','exclusive')
          ) v(step_uid,session_uid,model_key,ts,cache_unknown,input_tokens,usd_est,repo_key,usage_owner);
+         CREATE OR REPLACE VIEW v_step_cost AS SELECT * FROM fact_step;
          CREATE OR REPLACE VIEW fact_turn AS
          SELECT turn_uid, 'ag' AS session_uid, 'thread-ag' AS thread_id, run_id,
                 CASE WHEN run_id IS NULL THEN TIMESTAMPTZ '2026-12-02 04:00:00+00'
                      ELSE TIMESTAMPTZ '2026-12-02 03:00:00+00' END AS started_at,
                 'gemini-example' AS executed_model, NULL::VARCHAR AS selected_model, usd_est,
+                '2026-12-02' AS dt,
                 1000000 AS input_tokens, 0 AS output_tokens, 0 AS cached_input_tokens,
                 0 AS cache_creation_tokens
-         FROM (VALUES ('observed','r1',5.0), ('fallback','r2',NULL), ('unlinked',NULL,99.0))
+         FROM (VALUES ('observed','r1',5.0), ('fallback','r2',6.0), ('unlinked',NULL,99.0))
               v(turn_uid,run_id,usd_est);
+         CREATE OR REPLACE VIEW v_turn_cost AS SELECT * FROM fact_turn WHERE run_id IS NOT NULL;
          CREATE OR REPLACE VIEW dim_t3_source AS
          SELECT 'Build.Example' AS machine_key,
                 NULL::TIMESTAMPTZ AS coverage_start_at, NULL::TIMESTAMPTZ AS latest_interaction_at,
                 TIMESTAMPTZ '2026-12-02 00:09:00+00' AS latest_run_at,
-                TIMESTAMPTZ '2026-12-02 12:00:30+00' AS materialized_at;
-         CREATE OR REPLACE VIEW dim_price AS
-         SELECT model, rate_kind, usd_per_unit,
-                'v1' AS price_version, 'source' AS provider, 'mtok' AS unit,
-                NULL::BIGINT AS threshold_tokens, NULL::VARCHAR AS speed,
-                NULL::VARCHAR AS service_tier, CAST(valid_to AS TIMESTAMPTZ) AS valid_to,
-                TIMESTAMPTZ '2026-11-01 00:00:00+00' AS valid_from,
-                TIMESTAMPTZ '2026-11-01 00:00:00+00' AS learned_at
-         FROM (VALUES ('claude-example','input',4.0,NULL),
-                      ('claude-example','cache_read',2.0,NULL),
-                      ('claude-example','input',99.0,'2026-12-01T00:00:00Z'),
-                      ('gemini-example','input',6.0,NULL))
-              v(model,rate_kind,usd_per_unit,valid_to);",
+                TIMESTAMPTZ '2026-12-02 12:00:30+00' AS materialized_at;",
     )
     .unwrap();
 
@@ -690,6 +694,13 @@ fn curated_analytics_prices_and_compares_published_usage_grains() {
             include_str!("../../../semon-cli/src/analytics_spend.sql"),
             include_str!("../../../semon-cli/src/analytics_completeness.sql")
         ));
+        let day_ms = 86_400_000;
+        let today = now_ms - now_ms.rem_euclid(day_ms);
+        let window_start = if spend == 1 {
+            today - 89 * day_ms
+        } else {
+            now_ms - day_ms
+        };
         request.params = vec![
             json!(now_ms),
             json!(r#"{"origin-f":"build.example"}"#),
@@ -698,6 +709,9 @@ fn curated_analytics_prices_and_compares_published_usage_grains() {
             ),
             json!(spend),
             json!("2026-12-02T11:00:00Z"),
+            json!(crate::schema::dt_from_ms(Some(window_start))),
+            json!(crate::schema::dt_from_ms(Some(now_ms))),
+            json!(crate::schema::dt_from_ms(Some(today))),
         ];
         engine::execute_snapshot(&db, &manifest, &request, Instant::now())
             .unwrap()
@@ -795,4 +809,138 @@ fn curated_analytics_prices_and_compares_published_usage_grains() {
         assert_eq!(row["last_ingest_utc"], last_ingest_utc);
         assert_eq!(row["lag_minutes"], lag_minutes);
     }
+}
+
+#[cfg(feature = "duckdb-tests")]
+#[test]
+fn v9_migration_preserves_curated_values_and_session_shape() {
+    use crate::migrate::{
+        migrate_v9_to_v10,
+        tests::{UID, custody_fixture, source_fixture},
+    };
+
+    let root = tempfile::tempdir().unwrap();
+    let legacy = root.path().join("v9");
+    let current = root.path().join("v10");
+    let custody = root.path().join("custody");
+    let old = source_fixture(&legacy);
+    custody_fixture(&legacy, &custody, old);
+    migrate_v9_to_v10(
+        &legacy,
+        &current,
+        Some(&custody),
+        Some("m"),
+        ("current", &[]),
+    )
+    .unwrap();
+
+    let snapshot = crate::read_manifest(&current).unwrap().unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let db = engine::setup(&current, &snapshot, scratch.path(), "1GiB").unwrap();
+    let run = |sql, params| {
+        let mut request = Request::new(sql);
+        request.params = params;
+        engine::execute_snapshot(&db, &snapshot, &request, Instant::now()).unwrap()
+    };
+
+    let session = run("SELECT * FROM fact_session", Vec::new());
+    let legacy_columns: Vec<_> = crate::schema::V9_FACT_SESSION
+        .columns
+        .iter()
+        .map(|col| col.name)
+        .collect();
+    let columns: Vec<_> = session
+        .columns
+        .iter()
+        .map(|col| col.name.as_str())
+        .collect();
+    assert_eq!(columns, legacy_columns);
+    let session_value =
+        |name| &session.rows[0][columns.iter().position(|column| *column == name).unwrap()];
+    assert_eq!(session_value("session_uid"), UID);
+    assert_eq!(session_value("step_count"), 3);
+    assert_eq!(session_value("input_tokens"), 3);
+    assert_eq!(session_value("reported_usd"), 1.5);
+    assert_eq!(session_value("usd_est"), 4.5);
+
+    let report = |spend| {
+        run(
+            concat!(
+                include_str!("../../../semon-cli/src/analytics_spend.sql"),
+                include_str!("../../../semon-cli/src/analytics_completeness.sql")
+            ),
+            vec![
+                json!(86_400_001),
+                json!("{}"),
+                json!("{}"),
+                json!(spend),
+                Value::Null,
+                json!(if spend == 1 {
+                    "1969-10-05"
+                } else {
+                    "1970-01-01"
+                }),
+                json!("1970-01-02"),
+                json!("1970-01-02"),
+            ],
+        )
+        .rows
+        .into_iter()
+        .map(|row| {
+            (
+                row[0].as_str().unwrap().to_owned(),
+                serde_json::from_str::<Value>(row[1].as_str().unwrap()).unwrap(),
+            )
+        })
+        .collect::<Vec<_>>()
+    };
+    let spending = report(1);
+    let daily = spending
+        .iter()
+        .find(|(_, value)| value["label"] == "24h")
+        .unwrap();
+    assert_eq!(daily.1["exact_usd"], 1.5);
+    assert_eq!(daily.1["priced_steps"], 1);
+    let completeness = report(0);
+    let claude = completeness
+        .iter()
+        .find(|(section, value)| section == "host_provider" && value["provider"] == "claude")
+        .unwrap();
+    assert_eq!(claude.1["semon_steps_24h"], 1);
+    assert_eq!(claude.1["semon_steps_7d"], 2);
+
+    let tasks = run(
+        include_str!("../../../semon-cli/src/analytics_tasks.sql"),
+        vec![
+            json!(
+                "[{\"task_index\":0,\"host\":\"m\",\"family\":\"task-thread\",\"opened\":0,\"ended\":86400001}]"
+            ),
+            json!("{}"),
+            json!("1970-01-01"),
+            json!("1970-01-02"),
+        ],
+    );
+    assert_eq!(tasks.rows[0][2], 3.0);
+    assert_eq!(tasks.rows[0][3], 3.0);
+    assert_eq!(tasks.rows[0][5], 2);
+
+    let health = run(concat!(
+        "WITH root_session AS (SELECT session_uid, machine_key FROM dim_session WHERE session_uid = ?),
+        family AS (SELECT session_uid FROM root_session),
+        steps AS (SELECT s.* FROM v_step_cost s JOIN family USING (session_uid)),
+        compactions AS (
+            SELECT c.session_uid, c.compaction_uid, epoch_ms(c.ts) AS ts_ms, c.trigger, c.pre_tokens
+            FROM fact_compaction c JOIN family USING (session_uid)
+        ),",
+        include_str!("../../../semon-cli/src/compaction_context.sql"),
+        include_str!("../../../semon-cli/src/lane_health.sql")
+    ), vec![json!(UID)]);
+    let usage = health.rows[0][4].as_array().unwrap();
+    let exclusive = usage
+        .iter()
+        .find(|row| row["usage_owner"] == "exclusive")
+        .unwrap();
+    assert_eq!(exclusive["steps"], 3);
+    assert_eq!(exclusive["priced_steps"], 3);
+    assert_eq!(exclusive["priced_usd_est"], 4.5);
 }

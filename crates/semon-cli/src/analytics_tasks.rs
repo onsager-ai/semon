@@ -348,9 +348,18 @@ fn load_pilot_runs(
 }
 
 fn spend_request(windows: &[Value], hosts: &str) -> Request {
+    let min_dt =
+        semon_asi::schema::dt_from_ms(windows.iter().filter_map(|w| w["opened"].as_i64()).min());
+    let max_dt =
+        semon_asi::schema::dt_from_ms(windows.iter().filter_map(|w| w["ended"].as_i64()).max());
     Request {
         query: SQL.to_owned(),
-        params: vec![json!(json!(windows).to_string()), json!(hosts)],
+        params: vec![
+            json!(json!(windows).to_string()),
+            json!(hosts),
+            json!(min_dt),
+            json!(max_dt),
+        ],
         limit: 500,
         timeout_ms: 8_000,
         max_bytes: 1024 * 1024,

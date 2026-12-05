@@ -15,7 +15,7 @@ use arrow::util::display::array_value_to_string;
 use crate::error::Result;
 use crate::parquet_io::{int_column, read_batches, string_column};
 use crate::schema::{
-    FACT_COMPACTION, FACT_LABEL, FACT_SESSION, FACT_STEP, FACT_TOOL_CALL, FACT_TURN, PartitionKind,
+    DIM_SESSION, FACT_COMPACTION, FACT_LABEL, FACT_STEP, FACT_TOOL_CALL, FACT_TURN, PartitionKind,
     SESSION_COLUMN, Table, Type,
 };
 use crate::store::{
@@ -108,7 +108,6 @@ pub(crate) fn provenance<'a>(
                 versions: crate::input::RecordedVersions {
                     transform: 1,
                     rules: 1,
-                    price: "test".into(),
                     taxonomy: None,
                     coverage: crate::input::Coverage::default(),
                 },
@@ -119,7 +118,7 @@ pub(crate) fn provenance<'a>(
     .collect()
 }
 
-/// An update that recomputes `sessions` whole: `fact_step` and `fact_session` rows.
+/// An update that recomputes `sessions` whole: `fact_step` and `dim_session` rows.
 pub(crate) fn update(sessions: &[(&str, usize)], tag: &str, ts_base: i64) -> Update {
     let summary: Vec<(&str, usize)> = sessions.iter().map(|(session, _)| (*session, 1)).collect();
     Update {
@@ -129,8 +128,8 @@ pub(crate) fn update(sessions: &[(&str, usize)], tag: &str, ts_base: i64) -> Upd
                 batch: sample(&FACT_STEP, sessions, tag, ts_base),
             },
             TableBatch {
-                table: &FACT_SESSION,
-                batch: sample(&FACT_SESSION, &summary, tag, ts_base),
+                table: &DIM_SESSION,
+                batch: sample(&DIM_SESSION, &summary, tag, ts_base),
             },
         ],
         provenance: provenance(sessions.iter().map(|(uid, _)| *uid)),
@@ -184,7 +183,7 @@ pub(crate) fn update_all(sessions: &[(&str, usize)], tag: &str, ts_base: i64) ->
             batch(&FACT_STEP, sessions),
             batch(&FACT_TOOL_CALL, sessions),
             batch(&FACT_TURN, summary.as_slice()),
-            batch(&FACT_SESSION, summary.as_slice()),
+            batch(&DIM_SESSION, summary.as_slice()),
             batch(&FACT_COMPACTION, summary.as_slice()),
             batch(&FACT_LABEL, [("label", 1)].as_slice()),
         ],
@@ -312,7 +311,7 @@ pub(crate) static FACT_TABLES: [&Table; 6] = [
     &FACT_STEP,
     &FACT_TOOL_CALL,
     &FACT_TURN,
-    &FACT_SESSION,
+    &DIM_SESSION,
     &FACT_COMPACTION,
     &FACT_LABEL,
 ];

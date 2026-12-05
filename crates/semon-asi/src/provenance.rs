@@ -392,7 +392,7 @@ mod tests {
             assert_eq!(std::fs::read(&manifest_path).unwrap(), bytes);
             assert_eq!(std::fs::read(&orphan).unwrap(), b"preserve");
             assert!(
-                root.join("analytics/fact_session/dt=1970-01-01/g1.parquet")
+                root.join("analytics/dim_session/dt=1970-01-01/g1.parquet")
                     .exists()
             );
             assert_eq!(path.exists(), corruption != "missing");

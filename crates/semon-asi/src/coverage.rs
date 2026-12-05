@@ -8,7 +8,7 @@ use serde::Serialize;
 
 use crate::error::{Error, Result};
 use crate::parquet_io::{int_column, string_column, visit_batches};
-use crate::schema::{FACT_SESSION, GEN_COLUMN, SESSION_COLUMN};
+use crate::schema::{DIM_SESSION, GEN_COLUMN, SESSION_COLUMN};
 use crate::store::{
     LivePartition, Manifest, Versions, checked_path, read_live_map, read_manifest,
     read_partition_live, read_partitions,
@@ -19,7 +19,6 @@ const COVERAGE_COLUMNS: &[&str] = &[
     GEN_COLUMN,
     "transform_version",
     "rules_version",
-    "price_version",
     "taxonomy_version",
     "source_status",
     "computation_status",
@@ -66,11 +65,12 @@ pub struct CoverageReport {
     pub derivation_state: &'static str,
     pub manifest_generation: u64,
     pub writer_targets: Versions,
+    pub active_price_version: Option<String>,
     pub source_missing_uids: u64,
     pub groups: Vec<CoverageGroup>,
 }
 
-/// Reads one manifest, its live map and only its named `fact_session` files.
+/// Reads one manifest, its live map and only its named `dim_session` files.
 ///
 /// `None` means no manifest has been published at `root`. This never opens the
 /// writer store or its lock and does not create files or directories.
@@ -92,7 +92,7 @@ pub fn read(root: &Path) -> Result<Option<CoverageReport>> {
         for entry in partition
             .files
             .iter()
-            .filter(|file| file.table == FACT_SESSION.name)
+            .filter(|file| file.table == DIM_SESSION.name)
         {
             let path = checked_path(&analytics, &entry.path)?;
             visit_batches(&path, Some(COVERAGE_COLUMNS), |batch| {
@@ -105,6 +105,7 @@ pub fn read(root: &Path) -> Result<Option<CoverageReport>> {
         derivation_state: "native pending/failed/frozen derivation state is not part of this report",
         manifest_generation: manifest.generation,
         writer_targets: manifest.versions,
+        active_price_version: manifest.active_price_version,
         source_missing_uids: u64::try_from(manifest.source_missing.len())
             .map_err(|_| Error::invalid("source-missing UID count does not fit in u64"))?,
         groups: groups
@@ -136,7 +137,6 @@ fn aggregate_batch(
     let generations = int_column(batch, GEN_COLUMN)?;
     let transforms = int_column(batch, "transform_version")?;
     let rules = int_column(batch, "rules_version")?;
-    let prices = string_column(batch, "price_version")?;
     let taxonomies = int_column(batch, "taxonomy_version")?;
     let sources = string_column(batch, "source_status")?;
     let computations = string_column(batch, "computation_status")?;
@@ -156,7 +156,6 @@ fn aggregate_batch(
         let key = CoverageKey {
             transform_version: transforms.value(row),
             rules_version: rules.value(row),
-            price_version: prices.value(row).to_owned(),
             taxonomy_version: (!taxonomies.is_null(row)).then(|| taxonomies.value(row)),
             source_status: sources.value(row).to_owned(),
             computation_status: computations.value(row).to_owned(),
@@ -185,14 +184,14 @@ fn aggregate_batch(
 
 fn add_value(total: u64, value: i64, column: &str) -> Result<u64> {
     let value = u64::try_from(value)
-        .map_err(|_| Error::invalid(format!("fact_session.{column} is negative")))?;
+        .map_err(|_| Error::invalid(format!("dim_session.{column} is negative")))?;
     add(total, value, column)
 }
 
 fn add(total: u64, value: u64, column: &str) -> Result<u64> {
     total
         .checked_add(value)
-        .ok_or_else(|| Error::invalid(format!("fact_session.{column} overflowed coverage")))
+        .ok_or_else(|| Error::invalid(format!("dim_session.{column} overflowed coverage")))
 }
 
 #[cfg(test)]
@@ -203,7 +202,7 @@ mod tests {
     use arrow::array::{ArrayRef, Int64Array, StringArray};
 
     use super::*;
-    use crate::schema::FACT_SESSION;
+    use crate::schema::DIM_SESSION;
     use crate::store::{SourceMissing, Store, TableBatch, Update, Versions};
     use crate::testutil::{TestClock, replace_column, sample};
 
@@ -211,7 +210,6 @@ mod tests {
         session_uid: &'a str,
         transform: i64,
         rules: i64,
-        price: &'a str,
         taxonomy: Option<i64>,
         source: &'a str,
         computation: &'a str,
@@ -223,7 +221,7 @@ mod tests {
 
     fn sessions(rows: &[Row<'_>]) -> arrow::record_batch::RecordBatch {
         let sessions: Vec<(&str, usize)> = rows.iter().map(|row| (row.session_uid, 1)).collect();
-        let mut batch = sample(&FACT_SESSION, &sessions, "coverage", 0);
+        let mut batch = sample(&DIM_SESSION, &sessions, "coverage", 0);
         let text = |values: Vec<String>| -> ArrayRef { Arc::new(StringArray::from(values)) };
         let integer = |values: Vec<Option<i64>>| -> ArrayRef { Arc::new(Int64Array::from(values)) };
         batch = replace_column(
@@ -235,11 +233,6 @@ mod tests {
             &batch,
             "rules_version",
             integer(rows.iter().map(|row| Some(row.rules)).collect()),
-        );
-        batch = replace_column(
-            &batch,
-            "price_version",
-            text(rows.iter().map(|row| row.price.to_owned()).collect()),
         );
         batch = replace_column(
             &batch,
@@ -290,7 +283,7 @@ mod tests {
     fn update(rows: &[Row<'_>], targets: Versions) -> Update {
         Update {
             tables: vec![TableBatch {
-                table: &FACT_SESSION,
+                table: &DIM_SESSION,
                 batch: sessions(rows),
             }],
             provenance: crate::testutil::provenance(rows.iter().map(|row| row.session_uid)),
@@ -312,7 +305,6 @@ mod tests {
                         session_uid: "origin/a",
                         transform: 1,
                         rules: 2,
-                        price: "price-old",
                         taxonomy: Some(3),
                         source: "complete",
                         computation: "current",
@@ -325,7 +317,6 @@ mod tests {
                         session_uid: "origin/b",
                         transform: 4,
                         rules: 5,
-                        price: "price-retained",
                         taxonomy: None,
                         source: "missing",
                         computation: "frozen",
@@ -338,7 +329,6 @@ mod tests {
                 Versions {
                     transform: 1,
                     rules: 2,
-                    price: "price-old".into(),
                 },
             ))
             .unwrap();
@@ -347,7 +337,6 @@ mod tests {
                 session_uid: "origin/a",
                 transform: 7,
                 rules: 8,
-                price: "price-new",
                 taxonomy: Some(9),
                 source: "complete",
                 computation: "pending",
@@ -359,7 +348,6 @@ mod tests {
             Versions {
                 transform: 10,
                 rules: 11,
-                price: "price-target".into(),
             },
         );
         replacement.source_missing =
@@ -377,7 +365,6 @@ mod tests {
                     key: CoverageKey {
                         transform_version: 4,
                         rules_version: 5,
-                        price_version: "price-retained".into(),
                         taxonomy_version: None,
                         source_status: "missing".into(),
                         computation_status: "frozen".into(),
@@ -394,7 +381,6 @@ mod tests {
                     key: CoverageKey {
                         transform_version: 7,
                         rules_version: 8,
-                        price_version: "price-new".into(),
                         taxonomy_version: Some(9),
                         source_status: "complete".into(),
                         computation_status: "pending".into(),
@@ -438,7 +424,6 @@ mod tests {
                     session_uid: "origin/a",
                     transform: 1,
                     rules: 1,
-                    price: "price",
                     taxonomy: None,
                     source: "complete",
                     computation: "current",
@@ -477,7 +462,6 @@ mod tests {
                     session_uid: "origin/a",
                     transform: 1,
                     rules: 1,
-                    price: "price",
                     taxonomy: None,
                     source: "complete",
                     computation: "current",

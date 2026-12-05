@@ -22,9 +22,9 @@ compactions_by_session AS (
     SELECT 'exclusive' AS usage_owner UNION ALL SELECT 'copied'
 ), usage_totals AS (
     SELECT o.usage_owner, count(s.step_uid) AS steps,
-        count(*) FILTER (WHERE price_status = 'priced') AS priced_steps,
-        count(*) FILTER (WHERE price_status = 'unpriced') AS unpriced_steps,
-        sum(usd_est) FILTER (WHERE price_status = 'priced') AS priced_usd_est,
+        count(*) FILTER (WHERE usd_est IS NOT NULL) AS priced_steps,
+        count(*) FILTER (WHERE s.step_uid IS NOT NULL AND usd_est IS NULL) AS unpriced_steps,
+        sum(usd_est) FILTER (WHERE usd_est IS NOT NULL) AS priced_usd_est,
         sum(input_tokens) AS input_tokens, sum(output_tokens) AS output_tokens,
         sum(cache_read_tokens) AS cache_read_tokens,
         sum(cache_write_5m_tokens) AS cache_write_5m_tokens,

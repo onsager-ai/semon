@@ -35,7 +35,7 @@ WITH bounds AS (
            count(*) FILTER (WHERE t.ended_at IS NULL) OVER (
                PARTITION BY s.machine_key, t.thread_id, t.provider_instance_id
            ) AS unordered_turns
-    FROM fact_turn t JOIN sessions s USING (session_uid) CROSS JOIN bounds b
+    FROM v_turn_cost t JOIN sessions s USING (session_uid) CROSS JOIN bounds b
     WHERE t.provider_turn_id IS NOT NULL
       AND (
           (b.origin IS NULL AND b.thread_id IS NULL AND b.instance_id IS NULL)

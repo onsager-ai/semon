@@ -128,7 +128,7 @@ pub fn verify_export(bundle: &Path) -> Result<ExportReceipt> {
     Ok(receipt)
 }
 
-fn read_receipt(bundle: &Path) -> Result<ExportReceipt> {
+pub(crate) fn read_receipt(bundle: &Path) -> Result<ExportReceipt> {
     require_directory(bundle, "export bundle")?;
     let receipt_path = bundle.join(RECEIPT_FILE);
     require_regular_file(&receipt_path, "export receipt")?;

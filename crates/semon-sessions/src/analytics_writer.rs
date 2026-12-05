@@ -112,8 +112,6 @@ pub struct AnalyticsWriterConfig {
     pub max_batches: Option<NonZeroUsize>,
     /// Soft wall-clock budget checked after a batch and its compaction.
     pub max_wall_time: Option<Duration>,
-    /// A shared-store pass drains every origin's live work before repricing.
-    pub live_only: bool,
     /// Bounded policy used for one compaction attempt after each publication.
     pub compaction_policy: CompactionPolicy,
     /// The CLI runs its own off-lock maintenance after releasing this writer.
@@ -139,7 +137,6 @@ impl AnalyticsWriterConfig {
             input_budget: InputBudget::default(),
             max_batches: None,
             max_wall_time: None,
-            live_only: false,
             compaction_policy: CompactionPolicy::default(),
             compact_after_publish: true,
             retirement: RetirementSchedule::Periodic,
@@ -623,35 +620,44 @@ impl Owner {
             )
             .to_string());
         }
-        let (clock, store) = self.bind(&config)?;
+        let (clock, mut store) = self.bind(&config)?;
         let custody = config
             .index_path
             .with_file_name("analytics-v5-price-custody");
-        let historical_prices = match std::fs::symlink_metadata(&custody) {
-            Ok(_) => {
-                let origin = store
-                    .manifest()
-                    .origin_incarnations
-                    .get(&config.namespace)
-                    .ok_or("step price custody requires a bound analytics producer")?;
-                let prices = semon_asi::historical_prices::HistoricalPrices::read(
-                    &custody,
-                    &config.namespace,
-                    origin,
-                )
-                .map_err(|error| format!("step price custody: {error}"))?;
-                Some(Arc::new(prices))
+        if store
+            .manifest()
+            .files_of("dim_price_override")
+            .next()
+            .is_none()
+        {
+            match std::fs::symlink_metadata(&custody) {
+                Ok(_) => {
+                    let origin = store
+                        .manifest()
+                        .origin_incarnations
+                        .get(&config.namespace)
+                        .ok_or("step price custody requires a bound analytics producer")?;
+                    let prices = semon_asi::historical_prices::HistoricalPrices::read(
+                        &custody,
+                        &config.namespace,
+                        origin,
+                    )
+                    .map_err(|error| format!("step price custody: {error}"))?;
+                    store
+                        .publish_price_overrides(prices.override_rows())
+                        .map_err(|error| format!("step price custody: {error}"))?;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(format!("step price custody: {error}")),
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-            Err(error) => return Err(format!("step price custody: {error}")),
-        };
+        }
+        sync_prices(&mut store)?;
         let bounded = config.max_batches.is_some() || config.max_wall_time.is_some();
         let resume_input = if bounded {
             WarehouseAnalyticsInput::open_resume_for_with_control(
                 &options,
                 &config.namespace,
                 &config.storage_namespace,
-                historical_prices.clone(),
                 store
                     .manifest()
                     .checkpoints
@@ -660,11 +666,7 @@ impl Owner {
                 config.control.clone(),
             )
             .map_err(|error| format!("analytics drain resume: {error}"))?
-            .map(|input| {
-                input
-                    .with_machine_display_name(config.machine_display_name.clone())
-                    .with_live_only(config.live_only)
-            })
+            .map(|input| input.with_machine_display_name(config.machine_display_name.clone()))
         } else {
             None
         };
@@ -686,9 +688,7 @@ impl Owner {
                 .map(|input| {
                     input
                         .with_machine_display_name(config.machine_display_name.clone())
-                        .with_historical_prices(historical_prices.clone())
                         .with_bounded_drain(bounded)
-                        .with_live_only(config.live_only)
                 })
             },
             |_| Ok(false),
@@ -721,6 +721,7 @@ impl Owner {
             control.check().map_err(|error| error.to_string())?;
             session.session.machine_display_name = config.machine_display_name.clone();
         }
+        sync_prices(&mut store)?;
         semon_asi::publish::publish_managed_antigravity(
             &mut store,
             &config.namespace,
@@ -798,6 +799,7 @@ impl Owner {
         control: &crate::ProgressControl,
     ) -> Result<u64, String> {
         control.check().map_err(|error| error.to_string())?;
+        sync_prices(store)?;
         let previous_generation = store.manifest().generation;
         let enrollment = config
             .origin_identity
@@ -1567,11 +1569,25 @@ where
     Ok(())
 }
 
+fn sync_prices(store: &mut LocalStore) -> Result<(), String> {
+    if store.manifest().active_price_version.as_deref()
+        == Some(&crate::pricing::snapshot().fingerprint)
+        && store.manifest().files_of("dim_price").next().is_some()
+    {
+        return Ok(());
+    }
+    let (version, rates) = crate::pricing::current_normalized_rates();
+    let rates = crate::pricing::to_asi_prices(rates).map_err(|error| error.to_string())?;
+    store
+        .publish_prices(&version, &rates)
+        .map_err(|error| format!("analytics prices: {error}"))?;
+    Ok(())
+}
+
 fn target_versions() -> Versions {
     Versions {
         transform: semon_asi::ANALYTICS_TRANSFORM_VERSION,
         rules: ACTIVITY_RULES_VERSION,
-        price: crate::pricing::snapshot().fingerprint.clone(),
     }
 }
 

@@ -213,7 +213,7 @@ ORDER BY calls DESC, tool_key, command_tag
 
 Aggregate at model-step grain and keep only `exclusive` usage. This excludes
 copied usage and avoids multiplying it by tool-call rows. This query combines
-all supplied sessions. USD sums the recorded estimates for priced steps and
+all supplied sessions. USD sums the read-time estimates for priced steps and
 stays null if there are none. Report both coverage counts alongside it. Token
 sums include the recorded counters from both priced and unpriced exclusive
 steps. Cache-write buckets can be incomplete when `unknown_cache_split_steps`
@@ -226,9 +226,9 @@ have no prompt tokens. For reasoning, use the subtotal alongside
 ```sh
 semon query sql "
 SELECT count(*) AS exclusive_steps,
-       count(*) FILTER (WHERE price_status = 'priced') AS priced_steps,
-       count(*) FILTER (WHERE price_status = 'unpriced') AS unpriced_steps,
-       sum(usd_est) FILTER (WHERE price_status = 'priced') AS priced_usd_est,
+       count(*) FILTER (WHERE usd_est IS NOT NULL) AS priced_steps,
+       count(*) FILTER (WHERE usd_est IS NULL) AS unpriced_steps,
+       sum(usd_est) FILTER (WHERE usd_est IS NOT NULL) AS priced_usd_est,
        sum(input_tokens) AS input_tokens,
        sum(output_tokens) AS output_tokens,
        sum(cache_read_tokens) AS cache_read_tokens,
@@ -243,7 +243,7 @@ SELECT count(*) AS exclusive_steps,
        END AS cache_hit_rate,
        sum(reasoning_tokens) AS known_reasoning_tokens,
        count(reasoning_tokens) AS steps_with_reasoning
-FROM fact_step
+FROM v_step_cost
 WHERE usage_owner = 'exclusive' AND session_uid IN (?, ?)
 " --params "$lane_params"
 ```

@@ -85,6 +85,7 @@ pub fn recorded_snapshot(table: &EffectiveTable) -> String {
 
 /// Read an exact recorded table. Invalid snapshots fail rather than falling
 /// back to a current rate table.
+#[cfg(any(test, feature = "test-hooks"))]
 pub fn recorded_rates(
     snapshot: &str,
     expected: &str,
@@ -183,7 +184,6 @@ fn append_gateway_rate(rates: &mut Vec<RecordedRate>, rate: RecordedRate) {
 }
 
 /// Split history across the union of component endpoints before pivoting.
-#[cfg(any(test, feature = "test-hooks"))]
 pub fn normalize_recorded_rates(table: &EffectiveTable) -> Vec<RecordedRate> {
     let mut rates = Vec::new();
     for (provider, models) in &table.history {
@@ -596,6 +596,68 @@ pub(crate) fn snapshot() -> Arc<EffectiveTable> {
         return table;
     }
     Arc::clone(&store().read().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// The same sealed snapshot supplies both the version and its dated rates.
+pub fn current_normalized_rates() -> (String, Vec<RecordedRate>) {
+    let table = snapshot();
+    (table.fingerprint.clone(), normalize_recorded_rates(&table))
+}
+
+pub fn cache_path() -> PathBuf {
+    INITIALIZED
+        .get()
+        .cloned()
+        .unwrap_or_else(|| crate::state_dir().join(CACHE_FILE))
+}
+
+pub fn reload_cache(path: &Path) -> io::Result<()> {
+    install(read_cache(path)?);
+    Ok(())
+}
+
+pub fn to_asi_prices(rates: Vec<RecordedRate>) -> io::Result<Vec<semon_asi::input::Price>> {
+    use semon_asi::input::{Price, PriceUnit, RateKind};
+    rates
+        .into_iter()
+        .map(|rate| {
+            let rate_kind = match rate.kind {
+                "input" => RateKind::Input,
+                "output" => RateKind::Output,
+                "cache_read" => RateKind::CacheRead,
+                "cache_write_5m" => RateKind::CacheWrite5m,
+                "cache_write_1h" => RateKind::CacheWrite1h,
+                "web_search_request" => RateKind::WebSearchRequest,
+                _ => return Err(invalid("unknown ASI rate kind")),
+            };
+            let unit = match rate.unit {
+                "mtok" => PriceUnit::Mtok,
+                "request" => PriceUnit::Request,
+                _ => return Err(invalid("unknown ASI rate unit")),
+            };
+            Ok(Price {
+                price_version: rate.fingerprint,
+                provider: rate.provider,
+                model: rate.model,
+                model_alias: rate.model_alias,
+                is_proxy: rate.is_proxy,
+                rate_status: rate.rate_status,
+                fast_mode: rate.fast_mode,
+                fast_multiplier: rate.fast_multiplier,
+                source: rate.source,
+                rate_kind,
+                tier: rate.tier,
+                speed: rate.speed,
+                service_tier: rate.service_tier,
+                threshold_tokens: rate.threshold_tokens,
+                unit,
+                usd_per_unit: rate.usd_per_unit,
+                valid_from: rate.valid_from,
+                valid_to: rate.valid_to,
+                learned_at: rate.learned_at,
+            })
+        })
+        .collect()
 }
 
 fn install(mut table: EffectiveTable) {
@@ -1381,7 +1443,7 @@ fn encode_cache(table: &EffectiveTable) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-pub(crate) fn persist(path: &Path, table: &EffectiveTable) -> io::Result<()> {
+pub fn persist(path: &Path, table: &EffectiveTable) -> io::Result<()> {
     let parent = path
         .parent()
         .ok_or_else(|| invalid("missing pricing cache directory"))?;

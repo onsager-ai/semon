@@ -891,7 +891,7 @@ impl ActivityInputs {
         self,
         key: String,
         shared: &crate::claude_usage::Shared,
-        table: Arc<crate::pricing::EffectiveTable>,
+        table: Option<Arc<crate::pricing::EffectiveTable>>,
     ) -> events::store::session_activity::Projection {
         events::store::session_activity::Projection::derive(
             key,

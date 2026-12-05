@@ -6,8 +6,6 @@
 //! a change and its evidence never come from different SQLite snapshots.
 //! Only a completed inventory may reconcile absent namespace identities.
 
-use std::collections::BTreeMap;
-
 use serde::{Deserialize, Serialize};
 
 /// Version of the pure ASI projection. It is independent of the native Event
@@ -74,18 +72,6 @@ pub trait AnalyticsInput {
         checkpoint: Option<&str>,
         budget: InputBudget,
     ) -> Result<AdmittedBatch, Self::Error>;
-
-    /// Supplies the current manifest generation and live rows to adapters that
-    /// need to distinguish newly published sessions from historical work.
-    fn read_for_publication(
-        &mut self,
-        checkpoint: Option<&str>,
-        budget: InputBudget,
-        _generation: u64,
-        _live: &std::collections::HashMap<String, i64>,
-    ) -> Result<AdmittedBatch, Self::Error> {
-        self.read_admitted(checkpoint, budget)
-    }
 }
 
 /// A coherent bounded input read for one namespace.
@@ -154,9 +140,6 @@ pub struct AdmittedSession {
     pub step_coverage: StepCoverage,
     /// Grain and completeness of the usage evidence admitted for this session.
     pub usage_coverage: UsageCoverage,
-    /// The exact historical price rows referenced by `steps`. It is empty only
-    /// when every step is unpriced; callers must not fill it from current rates.
-    pub prices: Vec<Price>,
 }
 
 /// Qualified, origin-local ACP/T3 and transcript metadata. Each source keeps
@@ -218,7 +201,6 @@ pub struct ManagedTurn {
     pub timing: ManagedTiming,
     pub executed_model: Option<String>,
     pub usage: ManagedUsage,
-    pub usd_est: Option<f64>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -281,7 +263,6 @@ pub struct Source {
 pub struct RecordedVersions {
     pub transform: u32,
     pub rules: u32,
-    pub price: String,
     pub taxonomy: Option<u32>,
     pub coverage: Coverage,
 }
@@ -358,7 +339,6 @@ pub struct Step {
     pub context_band: ContextBand,
     pub model_ms: Option<u64>,
     pub tool_ms: Option<u64>,
-    pub cost: RecordedCost,
     pub activity: Option<Activity>,
     pub waste_kind: Option<WasteKind>,
     pub trigger: Option<Trigger>,
@@ -366,9 +346,43 @@ pub struct Step {
     pub tool_calls: Vec<ToolCall>,
 }
 
+pub fn normalize_model_id(model: &str) -> &str {
+    let model = model
+        .rfind('[')
+        .filter(|_| model.ends_with(']'))
+        .map_or(model, |start| &model[..start]);
+    let Some((base, date)) = model.rsplit_once('-') else {
+        return model;
+    };
+    if date.len() == 8 && date.bytes().all(|byte| byte.is_ascii_digit()) {
+        base
+    } else {
+        model
+    }
+}
+
+/// An execution alias excludes route qualifiers, including group auto routing.
+pub fn pricing_model_alias(model: &str) -> &str {
+    let native_id = model
+        .strip_prefix("group/auto-")
+        .unwrap_or_else(|| model.rsplit_once('/').map_or(model, |(_, id)| id));
+    normalize_model_id(native_id)
+}
+
+/// Native provider used to price a harness's execution IDs.
+pub fn native_provider(harness: &str) -> &str {
+    match harness {
+        "claude" => "anthropic",
+        "codex" => "openai",
+        "antigravity" => "google",
+        _ => harness,
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Model {
     pub key: String,
+    pub alias: String,
     pub name: String,
     pub provider: Option<String>,
 }
@@ -400,16 +414,6 @@ pub enum ContextBand {
     Under50k,
     From50kTo150k,
     Over150k,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct RecordedCost {
-    pub usd_est: Option<f64>,
-    pub price_version: String,
-    /// Components are recorded independently by the source producer.  The
-    /// schema currently exposes their total, but retaining them here prevents
-    /// a later projection from recalculating or losing their provenance.
-    pub components: BTreeMap<String, f64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -469,12 +473,18 @@ pub struct Compaction {
     pub pre_tokens: Option<u64>,
 }
 
-/// One immutable rate in the exact table used by an admitted generation.
+/// One dated rate in the warehouse price catalog.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Price {
     pub price_version: String,
     pub provider: String,
     pub model: String,
+    pub model_alias: String,
+    pub is_proxy: bool,
+    pub rate_status: &'static str,
+    pub fast_mode: &'static str,
+    pub fast_multiplier: Option<f64>,
+    pub source: String,
     pub rate_kind: RateKind,
     pub tier: Option<String>,
     pub speed: Option<String>,
@@ -487,7 +497,7 @@ pub struct Price {
     pub learned_at: i64,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum RateKind {
     Input,
     Output,

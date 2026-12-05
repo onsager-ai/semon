@@ -281,7 +281,10 @@ pub(crate) const USAGE_OWNER: &[&str] = &["exclusive", "copied"];
 pub(crate) const STEP_COVERAGE: &[&str] = &["response", "none"];
 pub(crate) const USAGE_COVERAGE: &[&str] = &["response", "snapshot", "partial", "none"];
 pub(crate) const CONTEXT_BAND: &[&str] = &["under_50k", "50k_to_150k", "over_150k"];
-pub(crate) const PRICE_STATUS: &[&str] = &["priced", "unpriced"];
+pub(crate) const RATE_STATUS: &[&str] = &["available", "missing"];
+pub(crate) const FAST_MODE: &[&str] = &["standard", "fast_rates", "fast_multiplier"];
+pub(crate) const PRICE_SOURCE: &[&str] =
+    &["models_dev", "models_dev_v2", "bundled_google", "proxy"];
 pub(crate) const ACTIVITY: &[&str] = &[
     "coordinate",
     "wait",
@@ -440,33 +443,15 @@ pub static FACT_STEP: Table = Table {
             "ms",
             "Time in the tool calls this step requested.",
         ),
-        real_opt(
-            "usd_est",
-            "usd",
-            "Estimate under price_version; null when unpriced.",
+        label("provider", "Native billing provider."),
+        label(
+            "model_alias",
+            "Normalized execution model used for pricing.",
         ),
-        real_opt(
-            "input_usd",
-            "usd",
-            "Recorded uncached-input cost component.",
+        key(
+            "evidence_sha256",
+            "Digest of the billing evidence used to verify a custody override.",
         ),
-        real_opt(
-            "cache_read_usd",
-            "usd",
-            "Recorded cache-read cost component.",
-        ),
-        real_opt(
-            "cache_write_usd",
-            "usd",
-            "Recorded cache-write cost component.",
-        ),
-        real_opt("output_usd", "usd", "Recorded output cost component."),
-        en(
-            "price_status",
-            PRICE_STATUS,
-            "`unpriced` is never summed as zero.",
-        ),
-        key("price_version", "Price version used for usd_est."),
         en(
             "activity",
             ACTIVITY,
@@ -581,10 +566,14 @@ pub static FACT_TURN: Table = Table {
             "has_subagents",
             "Reported child presence; supplies no child usage.",
         ),
-        real_opt(
-            "usd_est",
-            "usd",
-            "Estimated turn cost when execution and exact rates qualify.",
+        label_opt("provider", "Native billing provider."),
+        label_opt("model_alias", "Execution model used for pricing."),
+        label_opt("speed", "Reported pricing speed mode."),
+        label_opt("service_tier", "Reported pricing service tier."),
+        num_opt(
+            "prompt_size_tokens",
+            "tokens",
+            "Prompt size used to select the context tier.",
         ),
     ],
 };
@@ -648,15 +637,33 @@ pub static FACT_ANTIGRAVITY_TRANSCRIPT_STEP: Table = Table {
             "tokens",
             "Reasoning when separately reported.",
         ),
-        real_opt(
-            "usd_est",
-            "usd",
-            "Estimate when billing evidence qualifies.",
+        label("provider", "Native billing provider."),
+        label_opt("model_alias", "Execution model used for pricing."),
+        label_opt("speed", "Reported pricing speed mode."),
+        label_opt("service_tier", "Reported pricing service tier."),
+        num_opt(
+            "prompt_size_tokens",
+            "tokens",
+            "Prompt size used to select the context tier.",
         ),
     ],
 };
 
-pub static FACT_SESSION: Table = Table {
+pub(crate) const LEGACY_STEP_COST: &[Column] = &[
+    real_opt("usd_est", "usd", "Recorded estimate."),
+    real_opt("input_usd", "usd", "Recorded uncached-input cost."),
+    real_opt("cache_read_usd", "usd", "Recorded cache-read cost."),
+    real_opt("cache_write_usd", "usd", "Recorded cache-write cost."),
+    real_opt("output_usd", "usd", "Recorded output cost."),
+    en(
+        "price_status",
+        &["priced", "unpriced"],
+        "Recorded pricing status.",
+    ),
+    key("price_version", "Recorded price version."),
+];
+
+pub(crate) static V9_FACT_SESSION: Table = Table {
     name: "fact_session",
     grain: "One session (aggregate grain).",
     kind: Kind::Session,
@@ -924,6 +931,58 @@ pub static DIM_SESSION: Table = Table {
             "thread_selected_model",
             "Current model selection of the bound T3 app thread.",
         ),
+        real_opt(
+            "reported_usd",
+            "usd",
+            "Spend the harness reported itself, when it does.",
+        ),
+        num("step_count", "steps", "Steps in the session."),
+        en(
+            "step_coverage",
+            STEP_COVERAGE,
+            "Whether response steps are available.",
+        ),
+        en(
+            "usage_coverage",
+            USAGE_COVERAGE,
+            "Grain and completeness of observed usage.",
+        ),
+        en(
+            "source_status",
+            SOURCE_STATUS,
+            "Source cohort status at publication.",
+        ),
+        en(
+            "computation_status",
+            COMPUTATION_STATUS,
+            "Recorded computation status at publication.",
+        ),
+        num(
+            "exclusive_step_count",
+            "steps",
+            "Exclusive steps represented by this row.",
+        ),
+        num(
+            "unknown_step_count",
+            "steps",
+            "Steps with unknown recorded values.",
+        ),
+        num(
+            "unclassified_step_count",
+            "steps",
+            "Steps with no deterministic activity label.",
+        ),
+        num_opt(
+            "taxonomy_version",
+            "",
+            "Taxonomy version when categorical labels were admitted.",
+        ),
+        num(
+            "transform_version",
+            "",
+            "Transform version that produced the row.",
+        ),
+        num("rules_version", "", "Rules version that produced the row."),
     ],
 };
 
@@ -994,6 +1053,20 @@ pub static DIM_PRICE: Table = Table {
         ts("valid_from", "Start of validity."),
         ts_opt("valid_to", "End of validity; null while current."),
         ts("learned_at", "When Semon learned the rate."),
+        label("model_alias", "Normalized model identifier."),
+        flag("is_proxy", "True for a gateway proxy rate."),
+        en("rate_status", RATE_STATUS, "Availability of this rate."),
+        en(
+            "fast_mode",
+            FAST_MODE,
+            "How the rate applies to fast execution.",
+        ),
+        real_opt(
+            "fast_multiplier",
+            "",
+            "Multiplier on standard rates for fast execution.",
+        ),
+        en("source", PRICE_SOURCE, "Source of this rate."),
     ],
 };
 
@@ -1200,7 +1273,6 @@ pub static TABLES: [&Table; 22] = [
     &FACT_TURN,
     &FACT_ANTIGRAVITY_RUN,
     &FACT_ANTIGRAVITY_TRANSCRIPT_STEP,
-    &FACT_SESSION,
     &FACT_COMPACTION,
     &FACT_LABEL,
     &DIM_MACHINE,
@@ -1238,7 +1310,6 @@ mod tests {
             "fact_turn",
             "fact_antigravity_run",
             "fact_antigravity_transcript_step",
-            "fact_session",
             "fact_compaction",
             "fact_label",
             "dim_machine",
@@ -1249,6 +1320,7 @@ mod tests {
             "dim_repo",
             "dim_model",
             "dim_price",
+            "dim_price_override",
             "dim_t3_source",
             "dim_t3_thread",
             "fact_t3_owner_interaction_hour",

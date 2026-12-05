@@ -4,13 +4,14 @@
            max(f.ts) FILTER (WHERE s.harness_key = 'kiro'
                              OR (s.harness_key = 'claude' AND f.cache_unknown)) AS kiro
     FROM fact_step f JOIN dim_session s ON s.session_uid = f.session_uid
+    WHERE f.dt <= CAST($7 AS VARCHAR)
 ), source_times AS (
     SELECT 'claude' AS source, claude AS last_ingest FROM step_ingest
     UNION ALL SELECT 'codex', codex FROM step_ingest
     UNION ALL SELECT 'kiro', kiro FROM step_ingest
     UNION ALL SELECT 'antigravity', max(t.started_at)
     FROM fact_turn t JOIN dim_session s ON s.session_uid = t.session_uid
-    WHERE s.harness_key = 'antigravity' AND t.run_id IS NOT NULL
+    WHERE s.harness_key = 'antigravity' AND t.run_id IS NOT NULL AND t.dt <= CAST($7 AS VARCHAR)
     UNION ALL SELECT 't3', max(materialized_at) FROM dim_t3_source
 ), source_freshness AS (
     SELECT source,

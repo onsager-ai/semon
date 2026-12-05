@@ -19,13 +19,10 @@ use semon_push::{
 use semon_sessions::analytics_writer::{RetirementDeadline, RetirementSchedule};
 use semon_sessions::{
     AnalyticsWriterConfig, InputRoot, Options, ProgressControl, ReceivedAnalyticsSource,
-    ReceivedMachines, WarehouseAnalyticsInput,
+    ReceivedMachines,
 };
 
-use crate::{
-    MaterializeArgs, drain_warehouse, interrupt, publish_materialization, sd_notify::Notifier,
-    thermal::Thermal,
-};
+use crate::{MaterializeArgs, drain_warehouse, interrupt, sd_notify::Notifier, thermal::Thermal};
 
 pub(crate) struct WatchOptions {
     pub debounce: Duration,
@@ -118,6 +115,17 @@ pub(crate) fn run_received(
         run.sessions(&stop, None, None, &mut BTreeSet::new(), &mut None)?;
         Ok(())
     }
+}
+
+pub(crate) fn publish_prices(
+    root: &Path,
+    lock_wait: Duration,
+    custody: Option<&Path>,
+) -> semon_asi::Result<u64> {
+    let lock = WriterLock::acquire_with_wait(root, lock_wait)?;
+    let (version, rates) = semon_sessions::pricing::current_normalized_rates();
+    let rates = semon_sessions::pricing::to_asi_prices(rates)?;
+    semon_asi::Store::publish_prices_with_lock(lock, &version, &rates, custody)
 }
 
 fn open_machines(
@@ -231,10 +239,13 @@ struct FileStamp {
 
 impl FileStamp {
     fn read(entry: &fs::DirEntry) -> io::Result<Option<Self>> {
+        Self::from_metadata(entry.metadata()?)
+    }
+
+    fn from_metadata(metadata: fs::Metadata) -> io::Result<Option<Self>> {
         #[cfg(unix)]
         use std::os::unix::fs::MetadataExt;
 
-        let metadata = entry.metadata()?;
         if !metadata.is_file() {
             return Ok(None);
         }
@@ -470,9 +481,45 @@ impl Materialization<'_> {
         let retirement = RetirementDeadline::new(SystemClock.now_ms());
         let mut warned = BTreeSet::new();
         let mut last_status = None;
+        let price_path = semon_sessions::pricing::cache_path();
+        let manifest_path = self.root.join("analytics/manifest.json");
+        let mut price_stamp = None;
 
         while !stop.is_stopped() {
             progress.notifier.watchdog("checking inputs");
+            let price_file = fs::metadata(&price_path).and_then(FileStamp::from_metadata);
+            match price_file {
+                Ok(Some(stamp)) if price_stamp.as_ref() != Some(&stamp) => {
+                    let published = semon_sessions::pricing::reload_cache(&price_path)
+                        .map_err(semon_asi::Error::from)
+                        .and_then(|()| {
+                            // On a cold start, the first materialization binds the store
+                            // to its native producer and publishes the loaded rates.
+                            if manifest_path.try_exists()? {
+                                publish_prices(&self.root, self.args.lock_wait, None).map(drop)
+                            } else {
+                                Ok(())
+                            }
+                        });
+                    match published {
+                        Ok(()) => price_stamp = Some(stamp),
+                        Err(semon_asi::Error::WriterBusy) => {}
+                        Err(error) => {
+                            eprintln!("semon analytics materialize: price update failed: {error}");
+                            price_stamp = Some(stamp);
+                        }
+                    }
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => price_stamp = None,
+                Ok(_) => {}
+                Err(error) => {
+                    if warned.insert(format!("pricing-cache:{error}")) {
+                        eprintln!(
+                            "semon analytics materialize: cannot inspect pricing cache: {error}"
+                        );
+                    }
+                }
+            }
             observe_wake(&mut sessions, &mut t3);
             let now = started.elapsed();
             if !more_work
@@ -1249,20 +1296,10 @@ fn drain_targets<'a>(
         }
     }
     let mut targets = VecDeque::from(targets);
-    let mut repricing = VecDeque::new();
     let mut batches = 0;
     let mut first = true;
     let mut last_served = None;
-    let mut live_only = true;
-    loop {
-        if targets.is_empty() {
-            if repricing.is_empty() {
-                break;
-            }
-            live_only = false;
-            targets = std::mem::take(&mut repricing);
-        }
-        let mut target = targets.pop_front().expect("nonempty phase queue");
+    while let Some(mut target) = targets.pop_front() {
         let max_wall_time = args
             .max_wall_time
             .map(|limit| limit.saturating_sub(started.elapsed()));
@@ -1312,7 +1349,6 @@ fn drain_targets<'a>(
         config.origin_identity = Some(target.identity.clone());
         config.input_budget = args.input_budget;
         config.control = control.clone();
-        config.live_only = live_only;
         config.compact_after_publish = false;
         // A bounded pass gives each origin one batch before returning to an
         // unfinished origin. The global budget counts only input batches.
@@ -1327,11 +1363,7 @@ fn drain_targets<'a>(
         let writer = initialized
             .owner
             .start_warehouse(config, target.options.clone())?;
-        let result = if live_only {
-            drain_warehouse(&writer, target.options, machine, stop, &control)
-        } else {
-            publish_materialization(&writer, stop)
-        };
+        let result = drain_warehouse(&writer, target.options, machine, stop, &control);
         let committed = writer.committed_batches();
         batches += committed;
         writer.stop_and_join();
@@ -1340,14 +1372,6 @@ fn drain_targets<'a>(
             .is_some()
         {
             targets.push_back(target);
-        } else if live_only
-            && let Some(manifest) =
-                semon_asi::read_manifest(root).map_err(|error| error.to_string())?
-            && let Some(checkpoint) = manifest.checkpoints.get(&namespace)
-            && WarehouseAnalyticsInput::repricing_pending(checkpoint)
-                .map_err(|error| format!("machine {machine} checkpoint: {error}"))?
-        {
-            repricing.push_back(target);
         }
         if rotate {
             last_served = Some(machine);

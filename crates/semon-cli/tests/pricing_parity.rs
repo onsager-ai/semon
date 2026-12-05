@@ -5,18 +5,15 @@ use std::sync::Arc;
 use semon_asi::{
     Cell, Row,
     historical_prices::step_evidence_sha256,
-    input::ManagedUsage,
+    input::{ManagedUsage, pricing_model_alias},
     read_pricing::{
         Connection, V_PRICE_WIDE_SQL, V_SESSION_COST_SQL, V_STEP_COST_SQL,
         V_TRANSCRIPT_STEP_COST_SQL, V_TURN_COST_SQL, params,
     },
 };
-use semon_sessions::pricing::{
-    normalize_model_id,
-    parity::{
-        BillingUsage, CostBuild, EffectiveTable, StepCost, adapt, add_bundled_google_history,
-        normalize_recorded_rates, recorded_rates, recorded_snapshot, supplement_v2, turn_cost,
-    },
+use semon_sessions::pricing::parity::{
+    BillingUsage, CostBuild, EffectiveTable, StepCost, adapt, add_bundled_google_history,
+    normalize_recorded_rates, recorded_rates, recorded_snapshot, supplement_v2, turn_cost,
 };
 use serde_json::{Value, json};
 
@@ -24,8 +21,8 @@ const V1: &[u8] = include_bytes!("../../semon-sessions/src/pricing/fixtures/mode
 const V2: &[u8] = include_bytes!("../../semon-sessions/src/pricing/fixtures/models-dev-v2.json");
 const ARGON_CHANGE: i64 = 1_796_083_200_000;
 
-// Empty v10-shaped inputs plus the archived v9 Rust price history. No live
-// warehouse views or production Parquet schemas are changed for the test.
+// SQL-only inputs let the differential cases cover incomplete usage too.
+// The publication test below exercises the real store and query worker.
 const INPUTS: &str = "
 CREATE TABLE _asi_active_price (
     price_version VARCHAR, provider VARCHAR, model VARCHAR, model_alias VARCHAR, is_proxy BOOLEAN,
@@ -38,7 +35,9 @@ CREATE TABLE fact_step (
     ts TIMESTAMP, speed VARCHAR, service_tier VARCHAR, prompt_size_tokens BIGINT,
     split_unknown BOOLEAN, cache_unknown BOOLEAN, usage_owner VARCHAR, evidence_sha256 VARCHAR,
     input_tokens BIGINT, cache_read_tokens BIGINT, cache_write_5m_tokens BIGINT,
-    cache_write_1h_tokens BIGINT, output_tokens BIGINT, web_search_requests BIGINT
+    cache_write_1h_tokens BIGINT, output_tokens BIGINT, web_search_requests BIGINT,
+    dt VARCHAR DEFAULT '1970-01-01', date_key BIGINT, repo_key VARCHAR DEFAULT 'unknown',
+    context_tokens BIGINT, reasoning_tokens BIGINT
 );
 CREATE TABLE dim_price_override (
     step_uid VARCHAR, evidence_sha256 VARCHAR, usd_est DOUBLE, input_usd DOUBLE, cache_read_usd DOUBLE,
@@ -48,12 +47,18 @@ CREATE TABLE dim_session (session_uid VARCHAR, harness_key VARCHAR, reported_usd
 CREATE TABLE fact_turn (
     turn_uid VARCHAR, session_uid VARCHAR, run_id VARCHAR, selected_model VARCHAR, executed_model VARCHAR,
     started_at TIMESTAMP, ended_at TIMESTAMP, usage_status VARCHAR, input_tokens BIGINT,
-    cached_input_tokens BIGINT, output_tokens BIGINT, cache_creation_tokens BIGINT, reasoning_tokens BIGINT
+    cached_input_tokens BIGINT, output_tokens BIGINT, cache_creation_tokens BIGINT, reasoning_tokens BIGINT,
+    provider VARCHAR DEFAULT 'google', dt VARCHAR DEFAULT '2026-11-28',
+    initiator VARCHAR, step_count BIGINT, provider_turn_id VARCHAR, thread_id VARCHAR,
+    provider_instance_id VARCHAR, duration_ms BIGINT, usage_scope VARCHAR, model_alias VARCHAR,
+    speed VARCHAR, service_tier VARCHAR DEFAULT 'standard', prompt_size_tokens BIGINT, _gen BIGINT
 );
 CREATE TABLE fact_antigravity_transcript_step (
     session_uid VARCHAR, step_index BIGINT, observed_at TIMESTAMP, step_kind VARCHAR,
     executed_model VARCHAR, input_tokens BIGINT, cache_read_tokens BIGINT, output_tokens BIGINT,
-    cache_write_tokens BIGINT
+    cache_write_tokens BIGINT, dt VARCHAR DEFAULT '2026-11-28', provider VARCHAR DEFAULT 'google',
+    model_alias VARCHAR, speed VARCHAR, service_tier VARCHAR DEFAULT 'standard',
+    prompt_size_tokens BIGINT
 );";
 
 fn catalog() -> EffectiveTable {
@@ -190,11 +195,14 @@ impl Fixture {
     }
 
     fn add_step(&self, id: &str, provider: &str, model: &str, u: &BillingUsage) {
-        let native_id = model.rsplit('/').next().unwrap();
         self.db.execute(
-            "INSERT INTO fact_step VALUES (?, 'claude', ?, ?, ?, epoch_ms(CAST(? AS BIGINT)), ?, ?, ?, ?, ?,
+            "INSERT INTO fact_step (step_uid, session_uid, model_key, model_alias, provider, ts,
+                speed, service_tier, prompt_size_tokens, split_unknown, cache_unknown, usage_owner,
+                evidence_sha256, input_tokens, cache_read_tokens, cache_write_5m_tokens,
+                cache_write_1h_tokens, output_tokens, web_search_requests)
+             VALUES (?, 'claude', ?, ?, ?, epoch_ms(CAST(? AS BIGINT)), ?, ?, ?, ?, ?,
                 'exclusive', NULL, ?, ?, ?, ?, ?, ?)",
-            params![id, model, normalize_model_id(native_id), provider, u.timestamp, u.speed, u.service_tier,
+            params![id, model, pricing_model_alias(model), provider, u.timestamp, u.speed, u.service_tier,
                 u.prompt_size, u.split_unknown, u.cache_unknown, u.input, u.cache_read,
                 u.cache_write_5m, u.cache_write_1h, u.output, u.web_search_requests],
         ).unwrap();
@@ -360,6 +368,23 @@ fn codex_gateway_and_per_provider_alias_precedence_match_rust() {
         fixture.rust("openai", "gpt-6.1-sol", &usage).list,
         proxy,
     );
+
+    for (id, model) in [
+        ("auto-group", "group/auto-gpt-6.1-sol"),
+        ("auto-onsager", "onsager/auto/gpt-6.1-sol"),
+    ] {
+        fixture.add_step(id, "openai", model, &usage);
+        let (basis, reason, exact, proxy) = fixture.classification(id);
+        assert_eq!(
+            (basis.as_str(), reason, exact),
+            ("proxy_gateway", None, None)
+        );
+        same_amount(
+            id,
+            fixture.rust("openai", "gpt-6.1-sol", &usage).list,
+            proxy,
+        );
+    }
 
     let mut empty = BillingUsage {
         timestamp: Some(300),
@@ -604,7 +629,7 @@ fn managed_turns_match_rust_across_the_argon_change_and_reject_invalid_usage() {
     for (id, executed, start, end, usage, priced) in cases {
         let selected = "gemini-4-argon";
         fixture.db.execute(
-            "INSERT INTO fact_turn VALUES (?, 'ag', 'run', ?, ?, epoch_ms(CAST(? AS BIGINT)), epoch_ms(CAST(? AS BIGINT)), ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO fact_turn (turn_uid, session_uid, run_id, selected_model, executed_model, started_at, ended_at, usage_status, input_tokens, cached_input_tokens, output_tokens, cache_creation_tokens, reasoning_tokens) VALUES (?, 'ag', 'run', ?, ?, epoch_ms(CAST(? AS BIGINT)), epoch_ms(CAST(? AS BIGINT)), ?, ?, ?, ?, ?, ?)",
             params![id, selected, executed, start, end, usage.status, usage.input_tokens,
                 usage.cached_input_tokens, usage.output_tokens, usage.cache_creation_tokens, usage.reasoning_tokens],
         ).unwrap();
@@ -641,12 +666,12 @@ fn managed_turns_match_rust_across_the_argon_change_and_reject_invalid_usage() {
     }
 
     fixture.db.execute_batch(
-        "INSERT INTO fact_turn SELECT 'unlinked', 'ag', NULL, selected_model, executed_model,
+        "INSERT INTO fact_turn (turn_uid, session_uid, run_id, selected_model, executed_model, started_at, ended_at, usage_status, input_tokens, cached_input_tokens, output_tokens, cache_creation_tokens, reasoning_tokens) SELECT 'unlinked', 'ag', NULL, selected_model, executed_model,
             started_at, ended_at, usage_status, input_tokens, cached_input_tokens, output_tokens,
             cache_creation_tokens, reasoning_tokens FROM fact_turn WHERE turn_uid = 'spans-boundary';
-         INSERT INTO fact_turn SELECT 'unmanaged', 'other', run_id, selected_model, executed_model,
+         INSERT INTO fact_turn (turn_uid, session_uid, run_id, selected_model, executed_model, started_at, ended_at, usage_status, input_tokens, cached_input_tokens, output_tokens, cache_creation_tokens, reasoning_tokens, provider) SELECT 'unmanaged', 'other', run_id, selected_model, executed_model,
             started_at, ended_at, usage_status, input_tokens, cached_input_tokens, output_tokens,
-            cache_creation_tokens, reasoning_tokens FROM fact_turn WHERE turn_uid = 'spans-boundary';"
+            cache_creation_tokens, reasoning_tokens, 'copilot' FROM fact_turn WHERE turn_uid = 'spans-boundary';"
     ).unwrap();
     let excluded: i64 = fixture
         .db
@@ -669,10 +694,13 @@ fn managed_turns_match_rust_across_the_argon_change_and_reject_invalid_usage() {
 fn transcript_steps_match_google_step_pricing_with_native_selector_defaults() {
     let fixture = Fixture::new();
     fixture.db.execute(
-        "INSERT INTO fact_antigravity_transcript_step VALUES
-            ('ag', 1, epoch_ms(CAST(? AS BIGINT)), 'planner_response', 'google/gemini-4-argon', 8000, 1000, 600, NULL),
-            ('ag', 2, epoch_ms(CAST(? AS BIGINT)), 'checkpoint', 'google/gemini-4-argon', 8000, 1000, 600, NULL),
-            ('ag', 3, epoch_ms(CAST(? AS BIGINT)), 'planner_response', 'google/gemini-4-argon', 8000, NULL, 600, NULL)",
+        "INSERT INTO fact_antigravity_transcript_step
+            (session_uid, step_index, observed_at, step_kind, executed_model, input_tokens, cache_read_tokens,
+             output_tokens, cache_write_tokens, model_alias, prompt_size_tokens)
+        VALUES
+            ('ag', 1, epoch_ms(CAST(? AS BIGINT)), 'planner_response', 'google/gemini-4-argon', 8000, 1000, 600, NULL, 'google/gemini-4-argon', 9000),
+            ('ag', 2, epoch_ms(CAST(? AS BIGINT)), 'checkpoint', 'google/gemini-4-argon', 8000, 1000, 600, NULL, 'google/gemini-4-argon', 9000),
+            ('ag', 3, epoch_ms(CAST(? AS BIGINT)), 'planner_response', 'google/gemini-4-argon', 8000, NULL, 600, NULL, 'google/gemini-4-argon', NULL)",
         [ARGON_CHANGE; 3],
     ).unwrap();
     let usage = BillingUsage {
@@ -853,4 +881,179 @@ fn session_rollup_preserves_reported_cost_and_excludes_copied_usage() {
         same_amount(id, cost, sql_cost);
         assert_eq!(reported, sql_reported);
     }
+}
+
+#[test]
+fn published_catalog_and_overrides_power_the_query_worker() {
+    use semon_asi::{
+        Store, Versions,
+        historical_prices::PriceOverrideRow,
+        input::{
+            AdmittedBatch, AdmittedSession, AnalyticsInput, BillingUsage, ContextBand, Coverage,
+            InputBudget, Model, ParentMethod, Reconciliation, RecordedVersions, Repo, Role,
+            Session, SessionChange, Status, Step, StepCoverage, UsageCoverage, UsageOwner,
+        },
+        project, publish_cycle, query,
+    };
+
+    struct Input(Option<AdmittedSession>);
+    impl AnalyticsInput for Input {
+        type Error = std::convert::Infallible;
+
+        fn read_admitted(
+            &mut self,
+            _checkpoint: Option<&str>,
+            _budget: InputBudget,
+        ) -> Result<AdmittedBatch, Self::Error> {
+            Ok(AdmittedBatch {
+                namespace: "fixture".into(),
+                checkpoint: "native:1".into(),
+                complete: true,
+                reconciliation: Reconciliation::Incremental,
+                changes: vec![SessionChange::Admitted(Box::new(self.0.take().unwrap()))],
+            })
+        }
+    }
+
+    let uid = "fixture/codex/native";
+    let at = 300;
+    let session = AdmittedSession {
+        session_uid: uid.into(),
+        last_event_at_ms: Some(at),
+        source_witness: Default::default(),
+        derivation: Default::default(),
+        versions: RecordedVersions {
+            transform: semon_asi::ANALYTICS_TRANSFORM_VERSION,
+            rules: 1,
+            taxonomy: None,
+            coverage: Coverage {
+                session_count: 1,
+                step_count: 4,
+                exclusive_step_count: 4,
+                ..Default::default()
+            },
+        },
+        session: Session {
+            machine: "fixture".into(),
+            machine_display_name: None,
+            harness: "codex".into(),
+            native_session_id: "native".into(),
+            role: Role::Solo,
+            parent_session_uid: None,
+            parent_method: ParentMethod::None,
+            lane_root_uid: None,
+            repo: Repo {
+                key: "unknown".into(),
+                repo_id: None,
+                local_path: None,
+                display_name: "unknown".into(),
+            },
+            branch: None,
+            status: Status::Ended,
+            started_at: Some(at),
+            ended_at: Some(at),
+            reported_usd: Some(7.0),
+        },
+        managed_antigravity: None,
+        steps: [
+            ("01", "gpt-6.1-sol"),
+            ("02", "group/auto-gpt-6.1-sol"),
+            ("03", "onsager/auto/gpt-6.1-sol"),
+            ("04", "unknown-custody"),
+        ]
+        .into_iter()
+        .map(|(id, model)| Step {
+            step_uid: format!("{uid}/s/{id}"),
+            turn_uid: format!("{uid}/t/{id}"),
+            model: Model {
+                key: model.into(),
+                alias: pricing_model_alias(model).into(),
+                name: model.into(),
+                provider: Some("openai".into()),
+            },
+            timestamp: Some(at),
+            billing: BillingUsage {
+                input_tokens: 90_000,
+                prompt_size_tokens: 90_000,
+                ..Default::default()
+            },
+            usage_owner: UsageOwner::Exclusive,
+            context_tokens: 90_000,
+            context_band: ContextBand::Over150k,
+            model_ms: None,
+            tool_ms: None,
+            activity: None,
+            waste_kind: None,
+            trigger: None,
+            ok: None,
+            tool_calls: Vec::new(),
+        })
+        .collect(),
+        compactions: Vec::new(),
+        step_coverage: StepCoverage::Response,
+        usage_coverage: UsageCoverage::Response,
+    };
+    let projected = project(&session).unwrap();
+    let evidence_sha256 = step_evidence_sha256(&projected.tables["fact_step"][3]).unwrap();
+    let mut input = Input(Some(session));
+    let root = tempfile::tempdir().unwrap();
+    let mut store = Store::open(root.path()).unwrap();
+    publish_cycle(
+        &mut store,
+        &mut input,
+        "fixture",
+        Versions::default(),
+        InputBudget::default(),
+    )
+    .unwrap();
+
+    let table = catalog();
+    let rates = semon_sessions::pricing::to_asi_prices(normalize_recorded_rates(&table)).unwrap();
+    store.publish_prices(&table.fingerprint, &rates).unwrap();
+    store
+        .publish_price_overrides(&[PriceOverrideRow {
+            step_uid: format!("{uid}/s/04"),
+            evidence_sha256,
+            usd_est: 2.5,
+            input_usd: Some(2.5),
+            cache_read_usd: None,
+            cache_write_usd: None,
+            output_usd: None,
+            override_version: "custody-v5:fixture".into(),
+            override_source: "custody_v5".into(),
+        }])
+        .unwrap();
+
+    let result = query::run(
+        std::path::Path::new(env!("CARGO_BIN_EXE_semon")),
+        root.path(),
+        &query::Request::new(
+            "SELECT list_usd, exact_usd, proxy_usd, price_basis FROM v_step_cost ORDER BY step_uid",
+        ),
+    )
+    .unwrap();
+    let rows = result.rows;
+    let mut rust = CostBuild::with_table(Arc::new(table));
+    rust.observe(
+        "openai",
+        Some("gpt-6.1-sol"),
+        &semon_sessions::pricing::parity::BillingUsage {
+            timestamp: Some(at),
+            input: 90_000,
+            prompt_size: 90_000,
+            ..Default::default()
+        },
+    );
+    let expected = rust.finish_step().list;
+    assert!(expected.is_some());
+    same_amount("exact", expected, rows[0][1].as_f64());
+    for row in &rows[1..3] {
+        assert!(row[1].is_null());
+        same_amount("proxy", expected, row[2].as_f64());
+        assert_eq!(row[0], row[2]);
+    }
+    assert_eq!(
+        rows[3],
+        [Value::Null, json!(2.5), Value::Null, json!("custody")]
+    );
 }

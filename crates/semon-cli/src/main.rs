@@ -71,6 +71,11 @@ enum Command {
     #[cfg(feature = "asi-query")]
     AsiInputError(serde_json::Value),
     Materialize(MaterializeArgs),
+    PublishPrices {
+        cache: PathBuf,
+        lock_wait: Duration,
+        custody: Option<PathBuf>,
+    },
     BackfillPricing {
         input: PathBuf,
         dry_run: bool,
@@ -511,6 +516,7 @@ fn durable_add(
 fn parse_analytics_args(mut arguments: impl Iterator<Item = String>) -> Result<Command, String> {
     match arguments.next().as_deref() {
         Some("materialize") => parse_materialize_args(arguments).map(Command::Materialize),
+        Some("publish-prices") => parse_publish_prices_args(arguments),
         Some("coverage") => parse_coverage_args(arguments).map(Command::Coverage),
         Some("eval-extractor") => parse_eval_extractor_args(arguments),
         Some("spend") => parse_analytics_report_args(AnalyticsReport::Spend, arguments),
@@ -918,6 +924,44 @@ fn parse_coverage_args(
         }
     }
     Ok(CoverageArgs { options, json })
+}
+
+fn parse_publish_prices_args(
+    mut arguments: impl Iterator<Item = String>,
+) -> Result<Command, String> {
+    let mut cache = semon_sessions::Options::default().cache;
+    let mut lock_wait = Duration::ZERO;
+    let mut custody = None;
+    while let Some(argument) = arguments.next() {
+        let mut value = || {
+            arguments
+                .next()
+                .filter(|value| !value.starts_with("--"))
+                .ok_or_else(|| format!("{argument} requires a value"))
+        };
+        match argument.as_str() {
+            "--cache" => cache = value()?.into(),
+            "--lock-wait-secs" => {
+                lock_wait = Duration::from_secs(
+                    value()?
+                        .parse()
+                        .map_err(|_| "--lock-wait-secs requires a non-negative integer")?,
+                );
+            }
+            "--custody-bundle" => custody = Some(value()?.into()),
+            "-h" | "--help" => return Err(analytics_usage()),
+            _ => {
+                return Err(format!(
+                    "unknown analytics publish-prices argument: {argument}"
+                ));
+            }
+        }
+    }
+    Ok(Command::PublishPrices {
+        cache,
+        lock_wait,
+        custody,
+    })
 }
 
 fn parse_migration_args(mut arguments: impl Iterator<Item = String>) -> Result<Command, String> {
@@ -1758,11 +1802,16 @@ fn run(command: Command) -> Result<(), String> {
             custody,
             namespace,
         } => {
+            semon_sessions::pricing::initialize_default();
+            let (version, rates) = semon_sessions::pricing::current_normalized_rates();
+            let rates =
+                semon_sessions::pricing::to_asi_prices(rates).map_err(|error| error.to_string())?;
             let result = semon_asi::migrate::migrate_v9_to_v10(
                 &from,
                 &to,
                 custody.as_deref(),
                 namespace.as_deref(),
+                (&version, &rates),
             )
             .map_err(|error| error.to_string())?;
             println!(
@@ -1849,6 +1898,19 @@ fn run(command: Command) -> Result<(), String> {
             Err("query arguments are invalid".into())
         }
         Command::Materialize(args) => run_materialize(args),
+        Command::PublishPrices {
+            cache,
+            lock_wait,
+            custody,
+        } => {
+            let index = semon_sessions::analytics_index_path(&cache);
+            let root = semon_sessions::analytics_store_root(&index)
+                .ok_or("analytics publish-prices: index has no parent")?;
+            let generation = materialize::publish_prices(&root, lock_wait, custody.as_deref())
+                .map_err(|error| format!("analytics publish-prices: {error}"))?;
+            println!("analytics prices published: generation={generation}");
+            Ok(())
+        }
         Command::Coverage(_)
         | Command::EvalExtractor { .. }
         | Command::AnalyticsReport(_)
@@ -2123,19 +2185,22 @@ fn print_coverage(report: &semon_asi::CoverageReport) {
     println!("{}; {}.", report.scope, report.derivation_state);
     println!("manifest generation: {}", report.manifest_generation);
     println!(
-        "writer TARGETS: transform={} rules={} price={}",
-        report.writer_targets.transform, report.writer_targets.rules, report.writer_targets.price
+        "writer TARGETS: transform={} rules={}",
+        report.writer_targets.transform, report.writer_targets.rules
+    );
+    println!(
+        "active price version: {}",
+        report.active_price_version.as_deref().unwrap_or("-")
     );
     println!("source-missing UIDs: {}", report.source_missing_uids);
     println!(
-        "transform\trules\tprice\ttaxonomy\tsource\tcomputation\tsessions\tsteps\texclusive\tunknown\tunclassified"
+        "transform\trules\ttaxonomy\tsource\tcomputation\tsessions\tsteps\texclusive\tunknown\tunclassified"
     );
     for group in &report.groups {
         println!(
-            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
             group.key.transform_version,
             group.key.rules_version,
-            group.key.price_version,
             group
                 .key
                 .taxonomy_version
@@ -3309,8 +3374,8 @@ fn analytics_usage() -> String {
      --max-wall-secs SECS is a soft budget, including native admission. Admission and the first batch always finish.\n\
      --lock-wait-secs SECS waits for an active analytics writer to release the lock. The default is 0 (fail immediately).\n\
      Both drain limits accept positive integers. The writer checks them after each batch and compaction and prints more_work=true if the sweep is unfinished.\n\
-     New and changed sessions publish newest first. With --machines, all selected origins drain live work before repricing starts.\n\
-     Repricing resumes from a separate cursor after native admission on each pass. Bounded continuations of a cold inventory or ordinary live delta can resume a pinned endpoint without another admission.\n\
+     New and changed sessions publish newest first.\n\
+     Bounded continuations of a cold inventory or ordinary live delta can resume a pinned endpoint without another admission.\n\
      --watch runs bounded session passes on startup, while work remains, and every --poll-secs N (default 300). Ctrl-C/SIGTERM exits cleanly.\n\
      --local-scan-secs N checks configured local session files for changes (default 5, skipped with --no-local). Compressed .jsonl.zst changes can trigger a pass.\n\
      Local changes and receiver notifications open a fixed --debounce-secs N window (default 60, 0 allowed).\n\
@@ -3327,6 +3392,8 @@ fn analytics_usage() -> String {
      Usage: semon analytics migrate-v9-to-v10 --from V9_STORE --to V10_STORE [--custody-v5 BUNDLE] [--namespace NAMESPACE]\n\
      Builds an ASI v10 store in an empty destination from v9 Parquet.\n\
      \n\
+     semon analytics publish-prices [--cache PATH] [--lock-wait-secs SECS] [--custody-bundle DIR]\n\
+     Publishes the dated pricing cache to an existing analytics store. Watch mode updates prices when the cache changes.\n\
      Usage: semon analytics coverage [--cache PATH] [--codex-home DIR] [--json]\n\
      Usage: semon analytics eval-extractor --extractor eta --t3-db PATH --ids FILE [--json]\n\
      Reports one published live-row snapshot and checks for compressed rollouts in the local Codex home.\n\n\

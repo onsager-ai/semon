@@ -1,6 +1,6 @@
 //! One atomic origin publication cycle.
 //!
-//! The input has already admitted and priced a complete session generation. This
+//! The input has already admitted a complete session generation. This
 //! module only projects that evidence, retains frozen rows, and hands one
 //! [`crate::store::Update`] to the generation store.
 
@@ -85,12 +85,7 @@ pub fn publish_cycle<C: Clock, I: AnalyticsInput>(
         .get(namespace)
         .map(String::as_str);
     let batch = input
-        .read_for_publication(
-            checkpoint,
-            budget,
-            store.manifest().generation,
-            store.live_map(),
-        )
+        .read_admitted(checkpoint, budget)
         .map_err(PublishError::Input)?;
     if batch.namespace != namespace {
         return Err(PublishError::Store(Error::invalid(
@@ -628,10 +623,6 @@ fn merge_dimension_rows(
     mut rows: Vec<Row>,
     additions: Vec<Row>,
 ) -> crate::Result<Vec<Row>> {
-    if table.name == "dim_price" {
-        rows.extend(additions);
-        return deduplicate_dimension_rows(table, rows);
-    }
     for row in deduplicate_dimension_rows(table, additions)? {
         match dimension_row_position(table, &rows, &row)? {
             Some(index) if rows[index] == row => {}
@@ -650,9 +641,6 @@ fn deduplicate_dimension_rows(table: &Table, rows: Vec<Row>) -> crate::Result<Ve
     for row in rows {
         match dimension_row_position(table, &unique, &row)? {
             Some(index) if unique[index] == row => {}
-            Some(index) if table.name == "dim_price" => {
-                merge_price_observation(&mut unique[index], &row)?;
-            }
             Some(index)
                 if table.name == "dim_model"
                     && crate::projection::collapse_model_provider(&mut unique[index], &row) => {}
@@ -673,28 +661,6 @@ fn dimension_row_position(
     rows: &[Row],
     candidate: &Row,
 ) -> crate::Result<Option<usize>> {
-    if table.name == "dim_price" {
-        const KEY: [&str; 10] = [
-            "price_version",
-            "provider",
-            "model",
-            "rate_kind",
-            "tier",
-            "speed",
-            "service_tier",
-            "threshold_tokens",
-            "unit",
-            "valid_from",
-        ];
-        for key in KEY {
-            if !candidate.contains_key(key) {
-                return Err(Error::invalid(format!("missing dim_price key {key}")));
-            }
-        }
-        return Ok(rows
-            .iter()
-            .position(|row| KEY.iter().all(|key| row.get(key) == candidate.get(key))));
-    }
     let key = candidate
         .get(table.columns[0].name)
         .ok_or_else(|| Error::invalid(format!("missing {} key", table.name)))?;
@@ -703,43 +669,77 @@ fn dimension_row_position(
         .position(|row| row.get(table.columns[0].name) == Some(key)))
 }
 
-// The selector and valid_from identify an interval within a snapshot. Once closed, an
-// interval cannot be reopened by an observation that still considers it current.
-fn merge_price_observation(current: &mut Row, observation: &Row) -> crate::Result<()> {
-    if current.get("usd_per_unit") != observation.get("usd_per_unit")
-        || current.get("unit") != observation.get("unit")
-    {
-        return Err(Error::invalid(
-            "conflicting dim_price rates for one logical key",
-        ));
+/// Align independently dated selectors before DuckDB pivots the catalog.
+pub(crate) fn price_batch(
+    version: &str,
+    rates: &[crate::input::Price],
+) -> crate::Result<RecordBatch> {
+    use crate::input::Price;
+    use crate::schema::DIM_PRICE;
+    if version.is_empty() {
+        return Err(Error::invalid("empty price version"));
     }
-    let (learned_at, _, valid_to) = price_observation_timestamps(current)?;
-    let (other_learned_at, _, other_valid_to) = price_observation_timestamps(observation)?;
-    let valid_to = match (valid_to, other_valid_to) {
-        (Some(left), Some(right)) => Some(left.min(right)),
-        (left, right) => left.or(right),
-    };
-    current.insert(
-        "learned_at",
-        Cell::Timestamp(Some(learned_at.min(other_learned_at))),
-    );
-    current.insert("valid_to", Cell::Timestamp(valid_to));
-    Ok(())
+    let mut models = BTreeMap::<_, Vec<&Price>>::new();
+    for rate in rates {
+        if rate.price_version != version
+            || rate.valid_to.is_some_and(|end| end <= rate.valid_from)
+            || rate.usd_per_unit < 0.0
+        {
+            return Err(Error::invalid(
+                "invalid price catalog version, interval, or amount",
+            ));
+        }
+        models
+            .entry((&rate.provider, &rate.model, &rate.service_tier))
+            .or_default()
+            .push(rate);
+    }
+    let mut rows = Vec::new();
+    for rates in models.values() {
+        let endpoints: BTreeSet<_> = rates
+            .iter()
+            .flat_map(|rate| std::iter::once(rate.valid_from).chain(rate.valid_to))
+            .collect();
+        let mut endpoints = endpoints.into_iter().peekable();
+        while let Some(from) = endpoints.next() {
+            let mut selectors = std::collections::HashSet::new();
+            for rate in rates.iter().copied().filter(|rate| {
+                rate.valid_from <= from && rate.valid_to.is_none_or(|end| from < end)
+            }) {
+                if !selectors.insert((
+                    rate.rate_kind,
+                    &rate.tier,
+                    &rate.speed,
+                    rate.threshold_tokens,
+                )) {
+                    return Err(Error::invalid("overlapping rates for one price selector"));
+                }
+                let mut row = crate::projection::price_row(rate)?;
+                row.insert("valid_from", Cell::Timestamp(Some(from)));
+                row.insert("valid_to", Cell::Timestamp(endpoints.peek().copied()));
+                crate::projection::validate(DIM_PRICE.name, &row)?;
+                rows.push(row);
+            }
+        }
+    }
+    rows_to_batch(&DIM_PRICE, &rows)
 }
 
-fn price_observation_timestamps(row: &Row) -> crate::Result<(i64, i64, Option<i64>)> {
-    match (
-        row.get("learned_at"),
-        row.get("valid_from"),
-        row.get("valid_to"),
-    ) {
-        (
-            Some(Cell::Timestamp(Some(learned_at))),
-            Some(Cell::Timestamp(Some(valid_from))),
-            Some(Cell::Timestamp(valid_to)),
-        ) => Ok((*learned_at, *valid_from, *valid_to)),
-        _ => Err(Error::invalid("invalid dim_price observation timestamps")),
+pub(crate) fn override_batch(
+    overrides: &[crate::historical_prices::PriceOverrideRow],
+) -> crate::Result<RecordBatch> {
+    use crate::schema::DIM_PRICE_OVERRIDE;
+    let mut keys = std::collections::HashSet::new();
+    let mut rows = Vec::with_capacity(overrides.len());
+    for entry in overrides {
+        if !keys.insert((&entry.step_uid, &entry.evidence_sha256)) {
+            return Err(Error::invalid("duplicate custody price override"));
+        }
+        let row = crate::projection::price_override_row(entry);
+        crate::projection::validate(DIM_PRICE_OVERRIDE.name, &row)?;
+        rows.push(row);
     }
+    rows_to_batch(&DIM_PRICE_OVERRIDE, &rows)
 }
 
 pub(crate) fn rows_to_batch(table: &'static Table, rows: &[Row]) -> crate::Result<RecordBatch> {
@@ -871,12 +871,10 @@ mod tests {
     use super::*;
     use crate::input::{
         AdmittedBatch, AdmittedSession, BillingUsage, ContextBand, Coverage, Model, ParentMethod,
-        Price, PriceUnit, RateKind, Reconciliation, RecordedCost, RecordedVersions, Repo, Role,
-        Session, SourceWitness, Status, Step, ToolCall, UNKNOWN_REPO_KEY, UsageOwner,
+        Price, PriceUnit, RateKind, Reconciliation, RecordedVersions, Repo, Role, Session,
+        SourceWitness, Status, Step, ToolCall, UNKNOWN_REPO_KEY, UsageOwner,
     };
-    use crate::schema::{
-        DIM_PRICE, DIM_REPO, DIM_TOOL, FACT_SESSION, FACT_STEP, FACT_TOOL_CALL, Kind,
-    };
+    use crate::schema::{DIM_PRICE, DIM_REPO, DIM_TOOL, FACT_STEP, FACT_TOOL_CALL, Kind};
     use crate::store::{Fault, Store, read_live_map, read_manifest};
     use crate::testutil::{FACT_TABLES, TestClock, all_rows, live_steps, update};
 
@@ -934,7 +932,6 @@ mod tests {
         Versions {
             transform: 999,
             rules: 7,
-            price: "writer-price".into(),
         }
     }
 
@@ -963,7 +960,6 @@ mod tests {
 
     fn session(id: &str, step: Option<&str>, tool: &str) -> AdmittedSession {
         let uid = format!("{NAMESPACE}/codex/{id}");
-        let price_version = format!("price-{id}");
         AdmittedSession {
             session_uid: uid.clone(),
             last_event_at_ms: None,
@@ -972,7 +968,6 @@ mod tests {
             versions: RecordedVersions {
                 transform: 3,
                 rules: 4,
-                price: price_version.clone(),
                 taxonomy: None,
                 coverage: Coverage::default(),
             },
@@ -1006,6 +1001,7 @@ mod tests {
                     model: Model {
                         key: "model".into(),
                         name: "test".into(),
+                        alias: "model".into(),
                         provider: Some("openai".into()),
                     },
                     timestamp: Some(1_700_000_000_100),
@@ -1015,11 +1011,6 @@ mod tests {
                     context_band: ContextBand::Under50k,
                     model_ms: None,
                     tool_ms: None,
-                    cost: RecordedCost {
-                        usd_est: None,
-                        price_version: price_version.clone(),
-                        components: BTreeMap::new(),
-                    },
                     activity: None,
                     waste_kind: None,
                     trigger: None,
@@ -1046,25 +1037,6 @@ mod tests {
             } else {
                 crate::input::UsageCoverage::None
             },
-            prices: if step.is_some() {
-                vec![Price {
-                    price_version,
-                    provider: "openai".into(),
-                    model: "test".into(),
-                    rate_kind: RateKind::Input,
-                    tier: None,
-                    speed: None,
-                    service_tier: None,
-                    threshold_tokens: None,
-                    unit: PriceUnit::Mtok,
-                    usd_per_unit: 1.0,
-                    valid_from: 1_700_000_000_000,
-                    valid_to: None,
-                    learned_at: 1_700_000_000_000,
-                }]
-            } else {
-                Vec::new()
-            },
         }
     }
 
@@ -1075,6 +1047,7 @@ mod tests {
     fn export_v5_pricing_fixture(
         bundle: &std::path::Path,
         sessions: impl IntoIterator<Item = AdmittedSession>,
+        estimates: impl Fn(u64, usize) -> Option<f64>,
     ) -> crate::ExportReceipt {
         use sha2::{Digest, Sha256};
         use std::fs;
@@ -1113,11 +1086,48 @@ mod tests {
             .retain(|file| file.path == "analytics-namespace");
         for (index, file) in files.iter_mut().enumerate() {
             let path = format!("fact_step/g{}-{index}.parquet", file.generation);
-            fs::rename(
-                bundle.join("analytics").join(&file.path),
-                bundle.join("analytics").join(&path),
-            )
-            .unwrap();
+            let input = bundle.join("analytics").join(&file.path);
+            let live_batch = read_batches(&input, None).unwrap().remove(0);
+            let data = (0..live_batch.num_rows())
+                .map(|row| estimates(file.generation, row))
+                .collect::<Vec<_>>();
+            let schema = crate::migrate::v9_file_schema(&FACT_STEP);
+            let columns = schema
+                .fields()
+                .iter()
+                .filter(|field| field.name() != "cache_unknown")
+                .map(|field| -> (&str, ArrayRef, bool) {
+                    let name = field.name().as_str();
+                    let values = match name {
+                        "usd_est" | "input_usd" => {
+                            Arc::new(Float64Array::from(data.clone())) as ArrayRef
+                        }
+                        "cache_read_usd" | "cache_write_usd" | "output_usd" => {
+                            Arc::new(Float64Array::from(vec![None; data.len()]))
+                        }
+                        "price_status" => {
+                            Arc::new(StringArray::from_iter_values(data.iter().map(|amount| {
+                                if amount.is_some() {
+                                    "priced"
+                                } else {
+                                    "unpriced"
+                                }
+                            })))
+                        }
+                        "price_version" => Arc::new(StringArray::from(vec!["v5"; data.len()])),
+                        _ => Arc::clone(live_batch.column_by_name(name).unwrap()),
+                    };
+                    (name, values, field.is_nullable())
+                });
+            let batch = RecordBatch::try_from_iter_with_nullable(columns).unwrap();
+            let written =
+                crate::parquet_io::write_file(&bundle.join("analytics").join(&path), &batch)
+                    .unwrap();
+            if input != bundle.join("analytics").join(&path) {
+                fs::remove_file(input).unwrap();
+            }
+            file.bytes = written.bytes;
+            file.memory = written.memory;
             file.path = path;
         }
         let live_path = format!("live/g{}.parquet", manifest.generation);
@@ -1197,7 +1207,7 @@ mod tests {
     }
 
     #[test]
-    fn historical_prices_restore_only_matching_live_v5_costs() {
+    fn historical_prices_read_only_live_v5_costs() {
         use crate::historical_prices::HistoricalPrices;
         use std::fs;
 
@@ -1205,21 +1215,18 @@ mod tests {
         let bundle = temporary.path().join("bundle");
         let mut old = session("historical", Some("priced"), "shell");
         old.steps[0].billing.input_tokens = 123;
-        old.steps[0].cost.usd_est = Some(0.125);
-        old.steps[0].cost.components.insert("input".into(), 0.125);
         let mut unpriced = old.steps[0].clone();
         unpriced.step_uid = format!("{}/s/unpriced", old.session_uid);
-        unpriced.cost.usd_est = None;
-        unpriced.cost.components.clear();
         old.steps.push(unpriced);
-        let mut dead = old.clone();
-        dead.steps[0].cost.usd_est = Some(10.0);
-        let receipt = export_v5_pricing_fixture(&bundle, [dead, old.clone()]);
+        let dead = old.clone();
+        let receipt = export_v5_pricing_fixture(&bundle, [dead, old.clone()], |generation, row| {
+            (row == 0).then_some(if generation == 1 { 10.0 } else { 0.125 })
+        });
 
         assert!(crate::verify_export(&bundle).is_err());
         assert!(HistoricalPrices::read(&bundle, NAMESPACE, "foreign").is_err());
         let restored = HistoricalPrices::read(&bundle, NAMESPACE, "producer").unwrap();
-        let overrides = restored.override_rows().unwrap();
+        let overrides = restored.override_rows();
         assert_eq!(overrides.len(), 1);
         assert_eq!(overrides[0].step_uid, old.steps[0].step_uid);
         assert_eq!(overrides[0].input_usd, Some(0.125));
@@ -1233,50 +1240,14 @@ mod tests {
             )
             .unwrap()
         );
-        let mut current = old.clone();
-        current.versions.price = "observed".into();
-        for step in &mut current.steps {
-            step.cost.usd_est = None;
-            step.cost.price_version = "observed".into();
-            step.cost.components.clear();
-        }
-        let mut changed = current.clone();
+        let mut changed = old.clone();
         changed.steps[0].billing.input_tokens -= 1;
-        restored.apply(&mut changed).unwrap();
-        assert_eq!(changed.steps[0].cost.usd_est, None);
-        assert_eq!(changed.versions.price, "observed");
-        let mut cache_unknown = current.clone();
-        cache_unknown.steps[0].billing.cache_unknown = true;
-        restored.apply(&mut cache_unknown).unwrap();
-        assert_eq!(cache_unknown.steps[0].cost.usd_est, None);
-        assert!(cache_unknown.steps[0].cost.components.is_empty());
-        let mut repriced = current.clone();
-        repriced.steps[0].cost.usd_est = Some(1.0);
-        restored.apply(&mut repriced).unwrap();
-        assert_eq!(repriced.steps[0].cost.usd_est, Some(1.0));
-        let mut replay = current.clone();
-        restored.apply(&mut current).unwrap();
-        HistoricalPrices::read(&bundle, NAMESPACE, "producer")
-            .unwrap()
-            .apply(&mut replay)
-            .unwrap();
-        let rows = project(&current).unwrap().tables;
-        assert_eq!(rows, project(&replay).unwrap().tables);
-        assert_eq!(rows["fact_step"][0]["usd_est"], Cell::Float(Some(0.125)));
-        assert_eq!(rows["fact_step"][0]["input_usd"], Cell::Float(Some(0.125)));
-        assert_eq!(rows["fact_step"][1]["usd_est"], Cell::Float(None));
-        assert!(
-            current.steps[0]
-                .cost
-                .price_version
-                .starts_with("custody-v5:")
+        let rows = project(&changed).unwrap().tables;
+        assert_ne!(
+            rows["fact_step"][0]["evidence_sha256"],
+            Cell::Text(Some(overrides[0].evidence_sha256.clone())),
         );
-        assert_eq!(
-            overrides[0].override_version,
-            current.steps[0].cost.price_version
-        );
-        assert_eq!(current.prices, old.prices);
-        assert_eq!(current.source_witness, old.source_witness);
+        assert!(overrides[0].override_version.starts_with("custody-v5:"));
 
         let step_file = receipt
             .files
@@ -1299,10 +1270,7 @@ mod tests {
             ("unpriced-first", [None, Some(0.125)]),
         ] {
             let bundle = temporary.path().join(bundle_name);
-            for (step, estimate) in old.steps.iter_mut().zip(estimates) {
-                step.cost.usd_est = estimate;
-            }
-            export_v5_pricing_fixture(&bundle, [old.clone()]);
+            export_v5_pricing_fixture(&bundle, [old.clone()], |_, row| estimates[row]);
             assert!(matches!(
                 HistoricalPrices::read(&bundle, NAMESPACE, "producer"),
                 Err(Error::Invalid(message)) if message == "duplicate live v5 step UID"
@@ -1330,52 +1298,28 @@ mod tests {
         admitted
     }
 
-    fn priced_session(id: &str, learned_at: i64, rate: f64) -> AdmittedSession {
-        let mut admitted = session(id, Some("step"), "shell");
-        admitted.versions.price = "same-version".into();
-        admitted.steps[0].cost.price_version = "same-version".into();
-        let price = &mut admitted.prices[0];
-        price.price_version = "same-version".into();
-        price.learned_at = learned_at;
-        price.valid_from = 100;
-        price.usd_per_unit = rate;
-        admitted
-    }
-
-    fn publish_price_observations(observations: &[AdmittedSession], per_cycle: usize) -> Vec<Row> {
-        let dir = tempfile::tempdir().unwrap();
-        let mut store = open(dir.path());
-        let mut input = QueuedInput::new(observations.chunks(per_cycle).enumerate().map(
-            |(index, observations)| {
-                batch(
-                    &format!("inc:{index}"),
-                    Reconciliation::Incremental,
-                    observations
-                        .iter()
-                        .cloned()
-                        .map(|session| SessionChange::Admitted(Box::new(session)))
-                        .collect(),
-                )
-            },
-        ));
-        while !input.batches.is_empty() {
-            let before_rows = stored_rows(&store, &DIM_PRICE).unwrap();
-            let before_files: Vec<_> = store.manifest().files_of("dim_price").cloned().collect();
-            publish_cycle(&mut store, &mut input, NAMESPACE, versions()).unwrap();
-            if stored_rows(&store, &DIM_PRICE).unwrap() == before_rows {
-                assert_eq!(
-                    store
-                        .manifest()
-                        .files_of("dim_price")
-                        .cloned()
-                        .collect::<Vec<_>>(),
-                    before_files,
-                    "unchanged price state must not publish a dimension batch",
-                );
-            }
+    fn price(version: &str, rate_kind: RateKind, from: i64) -> Price {
+        Price {
+            price_version: version.into(),
+            provider: "openai".into(),
+            model: "model".into(),
+            model_alias: "model".into(),
+            rate_kind,
+            tier: None,
+            speed: None,
+            service_tier: None,
+            threshold_tokens: None,
+            unit: PriceUnit::Mtok,
+            usd_per_unit: 1.0,
+            valid_from: from,
+            valid_to: None,
+            learned_at: from,
+            is_proxy: false,
+            rate_status: "available",
+            fast_mode: "standard",
+            fast_multiplier: None,
+            source: "models_dev".into(),
         }
-        assert_eq!(store.live_map().len(), observations.len());
-        stored_rows(&store, &DIM_PRICE).unwrap()
     }
 
     #[test]
@@ -2020,229 +1964,71 @@ mod tests {
     }
 
     #[test]
-    fn unchanged_price_rates_keep_the_first_observation_in_either_order() {
-        for separate_cycles in [false, true] {
-            for reverse in [false, true] {
-                let dir = tempfile::tempdir().unwrap();
-                let mut store = open(dir.path());
-                let mut early = priced_session("early", 100, 1.0);
-                early.prices[0].valid_to = Some(150);
-                let expected = project(&early).unwrap().tables["dim_price"].clone();
-                let late = priced_session("late", 200, 1.0);
-                let mut changes = vec![
-                    SessionChange::Admitted(Box::new(early)),
-                    SessionChange::Admitted(Box::new(late)),
-                ];
-                if reverse {
-                    changes.reverse();
-                }
-                let batches = if separate_cycles {
-                    changes
-                        .into_iter()
-                        .enumerate()
-                        .map(|(index, change)| {
-                            batch(
-                                &format!("inc:{index}"),
-                                Reconciliation::Incremental,
-                                vec![change],
-                            )
-                        })
-                        .collect()
-                } else {
-                    vec![batch("inc:1", full_reconciliation(), changes)]
-                };
-                let mut input = QueuedInput::new(batches);
-                publish_cycle(&mut store, &mut input, NAMESPACE, versions()).unwrap();
-                let first_price_files: Vec<_> =
-                    store.manifest().files_of("dim_price").cloned().collect();
-                if separate_cycles {
-                    publish_cycle(&mut store, &mut input, NAMESPACE, versions()).unwrap();
-                    if !reverse {
-                        assert_eq!(
-                            store
-                                .manifest()
-                                .files_of("dim_price")
-                                .cloned()
-                                .collect::<Vec<_>>(),
-                            first_price_files,
-                        );
-                    }
-                }
-                assert_eq!(stored_rows(&store, &DIM_PRICE).unwrap(), expected);
-            }
-        }
-    }
+    fn rate_publication_replaces_the_catalog_and_preserves_the_session_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = open(dir.path());
+        let mut input = QueuedInput::new([batch(
+            "native:1",
+            full_reconciliation(),
+            vec![SessionChange::Admitted(Box::new(session(
+                "one",
+                Some("step"),
+                "tool",
+            )))],
+        )]);
+        publish_cycle(&mut store, &mut input, NAMESPACE, versions()).unwrap();
+        let before = store.manifest().clone();
+        let live = store.live_map().clone();
 
-    #[test]
-    fn conflicting_price_rates_refuse_the_entire_cycle() {
-        for separate_cycles in [false, true] {
-            let dir = tempfile::tempdir().unwrap();
-            let mut store = open(dir.path());
-            let mut seed = QueuedInput::new([batch(
-                "seed:1",
-                full_reconciliation(),
-                vec![SessionChange::Admitted(Box::new(session(
-                    "seed", None, "shell",
-                )))],
-            )]);
-            publish_cycle(&mut store, &mut seed, NAMESPACE, versions()).unwrap();
-            let one = SessionChange::Admitted(Box::new(priced_session("one", 100, 1.0)));
-            let two = SessionChange::Admitted(Box::new(priced_session("two", 200, 2.0)));
-            let batches = if separate_cycles {
-                vec![
-                    batch("inc:1", Reconciliation::Incremental, vec![one]),
-                    batch("inc:2", Reconciliation::Incremental, vec![two]),
-                ]
-            } else {
-                vec![batch("inc:1", Reconciliation::Incremental, vec![one, two])]
-            };
-            let mut input = QueuedInput::new(batches);
-            if separate_cycles {
-                publish_cycle(&mut store, &mut input, NAMESPACE, versions()).unwrap();
-            }
-            let before = store.manifest().clone();
-            let before_live = store.live_map().clone();
-            let before_rows = all_rows(&store, &FACT_TABLES);
-            assert!(matches!(
-                publish_cycle(&mut store, &mut input, NAMESPACE, versions()),
-                Err(PublishError::Store(Error::Invalid(message))) if message.contains("conflicting dim_price")
-            ));
-            assert_eq!(store.manifest(), &before);
-            assert_eq!(store.live_map(), &before_live);
-            assert_eq!(all_rows(&store, &FACT_TABLES), before_rows);
-            assert_eq!(read_manifest(dir.path()).unwrap().unwrap(), before);
-        }
-    }
-
-    #[test]
-    fn price_identity_includes_every_logical_rate_selector() {
-        let admitted = priced_session("one", 100, 1.0);
-        let original = project(&admitted).unwrap().tables["dim_price"][0].clone();
-        for (key, value) in [
-            ("price_version", Cell::Text(Some("another-version".into()))),
-            ("provider", Cell::Text(Some("another-provider".into()))),
-            ("model", Cell::Text(Some("another-model".into()))),
-            ("rate_kind", Cell::Text(Some("output".into()))),
-            ("tier", Cell::Text(Some("long".into()))),
-            ("speed", Cell::Text(Some("fast".into()))),
-            ("service_tier", Cell::Text(Some("priority".into()))),
-            ("threshold_tokens", Cell::Integer(Some(200_000))),
-            ("unit", Cell::Text(Some("request".into()))),
-            ("valid_from", Cell::Timestamp(Some(200))),
-        ] {
-            let mut other = original.clone();
-            other.insert(key, value);
-            other.insert("usd_per_unit", Cell::Float(Some(2.0)));
-            assert_eq!(
-                merge_dimension_rows(&DIM_PRICE, vec![original.clone()], vec![other.clone()])
-                    .unwrap(),
-                vec![original.clone(), other],
-                "selector {key}",
-            );
-        }
-    }
-
-    #[test]
-    fn price_intervals_stay_closed_with_older_or_tied_open_observations() {
-        for open_learned_at in [50, 100, 150] {
-            let mut closed = priced_session("closed", 100, 1.0);
-            closed.prices[0].valid_to = Some(200);
-            let mut open = priced_session("open", open_learned_at, 1.0);
-            open.prices[0].valid_from = 100;
-            let mut expected = project(&closed).unwrap().tables["dim_price"][0].clone();
-            expected.insert(
-                "learned_at",
-                Cell::Timestamp(Some(open_learned_at.min(100))),
-            );
-            for observations in [[closed.clone(), open.clone()], [open, closed]] {
-                for per_cycle in [1, 2] {
-                    assert_eq!(
-                        publish_price_observations(&observations, per_cycle),
-                        vec![expected.clone()],
-                    );
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn price_closures_keep_the_earlier_end_in_either_order() {
-        let mut earlier_end = priced_session("earlier-end", 200, 1.0);
-        earlier_end.prices[0].valid_from = 100;
-        earlier_end.prices[0].valid_to = Some(250);
-        let mut later_end = priced_session("later-end", 100, 1.0);
-        later_end.prices[0].valid_to = Some(300);
-        let mut expected = project(&later_end).unwrap().tables["dim_price"][0].clone();
-        expected.insert("valid_to", Cell::Timestamp(Some(250)));
-        for observations in [
-            [earlier_end.clone(), later_end.clone()],
-            [later_end, earlier_end],
-        ] {
-            for per_cycle in [1, 2] {
-                assert_eq!(
-                    publish_price_observations(&observations, per_cycle),
-                    vec![expected.clone()],
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn price_intervals_remain_open_when_every_observation_is_open() {
-        let mut early_learned = priced_session("early-learned", 50, 1.0);
-        early_learned.prices[0].valid_from = 100;
-        let early_validity = priced_session("early-validity", 100, 1.0);
-        let mut expected = project(&early_validity).unwrap().tables["dim_price"][0].clone();
-        expected.insert("learned_at", Cell::Timestamp(Some(50)));
-        for observations in [
-            [early_learned.clone(), early_validity.clone()],
-            [early_validity, early_learned],
-        ] {
-            for per_cycle in [1, 2] {
-                assert_eq!(
-                    publish_price_observations(&observations, per_cycle),
-                    vec![expected.clone()],
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn price_observation_permutations_agree_within_and_across_cycles() {
-        let mut first = priced_session("first", 200, 1.0);
-        first.prices[0].valid_from = 100;
-        first.prices[0].valid_to = Some(300);
-        let mut second = priced_session("second", 50, 1.0);
-        second.prices[0].valid_from = 100;
-        let mut third = priced_session("third", 150, 1.0);
-        third.prices[0].valid_from = 100;
-        third.prices[0].valid_to = Some(250);
-        let observations = [first, second, third];
-        let mut expected = project(&observations[0]).unwrap().tables["dim_price"][0].clone();
-        expected.insert("learned_at", Cell::Timestamp(Some(50)));
-        expected.insert("valid_from", Cell::Timestamp(Some(100)));
-        expected.insert("valid_to", Cell::Timestamp(Some(250)));
-        for order in [
-            [0, 1, 2],
-            [0, 2, 1],
-            [1, 0, 2],
-            [1, 2, 0],
-            [2, 0, 1],
-            [2, 1, 0],
-        ] {
-            let ordered = order.map(|index| observations[index].clone());
-            for per_cycle in [1, 2, 3] {
-                assert_eq!(
-                    publish_price_observations(&ordered, per_cycle),
-                    vec![expected.clone()],
-                );
-            }
-        }
+        store
+            .publish_prices("A", &[price("A", RateKind::Input, 100)])
+            .unwrap();
+        let a_file = store
+            .manifest()
+            .files_of("dim_price")
+            .next()
+            .unwrap()
+            .path
+            .clone();
+        store
+            .publish_prices(
+                "B",
+                &[
+                    price("B", RateKind::Input, 100),
+                    price("B", RateKind::Output, 200),
+                ],
+            )
+            .unwrap();
+        let after = store.manifest().clone();
+        assert_eq!(after.active_price_version.as_deref(), Some("B"));
+        assert_eq!(after.generation, before.generation + 2);
+        assert_eq!(after.partitions, before.partitions);
+        assert_eq!(after.checkpoints, before.checkpoints);
+        assert_eq!(after.durable_revision, before.durable_revision);
+        assert_eq!(&live, store.live_map());
+        assert!(after.unpublished.contains_key(&a_file));
         assert_eq!(
-            deduplicate_dimension_rows(&DIM_PRICE, vec![expected.clone(), expected.clone()])
-                .unwrap(),
-            vec![expected],
+            stored_rows(&store, &DIM_PRICE)
+                .unwrap()
+                .iter()
+                .map(|row| (row["valid_from"].clone(), row["valid_to"].clone()))
+                .collect::<Vec<_>>(),
+            vec![
+                (Cell::Timestamp(Some(100)), Cell::Timestamp(Some(200))),
+                (Cell::Timestamp(Some(200)), Cell::Timestamp(None)),
+                (Cell::Timestamp(Some(200)), Cell::Timestamp(None)),
+            ],
         );
+
+        assert_eq!(store.publish_prices("B", &[]).unwrap(), after.generation);
+        assert_eq!(store.manifest(), &after);
+        let conflict = [
+            price("C", RateKind::Input, 100),
+            price("C", RateKind::Input, 200),
+        ];
+        assert!(store.publish_prices("C", &conflict).is_err());
+        assert_eq!(store.manifest(), &after);
+        assert_eq!(read_manifest(dir.path()).unwrap().unwrap(), after);
     }
 
     #[test]
@@ -2602,7 +2388,6 @@ mod tests {
         let sessions = live_rows(store, &crate::schema::DIM_SESSION);
         let steps = live_rows(store, &FACT_STEP);
         let tools = live_rows(store, &FACT_TOOL_CALL);
-        let session_facts = live_rows(store, &FACT_SESSION);
         let mut dimensions = BTreeMap::new();
         dimensions.insert("dim_session", sessions.clone());
         dimensions.insert(
@@ -2626,14 +2411,8 @@ mod tests {
             dimensions_for_keys(store, "dim_model", &steps, "model_key"),
         );
         dimensions.insert(
-            "dim_price",
-            dimensions_for_keys(store, "dim_price", &steps, "price_version"),
-        );
-        let mut dated = steps;
-        dated.extend(session_facts);
-        dimensions.insert(
             "dim_date",
-            dimensions_for_keys(store, "dim_date", &dated, "date_key"),
+            dimensions_for_keys(store, "dim_date", &steps, "date_key"),
         );
         dimensions
     }

@@ -15,7 +15,7 @@ const SQL: &str = concat!(
         SELECT d.session_uid FROM family f JOIN dim_session d ON d.parent_session_uid = f.session_uid
         JOIN root_session r ON d.machine_key = r.machine_key
     ), steps AS (
-        SELECT s.* FROM fact_step s JOIN family f USING (session_uid)
+        SELECT s.* FROM v_step_cost s JOIN family f USING (session_uid)
     ), compactions AS (
         SELECT c.session_uid, c.compaction_uid, epoch_ms(c.ts) AS ts_ms, c.trigger, c.pre_tokens
         FROM fact_compaction c JOIN family f USING (session_uid)
