@@ -19,6 +19,40 @@ use semon_asi::{
 };
 use serde_json::{Value, json};
 
+#[cfg(unix)]
+#[test]
+fn warm_worker_recovers_after_timeout_and_query_error() {
+    use semon_asi::query::{Request, WorkerPool};
+
+    let home = fixture::Fixture::new();
+    let cache = home.root.join("state/index.json");
+    successful(
+        home.command(SEMON)
+            .args(["analytics", "materialize", "--all", "--cache"])
+            .arg(&cache)
+            .env("SEMON_PRICING_REFRESH", "off")
+            .output()
+            .unwrap(),
+    );
+    let root = home.root.join("state/analytics-store");
+    let workers = WorkerPool::default();
+    let query = |request| workers.run(Path::new(SEMON), &root, &request);
+    let good = || query(Request::new("SELECT 42")).unwrap().rows;
+    assert_eq!(good(), vec![vec![json!(42)]]);
+
+    let mut slow = Request::new(
+        "WITH n AS (SELECT * FROM (VALUES (1), (2), (3), (4), (5), (6), (7), (8), (9), (10)) t(i))
+         SELECT sum(a.i * b.i * c.i * d.i * e.i * f.i * g.i * h.i)
+         FROM n a, n b, n c, n d, n e, n f, n g, n h",
+    );
+    slow.timeout_ms = 25;
+    assert_eq!(query(slow).unwrap_err().error.code, "query_timeout");
+    assert_eq!(good(), vec![vec![json!(42)]]);
+
+    assert!(query(Request::new("SELECT * FROM nonexistent_table")).is_err());
+    assert_eq!(good(), vec![vec![json!(42)]]);
+}
+
 #[test]
 fn t3_reports_read_daily_shards_and_retain_old_open_tasks() {
     let home = fixture::Fixture::new();

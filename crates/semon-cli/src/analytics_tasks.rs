@@ -134,18 +134,27 @@ impl SpendInputs {
 struct SpendWindow {
     opened: i64,
     ended: i64,
+    moving: bool,
     host: String,
     family: String,
     files: Vec<FileIdentity>,
 }
 
 impl SpendWindow {
-    fn closed(task: &Task<'_>, now: i64, usage: &BTreeMap<&str, FileIdentity>) -> Option<Self> {
-        let ended = task.closed.filter(|&ended| ended < now)?;
+    fn new(task: &Task<'_>, now: i64, usage: &BTreeMap<&str, FileIdentity>) -> Option<Self> {
+        let moving = task.closed.is_none();
+        let ended = match task.closed {
+            Some(ended) if ended < now => ended,
+            Some(_) => return None,
+            None => (now.div_euclid(DAY_MS) + 1) * DAY_MS - 1,
+        };
         let opened = task.opened();
         let from = semon_asi::schema::dt_from_ms(Some(opened));
         let through = semon_asi::schema::dt_from_ms(Some(ended));
-        if from == semon_asi::schema::UNKNOWN_DT || through == semon_asi::schema::UNKNOWN_DT {
+        if from == semon_asi::schema::UNKNOWN_DT
+            || through == semon_asi::schema::UNKNOWN_DT
+            || from > through
+        {
             return None;
         }
         let files = usage
@@ -158,6 +167,7 @@ impl SpendWindow {
         Some(Self {
             opened,
             ended,
+            moving,
             host: task.opening.0.into(),
             family: task.family.into(),
             files,
@@ -168,7 +178,19 @@ impl SpendWindow {
 #[derive(Default)]
 struct SpendCache {
     inputs: Option<SpendInputs>,
-    windows: BTreeMap<SpendWindow, Spend>,
+    windows: BTreeMap<SpendWindow, CachedSpend>,
+}
+
+struct CachedSpend {
+    spend: Spend,
+    evaluated_ms: i64,
+    next_eligible_ms: Option<i64>,
+}
+
+impl CachedSpend {
+    fn valid(&self, moving: bool, now: i64) -> bool {
+        !moving || (now >= self.evaluated_ms && self.next_eligible_ms.is_none_or(|next| now < next))
+    }
 }
 
 impl SpendCache {
@@ -179,7 +201,7 @@ impl SpendCache {
         }
     }
 
-    fn insert(&mut self, key: SpendWindow, spend: Spend) {
+    fn insert(&mut self, key: SpendWindow, spend: CachedSpend) {
         const MAX_WINDOWS: usize = 4096;
         self.windows.insert(key, spend);
         if self.windows.len() > MAX_WINDOWS {
@@ -575,9 +597,14 @@ fn load_spend(
         let mut cache = cache.lock().map_err(|_| unavailable("task_spend"))?;
         cache.select(SpendInputs::new(manifest, hosts));
         for (index, task) in tasks.iter_mut().enumerate() {
-            let key = SpendWindow::closed(task, now, &usage);
-            if let Some(spend) = key.as_ref().and_then(|key| cache.windows.get(key)) {
-                task.spend = *spend;
+            let key = SpendWindow::new(task, now, &usage);
+            if let Some(spend) = key.as_ref().and_then(|key| {
+                cache
+                    .windows
+                    .get(key)
+                    .filter(|spend| spend.valid(key.moving, now))
+            }) {
+                task.spend = spend.spend;
             } else {
                 missing.push((index, key));
             }
@@ -595,7 +622,7 @@ fn load_spend(
                     let task = &tasks[*index];
                     json!({
                         "task_index": task_index, "host": task.opening.0, "family": task.family,
-                        "opened": task.opened(), "ended": task.end,
+                        "opened": task.opened(), "ended": task.end, "moving": task.closed.is_none(),
                     })
                 })
                 .collect();
@@ -619,7 +646,7 @@ fn load_spend(
         let mut cache = cache.lock().map_err(|_| unavailable("task_spend"))?;
         cache.select(SpendInputs::new(manifest, hosts));
         for (index, ((task_index, key), row)) in batch.drain(..size).zip(result.rows).enumerate() {
-            let [id, tokens, exact, combined, priced, attributed]: [Value; 6] =
+            let [id, tokens, exact, combined, priced, attributed, watermark]: [Value; 7] =
                 row.try_into().map_err(|_| unavailable("task_spend"))?;
             if id.as_u64() != Some(index as u64) {
                 return Err(unavailable("task_spend"));
@@ -631,7 +658,16 @@ fn load_spend(
             .map_err(|_| unavailable("task_spend"))?;
             tasks[task_index].spend = spend;
             if let Some(key) = key {
-                cache.insert(key, spend);
+                let next_eligible_ms =
+                    serde_json::from_value(watermark).map_err(|_| unavailable("task_spend"))?;
+                cache.insert(
+                    key,
+                    CachedSpend {
+                        spend,
+                        evaluated_ms: now,
+                        next_eligible_ms,
+                    },
+                );
             }
         }
         let fill = 500 - batch.len();
@@ -989,7 +1025,21 @@ mod tests {
     }
 
     #[test]
-    fn closed_spend_reuses_only_matching_window_inputs() {
+    fn open_spend_expires_at_the_first_eligible_timestamp() {
+        let mut cached = CachedSpend {
+            spend: Spend::default(),
+            evaluated_ms: 10,
+            next_eligible_ms: Some(15),
+        };
+        assert!(!cached.valid(true, 9));
+        assert!(cached.valid(true, 14));
+        assert!(!cached.valid(true, 15));
+        cached.next_eligible_ms = None;
+        assert!(cached.valid(true, 15));
+    }
+
+    #[test]
+    fn spend_reuses_only_matching_window_inputs() {
         let opening = message("task", 3);
         let other_opening = message("task", 4);
         let closed = message("result", 12);
@@ -1045,6 +1095,7 @@ mod tests {
                                 json!(0.75),
                                 json!(6),
                                 json!(3),
+                                Value::Null,
                             ]
                         })
                         .collect(),
@@ -1059,6 +1110,7 @@ mod tests {
                 && task.spend.attributed_usage_rows == 3));
         };
         run(&mut tasks, &manifest, "[]", now, &[12, now]);
+        run(&mut tasks, &manifest, "[]", now + 1, &[]);
         manifest.global_files[1].path = "agg_task_usage/dt=1970-01-03/g2.parquet".into();
         manifest.generation += 1;
         run(&mut tasks, &manifest, "[]", now, &[now]);
@@ -1070,11 +1122,11 @@ mod tests {
         run(&mut tasks, &manifest, "[]", now, &[12, now]);
         run(&mut tasks, &manifest, "[{}]", now, &[12, now]);
         tasks[0].opening.1 = &other_opening;
-        run(&mut tasks, &manifest, "[{}]", now, &[12, now]);
+        run(&mut tasks, &manifest, "[{}]", now, &[12]);
         tasks[0].closed = Some(13);
         tasks[0].end = 13;
-        run(&mut tasks, &manifest, "[{}]", now, &[13, now]);
-        run(&mut tasks, &manifest, "[{}]", now, &[now]);
+        run(&mut tasks, &manifest, "[{}]", now, &[13]);
+        run(&mut tasks, &manifest, "[{}]", now, &[]);
     }
 
     #[test]

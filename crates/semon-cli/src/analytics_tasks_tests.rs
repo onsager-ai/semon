@@ -159,6 +159,43 @@ fn run(db: &Connection, request: &Request) -> Vec<Totals> {
 }
 
 #[test]
+fn open_task_watermark_is_the_first_new_matching_row() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(FIXTURE).unwrap();
+    db.execute_batch(&format!("CREATE VIEW v_price_wide AS {V_PRICE_WIDE_SQL}"))
+        .unwrap();
+    let request = |ended| {
+        spend_request(
+            &[json!({
+                "task_index": 0, "host": "host-a", "family": "manager",
+                "opened": 86_399_998, "ended": ended, "moving": true,
+            })],
+            r#"[{"machine_key":"origin-a","host":"host-a"}]"#,
+        )
+    };
+    let next_at = |ended| {
+        let request = request(ended);
+        let mut statement = db.prepare(&request.query).unwrap();
+        for (i, param) in request.params.iter().enumerate() {
+            statement
+                .raw_bind_parameter(i + 1, param.as_str().unwrap())
+                .unwrap();
+        }
+        statement.raw_execute().unwrap();
+        statement
+            .raw_query()
+            .next()
+            .unwrap()
+            .unwrap()
+            .get::<_, Option<i64>>(6)
+            .unwrap()
+    };
+    assert_eq!(next_at(86_410_000), Some(129_599_999));
+    assert_eq!(next_at(129_599_999), Some(129_600_000));
+    assert_eq!(next_at(129_600_003), None);
+}
+
+#[test]
 fn task_usage_matches_raw_attribution_and_prices_at_exact_timestamps() {
     let db = Connection::open_in_memory().unwrap();
     db.execute_batch(FIXTURE).unwrap();

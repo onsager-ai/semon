@@ -317,9 +317,57 @@ pub(super) fn execute(
     let manifest = snapshot(root)?;
     let scratch = tempfile::tempdir().map_err(|_| Failure::unavailable())?;
     let db = open(scratch.path(), "1GiB")?;
-    execute_query(&db, &manifest, request, started, |tables| {
-        register(&db, root, &manifest, &required_views(tables))
+    execute_query(&db, &manifest, request, started, || {
+        let views = required_views(ast::check(&db, &request.query)?);
+        register(&db, root, &manifest, &views)
     })
+}
+
+#[cfg(unix)]
+pub(super) struct WarmEngine {
+    root: std::path::PathBuf,
+    db: Connection,
+    manifest: Option<Manifest>,
+    views: BTreeSet<String>,
+}
+
+#[cfg(unix)]
+impl WarmEngine {
+    pub(super) fn new(root: &Path, scratch: &Path) -> Result<Self, Failure> {
+        Ok(Self {
+            root: root.to_owned(),
+            db: open(scratch, "1GiB")?,
+            manifest: None,
+            views: BTreeSet::new(),
+        })
+    }
+
+    pub(super) fn execute(
+        &mut self,
+        scratch: &Path,
+        request: &Request,
+        started: Instant,
+    ) -> Result<QueryResult, Failure> {
+        let manifest = snapshot(&self.root)?;
+        let required = required_views(ast::check(&self.db, &request.query)?);
+        if self.manifest.as_ref() != Some(&manifest) || !required.is_subset(&self.views) {
+            // The allowed path list is part of DuckDB's locked configuration.
+            // Replace the connection before granting access to a new file set.
+            if self.manifest.is_some() {
+                self.db = open(scratch, "1GiB")?;
+            }
+            self.views.extend(required);
+            register(&self.db, &self.root, &manifest, &self.views)?;
+            self.manifest = Some(manifest);
+        }
+        execute_query(
+            &self.db,
+            self.manifest.as_ref().unwrap(),
+            request,
+            started,
+            || Ok(()),
+        )
+    }
 }
 
 #[cfg(test)]
@@ -329,7 +377,9 @@ pub(super) fn execute_snapshot(
     request: &Request,
     started: Instant,
 ) -> Result<QueryResult, Failure> {
-    execute_query(db, manifest, request, started, |_| Ok(()))
+    execute_query(db, manifest, request, started, || {
+        ast::check(db, &request.query).map(|_| ())
+    })
 }
 
 fn execute_query(
@@ -337,7 +387,7 @@ fn execute_query(
     manifest: &Manifest,
     request: &Request,
     started: Instant,
-    register_views: impl FnOnce(BTreeSet<String>) -> Result<(), Failure>,
+    prepare: impl FnOnce() -> Result<(), Failure>,
 ) -> Result<QueryResult, Failure> {
     let deadline = started + Duration::from_millis(request.timeout_ms);
     if Instant::now() >= deadline {
@@ -345,7 +395,7 @@ fn execute_query(
     }
     let _watchdog = Watchdog::start(db, deadline);
     let result = (|| {
-        register_views(ast::check(db, &request.query)?)?;
+        prepare()?;
         let params = request
             .params
             .iter()
@@ -661,6 +711,46 @@ fn classify(error: duckdb::Error) -> Failure {
 #[cfg(test)]
 mod provenance_tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn warm_engine_reuses_connection_then_refreshes_published_views() {
+        use crate::store::Store;
+        use crate::testutil::{TestClock, update};
+
+        let root = tempfile::tempdir().unwrap();
+        let scratch = tempfile::tempdir().unwrap();
+        let mut store = Store::open_with_clock(root.path(), TestClock::new(0)).unwrap();
+        store
+            .publish(&update(&[("m1/claude/a", 2)], "first", 0))
+            .unwrap();
+        let mut engine = WarmEngine::new(root.path(), scratch.path()).unwrap();
+        let request = Request::new("SELECT COUNT(*) FROM fact_step");
+        let first = engine
+            .execute(scratch.path(), &request, Instant::now())
+            .unwrap();
+        assert_eq!(first.rows, vec![vec![json!(2)]]);
+        engine
+            .db
+            .execute_batch("CREATE TEMP TABLE test_connection (id BIGINT)")
+            .unwrap();
+        let reused = engine
+            .execute(scratch.path(), &request, Instant::now())
+            .unwrap();
+        assert_eq!(first.snapshot, reused.snapshot);
+        assert_eq!(first.rows, reused.rows);
+        assert!(engine.db.prepare("SELECT * FROM test_connection").is_ok());
+
+        store
+            .publish(&update(&[("m1/claude/a", 3)], "second", 0))
+            .unwrap();
+        let refreshed = engine
+            .execute(scratch.path(), &request, Instant::now())
+            .unwrap();
+        assert_ne!(first.snapshot, refreshed.snapshot);
+        assert_eq!(refreshed.rows, vec![vec![json!(3)]]);
+        assert!(engine.db.prepare("SELECT * FROM test_connection").is_err());
+    }
 
     #[test]
     fn registers_only_the_query_dependency_closure() {

@@ -95,6 +95,10 @@ fn bind_report(statement: &mut semon_asi::read_pricing::DuckdbStatement<'_>, par
 }
 
 fn run_fixture_report(db: &Connection, spend: bool, request: Request) -> Value {
+    render_report(run_fixture_query(db, request), spend, None).unwrap()
+}
+
+fn run_fixture_query(db: &Connection, request: Request) -> QueryResult {
     assert!(request.query.len() <= query::MAX_SQL_BYTES);
     let mut statement = db.prepare(&request.query).unwrap();
     bind_report(&mut statement, &request.params);
@@ -107,21 +111,16 @@ fn run_fixture_report(db: &Connection, spend: bool, request: Request) -> Value {
             json!(row.get::<_, String>(1).unwrap()),
         ]);
     }
-    render_report(
-        QueryResult {
-            asi_schema_version: semon_asi::schema::ASI_SCHEMA_VERSION,
-            snapshot: "1".into(),
-            columns: Vec::new(),
-            row_count: rows.len(),
-            rows,
-            truncated: false,
-            elapsed_ms: 0,
-            data_notice: String::new(),
-        },
-        spend,
-        None,
-    )
-    .unwrap()
+    QueryResult {
+        asi_schema_version: semon_asi::schema::ASI_SCHEMA_VERSION,
+        snapshot: "1".into(),
+        columns: Vec::new(),
+        row_count: rows.len(),
+        rows,
+        truncated: false,
+        elapsed_ms: 0,
+        data_notice: String::new(),
+    }
 }
 
 /// The writer tests verify persistence and dirty-day replacement independently.
@@ -339,8 +338,45 @@ fn daily_report_matches_raw_at_boundaries_and_after_price_publications() {
         let request = fixture_request(true, manifest);
         assert!(request.query.contains("FROM task_usage_cost("));
         assert!(request.query.contains("FROM v_usage_daily_cost"));
-        request.params.iter().any(|param| param == dt)
+        let dates: Vec<String> = serde_json::from_str(request.params[8].as_str().unwrap()).unwrap();
+        dates.iter().any(|date| date == dt)
     };
+    // Exercise the cache both in a quiet interval and at an inclusive edge.
+    let inputs = || SpendInputs {
+        generation: manifest.generation,
+        hosts: json!({"origin": "HOST"}),
+        lanes: json!({"projects": {"host:/work/repo": "project"}, "repos": {"managed": "repo"}}),
+        quota: None,
+    };
+    let run_at = |now: i64, inputs: &SpendInputs| {
+        run_fixture_query(
+            &db,
+            report_request(now, true, &inputs.hosts, &inputs.lanes, None, &manifest),
+        )
+    };
+    let params = inputs();
+    let evaluated_ms = NOW_MS + 2;
+    let result = run_at(evaluated_ms, &params);
+    let next_boundary_ms = spend_watermark(&result).unwrap();
+    assert!(next_boundary_ms > evaluated_ms + 100);
+    let cache = CachedSpend {
+        inputs: params,
+        evaluated_ms,
+        next_boundary_ms,
+        result,
+    };
+    let now = evaluated_ms + 100;
+    let hit = render_report(cache.get(&inputs(), now).unwrap(), true, None).unwrap();
+    let uncached = render_report(run_at(now, &inputs()), true, None).unwrap();
+    assert_eq!(hit, uncached);
+    assert!(cache.get(&inputs(), evaluated_ms - 1).is_none());
+    assert!(cache.get(&inputs(), next_boundary_ms).is_none());
+    let mut changed = inputs();
+    changed.generation += 1;
+    assert!(cache.get(&changed, now).is_none());
+    let edge = run_at(NOW_MS, &inputs());
+    assert_eq!(spend_watermark(&edge), Some(NOW_MS + 1));
+
     assert!(!uses_exact(&manifest, "2026-11-15"));
     compare(&manifest);
 
@@ -468,7 +504,8 @@ fn daily_report_matches_raw_at_boundaries_and_after_price_publications() {
     assert!(request.query.len() <= query::MAX_SQL_BYTES);
     manifest.price_prompt_thresholds = Some(vec![1_000_000]);
     let exact = fixture_request(true, &manifest);
-    assert_eq!(exact.params.len(), 98);
+    let dates: Vec<String> = serde_json::from_str(exact.params[8].as_str().unwrap()).unwrap();
+    assert_eq!(dates.len(), 90);
     assert!(exact.query.len() <= query::MAX_SQL_BYTES);
 }
 

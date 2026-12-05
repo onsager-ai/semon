@@ -251,8 +251,36 @@ impl ManifestCache {
     }
 }
 
+#[derive(PartialEq)]
+struct SpendInputs {
+    generation: u64,
+    hosts: Value,
+    lanes: Value,
+    quota: Option<Value>,
+}
+
+struct CachedSpend {
+    inputs: SpendInputs,
+    evaluated_ms: i64,
+    next_boundary_ms: i64,
+    result: QueryResult,
+}
+
+impl CachedSpend {
+    fn get(&self, inputs: &SpendInputs, now: i64) -> Option<QueryResult> {
+        if &self.inputs != inputs || !(self.evaluated_ms..self.next_boundary_ms).contains(&now) {
+            return None;
+        }
+        let mut result = self.result.clone();
+        refresh_spend_clock(&mut result, now)?;
+        Some(result)
+    }
+}
+
 pub(crate) struct Reports {
     executable: PathBuf,
+    #[cfg(unix)]
+    workers: Option<query::WorkerPool>,
     index_path: PathBuf,
     store_root: PathBuf,
     machines: Option<PathBuf>,
@@ -260,6 +288,7 @@ pub(crate) struct Reports {
     pilot_events: crate::analytics_pilot_attempts::PilotEvents,
     triage_dir: Option<PathBuf>,
     manifest_cache: ManifestCache,
+    spend_cache: Mutex<Option<CachedSpend>>,
     snapshots_cache: SnapshotCache,
     pub(crate) task_cache: crate::analytics_tasks::TaskCache,
 }
@@ -277,6 +306,8 @@ impl Reports {
             .ok_or("analytics requires a cache with a parent directory")?;
         Ok(Self {
             executable: env::current_exe().map_err(|error| error.to_string())?,
+            #[cfg(unix)]
+            workers: None,
             index_path,
             store_root,
             machines,
@@ -288,9 +319,16 @@ impl Reports {
                 .triage_dir
                 .or_else(|| env_path("SEMON_PROMPT_TRIAGE_DIR")),
             manifest_cache: ManifestCache::default(),
+            spend_cache: Mutex::default(),
             snapshots_cache: SnapshotCache::default(),
             task_cache: crate::analytics_tasks::TaskCache::default(),
         })
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn with_warm_workers(mut self) -> Self {
+        self.workers = Some(query::WorkerPool::default());
+        self
     }
 
     pub(crate) fn hostnames<'a>(
@@ -335,8 +373,14 @@ impl Reports {
         manifest: &semon_asi::Manifest,
         request: &Request,
     ) -> Result<QueryResult, Value> {
-        let result = query::run(&self.executable, &self.store_root, request)
-            .map_err(|failure| unavailable(&failure.error.code))?;
+        let cold = || query::run(&self.executable, &self.store_root, request);
+        #[cfg(unix)]
+        let result = self.workers.as_ref().map_or_else(cold, |workers| {
+            workers.run(&self.executable, &self.store_root, request)
+        });
+        #[cfg(not(unix))]
+        let result = cold();
+        let result = result.map_err(|failure| unavailable(&failure.error.code))?;
         if result.snapshot != manifest.generation.to_string() {
             return Err(unavailable("snapshot"));
         }
@@ -396,16 +440,41 @@ impl Reports {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(|_| unavailable("clock"))?;
+        let now = now.as_millis() as i64;
+        let inputs = SpendInputs {
+            generation: manifest.generation,
+            hosts,
+            lanes,
+            quota,
+        };
+        if spend
+            && let Ok(cache) = self.spend_cache.lock()
+            && let Some(result) = cache.as_ref().and_then(|cache| cache.get(&inputs, now))
+        {
+            return render_report(result, true, inputs.quota).ok_or_else(|| unavailable("report"));
+        }
         let request = report_request(
-            now.as_millis() as i64,
+            now,
             spend,
-            &hosts,
-            &lanes,
-            quota.as_ref(),
+            &inputs.hosts,
+            &inputs.lanes,
+            inputs.quota.as_ref(),
             &manifest,
         );
         let result = self.query(&manifest, &request)?;
-        render_report(result, spend, quota).ok_or_else(|| unavailable("report"))
+        let report = render_report(result.clone(), spend, inputs.quota.clone())
+            .ok_or_else(|| unavailable("report"))?;
+        if let Some(next_boundary_ms) = spend_watermark(&result).filter(|&next| next > now)
+            && let Ok(mut cache) = self.spend_cache.lock()
+        {
+            *cache = Some(CachedSpend {
+                inputs,
+                evaluated_ms: now,
+                next_boundary_ms,
+                result,
+            });
+        }
+        Ok(report)
     }
 }
 
@@ -529,7 +598,26 @@ fn report_request(
         let columns = if current { "lane_key" } else { "id, is_turn" };
         sql = sql.replace("/* lane key columns */", columns);
     }
+    sql = sql.replace(
+        "/* report watermark */",
+        if current && spend { include_str!("analytics_spend_watermark.sql") } else { "" },
+    ).replace(
+        "/* watermark result */",
+        if current && spend {
+            "UNION ALL SELECT 'watermark', CAST(next_boundary_ms AS VARCHAR) FROM spend_watermark"
+        } else {
+            ""
+        },
+    );
     if current && spend {
+        sql = sql.replace(
+            "/* pricing upper bound */",
+            "epoch_ms(CAST(CAST($8 AS VARCHAR) AS TIMESTAMP)) + 86399999",
+        );
+        sql = sql.replace(
+            "/* exact rows */",
+            "WHERE ts <= epoch_ms(CAST($1 AS BIGINT))",
+        );
         sql = sql.replace(
             "/* pricing lane key */",
             include_str!("analytics_spend_lane_key.sql"),
@@ -540,17 +628,24 @@ fn report_request(
             today - 2 * DAY_MS,
             now_ms - 7 * DAY_MS,
             now_ms - 30 * DAY_MS,
-            window_start,
         ]
         .into_iter()
         .map(dt)
         .collect();
-        // Today's cutoff and the historical quota anchor can require exact timestamps.
-        if let Some(last_turn) = manifest
+        // The oldest hourly bucket can start two UTC dates ago. The quota
+        // cutoffs only need extra dates when the last observed turn is older.
+        let today_dt = dt(today);
+        let has_turn_today = manifest
             .rollup_days
-            .range(..dt(today))
-            .rev()
-            .find_map(|(_, day)| day.latest_turn_ms)
+            .get(&today_dt)
+            .and_then(|day| day.latest_turn_ms)
+            .is_some_and(|last_turn| last_turn <= now_ms);
+        if !has_turn_today
+            && let Some(last_turn) = manifest
+                .rollup_days
+                .range(..today_dt)
+                .rev()
+                .find_map(|(_, day)| day.latest_turn_ms)
         {
             exact.extend([dt(last_turn - 5 * 3_600_000), dt(last_turn - 7 * DAY_MS)]);
         }
@@ -561,28 +656,27 @@ fn report_request(
                 exact.insert(date.clone());
             }
         }
-        let dates = exact
-            .range(from..=to)
-            .map(|date| {
-                params.push(json!(date));
-                format!("${}", params.len())
-            })
-            .collect::<Vec<_>>()
-            .join(", ");
-        sql = sql.replace("/* exact pricing dates */", &dates).replace(
-            "/* daily usage */",
-            &format!(
+        let exact: Vec<_> = exact.range(from..=to).collect();
+        params.push(json!(json!(exact).to_string()));
+        sql = sql
+            .replace(
+                "/* exact pricing dates */",
+                "json_extract_string(CAST($9 AS VARCHAR), '$[*]')",
+            )
+            .replace(
+                "/* daily usage */",
                 "UNION ALL SELECT dt, CAST(dt AS TIMESTAMP), is_turn, NULL, NULL, exact_usd,
                 coalesce(exact_usd, proxy_usd, turn_usd), tokens, row_count, NULL
              FROM v_usage_daily_cost
-             WHERE dt BETWEEN CAST($3 AS VARCHAR) AND CAST($4 AS VARCHAR) AND dt NOT IN ({dates})"
-            ),
-        );
+             WHERE dt BETWEEN CAST($3 AS VARCHAR) AND CAST($4 AS VARCHAR)
+               AND dt NOT IN (SELECT unnest(json_extract_string(CAST($9 AS VARCHAR), '$[*]')))",
+            );
     }
     if current && !spend {
+        sql = sql.replace("/* pricing upper bound */", "$1");
         sql = sql.replace(
             "/* exact pricing dates */",
-            "CAST($3 AS VARCHAR), CAST($4 AS VARCHAR)",
+            "list_value(CAST($3 AS VARCHAR), CAST($4 AS VARCHAR))",
         );
     }
     Request {
@@ -780,6 +874,47 @@ fn quota_report(mut burn: Value, cached: Option<Value>) -> Option<Value> {
     Some(burn)
 }
 
+fn spend_watermark(result: &QueryResult) -> Option<i64> {
+    result.rows.iter().find_map(|row| match row.as_slice() {
+        [section, value] if section == "watermark" => value.as_str()?.parse().ok(),
+        _ => None,
+    })
+}
+
+fn refresh_spend_clock(result: &mut QueryResult, now: i64) -> Option<()> {
+    const DAY_MS: i64 = 86_400_000;
+    let generated = chrono::DateTime::from_timestamp_millis(now)?
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    for row in &mut result.rows {
+        let [section, payload] = row.as_mut_slice() else {
+            return None;
+        };
+        match section.as_str()? {
+            "freshness" => {
+                let mut freshness: Value = serde_json::from_str(payload.as_str()?).ok()?;
+                let elapsed = now.rem_euclid(DAY_MS);
+                freshness["generated_at_utc"] = json!(generated);
+                freshness["elapsed_day_fraction"] =
+                    json!((elapsed >= 600_000).then_some(elapsed as f64 / DAY_MS as f64));
+                *payload = json!(freshness.to_string());
+            }
+            "source_freshness" => {
+                let mut source: Value = serde_json::from_str(payload.as_str()?).ok()?;
+                if let Some(last_ingest) = source["last_ingest_utc"].as_str() {
+                    let last_ingest = chrono::DateTime::parse_from_rfc3339(last_ingest)
+                        .ok()?
+                        .timestamp_millis();
+                    let minutes = ((now - last_ingest) as f64 / 60_000.0).max(0.0);
+                    source["lag_minutes"] = json!((minutes * 100.0).round() / 100.0);
+                    *payload = json!(source.to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+    Some(())
+}
+
 fn render_report(result: QueryResult, spend: bool, cached: Option<Value>) -> Option<Value> {
     let mut hosts = Vec::new();
     let mut t3_sources = Vec::new();
@@ -793,6 +928,7 @@ fn render_report(result: QueryResult, spend: bool, cached: Option<Value>) -> Opt
         let [section, payload]: [Value; 2] = row.try_into().ok()?;
         let mut value: Value = serde_json::from_str(payload.as_str()?).ok()?;
         match section.as_str()? {
+            "watermark" => (),
             "freshness" => freshness = value,
             "quota" => quota = quota_report(value, cached.clone())?,
             "pricing_24h" => pricing_24h = Some(value),

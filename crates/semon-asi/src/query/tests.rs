@@ -1058,7 +1058,25 @@ fn curated_report_request(
             "/* lane key columns */",
             if projected { "lane_key" } else { "id, is_turn" },
         )
-        .replace("/* exact pricing dates */", "'1970-01-01', '1970-01-02'");
+        .replace("/* exact pricing dates */", "list_value('1970-01-01', '1970-01-02')")
+        .replace(
+            "/* report watermark */",
+            if spend && projected {
+                include_str!("../../../semon-cli/src/analytics_spend_watermark.sql")
+            } else {
+                ""
+            },
+        )
+        .replace(
+            "/* watermark result */",
+            if spend && projected {
+                "UNION ALL SELECT 'watermark', CAST(next_boundary_ms AS VARCHAR) FROM spend_watermark"
+            } else {
+                ""
+            },
+        )
+        .replace("/* pricing upper bound */", if spend { "epoch_ms(CAST(CAST($8 AS VARCHAR) AS TIMESTAMP)) + 86399999" } else { "$1" })
+        .replace("/* exact rows */", if spend { "WHERE ts <= epoch_ms(CAST($1 AS BIGINT))" } else { "" });
     let sql = if spend && projected {
         sql.replace(
             "/* pricing lane key */",
