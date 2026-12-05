@@ -1289,10 +1289,11 @@ fn v9_migration_preserves_curated_values_and_session_shape() {
     assert_eq!(claude.1["semon_steps_24h"], 1);
     assert_eq!(claude.1["semon_steps_7d"], 2);
 
+    let tasks_sql = crate::read_pricing::task_usage_query(include_str!(
+        "../../../semon-cli/src/analytics_tasks.sql"
+    ));
     let tasks = run(
-        &crate::read_pricing::task_usage_query(include_str!(
-            "../../../semon-cli/src/analytics_tasks.sql"
-        )),
+        &tasks_sql,
         vec![
             json!(
                 "[{\"task_index\":0,\"host\":\"m\",\"family\":\"task-thread\",\"opened\":0,\"ended\":86400001}]"

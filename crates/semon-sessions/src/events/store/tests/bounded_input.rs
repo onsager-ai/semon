@@ -227,7 +227,7 @@ fn live_rows(store: &Store<TestClock>) -> Rows {
                         let live_column = match table.partition {
                             PartitionKind::EventTime(_) => GEN_COLUMN,
                             PartitionKind::SessionGrain(_) => SESSION_GEN_COLUMN,
-                            PartitionKind::None => unreachable!(),
+                            PartitionKind::None | PartitionKind::DerivedDt => unreachable!(),
                         };
                         if live[dt.unwrap()][live_column].get(uid.value(index))
                             != Some(&generation.value(index))
