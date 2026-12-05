@@ -316,6 +316,7 @@ fn narrowed_evidence_preserves_family_runs_pilot_matches_and_waits() {
             }
             .unwrap();
         }
+        stmt.raw_execute().unwrap();
         let mut rows = stmt.raw_query();
         let mut output = BTreeSet::new();
         while let Some(r) = rows.next().unwrap() {
