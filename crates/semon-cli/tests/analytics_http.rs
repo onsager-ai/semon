@@ -631,16 +631,22 @@ impl Receiver {
         let headers = String::from_utf8(response[..separator].to_vec()).unwrap();
         let status = headers.split_whitespace().nth(1).unwrap().parse().unwrap();
         let body = &response[separator + 4..];
-        let body = if body.is_empty() {
-            Value::Null
+        let parsed = if body.is_empty() {
+            Ok(Value::Null)
         } else if headers
             .lines()
             .any(|line| line.eq_ignore_ascii_case("transfer-encoding: chunked"))
         {
-            serde_json::from_reader(chunked_transfer::Decoder::new(body)).unwrap()
+            serde_json::from_reader(chunked_transfer::Decoder::new(body))
         } else {
-            serde_json::from_slice(body).unwrap()
+            serde_json::from_slice(body)
         };
+        let body = parsed.unwrap_or_else(|error| {
+            panic!(
+                "status={status} non-JSON body={:?}: {error}",
+                String::from_utf8_lossy(body)
+            )
+        });
         HttpReply {
             status,
             headers,
@@ -1405,7 +1411,12 @@ fn price_publication_changes_live_spend_without_rewriting_facts() {
         publish::publish_managed_antigravity,
     };
     use semon_sessions::pricing::parity::{adapt, add_bundled_google_history, persist};
-    use std::{collections::BTreeMap, fs, path::PathBuf, time::Instant};
+    use std::{
+        collections::BTreeMap,
+        fs,
+        path::PathBuf,
+        time::{Instant, SystemTime, UNIX_EPOCH},
+    };
 
     let home = fixture::Fixture::new();
     fs::remove_dir_all(home.claude.join("projects")).unwrap();
@@ -1581,13 +1592,19 @@ fn price_publication_changes_live_spend_without_rewriting_facts() {
     };
     let facts_before = snapshot_files();
     assert!(!facts_before.is_empty());
-    let (viewer, cookie) = Receiver::start_local(&home, &cache);
+    let receiver_dir = home.root.join("receiver");
+    let receiver = Receiver::start(&home, &receiver_dir, &cache);
+    let token_time = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let (token, _) = semon_push::read_token::create(&receiver_dir, token_time).unwrap();
     let spend = || {
-        let response = viewer.request_with_headers(
+        let response = receiver.request(
             "GET",
             "/api/analytics/spend",
-            &viewer.address,
-            [cookie.as_str()],
+            &receiver.address,
+            Some(token.expose()),
         );
         assert_eq!(response.status, 200, "{}", response.body);
         response.body["totals"]["24h"].clone()

@@ -50,8 +50,9 @@ CREATE TABLE fact_turn (
     cached_input_tokens BIGINT, output_tokens BIGINT, cache_creation_tokens BIGINT, reasoning_tokens BIGINT,
     provider VARCHAR DEFAULT 'google', dt VARCHAR DEFAULT '2026-11-28',
     initiator VARCHAR, step_count BIGINT, provider_turn_id VARCHAR, thread_id VARCHAR,
-    provider_instance_id VARCHAR, duration_ms BIGINT, usage_scope VARCHAR, model_alias VARCHAR,
-    speed VARCHAR, service_tier VARCHAR DEFAULT 'standard', prompt_size_tokens BIGINT, _gen BIGINT
+    provider_instance_id VARCHAR, duration_ms BIGINT, usage_scope VARCHAR, has_subagents BOOLEAN,
+    model_alias VARCHAR, speed VARCHAR, service_tier VARCHAR DEFAULT 'standard',
+    prompt_size_tokens BIGINT, _gen BIGINT
 );
 CREATE TABLE fact_antigravity_transcript_step (
     session_uid VARCHAR, step_index BIGINT, observed_at TIMESTAMP, step_kind VARCHAR,
