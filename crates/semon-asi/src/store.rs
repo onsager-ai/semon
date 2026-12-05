@@ -17,6 +17,7 @@
 //! follows: the writer adopts it in memory before the directory fsync, so a failure
 //! there is reported but never lets the next publish reuse a visible generation.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{ErrorKind, Read, Write};
@@ -297,8 +298,8 @@ pub(crate) type LivePartition = BTreeMap<String, LiveEntry>;
 #[derive(Default)]
 pub(crate) struct LiveIndex {
     pub(crate) by_dt: BTreeMap<String, LivePartition>,
-    session_dt: HashMap<String, String>,
-    event_dts: HashMap<String, BTreeSet<String>>,
+    pub(crate) session_dt: HashMap<String, String>,
+    pub(crate) event_dts: HashMap<String, BTreeSet<String>>,
     pub(crate) session_live: HashMap<String, i64>,
 }
 
@@ -309,6 +310,13 @@ pub struct Manifest {
     pub versions: Versions,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_price_version: Option<String>,
+    #[serde(default)]
+    pub midday_price_dts: Vec<String>,
+    /// Absent only before the first refresh of a v10 snapshot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub price_prompt_thresholds: Option<Vec<i64>>,
+    #[serde(default)]
+    pub rollup_days: BTreeMap<String, crate::RollupDay>,
     pub global_files: Vec<FileEntry>,
     pub partitions: BTreeMap<String, PartitionRef>,
     /// Opaque per-namespace input checkpoint (incarnation, snapshot and cursor).
@@ -340,6 +348,9 @@ impl Manifest {
             schema_version: ASI_SCHEMA_VERSION,
             versions: Versions::default(),
             active_price_version: None,
+            midday_price_dts: Vec::new(),
+            price_prompt_thresholds: None,
+            rollup_days: BTreeMap::new(),
             global_files: Vec::new(),
             partitions: BTreeMap::new(),
             checkpoints: BTreeMap::new(),
@@ -357,6 +368,22 @@ impl Manifest {
         self.global_files
             .iter()
             .filter(move |file| file.table == table)
+    }
+
+    /// Whether reports can use the rollups for every published fact date.
+    pub fn rollups_current(&self) -> bool {
+        crate::rollups::stale_days(self).is_empty()
+    }
+
+    /// Whether each bucket on this date still has a uniform catalog selector.
+    pub fn rollup_pricing_safe(&self, dt: &str, day: &crate::RollupDay) -> bool {
+        self.midday_price_dts
+            .binary_search_by(|date| date.as_str().cmp(dt))
+            .is_err()
+            && self
+                .price_prompt_thresholds
+                .as_deref()
+                .is_some_and(|current| day.covers_prompt_thresholds(current))
     }
 
     pub(crate) fn stamp_unpublished_at(&mut self, now: i64) {
@@ -730,11 +757,14 @@ impl Store<SystemClock> {
             fault: None,
             lock,
         };
-        store.publish_prices(version, rates)?;
         if let Some(custody) = custody {
-            store.publish_price_overrides(custody.override_rows())?;
+            store.publish_price_replacement(
+                Some((version, rates)),
+                Some(&crate::publish::override_batch(custody.override_rows())?),
+            )
+        } else {
+            store.publish_prices(version, rates)
         }
-        Ok(store.manifest.generation)
     }
 }
 
@@ -910,14 +940,7 @@ impl<C: Clock> Store<C> {
         price_version: &str,
         rates: &[crate::input::Price],
     ) -> Result<u64> {
-        use crate::schema::DIM_PRICE;
-        if self.manifest.active_price_version.as_deref() == Some(price_version)
-            && self.manifest.files_of(DIM_PRICE.name).next().is_some()
-        {
-            return Ok(self.manifest.generation);
-        }
-        let batch = crate::publish::price_batch(price_version, rates)?;
-        self.publish_price_dimension(&DIM_PRICE, &batch, Some(price_version))
+        self.publish_price_replacement(Some((price_version, rates)), None)
     }
 
     /// Replace the catalog of verified step overrides.
@@ -925,20 +948,68 @@ impl<C: Clock> Store<C> {
         &mut self,
         overrides: &[crate::historical_prices::PriceOverrideRow],
     ) -> Result<u64> {
-        let batch = crate::publish::override_batch(overrides)?;
-        self.publish_price_dimension(&crate::schema::DIM_PRICE_OVERRIDE, &batch, None)
+        self.publish_price_replacement(None, Some(&crate::publish::override_batch(overrides)?))
     }
 
-    fn publish_price_dimension(
+    fn publish_price_replacement(
         &mut self,
-        table: &'static Table,
-        batch: &RecordBatch,
-        price_version: Option<&str>,
+        catalog: Option<(&str, &[crate::input::Price])>,
+        overrides: Option<&RecordBatch>,
     ) -> Result<u64> {
+        use crate::schema::{DIM_PRICE, DIM_PRICE_OVERRIDE};
+        let hydrate_metadata = catalog.is_some() && self.manifest.price_prompt_thresholds.is_none();
+        let catalog = catalog.filter(|(version, _)| {
+            self.manifest.active_price_version.as_deref() != Some(*version)
+                || self.manifest.files_of(DIM_PRICE.name).next().is_none()
+        });
+        if catalog.is_none() && overrides.is_none() && !hydrate_metadata {
+            return Ok(self.manifest.generation);
+        }
         self.prepare_files()?;
         let mut manifest = self.manifest.clone();
         manifest.generation += 1;
         let generation = manifest.generation;
+        if let Some((version, rates)) = catalog {
+            let batch = crate::publish::price_batch(version, rates)?;
+            crate::rollups::price_metadata(&mut manifest, std::slice::from_ref(&batch))?;
+            manifest.active_price_version = Some(version.to_owned());
+            self.replace_price_file(&mut manifest, &DIM_PRICE, &batch)?;
+        } else if hydrate_metadata {
+            crate::rollups::ensure_price_metadata(&self.analytics, &mut manifest)?;
+        }
+        if let Some(batch) = overrides {
+            self.replace_price_file(&mut manifest, &DIM_PRICE_OVERRIDE, batch)?;
+            // The catalog-only entry point deliberately opens no live maps.
+            let loaded;
+            let index = if self.partitions.len() == manifest.partitions.len() {
+                &self.index
+            } else {
+                loaded = LiveIndex::read(&self.analytics, &manifest)?;
+                &loaded
+            };
+            let dirty =
+                crate::rollups::override_days(&self.analytics, &self.manifest, &manifest, index)?;
+            crate::rollups::refresh(
+                &self.analytics,
+                &mut manifest,
+                index,
+                &[],
+                BTreeSet::new(),
+                dirty,
+            )?;
+        }
+        self.publish_manifest(manifest, None)?;
+        self.recovery_needed.set(false);
+        self.stamp_unpublication()?;
+        Ok(generation)
+    }
+
+    fn replace_price_file(
+        &self,
+        manifest: &mut Manifest,
+        table: &'static Table,
+        batch: &RecordBatch,
+    ) -> Result<()> {
         manifest.global_files.retain(|file| {
             if file.table == table.name {
                 manifest.unpublished.entry(file.path.clone()).or_default();
@@ -947,21 +1018,57 @@ impl<C: Clock> Store<C> {
                 true
             }
         });
-        let path = format!("{}/g{generation}.parquet", table.name);
+        let generation = manifest.generation;
         manifest.global_files.push(write_level0(
             &self.analytics,
             table,
             batch,
-            path,
+            format!("{}/g{generation}.parquet", table.name),
             generation,
         )?);
-        if let Some(version) = price_version {
-            manifest.active_price_version = Some(version.to_owned());
+        Ok(())
+    }
+
+    /// Rebuild missing or stale rollups, including usage buckets missing active price thresholds.
+    pub fn sync_rollups(&mut self) -> Result<u64> {
+        let hydrate_metadata = self.manifest.price_prompt_thresholds.is_none()
+            && self
+                .manifest
+                .files_of(crate::schema::DIM_PRICE.name)
+                .next()
+                .is_some();
+        let mut manifest = Cow::Borrowed(&self.manifest);
+        if hydrate_metadata {
+            crate::rollups::ensure_price_metadata(&self.analytics, manifest.to_mut())?;
         }
+        let thresholds = manifest
+            .price_prompt_thresholds
+            .as_deref()
+            .unwrap_or_default();
+        let usage_days: BTreeSet<_> = manifest
+            .rollup_days
+            .iter()
+            .filter(|(_, day)| !day.covers_prompt_thresholds(thresholds))
+            .map(|(dt, _)| dt.clone())
+            .collect();
+        if !hydrate_metadata && usage_days.is_empty() && manifest.rollups_current() {
+            return Ok(self.manifest.generation);
+        }
+        self.prepare_files()?;
+        let mut manifest = manifest.into_owned();
+        manifest.generation += 1;
+        crate::rollups::refresh(
+            &self.analytics,
+            &mut manifest,
+            &self.index,
+            &[],
+            BTreeSet::new(),
+            usage_days,
+        )?;
         self.publish_manifest(manifest, None)?;
         self.recovery_needed.set(false);
         self.stamp_unpublication()?;
-        Ok(generation)
+        Ok(self.manifest.generation)
     }
 
     /// Writes the files of the next generation and fsyncs them; the manifest still
@@ -1028,6 +1135,14 @@ impl<C: Clock> Store<C> {
         let mut dropped = Vec::new();
         let mut incoming = Incoming::default();
         for (index, item) in tables.iter().enumerate() {
+            if matches!(
+                item.table.name,
+                "agg_usage_daily" | "agg_activity_daily" | "dim_price_override"
+            ) {
+                return Err(Error::invalid(
+                    "use the dedicated publisher for derived tables or price overrides",
+                ));
+            }
             with_generation(item.table, &item.batch, 0)?;
             if item.table.is_partitioned() {
                 incoming.add(index, item, &touched)?;
@@ -1190,6 +1305,29 @@ impl<C: Clock> Store<C> {
         manifest.source_checkpoints = source_checkpoints;
         manifest.durable_revision = update.durable_revision;
         manifest.source_missing = source_missing;
+        if tables
+            .iter()
+            .any(|item| item.table.name == crate::schema::DIM_PRICE.name)
+        {
+            manifest.price_prompt_thresholds = None;
+            crate::rollups::ensure_price_metadata(&self.analytics, &mut manifest)?;
+        }
+        let session_days = crate::rollups::changed_session_days(
+            &self.analytics,
+            &self.manifest,
+            &self.index,
+            &sessions,
+            &tables,
+            |dt| dirty.contains_key(dt),
+        )?;
+        crate::rollups::refresh(
+            &self.analytics,
+            &mut manifest,
+            &self.index,
+            &sessions,
+            session_days,
+            BTreeSet::new(),
+        )?;
         Ok(Staged {
             manifest,
             dirty,
@@ -1911,7 +2049,33 @@ fn decode_manifest(bytes: &[u8]) -> Result<Manifest> {
     for (dt, reference) in &manifest.partitions {
         validate_partition_ref(manifest.generation, dt, reference)?;
     }
+    if manifest
+        .midday_price_dts
+        .iter()
+        .any(|dt| dt == UNKNOWN_DT || !is_valid_dt(dt))
+        || !strictly_sorted(&manifest.midday_price_dts)
+        || manifest
+            .price_prompt_thresholds
+            .as_ref()
+            .is_some_and(|thresholds| !strictly_sorted(thresholds))
+        || manifest.rollup_days.iter().any(|(dt, day)| {
+            dt == UNKNOWN_DT
+                || !manifest.partitions.contains_key(dt)
+                || day.source_generation == 0
+                || day.source_generation > manifest.generation
+                || !strictly_sorted(&day.rollup_prompt_thresholds)
+                || day
+                    .latest_turn_ms
+                    .is_some_and(|ts| dt_from_ms(Some(ts)) != *dt)
+        })
+    {
+        return Err(Error::invalid("invalid analytics rollup metadata"));
+    }
     Ok(manifest)
+}
+
+fn strictly_sorted<T: Ord>(values: &[T]) -> bool {
+    values.windows(2).all(|pair| pair[0] < pair[1])
 }
 
 pub(crate) fn write_level0(
@@ -2140,6 +2304,141 @@ mod tests {
     const S2: &str = "m1/claude/s2";
 
     #[test]
+    fn rollups_follow_dirty_fact_days_and_backfill_without_rewriting_facts() {
+        use crate::schema::{AGG_ACTIVITY_DAILY, AGG_USAGE_DAILY};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open_with_clock(dir.path(), TestClock::new(0)).unwrap();
+        let dec4 = chrono::NaiveDate::from_ymd_opt(2026, 12, 4)
+            .unwrap()
+            .and_hms_opt(0, 0, 0)
+            .unwrap()
+            .and_utc()
+            .timestamp_millis();
+        let dec5 = dec4 + 86_400_000;
+        store.publish(&update(&[(S1, 3)], "dec4", dec4)).unwrap();
+        let dec4_state = store.manifest.rollup_days["2026-12-04"].clone();
+        store.publish(&update(&[(S2, 4)], "dec5", dec5)).unwrap();
+        assert_eq!(store.manifest.rollup_days["2026-12-04"], dec4_state);
+        let dec5_state = &store.manifest.rollup_days["2026-12-05"];
+        assert_eq!(dec5_state.source_generation, 2);
+        let original = store.manifest.clone();
+        let usage = original.files_of(AGG_USAGE_DAILY.name).next().unwrap();
+        let rows = read_batches(&store.analytics.join(&usage.path), None).unwrap();
+        assert_eq!(rows.iter().map(RecordBatch::num_rows).sum::<usize>(), 7);
+
+        store.publish_prices("new-catalog", &[]).unwrap();
+        for table in [&AGG_USAGE_DAILY, &AGG_ACTIVITY_DAILY] {
+            assert_eq!(
+                store.manifest.files_of(table.name).next().unwrap(),
+                original.files_of(table.name).next().unwrap(),
+            );
+        }
+        let mut before = store.manifest.clone();
+        before.rollup_days.clear();
+        before.midday_price_dts.clear();
+        before.price_prompt_thresholds = None;
+        before.global_files.retain(|file| {
+            file.table != AGG_USAGE_DAILY.name && file.table != AGG_ACTIVITY_DAILY.name
+        });
+        commit_manifest(&store.analytics, &before).unwrap();
+        drop(store);
+
+        let mut reopened = Store::open_with_clock(dir.path(), TestClock::new(0)).unwrap();
+        assert!(!reopened.manifest.rollups_current());
+        let generation = reopened.sync_rollups().unwrap();
+        assert_eq!(generation, before.generation + 1);
+        assert_eq!(reopened.manifest.partitions, before.partitions);
+        assert_eq!(reopened.manifest.rollup_days, original.rollup_days);
+        assert_eq!(
+            reopened.manifest.price_prompt_thresholds.as_deref(),
+            Some(&[][..])
+        );
+        assert!(reopened.manifest.rollups_current());
+        assert_eq!(reopened.sync_rollups().unwrap(), generation);
+    }
+
+    #[test]
+    fn custody_replacement_refreshes_only_usage_and_respects_evidence() {
+        use crate::historical_prices::PriceOverrideRow;
+        use crate::schema::{AGG_ACTIVITY_DAILY, AGG_USAGE_DAILY};
+        use arrow::array::{BooleanArray, Float64Array};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open_with_clock(dir.path(), TestClock::new(0)).unwrap();
+        let mut first = update(&[(S1, 1)], "first", 1);
+        first.tables[0].batch = replace_column(
+            &first.tables[0].batch,
+            "cache_unknown",
+            Arc::new(BooleanArray::from(vec![false])),
+        );
+        let mut second = update(&[(S2, 1)], "second", 86_400_001);
+        second.tables[0].batch = replace_column(
+            &second.tables[0].batch,
+            "cache_unknown",
+            Arc::new(BooleanArray::from(vec![false])),
+        );
+        let price = |update: &Update, usd| {
+            let batch = &update.tables[0].batch;
+            PriceOverrideRow {
+                step_uid: string_column(batch, "step_uid").unwrap().value(0).into(),
+                evidence_sha256: string_column(batch, "evidence_sha256")
+                    .unwrap()
+                    .value(0)
+                    .into(),
+                usd_est: usd,
+                input_usd: None,
+                cache_read_usd: None,
+                cache_write_usd: None,
+                output_usd: None,
+                override_version: "custody".into(),
+                override_source: "custody_v5".into(),
+            }
+        };
+        store.publish(&first).unwrap();
+        store.publish(&second).unwrap();
+        let original = store.manifest.clone();
+        store
+            .publish_price_overrides(&[price(&first, 1.0)])
+            .unwrap();
+        store
+            .publish_price_overrides(&[price(&second, 2.0)])
+            .unwrap();
+        assert_eq!(store.manifest.partitions, original.partitions);
+        assert_eq!(
+            store
+                .manifest
+                .files_of(AGG_ACTIVITY_DAILY.name)
+                .next()
+                .unwrap(),
+            original.files_of(AGG_ACTIVITY_DAILY.name).next().unwrap(),
+        );
+        let file = store
+            .manifest
+            .files_of(AGG_USAGE_DAILY.name)
+            .next()
+            .unwrap();
+        let batches = read_batches(&store.analytics.join(&file.path), None).unwrap();
+        let costs: BTreeMap<_, _> = batches
+            .iter()
+            .flat_map(|batch| {
+                let days = string_column(batch, "dt").unwrap();
+                let usd = batch
+                    .column_by_name("override_usd")
+                    .unwrap()
+                    .as_any()
+                    .downcast_ref::<Float64Array>()
+                    .unwrap();
+                days.iter().flatten().zip(usd.iter())
+            })
+            .collect();
+        assert_eq!(
+            costs,
+            BTreeMap::from([("1970-01-01", None), ("1970-01-02", Some(2.0))])
+        );
+    }
+
+    #[test]
     fn manifest_without_source_checkpoints_loads() {
         let dir = tempfile::tempdir().unwrap();
         let analytics = dir.path().join(ANALYTICS_DIR);
@@ -2195,6 +2494,10 @@ mod tests {
         let mut files = Vec::new();
         for table in ["fact_step", "dim_session", "live"] {
             let path = dir.join(format!("analytics/{table}/dt=1970-01-01/g2.parquet"));
+            files.push((table.to_owned(), fs::read(path).unwrap()));
+        }
+        for table in ["agg_usage_daily", "agg_activity_daily"] {
+            let path = dir.join(format!("analytics/{table}/g2.parquet"));
             files.push((table.to_owned(), fs::read(path).unwrap()));
         }
         files
@@ -2518,6 +2821,8 @@ mod tests {
         assert_eq!(
             store.manifest().unpublished,
             BTreeMap::from([
+                ("agg_activity_daily/g1.parquet".to_owned(), Some(1_005)),
+                ("agg_usage_daily/g1.parquet".to_owned(), Some(1_005)),
                 ("live/dt=1970-01-01/g1.parquet".to_owned(), Some(1_005)),
                 ("manifests/dt=1970-01-01/v1.json".to_owned(), Some(1_005)),
             ])
@@ -2537,6 +2842,8 @@ mod tests {
         assert_eq!(
             store.manifest().unpublished,
             BTreeMap::from([
+                ("agg_activity_daily/g1.parquet".to_owned(), Some(8_000)),
+                ("agg_usage_daily/g1.parquet".to_owned(), Some(8_000)),
                 ("live/dt=1970-01-01/g1.parquet".to_owned(), Some(8_000)),
                 ("manifests/dt=1970-01-01/v1.json".to_owned(), Some(8_000)),
             ])
@@ -2718,6 +3025,8 @@ mod tests {
         assert_eq!(
             store.retire().unwrap(),
             vec![
+                "agg_activity_daily/g1.parquet",
+                "agg_usage_daily/g1.parquet",
                 "live/dt=1970-01-01/g1.parquet",
                 "manifests/dt=1970-01-01/v1.json"
             ]
@@ -2770,7 +3079,12 @@ mod tests {
         clock.advance(1);
         assert_eq!(
             store.retire().unwrap(),
-            vec![retired, "manifests/dt=1970-01-01/v1.json"]
+            vec![
+                "agg_activity_daily/g1.parquet",
+                "agg_usage_daily/g1.parquet",
+                retired,
+                "manifests/dt=1970-01-01/v1.json"
+            ]
         );
     }
 
@@ -2795,7 +3109,12 @@ mod tests {
         clock.advance(RETIREMENT_DELAY_MS);
         assert_eq!(
             store.retire().unwrap(),
-            vec![retired, "manifests/dt=1970-01-01/v1.json"]
+            vec![
+                "agg_activity_daily/g1.parquet",
+                "agg_usage_daily/g1.parquet",
+                retired,
+                "manifests/dt=1970-01-01/v1.json"
+            ]
         );
     }
 
@@ -2814,7 +3133,12 @@ mod tests {
                 .unwrap();
         assert_eq!(
             json["unpublished"],
-            serde_json::json!({"live/dt=1970-01-01/g1.parquet": 0, "live/dt=1970-01-01/g2.parquet": null, "manifests/dt=1970-01-01/v1.json": 0, "manifests/dt=1970-01-01/v2.json": null})
+            serde_json::json!({
+                "agg_activity_daily/g1.parquet": 0, "agg_activity_daily/g2.parquet": null,
+                "agg_usage_daily/g1.parquet": 0, "agg_usage_daily/g2.parquet": null,
+                "live/dt=1970-01-01/g1.parquet": 0, "live/dt=1970-01-01/g2.parquet": null,
+                "manifests/dt=1970-01-01/v1.json": 0, "manifests/dt=1970-01-01/v2.json": null
+            })
         );
         drop(store);
 
@@ -2834,12 +3158,25 @@ mod tests {
 
         assert_eq!(
             store.retire().unwrap(),
-            vec![due, "manifests/dt=1970-01-01/v1.json"]
+            vec![
+                "agg_activity_daily/g1.parquet",
+                "agg_usage_daily/g1.parquet",
+                due,
+                "manifests/dt=1970-01-01/v1.json"
+            ]
         );
         let manifest = read_manifest(dir.path()).unwrap().unwrap();
         assert_eq!(
             manifest.unpublished,
             BTreeMap::from([
+                (
+                    "agg_activity_daily/g2.parquet".to_owned(),
+                    Some(RETIREMENT_DELAY_MS)
+                ),
+                (
+                    "agg_usage_daily/g2.parquet".to_owned(),
+                    Some(RETIREMENT_DELAY_MS)
+                ),
                 (pending.to_owned(), Some(RETIREMENT_DELAY_MS)),
                 (
                     "manifests/dt=1970-01-01/v2.json".to_owned(),

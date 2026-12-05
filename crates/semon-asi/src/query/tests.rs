@@ -18,6 +18,7 @@ fn read_time_pricing_view_bodies_pass_the_ast_allowlist() {
         ("v_price_wide", V_PRICE_WIDE_SQL),
         ("v_step_cost", V_STEP_COST_SQL),
         ("v_turn_cost", V_TURN_COST_SQL),
+        ("v_usage_daily_cost", V_USAGE_DAILY_COST_SQL),
         ("v_transcript_step_cost", V_TRANSCRIPT_STEP_COST_SQL),
         ("v_session_cost", V_SESSION_COST_SQL),
     ] {
@@ -47,7 +48,7 @@ fn fixture() -> (
     (dir, store, scratch, db, manifest)
 }
 
-fn dated_step_update() -> crate::store::Update {
+fn dated_step_update(timestamps: Vec<Option<i64>>) -> crate::store::Update {
     use arrow::array::TimestampMillisecondArray;
     use std::sync::Arc;
 
@@ -55,10 +56,7 @@ fn dated_step_update() -> crate::store::Update {
     data.tables[0].batch = crate::testutil::replace_column(
         &data.tables[0].batch,
         "ts",
-        Arc::new(
-            TimestampMillisecondArray::from(vec![Some(0), Some(86_400_000), None])
-                .with_timezone("UTC"),
-        ),
+        Arc::new(TimestampMillisecondArray::from(timestamps).with_timezone("UTC")),
     );
     data
 }
@@ -67,7 +65,7 @@ fn dated_step_update() -> crate::store::Update {
 fn hive_dates_remain_text_and_prune_both_file_scans() {
     let dir = tempfile::tempdir().unwrap();
     let mut store = Store::open_with_clock(dir.path(), TestClock::new(0)).unwrap();
-    let mut data = dated_step_update();
+    let mut data = dated_step_update(vec![Some(0), Some(86_400_000), None]);
     store.publish(&data).unwrap();
     let scratch = tempfile::tempdir().unwrap();
     let db = engine::setup(dir.path(), store.manifest(), scratch.path(), "1GiB").unwrap();
@@ -116,7 +114,13 @@ fn step_pricing_hash_joins_resolved_rates_and_prunes_hive_scans() {
 
     let dir = tempfile::tempdir().unwrap();
     let mut store = Store::open_with_clock(dir.path(), TestClock::new(0)).unwrap();
-    store.publish(&dated_step_update()).unwrap();
+    store
+        .publish(&dated_step_update(vec![
+            Some(0),
+            Some(86_400_000),
+            Some(172_800_000),
+        ]))
+        .unwrap();
     store
         .publish_prices(
             "fixture",
@@ -145,43 +149,152 @@ fn step_pricing_hash_joins_resolved_rates_and_prunes_hive_scans() {
         .unwrap();
     let scratch = tempfile::tempdir().unwrap();
     let db = engine::setup(dir.path(), store.manifest(), scratch.path(), "1GiB").unwrap();
-    let plan: String = db
+    let cases: [(&str, &[&str], &str, usize); 3] = [
+        (
+            "SELECT * FROM v_step_cost WHERE dt BETWEEN $1 AND $2",
+            &["1969-12-31", "1970-01-01"],
+            "1/3",
+            1,
+        ),
+        (
+            "SELECT * FROM v_step_cost WHERE dt BETWEEN $1 AND $2 AND dt <> $3",
+            &["1970-01-01", "1970-01-03", "1970-01-02"],
+            "2/3",
+            1,
+        ),
+        (
+            "SELECT * FROM v_step_cost WHERE dt BETWEEN $1 AND $2
+             UNION ALL SELECT * FROM v_step_cost WHERE dt BETWEEN $3 AND $4",
+            &["1969-12-31", "1970-01-01", "1970-01-03", "1970-01-04"],
+            "1/3",
+            2,
+        ),
+    ];
+    for (select, params, expected_files, expected_joins) in cases {
+        let plan: String = db
+            .query_row(
+                &format!("EXPLAIN (FORMAT JSON) SELECT sum(exact_usd) FROM ({select})"),
+                duckdb::params_from_iter(params.iter().copied()),
+                |row| row.get(1),
+            )
+            .unwrap();
+        let tree: Value = serde_json::from_str(&plan).unwrap();
+        let mut nodes: Vec<_> = tree.as_array().unwrap().iter().collect();
+        let mut pricing_joins = 0;
+        let mut partitioned_scans = 0;
+        while let Some(node) = nodes.pop() {
+            let info = &node["extra_info"];
+            let projections = info["Projections"].to_string();
+            if matches!(info["Join Type"].as_str(), Some("LEFT" | "RIGHT"))
+                && (info["Conditions"].to_string().contains("f_model_key")
+                    || info["Condition"].to_string().contains("f_model_key"))
+            {
+                assert_eq!(node["name"], "HASH_JOIN", "{plan}");
+                pricing_joins += 1;
+            }
+            if node["name"] == "WINDOW" {
+                assert!(
+                    !projections.contains("session_uid")
+                        && !projections.contains("fact_id")
+                        && !projections.contains("step_uid"),
+                    "{plan}"
+                );
+            }
+            if info["Function"] == "READ_PARQUET" && !projections.contains("valid_from") {
+                assert_eq!(info["Scanning Files"], expected_files, "{plan}");
+                partitioned_scans += 1;
+            }
+            nodes.extend(node["children"].as_array().unwrap());
+        }
+        assert_eq!(pricing_joins, expected_joins, "{plan}");
+        assert!(partitioned_scans >= 2 * expected_joins, "{plan}");
+    }
+}
+
+#[test]
+fn managed_daily_usage_prices_cross_midnight_turns_at_their_end_time() {
+    use std::sync::Arc;
+
+    use arrow::array::{Int64Array, StringArray, TimestampMillisecondArray};
+
+    use crate::input::{Price, PriceUnit, RateKind};
+    use crate::schema::FACT_TURN;
+    use crate::testutil::{replace_column, update_all};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open_with_clock(dir.path(), TestClock::new(0)).unwrap();
+    let mut update = update_all(&[("m1/antigravity/a", 1)], "managed", 0);
+    let turn = update
+        .tables
+        .iter_mut()
+        .find(|item| item.table.name == FACT_TURN.name)
+        .unwrap();
+    let cutover = 86_400_000 + 43_200_000;
+    turn.batch = replace_column(
+        &turn.batch,
+        "ended_at",
+        Arc::new(TimestampMillisecondArray::from(vec![cutover]).with_timezone("UTC")),
+    );
+    for (name, value) in [
+        ("provider", Some("google")),
+        ("executed_model", Some("gemini-4-neon")),
+        ("usage_status", Some("complete")),
+        ("service_tier", Some("standard")),
+        ("speed", None),
+    ] {
+        turn.batch = replace_column(&turn.batch, name, Arc::new(StringArray::from(vec![value])));
+    }
+    for (name, value) in [
+        ("input_tokens", 7),
+        ("cached_input_tokens", 2),
+        ("output_tokens", 3),
+    ] {
+        turn.batch = replace_column(&turn.batch, name, Arc::new(Int64Array::from(vec![value])));
+    }
+    store.publish(&update).unwrap();
+    let rates = [RateKind::Input, RateKind::Output, RateKind::CacheRead]
+        .into_iter()
+        .flat_map(|rate_kind| {
+            [(0, Some(cutover), 1.0), (cutover, None, 2.0)].map(
+                move |(valid_from, valid_to, usd_per_unit)| Price {
+                    price_version: "fixture".into(),
+                    provider: "google".into(),
+                    model: "gemini-4-neon".into(),
+                    model_alias: "gemini-4-neon".into(),
+                    is_proxy: false,
+                    rate_status: "available",
+                    fast_mode: "standard",
+                    fast_multiplier: None,
+                    source: "bundled_google".into(),
+                    rate_kind,
+                    tier: None,
+                    speed: None,
+                    service_tier: Some("standard".into()),
+                    threshold_tokens: None,
+                    unit: PriceUnit::Mtok,
+                    usd_per_unit,
+                    valid_from,
+                    valid_to,
+                    learned_at: 0,
+                },
+            )
+        })
+        .collect::<Vec<_>>();
+    store.publish_prices("fixture", &rates).unwrap();
+    assert_eq!(store.manifest().midday_price_dts, ["1970-01-02"]);
+    let scratch = tempfile::tempdir().unwrap();
+    let db = engine::setup(dir.path(), store.manifest(), scratch.path(), "1GiB").unwrap();
+    let (raw, daily, tokens): (f64, f64, i64) = db
         .query_row(
-            "EXPLAIN (FORMAT JSON) SELECT sum(exact_usd) FROM v_step_cost WHERE dt BETWEEN $1 AND $2",
-            ["1969-12-31", "1970-01-01"],
-            |row| row.get(1),
+            "SELECT t.usd_est, d.turn_usd, d.tokens
+         FROM v_turn_cost t JOIN v_usage_daily_cost d USING (dt) WHERE d.is_turn",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .unwrap();
-    let tree: Value = serde_json::from_str(&plan).unwrap();
-    let mut nodes: Vec<_> = tree.as_array().unwrap().iter().collect();
-    let mut pricing_joins = 0;
-    let mut partitioned_scans = 0;
-    while let Some(node) = nodes.pop() {
-        let info = &node["extra_info"];
-        let projections = info["Projections"].to_string();
-        if matches!(info["Join Type"].as_str(), Some("LEFT" | "RIGHT"))
-            && (info["Conditions"].to_string().contains("f_model_key")
-                || info["Condition"].to_string().contains("f_model_key"))
-        {
-            assert_eq!(node["name"], "HASH_JOIN", "{plan}");
-            pricing_joins += 1;
-        }
-        if node["name"] == "WINDOW" {
-            assert!(
-                !projections.contains("session_uid")
-                    && !projections.contains("fact_id")
-                    && !projections.contains("step_uid"),
-                "{plan}"
-            );
-        }
-        if info["Function"] == "READ_PARQUET" && !projections.contains("valid_from") {
-            assert_eq!(info["Scanning Files"], "1/3", "{plan}");
-            partitioned_scans += 1;
-        }
-        nodes.extend(node["children"].as_array().unwrap());
-    }
-    assert_eq!(pricing_joins, 1, "{plan}");
-    assert!(partitioned_scans >= 2, "{plan}");
+    assert!((raw - 0.00002).abs() < 1e-9);
+    assert!((raw - daily).abs() < 1e-9);
+    assert_eq!(tokens, 10);
 }
 
 #[test]

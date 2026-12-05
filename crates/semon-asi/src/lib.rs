@@ -24,6 +24,8 @@ pub mod schema;
 pub mod store;
 
 mod parquet_io;
+mod rollups;
+pub use rollups::RollupDay;
 
 #[cfg(all(test, feature = "duckdb-tests"))]
 mod duckdb_smoke;

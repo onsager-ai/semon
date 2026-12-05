@@ -228,6 +228,16 @@ pub fn migrate_v9_to_v10(
         )?;
     }
 
+    crate::rollups::price_metadata(&mut manifest, std::slice::from_ref(&prices))?;
+    let rollup_index = crate::store::LiveIndex::read(&analytics, &manifest)?;
+    crate::rollups::refresh(
+        &analytics,
+        &mut manifest,
+        &rollup_index,
+        &[],
+        BTreeSet::new(),
+        BTreeSet::new(),
+    )?;
     copy_sidecars(&from, &to, &source, &analytics)?;
     commit_manifest(&analytics, &manifest)?;
     sync_dir(&to)?;
@@ -345,7 +355,7 @@ fn visit_live(
 fn v9_table(name: &str) -> Option<&'static Table> {
     match name {
         "fact_session" => Some(&V9_FACT_SESSION),
-        "dim_price_override" => None,
+        "dim_price_override" | "agg_usage_daily" | "agg_activity_daily" => None,
         _ => storage_table(name),
     }
 }

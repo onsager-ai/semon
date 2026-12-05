@@ -117,7 +117,7 @@ pub fn publish_cycle<C: Clock, I: AnalyticsInput>(
             store
                 .refresh_source_checkpoints(source_checkpoints)
                 .map_err(PublishError::Store)?;
-            store.manifest().generation
+            store.sync_rollups().map_err(PublishError::Store)?
         } else {
             store
                 .publish(&Update {
@@ -875,7 +875,10 @@ mod tests {
         Price, PriceUnit, RateKind, Reconciliation, RecordedVersions, Repo, Role, Session,
         SourceWitness, Status, Step, ToolCall, UNKNOWN_REPO_KEY, UsageOwner,
     };
-    use crate::schema::{DIM_PRICE, DIM_REPO, DIM_TOOL, FACT_STEP, FACT_TOOL_CALL, Kind};
+    use crate::schema::{
+        AGG_ACTIVITY_DAILY, AGG_USAGE_DAILY, DIM_PRICE, DIM_REPO, DIM_TOOL, FACT_STEP,
+        FACT_TOOL_CALL, Kind,
+    };
     use crate::store::{Fault, Store, read_live_map, read_manifest};
     use crate::testutil::{FACT_TABLES, TestClock, all_rows, live_steps, update};
 
@@ -2115,6 +2118,12 @@ mod tests {
 
     #[test]
     fn unchanged_complete_dimension_state_is_not_republished() {
+        let authored_dimension = |file: &&crate::store::FileEntry| {
+            file.table != AGG_USAGE_DAILY.name
+                && file.table != AGG_ACTIVITY_DAILY.name
+                && crate::schema::table(&file.table)
+                    .is_some_and(|table| table.kind == Kind::Dimension)
+        };
         let dir = tempfile::tempdir().unwrap();
         let mut store = open(dir.path());
         let admitted = session("one", Some("step"), "tool");
@@ -2135,9 +2144,7 @@ mod tests {
             .manifest()
             .global_files
             .iter()
-            .filter(|file| {
-                crate::schema::table(&file.table).is_some_and(|table| table.kind == Kind::Dimension)
-            })
+            .filter(authored_dimension)
             .cloned()
             .collect();
         assert!(!before.is_empty());
@@ -2146,13 +2153,63 @@ mod tests {
             .manifest()
             .global_files
             .iter()
-            .filter(|file| {
-                crate::schema::table(&file.table).is_some_and(|table| table.kind == Kind::Dimension)
-            })
+            .filter(authored_dimension)
             .cloned()
             .collect();
         assert_eq!(after, before);
         assert_eq!(store.manifest().checkpoints[NAMESPACE], "inc:2");
+    }
+
+    #[test]
+    fn sync_rollups_rebuilds_usage_for_a_new_catalog_threshold() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = open(dir.path());
+        let mut input = QueuedInput::new([batch(
+            "inc:1",
+            full_reconciliation(),
+            vec![SessionChange::Admitted(Box::new(session(
+                "one",
+                Some("step"),
+                "tool",
+            )))],
+        )]);
+        publish_cycle(&mut store, &mut input, NAMESPACE, versions()).unwrap();
+        let before = store.manifest().clone();
+        let dt = "2023-11-14";
+        let mut rate = price("tiered", RateKind::Input, 0);
+        rate.threshold_tokens = Some(100_000);
+        let published = store.publish_prices("tiered", &[rate]).unwrap();
+        let manifest = store.manifest();
+        assert_eq!(
+            manifest.price_prompt_thresholds.as_deref(),
+            Some(&[100_000][..])
+        );
+        assert_eq!(manifest.rollup_days[dt], before.rollup_days[dt]);
+        assert_eq!(
+            manifest.files_of(AGG_USAGE_DAILY.name).next(),
+            before.files_of(AGG_USAGE_DAILY.name).next(),
+        );
+        assert!(manifest.rollups_current());
+        assert!(!manifest.rollup_pricing_safe(dt, &manifest.rollup_days[dt]));
+
+        let generation = store.sync_rollups().unwrap();
+        assert_eq!(generation, published + 1);
+        let manifest = store.manifest();
+        assert_eq!(
+            manifest.rollup_days[dt].rollup_prompt_thresholds,
+            vec![100_000]
+        );
+        assert!(manifest.rollup_pricing_safe(dt, &manifest.rollup_days[dt]));
+        assert_ne!(
+            manifest.files_of(AGG_USAGE_DAILY.name).next(),
+            before.files_of(AGG_USAGE_DAILY.name).next(),
+        );
+        assert_eq!(
+            manifest.files_of(AGG_ACTIVITY_DAILY.name).next(),
+            before.files_of(AGG_ACTIVITY_DAILY.name).next(),
+        );
+        assert_eq!(manifest.partitions, before.partitions);
+        assert_eq!(store.sync_rollups().unwrap(), generation);
     }
 
     #[test]

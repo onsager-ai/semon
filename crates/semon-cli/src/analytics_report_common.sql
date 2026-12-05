@@ -16,14 +16,15 @@ WITH bounds AS (
            s.harness_key IN ('codex', 'kiro') OR (s.harness_key = 'claude' AND f.cache_unknown IS NOT NULL)
                AS counts_as_ingest
     FROM fact_step f JOIN sessions s ON s.session_uid = f.session_uid
-    WHERE f.dt <= CAST($4 AS VARCHAR)
+    WHERE f.dt <= CAST($4 AS VARCHAR) AND /* activity_floor */ true
     UNION ALL
     SELECT s.host, s.session_uid, 'antigravity', epoch_ms(epoch_ms(t.started_at)), true, true, true
     FROM fact_turn t JOIN sessions s ON s.session_uid = t.session_uid
-    WHERE s.harness_key = 'antigravity' AND t.run_id IS NOT NULL AND t.dt <= CAST($4 AS VARCHAR)
-), activity AS (
-    -- Ingest includes nonexclusive and future-dated observations within the scanned partitions.
-    -- Activity excludes them and counts distinct sessions across the entire window.
+    WHERE s.harness_key = 'antigravity' AND t.run_id IS NOT NULL
+      AND t.dt <= CAST($4 AS VARCHAR) AND /* activity_floor */ true
+), recent_activity AS (
+    -- Keep the distinct-session windows exact across daily partitions.
+    -- Ingest also includes nonexclusive and future-dated observations.
     SELECT host, provider,
            count(DISTINCT session_uid) FILTER (WHERE active_24h) AS sessions_24h,
            count(DISTINCT session_uid) FILTER (WHERE active_7d) AS sessions_7d,
@@ -40,6 +41,17 @@ WITH bounds AS (
                active AND ts >= now_utc - INTERVAL '7 days' AS active_7d
         FROM observations o CROSS JOIN bounds
     ) windows
+    GROUP BY host, provider
+), activity AS (
+    SELECT host, provider,
+           sum(sessions_24h) AS sessions_24h, sum(sessions_7d) AS sessions_7d,
+           sum(steps_24h) AS steps_24h, sum(steps_7d) AS steps_7d,
+           sum(turns_24h) AS turns_24h, sum(turns_7d) AS turns_7d,
+           max(last_step) AS last_step, max(last_turn) AS last_turn, max(last_ingest) AS last_ingest
+    FROM (
+        SELECT * FROM recent_activity
+        /* historical_activity */
+    ) combined
     GROUP BY host, provider
 ), source_times AS (
     SELECT s.source, max(a.last_ingest) AS last_ingest
@@ -86,12 +98,12 @@ WITH bounds AS (
            coalesce(t.runs_24h, 0) > 0 AND coalesce(s.steps_24h, 0) = 0
                AND coalesce(s.turns_24h, 0) = 0 AS silent_over_24h_with_t3_runs
     FROM t3_activity t FULL OUTER JOIN semon_activity s ON t.host = s.host AND t.provider = s.provider
-), priced AS (
+), priced_facts AS (
     SELECT f.step_uid AS id, f.session_uid, f.dt, f.repo_key, NULL AS thread_id,
            epoch_ms(epoch_ms(f.ts)) AS ts, false AS is_turn, s.harness_key, f.model_key,
            f.exact_usd AS exact, coalesce(f.exact_usd, f.proxy_usd) AS usd,
            f.input_tokens + f.output_tokens + f.cache_read_tokens + f.cache_write_5m_tokens
-               + f.cache_write_1h_tokens AS tokens
+               + f.cache_write_1h_tokens AS tokens, 1::BIGINT AS row_count
     FROM v_step_cost f JOIN sessions s ON s.session_uid = f.session_uid CROSS JOIN bounds
     WHERE f.usage_owner = 'exclusive' AND s.harness_key <> 'antigravity'
       AND f.dt BETWEEN CAST($3 AS VARCHAR) AND CAST($4 AS VARCHAR)
@@ -100,8 +112,14 @@ WITH bounds AS (
     SELECT t.turn_uid, t.session_uid, t.dt, NULL, t.thread_id, epoch_ms(epoch_ms(t.started_at)), true,
            'antigravity', coalesce(t.executed_model, t.selected_model, 'unknown'), NULL, t.usd_est,
            greatest(0, t.input_tokens - coalesce(t.cached_input_tokens, 0) - coalesce(t.cache_creation_tokens, 0))
-               + coalesce(t.output_tokens, 0) + coalesce(t.cached_input_tokens, 0) + coalesce(t.cache_creation_tokens, 0)
+               + coalesce(t.output_tokens, 0) + coalesce(t.cached_input_tokens, 0) + coalesce(t.cache_creation_tokens, 0),
+           1::BIGINT
     FROM v_turn_cost t CROSS JOIN bounds
     WHERE t.dt BETWEEN CAST($3 AS VARCHAR) AND CAST($4 AS VARCHAR)
       AND epoch_ms(epoch_ms(t.started_at)) BETWEEN window_start AND now_utc
+), priced_raw AS (
+    SELECT * FROM priced_facts WHERE /* raw_pricing_days */ true
+), priced AS (
+    SELECT * FROM priced_raw
+    /* daily_usage */
 )

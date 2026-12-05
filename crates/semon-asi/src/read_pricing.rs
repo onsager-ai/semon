@@ -92,7 +92,7 @@ macro_rules! token_cost {
 }
 
 macro_rules! step_cost_sql {
-    ($input:literal, $result:literal) => {
+    ($input:literal, $result:literal $(, $tail:expr)*) => {
         concat!(
             "WITH usage_facts AS NOT MATERIALIZED (", $input, r#"
 ), distinct_selectors AS (
@@ -241,7 +241,7 @@ macro_rules! step_cost_sql {
              ELSE 'missing_rate' END AS list_reason
     FROM components
 )
-"#, $result
+"#, $result $(, $tail)*
         )
     };
 }
@@ -291,8 +291,19 @@ LEFT JOIN dim_price_override o
 "#
 );
 
+// Both turn grains use the same catalog eligibility and interval join.
+macro_rules! turn_catalog_match {
+    () => {
+        r#"p.provider = 'google' AND p.model = t.eligible_google_id AND p.service_tier = t.service_tier
+        AND p.std_input IS NOT NULL AND p.std_cache_read IS NOT NULL AND p.std_output IS NOT NULL
+        AND epoch_ms(p.valid_from) <= epoch_ms(t.as_of)
+        AND epoch_ms(t.as_of) < coalesce(CAST(epoch_ms(p.valid_to) AS HUGEINT), 9223372036854775808)"#
+    };
+}
+
 /// Managed Antigravity turn pricing uses inclusive input/output counters.
-pub const V_TURN_COST_SQL: &str = r#"
+pub const V_TURN_COST_SQL: &str = concat!(
+    r#"
 WITH usage_facts AS (
     SELECT t.*, coalesce(t.executed_model, t.selected_model) AS raw_model,
         coalesce(t.ended_at, t.started_at) AS as_of
@@ -320,10 +331,9 @@ WITH usage_facts AS (
         t.output_tokens * p.std_output AS generated
     FROM eligible t
     LEFT JOIN v_price_wide p ON
-        p.provider = 'google' AND p.model = t.eligible_google_id AND p.service_tier = t.service_tier
-        AND p.std_input IS NOT NULL AND p.std_cache_read IS NOT NULL AND p.std_output IS NOT NULL
-        AND epoch_ms(p.valid_from) <= epoch_ms(t.as_of)
-        AND epoch_ms(t.as_of) < coalesce(CAST(epoch_ms(p.valid_to) AS HUGEINT), 9223372036854775808)
+        "#,
+    turn_catalog_match!(),
+    r#"
 )
 SELECT turn_uid, session_uid, initiator, started_at, ended_at, step_count, provider_turn_id, run_id,
     thread_id, provider_instance_id, duration_ms, selected_model, executed_model, usage_scope, usage_status,
@@ -334,7 +344,33 @@ SELECT turn_uid, session_uid, initiator, started_at, ended_at, step_count, provi
     CASE WHEN fresh IS NOT NULL THEN CAST(0 AS DOUBLE) END AS cache_write_usd,
     generated / 1000000.0 AS output_usd
 FROM charges
-"#;
+"#
+);
+
+/// Price daily buckets with the same selector, rates and custody precedence as
+/// the raw views. Curated reports exclude days that need exact fact timestamps
+/// or prompt thresholds that the buckets were not built to preserve.
+pub const V_USAGE_DAILY_COST_SQL: &str = step_cost_sql!(
+    r#"
+    SELECT *, min_prompt_tokens AS prompt_size_tokens
+    FROM agg_usage_daily WHERE NOT is_turn
+"#,
+    r#"
+SELECT dt, is_turn, tokens, row_count,
+    CASE WHEN NOT cache_unknown AND NOT gateway THEN coalesce(list_usd, override_usd) END AS exact_usd,
+    CASE WHEN cache_unknown OR gateway THEN coalesce(list_usd, override_usd) END AS proxy_usd,
+    NULL::DOUBLE AS turn_usd
+FROM list_cost
+UNION ALL
+SELECT t.dt, t.is_turn, t.tokens, t.row_count, NULL, NULL,
+    (t.input_tokens * p.std_input + t.cache_read_tokens * p.std_cache_read
+        + t.output_tokens * p.std_output) / 1000000.0 AS turn_usd
+FROM agg_usage_daily t
+LEFT JOIN v_price_wide p ON
+"#,
+    turn_catalog_match!(),
+    " WHERE t.is_turn"
+);
 
 /// Native transcript observations are separate from managed billing turns.
 pub const V_TRANSCRIPT_STEP_COST_SQL: &str = step_cost_sql!(

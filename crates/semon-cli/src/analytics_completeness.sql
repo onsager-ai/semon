@@ -3,7 +3,7 @@
            coalesce(sum(tokens) FILTER (WHERE usd IS NULL), 0) AS unpriced_tokens,
            count(*) FILTER (WHERE NOT is_turn AND usd IS NOT NULL) AS priced_steps,
            count(*) FILTER (WHERE NOT is_turn AND usd IS NULL) AS unpriced_steps
-    FROM priced
+    FROM priced_raw
 )
 SELECT 'pricing_24h' AS section, CAST(to_json(p) AS VARCHAR) AS payload FROM pricing_24h p
 UNION ALL SELECT 'freshness', CAST(to_json(f) AS VARCHAR)

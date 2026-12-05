@@ -76,6 +76,9 @@ enum Command {
         lock_wait: Duration,
         custody: Option<PathBuf>,
     },
+    RefreshRollups {
+        cache: PathBuf,
+    },
     BackfillPricing {
         input: PathBuf,
         dry_run: bool,
@@ -517,6 +520,21 @@ fn parse_analytics_args(mut arguments: impl Iterator<Item = String>) -> Result<C
     match arguments.next().as_deref() {
         Some("materialize") => parse_materialize_args(arguments).map(Command::Materialize),
         Some("publish-prices") => parse_publish_prices_args(arguments),
+        Some("refresh-rollups") => {
+            let cache = match arguments.next().as_deref() {
+                None => semon_sessions::Options::default().cache,
+                Some("--cache") => arguments
+                    .next()
+                    .filter(|value| !value.starts_with("--"))
+                    .ok_or("--cache requires a value")?
+                    .into(),
+                _ => return Err(analytics_usage()),
+            };
+            if arguments.next().is_some() {
+                return Err(analytics_usage());
+            }
+            Ok(Command::RefreshRollups { cache })
+        }
         Some("coverage") => parse_coverage_args(arguments).map(Command::Coverage),
         Some("eval-extractor") => parse_eval_extractor_args(arguments),
         Some("spend") => parse_analytics_report_args(AnalyticsReport::Spend, arguments),
@@ -1820,6 +1838,25 @@ fn run(command: Command) -> Result<(), String> {
             );
             return Ok(());
         }
+        Command::RefreshRollups { cache } => {
+            let index = semon_sessions::analytics_index_path(&cache);
+            let root = semon_sessions::analytics_store_root(&index)
+                .ok_or("analytics refresh-rollups: index has no parent")?;
+            let lock = semon_asi::WriterLock::acquire(&root).map_err(|error| error.to_string())?;
+            if semon_asi::read_manifest(&root)
+                .map_err(|error| error.to_string())?
+                .is_none()
+            {
+                return Err(
+                    "materialize the analytics store before refreshing report rollups".into(),
+                );
+            }
+            let generation = semon_asi::Store::open_with_lock(lock, semon_asi::SystemClock)
+                .and_then(|mut store| store.sync_rollups())
+                .map_err(|error| format!("analytics refresh-rollups: {error}"))?;
+            println!("analytics rollups refreshed: generation={generation}");
+            return Ok(());
+        }
         Command::Reset(args) => return run_reset(args),
         Command::BackfillPricing { input, dry_run } => {
             let stats = semon_sessions::pricing::backfill_history(&input, dry_run)
@@ -1916,6 +1953,7 @@ fn run(command: Command) -> Result<(), String> {
         | Command::AnalyticsReport(_)
         | Command::Export(_)
         | Command::MigrateV9 { .. }
+        | Command::RefreshRollups { .. }
         | Command::Reset(_)
         | Command::BackfillPricing { .. }
         | Command::DurableAdd { .. }
@@ -3413,6 +3451,7 @@ fn analytics_usage() -> String {
      Usage: semon analytics migrate-v9-to-v10 --from V9_STORE --to V10_STORE [--custody-v5 BUNDLE] [--namespace NAMESPACE]\n\
      Builds an ASI v10 store in an empty destination from v9 Parquet.\n\
      \n\
+     semon analytics refresh-rollups [--cache PATH]\n\
      semon analytics publish-prices [--cache PATH] [--lock-wait-secs SECS] [--custody-bundle DIR]\n\
      Publishes the dated pricing cache to an existing analytics store. Watch mode updates prices when the cache changes.\n\
      Usage: semon analytics coverage [--cache PATH] [--codex-home DIR] [--json]\n\
