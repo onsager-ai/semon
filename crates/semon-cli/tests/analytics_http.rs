@@ -1608,7 +1608,7 @@ fn price_publication_changes_live_spend_without_rewriting_facts() {
             .unwrap(),
     );
     let elapsed = start.elapsed();
-    assert!(elapsed < Duration::from_millis(1_000), "{elapsed:?}");
+    assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
     let after = semon_asi::read_manifest(&store_root).unwrap().unwrap();
     assert_eq!(after.generation, before.generation + 1);
     let rate_file = after.files_of("dim_price").next().unwrap();

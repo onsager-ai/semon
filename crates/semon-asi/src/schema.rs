@@ -1267,7 +1267,7 @@ pub static DIM_PRICE_OVERRIDE: Table = Table {
     ],
 };
 
-pub static TABLES: [&Table; 22] = [
+pub static TABLES: [&Table; 21] = [
     &FACT_STEP,
     &FACT_TOOL_CALL,
     &FACT_TURN,

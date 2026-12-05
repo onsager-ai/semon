@@ -28,7 +28,7 @@ const COVERAGE_COLUMNS: &[&str] = &[
     "unclassified_step_count",
 ];
 
-/// Recorded versions and statuses that define one published coverage group.
+/// Recorded versions, active price version and statuses for one coverage group.
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 pub struct CoverageKey {
     pub transform_version: i64,
@@ -80,6 +80,10 @@ pub fn read(root: &Path) -> Result<Option<CoverageReport>> {
     };
     let live = read_live_map(root, &manifest)?;
     validate_source_missing(&manifest, &live)?;
+    let price_version = manifest
+        .active_price_version
+        .as_deref()
+        .unwrap_or("unpriced");
     let mut groups = BTreeMap::new();
     let analytics = root.join("analytics");
     for (dt, partition) in read_partitions(root, &manifest)? {
@@ -96,7 +100,7 @@ pub fn read(root: &Path) -> Result<Option<CoverageReport>> {
         {
             let path = checked_path(&analytics, &entry.path)?;
             visit_batches(&path, Some(COVERAGE_COLUMNS), |batch| {
-                aggregate_batch(&batch, &entries, &mut groups)
+                aggregate_batch(&batch, &entries, price_version, &mut groups)
             })?;
         }
     }
@@ -131,6 +135,7 @@ fn validate_source_missing(manifest: &Manifest, live: &HashMap<String, i64>) -> 
 fn aggregate_batch(
     batch: &arrow::record_batch::RecordBatch,
     live: &LivePartition,
+    price_version: &str,
     groups: &mut BTreeMap<CoverageKey, CoverageTotals>,
 ) -> Result<()> {
     let session_uids = string_column(batch, SESSION_COLUMN)?;
@@ -156,6 +161,7 @@ fn aggregate_batch(
         let key = CoverageKey {
             transform_version: transforms.value(row),
             rules_version: rules.value(row),
+            price_version: price_version.to_owned(),
             taxonomy_version: (!taxonomies.is_null(row)).then(|| taxonomies.value(row)),
             source_status: sources.value(row).to_owned(),
             computation_status: computations.value(row).to_owned(),
@@ -365,6 +371,7 @@ mod tests {
                     key: CoverageKey {
                         transform_version: 4,
                         rules_version: 5,
+                        price_version: "unpriced".into(),
                         taxonomy_version: None,
                         source_status: "missing".into(),
                         computation_status: "frozen".into(),
@@ -381,6 +388,7 @@ mod tests {
                     key: CoverageKey {
                         transform_version: 7,
                         rules_version: 8,
+                        price_version: "unpriced".into(),
                         taxonomy_version: Some(9),
                         source_status: "complete".into(),
                         computation_status: "pending".into(),
@@ -394,6 +402,17 @@ mod tests {
                     },
                 },
             ]
+        );
+
+        store.publish_prices("active", &[]).unwrap();
+        let report = read(directory.path()).unwrap().unwrap();
+        assert_eq!(report.active_price_version.as_deref(), Some("active"));
+        assert_eq!(report.groups.len(), 2);
+        assert!(
+            report
+                .groups
+                .iter()
+                .all(|group| group.key.price_version == "active")
         );
     }
 

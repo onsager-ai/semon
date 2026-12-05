@@ -683,6 +683,7 @@ pub(crate) fn price_batch(
     for rate in rates {
         if rate.price_version != version
             || rate.valid_to.is_some_and(|end| end <= rate.valid_from)
+            || !rate.usd_per_unit.is_finite()
             || rate.usd_per_unit < 0.0
         {
             return Err(Error::invalid(
@@ -1990,15 +1991,14 @@ mod tests {
             .unwrap()
             .path
             .clone();
-        store
-            .publish_prices(
-                "B",
-                &[
-                    price("B", RateKind::Input, 100),
-                    price("B", RateKind::Output, 200),
-                ],
-            )
-            .unwrap();
+        let rates = [
+            price("B", RateKind::Input, 100),
+            price("B", RateKind::Output, 200),
+        ];
+        let start = std::time::Instant::now();
+        store.publish_prices("B", &rates).unwrap();
+        let elapsed = start.elapsed();
+        assert!(elapsed < std::time::Duration::from_secs(1), "{elapsed:?}");
         let after = store.manifest().clone();
         assert_eq!(after.active_price_version.as_deref(), Some("B"));
         assert_eq!(after.generation, before.generation + 2);
@@ -2027,6 +2027,11 @@ mod tests {
             price("C", RateKind::Input, 200),
         ];
         assert!(store.publish_prices("C", &conflict).is_err());
+        for usd_per_unit in [f64::NAN, f64::INFINITY] {
+            let mut rate = price("C", RateKind::Input, 100);
+            rate.usd_per_unit = usd_per_unit;
+            assert!(store.publish_prices("C", &[rate]).is_err());
+        }
         assert_eq!(store.manifest(), &after);
         assert_eq!(read_manifest(dir.path()).unwrap().unwrap(), after);
     }
@@ -2108,7 +2113,7 @@ mod tests {
     fn unchanged_complete_dimension_state_is_not_republished() {
         let dir = tempfile::tempdir().unwrap();
         let mut store = open(dir.path());
-        let admitted = priced_session("one", 100, 1.0);
+        let admitted = session("one", Some("step"), "tool");
         let mut input = QueuedInput::new([
             batch(
                 "inc:1",

@@ -286,6 +286,7 @@ pub(crate) fn step_row(session_uid: &str, repo_key: &str, step: &Step) -> Result
         ("usage_owner", text(usage_owner(step.usage_owner))),
         ("context_tokens", int_u64(step.context_tokens)?),
         ("context_band", text(context_band(step.context_band))),
+        ("model_ms", int_opt_u64(step.model_ms)?),
         ("tool_ms", int_opt_u64(step.tool_ms)?),
         (
             "provider",

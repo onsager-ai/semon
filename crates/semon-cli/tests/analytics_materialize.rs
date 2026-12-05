@@ -2228,6 +2228,17 @@ fn warehouse_cutover_preserves_published_rows_and_export() {
             }
         }
     }
+    let output = home
+        .command(env!("CARGO_BIN_EXE_semon"))
+        .args(["analytics", "publish-prices", "--cache"])
+        .arg(&options.cache)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     let mut expected = live_rows(&store_root);
     assert_eq!(
         expected["dim_machine"],

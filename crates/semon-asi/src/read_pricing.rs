@@ -339,7 +339,7 @@ WITH step_totals AS (
     FROM fact_step GROUP BY session_uid
 )
 SELECT s.session_uid,
-    CAST(strftime(s.started_at, '%Y%m%d') AS BIGINT) AS date_key,
+    CAST(strftime(epoch_ms(epoch_ms(s.started_at)), '%Y%m%d') AS BIGINT) AS date_key,
     s.started_at, s.ended_at,
     CASE WHEN s.step_coverage = 'response' THEN CAST(coalesce(f.input_tokens, 0) AS BIGINT) END AS input_tokens,
     CASE WHEN s.step_coverage = 'response' THEN CAST(coalesce(f.output_tokens, 0) AS BIGINT) END AS output_tokens,

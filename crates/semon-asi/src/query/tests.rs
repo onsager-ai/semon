@@ -151,7 +151,6 @@ fn refusal_classes_are_checked_recursively_before_binding() {
         ("SELECT * FROM sqlite_master", "sqlite_master"),
         ("SELECT * FROM _asi_live", "_asi_live"),
         ("SELECT * FROM _asi_active_price", "_asi_active_price"),
-        ("SELECT * FROM _asi_active_price", "_asi_active_price"),
         ("SELECT * FROM (SELECT getenv('HOME'))", "getenv"),
         (
             "WITH hidden AS (SELECT * FROM read_csv('/outside/x')) SELECT * FROM hidden",

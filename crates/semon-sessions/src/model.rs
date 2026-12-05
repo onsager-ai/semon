@@ -2714,7 +2714,7 @@ impl<'a> Builder<'a> {
         Ok(Some(inputs.derive(
             session.key.clone(),
             &shared,
-            crate::pricing::snapshot(),
+            Some(crate::pricing::snapshot()),
         )))
     }
 
