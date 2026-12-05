@@ -21,7 +21,7 @@ query surface is specified in [ASI query](asi-query.md) (#545).
 ```text
 origin (per namespace)                         operator receiver
 native logs + archive                         admitted immutable analytics heads
-  → SQLite activity, L0, StepFacts, prices    encrypted, bounded typed-page cache
+  → SQLite activity, L0, StepFacts            encrypted, bounded typed-page cache
   → body-free analytics projection ─────────▶ DuckDB / SQL; remote view on demand
   → authorized, audited typed view ─────────▶ Viewer
                                                         │
@@ -31,10 +31,10 @@ native logs + archive                         admitted immutable analytics heads
 
 The origin is the default producer and authority for its namespace. It retains
 raw custody and computes the SQLite activity projection, L0 classifications,
-StepFacts and prices before producing analytics. The receiver imports body-free
-facts, including plain typed names and paths, and does not derive activity or
-prices for origin-published namespaces. Only an explicitly transferred complete
-replica namespace uses the receiver as its authoritative producer. Mixed rules
+and StepFacts before producing analytics. The receiver imports body-free facts,
+including typed names and paths. Queries use the warehouse catalog for
+read-time valuation. An explicitly transferred complete replica can use the
+receiver as its authoritative producer. Mixed rules
 versions within the current format and permanent evidence loss when an origin and its
 raw disappear are accepted. A receiver may hold an explicitly opted-in raw replica;
 that is custody, not the default analytics path. The supported mirror and #572
@@ -216,30 +216,30 @@ column declares a class: `key`, `enum`, `number`, `time`, `name`, `path` or
 
 | Fact | Grain | Main columns |
 | --- | --- | --- |
-| `fact_step` | One model invocation | step, turn and session keys; `model`, `repo_key`, `date_key`; billing inputs; `usage_owner` (`exclusive`, `copied`); `context_tokens`, `context_band`; `model_ms`, `tool_ms`; `usd_est`, `price_status`; `activity`, `waste_kind`, `trigger`, `ok` |
+| `fact_step` | One model invocation | step, turn and session keys; `model`, `repo_key`, `date_key`; billing inputs; `usage_owner` (`exclusive`, `copied`); `context_tokens`, `context_band`; `model_ms`, `tool_ms`; native provider, normalized model alias and billing evidence digest; `activity`, `waste_kind`, `trigger`, `ok` |
 | `fact_tool_call` | One tool call | `step_uid`, `ord`, `tool_key`, `target_path` (class `path`), `command_tag`, `ok`, `exit_code`, `tool_ms` |
 | `fact_turn` | One turn | `initiator`, `started_at`, `ended_at`, step count |
-| `fact_session` | One session (aggregate grain) | Totals by token class over exclusive usage, `usd_est`, `reported_usd`, wall and model time, step and failure counts, `step_coverage`, `usage_coverage` |
 | `fact_compaction` | One compaction | `step_uid` (nullable), `ts` |
 | `fact_label` | One label assertion | Target UID, field, value, labeller, taxonomy version, confidence, `created_at` (exported from the durable file; no free text) |
 
 | Dimension | Notes |
 | --- | --- |
 | `dim_machine`, `dim_harness`, `dim_tool`, `dim_date` | Conformed and small |
-| `dim_session` | Role, parent, parent method, lane root, repo, branch, status, start and end |
+| `dim_session` | Lineage, repo, status, time bounds, reported USD, coverage and transform and rules versions |
 | `dim_repo` | `repo_id` and a display name. `repo_id` is the `origin` remote with credentials, scheme and `.git` removed and the host lowercased, keeping non-default ports (`github.com/onsager-ai/semon`). A local-path or `file:` remote is classed `path`, and no remote gives `unknown`. `repo_path` is the path identity its local key is bound to, identical across checkouts sharing that identity; remote and shared `unknown` keys carry no machine-local path. |
 | `dim_model` | Immutable model identity: model, provider. Historical attributes can become SCD2 when they are needed. |
 | `dim_price` | SCD2 by price version: provider, model, `rate_kind`, `tier`, `threshold_tokens`, `usd_per_unit`, `valid_from`, `valid_to`, `learned_at` |
 
-A price row's logical key is `(price_version, provider, model, rate_kind, tier,
-speed, service_tier, threshold_tokens, unit)`. Repeated observations of the same
-rate retain one row: the minimum `learned_at`, minimum `valid_from`, and minimum
-non-null `valid_to`, independently. The end remains null only if every observation
-is open; an older open observation never reopens a closed interval. This merge is
-commutative, associative and idempotent within batches and across publication
-cycles. A different `usd_per_unit` for the same key refuses the entire
-publication without advancing its checkpoint. Different price versions retain
-their separate SCD2 rows.
+The catalog stores a single active version. For each provider and model,
+publication aligns the intervals of all rate kinds at their shared change
+points. A rate interval includes its start and excludes its end. The root
+manifest selects the catalog through `active_price_version`. A query opens
+the manifest once and reads that version with the named fact files.
+
+`dim_price_override` stores local custody valuations keyed by step UID and
+the SHA-256 of the step's billing evidence. A verified override supplies a
+valuation when catalog rates are unavailable, the evidence matches and
+`cache_unknown` is false.
 
 `step_coverage` is `response` when `fact_step` rows are available and `none`
 otherwise. `usage_coverage` records complete response usage (`response`),
@@ -249,26 +249,26 @@ the admitted native session, including incomplete shutdowns and measured zero.
 The count of published response steps is zero without response evidence, and
 response token, estimated spend and model-time aggregates are null.
 
-The SQLite activity projection is the only derivation of steps, L0 labels,
-context, StepFacts, cost components and prices. Analytics is a pure projection of
-one admitted activity generation and catalog metadata in the same SQLite read
-transaction; it does not recalculate them. `fact_step` and `dim_price` retain all
-billing inputs and the pricing snapshot, including cache-write durations,
-web-search requests, speed and service tier. See the [one-model agreement](https://github.com/onsager-ai/semon/issues/557#issuecomment-6733930340).
-The origin may update pricing from retained billing inputs without raw bytes and
-atomically refresh all price-dependent summaries; reclassification requires
-available sources. Receivers use origin-recorded costs and expose their price
-versions and coverage. A future central valuation requires a separately named
-contract and must never be silently mixed with recorded costs.
+The native activity derivation supplies steps, activity labels, context,
+and StepFacts from one admitted SQLite snapshot. The analytics facts carry
+billing inputs such as cache-write durations, web-search requests, speed
+and service tier. The warehouse derives USD when DuckDB reads those facts.
 
-`usd_est` is an estimate under a named price version, never presented as
-billed spend. Spend views sum only `usage_owner = exclusive`, so copied Claude
-usage is never counted twice. Missing prices are `price_status = unpriced` and
-never summed as zero. Joining `fact_step` to `fact_tool_call` repeats step
-measures once per call, so the views aggregate tool calls to step grain
-before joining. The schema reference states this rule. The semantic layer is a set of versioned DuckDB views:
-`cost_by_day`, `step_failure`, `lane_session` and `current_label` (the latest
-assertion per target and field, with human adjudication taking precedence).
+`v_step_cost` reports list, exact, proxy and custody estimates. The proxy
+column includes gateway estimates and the 50/50 valuation of input with an
+unknown cache split. `v_turn_cost` prices qualified managed Antigravity
+turns using the inclusive usage counters. `v_transcript_step_cost` prices
+native transcript observations at their own grain. `v_session_cost` and
+`cost_by_day` sum exclusive usage. The `fact_session` view supplies the
+session aggregate from live steps, session coverage, and the active
+catalog. `reported_usd` retains the amount the source reported. Missing
+estimates remain null.
+
+Joining steps to tool calls repeats step measures once per call.
+`step_failure` aggregates tools to step grain before the join.
+`lane_session` exposes lineage, and `current_label` selects the latest
+assertion per target and field, with human adjudication taking precedence.
+See the [generated schema reference](../reference/asi-schema.md).
 
 ## Generations, publication and versions
 
@@ -376,9 +376,9 @@ tables.
     timestamps use `dt=unknown`. The writer hashes the complete event slice
     for each touched session and date. Matching slices retain their files and
     generations. Changed slices write to `analytics/{table}/dt={dt}/g{generation}.parquet`.
-  - `dim_session`, `fact_session`, and private provenance share the session
-    date. The writer chooses the dimension's start date, then the fact's start
-    date, then the earliest dated event, falling back to `unknown`. A session
+  - `dim_session` and private provenance share the session date. The writer
+    uses the session's start date or its earliest dated event, with `unknown`
+    for sessions without either. A session
     move or removal clears its old date entries. Other dimensions merge only
     on publication cycles that supply new observations for them.
   - Each changed date gets `live/dt={dt}/g{generation}.parquet` with
@@ -391,11 +391,16 @@ tables.
     manifest, then fsyncs the directory.
   - `semon analytics migrate-v9-to-v10 --from V9_STORE --to V10_STORE` seeds
     an empty sibling store directly from v9 Parquet. It processes the newest
-    dates first, preserves input checkpoints, and backs up durable labels.
-    A v9 `dim_session` row takes the session's generation because v9 stamped
-    the entire dimension on a rewrite. The optional `--custody-v5` bundle
-    seeds `dim_price_override`; `--namespace` identifies its producer when
-    the source has multiple origins.
+    dates first, preserves native input positions, and backs up durable
+    labels. It moves v9 session coverage to `dim_session` and selects the
+    current normalized rate history as the initial catalog. The optional
+    `--custody-v5` bundle supplies `dim_price_override`. Use `--namespace`
+    to identify its producer when the source has multiple origins.
+  - `semon analytics publish-prices [--cache PATH] [--lock-wait-secs SECS]`
+    publishes the normalized cache from `$XDG_STATE_HOME/semon/models-dev-rate-history.json`.
+    It writes a catalog Parquet file and replaces the root manifest. Materialize
+    synchronizes the active catalog on startup. Watch mode picks up changes
+    to the cache independently of session publication.
   - The local service coalesces catalog-publication notifications. Operational
     classification covers direct store I/O, Parquet `External` I/O, and SQLite
     busy/locked/I/O/full/cannot-open errors. These retry with bounded exponential
@@ -425,9 +430,8 @@ tables.
     attempt advances the minimum-spacing deadline, including a rename-visible
     error. Cancellation during I/O lets that operation finish, then drops the
     owning chain before selecting another operation; shutdown schedules no work.
-    It uses the activity rules target and current pricing-snapshot fingerprint
-    as writer targets; these do not assert that untouched rows have uniformly
-    refreshed versions.
+    Writer targets record the transform and activity rules versions. Untouched
+    sessions retain the versions of their admitted generation.
 
 The writer's pure transition table is the authority for chain ownership:
 
@@ -470,7 +474,7 @@ The writer's pure transition table is the authority for chain ownership:
   The record retains the complete admitted source generation and ordered cohort
   (`native_id`, local path, consumed offset and prefix SHA-256), activity generation,
   producer package and parser versions, index incarnation when known, recorded
-  transform/rules/price/taxonomy versions and coverage, and the injected-clock
+  transform, rules and taxonomy versions and coverage, and the injected-clock
   analytics projection time. SQLite does not record a computation timestamp, so
   that field stays unknown; event timestamps are never substituted. Index
   incarnation identifies input continuity, not an authenticated publisher.
@@ -484,7 +488,7 @@ The writer's pure transition table is the authority for chain ownership:
   2026-11-16. Existing private handle files are left untouched.
   Explicit operator custody export includes and hashes it, verifies its one-to-one
   live binding, and compares it before guarded reset. Reset removes it with the
-  analytics store; coverage continues to read only `fact_session`.
+  analytics store; coverage reads the live `dim_session` rows.
   ASI schema version 6 adds [managed Antigravity](antigravity-usage-pilot.md)
   session, run and provider-turn metadata. Its provenance witnesses the admitted
   metadata snapshot rather than a byte prefix of the source databases.
@@ -529,17 +533,11 @@ The writer's pure transition table is the authority for chain ownership:
   available admitted index. CI compares incremental and full-refresh live rows.
   Imported frozen heads may be the only surviving facts and are not assumed
   rebuildable from a receiver index.
-- **Versions and missing sources.** Transform changes reproject admitted index
-  facts without deriving labels or prices again. Rules refresh of untouched
-  sessions is origin derivation work: the native Catalog producer advances stale
-  rules in bounded rounds (64 sources per qualification), durably as ordinary
-  source invalidations. Price refresh is separate origin work in the reprice
-  worker, bounded to 128 owners and 4,096 facts. Stale activity is `Pending`
-  to the writer, so prior facts remain live until a re-admitted replacement is
-  published. Manifest `Versions.rules` is the writer target, not a claim about
-  retained rows, and there is no uniform-refresh claim. Origin rules/pricing
-  changes publish the resulting admitted activity generation; receivers retain
-  each origin's recorded versions and report coverage. A missing source retains
+- **Versions and missing sources.** Transform or rules changes refresh the
+  admitted projection through the native input drain. A pending session
+  retains its previous complete facts until a replacement is admitted.
+  Coverage reports the versions on the live session dimension and the
+  manifest's active price version. A missing source retains
   its complete facts and is marked `source_missing`. In particular, the
   multi-source gap #582
   must not replace a complete generation with a fragment. Re-derive at the origin
@@ -905,9 +903,9 @@ other safeguards have shipped.
 - Intersection of all contributor policies governs each multi-source derivative,
   label and coverage disclosure. Restricted contributions cannot leak through a
   permissive source or a purportedly complete partial aggregate.
-- Mixed rules and price versions report coverage; copied usage is not double
-  counted and tool joins do not multiply measures. Origin repricing from stored
-  billing inputs updates all dependent summaries without receiver repricing.
+- Coverage reports per-session rules and the active catalog version; copied usage is not double
+  counted and tool joins do not multiply measures. Price publication changes the
+  active catalog and dependent query estimates together.
 - Missing raw retains frozen facts. Exact format mismatch refuses without deletion,
   automatic reset or a multi-version reader; export preserves custody.
 - Durable categorical assertions retain authorship and append-only history; free

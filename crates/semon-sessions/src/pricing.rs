@@ -10,8 +10,9 @@ use std::sync::OnceLock;
 mod history;
 pub(crate) mod runtime;
 pub use runtime::{
-    BackfillStats, RecordedRate, backfill_history, initialize, initialize_default,
-    start_default_refresh, start_refresh,
+    BackfillStats, RecordedRate, backfill_history, cache_path, current_normalized_rates,
+    initialize, initialize_default, reload_cache, start_default_refresh, start_refresh,
+    to_asi_prices,
 };
 pub(crate) use runtime::{EffectiveTable, snapshot};
 
@@ -21,7 +22,7 @@ pub mod parity {
         CostBuild, StepCost,
         runtime::{
             EffectiveTable, RecordedRate, adapt, add_bundled_google_history,
-            normalize_recorded_rates, recorded_rates, recorded_snapshot, supplement_v2,
+            normalize_recorded_rates, persist, recorded_rates, recorded_snapshot, supplement_v2,
         },
     };
     pub use crate::{events::BillingUsage, managed_antigravity::turn_cost};
@@ -124,20 +125,7 @@ fn price_data() -> &'static PriceTableData {
     })
 }
 
-pub fn normalize_model_id(model: &str) -> &str {
-    let model = model
-        .rfind('[')
-        .filter(|_| model.ends_with(']'))
-        .map_or(model, |start| &model[..start]);
-    let Some((base, date)) = model.rsplit_once('-') else {
-        return model;
-    };
-    if date.len() == 8 && date.bytes().all(|byte| byte.is_ascii_digit()) {
-        base
-    } else {
-        model
-    }
-}
+pub use semon_asi::input::normalize_model_id;
 
 #[cfg(test)]
 fn price_for(model: &str) -> Option<Price> {

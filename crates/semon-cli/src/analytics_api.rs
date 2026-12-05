@@ -232,6 +232,14 @@ fn report_request(
     lanes: &Value,
     quota: Option<&Value>,
 ) -> Request {
+    const DAY_MS: u64 = 86_400_000;
+    let today = now_ms - now_ms % DAY_MS;
+    let window_start = if spend {
+        today.saturating_sub(89 * DAY_MS)
+    } else {
+        now_ms.saturating_sub(DAY_MS)
+    };
+    let dt = |ms| semon_asi::schema::dt_from_ms(i64::try_from(ms).ok());
     Request {
         query: REPORT_SQL.to_owned(),
         params: vec![
@@ -240,6 +248,9 @@ fn report_request(
             json!(lanes.to_string()),
             json!(u8::from(spend)),
             quota.map_or(Value::Null, |cache| cache["fetched_at_utc"].clone()),
+            json!(dt(window_start)),
+            json!(dt(now_ms)),
+            json!(dt(today)),
         ],
         timeout_ms: 8_000,
         limit: 10_000,

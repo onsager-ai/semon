@@ -281,7 +281,7 @@ fn analytics_writer_restart_resumes_from_the_checkpoint_with_only_the_delta() {
                 .values()
                 .flat_map(|partition| partition.files.iter()),
         )
-        .find(|file| file.generation == after.generation && file.table == "fact_session")
+        .find(|file| file.generation == after.generation && file.table == "dim_session")
         .unwrap();
     assert_eq!(delta.rows, 1, "only the changed session is republished");
     assert_eq!(
@@ -2166,7 +2166,7 @@ fn codex_anchor_requires_a_rendered_exact_call() {
         vec![],
         vec![],
         (vec![], vec![]),
-        crate::pricing::snapshot(),
+        Some(crate::pricing::snapshot()),
     );
     let tx = store.connection.transaction().unwrap();
     publish(&tx, row, &projection).unwrap();
@@ -2336,7 +2336,7 @@ fn step_facts_keep_private_tool_details_and_usage_ownership() {
                 timestamp: Some(1),
             }],
         ),
-        crate::pricing::snapshot(),
+        Some(crate::pricing::snapshot()),
     );
     let (mut store, _) = opened(&crate::events::EventCache::path(&options.cache));
     let tx = store.connection.transaction().unwrap();
@@ -2382,7 +2382,7 @@ fn step_facts_keep_private_tool_details_and_usage_ownership() {
         vec![],
         vec![],
         (vec![], vec![]),
-        crate::pricing::snapshot(),
+        Some(crate::pricing::snapshot()),
     );
     let tx = store.connection.transaction().unwrap();
     publish(&tx, row, &copied).unwrap();
@@ -2425,7 +2425,7 @@ fn activity_repricing_resumes_and_never_serves_mixed_prices() {
         Vec::new(),
         Vec::new(),
         (Vec::new(), Vec::new()),
-        old.clone(),
+        Some(old.clone()),
     );
     let path = crate::events::EventCache::path(&options.cache);
     let (mut store, _) = opened(&path);

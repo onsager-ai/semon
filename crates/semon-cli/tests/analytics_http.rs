@@ -341,7 +341,7 @@ fn task_and_communication_reports_join_three_body_free_hosts() {
     query.params = vec![json!(json!([
         {"task_index":0, "host":local_host, "family":"manager", "opened":usage_time-100, "ended":usage_time+100},
         {"task_index":1, "host":local_host, "family":"manager", "opened":usage_time+10_000, "ended":usage_time+20_000},
-    ]).to_string()), json!("{}")];
+    ]).to_string()), json!("{}"), json!("2026-10-03"), json!("2026-10-03")];
     let spend = semon_asi::query::run(Path::new(SEMON), &root, &query).unwrap();
     assert_eq!(spend.asi_schema_version, 10);
     assert_eq!(spend.rows.len(), 2);
@@ -631,16 +631,22 @@ impl Receiver {
         let headers = String::from_utf8(response[..separator].to_vec()).unwrap();
         let status = headers.split_whitespace().nth(1).unwrap().parse().unwrap();
         let body = &response[separator + 4..];
-        let body = if body.is_empty() {
-            Value::Null
+        let parsed = if body.is_empty() {
+            Ok(Value::Null)
         } else if headers
             .lines()
             .any(|line| line.eq_ignore_ascii_case("transfer-encoding: chunked"))
         {
-            serde_json::from_reader(chunked_transfer::Decoder::new(body)).unwrap()
+            serde_json::from_reader(chunked_transfer::Decoder::new(body))
         } else {
-            serde_json::from_slice(body).unwrap()
+            serde_json::from_slice(body)
         };
+        let body = parsed.unwrap_or_else(|error| {
+            panic!(
+                "status={status} non-JSON body={:?}: {error}",
+                String::from_utf8_lossy(body)
+            )
+        });
         HttpReply {
             status,
             headers,
@@ -1392,4 +1398,265 @@ fn checkpoints_serve_shared_and_local_metadata_with_read_auth() {
         assert!(row["lastIngestedAt"].is_null());
         assert_eq!(row["pendingBacklog"], 0);
     }
+}
+
+#[test]
+fn price_publication_changes_live_spend_without_rewriting_facts() {
+    use semon_asi::{
+        input::{
+            AdmittedSession, Coverage, ManagedAntigravity, ManagedRun, ManagedTiming, ManagedTurn,
+            ManagedUsage, ParentMethod, RecordedVersions, Repo, Role, Session, Status,
+            StepCoverage, UsageCoverage,
+        },
+        publish::publish_managed_antigravity,
+    };
+    use semon_sessions::pricing::parity::{adapt, add_bundled_google_history, persist};
+    use std::{
+        collections::BTreeMap,
+        fs,
+        path::PathBuf,
+        time::{Instant, SystemTime, UNIX_EPOCH},
+    };
+
+    let home = fixture::Fixture::new();
+    fs::remove_dir_all(home.claude.join("projects")).unwrap();
+    fs::remove_dir_all(home.codex.join("sessions")).unwrap();
+    let cache = home.root.join("state/index.json");
+    let store_root = home.root.join("state/analytics-store");
+    let pricing = home
+        .root
+        .join("semon-state/semon/models-dev-rate-history.json");
+    let at = SystemClock.now_ms() - 60_000;
+    let timestamp = DateTime::<Utc>::from_timestamp_millis(at)
+        .unwrap()
+        .to_rfc3339();
+    let publish_cache = |factor| {
+        let mut data: Value = serde_json::from_slice(include_bytes!(
+            "../../semon-sessions/src/pricing/fixtures/models-dev.json"
+        ))
+        .unwrap();
+        data["anthropic"]["models"]["claude-v10-fixture"] = json!({
+            "id":"claude-v10-fixture",
+            "cost":{"input":2 * factor,"output":3 * factor}
+        });
+        data["google"] = json!({"id":"google","models":{"gemini-4-neon":{
+            "id":"gemini-4-neon",
+            "cost":{"input":7 * factor,"output":11 * factor,"cache_read":factor}
+        }}});
+        let mut table = adapt(&serde_json::to_vec(&data).unwrap(), (at - 1) as u64).unwrap();
+        persist(&pricing, &table).unwrap();
+        add_bundled_google_history(&mut table);
+        table.fingerprint
+    };
+    let version_a = publish_cache(1);
+    for (index, model) in ["claude-v10-fixture", "group/auto-claude-v10-fixture"]
+        .into_iter()
+        .enumerate()
+    {
+        let id = format!("00000000-0000-4000-8000-{:012}", index + 1);
+        let records = [
+            json!({"type":"user", "uuid":"prompt", "sessionId":id, "timestamp":timestamp,
+                   "message":{"role":"user", "content":"Synthetic request"}}),
+            json!({"type":"assistant", "uuid":"reply", "parentUuid":"prompt",
+                   "sessionId":id, "timestamp":timestamp,
+                   "message":{"id":format!("usage-{index}"), "role":"assistant", "model":model,
+                              "content":[{"type":"text", "text":"Synthetic reply"}],
+                              "usage":{"input_tokens":1_000_000,"output_tokens":1_000_000}}}),
+        ];
+        home.write(
+            &format!("configured-claude/projects/fixture/{id}.jsonl"),
+            format!("{}\n{}\n", records[0], records[1]).as_bytes(),
+        );
+    }
+    successful(
+        home.command(SEMON)
+            .args(["analytics", "materialize", "--all", "--cache"])
+            .arg(&cache)
+            .output()
+            .unwrap(),
+    );
+
+    let mut store = Store::open(&store_root).unwrap();
+    assert_eq!(
+        store.manifest().active_price_version.as_deref(),
+        Some(version_a.as_str())
+    );
+    let origin = store
+        .manifest()
+        .origin_incarnations
+        .keys()
+        .next()
+        .unwrap()
+        .clone();
+    let versions = store.manifest().versions.clone();
+    let timing = ManagedTiming {
+        started_at: Some(at),
+        ended_at: Some(at),
+        duration_ms: Some(0),
+    };
+    publish_managed_antigravity(
+        &mut store,
+        &origin,
+        vec![AdmittedSession {
+            session_uid: format!("{origin}/antigravity/managed"),
+            source_witness: Default::default(),
+            last_event_at_ms: Some(at),
+            derivation: Default::default(),
+            versions: RecordedVersions {
+                transform: semon_asi::ANALYTICS_TRANSFORM_VERSION,
+                rules: 0,
+                taxonomy: None,
+                coverage: Coverage {
+                    session_count: 1,
+                    ..Default::default()
+                },
+            },
+            session: Session {
+                machine: origin.clone(),
+                machine_display_name: None,
+                harness: "antigravity".into(),
+                native_session_id: "managed".into(),
+                role: Role::Solo,
+                parent_session_uid: None,
+                parent_method: ParentMethod::None,
+                lane_root_uid: None,
+                repo: Repo {
+                    key: "unknown".into(),
+                    repo_id: None,
+                    local_path: None,
+                    display_name: "unknown".into(),
+                },
+                branch: None,
+                status: Status::Ended,
+                started_at: Some(at),
+                ended_at: Some(at),
+                reported_usd: None,
+            },
+            managed_antigravity: Some(ManagedAntigravity {
+                trajectory_id: "managed-fixture".into(),
+                current_thread: None,
+                runs: vec![ManagedRun {
+                    run_id: "run".into(),
+                    thread_id: "thread".into(),
+                    provider_instance_id: "antigravity".into(),
+                    timing: timing.clone(),
+                    selected_model: Some("gemini-4-neon".into()),
+                    turns: vec![ManagedTurn {
+                        provider_turn_id: "turn".into(),
+                        timing,
+                        executed_model: None,
+                        usage: ManagedUsage {
+                            scope: Some("main_agent"),
+                            status: Some("complete"),
+                            input_tokens: Some(1_000_000),
+                            output_tokens: Some(1_000_000),
+                            cached_input_tokens: Some(0),
+                            ..Default::default()
+                        },
+                    }],
+                }],
+                transcript_steps: Vec::new(),
+            }),
+            steps: Vec::new(),
+            compactions: Vec::new(),
+            step_coverage: StepCoverage::None,
+            usage_coverage: UsageCoverage::None,
+        }],
+        versions,
+    )
+    .unwrap();
+    let before = store.manifest().clone();
+    drop(store);
+    let snapshot_files = || {
+        fn collect(dir: &Path, files: &mut BTreeMap<PathBuf, (Vec<u8>, std::time::SystemTime)>) {
+            for entry in fs::read_dir(dir).unwrap() {
+                let entry = entry.unwrap();
+                let path = entry.path();
+                if entry.file_type().unwrap().is_dir() {
+                    collect(&path, files);
+                } else if path.extension().is_some_and(|ext| ext == "parquet") {
+                    files.insert(
+                        path.clone(),
+                        (
+                            fs::read(path).unwrap(),
+                            entry.metadata().unwrap().modified().unwrap(),
+                        ),
+                    );
+                }
+            }
+        }
+        let mut files = BTreeMap::new();
+        collect(&store_root.join("analytics"), &mut files);
+        files.retain(|path, _| !path.starts_with(store_root.join("analytics/dim_price")));
+        files
+    };
+    let facts_before = snapshot_files();
+    assert!(!facts_before.is_empty());
+    let receiver_dir = home.root.join("receiver");
+    let receiver = Receiver::start(&home, &receiver_dir, &cache);
+    let token_time = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let (token, _) = semon_push::read_token::create(&receiver_dir, token_time).unwrap();
+    let spend = || {
+        let response = receiver.request(
+            "GET",
+            "/api/analytics/spend",
+            &receiver.address,
+            Some(token.expose()),
+        );
+        assert_eq!(response.status, 200, "{}", response.body);
+        response.body["totals"]["24h"].clone()
+    };
+    let spending_a = spend();
+    assert_eq!(spending_a["exact_usd"], 5.0);
+    assert_eq!(spending_a["metered_exact_plus_proxy_usd"], 10.0);
+    assert_eq!(spending_a["antigravity_list_usd"], 18.0);
+
+    let version_b = publish_cache(2);
+    assert_ne!(version_a, version_b);
+    let start = Instant::now();
+    successful(
+        home.command(SEMON)
+            .args(["analytics", "publish-prices", "--cache"])
+            .arg(&cache)
+            .output()
+            .unwrap(),
+    );
+    let elapsed = start.elapsed();
+    assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
+    let after = semon_asi::read_manifest(&store_root).unwrap().unwrap();
+    assert_eq!(after.generation, before.generation + 1);
+    let rate_file = after.files_of("dim_price").next().unwrap();
+    assert_eq!(
+        rate_file.path,
+        format!("dim_price/g{}.parquet", after.generation)
+    );
+    assert_eq!(before.partitions, after.partitions);
+    assert_eq!(before.checkpoints, after.checkpoints);
+    assert_eq!(before.durable_revision, after.durable_revision);
+    assert_eq!(facts_before, snapshot_files());
+    let spending_b = spend();
+    for key in [
+        "exact_usd",
+        "metered_exact_plus_proxy_usd",
+        "antigravity_list_usd",
+        "exact_plus_proxy_usd",
+    ] {
+        assert_eq!(
+            spending_b[key],
+            spending_a[key].as_f64().unwrap() * 2.0,
+            "{key}"
+        );
+    }
+    let coverage: Value = serde_json::from_slice(&successful(
+        home.command(SEMON)
+            .args(["analytics", "coverage", "--json", "--cache"])
+            .arg(&cache)
+            .output()
+            .unwrap(),
+    ))
+    .unwrap();
+    assert_eq!(coverage["active_price_version"], version_b);
 }

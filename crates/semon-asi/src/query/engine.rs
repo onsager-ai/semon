@@ -147,6 +147,14 @@ pub(super) fn setup(
         db.execute_batch(&format!("CREATE VIEW {} AS {query}", table.name))
             .map_err(classify)?;
     }
+    let active_price = manifest.active_price_version.as_deref().map_or_else(
+        || "false".to_owned(),
+        |version| format!("price_version = {}", quote(version)),
+    );
+    db.execute_batch(&format!(
+        "CREATE VIEW _asi_active_price AS SELECT * FROM dim_price WHERE {active_price}"
+    ))
+    .map_err(classify)?;
     for view in SEMANTIC_VIEWS {
         db.execute_batch(&format!("CREATE VIEW {} AS {}", view.name, view.sql))
             .map_err(classify)?;

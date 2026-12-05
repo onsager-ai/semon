@@ -569,7 +569,7 @@ pub(crate) fn derive(
     usage: impl IntoIterator<Item = UsageStep>,
     shared: &Shared,
     signals: impl IntoIterator<Item = (String, Signal)>,
-    table: Arc<pricing::EffectiveTable>,
+    table: Option<Arc<pricing::EffectiveTable>>,
 ) -> SessionActivity {
     let mut rows = BTreeMap::new();
     for row in usage {
@@ -585,12 +585,16 @@ pub(crate) fn derive(
     let mut steps: Vec<_> = rows
         .into_values()
         .map(|row| {
-            let mut cost = pricing::CostBuild::with_table(table.clone());
             let (provider, model, tokens, billing) = row.usage.dimensions();
-            cost.observe(provider, model, &billing);
+            let cost = table
+                .as_ref()
+                .map_or_else(pricing::StepCost::default, |table| {
+                    let mut cost = pricing::CostBuild::with_table(table.clone());
+                    cost.observe(provider, model, &billing);
+                    cost.finish_step()
+                });
             let (model, tokens, timestamp) =
                 (model.map(str::to_owned), tokens.clone(), billing.timestamp);
-            let cost = cost.finish_step();
             let context_tokens = tokens
                 .input
                 .saturating_add(tokens.cache_read)
@@ -727,7 +731,7 @@ pub(crate) fn derive(
     SessionActivity {
         session_key,
         rules_version: ACTIVITY_RULES_VERSION,
-        pricing_fingerprint: table.fingerprint.clone(),
+        pricing_fingerprint: table.map_or_else(String::new, |table| table.fingerprint.clone()),
         steps,
         compactions,
         aggregate,

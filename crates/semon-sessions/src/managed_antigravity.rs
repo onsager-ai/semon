@@ -12,17 +12,15 @@ use chrono::{DateTime, FixedOffset};
 use rusqlite::{Connection, Params};
 use semon_asi::input::{
     AdmittedSession, AntigravityTranscriptStep, Coverage, Derivation, ManagedAntigravity,
-    ManagedRun, ManagedThread, ManagedTiming, ManagedTurn, ManagedUsage, ParentMethod, Price,
-    RateKind, RecordedVersions, Repo, Role, Session, SourceWitness, Status, StepCoverage,
-    UNKNOWN_REPO_KEY, UsageCoverage, encode_component,
+    ManagedRun, ManagedThread, ManagedTiming, ManagedTurn, ManagedUsage, ParentMethod,
+    RecordedVersions, Repo, Role, Session, SourceWitness, Status, StepCoverage, UNKNOWN_REPO_KEY,
+    UsageCoverage, encode_component,
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::{
     ProgressControl,
-    origin_projection::decode_prices,
-    pricing::{self, EffectiveTable, runtime::recorded_snapshot},
     t3_telemetry::{open_source, source_error},
 };
 
@@ -119,25 +117,11 @@ impl ManagedAntigravitySources {
                 }
             }
         }
-        let table = pricing::snapshot();
-        let google_rates: Vec<_> = decode_prices(&recorded_snapshot(&table), &table.fingerprint)
-            .map_err(|error| source_error("Antigravity pricing snapshot", error))?
-            .into_iter()
-            .filter(|rate| {
-                rate.provider == "google"
-                    && rate.speed.is_none()
-                    && rate.threshold_tokens.is_none()
-                    && matches!(
-                        rate.rate_kind,
-                        RateKind::Input | RateKind::CacheRead | RateKind::Output
-                    )
-            })
-            .collect();
         native
             .into_iter()
             .map(|(cascade, evidence)| {
                 control.check()?;
-                Ok(self.session(origin, cascade, evidence, &table, &google_rates))
+                Ok(self.session(origin, cascade, evidence))
             })
             .collect()
     }
@@ -353,25 +337,17 @@ impl ManagedAntigravitySources {
             timing: timing(rows.iter().map(|row| (row.1, row.2))),
             executed_model: agreed(rows.iter().map(|row| row.3.clone())).flatten(),
             usage: agreed(rows.into_iter().map(|row| row.4)).unwrap_or_default(),
-            usd_est: None,
         }))
     }
 
-    fn session(
-        &self,
-        origin: &str,
-        cascade: String,
-        evidence: NativeSession,
-        table: &EffectiveTable,
-        google_rates: &[Price],
-    ) -> AdmittedSession {
+    fn session(&self, origin: &str, cascade: String, evidence: NativeSession) -> AdmittedSession {
         let session_uid = format!(
             "{}/antigravity/{}",
             encode_component(origin),
             encode_component(&cascade)
         );
         let current_thread = agreed(evidence.current);
-        let mut managed_antigravity = ManagedAntigravity {
+        let managed_antigravity = ManagedAntigravity {
             trajectory_id: evidence.trajectory,
             current_thread,
             runs: evidence.runs,
@@ -383,41 +359,6 @@ impl ManagedAntigravitySources {
             "{:x}",
             Sha256::digest(format!("{session_uid}\n{managed_antigravity:?}"))
         );
-        let mut used = BTreeMap::<_, BTreeSet<_>>::new();
-        for run in &mut managed_antigravity.runs {
-            for turn in &mut run.turns {
-                let model = turn
-                    .executed_model
-                    .as_deref()
-                    .or(run.selected_model.as_deref());
-                let at = turn.timing.ended_at.or(turn.timing.started_at);
-                if let (Some(model), Some(at)) = (model, at)
-                    && let Some(cost) = turn_cost(table, model, at, &turn.usage)
-                {
-                    turn.usd_est = Some(cost);
-                    used.entry(model.strip_prefix("google/").unwrap_or(model))
-                        .or_default()
-                        .insert(at);
-                }
-            }
-        }
-        let prices = google_rates
-            .iter()
-            .filter(|rate| {
-                used.get(rate.model.as_str()).is_some_and(|times| {
-                    times
-                        .range(rate.valid_from..)
-                        .next()
-                        .is_some_and(|at| rate.valid_to.is_none_or(|end| *at < end))
-                })
-            })
-            .cloned()
-            .collect();
-        let price_version = if used.is_empty() {
-            "unpriced"
-        } else {
-            &table.fingerprint
-        };
         let profile = if self.executed_model_writer {
             EXECUTED_MODEL_WRITER
         } else {
@@ -461,7 +402,6 @@ impl ManagedAntigravitySources {
             versions: RecordedVersions {
                 transform: semon_asi::ANALYTICS_TRANSFORM_VERSION,
                 rules: 0,
-                price: price_version.into(),
                 taxonomy: None,
                 coverage: Coverage {
                     session_count: 1,
@@ -494,13 +434,13 @@ impl ManagedAntigravitySources {
             compactions: Vec::new(),
             step_coverage: StepCoverage::None,
             usage_coverage: UsageCoverage::None,
-            prices,
         }
     }
 }
 
+#[cfg(any(test, feature = "test-hooks"))]
 pub fn turn_cost(
-    table: &EffectiveTable,
+    table: &crate::pricing::EffectiveTable,
     model: &str,
     at: i64,
     usage: &ManagedUsage,
@@ -798,7 +738,7 @@ mod tests {
 
     #[test]
     fn turn_cost_uses_dated_gemini_rates_and_inclusive_counters() {
-        let table = pricing::snapshot();
+        let table = crate::pricing::snapshot();
         let usage = complete_usage();
         for (model, at, usd_per_million) in [
             ("google/gemini-4-neon", "2026-11-18T22:06:46Z", 87.45),
@@ -814,7 +754,7 @@ mod tests {
 
     #[test]
     fn turn_cost_requires_complete_consistent_usage_and_a_covering_rate() {
-        let table = pricing::snapshot();
+        let table = crate::pricing::snapshot();
         let usage = complete_usage();
         let model = "gemini-4-neon";
         let start = utc_ms(parse_time(Some("2026-11-18T22:06:46Z")).unwrap());

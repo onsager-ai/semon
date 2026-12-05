@@ -20,11 +20,16 @@ compactions_by_session AS (
     GROUP BY t.tool_key, t.command_tag
 ), owners AS (
     SELECT 'exclusive' AS usage_owner UNION ALL SELECT 'copied'
+), step_dt_bounds AS (
+    SELECT min(dt) AS min_dt, max(dt) AS max_dt FROM steps
+), priced_steps AS (
+    SELECT s.* FROM v_step_cost s JOIN family f USING (session_uid)
+    JOIN step_dt_bounds b ON s.dt BETWEEN b.min_dt AND b.max_dt
 ), usage_totals AS (
     SELECT o.usage_owner, count(s.step_uid) AS steps,
-        count(*) FILTER (WHERE price_status = 'priced') AS priced_steps,
-        count(*) FILTER (WHERE price_status = 'unpriced') AS unpriced_steps,
-        sum(usd_est) FILTER (WHERE price_status = 'priced') AS priced_usd_est,
+        count(*) FILTER (WHERE usd_est IS NOT NULL) AS priced_steps,
+        count(*) FILTER (WHERE s.step_uid IS NOT NULL AND usd_est IS NULL) AS unpriced_steps,
+        sum(usd_est) FILTER (WHERE usd_est IS NOT NULL) AS priced_usd_est,
         sum(input_tokens) AS input_tokens, sum(output_tokens) AS output_tokens,
         sum(cache_read_tokens) AS cache_read_tokens,
         sum(cache_write_5m_tokens) AS cache_write_5m_tokens,
@@ -38,7 +43,7 @@ compactions_by_session AS (
         END AS cache_hit_rate,
         sum(reasoning_tokens) AS known_reasoning_tokens,
         count(reasoning_tokens) AS steps_with_reasoning
-    FROM owners o LEFT JOIN steps s USING (usage_owner) GROUP BY o.usage_owner
+    FROM owners o LEFT JOIN priced_steps s USING (usage_owner) GROUP BY o.usage_owner
 )
 SELECT r.session_uid AS root_session_uid,
     (SELECT list({

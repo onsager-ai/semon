@@ -187,7 +187,7 @@ pub fn backfill_history(input: &Path, dry_run: bool) -> io::Result<BackfillStats
     backfill_at(&crate::state_dir().join(CACHE_FILE), input, dry_run)
 }
 
-pub(crate) fn backfill_at(path: &Path, input: &Path, dry_run: bool) -> io::Result<BackfillStats> {
+fn backfill_at(path: &Path, input: &Path, dry_run: bool) -> io::Result<BackfillStats> {
     let seed = read_pricing_file(input)?;
     let _lock = lock_cache(path)?;
     let mut table = read_cache(path)?;

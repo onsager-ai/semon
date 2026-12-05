@@ -58,7 +58,7 @@ impl Projection {
         signals: Vec<(String, Signal)>,
         observations: Vec<activity::classify::LocatedObservation>,
         native_timing: (Vec<activity::UnclassifiedTool>, Vec<activity::TimedInput>),
-        table: Arc<crate::pricing::EffectiveTable>,
+        table: Option<Arc<crate::pricing::EffectiveTable>>,
     ) -> Self {
         let mut inputs = BTreeMap::new();
         let mut turn_ids = BTreeMap::new();
@@ -78,7 +78,10 @@ impl Projection {
                 }
             }
         }
-        let pricing_snapshot = crate::pricing::runtime::recorded_snapshot(&table);
+        let pricing_snapshot = table
+            .as_deref()
+            .map(crate::pricing::runtime::recorded_snapshot)
+            .unwrap_or_default();
         let mut activity = activity::derive(key, usage, shared, signals, table);
         let observations = activity::apply_observations(&mut activity, observations);
         let facts = derive_facts(

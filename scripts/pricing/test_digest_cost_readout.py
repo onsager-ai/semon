@@ -1813,15 +1813,15 @@ class DigestCostReadoutTests(unittest.TestCase):
                 CREATE TABLE dim_t3_thread (machine_key, thread_id, root_thread_id, repo_key, workspace_root);
                 CREATE TABLE fact_t3_run (machine_key, native_session_id, thread_id);
                 CREATE TABLE fact_antigravity_run (session_uid, run_id, thread_id);
-                CREATE TABLE fact_turn (session_uid, run_id, started_at, executed_model, selected_model,
+                CREATE TABLE v_turn_cost (session_uid, run_id, started_at, executed_model, selected_model,
                     input_tokens, output_tokens, cached_input_tokens, cache_creation_tokens, usd_est);
-                CREATE TABLE fact_step (session_uid, date_key, repo_key, model_key, cache_unknown,
+                CREATE TABLE v_step_cost (session_uid, date_key, repo_key, model_key, cache_unknown,
                     prompt_size_tokens, input_tokens, output_tokens, cache_read_tokens,
                     cache_write_5m_tokens, cache_write_1h_tokens, usd_est, usage_owner);
                 INSERT INTO fact_t3_run VALUES ('hp-code-2', 'coase', 'shared-thread');
                 INSERT INTO fact_antigravity_run VALUES
                     ('a1', 'shared-run', 'shared-thread'), ('a2', 'shared-run', 'shared-thread');
-                INSERT INTO fact_turn VALUES
+                INSERT INTO v_turn_cost VALUES
                     ('a1', 'shared-run', '2026-12-02T08:00:00Z', 'gemini-4-neon', NULL, 100, 20, 30, 0, 6),
                     ('a2', 'shared-run', '2026-12-02T08:00:00Z', 'gemini-4-neon', NULL, 100, 20, 30, 0, 7);
             """)
@@ -1838,7 +1838,7 @@ class DigestCostReadoutTests(unittest.TestCase):
                 )
             ])
             db.executemany(
-                "INSERT INTO fact_step VALUES (?, 20261202, ?, 'gpt-6.2-sol', 0, 0, 100, 20, 30, 0, 0, ?, 'exclusive')",
+                "INSERT INTO v_step_cost VALUES (?, 20261202, ?, 'gpt-6.2-sol', 0, 0, 100, 20, 30, 0, 0, ?, 'exclusive')",
                 [(uid, AWB_REPO, cost) for uid, cost in (("s1", 2), ("s2", 1), ("s3", 3), ("s4", 4), ("s5", 5))],
             )
             root = Path(temp)
@@ -1888,7 +1888,7 @@ class DigestCostReadoutTests(unittest.TestCase):
                 # Both origins have a Claude checkout at the exact path registered to Coase.
                 with closing(sqlite3.connect(local_index)) as native, native:
                     native.execute("UPDATE files SET cwd = ?", (COASE_PROJECT,))
-                db.execute("UPDATE fact_step SET repo_key = ? WHERE session_uid = 's5'", (SEMON_REPO,))
+                db.execute("UPDATE v_step_cost SET repo_key = ? WHERE session_uid = 's5'", (SEMON_REPO,))
                 with patch.object(digest.socket, "gethostname", return_value="t3-sg"):
                     origins = digest.workspace_origins(received_dir, local_index)
                 mapping = json.dumps({key: hostname for key, (hostname, _) in origins.items()})
@@ -2724,7 +2724,7 @@ class DigestCostReadoutTests(unittest.TestCase):
                 CREATE TABLE dim_machine (machine_key, display_name);
                 CREATE TABLE origin_hosts (machine_key, unique_hostname);
                 CREATE TABLE anti_thread_lookup (session_uid, run_id, repo_key, workspace_root);
-                CREATE TABLE fact_turn (
+                CREATE TABLE v_turn_cost (
                     session_uid, started_at, run_id, executed_model, selected_model,
                     input_tokens, output_tokens, cached_input_tokens, cache_creation_tokens,
                     usd_est, reasoning_tokens
@@ -2734,7 +2734,7 @@ class DigestCostReadoutTests(unittest.TestCase):
                 INSERT INTO dim_session VALUES
                     ('private-session', 'unknown', 'antigravity', 'origin-a'),
                     ('remote-session', 'unknown', 'antigravity', 'origin-b');
-                INSERT INTO fact_turn VALUES
+                INSERT INTO v_turn_cost VALUES
                     ('private-session', '2026-12-02T08:00:00Z', 'private-run', 'executed', 'selected',
                      100, 20, 30, 10, 1.0, 8),
                     ('private-session', '2026-12-02T09:00:00Z', 'private-run-2', NULL, 'executed',

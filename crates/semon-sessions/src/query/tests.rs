@@ -6790,14 +6790,14 @@ fn activity_family_deduplicates_exact_shared_keys_without_inventing_ownership() 
         vec![usage("parent")],
         &copied,
         vec![],
-        crate::pricing::snapshot(),
+        Some(crate::pricing::snapshot()),
     );
     let child = activity::derive(
         "child".into(),
         vec![usage("child")],
         &copied,
         vec![],
-        crate::pricing::snapshot(),
+        Some(crate::pricing::snapshot()),
     );
     let families = activity::analytics::families(
         [

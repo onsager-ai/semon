@@ -7,10 +7,16 @@ use std::fmt::Write;
 
 use crate::schema::{
     ACTIVITY, ASI_SCHEMA_VERSION, COMPACTION_TRIGGER, COMPUTATION_STATUS, CONTEXT_BAND, Class,
-    Column, DIM_SESSION, FACT_LABEL, FACT_STEP, INITIATOR, Kind, PARENT_METHOD, PRICE_STATUS,
-    PRICE_UNIT, RATE_KIND, ROLE, SOURCE_STATUS, STATUS, STEP_COVERAGE, T3_RUN_STATUS,
-    T3_THREAD_ROLE, T3_WAIT_KIND, T3_WAIT_STATUS, TARGET_TYPE, TRIGGER, Table, Type,
-    USAGE_COVERAGE, USAGE_OWNER, WASTE_KIND, table as schema_table,
+    Column, DIM_SESSION, FACT_LABEL, FACT_STEP, FACT_TURN, FAST_MODE, INITIATOR, Kind,
+    PARENT_METHOD, PRICE_SOURCE, PRICE_UNIT, RATE_KIND, RATE_STATUS, ROLE, SOURCE_STATUS, STATUS,
+    STEP_COVERAGE, T3_RUN_STATUS, T3_THREAD_ROLE, T3_WAIT_KIND, T3_WAIT_STATUS, TARGET_TYPE,
+    TRIGGER, Table, Type, USAGE_COVERAGE, USAGE_OWNER, V9_FACT_SESSION, WASTE_KIND,
+    table as schema_table,
+};
+
+use crate::read_pricing::{
+    FACT_SESSION_VIEW_SQL, V_PRICE_WIDE_SQL, V_SESSION_COST_SQL, V_STEP_COST_SQL,
+    V_TRANSCRIPT_STEP_COST_SQL, V_TURN_COST_SQL,
 };
 
 /// A named closed enum set in the analytics schema.
@@ -45,6 +51,8 @@ pub enum ViewShape {
         table: &'static Table,
         columns: &'static [&'static str],
     },
+    /// A semantic view with the exact columns of a retired table.
+    RetiredTable(&'static Table),
     /// All stored table columns plus generated columns in query result order.
     TableWithGenerated {
         table: &'static Table,
@@ -57,6 +65,7 @@ impl SemanticView {
     pub fn columns(&self) -> Vec<ViewColumn> {
         match self.shape {
             ViewShape::Explicit(columns) => columns.to_vec(),
+            ViewShape::RetiredTable(table) => table.columns.iter().map(view_column).collect(),
             ViewShape::TableProjection { table, columns } => columns
                 .iter()
                 .map(|name| view_column(table.column(name).expect("declared view column exists")))
@@ -123,8 +132,16 @@ pub const ENUMS: &[EnumDefinition] = &[
         values: CONTEXT_BAND,
     },
     EnumDefinition {
-        name: "price_status",
-        values: PRICE_STATUS,
+        name: "rate_status",
+        values: RATE_STATUS,
+    },
+    EnumDefinition {
+        name: "fast_mode",
+        values: FAST_MODE,
+    },
+    EnumDefinition {
+        name: "price_source",
+        values: PRICE_SOURCE,
     },
     EnumDefinition {
         name: "activity",
@@ -291,6 +308,121 @@ pub const FUNCTIONS: &[&str] = &[
     "unnest",
 ];
 
+macro_rules! view_columns {
+    ($(($name:literal, $kind:ident, $nullable:literal)),* $(,)?) => {
+        &[$(ViewColumn { name: $name, data_type: Type::$kind, nullable: $nullable }),*]
+    };
+}
+
+const PRICE_WIDE: &[ViewColumn] = view_columns![
+    ("provider", Text, false),
+    ("model", Text, false),
+    ("model_alias", Text, false),
+    ("is_proxy", Boolean, false),
+    ("service_tier", Text, true),
+    ("valid_from", Timestamp, false),
+    ("valid_to", Timestamp, true),
+    ("price_version", Text, false),
+    ("std_input", Float, true),
+    ("std_output", Float, true),
+    ("std_cache_read", Float, true),
+    ("std_cache_write_5m", Float, true),
+    ("std_cache_write_1h", Float, true),
+    ("std_long_input", Float, true),
+    ("std_long_output", Float, true),
+    ("std_long_cache_read", Float, true),
+    ("std_long_cache_write_5m", Float, true),
+    ("std_long_cache_write_1h", Float, true),
+    ("fast_input", Float, true),
+    ("fast_output", Float, true),
+    ("fast_cache_read", Float, true),
+    ("fast_cache_write_5m", Float, true),
+    ("fast_cache_write_1h", Float, true),
+    ("fast_long_input", Float, true),
+    ("fast_long_output", Float, true),
+    ("fast_long_cache_read", Float, true),
+    ("fast_long_cache_write_5m", Float, true),
+    ("fast_long_cache_write_1h", Float, true),
+    ("std_threshold", Integer, true),
+    ("fast_threshold", Integer, true),
+    ("has_fast", Boolean, false),
+    ("fast_mode", Text, false),
+    ("fast_multiplier", Float, true),
+    ("std_long_missing", Boolean, false),
+    ("fast_long_missing", Boolean, false),
+    ("r_web_search", Float, true),
+];
+
+const STEP_COST: &[ViewColumn] = view_columns![
+    ("dt", Text, false),
+    ("step_uid", Text, false),
+    ("session_uid", Text, false),
+    ("model_key", Text, false),
+    ("usage_owner", Text, false),
+    ("ts", Timestamp, true),
+    ("date_key", Integer, true),
+    ("repo_key", Text, false),
+    ("provider", Text, false),
+    ("model_alias", Text, false),
+    ("speed", Text, true),
+    ("service_tier", Text, true),
+    ("prompt_size_tokens", Integer, false),
+    ("input_tokens", Integer, false),
+    ("output_tokens", Integer, false),
+    ("cache_read_tokens", Integer, false),
+    ("cache_write_5m_tokens", Integer, false),
+    ("cache_write_1h_tokens", Integer, false),
+    ("context_tokens", Integer, false),
+    ("reasoning_tokens", Integer, true),
+    ("web_search_requests", Integer, false),
+    ("split_unknown", Boolean, false),
+    ("cache_unknown", Boolean, false),
+    ("list_usd", Float, true),
+    ("usd_est", Float, true),
+    ("exact_usd", Float, true),
+    ("proxy_usd", Float, true),
+    ("price_basis", Text, false),
+    ("unpriced_reason", Text, true),
+    ("price_version", Text, true),
+    ("input_usd", Float, true),
+    ("cache_read_usd", Float, true),
+    ("cache_write_usd", Float, true),
+    ("output_usd", Float, true),
+    ("web_search_usd", Float, true),
+];
+
+const TURN_COST: &[ViewColumn] = view_columns![
+    ("as_of", Timestamp, true),
+    ("price_version", Text, true),
+    ("usd_est", Float, true),
+    ("input_usd", Float, true),
+    ("cache_read_usd", Float, true),
+    ("cache_write_usd", Float, true),
+    ("output_usd", Float, true),
+];
+
+const TRANSCRIPT_STEP_COST: &[ViewColumn] = view_columns![
+    ("dt", Text, false),
+    ("session_uid", Text, false),
+    ("step_index", Integer, false),
+    ("observed_at", Timestamp, false),
+    ("price_version", Text, true),
+    ("usd_est", Float, true),
+    ("input_usd", Float, true),
+    ("cache_read_usd", Float, true),
+    ("cache_write_usd", Float, true),
+    ("output_usd", Float, true),
+];
+
+const SESSION_COST: &[ViewColumn] = view_columns![
+    ("session_uid", Text, false),
+    ("reported_usd", Float, true),
+    ("usd_est", Float, true),
+    ("exact_usd", Float, true),
+    ("proxy_usd", Float, true),
+    ("unpriced_steps", Integer, true),
+];
+
 const COST_BY_DAY: &[ViewColumn] = &[
     ViewColumn {
         name: "date_key",
@@ -310,7 +442,7 @@ const COST_BY_DAY: &[ViewColumn] = &[
     ViewColumn {
         name: "price_version",
         data_type: Type::Text,
-        nullable: false,
+        nullable: true,
     },
     ViewColumn {
         name: "usd_est",
@@ -343,9 +475,42 @@ const LANE_SESSION: &[&str] = &[
 /// tool-call join. Missing prices remain visible as a count and never contribute zero.
 pub const SEMANTIC_VIEWS: &[SemanticView] = &[
     SemanticView {
+        name: "v_price_wide",
+        shape: ViewShape::Explicit(PRICE_WIDE),
+        sql: V_PRICE_WIDE_SQL,
+    },
+    SemanticView {
+        name: "v_step_cost",
+        shape: ViewShape::Explicit(STEP_COST),
+        sql: V_STEP_COST_SQL,
+    },
+    SemanticView {
+        name: "v_turn_cost",
+        shape: ViewShape::TableWithGenerated {
+            table: &FACT_TURN,
+            columns: TURN_COST,
+        },
+        sql: V_TURN_COST_SQL,
+    },
+    SemanticView {
+        name: "v_transcript_step_cost",
+        shape: ViewShape::Explicit(TRANSCRIPT_STEP_COST),
+        sql: V_TRANSCRIPT_STEP_COST_SQL,
+    },
+    SemanticView {
+        name: "v_session_cost",
+        shape: ViewShape::Explicit(SESSION_COST),
+        sql: V_SESSION_COST_SQL,
+    },
+    SemanticView {
+        name: "fact_session",
+        shape: ViewShape::RetiredTable(&V9_FACT_SESSION),
+        sql: FACT_SESSION_VIEW_SQL,
+    },
+    SemanticView {
         name: "cost_by_day",
         shape: ViewShape::Explicit(COST_BY_DAY),
-        sql: "SELECT date_key, repo_key, model_key, price_version, sum(usd_est) FILTER (WHERE price_status = 'priced') AS usd_est, count(*) FILTER (WHERE price_status = 'unpriced') AS unpriced_steps FROM fact_step WHERE usage_owner = 'exclusive' GROUP BY ALL",
+        sql: "SELECT date_key, repo_key, model_key, price_version, sum(usd_est) AS usd_est, count(*) FILTER (WHERE usd_est IS NULL) AS unpriced_steps FROM v_step_cost WHERE usage_owner = 'exclusive' GROUP BY ALL",
     },
     SemanticView {
         name: "step_failure",
@@ -751,7 +916,7 @@ mod tests {
         for view in SEMANTIC_VIEWS {
             let columns = view.columns();
             match view.shape {
-                ViewShape::Explicit(_) => (),
+                ViewShape::Explicit(_) | ViewShape::RetiredTable(_) => (),
                 ViewShape::TableProjection {
                     table,
                     columns: selected,

@@ -14,19 +14,22 @@ use serde::Serialize;
 use crate::compact::sort_order;
 use crate::durable;
 use crate::export::open_lock;
-use crate::historical_prices::HistoricalPrices;
-use crate::parquet_io::{int_column, string_column, visit_batches, with_generation, write_file};
-use crate::publish::rows_to_batch;
+use crate::historical_prices::{HistoricalPrices, step_evidence_sha256};
+use crate::input::{Price, native_provider, pricing_model_alias};
+use crate::parquet_io::{int_column, string_column, visit_batches, write_file};
+use crate::publish::{batch_columns_to_rows, override_batch, price_batch, rows_to_batch};
 use crate::schema::{
-    ASI_SCHEMA_VERSION, DIM_PRICE_OVERRIDE, GEN_COLUMN, PartitionKind, SESSION_COLUMN, UNKNOWN_DT,
+    ASI_SCHEMA_VERSION, Column, DIM_PRICE, DIM_PRICE_OVERRIDE, DIM_SESSION, FACT_TURN, GEN_COLUMN,
+    LEGACY_STEP_COST, PartitionKind, SESSION_COLUMN, Table, UNKNOWN_DT, V9_FACT_SESSION,
     dt_from_ms,
 };
 use crate::store::{
     ANALYTICS_DIR, FileEntry, FlatManifest, LiveEntry, LivePartition, Manifest, PartitionManifest,
     Slice, TableBatch, WriterLock, checked_path, choose_session_dt, commit_manifest,
-    create_durable_dir, storage_table, sync_dir, time_column, write_live_map, write_partition,
+    create_durable_dir, storage_table, sync_dir, time_column, write_level0, write_live_map,
+    write_partition,
 };
-use crate::{Cell, Error, Result};
+use crate::{Cell, Error, Result, Row};
 
 const CHUNK_DTS: usize = 7;
 
@@ -44,6 +47,7 @@ pub fn migrate_v9_to_v10(
     to: &Path,
     custody_v5: Option<&Path>,
     namespace: Option<&str>,
+    pricing: (&str, &[Price]),
 ) -> Result<MigrateV9Summary> {
     let from = from.canonicalize()?;
     let to = destination(&from, to)?;
@@ -82,6 +86,16 @@ pub fn migrate_v9_to_v10(
         None
     };
     let (session_dates, dates) = discover(&source, &flat, &live)?;
+    let session_evidence = session_evidence(&source, &flat, &live)?;
+    let (price_version, rates) = pricing;
+    let prices = price_batch(price_version, rates)?;
+    let overrides = custody
+        .as_ref()
+        .map(HistoricalPrices::override_rows)
+        .unwrap_or_default();
+    let overrides_batch = (!overrides.is_empty())
+        .then(|| override_batch(overrides))
+        .transpose()?;
 
     let _destination = WriterLock::acquire(&to)?;
     if fs::read_dir(&to)?.any(|entry| {
@@ -97,7 +111,8 @@ pub fn migrate_v9_to_v10(
         generation: flat.generation,
         schema_version: ASI_SCHEMA_VERSION,
         versions: flat.versions.clone(),
-        checkpoints: flat.checkpoints.clone(),
+        checkpoints: migrate_checkpoints(&flat.checkpoints)?,
+        active_price_version: Some(price_version.into()),
         origin_incarnations: flat.origin_incarnations.clone(),
         origin_identities: flat.origin_identities.clone(),
         t3_snapshots: flat.t3_snapshots.clone(),
@@ -106,45 +121,28 @@ pub fn migrate_v9_to_v10(
         source_missing: flat.source_missing.clone(),
         ..Manifest::empty()
     };
-    for file in flat
-        .files
-        .iter()
-        .filter(|file| storage_table(&file.table).is_some_and(|table| !table.is_partitioned()))
-    {
+    for file in flat.files.iter().filter(|file| {
+        v9_table(&file.table)
+            .is_some_and(|table| !table.is_partitioned() && table.name != DIM_PRICE.name)
+    }) {
         copy_regular(&source, &analytics, &file.path, true)?;
         manifest.global_files.push(file.clone());
     }
-    let mut price_overrides = 0;
-    if let Some(custody) = custody {
-        let rows: Vec<_> = custody
-            .override_rows()?
-            .into_iter()
-            .map(|row| {
-                BTreeMap::from([
-                    ("step_uid", Cell::Text(Some(row.step_uid))),
-                    ("evidence_sha256", Cell::Text(Some(row.evidence_sha256))),
-                    ("usd_est", Cell::Float(Some(row.usd_est))),
-                    ("input_usd", Cell::Float(row.input_usd)),
-                    ("cache_read_usd", Cell::Float(row.cache_read_usd)),
-                    ("cache_write_usd", Cell::Float(row.cache_write_usd)),
-                    ("output_usd", Cell::Float(row.output_usd)),
-                    ("override_version", Cell::Text(Some(row.override_version))),
-                    ("override_source", Cell::Text(Some(row.override_source))),
-                ])
-            })
-            .collect();
-        if !rows.is_empty() {
-            price_overrides = rows.len();
-            let batch = rows_to_batch(&DIM_PRICE_OVERRIDE, &rows)?;
-            let batch = with_generation(&DIM_PRICE_OVERRIDE, &batch, flat.generation as i64)?;
-            manifest.global_files.push(write_l1(
-                &analytics,
-                DIM_PRICE_OVERRIDE.name,
-                None,
-                flat.generation,
-                &batch,
-            )?);
-        }
+    manifest.global_files.push(write_level0(
+        &analytics,
+        &DIM_PRICE,
+        &prices,
+        format!("dim_price/g{}.parquet", flat.generation),
+        flat.generation,
+    )?);
+    if let Some(batch) = overrides_batch {
+        manifest.global_files.push(write_level0(
+            &analytics,
+            &DIM_PRICE_OVERRIDE,
+            &batch,
+            format!("dim_price_override/g{}.parquet", flat.generation),
+            flat.generation,
+        )?);
     }
 
     let mut sessions_by_date: HashMap<&str, LivePartition> = HashMap::new();
@@ -163,8 +161,8 @@ pub fn migrate_v9_to_v10(
             .map(|date| (date.as_str(), BTreeMap::new()))
             .collect();
         for file in &flat.files {
-            let table = storage_table(&file.table).expect("validated source table");
-            if !table.is_partitioned() {
+            let table = v9_table(&file.table).expect("validated source table");
+            if !table.is_partitioned() || table.name == V9_FACT_SESSION.name {
                 continue;
             }
             visit_live(&source, file, &live, |batch, uids, rows| {
@@ -186,11 +184,13 @@ pub fn migrate_v9_to_v10(
                     }
                 }
                 for (date, indices) in indices {
+                    let batch = take_record_batch(batch, &UInt32Array::from(indices))?;
+                    let batch = transform_table(table, batch, &session_evidence, &live)?;
                     days.get_mut(date)
                         .expect("selected date")
                         .entry(table.name)
                         .or_default()
-                        .push(take_record_batch(batch, &UInt32Array::from(indices))?);
+                        .push(batch);
                 }
                 Ok(())
             })?;
@@ -238,7 +238,7 @@ pub fn migrate_v9_to_v10(
         generation: manifest.generation,
         sessions: live.len(),
         partitions: manifest.partitions.len(),
-        price_overrides,
+        price_overrides: overrides.len(),
     })
 }
 
@@ -273,9 +273,7 @@ fn destination(from: &Path, to: &Path) -> Result<PathBuf> {
 fn validate_source_paths(source: &Path, flat: &FlatManifest) -> Result<()> {
     let mut paths = BTreeSet::new();
     for file in &flat.files {
-        let table = storage_table(&file.table)
-            .filter(|table| table.name != DIM_PRICE_OVERRIDE.name)
-            .ok_or_else(|| Error::invalid("unknown v9 table"))?;
+        let table = v9_table(&file.table).ok_or_else(|| Error::invalid("unknown v9 table"))?;
         let relative = file
             .path
             .strip_prefix(table.name)
@@ -312,9 +310,9 @@ fn visit_live(
     live: &HashMap<String, i64>,
     mut visit: impl FnMut(&RecordBatch, &arrow::array::StringArray, Vec<usize>) -> Result<()>,
 ) -> Result<()> {
-    let table = storage_table(&file.table).expect("validated source table");
+    let table = v9_table(&file.table).expect("validated source table");
     visit_batches(&checked_path(source, &file.path)?, None, |batch| {
-        if batch.schema().as_ref() != &table.file_schema() {
+        if batch.schema().as_ref() != &v9_file_schema(table) {
             return Err(Error::invalid(format!(
                 "v9 {} does not match its schema",
                 file.table
@@ -344,6 +342,290 @@ fn visit_live(
     })
 }
 
+fn v9_table(name: &str) -> Option<&'static Table> {
+    match name {
+        "fact_session" => Some(&V9_FACT_SESSION),
+        "dim_price_override" => None,
+        _ => storage_table(name),
+    }
+}
+
+const SESSION_METADATA: &[&str] = &[
+    "reported_usd",
+    "step_count",
+    "step_coverage",
+    "usage_coverage",
+    "source_status",
+    "computation_status",
+    "exclusive_step_count",
+    "unknown_step_count",
+    "unclassified_step_count",
+    "taxonomy_version",
+    "transform_version",
+    "rules_version",
+];
+const STEP_ADDED: &[&str] = &["provider", "model_alias", "evidence_sha256"];
+const SELECTORS_ADDED: &[&str] = &[
+    "provider",
+    "model_alias",
+    "speed",
+    "service_tier",
+    "prompt_size_tokens",
+];
+
+fn v9_columns(table: &'static Table) -> Vec<&'static Column> {
+    match table.name {
+        "fact_step" => {
+            let start = table
+                .columns
+                .iter()
+                .position(|column| column.name == "provider")
+                .expect("step price evidence columns");
+            table.columns[..start]
+                .iter()
+                .chain(LEGACY_STEP_COST)
+                .chain(&table.columns[start + STEP_ADDED.len()..])
+                .collect()
+        }
+        "fact_turn" | "fact_antigravity_transcript_step" => table
+            .columns
+            .iter()
+            .filter(|column| !SELECTORS_ADDED.contains(&column.name))
+            .chain(&LEGACY_STEP_COST[..1])
+            .collect(),
+        "dim_session" => table
+            .columns
+            .iter()
+            .filter(|column| !SESSION_METADATA.contains(&column.name))
+            .collect(),
+        "dim_price" => table.columns[..13].iter().collect(),
+        _ => table.columns.iter().collect(),
+    }
+}
+
+pub(crate) fn v9_file_schema(table: &'static Table) -> arrow::datatypes::Schema {
+    use arrow::datatypes::{DataType, Field, Schema};
+    Schema::new(
+        v9_columns(table)
+            .into_iter()
+            .map(|column| Field::new(column.name, column.data_type.arrow(), column.nullable))
+            .chain(std::iter::once(Field::new(
+                GEN_COLUMN,
+                DataType::Int64,
+                false,
+            )))
+            .collect::<Vec<_>>(),
+    )
+}
+
+struct SessionEvidence {
+    harness: String,
+    metadata: Row,
+}
+
+fn session_evidence(
+    source: &Path,
+    flat: &FlatManifest,
+    live: &HashMap<String, i64>,
+) -> Result<HashMap<String, SessionEvidence>> {
+    let mut sessions = HashMap::with_capacity(live.len());
+    for file in flat.files_of(DIM_SESSION.name) {
+        visit_live(source, file, live, |batch, uids, rows| {
+            let harness = string_column(batch, "harness_key")?;
+            for row in rows {
+                let uid = uids.value(row).to_owned();
+                let evidence = SessionEvidence {
+                    harness: harness.value(row).to_owned(),
+                    metadata: Row::new(),
+                };
+                if sessions.insert(uid, evidence).is_some() {
+                    return Err(Error::invalid("duplicate live v9 session dimension"));
+                }
+            }
+            Ok(())
+        })?;
+    }
+    if sessions.len() != live.len() {
+        return Err(Error::invalid("v9 live session lacks a dimension"));
+    }
+    let columns: Vec<_> = V9_FACT_SESSION
+        .columns
+        .iter()
+        .filter(|column| SESSION_METADATA.contains(&column.name))
+        .collect();
+    for file in flat.files_of(V9_FACT_SESSION.name) {
+        visit_live(source, file, live, |batch, uids, rows| {
+            let values =
+                batch_columns_to_rows(V9_FACT_SESSION.name, columns.iter().copied(), batch)?;
+            for row in rows {
+                let evidence = sessions
+                    .get_mut(uids.value(row))
+                    .expect("validated v9 session");
+                if !evidence.metadata.is_empty() {
+                    return Err(Error::invalid("duplicate live v9 session aggregate"));
+                }
+                evidence.metadata.clone_from(&values[row]);
+            }
+            Ok(())
+        })?;
+    }
+    Ok(sessions)
+}
+
+fn transform_table(
+    table: &'static Table,
+    batch: RecordBatch,
+    sessions: &HashMap<String, SessionEvidence>,
+    live: &HashMap<String, i64>,
+) -> Result<RecordBatch> {
+    if !matches!(
+        table.name,
+        "dim_session"
+            | "fact_step"
+            | "fact_turn"
+            | "fact_antigravity_transcript_step"
+            | "provenance"
+    ) {
+        return Ok(batch);
+    }
+    let columns = v9_columns(table).into_iter().filter(|column| {
+        !LEGACY_STEP_COST
+            .iter()
+            .any(|retired| retired.name == column.name)
+    });
+    let mut rows = batch_columns_to_rows(table.name, columns, &batch)?;
+    let generations = int_column(&batch, GEN_COLUMN)?;
+    let mut output_generations = Vec::with_capacity(rows.len());
+    for (row, generation) in rows.iter_mut().zip(generations.values()) {
+        let Cell::Text(Some(uid)) = &row[SESSION_COLUMN] else {
+            return Err(Error::invalid("v9 row lacks a session UID"));
+        };
+        let evidence = &sessions[uid];
+        output_generations.push(if table.name == "dim_session" {
+            live[uid]
+        } else {
+            *generation
+        });
+        let provider = native_provider(&evidence.harness);
+        match table.name {
+            "dim_session" => {
+                if evidence.metadata.is_empty() {
+                    // v9 admitted managed Antigravity without a fact_session row.
+                    if evidence.harness != "antigravity" {
+                        return Err(Error::invalid("v9 native session lacks aggregate metadata"));
+                    }
+                    row.extend(managed_session_metadata());
+                } else {
+                    row.extend(evidence.metadata.clone());
+                }
+            }
+            "fact_step" => {
+                let Cell::Text(Some(model)) = &row["model_key"] else {
+                    return Err(Error::invalid("v9 step lacks a model key"));
+                };
+                let alias = pricing_model_alias(model).to_owned();
+                let digest = step_evidence_sha256(row)?;
+                row.insert("provider", Cell::Text(Some(provider.into())));
+                row.insert("model_alias", Cell::Text(Some(alias)));
+                row.insert("evidence_sha256", Cell::Text(Some(digest)));
+            }
+            "fact_turn" | "fact_antigravity_transcript_step" => {
+                let model = match &row["executed_model"] {
+                    Cell::Text(Some(model)) => Some(model),
+                    _ => match row.get("selected_model") {
+                        Some(Cell::Text(Some(model))) => Some(model),
+                        _ => None,
+                    },
+                };
+                let alias = model.map(|model| pricing_model_alias(model).to_owned());
+                let Cell::Integer(input) = row["input_tokens"] else {
+                    return Err(Error::invalid("invalid v9 prompt size"));
+                };
+                let prompt = if table.name == FACT_TURN.name {
+                    input
+                } else {
+                    let Cell::Integer(cached) = row["cache_read_tokens"] else {
+                        return Err(Error::invalid("invalid v9 cache count"));
+                    };
+                    input
+                        .zip(cached)
+                        .and_then(|(input, cached)| input.checked_add(cached))
+                };
+                row.extend([
+                    ("provider", Cell::Text(Some(provider.into()))),
+                    ("model_alias", Cell::Text(alias)),
+                    ("speed", Cell::Text(None)),
+                    ("service_tier", Cell::Text(Some("standard".into()))),
+                    ("prompt_size_tokens", Cell::Integer(prompt)),
+                ]);
+            }
+            "provenance" => {
+                let Cell::Text(Some(record)) = &row["record"] else {
+                    return Err(Error::invalid("v9 provenance is missing"));
+                };
+                let record: crate::provenance::Provenance = serde_json::from_str(record)?;
+                row.insert("record", Cell::Text(Some(serde_json::to_string(&record)?)));
+            }
+            _ => unreachable!(),
+        }
+    }
+    let batch = rows_to_batch(table, &rows)?;
+    let mut columns = batch.columns().to_vec();
+    columns.push(Arc::new(arrow::array::Int64Array::from(output_generations)));
+    Ok(RecordBatch::try_new(
+        Arc::new(table.file_schema()),
+        columns,
+    )?)
+}
+
+fn managed_session_metadata() -> Row {
+    Row::from([
+        ("reported_usd", Cell::Float(None)),
+        ("step_count", Cell::Integer(Some(0))),
+        ("step_coverage", Cell::Text(Some("none".into()))),
+        ("usage_coverage", Cell::Text(Some("none".into()))),
+        ("source_status", Cell::Text(Some("complete".into()))),
+        ("computation_status", Cell::Text(Some("current".into()))),
+        ("exclusive_step_count", Cell::Integer(Some(0))),
+        ("unknown_step_count", Cell::Integer(Some(0))),
+        ("unclassified_step_count", Cell::Integer(Some(0))),
+        ("taxonomy_version", Cell::Integer(None)),
+        (
+            "transform_version",
+            Cell::Integer(Some(i64::from(crate::ANALYTICS_TRANSFORM_VERSION))),
+        ),
+        ("rules_version", Cell::Integer(Some(0))),
+    ])
+}
+
+fn migrate_checkpoints(checkpoints: &BTreeMap<String, String>) -> Result<BTreeMap<String, String>> {
+    checkpoints
+        .iter()
+        .map(|(namespace, checkpoint)| {
+            let Ok(mut payload) = serde_json::from_str::<serde_json::Value>(checkpoint) else {
+                return Ok((namespace.clone(), checkpoint.clone()));
+            };
+            if let Some(checkpoint) = payload.as_object_mut() {
+                checkpoint.remove("repricing");
+                if let Some(warehouse) = checkpoint
+                    .get_mut("warehouse_versions")
+                    .and_then(serde_json::Value::as_object_mut)
+                {
+                    warehouse.insert("schema".into(), ASI_SCHEMA_VERSION.into());
+                    warehouse.remove("historical_prices");
+                    if let Some(targets) = warehouse
+                        .get_mut("targets")
+                        .and_then(serde_json::Value::as_object_mut)
+                    {
+                        targets.remove("price");
+                    }
+                }
+            }
+            Ok((namespace.clone(), serde_json::to_string(&payload)?))
+        })
+        .collect()
+}
+
 fn discover(
     source: &Path,
     flat: &FlatManifest,
@@ -353,7 +635,7 @@ fn discover(
     let mut first_event = HashMap::<String, String>::new();
     let mut dates = BTreeSet::new();
     for file in &flat.files {
-        let table = storage_table(&file.table).expect("validated source table");
+        let table = v9_table(&file.table).expect("validated source table");
         let column = match table.partition {
             PartitionKind::EventTime(column) => column,
             PartitionKind::SessionGrain(column) if table.name != crate::provenance::TABLE.name => {
@@ -391,7 +673,10 @@ fn discover(
     let session_dates: HashMap<_, _> = live
         .keys()
         .map(|uid| {
-            let dt = choose_session_dt(starts.get(uid), first_event.get(uid).map(String::as_str));
+            let start = starts
+                .get(uid)
+                .and_then(|(dim, fact)| dim.as_deref().or(fact.as_deref()));
+            let dt = choose_session_dt(start, first_event.get(uid).map(String::as_str));
             dates.insert(dt.clone());
             (uid.clone(), dt)
         })
@@ -418,19 +703,8 @@ fn write_day(
     let mut slices: HashMap<String, Slice> = HashMap::new();
     for (name, batches) in tables {
         let table = storage_table(name).expect("validated source table");
-        let mut batch = concat_batches(&Arc::new(table.file_schema()), &batches)?;
+        let batch = concat_batches(&Arc::new(table.file_schema()), &batches)?;
         drop(batches);
-        if name == "dim_session" {
-            // Its old generation was a dimension rewrite stamp. Session-grain views
-            // bind the row to the session's original published generation instead.
-            let uids = string_column(&batch, SESSION_COLUMN)?;
-            let generations = arrow::array::Int64Array::from_iter_values(
-                uids.iter().map(|uid| v9_live[uid.expect("validated UID")]),
-            );
-            let mut columns = batch.columns().to_vec();
-            *columns.last_mut().expect("generated column") = Arc::new(generations);
-            batch = RecordBatch::try_new(batch.schema(), columns)?;
-        }
         let order = UInt32Array::from(sort_order(table, &batch)?);
         let sorted = take_record_batch(&batch, &order)?;
         files.push(write_l1(analytics, name, Some(date), generation, &sorted)?);
@@ -569,18 +843,19 @@ fn copy_regular(source: &Path, target: &Path, relative: &str, required: bool) ->
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use crate::Store;
     use crate::export::{ExportFile, ExportReceipt};
-    use crate::schema::{DIM_HARNESS, DIM_SESSION, FACT_SESSION, FACT_STEP};
+    use crate::parquet_io::with_generation;
+    use crate::schema::{DIM_HARNESS, DIM_T3_THREAD, FACT_STEP, FACT_T3_RUN};
     use crate::testutil::{TestClock, live_steps, provenance, replace_column, sample, update};
-    use crate::{Store, TableBatch};
     use arrow::array::{ArrayRef, Int64Array, StringArray, TimestampMillisecondArray};
     use rusqlite::types::Value;
     use serde_json::json;
     use sha2::{Digest, Sha256};
 
-    const UID: &str = "m/claude/session";
+    pub(crate) const UID: &str = "m/claude/session";
     const DAY: i64 = 86_400_000;
 
     fn fixture_time(batch: &RecordBatch, name: &str, times: Vec<Option<i64>>) -> RecordBatch {
@@ -591,32 +866,101 @@ mod tests {
         )
     }
 
-    fn source_fixture(root: &Path) -> serde_json::Value {
+    fn fixture_text(batch: &RecordBatch, name: &str, value: &str) -> RecordBatch {
+        replace_column(
+            batch,
+            name,
+            Arc::new(StringArray::from(vec![value; batch.num_rows()])),
+        )
+    }
+
+    fn fixture_int(batch: &RecordBatch, name: &str, value: i64) -> RecordBatch {
+        replace_column(
+            batch,
+            name,
+            Arc::new(Int64Array::from(vec![value; batch.num_rows()])),
+        )
+    }
+
+    fn fixture_steps(batch: &RecordBatch) -> RecordBatch {
+        let batch = fixture_time(batch, "ts", vec![Some(0), Some(DAY), None]);
+        let batch = replace_column(
+            &batch,
+            "cache_unknown",
+            Arc::new(arrow::array::BooleanArray::from(vec![false; 3])),
+        );
+        let batch = fixture_text(&batch, "provider", "anthropic");
+        let batch = fixture_text(&batch, "model_key", "fixture-model");
+        let batch = fixture_text(&batch, "model_alias", "fixture-model");
+        let rows = batch_columns_to_rows(FACT_STEP.name, FACT_STEP.columns.iter(), &batch).unwrap();
+        let hashes: StringArray = rows
+            .iter()
+            .map(|row| Some(step_evidence_sha256(row).unwrap()))
+            .collect();
+        replace_column(&batch, "evidence_sha256", Arc::new(hashes))
+    }
+
+    fn v9_batch(table: &'static Table, batch: &RecordBatch, generation: i64) -> RecordBatch {
+        let schema = Arc::new(v9_file_schema(table));
+        let columns = schema
+            .fields()
+            .iter()
+            .map(|field| -> ArrayRef {
+                let count = batch.num_rows();
+                match field.name().as_str() {
+                    GEN_COLUMN => Arc::new(Int64Array::from(vec![generation; count])),
+                    "usd_est" | "input_usd" => {
+                        Arc::new(arrow::array::Float64Array::from(vec![1.5; count]))
+                    }
+                    "output_usd" | "cache_read_usd" | "cache_write_usd" => {
+                        Arc::new(arrow::array::Float64Array::from(vec![None; count]))
+                    }
+                    "price_status" => Arc::new(StringArray::from(vec!["priced"; count])),
+                    "price_version" => Arc::new(StringArray::from(vec!["v9"; count])),
+                    name => Arc::clone(batch.column_by_name(name).unwrap()),
+                }
+            })
+            .collect();
+        RecordBatch::try_new(schema, columns).unwrap()
+    }
+
+    pub(crate) fn source_fixture(root: &Path) -> serde_json::Value {
         let lock = WriterLock::acquire(root).unwrap();
         let analytics = root.join(ANALYTICS_DIR);
         fs::create_dir_all(analytics.join("live")).unwrap();
-        let steps = fixture_time(
-            &sample(&FACT_STEP, &[(UID, 3)], "v9", 0),
-            "ts",
-            vec![Some(0), Some(DAY), None],
+        let steps = fixture_steps(&sample(&FACT_STEP, &[(UID, 3)], "v9", 0));
+        let dim_session = sample(&DIM_SESSION, &[(UID, 1)], "v9", 0);
+        let dim_session = fixture_text(&dim_session, "harness_key", "claude");
+        let dim_session = fixture_text(&dim_session, "machine_key", "m");
+        let dim_session = fixture_text(&dim_session, "native_session_id", "session");
+        let dim_session = replace_column(
+            &dim_session,
+            "trajectory_id",
+            Arc::new(StringArray::from(vec![None::<&str>])),
         );
-        let steps_live = with_generation(&FACT_STEP, &steps, 2).unwrap();
-        let old =
-            with_generation(&FACT_STEP, &sample(&FACT_STEP, &[(UID, 1)], "dead", 0), 1).unwrap();
+        let fact_session = sample(&V9_FACT_SESSION, &[(UID, 1)], "v9", 0);
+        let fact_session = fixture_int(&fact_session, "step_count", 3);
+        let fact_session = fixture_int(&fact_session, "exclusive_step_count", 3);
+        let thread = sample(&DIM_T3_THREAD, &[(UID, 1)], "v9", 0);
+        let thread = fixture_text(&thread, "machine_key", "m");
+        let thread = fixture_text(&thread, "thread_id", "task-thread");
+        let thread = fixture_text(&thread, "root_thread_id", "task-thread");
+        let run = sample(&FACT_T3_RUN, &[(UID, 1)], "v9", 0);
+        let run = fixture_text(&run, "machine_key", "m");
+        let run = fixture_text(&run, "thread_id", "task-thread");
+        let run = fixture_text(&run, "provider", "claude");
+        let run = fixture_text(&run, "native_session_id", "session");
+        let steps_live = v9_batch(&FACT_STEP, &steps, 2);
+        let old = v9_batch(&FACT_STEP, &sample(&FACT_STEP, &[(UID, 1)], "dead", 0), 1);
         let files = [
             write_l1(&analytics, FACT_STEP.name, None, 1, &old).unwrap(),
             write_l1(&analytics, FACT_STEP.name, None, 2, &steps_live).unwrap(),
             write_l1(
                 &analytics,
-                FACT_SESSION.name,
+                V9_FACT_SESSION.name,
                 None,
                 2,
-                &with_generation(
-                    &FACT_SESSION,
-                    &sample(&FACT_SESSION, &[(UID, 1)], "v9", 0),
-                    2,
-                )
-                .unwrap(),
+                &with_generation(&V9_FACT_SESSION, &fact_session, 2).unwrap(),
             )
             .unwrap(),
             write_l1(
@@ -624,8 +968,7 @@ mod tests {
                 DIM_SESSION.name,
                 None,
                 3,
-                &with_generation(&DIM_SESSION, &sample(&DIM_SESSION, &[(UID, 1)], "v9", 0), 3)
-                    .unwrap(),
+                &v9_batch(&DIM_SESSION, &dim_session, 3),
             )
             .unwrap(),
             write_l1(
@@ -650,6 +993,22 @@ mod tests {
                 .unwrap(),
             )
             .unwrap(),
+            write_l1(
+                &analytics,
+                DIM_T3_THREAD.name,
+                None,
+                3,
+                &with_generation(&DIM_T3_THREAD, &thread, 3).unwrap(),
+            )
+            .unwrap(),
+            write_l1(
+                &analytics,
+                FACT_T3_RUN.name,
+                None,
+                3,
+                &with_generation(&FACT_T3_RUN, &run, 3).unwrap(),
+            )
+            .unwrap(),
         ];
         let live = RecordBatch::try_from_iter([
             (
@@ -666,7 +1025,19 @@ mod tests {
         manifest["files"] = json!(files);
         manifest["live_map"] = json!("live/g3.parquet");
         manifest["origin_incarnations"] = json!({"m": "producer"});
-        manifest["checkpoints"] = json!({"m": "v9-native-endpoint"});
+        manifest["versions"] = json!({"transform": 2, "rules": 1, "price": "old"});
+        manifest["checkpoints"] = json!({"m": json!({
+            "namespace": "m",
+            "incarnation": "11111111111111111111111111111111",
+            "cache_receipts": "",
+            "warehouse_versions": {
+                "schema": 9,
+                "targets": {"transform": 2, "rules": 1, "price": "old"},
+                "historical_prices": "custody-v5:old",
+            },
+            "repricing": {"generation": 3, "ceiling": 50, "before": null},
+            "cursor": {"phase": "incremental", "after": 97},
+        }).to_string()});
         fs::write(
             analytics.join("manifest.json"),
             serde_json::to_vec(&manifest).unwrap(),
@@ -708,7 +1079,7 @@ mod tests {
             .unwrap();
     }
 
-    fn custody_fixture(source: &Path, bundle: &Path, mut manifest: serde_json::Value) {
+    pub(crate) fn custody_fixture(source: &Path, bundle: &Path, mut manifest: serde_json::Value) {
         fs::create_dir(bundle).unwrap();
         manifest["schema_version"] = json!(5);
         let mut paths = vec![
@@ -789,7 +1160,7 @@ mod tests {
         assert!(fs::metadata(wal).unwrap().len() > 32);
         let before = snapshot(&source);
 
-        migrate_v9_to_v10(&source, &destination, None, None).unwrap();
+        migrate_v9_to_v10(&source, &destination, None, None, ("test", &[])).unwrap();
 
         assert_eq!(snapshot(&source), before);
         let label = durable::Reader::open(&destination)
@@ -809,7 +1180,14 @@ mod tests {
         let manifest = source_fixture(&source);
         custody_fixture(&source, &bundle, manifest);
         let before = snapshot(&source);
-        let summary = migrate_v9_to_v10(&source, &destination, Some(&bundle), Some("m")).unwrap();
+        let summary = migrate_v9_to_v10(
+            &source,
+            &destination,
+            Some(&bundle),
+            Some("m"),
+            ("test", &[]),
+        )
+        .unwrap();
         assert_eq!(snapshot(&source), before);
         assert_eq!(
             (
@@ -821,7 +1199,20 @@ mod tests {
             (3, 1, 3, 3)
         );
         let mut store = Store::open_with_clock(&destination, TestClock::new(0)).unwrap();
-        assert_eq!(store.manifest().checkpoints["m"], "v9-native-endpoint");
+        let checkpoint: serde_json::Value =
+            serde_json::from_str(&store.manifest().checkpoints["m"]).unwrap();
+        assert_eq!(
+            checkpoint["cursor"],
+            json!({"phase": "incremental", "after": 97})
+        );
+        assert_eq!(
+            checkpoint["warehouse_versions"],
+            json!({
+                "schema": 10,
+                "targets": {"transform": 2, "rules": 1},
+            })
+        );
+        assert!(checkpoint.get("repricing").is_none());
         assert_eq!(
             crate::provenance::read(&destination, store.manifest()).unwrap()[UID].0,
             2
@@ -848,12 +1239,7 @@ mod tests {
         durable::Reader::open(&destination).unwrap();
 
         let mut delta = update(&[(UID, 3)], "v9", 0);
-        delta.tables[0].batch =
-            fixture_time(&delta.tables[0].batch, "ts", vec![Some(0), Some(DAY), None]);
-        delta.tables.push(TableBatch {
-            table: &DIM_SESSION,
-            batch: sample(&DIM_SESSION, &[(UID, 1)], "v9", 0),
-        });
+        delta.tables[0].batch = fixture_steps(&delta.tables[0].batch);
         delta
             .checkpoints
             .insert("m".into(), "next-native-endpoint".into());

@@ -60,6 +60,7 @@ pub(super) fn report(
         .ok_or_else(|| asi_error("store_unavailable", "Analytics unavailable", "store"))?;
     let mut request = Request::new(SQL);
     request.params.push(json!(uid));
+    request.timeout_ms = 5_000;
     let result = query::run(&extension.executable, &store, &request)
         .map_err(|failure| serde_json::to_value(failure).expect("query failure serializes"))?;
     if result.truncated {

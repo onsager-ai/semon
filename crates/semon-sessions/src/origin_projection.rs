@@ -18,10 +18,10 @@ use std::{collections::BTreeMap, path::Path};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use semon_asi::input::{
     Activity, AdmittedBatch, AdmittedSession, AnalyticsInput, BillingUsage, Compaction,
-    ContextBand, Coverage, InputBudget, Model, ParentMethod, Price, PriceUnit, RateKind,
-    Reconciliation, RecordedCost, RecordedVersions, Repo, Role, Session, SessionChange, Source,
-    SourceWitness, Status, Step, StepCoverage, ToolCall, Trigger, UNKNOWN_REPO_KEY, UsageCoverage,
-    UsageOwner, WasteKind, encode_component,
+    ContextBand, Coverage, InputBudget, Model, ParentMethod, Reconciliation, RecordedVersions,
+    Repo, Role, Session, SessionChange, Source, SourceWitness, Status, Step, StepCoverage,
+    ToolCall, Trigger, UNKNOWN_REPO_KEY, UsageCoverage, UsageOwner, WasteKind, encode_component,
+    pricing_model_alias,
 };
 
 use crate::{
@@ -210,7 +210,6 @@ impl AnalyticsInput for SqliteAnalyticsInput {
                         incarnation: incarnation.into(),
                         cache_receipts: cache_unknown.fingerprint().into(),
                         warehouse_versions: None,
-                        repricing: None,
                         cursor: phase,
                     })?,
                     namespace,
@@ -400,7 +399,6 @@ fn read_session(
         }
     }
     let witness = source_witness(tx, key)?;
-    let prices = prices(tx, key, &header.generation, &price.fingerprint)?;
     let Some(session) = admitted(
         tx,
         namespace,
@@ -411,7 +409,6 @@ fn read_session(
             generation: &header.generation,
             steps,
             facts,
-            prices,
         },
     )?
     else {
@@ -426,64 +423,6 @@ fn read_session(
     Ok(result)
 }
 
-fn prices(
-    tx: &rusqlite::Transaction<'_>,
-    key: &str,
-    generation: &str,
-    fingerprint: &str,
-) -> rusqlite::Result<Vec<Price>> {
-    let snapshot: String = tx.query_row(
-        "SELECT pricing_snapshot FROM session_activity_projections \
-         WHERE session_key=?1 AND generation=?2 AND pricing_fingerprint=?3",
-        params![key, generation, fingerprint],
-        |row| row.get(0),
-    )?;
-    decode_prices(&snapshot, fingerprint)
-}
-
-pub(crate) fn decode_prices(snapshot: &str, fingerprint: &str) -> rusqlite::Result<Vec<Price>> {
-    let rates = crate::pricing::runtime::recorded_rates(snapshot, fingerprint)
-        .map_err(|_| rusqlite::Error::InvalidQuery)?;
-    rates
-        .into_iter()
-        .filter(|rate| rate.rate_status == "available")
-        .map(|rate| {
-            if rate.fingerprint != fingerprint {
-                return Err(rusqlite::Error::InvalidQuery);
-            }
-            let rate_kind = match rate.kind {
-                "input" => RateKind::Input,
-                "output" => RateKind::Output,
-                "cache_read" => RateKind::CacheRead,
-                "cache_write_5m" => RateKind::CacheWrite5m,
-                "cache_write_1h" => RateKind::CacheWrite1h,
-                "web_search_request" => RateKind::WebSearchRequest,
-                _ => return Err(rusqlite::Error::InvalidQuery),
-            };
-            let unit = match rate.unit {
-                "mtok" => PriceUnit::Mtok,
-                "request" => PriceUnit::Request,
-                _ => return Err(rusqlite::Error::InvalidQuery),
-            };
-            Ok(Price {
-                price_version: rate.fingerprint,
-                provider: rate.provider,
-                model: rate.model,
-                rate_kind,
-                tier: rate.tier,
-                speed: rate.speed,
-                service_tier: rate.service_tier,
-                threshold_tokens: rate.threshold_tokens,
-                unit,
-                usd_per_unit: rate.usd_per_unit,
-                valid_from: rate.valid_from,
-                valid_to: rate.valid_to,
-                learned_at: rate.learned_at,
-            })
-        })
-        .collect()
-}
-
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Checkpoint {
@@ -492,18 +431,7 @@ struct Checkpoint {
     cache_receipts: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     warehouse_versions: Option<WarehouseVersions>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    repricing: Option<Repricing>,
     cursor: Cursor,
-}
-
-#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Repricing {
-    // Live facts newer than this generation already use the target versions.
-    generation: i64,
-    ceiling: i64,
-    before: Option<i64>,
 }
 
 #[derive(PartialEq, serde::Serialize, serde::Deserialize)]
@@ -511,7 +439,6 @@ struct Repricing {
 struct WarehouseVersions {
     schema: u32,
     targets: semon_asi::Versions,
-    historical_prices: Option<String>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -581,7 +508,7 @@ fn decode_checkpoint(value: &str) -> rusqlite::Result<Checkpoint> {
 /// Whether a published cursor still has an unfinished native input drain.
 pub fn checkpoint_has_pending_work(value: &str) -> Option<bool> {
     let checkpoint = decode_checkpoint(value).ok()?;
-    Some(checkpoint.repricing.is_some() || !matches!(checkpoint.cursor, Cursor::Incremental { .. }))
+    Some(!matches!(checkpoint.cursor, Cursor::Incremental { .. }))
 }
 
 fn validate_cursor(
@@ -730,7 +657,6 @@ struct AdmittedEvidence<'a> {
         native_activity::ActivityStepId,
         native_activity::StepFacts,
     )>,
-    prices: Vec<Price>,
 }
 
 /// `None` withholds only a generation whose anchors cannot be represented.
@@ -747,7 +673,6 @@ fn admitted(
         generation,
         steps,
         facts,
-        prices,
     } = evidence;
     if row.key != witness.key || steps.len() != facts.len() {
         return Err(rusqlite::Error::InvalidQuery);
@@ -772,12 +697,10 @@ fn admitted(
         last_event_at_ms: row.last,
         session: session_input(tx, namespace, &session_uid, &row, repo)?,
         sources: &row.sources,
-        price_version,
         generation,
         steps,
         facts: facts.into_iter().map(|(_, id, fact)| (id, fact)).collect(),
         compactions,
-        prices,
         session_usage: UsageCoverage::None,
     })?;
     if let Some(session) = &mut projected {
@@ -791,12 +714,10 @@ struct SessionEvidence<'a> {
     last_event_at_ms: Option<i64>,
     session: Session,
     sources: &'a [CatalogSource],
-    price_version: String,
     generation: &'a str,
     steps: Vec<native_activity::ActivityStep>,
     facts: BTreeMap<native_activity::ActivityStepId, native_activity::StepFacts>,
     compactions: Vec<Compaction>,
-    prices: Vec<Price>,
     session_usage: UsageCoverage,
 }
 
@@ -806,12 +727,10 @@ fn project_session(evidence: SessionEvidence<'_>) -> rusqlite::Result<Option<Adm
         last_event_at_ms,
         session,
         sources,
-        price_version,
         generation,
         steps,
         facts,
         compactions,
-        prices,
         session_usage,
     } = evidence;
     if facts.len() != steps.len() {
@@ -820,7 +739,7 @@ fn project_session(evidence: SessionEvidence<'_>) -> rusqlite::Result<Option<Adm
     let mut projected_steps = Vec::with_capacity(steps.len());
     for step in &steps {
         let fact = facts.get(&step.id).ok_or(rusqlite::Error::InvalidQuery)?;
-        let Some(projected) = step_input(&session_uid, sources, step, fact, &price_version)? else {
+        let Some(projected) = step_input(&session_uid, sources, step, fact)? else {
             return Ok(None);
         };
         projected_steps.push(projected);
@@ -863,7 +782,6 @@ fn project_session(evidence: SessionEvidence<'_>) -> rusqlite::Result<Option<Adm
         versions: RecordedVersions {
             transform: semon_asi::ANALYTICS_TRANSFORM_VERSION,
             rules: native_activity::ACTIVITY_RULES_VERSION,
-            price: price_version,
             taxonomy: None,
             coverage: Coverage {
                 session_count: 1,
@@ -879,7 +797,6 @@ fn project_session(evidence: SessionEvidence<'_>) -> rusqlite::Result<Option<Adm
         compactions,
         step_coverage,
         usage_coverage,
-        prices,
     }))
 }
 
@@ -1079,7 +996,6 @@ fn step_input(
     sources: &[CatalogSource],
     step: &native_activity::ActivityStep,
     fact: &native_activity::StepFacts,
-    price_version: &str,
 ) -> rusqlite::Result<Option<Step>> {
     let step_uid = step_uid(session_uid, &step.id);
     // Preserve the native initiating turn when available. Claude's persisted
@@ -1110,6 +1026,7 @@ fn step_input(
         model: Model {
             key: step.model.clone().unwrap_or_else(|| "unknown".into()),
             name: step.model.clone().unwrap_or_else(|| "unknown".into()),
+            alias: pricing_model_alias(step.model.as_deref().unwrap_or("unknown")).into(),
             provider: Some(
                 match step.id {
                     native_activity::ActivityStepId::Claude(_) => "anthropic",
@@ -1145,21 +1062,6 @@ fn step_input(
         },
         model_ms: fact.model_ms,
         tool_ms: fact.tool_ms,
-        cost: RecordedCost {
-            // The SQLite adapter can enrich already-derived steps with receipts.
-            usd_est: step.list_cost_usd.filter(|_| !fact.billing.cache_unknown),
-            price_version: price_version.into(),
-            components: [
-                ("input", step.fresh_input_usd),
-                ("cache_read", step.cache_read_usd),
-                ("cache_write", step.cache_write_usd),
-                ("output", step.output_usd),
-            ]
-            .into_iter()
-            .filter(|_| !fact.billing.cache_unknown)
-            .filter_map(|(kind, value)| value.map(|value| (kind.into(), value)))
-            .collect(),
-        },
         activity: step.activity.map(activity),
         waste_kind: step.waste.map(waste),
         trigger: step.trigger.map(trigger),
@@ -1405,52 +1307,6 @@ mod tests {
             assert_eq!(repo(&tx, &one).unwrap(), expected);
             assert_eq!(repo(&tx, &two).unwrap(), expected);
         }
-    }
-
-    #[test]
-    fn recorded_price_snapshot_is_required_to_match_the_published_header() {
-        let mut connection = Connection::open_in_memory().unwrap();
-        connection
-            .execute_batch(
-                "CREATE TABLE session_activity_projections(\
-                    session_key TEXT PRIMARY KEY, generation TEXT NOT NULL,\
-                    pricing_fingerprint TEXT NOT NULL, pricing_snapshot TEXT NOT NULL\
-                 ) STRICT;",
-            )
-            .unwrap();
-        let table =
-            crate::pricing::runtime::adapt(include_bytes!("pricing/fixtures/models-dev.json"), 100)
-                .unwrap();
-        let snapshot = crate::pricing::runtime::recorded_snapshot(&table);
-        connection
-            .execute(
-                "INSERT INTO session_activity_projections VALUES(?1,?2,?3,?4)",
-                params!["synthetic", "g1", table.fingerprint, snapshot],
-            )
-            .unwrap();
-
-        let recorded_prices = {
-            let tx = transaction(&mut connection);
-            prices(&tx, "synthetic", "g1", &table.fingerprint).unwrap()
-        };
-        assert!(!recorded_prices.is_empty());
-        assert!(
-            recorded_prices
-                .iter()
-                .all(|price| price.price_version == table.fingerprint)
-        );
-
-        connection
-            .execute(
-                "UPDATE session_activity_projections SET pricing_fingerprint='partial'",
-                [],
-            )
-            .unwrap();
-        let partial = {
-            let tx = transaction(&mut connection);
-            prices(&tx, "synthetic", "g1", "partial")
-        };
-        assert!(partial.is_err());
     }
 
     #[test]
@@ -1776,14 +1632,10 @@ mod tests {
             tool_ms: None,
             tool_calls: Vec::new(),
         };
-        let claude = step_input("claude", &[], &step, &fact, "price")
-            .unwrap()
-            .unwrap();
+        let claude = step_input("claude", &[], &step, &fact).unwrap().unwrap();
         step.id =
             ActivityStepId::Codex(["thread", "session", "turn", "response"].map(str::to_owned));
-        let codex = step_input("codex", &[], &step, &fact, "price")
-            .unwrap()
-            .unwrap();
+        let codex = step_input("codex", &[], &step, &fact).unwrap().unwrap();
         assert_eq!(claude.model.key, codex.model.key);
         assert_eq!(claude.model.provider.as_deref(), Some("anthropic"));
         assert_eq!(codex.model.provider.as_deref(), Some("openai"));

@@ -369,7 +369,7 @@ fn inventory_publishes_a_moved_codex_session_once_and_resumes_its_descending_cur
         moved.source_witness.sources[0].local_path,
         archive.to_str().unwrap()
     );
-    assert_eq!(project(moved).unwrap().tables["fact_session"].len(), 1);
+    assert_eq!(project(moved).unwrap().tables["dim_session"].len(), 1);
     assert_eq!(sessions.len(), 2);
 
     let versions = input.versions().targets;
@@ -409,7 +409,6 @@ fn inventory_publishes_a_moved_codex_session_once_and_resumes_its_descending_cur
         &fixture.options,
         NAMESPACE,
         "local",
-        None,
         Some(checkpoint),
     )
     .unwrap()
@@ -525,7 +524,7 @@ fn inventory_and_delta_project_one_codex_session_when_the_higher_source_path_van
 }
 
 #[test]
-fn inventory_resumes_from_a_7a50e7e2_checkpoint() {
+fn inventory_resumes_from_a_literal_checkpoint() {
     let fixture = Fixture::new("warehouse-literal-inventory-checkpoint");
     fixture.seed("older");
     fixture.admit();
@@ -534,11 +533,10 @@ fn inventory_resumes_from_a_7a50e7e2_checkpoint() {
 
     let input = fixture.open();
     let versions = input.versions();
-    // Keep the JSON field names and cursor spelling from 7a50e7e2 independent
-    // of the current encoder. The values bind it to this fixture's Index.
+    // The literal cursor binds to this fixture's Index, independently of the encoder.
     let checkpoint = format!(
         r#"{{"namespace":"fixture","incarnation":"{incarnation}","cache_receipts":"{receipts}",
-             "warehouse_versions":{{"schema":{schema},"targets":{{"transform":{transform},"rules":{rules},"price":{price}}},"historical_prices":null}},
+             "warehouse_versions":{{"schema":{schema},"targets":{{"transform":{transform},"rules":{rules}}}}},
              "cursor":{{"phase":"inventory","snapshot":{snapshot},"through":"warehouse-source-desc/{ceiling:020}/~",
                         "after":"warehouse-source-desc/{ceiling:020}/{position:020}"}}}}"#,
         incarnation = input.incarnation,
@@ -546,7 +544,6 @@ fn inventory_resumes_from_a_7a50e7e2_checkpoint() {
         schema = versions.schema,
         transform = versions.targets.transform,
         rules = versions.targets.rules,
-        price = serde_json::to_string(&versions.targets.price).unwrap(),
         snapshot = input.revision,
         ceiling = input.through,
         position = i64::MAX - input.through,
@@ -557,7 +554,6 @@ fn inventory_resumes_from_a_7a50e7e2_checkpoint() {
         &fixture.options,
         NAMESPACE,
         "local",
-        None,
         Some(&checkpoint),
     )
     .unwrap()
@@ -691,7 +687,6 @@ fn incremental_delta_resumes_across_snapshots_and_preserves_unaffected_sessions(
             &fixture.options,
             NAMESPACE,
             "local",
-            None,
             Some(&store.manifest().checkpoints[NAMESPACE]),
         )
         .unwrap()
@@ -731,7 +726,7 @@ fn incremental_delta_resumes_across_snapshots_and_preserves_unaffected_sessions(
 }
 
 #[test]
-fn invalid_checkpoint_restarts_inventory_and_version_change_starts_repricing() {
+fn invalid_checkpoint_or_transform_targets_restart_inventory() {
     let fixture = Fixture::new("incremental-guards");
     fixture.seed("older");
     fixture.admit();
@@ -747,31 +742,19 @@ fn invalid_checkpoint_restarts_inventory_and_version_change_starts_repricing() {
         ("/warehouse_versions/schema", json!(7)),
         ("/warehouse_versions/targets/rules", json!(0)),
         ("/warehouse_versions/targets/transform", json!(0)),
-        ("/warehouse_versions/targets/price", json!("previous")),
-        ("/warehouse_versions/historical_prices", json!("previous")),
         ("/cursor/after", json!(input.revision + 1)),
     ] {
         let mut previous: serde_json::Value = serde_json::from_str(&initial.checkpoint).unwrap();
         *previous.pointer_mut(path).unwrap() = value;
-        let version_only =
-            path.starts_with("/warehouse_versions/") && path != "/warehouse_versions/schema";
         let batch = input
             .read_admitted(Some(&previous.to_string()), BUDGET)
             .unwrap();
         assert!(!batch.complete, "{path}");
         let checkpoint = decode_checkpoint(&batch.checkpoint).unwrap();
-        if version_only {
-            assert!(checkpoint.repricing.is_some(), "{path}");
-            assert!(
-                matches!(checkpoint.cursor, Cursor::Incremental { .. }),
-                "{path}"
-            );
-        } else {
-            assert!(
-                matches!(checkpoint.cursor, Cursor::Inventory { .. }),
-                "{path}"
-            );
-        }
+        assert!(
+            matches!(checkpoint.cursor, Cursor::Inventory { .. }),
+            "{path}"
+        );
         assert!(
             matches!(
                 batch.changes.as_slice(),
@@ -949,7 +932,6 @@ fn missing_and_uninitialized_indexes_cannot_resume_a_saved_inventory() {
             &options,
             NAMESPACE,
             "local",
-            None,
             Some(&partial.checkpoint),
         )
         .unwrap()
@@ -1198,7 +1180,7 @@ fn cold_start_warehouse_matches_semantic_origin() {
 }
 
 #[test]
-fn magpie_receipts_clear_list_prices_and_change_warehouse_evidence() {
+fn magpie_receipts_change_warehouse_billing_evidence() {
     let fixture = Fixture::new("magpie-cache-unknown");
     fixture.seed("routed");
     fixture.seed("direct");
@@ -1208,7 +1190,7 @@ fn magpie_receipts_clear_list_prices_and_change_warehouse_evidence() {
     let before = drain(&mut baseline);
     drop(baseline);
     let uid = "fixture/claude/routed";
-    assert_eq!(before[uid].steps[0].cost.components["cache_read"], 0.0);
+    assert!(!before[uid].steps[0].billing.cache_unknown);
 
     let routing = fixture.root.join("routing");
     fs::create_dir(&routing).unwrap();
@@ -1223,8 +1205,6 @@ fn magpie_receipts_clear_list_prices_and_change_warehouse_evidence() {
     drop(input);
     let step = &flagged[uid].steps[0];
     assert!(step.billing.cache_unknown);
-    assert_eq!(step.cost.usd_est, None);
-    assert!(step.cost.components.is_empty());
     assert_eq!(flagged[uid].usage_coverage, crate::UsageCoverage::Partial);
     assert_ne!(
         flagged[uid].derivation.activity_generation,
@@ -1267,64 +1247,6 @@ fn magpie_receipts_clear_list_prices_and_change_warehouse_evidence() {
         })
         .collect();
     assert_eq!(logical_rows(&flagged), logical_rows(&expected));
-}
-
-#[test]
-fn rate_backfill_changes_list_estimates_without_reporting_a_charge() {
-    use crate::pricing::runtime::{CACHE_FILE, adapt, backfill_at, persist, read_cache};
-    use semon_asi::Cell;
-
-    let fixture = Fixture::new("rate-backfill");
-    fixture.seed("dated");
-    fixture.admit();
-    let from = chrono::DateTime::parse_from_rfc3339("2026-11-23T00:00:00Z")
-        .unwrap()
-        .timestamp_millis();
-    let observed = chrono::DateTime::parse_from_rfc3339("2026-11-25T00:00:00Z")
-        .unwrap()
-        .timestamp_millis();
-    let table = adapt(
-        include_bytes!("../../pricing/fixtures/models-dev.json"),
-        observed as u64,
-    )
-    .unwrap();
-    let path = fixture.root.join(CACHE_FILE);
-    persist(&path, &table).unwrap();
-    let mut baseline = fixture.open();
-    baseline.cache_unknown = CacheUnknown::default();
-    baseline.table = Arc::new(table);
-    let uid = "fixture/claude/dated";
-    let before = drain(&mut baseline);
-    assert_eq!(before[uid].steps[0].cost.usd_est, None);
-
-    let seed: Vec<_> = [("input", 3), ("output", 15)].map(|(kind, amount)| json!({
-        "provider": "anthropic",
-        "model": "claude-sonnet-4-5",
-        "selector": {"fast": false, "threshold": null, "kind": kind},
-        "valid_from": from,
-        "valid_to": observed,
-        "effective_date_source": "https://github.com/anomalyco/models.dev/blob/0123456789abcdef0123456789abcdef01234567/providers/anthropic/models/claude-sonnet-4-5.toml@2026-11-23T00:00:00Z",
-        "source": "models_dev",
-        "amount": amount,
-    })).to_vec();
-    let input = fixture.root.join("seed.json");
-    fs::write(&input, serde_json::to_vec(&seed).unwrap()).unwrap();
-    backfill_at(&path, &input, false).unwrap();
-
-    let mut reader = fixture.open();
-    reader.cache_unknown = CacheUnknown::default();
-    reader.table = Arc::new(read_cache(&path).unwrap());
-    let after = drain(&mut reader);
-    assert!(
-        after[uid].steps[0]
-            .cost
-            .usd_est
-            .is_some_and(|usd| (usd - 0.000105).abs() < 1e-12)
-    );
-    for session in [&before[uid], &after[uid]] {
-        let rows = project(session).unwrap().tables;
-        assert_eq!(rows["fact_session"][0]["reported_usd"], Cell::Float(None));
-    }
 }
 
 #[test]
@@ -1448,15 +1370,12 @@ fn copilot_session_fact_requires_committed_start_evidence() {
     let session = &sessions[&uid];
     assert_eq!(session.session.native_session_id, id);
     let rows = project(session).unwrap().tables;
-    assert_eq!(rows["fact_session"].len(), 1);
-    let row = &rows["fact_session"][0];
+    assert_eq!(rows["dim_session"].len(), 1);
+    let row = &rows["dim_session"][0];
     assert_eq!(row["session_uid"], Cell::Text(Some(uid.clone())));
     assert_eq!(row["step_count"], Cell::Integer(Some(0)));
     assert_eq!(row["step_coverage"], Cell::Text(Some("none".into())));
     assert_eq!(row["usage_coverage"], Cell::Text(Some("snapshot".into())));
-    assert_eq!(row["input_tokens"], Cell::Integer(None));
-    assert_eq!(row["output_tokens"], Cell::Integer(None));
-    assert_eq!(row["usd_est"], Cell::Float(None));
     assert_eq!(row["reported_usd"], Cell::Float(None));
     for table in ["fact_step", "fact_turn", "fact_tool_call"] {
         assert!(!rows.contains_key(table));
@@ -1549,29 +1468,7 @@ fn both_harnesses_preserve_evidence_turns_and_usage() {
     );
     assert_eq!(child.steps[0].turn_uid, "fixture/codex/codex-child/t/turn");
     assert_eq!(child.steps[0].usage_owner, Exclusive);
-    let family_costs = |rows: &BTreeMap<String, semon_asi::AdmittedSession>| {
-        crate::causal_trace::family_costs(rows.values().map(|session| {
-            let cost = session
-                .steps
-                .iter()
-                .filter(|step| step.usage_owner == Exclusive)
-                .map(|step| step.cost.usd_est)
-                .sum::<Option<f64>>();
-            (
-                session.session_uid.as_str(),
-                session.session.parent_session_uid.as_deref(),
-                cost,
-            )
-        }))
-        .into_iter()
-        .map(|(uid, cost)| (uid.to_owned(), cost))
-        .collect::<BTreeMap<_, _>>()
-    };
-    let totals = family_costs(&actual);
-    assert_eq!(totals, family_costs(&expected));
-    assert_eq!(root.steps[0].cost.usd_est, None);
-    assert_eq!(child.steps[0].cost.usd_est, None);
-    assert_eq!(totals[&root.session_uid], None);
+    assert_eq!(root.steps[0].model.provider.as_deref(), Some("openai"));
 }
 
 #[test]

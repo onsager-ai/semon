@@ -368,7 +368,7 @@ fn multi_machine_materialize_preserves_read_only_receiver_and_local_totals() {
     expected.sort();
     assert_eq!(rows["dim_machine"], expected);
     assert_eq!(live_session_rows(&store).len(), 4);
-    for table in ["fact_session", "fact_step"] {
+    for table in ["dim_session", "fact_step"] {
         let schema = semon_asi::schema::table(table).unwrap();
         let uid = schema
             .columns
@@ -1072,7 +1072,7 @@ fn received_analytics_requires_valid_facts_even_with_owner_name() {
         assert_eq!(after.partitions, before.partitions, "{case}");
         let rows = live_rows(&store);
         assert_eq!(rows["dim_machine"].len(), 2);
-        assert_eq!(rows["fact_session"].len(), 2);
+        assert_eq!(rows["dim_session"].len(), 2);
         assert!(!store.join("received-indexes").join(OWNER_MACHINE).exists());
     }
 }
@@ -1582,19 +1582,6 @@ fn local_namespace_matches_even_an_existing_manifest_without_origin_identities()
     assert_eq!(live_session_rows(&store).len(), 4);
 }
 
-fn mark_checkpoint_prices_old(store: &Path, namespace: &str) {
-    let mut manifest = semon_asi::read_manifest(store).unwrap().unwrap();
-    let checkpoint = manifest.checkpoints.get_mut(namespace).unwrap();
-    let mut saved: serde_json::Value = serde_json::from_str(checkpoint).unwrap();
-    saved["warehouse_versions"]["targets"]["price"] = "previous-price".into();
-    *checkpoint = serde_json::to_string(&saved).unwrap();
-    fs::write(
-        store.join("analytics/manifest.json"),
-        serde_json::to_vec(&manifest).unwrap(),
-    )
-    .unwrap();
-}
-
 fn publication_generations(store: &Path) -> std::collections::HashMap<String, i64> {
     let manifest = semon_asi::read_manifest(store).unwrap().unwrap();
     semon_asi::read_live_map(store, &manifest).unwrap()
@@ -1620,7 +1607,7 @@ fn add_claude_session(home: &fixture::Fixture, claude: &str, id: &str) {
 }
 
 #[test]
-fn capped_pass_publishes_live_sessions_before_resuming_repricing() {
+fn capped_pass_publishes_new_sessions_without_republishing_existing_rows() {
     let home = fixture::Fixture::new();
     let store = home.root.join("state/analytics-store");
     assert_success(materialize(&home));
@@ -1629,12 +1616,11 @@ fn capped_pass_publishes_live_sessions_before_resuming_repricing() {
     let namespace = semon_sessions::read_analytics_namespace(&home.root.join("state"))
         .unwrap()
         .unwrap();
-    mark_checkpoint_prices_old(&store, &namespace);
 
     let capped = ["--batch-sessions", "1", "--max-batches", "1"];
     let first = "00000000-0000-4000-8000-000000000003";
     add_claude_session(&home, "configured-claude", first);
-    assert!(assert_success(materialize_with(&home, &capped)).contains("more_work=true"));
+    assert!(assert_success(materialize_with(&home, &capped)).contains("more_work=false"));
     let after = publication_generations(&store);
     let first_uid = format!("{namespace}/claude/{first}");
     assert!(after.contains_key(&first_uid));
@@ -1642,13 +1628,12 @@ fn capped_pass_publishes_live_sessions_before_resuming_repricing() {
         assert_eq!(after[uid], *generation, "{uid}");
     }
 
-    // Start the background inventory, then interrupt it with another live arrival.
-    assert!(assert_success(materialize_with(&home, &capped)).contains("more_work=true"));
+    assert!(assert_success(materialize_with(&home, &capped)).contains("more_work=false"));
     let background = publication_generations(&store);
     assert_eq!(background[&first_uid], after[&first_uid]);
     let second = "00000000-0000-4000-8000-000000000004";
     add_claude_session(&home, "configured-claude", second);
-    assert!(assert_success(materialize_with(&home, &capped)).contains("more_work=true"));
+    assert!(assert_success(materialize_with(&home, &capped)).contains("more_work=false"));
     let delta = publication_generations(&store);
     let second_uid = format!("{namespace}/claude/{second}");
     assert!(delta.contains_key(&second_uid));
@@ -1661,20 +1646,16 @@ fn capped_pass_publishes_live_sessions_before_resuming_repricing() {
     assert_eq!(finished[&first_uid], delta[&first_uid]);
     assert_eq!(finished[&second_uid], delta[&second_uid]);
     for (uid, generation) in before {
-        assert!(finished[&uid] > generation, "{uid}");
+        assert_eq!(finished[&uid], generation, "{uid}");
     }
 }
 
 #[test]
-fn shared_capped_pass_publishes_the_second_origins_delta_before_repricing() {
+fn shared_capped_pass_publishes_the_second_origins_delta() {
     let home = receiver_fixture();
     let store = home.root.join("state/analytics-store");
     let shared = ["--machines", "received", "--exclude-machine", HOST_MACHINE];
     assert_success(materialize_with(&home, &shared));
-    let local = semon_sessions::read_analytics_namespace(&home.root.join("state"))
-        .unwrap()
-        .unwrap();
-    mark_checkpoint_prices_old(&store, &local);
     let before = publication_generations(&store);
     assert_eq!(before.len(), 3);
     let id = "00000000-0000-4000-8000-000000000003";
@@ -1688,7 +1669,11 @@ fn shared_capped_pass_publishes_the_second_origins_delta_before_repricing() {
         &["--batch-sessions", "1", "--max-batches", "1"],
     ]
     .concat();
-    assert!(assert_success(materialize_with(&home, &capped)).contains("more_work=true"));
+    let stdout = assert_success(materialize_with(&home, &capped));
+    assert!(
+        stdout.contains("status=complete batches=1 more_work=false"),
+        "{stdout}"
+    );
     let after = publication_generations(&store);
     assert_eq!(after.len(), before.len() + 1);
     assert!(after.keys().any(|uid| uid.ends_with(id)));
@@ -1722,7 +1707,7 @@ fn shared_batches_give_each_origin_a_turn() {
         "{stdout}"
     );
     let rows = live_rows(&store);
-    assert_eq!(rows["fact_session"].len(), 2);
+    assert_eq!(rows["dim_session"].len(), 2);
     assert!(
         rows["dim_machine"]
             .iter()
@@ -1782,7 +1767,7 @@ fn a_rename_does_not_spend_the_next_origins_batch() {
             .iter()
             .any(|row| row[1] == "remote-host")
     );
-    assert_eq!(rows["fact_session"].len(), 2);
+    assert_eq!(rows["dim_session"].len(), 2);
     let manifest = semon_asi::read_manifest(&store).unwrap().unwrap();
     for (namespace, identity) in prior_identities {
         assert_eq!(manifest.origin_identities[&namespace], identity);
@@ -1957,7 +1942,7 @@ fn live_session_rows(root: &Path) -> BTreeMap<String, Vec<String>> {
     for entry in partitions
         .values()
         .flat_map(|partition| &partition.files)
-        .filter(|file| file.table == "fact_session")
+        .filter(|file| file.table == "dim_session")
     {
         let file = fs::File::open(root.join("analytics").join(&entry.path)).unwrap();
         for batch in ParquetRecordBatchReaderBuilder::try_new(file)
@@ -2007,7 +1992,7 @@ fn live_session_rows(root: &Path) -> BTreeMap<String, Vec<String>> {
 
 #[test]
 fn materialize_admits_copilot_without_inventing_steps_or_fresh_usage() {
-    use semon_asi::schema::FACT_SESSION;
+    use semon_asi::schema::DIM_SESSION;
     use serde_json::json;
     use std::io::Write;
 
@@ -2031,14 +2016,14 @@ fn materialize_admits_copilot_without_inventing_steps_or_fresh_usage() {
         );
         let rows = live_rows(&home.root.join("state/analytics-store"));
         let column = |name| {
-            FACT_SESSION
+            DIM_SESSION
                 .columns
                 .iter()
                 .position(|column| column.name == name)
                 .unwrap()
         };
         let suffix = format!("/copilot/{id}");
-        let copilot: Vec<_> = rows["fact_session"]
+        let copilot: Vec<_> = rows["dim_session"]
             .iter()
             .filter(|row| row[column("session_uid")].ends_with(&suffix))
             .collect();
@@ -2048,20 +2033,7 @@ fn materialize_admits_copilot_without_inventing_steps_or_fresh_usage() {
         assert_eq!(row[column("step_coverage")], "none");
         assert_eq!(row[column("usage_coverage")], coverage);
         assert_eq!(row[column("source_status")], "complete");
-        for name in [
-            "input_tokens",
-            "output_tokens",
-            "cache_read_tokens",
-            "cache_write_5m_tokens",
-            "cache_write_1h_tokens",
-            "reasoning_tokens",
-            "web_search_requests",
-            "usd_est",
-            "reported_usd",
-            "model_ms",
-        ] {
-            assert!(row[column(name)].is_empty(), "{name} must be null");
-        }
+        assert!(row[column("reported_usd")].is_empty());
         for table in ["fact_step", "fact_turn", "fact_tool_call"] {
             assert!(
                 rows[table]
@@ -2260,13 +2232,24 @@ fn warehouse_cutover_preserves_published_rows_and_export() {
             }
         }
     }
+    let output = home
+        .command(env!("CARGO_BIN_EXE_semon"))
+        .args(["analytics", "publish-prices", "--cache"])
+        .arg(&options.cache)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     let mut expected = live_rows(&store_root);
     assert_eq!(
         expected["dim_machine"],
         vec![vec![binding.namespace.clone(), binding.namespace.clone()]]
     );
     expected.get_mut("dim_machine").unwrap()[0][1] = "cutover-host".to_owned();
-    assert_eq!(expected["fact_session"].len(), 2);
+    assert_eq!(expected["dim_session"].len(), 2);
     assert_eq!(expected["fact_label"].len(), 1);
     assert!(expected["fact_label"][0].contains(&"human:fixture".to_owned()));
     assert!(!format!("{expected:?}").contains("PRIVATE-LABEL-MECHANISM"));
@@ -2352,7 +2335,7 @@ fn query_cutover_rows(home: &fixture::Fixture, cache: &Path) -> serde_json::Valu
 fn late_claude_continuation_counts_usage_once() {
     use std::io::Write;
 
-    use semon_asi::schema::{FACT_SESSION, FACT_STEP, Table};
+    use semon_asi::schema::{DIM_SESSION, FACT_STEP, Table};
     use serde_json::json;
 
     let home = fixture::Fixture::new();
@@ -2399,27 +2382,18 @@ fn late_claude_continuation_counts_usage_once() {
         live_rows(&store)
     };
     let claude_totals = |rows: &BTreeMap<String, Vec<Vec<String>>>| {
-        rows["fact_session"]
+        rows["dim_session"]
             .iter()
-            .filter(|row| row[column(&FACT_SESSION, "session_uid")].contains("/claude/"))
+            .filter(|row| row[column(&DIM_SESSION, "session_uid")].contains("/claude/"))
             .map(|row| {
-                (
-                    row[column(&FACT_SESSION, "step_count")]
-                        .parse::<usize>()
-                        .unwrap(),
-                    row[column(&FACT_SESSION, "usd_est")].clone(),
-                )
+                row[column(&DIM_SESSION, "step_count")]
+                    .parse::<usize>()
+                    .unwrap()
             })
             .collect::<Vec<_>>()
     };
     let before = publish();
-    let separate = claude_totals(&before);
-    assert_eq!(separate.len(), 2);
-    assert!(
-        separate
-            .iter()
-            .all(|(count, cost)| *count == 1 && cost.is_empty())
-    );
+    assert_eq!(claude_totals(&before), vec![1, 1]);
 
     let mut file = fs::OpenOptions::new()
         .append(true)
@@ -2434,7 +2408,7 @@ fn late_claude_continuation_counts_usage_once() {
     .unwrap();
     drop(file);
     let after = publish();
-    assert_eq!(claude_totals(&after), vec![(2, String::new())]);
+    assert_eq!(claude_totals(&after), vec![2]);
     let steps: Vec<_> = after["fact_step"]
         .iter()
         .filter(|row| row[column(&FACT_STEP, "session_uid")].contains("/claude/"))
@@ -2482,7 +2456,7 @@ fn bounded_materialization_resumes_without_republishing_and_matches_one_shot_row
     let expected = live_rows(&store);
     let one_shot = semon_asi::read_manifest(&store).unwrap().unwrap();
     assert_eq!(live_session_rows(&store).len(), 5);
-    assert_eq!(one_shot.generation, 1);
+    assert_eq!(one_shot.generation, 2);
     // Keep the same native index, namespace and source paths for both cold reads.
     fs::rename(&store, state.join("one-shot-store")).unwrap();
     let mut published = std::collections::HashMap::new();
@@ -2604,7 +2578,7 @@ fn bounded_materialization_admits_sources_after_index_rebuild() {
 
 #[test]
 fn bounded_materialization_admits_sources_when_checkpoint_evidence_changes() {
-    for change in ["cache receipts", "historical price custody"] {
+    for change in ["cache receipts", "rules version"] {
         let home = fixture::Fixture::new();
         pause_warehouse_inventory(&home);
         if change == "cache receipts" {
@@ -2617,10 +2591,7 @@ fn bounded_materialization_admits_sources_when_checkpoint_evidence_changes() {
             let mut manifest = semon_asi::read_manifest(&store).unwrap().unwrap();
             let checkpoint = manifest.checkpoints.values_mut().next().unwrap();
             let mut saved: serde_json::Value = serde_json::from_str(checkpoint).unwrap();
-            // Model a checkpoint written with a historical custody export that
-            // has since been removed. Only the checkpoint needs the old version.
-            saved["warehouse_versions"]["historical_prices"] =
-                serde_json::Value::String("custody-v5:previous".into());
+            saved["warehouse_versions"]["targets"]["rules"] = serde_json::json!(0);
             *checkpoint = serde_json::to_string(&saved).unwrap();
             fs::write(
                 store.join("analytics/manifest.json"),
@@ -3057,7 +3028,7 @@ fn materialize_namespace_refusal_preserves_crash_leftovers() {
         let before = fs::read(&manifest).unwrap();
         let leftovers = [
             analytics.join("manifest.json.tmp"),
-            analytics.join("fact_session/g999999.parquet"),
+            analytics.join("dim_session/g999999.parquet"),
             analytics.join("live/g999999.parquet"),
         ];
         for path in &leftovers {

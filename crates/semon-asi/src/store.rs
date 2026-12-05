@@ -79,7 +79,6 @@ impl<T: Clock + ?Sized> Clock for Arc<T> {
 pub struct Versions {
     pub transform: u32,
     pub rules: u32,
-    pub price: String,
 }
 
 /// A session whose native source is gone. Its rows and versions are kept.
@@ -694,6 +693,49 @@ impl Store<SystemClock> {
     pub fn open(root: &Path) -> Result<Self> {
         Self::open_with_clock(root, SystemClock)
     }
+
+    /// Update an existing catalog under the writer lock without loading session live maps.
+    pub fn publish_prices_with_lock(
+        lock: WriterLock,
+        version: &str,
+        rates: &[crate::input::Price],
+        custody_bundle: Option<&Path>,
+    ) -> Result<u64> {
+        let analytics = lock.root.join(ANALYTICS_DIR);
+        let (manifest, _) = read_manifest_with_mtime(&lock.root)?.ok_or_else(|| {
+            Error::invalid("materialize the analytics store before publishing prices")
+        })?;
+        let custody = custody_bundle
+            .map(|bundle| {
+                let namespace = crate::export::read_receipt(bundle)?.source_namespace;
+                let incarnation =
+                    manifest
+                        .origin_incarnations
+                        .get(&namespace)
+                        .ok_or_else(|| {
+                            Error::invalid("custody producer is absent from the analytics store")
+                        })?;
+                crate::historical_prices::HistoricalPrices::read(bundle, &namespace, incarnation)
+            })
+            .transpose()?;
+        let mut store = Self {
+            analytics,
+            clock: SystemClock,
+            manifest,
+            index: LiveIndex::default(),
+            recovery_needed: std::cell::Cell::new(true),
+            partitions: BTreeMap::new(),
+            origin_identity: None,
+            #[cfg(test)]
+            fault: None,
+            lock,
+        };
+        store.publish_prices(version, rates)?;
+        if let Some(custody) = custody {
+            store.publish_price_overrides(custody.override_rows())?;
+        }
+        Ok(store.manifest.generation)
+    }
 }
 
 impl<C: Clock> Store<C> {
@@ -859,6 +901,66 @@ impl<C: Clock> Store<C> {
         let staged = self.stage(update)?;
         let generation = staged.manifest.generation;
         self.install(staged)?;
+        Ok(generation)
+    }
+
+    /// Replace the active catalog independently of session publication.
+    pub fn publish_prices(
+        &mut self,
+        price_version: &str,
+        rates: &[crate::input::Price],
+    ) -> Result<u64> {
+        use crate::schema::DIM_PRICE;
+        if self.manifest.active_price_version.as_deref() == Some(price_version)
+            && self.manifest.files_of(DIM_PRICE.name).next().is_some()
+        {
+            return Ok(self.manifest.generation);
+        }
+        let batch = crate::publish::price_batch(price_version, rates)?;
+        self.publish_price_dimension(&DIM_PRICE, &batch, Some(price_version))
+    }
+
+    /// Replace the catalog of verified step overrides.
+    pub fn publish_price_overrides(
+        &mut self,
+        overrides: &[crate::historical_prices::PriceOverrideRow],
+    ) -> Result<u64> {
+        let batch = crate::publish::override_batch(overrides)?;
+        self.publish_price_dimension(&crate::schema::DIM_PRICE_OVERRIDE, &batch, None)
+    }
+
+    fn publish_price_dimension(
+        &mut self,
+        table: &'static Table,
+        batch: &RecordBatch,
+        price_version: Option<&str>,
+    ) -> Result<u64> {
+        self.prepare_files()?;
+        let mut manifest = self.manifest.clone();
+        manifest.generation += 1;
+        let generation = manifest.generation;
+        manifest.global_files.retain(|file| {
+            if file.table == table.name {
+                manifest.unpublished.entry(file.path.clone()).or_default();
+                false
+            } else {
+                true
+            }
+        });
+        let path = format!("{}/g{generation}.parquet", table.name);
+        manifest.global_files.push(write_level0(
+            &self.analytics,
+            table,
+            batch,
+            path,
+            generation,
+        )?);
+        if let Some(version) = price_version {
+            manifest.active_price_version = Some(version.to_owned());
+        }
+        self.publish_manifest(manifest, None)?;
+        self.recovery_needed.set(false);
+        self.stamp_unpublication()?;
         Ok(generation)
     }
 
@@ -1449,7 +1551,7 @@ impl Slice {
 struct Incoming {
     events: HashMap<String, BTreeMap<String, Slice>>,
     sessions: HashMap<String, Slice>,
-    starts: HashMap<String, (Option<String>, Option<String>)>,
+    starts: HashMap<String, String>,
 }
 
 impl Incoming {
@@ -1481,12 +1583,7 @@ impl Incoming {
                     .or_default(),
                 PartitionKind::SessionGrain(_) => {
                     if dt != UNKNOWN_DT {
-                        let starts = self.starts.entry(uid.to_owned()).or_default();
-                        match item.table.name {
-                            "dim_session" => starts.0 = Some(dt),
-                            "fact_session" => starts.1 = Some(dt),
-                            _ => {}
-                        }
+                        self.starts.insert(uid.to_owned(), dt);
                     }
                     self.sessions.entry(uid.to_owned()).or_default()
                 }
@@ -1499,7 +1596,7 @@ impl Incoming {
 
     fn session_dt(&self, uid: &str) -> String {
         choose_session_dt(
-            self.starts.get(uid),
+            self.starts.get(uid).map(String::as_str),
             self.events
                 .get(uid)
                 .and_then(|dates| dates.keys().next().map(String::as_str)),
@@ -1507,15 +1604,8 @@ impl Incoming {
     }
 }
 
-pub(crate) fn choose_session_dt(
-    starts: Option<&(Option<String>, Option<String>)>,
-    earliest: Option<&str>,
-) -> String {
-    starts
-        .and_then(|(dim, fact)| dim.as_deref().or(fact.as_deref()))
-        .or(earliest)
-        .unwrap_or(UNKNOWN_DT)
-        .to_owned()
+pub(crate) fn choose_session_dt(start: Option<&str>, earliest: Option<&str>) -> String {
+    start.or(earliest).unwrap_or(UNKNOWN_DT).to_owned()
 }
 
 pub(crate) fn time_column<'a>(
@@ -1824,7 +1914,7 @@ fn decode_manifest(bytes: &[u8]) -> Result<Manifest> {
     Ok(manifest)
 }
 
-fn write_level0(
+pub(crate) fn write_level0(
     analytics: &Path,
     table: &Table,
     batch: &RecordBatch,
@@ -2040,7 +2130,7 @@ fn discard_directory(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::schema::{DIM_PRICE, DIM_REPO, FACT_LABEL, FACT_SESSION, FACT_STEP};
+    use crate::schema::{DIM_PRICE, DIM_REPO, DIM_SESSION, FACT_LABEL, FACT_STEP};
     use crate::testutil::{
         FACT_TABLES, TestClock, all_rows, live_steps, replace_column, rows_of, sample, update,
         update_all,
@@ -2103,7 +2193,7 @@ mod tests {
 
     fn g2_bytes(dir: &Path) -> Vec<(String, Vec<u8>)> {
         let mut files = Vec::new();
-        for table in ["fact_step", "fact_session", "live"] {
+        for table in ["fact_step", "dim_session", "live"] {
             let path = dir.join(format!("analytics/{table}/dt=1970-01-01/g2.parquet"));
             files.push((table.to_owned(), fs::read(path).unwrap()));
         }
@@ -2287,7 +2377,7 @@ mod tests {
         assert_eq!(step.bytes, on_disk.len());
         assert!(
             dir.path()
-                .join("analytics/fact_session/dt=1970-01-01/g1.parquet")
+                .join("analytics/dim_session/dt=1970-01-01/g1.parquet")
                 .is_file()
         );
 
@@ -2318,10 +2408,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut store = open(dir.path(), &TestClock::new(10 * DAY));
         let mut original = update(&[(S1, 3)], "stable", 0);
-        original.tables.push(TableBatch {
-            table: &crate::schema::DIM_SESSION,
-            batch: sample(&crate::schema::DIM_SESSION, &[(S1, 1)], "stable", 0),
-        });
         set_times(
             &mut original,
             "fact_step",
@@ -2378,13 +2464,13 @@ mod tests {
         let mut store = open(dir.path(), &TestClock::new(0));
         let mut change = update(&[(S1, 1)], "stable", 0);
         set_times(&mut change, "fact_step", "ts", vec![None]);
-        set_times(&mut change, "fact_session", "started_at", vec![None]);
+        set_times(&mut change, "dim_session", "started_at", vec![None]);
         store.publish(&change).unwrap();
         assert_eq!(store.index.session_dt[S1], UNKNOWN_DT);
         assert_eq!(store.partition_live(UNKNOWN_DT)[S1].event_gen, Some(1));
 
         set_times(&mut change, "fact_step", "ts", vec![Some(2 * DAY)]);
-        set_times(&mut change, "fact_session", "started_at", vec![Some(DAY)]);
+        set_times(&mut change, "dim_session", "started_at", vec![Some(DAY)]);
         store.publish(&change).unwrap();
         assert!(store.partition_live(UNKNOWN_DT).is_empty());
         assert_eq!(store.index.session_dt[S1], "1970-01-02");
@@ -2871,7 +2957,7 @@ mod tests {
         let mut store = open(dir.path(), &TestClock::new(0));
         let mut wrong = update(&[(S1, 1)], "a", 0);
         wrong.tables.truncate(1);
-        wrong.tables[0].table = &FACT_SESSION;
+        wrong.tables[0].table = &DIM_SESSION;
         assert!(matches!(store.publish(&wrong), Err(Error::Invalid(_))));
     }
 

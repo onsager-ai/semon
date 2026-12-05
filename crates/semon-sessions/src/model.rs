@@ -891,7 +891,7 @@ impl ActivityInputs {
         self,
         key: String,
         shared: &crate::claude_usage::Shared,
-        table: Arc<crate::pricing::EffectiveTable>,
+        table: Option<Arc<crate::pricing::EffectiveTable>>,
     ) -> events::store::session_activity::Projection {
         events::store::session_activity::Projection::derive(
             key,
@@ -2714,7 +2714,7 @@ impl<'a> Builder<'a> {
         Ok(Some(inputs.derive(
             session.key.clone(),
             &shared,
-            crate::pricing::snapshot(),
+            Some(crate::pricing::snapshot()),
         )))
     }
 

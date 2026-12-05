@@ -87,7 +87,7 @@ ANTI_TURNS = r"""
         coalesce(t.cached_input_tokens, 0) AS cache_read_tokens,
         coalesce(t.cache_creation_tokens, 0) AS cache_write_tokens,
         t.usd_est
- FROM fact_turn t JOIN dim_session s USING (session_uid)
+ FROM v_turn_cost t JOIN dim_session s USING (session_uid)
  LEFT JOIN dim_machine m ON m.machine_key = s.machine_key
  LEFT JOIN origin_hosts origin ON origin.machine_key = s.machine_key
  LEFT JOIN anti_thread_lookup thread ON thread.session_uid = t.session_uid AND thread.run_id = t.run_id
@@ -155,7 +155,7 @@ period_steps AS (
         {STEP_CONTEXT} AS context_threshold,
         f.input_tokens, f.output_tokens, f.cache_read_tokens,
         f.cache_write_5m_tokens, f.cache_write_1h_tokens, f.usd_est
- FROM fact_step f JOIN dim_session s USING (session_uid)
+ FROM v_step_cost f JOIN dim_session s USING (session_uid)
  LEFT JOIN dim_machine m ON m.machine_key = s.machine_key
  LEFT JOIN origin_hosts origin ON origin.machine_key = s.machine_key
  LEFT JOIN step_thread_lookup thread ON thread.machine_key = origin.unique_hostname
@@ -211,7 +211,7 @@ SELECT f.step_uid, m.display_name AS host, s.machine_key, s.harness_key, s.nativ
        f.model_key, f.cache_unknown, f.usd_est IS NOT NULL AS is_priced, {STEP_CONTEXT} AS context_threshold,
        f.input_tokens, f.output_tokens, f.cache_read_tokens, f.cache_write_5m_tokens,
        f.cache_write_1h_tokens, f.usd_est
-FROM fact_step f JOIN dim_session s USING (session_uid)
+FROM v_step_cost f JOIN dim_session s USING (session_uid)
 LEFT JOIN dim_machine m ON m.machine_key = s.machine_key
 WHERE f.date_key = CAST(? AS INTEGER) AND f.usage_owner = 'exclusive'
   AND s.harness_key IN ('claude', 'codex') AND f.step_uid > ?
