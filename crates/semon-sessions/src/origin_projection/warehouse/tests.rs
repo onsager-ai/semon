@@ -11,7 +11,7 @@ use semon_asi::{Store, Versions, project, publish_cycle};
 use serde_json::json;
 
 use super::*;
-use crate::origin_projection::SqliteAnalyticsInput;
+use crate::origin_projection::{InventoryWalks, SqliteAnalyticsInput};
 
 const NAMESPACE: &str = "fixture";
 const BUDGET: InputBudget = InputBudget {
@@ -1749,7 +1749,7 @@ fn concurrent_admission_matches_single_run() {
 }
 
 #[test]
-fn next_inventory_reflects_replacement_and_committed_withdrawal() {
+fn delta_reflects_replacement_and_committed_withdrawal() {
     let fixture = Fixture::new("withdrawal");
     let path = fixture.seed("replace");
     fixture.admit();
@@ -1789,12 +1789,403 @@ fn next_inventory_reflects_replacement_and_committed_withdrawal() {
     assert_eq!(drain(&mut fixture.open()).len(), 1);
     producer.retain(&BTreeSet::new(), &mut false);
     let mut input = fixture.open();
+    let batch = input
+        .read_admitted(Some(&store.manifest().checkpoints[NAMESPACE]), BUDGET)
+        .unwrap();
+    assert_eq!(batch.reconciliation, Reconciliation::Incremental);
     assert!(matches!(
-        input.read_admitted(Some(&store.manifest().checkpoints[NAMESPACE]), BUDGET)
-            .unwrap().reconciliation,
-        Reconciliation::ReplaceNamespace { session_uids } if session_uids.is_empty()
+        batch.changes.as_slice(),
+        [SessionChange::SourceMissing { session_uid, .. }] if session_uid == uid
     ));
     publish(&mut store);
     assert!(store.live_map().contains_key(uid));
     assert!(store.manifest().source_missing.contains_key(uid));
+}
+
+#[cfg(unix)]
+#[test]
+fn single_source_lifecycle_changes_stay_incremental() {
+    for operation in [
+        "identical",
+        "replace",
+        "truncate",
+        "rotate",
+        "rename",
+        "delete",
+    ] {
+        let fixture = Fixture::new(operation);
+        let path = fixture.seed("changed");
+        let unaffected = fixture.seed("unaffected");
+        if matches!(operation, "identical" | "replace") {
+            // Keep the replacement edit outside both 4 KiB end windows.
+            let padding = "x".repeat(8192);
+            let content = fs::read_to_string(&path).unwrap().replace(
+                "PRIVATE-P4-FIXTURE",
+                &format!("{padding}PRIVATE-P4-FIXTURE{padding}"),
+            );
+            fs::write(&path, content).unwrap();
+        }
+        fixture.admit();
+        let mut input = fixture.open();
+        let initial = input.read_admitted(None, InputBudget::default()).unwrap();
+        assert!(initial.complete);
+        let mut checkpoint = decode_checkpoint(&initial.checkpoint).unwrap();
+        // Count walks started after the initial publication.
+        checkpoint.inventory_walks = Default::default();
+        let revision = input.revision;
+        let invalidated_at = input.invalidated_at;
+        let source_at_path = |input: &WarehouseAnalyticsInput| -> (i64, Ledger) {
+            input
+                .connection
+                .query_row(
+                    "SELECT source,ledger FROM warehouse_current JOIN warehouse_source USING(source)
+                     WHERE path=?1",
+                    [path.to_str().unwrap()],
+                    |row| Ok((row.get(0)?, row.get::<_, String>(1)?)),
+                )
+                .map(|(source, ledger)| (source, serde_json::from_str(&ledger).unwrap()))
+                .unwrap()
+        };
+        let (source, ledger) = source_at_path(&input);
+        drop(input);
+
+        let moved = path.with_file_name("renamed.jsonl");
+        let bytes = fs::read_to_string(&path).unwrap();
+        match operation {
+            "identical" | "replace" => {
+                let replacement = path.with_extension("tmp");
+                let content = if operation == "replace" {
+                    bytes.replace("PRIVATE-P4-FIXTURE", "PRIVATE-P4-UPDATED")
+                } else {
+                    bytes.clone()
+                };
+                assert_eq!(content.len(), bytes.len());
+                fs::write(&replacement, content).unwrap();
+                fs::rename(replacement, &path).unwrap();
+            }
+            "truncate" => {
+                let end = bytes.find('\n').unwrap() + 1;
+                OpenOptions::new()
+                    .write(true)
+                    .open(&path)
+                    .unwrap()
+                    .set_len(end as u64)
+                    .unwrap();
+            }
+            "rotate" => {
+                fs::rename(&path, path.with_extension("rotated")).unwrap();
+                fs::write(&path, []).unwrap();
+                append(&path, "changed", 2);
+            }
+            "rename" => fs::rename(&path, &moved).unwrap(),
+            "delete" => fs::remove_file(&path).unwrap(),
+            _ => unreachable!(),
+        }
+        fixture.admit();
+        if matches!(operation, "rename" | "delete") {
+            let namespace = Namespace::new("local").unwrap();
+            let mut producer = sqlite::open_index(&fixture.options, &namespace).unwrap();
+            producer.begin_full_scan().unwrap();
+            let mut seen = BTreeSet::from([unaffected.to_string_lossy().into_owned()]);
+            if operation == "rename" {
+                seen.insert(moved.to_string_lossy().into_owned());
+            }
+            producer.retain(&seen, &mut false);
+        }
+
+        let mut input = fixture.open();
+        assert_eq!(input.invalidated_at, invalidated_at, "{operation}");
+        if operation == "identical" {
+            let (next_source, next_ledger) = source_at_path(&input);
+            assert_eq!(next_source, source);
+            assert_ne!(next_ledger.stat.ino, ledger.stat.ino);
+            assert_eq!(next_ledger.stat, events::Stat::of(&path).unwrap());
+            assert_eq!(input.revision, revision);
+        } else if matches!(operation, "replace" | "truncate" | "rotate") {
+            let (next_source, next_ledger) = source_at_path(&input);
+            assert_ne!(next_source, source, "{operation}");
+            assert_ne!(next_ledger.prefix, ledger.prefix, "{operation}");
+            if operation == "replace" {
+                assert_eq!(next_ledger.tail, ledger.tail);
+            }
+        }
+        let mut checkpoint = encode_checkpoint(&checkpoint).unwrap();
+        let mut admitted = Vec::new();
+        let mut missing = Vec::new();
+        // A rename pages across the new owner and the old missing identity.
+        for page in 0..2 {
+            let batch = input.read_admitted(Some(&checkpoint), BUDGET).unwrap();
+            assert_eq!(
+                batch.reconciliation,
+                Reconciliation::Incremental,
+                "{operation}"
+            );
+            checkpoint = batch.checkpoint;
+            let walks = decode_checkpoint(&checkpoint).unwrap().inventory_walks;
+            assert_eq!((walks.started, walks.fallbacks), (0, 0), "{operation}");
+            for change in batch.changes {
+                match change {
+                    SessionChange::Admitted(session) => admitted.push(session.session_uid),
+                    SessionChange::SourceRestored { .. } => {}
+                    SessionChange::SourceMissing { session_uid, .. } => missing.push(session_uid),
+                    other => panic!("{operation}: {other:?}"),
+                }
+            }
+            if batch.complete {
+                break;
+            }
+            assert_eq!(page, 0, "{operation} did not finish in two pages");
+        }
+        let expected = match operation {
+            "identical" => (None, None),
+            "rename" => (
+                Some("fixture/claude/renamed"),
+                Some("fixture/claude/changed"),
+            ),
+            "delete" => (None, Some("fixture/claude/changed")),
+            _ => (Some("fixture/claude/changed"), None),
+        };
+        assert_eq!(
+            admitted,
+            expected.0.into_iter().collect::<Vec<_>>(),
+            "{operation}"
+        );
+        assert_eq!(
+            missing,
+            expected.1.into_iter().collect::<Vec<_>>(),
+            "{operation}"
+        );
+    }
+}
+
+#[test]
+fn delta_resumes_after_a_paged_source_retirement() {
+    let fixture = Fixture::new("paged-source-retirements");
+    let first = fixture.seed("first");
+    let second = fixture.seed("second");
+    fixture.admit();
+    let initial = fixture
+        .open()
+        .read_admitted(None, InputBudget::default())
+        .unwrap();
+    assert!(initial.complete);
+    let mut checkpoint = decode_checkpoint(&initial.checkpoint).unwrap();
+    checkpoint.inventory_walks = Default::default();
+    let mut checkpoint = encode_checkpoint(&checkpoint).unwrap();
+
+    fs::remove_file(first).unwrap();
+    fs::remove_file(second).unwrap();
+    let namespace = Namespace::new("local").unwrap();
+    let mut producer = sqlite::open_index(&fixture.options, &namespace).unwrap();
+    producer.begin_full_scan().unwrap();
+    producer.retain(&BTreeSet::new(), &mut false);
+
+    let mut missing = BTreeSet::new();
+    for complete in [false, true] {
+        let batch = fixture
+            .open()
+            .read_admitted(Some(&checkpoint), BUDGET)
+            .unwrap();
+        assert_eq!(batch.complete, complete);
+        assert_eq!(batch.reconciliation, Reconciliation::Incremental);
+        let [SessionChange::SourceMissing { session_uid, .. }] = batch.changes.as_slice() else {
+            panic!("expected one source retirement, got {:?}", batch.changes);
+        };
+        assert!(missing.insert(session_uid.clone()));
+        checkpoint = batch.checkpoint;
+        let saved = decode_checkpoint(&checkpoint).unwrap();
+        assert_eq!(saved.inventory_walks, InventoryWalks::default());
+        if !complete {
+            assert!(matches!(
+                saved.cursor,
+                Cursor::WarehouseDelta { after_owner, after_ts: Some(0), .. } if after_owner < 0
+            ));
+        }
+    }
+    assert_eq!(
+        missing,
+        BTreeSet::from([
+            "fixture/claude/first".into(),
+            "fixture/claude/second".into()
+        ])
+    );
+}
+
+#[test]
+fn delta_reports_a_live_alias_withdrawn_before_the_merge_is_published() {
+    let fixture = Fixture::new("withdraw-unpublished-lineage-member");
+    let root = fixture.seed("a-original");
+    let continued = fixture.seed("z-resumed");
+    fixture.admit();
+    let mut store = Store::open(&fixture.root.join("warehouse-analytics")).unwrap();
+    let publish = |store: &mut Store| {
+        assert!(
+            publish_cycle(
+                store,
+                &mut fixture.open(),
+                NAMESPACE,
+                Versions::default(),
+                InputBudget::default(),
+            )
+            .unwrap()
+            .complete
+        );
+    };
+    publish(&mut store);
+    let uid = "fixture/claude/z-resumed";
+    assert!(store.live_map().contains_key(uid));
+    let mut checkpoint = decode_checkpoint(&store.manifest().checkpoints[NAMESPACE]).unwrap();
+    checkpoint.inventory_walks = Default::default();
+    let checkpoint = encode_checkpoint(&checkpoint).unwrap();
+
+    let mut log = OpenOptions::new().append(true).open(&root).unwrap();
+    writeln!(
+        log,
+        "{}",
+        json!({"type":"continued-in", "sessionId":"a-original", "continuedInSessionId":"z-resumed",
+               "timestamp":"2026-11-24T00:02:00Z"})
+    )
+    .unwrap();
+    drop(log);
+    fixture.admit();
+    let merged = fixture
+        .open()
+        .read_admitted(Some(&checkpoint), InputBudget::default())
+        .unwrap();
+    assert!(merged.changes.iter().any(
+        |change| matches!(change, SessionChange::Removed { session_uid } if session_uid == uid)
+    ));
+
+    fs::remove_file(continued).unwrap();
+    let namespace = Namespace::new("local").unwrap();
+    let mut producer = sqlite::open_index(&fixture.options, &namespace).unwrap();
+    producer.begin_full_scan().unwrap();
+    producer.retain(
+        &BTreeSet::from([root.to_string_lossy().into_owned()]),
+        &mut false,
+    );
+    let retired = fixture
+        .open()
+        .read_admitted(Some(&checkpoint), InputBudget::default())
+        .unwrap();
+    assert!(retired.complete);
+    assert_eq!(retired.reconciliation, Reconciliation::Incremental);
+    assert_eq!(
+        decode_checkpoint(&retired.checkpoint)
+            .unwrap()
+            .inventory_walks,
+        InventoryWalks::default()
+    );
+    assert!(retired.changes.iter().any(
+        |change| matches!(change, SessionChange::SourceMissing { session_uid, .. } if session_uid == uid)
+    ));
+    publish(&mut store);
+    assert!(store.manifest().source_missing.contains_key(uid));
+}
+
+#[test]
+fn withdrawal_of_the_highest_source_keeps_a_paused_delta_resumable() {
+    let fixture = Fixture::new("withdrawal-during-delta");
+    let first = fixture.seed("first");
+    fixture.admit();
+    let last = fixture.seed("last");
+    fixture.admit();
+    let initial = fixture
+        .open()
+        .read_admitted(None, InputBudget::default())
+        .unwrap();
+    assert!(initial.complete);
+
+    append(&first, "first", 2);
+    append(&last, "last", 3);
+    fixture.admit();
+    let mut input = fixture.open();
+    let paused = input
+        .read_admitted(Some(&initial.checkpoint), BUDGET)
+        .unwrap();
+    assert!(!paused.complete);
+    assert!(matches!(
+        decode_checkpoint(&paused.checkpoint).unwrap().cursor,
+        Cursor::WarehouseDelta { after_owner, .. } if after_owner == input.through
+    ));
+    drop(input);
+
+    fs::remove_file(last).unwrap();
+    let namespace = Namespace::new("local").unwrap();
+    let mut producer = sqlite::open_index(&fixture.options, &namespace).unwrap();
+    producer.begin_full_scan().unwrap();
+    producer.retain(
+        &BTreeSet::from([first.to_string_lossy().into_owned()]),
+        &mut false,
+    );
+
+    let mut input = fixture.open();
+    let rest = input
+        .read_admitted(Some(&paused.checkpoint), BUDGET)
+        .unwrap();
+    assert_eq!(rest.reconciliation, Reconciliation::Incremental);
+    assert!(matches!(
+        rest.changes.as_slice(),
+        [SessionChange::SourceRestored { .. }, SessionChange::Admitted(session)]
+            if session.session_uid == "fixture/claude/first"
+    ));
+    let retired = input.read_admitted(Some(&rest.checkpoint), BUDGET).unwrap();
+    assert!(retired.complete);
+    assert_eq!(retired.reconciliation, Reconciliation::Incremental);
+    assert!(matches!(
+        retired.changes.as_slice(),
+        [SessionChange::SourceMissing { session_uid, .. }] if session_uid == "fixture/claude/last"
+    ));
+    let walks = decode_checkpoint(&retired.checkpoint)
+        .unwrap()
+        .inventory_walks;
+    assert_eq!((walks.started, walks.fallbacks), (1, 0));
+}
+
+#[test]
+fn withdrawing_a_lineage_owner_reprojects_the_surviving_member() {
+    let fixture = Fixture::new("withdraw-lineage-owner");
+    let root = fixture.seed("original");
+    let continued = fixture.seed("resumed");
+    let unaffected = fixture.seed("unaffected");
+    let mut log = OpenOptions::new().append(true).open(&root).unwrap();
+    writeln!(
+        log,
+        "{}",
+        json!({"type":"continued-in", "sessionId":"original", "continuedInSessionId":"resumed",
+               "timestamp":"2026-11-24T00:02:00Z"})
+    )
+    .unwrap();
+    fixture.admit();
+    let initial = fixture
+        .open()
+        .read_admitted(None, InputBudget::default())
+        .unwrap();
+    assert!(initial.complete);
+    assert!(initial.changes.iter().any(|change| matches!(change,
+        SessionChange::Admitted(session) if session.session_uid == "fixture/claude/original"
+            && session.source_witness.sources.len() == 2)));
+
+    fs::remove_file(root).unwrap();
+    let namespace = Namespace::new("local").unwrap();
+    let mut producer = sqlite::open_index(&fixture.options, &namespace).unwrap();
+    producer.begin_full_scan().unwrap();
+    let seen = [continued, unaffected]
+        .into_iter()
+        .map(|path| path.to_string_lossy().into_owned())
+        .collect();
+    producer.retain(&seen, &mut false);
+
+    let batch = fixture
+        .open()
+        .read_admitted(Some(&initial.checkpoint), InputBudget::default())
+        .unwrap();
+    assert!(batch.complete);
+    assert_eq!(batch.reconciliation, Reconciliation::Incremental);
+    assert!(matches!(batch.changes.as_slice(),
+        [SessionChange::SourceRestored { .. }, SessionChange::Admitted(session),
+         SessionChange::SourceMissing { session_uid, .. }]
+            if session.session_uid == "fixture/claude/resumed"
+                && session.source_witness.sources.len() == 1
+                && session_uid == "fixture/claude/original"));
 }

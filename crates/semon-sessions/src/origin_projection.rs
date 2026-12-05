@@ -532,6 +532,15 @@ fn decode_checkpoint(value: &str) -> rusqlite::Result<Checkpoint> {
     decode_checkpoint_as(value)
 }
 
+fn warehouse_delta_cursor_in_bounds(base: i64, through: i64, owner: i64, max_source: i64) -> bool {
+    // Positive keys are source IDs. Negative keys encode retirement revisions.
+    (owner > 0 && owner <= max_source)
+        || (owner < 0
+            && owner
+                .checked_neg()
+                .is_some_and(|revision| revision > base && revision <= through))
+}
+
 fn decode_checkpoint_as<Receipts: serde::de::DeserializeOwned>(
     value: &str,
 ) -> rusqlite::Result<Checkpoint<Receipts>> {
@@ -560,7 +569,7 @@ fn decode_checkpoint_as<Receipts: serde::de::DeserializeOwned>(
             } => {
                 *base >= 0
                     && (base < through || (base == through && !receipt_sessions.is_empty()))
-                    && *after_owner > 0
+                    && warehouse_delta_cursor_in_bounds(*base, *through, *after_owner, i64::MAX)
             }
         }
     {
