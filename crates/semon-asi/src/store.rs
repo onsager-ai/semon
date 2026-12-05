@@ -520,7 +520,7 @@ pub struct TableBatch {
 #[derive(Clone, Debug, Default)]
 pub struct Update {
     /// The full current rows of the touched sessions (facts), the new rows (labels) or
-    /// the whole table (dimensions and origin snapshots).
+    /// the whole table (dimensions).
     pub tables: Vec<TableBatch>,
     /// Exactly one local custody record per touched session.
     pub provenance: BTreeMap<String, crate::provenance::Provenance>,
@@ -532,8 +532,6 @@ pub struct Update {
     pub source_missing: BTreeMap<String, SourceMissing>,
     /// Sessions whose source is back.
     pub source_restored: Vec<String>,
-    /// The T3 machine checkpoint to commit with its replacement rows.
-    pub t3_snapshot: Option<(String, T3SnapshotCheckpoint)>,
     /// Checkpoints to set, keyed by namespace; others are kept.
     pub checkpoints: BTreeMap<String, String>,
     pub source_checkpoints: SourceCheckpoints,
@@ -1054,8 +1052,55 @@ impl<C: Clock> Store<C> {
         Ok(())
     }
 
-    /// Rebuild missing or stale rollups, including usage buckets missing active price thresholds.
+    pub(crate) fn publish_t3(
+        &mut self,
+        machine: &str,
+        checkpoint: T3SnapshotCheckpoint,
+        tables: [(&'static Table, Vec<crate::Row>); 5],
+        source_checkpoints: SourceCheckpoints,
+        versions: Versions,
+    ) -> Result<u64> {
+        self.prepare_files()?;
+        let mut manifest = self.manifest.clone();
+        manifest.generation += 1;
+        let changed =
+            crate::t3_storage::replace_machine(&self.analytics, &mut manifest, machine, tables)?;
+        if let Some((namespace, identity)) = &self.origin_identity {
+            manifest.check_origin_identity(Some(namespace), identity)?;
+            manifest
+                .origin_identities
+                .insert(namespace.clone(), identity.clone());
+        }
+        manifest.t3_snapshots.insert(machine.to_owned(), checkpoint);
+        extend_source_checkpoints(&mut manifest.source_checkpoints, source_checkpoints);
+        if changed || self.origin_identity_changed() {
+            manifest.versions = versions;
+            crate::rollups::refresh(
+                &self.analytics,
+                &mut manifest,
+                &self.index,
+                &[],
+                crate::rollups::RefreshDays::Facts {
+                    sessions: BTreeSet::new(),
+                    pricing: BTreeSet::new(),
+                },
+            )?;
+        } else {
+            manifest.generation = self.manifest.generation;
+        }
+        let generation = manifest.generation;
+        self.install(Staged {
+            manifest,
+            dirty: BTreeMap::new(),
+            sessions: Vec::new(),
+            dropped: Vec::new(),
+        })?;
+        Ok(generation)
+    }
+
+    /// Refresh stale projections and convert flat T3 snapshots in one publication.
     pub fn sync_rollups(&mut self) -> Result<u64> {
+        let upgrade_t3 = crate::t3_storage::needs_upgrade(&self.manifest);
         let hydrate_metadata = !crate::rollups::has_price_metadata(&self.manifest)
             && self
                 .manifest
@@ -1078,7 +1123,8 @@ impl<C: Clock> Store<C> {
             })
             .map(|(dt, _)| dt.clone())
             .collect();
-        if !hydrate_metadata
+        if !upgrade_t3
+            && !hydrate_metadata
             && usage_days.is_empty()
             && manifest.rollups_current()
             && manifest.task_usage_current()
@@ -1088,6 +1134,9 @@ impl<C: Clock> Store<C> {
         self.prepare_files()?;
         let mut manifest = manifest.into_owned();
         manifest.generation += 1;
+        if upgrade_t3 {
+            crate::t3_storage::upgrade(&self.analytics, &mut manifest)?;
+        }
         crate::rollups::refresh(
             &self.analytics,
             &mut manifest,
@@ -1168,16 +1217,18 @@ impl<C: Clock> Store<C> {
         let mut dropped = Vec::new();
         let mut incoming = Incoming::default();
         for (index, item) in tables.iter().enumerate() {
-            if matches!(
-                item.table.name,
-                "agg_usage_daily"
-                    | "agg_activity_daily"
-                    | "agg_session_activity"
-                    | "agg_task_usage"
-                    | "dim_price_override"
-            ) {
+            if item.table.kind == Kind::OriginSnapshot
+                || matches!(
+                    item.table.name,
+                    "agg_usage_daily"
+                        | "agg_activity_daily"
+                        | "agg_session_activity"
+                        | "agg_task_usage"
+                        | "dim_price_override"
+                )
+            {
                 return Err(Error::invalid(
-                    "use the dedicated publisher for derived tables or price overrides",
+                    "use the dedicated publisher for T3 snapshots, derived tables or price overrides",
                 ));
             }
             with_generation(item.table, &item.batch, 0)?;
@@ -1295,8 +1346,12 @@ impl<C: Clock> Store<C> {
             &event_days,
         )?;
         self.prepare_files()?;
+        manifest.generation = generation;
+        if crate::t3_storage::needs_upgrade(&manifest) {
+            crate::t3_storage::upgrade(&self.analytics, &mut manifest)?;
+        }
         for item in tables.iter().filter(|item| !item.table.is_partitioned()) {
-            if matches!(item.table.kind, Kind::Dimension | Kind::OriginSnapshot) {
+            if item.table.kind == Kind::Dimension {
                 manifest.global_files.retain(|file| {
                     if file.table == item.table.name {
                         dropped.push(file.path.clone());
@@ -1352,15 +1407,11 @@ impl<C: Clock> Store<C> {
 
         let mut checkpoints = self.manifest.checkpoints.clone();
         checkpoints.extend(update.checkpoints.clone());
-        let mut t3_snapshots = self.manifest.t3_snapshots.clone();
-        t3_snapshots.extend(update.t3_snapshot.clone());
         let mut source_checkpoints = self.manifest.source_checkpoints.clone();
         extend_source_checkpoints(&mut source_checkpoints, update.source_checkpoints.clone());
-        manifest.generation = generation;
         manifest.versions = update.versions.clone();
         manifest.origin_identities = origin_identities;
         manifest.checkpoints = checkpoints;
-        manifest.t3_snapshots = t3_snapshots;
         manifest.source_checkpoints = source_checkpoints;
         manifest.durable_revision = update.durable_revision;
         manifest.source_missing = source_missing;
@@ -2119,6 +2170,7 @@ fn decode_manifest(bytes: &[u8]) -> Result<Manifest> {
     }
     let manifest: Manifest = serde_json::from_value(value)?;
     validate_files(&manifest.global_files, manifest.generation, None)?;
+    crate::t3_storage::validate(&manifest.global_files)?;
     for (dt, reference) in &manifest.partitions {
         validate_partition_ref(manifest.generation, dt, reference)?;
     }

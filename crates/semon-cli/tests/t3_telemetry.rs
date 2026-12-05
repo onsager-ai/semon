@@ -583,6 +583,7 @@ fn t3_materialization_combines_three_hosts_and_only_replaces_changed_snapshots()
     };
     let first = materialize();
     assert_eq!(first.schema_version, 10);
+    assert_eq!(first.files_of("fact_t3_owner_interaction_hour").count(), 6);
     assert_eq!(
         query(
             &home,
@@ -596,7 +597,9 @@ fn t3_materialization_combines_three_hosts_and_only_replaces_changed_snapshots()
         query(&home, hours),
         json!([["hp-code-1", 4, 3], ["hp-code-2", 4, 3], ["t3-sg", 4, 3]])
     );
-    assert_eq!(materialize().generation, first.generation);
+    let identical = materialize();
+    assert_eq!(identical.generation, first.generation);
+    assert_eq!(identical.global_files, first.global_files);
 
     updated.observed_at_ms += 1;
     updated.snapshot.interactions.clear();
@@ -616,6 +619,12 @@ fn t3_materialization_combines_three_hosts_and_only_replaces_changed_snapshots()
     write_snapshot(hp_code_1, &updated);
     let replaced = materialize();
     assert_eq!(replaced.generation, first.generation + 1);
+    for table in ["dim_t3_thread", "fact_t3_wait", "fact_t3_run"] {
+        assert_eq!(
+            replaced.files_of(table).collect::<Vec<_>>(),
+            first.files_of(table).collect::<Vec<_>>(),
+        );
+    }
     assert_eq!(
         query(&home, hours),
         json!([["hp-code-1", 1, 1], ["hp-code-2", 4, 3], ["t3-sg", 4, 3]])

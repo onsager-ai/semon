@@ -253,6 +253,8 @@ impl ManifestCache {
 
 #[derive(PartialEq)]
 struct SpendInputs {
+    // A change to any active T3 slice advances the generation so lanes_today
+    // is recomputed against the same snapshot as the priced usage.
     generation: u64,
     hosts: Value,
     lanes: Value,

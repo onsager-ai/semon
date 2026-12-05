@@ -346,6 +346,8 @@ Grain: One verified custody price override per step and evidence digest Kind: `d
 
 Grain: One materialized T3 SQLite origin per machine key. Kind: `origin_snapshot`.
 
+Storage slices use `machine_key`.
+
 | Column | Type | Nullable | Class | Unit | Values | Description |
 | --- | --- | --- | --- | --- | --- | --- |
 | `machine_key` | `text` | false | `key` |  |  | Hostname of the T3 SQLite origin. |
@@ -357,6 +359,8 @@ Grain: One materialized T3 SQLite origin per machine key. Kind: `origin_snapshot
 ### `dim_t3_thread`
 
 Grain: One T3 thread per machine key and thread ID. Kind: `origin_snapshot`.
+
+Storage slices use `machine_key` and the UTC date of `created_at`.
 
 | Column | Type | Nullable | Class | Unit | Values | Description |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -377,6 +381,8 @@ Grain: One T3 thread per machine key and thread ID. Kind: `origin_snapshot`.
 
 Grain: One machine and UTC hour with observed owner interactions. Kind: `origin_snapshot`.
 
+Storage slices use `machine_key` and the UTC date of `hour_start`.
+
 | Column | Type | Nullable | Class | Unit | Values | Description |
 | --- | --- | --- | --- | --- | --- | --- |
 | `machine_key` | `text` | false | `key` |  |  | Hostname of the T3 SQLite origin. |
@@ -391,6 +397,8 @@ Grain: One machine and UTC hour with observed owner interactions. Kind: `origin_
 ### `fact_t3_wait`
 
 Grain: One runtime request per machine key and request ID. Kind: `origin_snapshot`.
+
+Storage slices use `machine_key` and the UTC date of `issued_at`.
 
 | Column | Type | Nullable | Class | Unit | Values | Description |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -408,6 +416,8 @@ Grain: One runtime request per machine key and request ID. Kind: `origin_snapsho
 ### `fact_t3_run`
 
 Grain: One historical T3 run per machine key and run ID. Kind: `origin_snapshot`.
+
+Storage slices use `machine_key` and the UTC date of `requested_at`.
 
 | Column | Type | Nullable | Class | Unit | Values | Description |
 | --- | --- | --- | --- | --- | --- | --- |

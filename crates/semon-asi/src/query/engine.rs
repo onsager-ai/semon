@@ -187,7 +187,15 @@ fn register(
                 .join(",");
             format!("SELECT {columns} WHERE false")
         } else {
-            let hive = if table.is_partitioned() { HIVE_DT } else { "" };
+            let hive = if table.is_partitioned() {
+                HIVE_DT
+            } else if table.kind == crate::schema::Kind::OriginSnapshot {
+                // Machine and date are storage keys. Keep the existing SQL columns
+                // and scan every active file through the same Parquet relation.
+                ", hive_partitioning=false"
+            } else {
+                ""
+            };
             format!("SELECT * FROM read_parquet([{}]{hive})", list.join(","))
         };
         let query = match table.partition {

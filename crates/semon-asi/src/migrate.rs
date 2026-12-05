@@ -122,12 +122,19 @@ pub fn migrate_v9_to_v10(
         ..Manifest::empty()
     };
     for file in flat.files.iter().filter(|file| {
-        v9_table(&file.table)
-            .is_some_and(|table| !table.is_partitioned() && table.name != DIM_PRICE.name)
+        !crate::t3_storage::is_snapshot(file)
+            && v9_table(&file.table)
+                .is_some_and(|table| !table.is_partitioned() && table.name != DIM_PRICE.name)
     }) {
         copy_regular(&source, &analytics, &file.path, true)?;
         manifest.global_files.push(file.clone());
     }
+    manifest.global_files.extend(crate::t3_storage::repartition(
+        &source,
+        &analytics,
+        &flat.files,
+        flat.generation,
+    )?);
     manifest.global_files.push(write_level0(
         &analytics,
         &DIM_PRICE,
