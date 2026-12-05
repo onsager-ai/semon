@@ -64,7 +64,7 @@
                 THEN date_trunc('hour', p.ts) END AS hour_bucket,
            l.lane, CASE WHEN p.ts >= today THEN p.harness_key END AS harness,
            CASE WHEN p.ts >= today THEN p.model_key END AS model,
-           p.exact, p.usd, p.is_turn, p.tokens
+           p.exact, p.usd, p.is_turn, p.tokens, p.row_count
     FROM priced p LEFT JOIN lanes_today l USING (id, is_turn) CROSS JOIN spend_bounds
 ), bucket_costs AS (
     SELECT period_bucket, day_bucket, hour_bucket, lane, harness, model,
@@ -74,8 +74,8 @@
            coalesce(sum(usd), 0.0) AS exact_plus_proxy_usd,
            coalesce(sum(tokens), 0) AS total_tokens,
            coalesce(sum(tokens) FILTER (WHERE usd IS NULL), 0) AS unpriced_tokens,
-           count(*) FILTER (WHERE NOT is_turn AND usd IS NOT NULL) AS priced_steps,
-           count(*) FILTER (WHERE NOT is_turn AND usd IS NULL) AS unpriced_steps
+           coalesce(sum(row_count) FILTER (WHERE NOT is_turn AND usd IS NOT NULL), 0) AS priced_steps,
+           coalesce(sum(row_count) FILTER (WHERE NOT is_turn AND usd IS NULL), 0) AS unpriced_steps
     FROM report_groups
     GROUP BY GROUPING SETS ((period_bucket), (day_bucket), (hour_bucket), (lane), (harness, model))
 ), costs AS (
@@ -114,7 +114,7 @@
            END AS elapsed_day_fraction
     FROM latest CROSS JOIN bounds
 ), quota AS (
-    SELECT count(*) FILTER (WHERE p.ts > l.last_turn - INTERVAL '5 hours') AS burn_proxy_5h_turns,
+    SELECT coalesce(sum(p.row_count) FILTER (WHERE p.ts > l.last_turn - INTERVAL '5 hours'), 0) AS burn_proxy_5h_turns,
            coalesce(sum(p.tokens) FILTER (WHERE p.ts > l.last_turn - INTERVAL '5 hours'), 0) AS burn_proxy_5h_tokens,
            coalesce(sum(p.tokens) FILTER (WHERE p.ts > l.last_turn - INTERVAL '7 days'), 0) AS burn_proxy_7d_tokens,
            strftime(l.last_turn, '%Y-%m-%dT%H:%M:%S.%gZ') AS burn_proxy_as_of_utc,

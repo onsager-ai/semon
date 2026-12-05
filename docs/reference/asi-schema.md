@@ -427,6 +427,55 @@ Grain: One historical T3 run per machine key and run ID. Kind: `origin_snapshot`
 | `duration_ms` | `integer` | true | `number` | `ms` |  | Elapsed time from start to completion for a valid pair. |
 | `failed` | `boolean` | false | `enum` |  |  | Whether T3 marked the run failed. |
 
+### `agg_usage_daily`
+
+Grain: One UTC day, machine, harness and billing selector bucket. Kind: `dimension`.
+
+| Column | Type | Nullable | Class | Unit | Values | Description |
+| --- | --- | --- | --- | --- | --- | --- |
+| `dt` | `text` | false | `key` |  |  | UTC fact date. |
+| `machine_key` | `text` | true | `key` |  |  | Machine owning the native session. |
+| `harness_key` | `text` | false | `key` |  |  | Native harness. |
+| `model_key` | `text` | false | `key` |  |  | Execution model used for reporting. |
+| `model_alias` | `text` | true | `name` |  |  | Execution model alias used for step pricing. |
+| `provider` | `text` | true | `name` |  |  | Native billing provider. |
+| `speed` | `text` | true | `name` |  |  | Reported pricing speed. |
+| `service_tier` | `text` | true | `name` |  |  | Reported service tier. |
+| `split_unknown` | `boolean` | false | `enum` |  |  | Cache write TTL split is unknown. |
+| `cache_unknown` | `boolean` | false | `enum` |  |  | Cached input split is unknown. |
+| `usage_known` | `boolean` | false | `enum` |  |  | The source row qualifies for catalog pricing. |
+| `is_turn` | `boolean` | false | `enum` |  |  | Managed turn rather than exclusive step. |
+| `min_prompt_tokens` | `integer` | true | `number` | `tokens` |  | Smallest prompt in this threshold bucket. |
+| `max_prompt_tokens` | `integer` | true | `number` | `tokens` |  | Largest prompt in this threshold bucket. |
+| `as_of` | `timestamp_ms_utc` | false | `time` |  |  | Catalog lookup time. Same-day pricing uses UTC midnight unless the date has sub-day rates. |
+| `eligible_google_id` | `text` | true | `name` |  |  | Google model ID for a turn eligible for list pricing. |
+| `input_tokens` | `integer` | false | `number` | `tokens` |  | Input quantity for pricing before the cache proxy split. |
+| `output_tokens` | `integer` | false | `number` | `tokens` |  | Output quantity for pricing. |
+| `cache_read_tokens` | `integer` | false | `number` | `tokens` |  | Cache read quantity for pricing. |
+| `cache_write_5m_tokens` | `integer` | false | `number` | `tokens` |  | Five-minute cache write quantity. |
+| `cache_write_1h_tokens` | `integer` | false | `number` | `tokens` |  | One-hour cache write quantity. |
+| `web_search_requests` | `integer` | false | `number` | `requests` |  | Billed web searches. |
+| `tokens` | `integer` | false | `number` | `tokens` |  | Total tokens attributed to the report. |
+| `row_count` | `integer` | false | `number` | `rows` |  | Number of source facts in this bucket. |
+| `has_override` | `boolean` | false | `enum` |  |  | Verified custody override is available on every row in this bucket. |
+| `override_usd` | `float` | true | `number` | `usd` |  | Sum of verified custody costs, used only if catalog pricing is unavailable. |
+
+### `agg_activity_daily`
+
+Grain: One UTC day, machine, harness and activity provider. Kind: `dimension`.
+
+| Column | Type | Nullable | Class | Unit | Values | Description |
+| --- | --- | --- | --- | --- | --- | --- |
+| `dt` | `text` | false | `key` |  |  | UTC fact date. |
+| `machine_key` | `text` | false | `key` |  |  | Machine owning the native session. |
+| `harness_key` | `text` | false | `key` |  |  | Native harness. |
+| `provider` | `text` | false | `key` |  |  | Report provider, including Kiro inferred from Claude usage. |
+| `last_step` | `timestamp_ms_utc` | true | `time` |  |  | Latest exclusive step included in activity. |
+| `last_turn` | `timestamp_ms_utc` | true | `time` |  |  | Latest managed Antigravity turn included in activity. |
+| `last_ingest` | `timestamp_ms_utc` | true | `time` |  |  | Latest source observation included in the report's ingest signal. |
+| `steps` | `integer` | false | `number` | `rows` |  | Exclusive steps included in activity. |
+| `turns` | `integer` | false | `number` | `rows` |  | Managed Antigravity turns included in activity. |
+
 ## Semantic views
 
 ### `v_price_wide`
@@ -549,6 +598,18 @@ Grain: One historical T3 run per machine key and run ID. Kind: `origin_snapshot`
 | `cache_read_usd` | `float` | true |
 | `cache_write_usd` | `float` | true |
 | `output_usd` | `float` | true |
+
+### `v_usage_daily_cost`
+
+| Column | Type | Nullable |
+| --- | --- | --- |
+| `dt` | `text` | false |
+| `is_turn` | `boolean` | false |
+| `tokens` | `integer` | false |
+| `row_count` | `integer` | false |
+| `exact_usd` | `float` | true |
+| `proxy_usd` | `float` | true |
+| `turn_usd` | `float` | true |
 
 ### `v_transcript_step_cost`
 

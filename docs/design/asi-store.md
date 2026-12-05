@@ -401,6 +401,22 @@ tables.
     It writes a catalog Parquet file and replaces the root manifest. Materialize
     synchronizes the active catalog on startup. Watch mode picks up changes
     to the cache independently of session publication.
+  - Spend and completeness use two derived files in the same v10 snapshot.
+    `agg_usage_daily` stores billing quantities by UTC date and pricing
+    selector. `agg_activity_daily` stores activity and source-observation
+    maxima by date, machine, harness and provider. A publish refreshes dates
+    whose live maps or session labels change and carries forward clean rows.
+    Compaction keeps the live map generation and needs no rollup refresh.
+    `semon analytics refresh-rollups [--cache PATH]` backfills a v10 store
+    directly from its current Parquet facts. Materialization and v9 migration
+    also populate the derived files.
+  - The active price catalog records sub-day interval dates and prompt
+    thresholds in the manifest. Spend reads exact facts on those interval
+    dates, on dates with buckets that lack a current threshold, and on dates
+    crossed by a report window. Normal catalog publication leaves both daily
+    files in place. Publishing with `--custody-bundle` atomically replaces
+    custody prices and refreshes the affected usage dates. The active catalog
+    takes precedence over custody wherever it can price the usage.
   - The local service coalesces catalog-publication notifications. Operational
     classification covers direct store I/O, Parquet `External` I/O, and SQLite
     busy/locked/I/O/full/cannot-open errors. These retry with bounded exponential

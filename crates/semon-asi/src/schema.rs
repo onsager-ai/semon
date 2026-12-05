@@ -1267,7 +1267,122 @@ pub static DIM_PRICE_OVERRIDE: Table = Table {
     ],
 };
 
-pub static TABLES: [&Table; 21] = [
+pub static AGG_USAGE_DAILY: Table = Table {
+    name: "agg_usage_daily",
+    grain: "One UTC day, machine, harness and billing selector bucket.",
+    kind: Kind::Dimension,
+    sort_time: None,
+    partition: PartitionKind::None,
+    columns: &[
+        key("dt", "UTC fact date."),
+        key_opt("machine_key", "Machine owning the native session."),
+        key("harness_key", "Native harness."),
+        key("model_key", "Execution model used for reporting."),
+        label_opt(
+            "model_alias",
+            "Execution model alias used for step pricing.",
+        ),
+        label_opt("provider", "Native billing provider."),
+        label_opt("speed", "Reported pricing speed."),
+        label_opt("service_tier", "Reported service tier."),
+        flag("split_unknown", "Cache write TTL split is unknown."),
+        flag("cache_unknown", "Cached input split is unknown."),
+        flag(
+            "usage_known",
+            "The source row qualifies for catalog pricing.",
+        ),
+        flag("is_turn", "Managed turn rather than exclusive step."),
+        num_opt(
+            "min_prompt_tokens",
+            "tokens",
+            "Smallest prompt in this threshold bucket.",
+        ),
+        num_opt(
+            "max_prompt_tokens",
+            "tokens",
+            "Largest prompt in this threshold bucket.",
+        ),
+        ts(
+            "as_of",
+            "Catalog lookup time. Same-day pricing uses UTC midnight unless the date has sub-day rates.",
+        ),
+        label_opt(
+            "eligible_google_id",
+            "Google model ID for a turn eligible for list pricing.",
+        ),
+        num(
+            "input_tokens",
+            "tokens",
+            "Input quantity for pricing before the cache proxy split.",
+        ),
+        num("output_tokens", "tokens", "Output quantity for pricing."),
+        num(
+            "cache_read_tokens",
+            "tokens",
+            "Cache read quantity for pricing.",
+        ),
+        num(
+            "cache_write_5m_tokens",
+            "tokens",
+            "Five-minute cache write quantity.",
+        ),
+        num(
+            "cache_write_1h_tokens",
+            "tokens",
+            "One-hour cache write quantity.",
+        ),
+        num("web_search_requests", "requests", "Billed web searches."),
+        num("tokens", "tokens", "Total tokens attributed to the report."),
+        num(
+            "row_count",
+            "rows",
+            "Number of source facts in this bucket.",
+        ),
+        flag(
+            "has_override",
+            "Verified custody override is available on every row in this bucket.",
+        ),
+        real_opt(
+            "override_usd",
+            "usd",
+            "Sum of verified custody costs, used only if catalog pricing is unavailable.",
+        ),
+    ],
+};
+
+pub static AGG_ACTIVITY_DAILY: Table = Table {
+    name: "agg_activity_daily",
+    grain: "One UTC day, machine, harness and activity provider.",
+    kind: Kind::Dimension,
+    sort_time: None,
+    partition: PartitionKind::None,
+    columns: &[
+        key("dt", "UTC fact date."),
+        key("machine_key", "Machine owning the native session."),
+        key("harness_key", "Native harness."),
+        key(
+            "provider",
+            "Report provider, including Kiro inferred from Claude usage.",
+        ),
+        ts_opt("last_step", "Latest exclusive step included in activity."),
+        ts_opt(
+            "last_turn",
+            "Latest managed Antigravity turn included in activity.",
+        ),
+        ts_opt(
+            "last_ingest",
+            "Latest source observation included in the report's ingest signal.",
+        ),
+        num("steps", "rows", "Exclusive steps included in activity."),
+        num(
+            "turns",
+            "rows",
+            "Managed Antigravity turns included in activity.",
+        ),
+    ],
+};
+
+pub static TABLES: [&Table; 23] = [
     &FACT_STEP,
     &FACT_TOOL_CALL,
     &FACT_TURN,
@@ -1289,6 +1404,8 @@ pub static TABLES: [&Table; 21] = [
     &FACT_T3_OWNER_INTERACTION_HOUR,
     &FACT_T3_WAIT,
     &FACT_T3_RUN,
+    &AGG_USAGE_DAILY,
+    &AGG_ACTIVITY_DAILY,
 ];
 
 pub fn table(name: &str) -> Option<&'static Table> {
@@ -1326,6 +1443,8 @@ mod tests {
             "fact_t3_owner_interaction_hour",
             "fact_t3_wait",
             "fact_t3_run",
+            "agg_usage_daily",
+            "agg_activity_daily",
         ] {
             assert!(names.contains(expected), "missing {expected}");
         }

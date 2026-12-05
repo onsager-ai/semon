@@ -117,7 +117,7 @@ pub fn publish_cycle<C: Clock, I: AnalyticsInput>(
             store
                 .refresh_source_checkpoints(source_checkpoints)
                 .map_err(PublishError::Store)?;
-            store.manifest().generation
+            store.sync_rollups().map_err(PublishError::Store)?
         } else {
             store
                 .publish(&Update {

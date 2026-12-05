@@ -18,6 +18,7 @@ fn read_time_pricing_view_bodies_pass_the_ast_allowlist() {
         ("v_price_wide", V_PRICE_WIDE_SQL),
         ("v_step_cost", V_STEP_COST_SQL),
         ("v_turn_cost", V_TURN_COST_SQL),
+        ("v_usage_daily_cost", V_USAGE_DAILY_COST_SQL),
         ("v_transcript_step_cost", V_TRANSCRIPT_STEP_COST_SQL),
         ("v_session_cost", V_SESSION_COST_SQL),
     ] {
@@ -147,8 +148,8 @@ fn step_pricing_hash_joins_resolved_rates_and_prunes_hive_scans() {
     let db = engine::setup(dir.path(), store.manifest(), scratch.path(), "1GiB").unwrap();
     let plan: String = db
         .query_row(
-            "EXPLAIN (FORMAT JSON) SELECT sum(exact_usd) FROM v_step_cost WHERE dt BETWEEN $1 AND $2",
-            ["1969-12-31", "1970-01-01"],
+            "EXPLAIN (FORMAT JSON) SELECT sum(exact_usd) FROM v_step_cost WHERE dt IN ('1969-12-31', '1970-01-01')",
+            [],
             |row| row.get(1),
         )
         .unwrap();
@@ -182,6 +183,92 @@ fn step_pricing_hash_joins_resolved_rates_and_prunes_hive_scans() {
     }
     assert_eq!(pricing_joins, 1, "{plan}");
     assert!(partitioned_scans >= 2, "{plan}");
+}
+
+#[test]
+fn managed_daily_usage_prices_cross_midnight_turns_at_their_end_time() {
+    use std::sync::Arc;
+
+    use arrow::array::{Int64Array, StringArray, TimestampMillisecondArray};
+
+    use crate::input::{Price, PriceUnit, RateKind};
+    use crate::schema::FACT_TURN;
+    use crate::testutil::{replace_column, update_all};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open_with_clock(dir.path(), TestClock::new(0)).unwrap();
+    let mut update = update_all(&[("m1/antigravity/a", 1)], "managed", 0);
+    let turn = update
+        .tables
+        .iter_mut()
+        .find(|item| item.table.name == FACT_TURN.name)
+        .unwrap();
+    let cutover = 86_400_000 + 43_200_000;
+    turn.batch = replace_column(
+        &turn.batch,
+        "ended_at",
+        Arc::new(TimestampMillisecondArray::from(vec![cutover]).with_timezone("UTC")),
+    );
+    for (name, value) in [
+        ("provider", Some("google")),
+        ("executed_model", Some("gemini-4-neon")),
+        ("usage_status", Some("complete")),
+        ("service_tier", Some("standard")),
+        ("speed", None),
+    ] {
+        turn.batch = replace_column(&turn.batch, name, Arc::new(StringArray::from(vec![value])));
+    }
+    for (name, value) in [
+        ("input_tokens", 7),
+        ("cached_input_tokens", 2),
+        ("output_tokens", 3),
+    ] {
+        turn.batch = replace_column(&turn.batch, name, Arc::new(Int64Array::from(vec![value])));
+    }
+    store.publish(&update).unwrap();
+    let rates = [RateKind::Input, RateKind::Output, RateKind::CacheRead]
+        .into_iter()
+        .flat_map(|rate_kind| {
+            [(0, Some(cutover), 1.0), (cutover, None, 2.0)].map(
+                move |(valid_from, valid_to, usd_per_unit)| Price {
+                    price_version: "fixture".into(),
+                    provider: "google".into(),
+                    model: "gemini-4-neon".into(),
+                    model_alias: "gemini-4-neon".into(),
+                    is_proxy: false,
+                    rate_status: "available",
+                    fast_mode: "standard",
+                    fast_multiplier: None,
+                    source: "bundled_google".into(),
+                    rate_kind,
+                    tier: None,
+                    speed: None,
+                    service_tier: Some("standard".into()),
+                    threshold_tokens: None,
+                    unit: PriceUnit::Mtok,
+                    usd_per_unit,
+                    valid_from,
+                    valid_to,
+                    learned_at: 0,
+                },
+            )
+        })
+        .collect::<Vec<_>>();
+    store.publish_prices("fixture", &rates).unwrap();
+    assert_eq!(store.manifest().midday_price_dts, ["1970-01-02"]);
+    let scratch = tempfile::tempdir().unwrap();
+    let db = engine::setup(dir.path(), store.manifest(), scratch.path(), "1GiB").unwrap();
+    let (raw, daily, tokens): (f64, f64, i64) = db
+        .query_row(
+            "SELECT t.usd_est, d.turn_usd, d.tokens
+         FROM v_turn_cost t JOIN v_usage_daily_cost d USING (dt) WHERE d.is_turn",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert!((raw - 0.00002).abs() < 1e-9);
+    assert!((raw - daily).abs() < 1e-9);
+    assert_eq!(tokens, 10);
 }
 
 #[test]

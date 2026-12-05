@@ -16,7 +16,7 @@ use crate::schema::{
 
 use crate::read_pricing::{
     FACT_SESSION_VIEW_SQL, V_PRICE_WIDE_SQL, V_SESSION_COST_SQL, V_STEP_COST_SQL,
-    V_TRANSCRIPT_STEP_COST_SQL, V_TURN_COST_SQL,
+    V_TRANSCRIPT_STEP_COST_SQL, V_TURN_COST_SQL, V_USAGE_DAILY_COST_SQL,
 };
 
 /// A named closed enum set in the analytics schema.
@@ -455,6 +455,43 @@ const COST_BY_DAY: &[ViewColumn] = &[
         nullable: false,
     },
 ];
+const USAGE_DAILY_COST: &[ViewColumn] = &[
+    ViewColumn {
+        name: "dt",
+        data_type: Type::Text,
+        nullable: false,
+    },
+    ViewColumn {
+        name: "is_turn",
+        data_type: Type::Boolean,
+        nullable: false,
+    },
+    ViewColumn {
+        name: "tokens",
+        data_type: Type::Integer,
+        nullable: false,
+    },
+    ViewColumn {
+        name: "row_count",
+        data_type: Type::Integer,
+        nullable: false,
+    },
+    ViewColumn {
+        name: "exact_usd",
+        data_type: Type::Float,
+        nullable: true,
+    },
+    ViewColumn {
+        name: "proxy_usd",
+        data_type: Type::Float,
+        nullable: true,
+    },
+    ViewColumn {
+        name: "turn_usd",
+        data_type: Type::Float,
+        nullable: true,
+    },
+];
 const STEP_FAILURE_GENERATED: &[ViewColumn] = &[ViewColumn {
     name: "tool_calls",
     data_type: Type::Integer,
@@ -491,6 +528,11 @@ pub const SEMANTIC_VIEWS: &[SemanticView] = &[
             columns: TURN_COST,
         },
         sql: V_TURN_COST_SQL,
+    },
+    SemanticView {
+        name: "v_usage_daily_cost",
+        shape: ViewShape::Explicit(USAGE_DAILY_COST),
+        sql: V_USAGE_DAILY_COST_SQL,
     },
     SemanticView {
         name: "v_transcript_step_cost",

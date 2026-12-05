@@ -43,6 +43,7 @@ fn dependencies(name: &str) -> &'static [&'static str] {
         "v_price_wide" => &["_asi_active_price"],
         "v_step_cost" => &["fact_step", "v_price_wide", "dim_price_override"],
         "v_turn_cost" => &["fact_turn", "v_price_wide"],
+        "v_usage_daily_cost" => &["agg_usage_daily", "v_price_wide"],
         "v_transcript_step_cost" => &["fact_antigravity_transcript_step", "v_price_wide"],
         "v_session_cost" => &["dim_session", "v_step_cost", "v_turn_cost"],
         "fact_session" => &[
@@ -220,7 +221,24 @@ fn register(
         .iter()
         .filter(|view| required.contains(view.name))
     {
-        db.execute_batch(&format!("CREATE VIEW {} AS {}", view.name, view.sql))
+        let sql = if view.name == "v_usage_daily_cost" {
+            let days = manifest
+                .rollup_days
+                .iter()
+                .filter(|(dt, day)| manifest.rollup_pricing_safe(dt, day))
+                .map(|(dt, _)| quote(dt))
+                .collect::<Vec<_>>()
+                .join(",");
+            let predicate = if days.is_empty() || !manifest.rollups_current() {
+                "false".to_owned()
+            } else {
+                format!("dt IN ({days})")
+            };
+            format!("SELECT * FROM ({}) WHERE {predicate}", view.sql)
+        } else {
+            view.sql.to_owned()
+        };
+        db.execute_batch(&format!("CREATE VIEW {} AS {sql}", view.name))
             .map_err(classify)?;
     }
     db.execute_batch("SET enable_external_access=false; SET lock_configuration=true;")
@@ -720,6 +738,20 @@ mod provenance_tests {
                 .map(Result::unwrap)
                 .collect();
             assert_eq!(registered, expected, "{sql}");
+        }
+    }
+
+    #[test]
+    fn every_semantic_view_binds_with_its_query_dependency_closure() {
+        let root = tempfile::tempdir().unwrap();
+        let scratch = tempfile::tempdir().unwrap();
+        for view in SEMANTIC_VIEWS {
+            let db = open(scratch.path(), "1GiB").unwrap();
+            let sql = format!("SELECT * FROM {}", view.name);
+            let required = required_views(ast::check(&db, &sql).unwrap());
+            register(&db, root.path(), &Manifest::empty(), &required).unwrap();
+            db.prepare(&sql)
+                .unwrap_or_else(|error| panic!("{sql}: {error}"));
         }
     }
 
