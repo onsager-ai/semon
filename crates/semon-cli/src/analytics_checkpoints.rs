@@ -13,7 +13,7 @@ use semon_asi::{
     store::{SourceCheckpoint, SourceState},
 };
 use semon_push::receiver::{FACTS_FILE, T3_TELEMETRY_FILE};
-use semon_sessions::{origin_projection::checkpoint_has_pending_work, received_registry};
+use semon_sessions::{origin_projection::checkpoint_status, received_registry};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -43,6 +43,7 @@ pub(crate) fn report(
         .and_then(|hostname| canonical(&hostname))
         .unwrap_or_else(|| "localhost".to_owned());
     let mut sources = Sources::new();
+    let mut inventory_walks = Vec::new();
     let mut pending_stale = false;
     let mut add = |host: &str, source: &str, checkpoint: &SourceCheckpoint| {
         pending_stale |= pending_is_stale(checkpoint, now);
@@ -83,11 +84,25 @@ pub(crate) fn report(
         let host = remote
             .as_ref()
             .map_or(local.as_str(), |remote| remote.host.as_str());
+        let status = manifest
+            .checkpoints
+            .get(origin)
+            .and_then(|cursor| checkpoint_status(cursor));
+        if let Some(walks) = status.as_ref().and_then(|status| status.inventory_walks) {
+            inventory_walks.push(json!({
+                "origin": origin,
+                "host": host,
+                "started": walks.started,
+                "fallbacks": walks.fallbacks,
+                "lastStartedAt": timestamp(walks.last_started_at_ms),
+                "lastFallbackAt": timestamp(walks.last_fallback_at_ms),
+            }));
+        }
         if recorded.is_empty() {
             // An identity alone may belong to a T3-only publication.
-            let Some(cursor) = manifest.checkpoints.get(origin) else {
+            if !manifest.checkpoints.contains_key(origin) {
                 continue;
-            };
+            }
             let mut inferred = remote
                 .as_ref()
                 .map_or_else(BTreeSet::new, |remote| remote.inferred_sources.clone());
@@ -98,7 +113,7 @@ pub(crate) fn report(
                 inferred.insert("unknown".into());
             }
             let baseline = SourceCheckpoint {
-                pending_backlog: u64::from(checkpoint_has_pending_work(cursor).unwrap_or(false)),
+                pending_backlog: u64::from(status.is_some_and(|status| status.pending_work)),
                 ..SourceCheckpoint::default()
             };
             for source in &inferred {
@@ -151,6 +166,7 @@ pub(crate) fn report(
         "asiSnapshot": manifest.generation.to_string(),
         "storeUpdatedAt": timestamp(updated.and_then(epoch_ms)),
         "sources": rows,
+        "inventoryWalks": inventory_walks,
         "alerts": {
             "anyPendingOlderThan120s": pending_stale,
             "missingHeartbeatSources": missing,

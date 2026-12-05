@@ -13,7 +13,10 @@ pub use warehouse::{
 };
 pub use worker_outcome::worker_tasks;
 
-use std::{collections::BTreeMap, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use semon_asi::input::{
@@ -119,7 +122,9 @@ impl AnalyticsInput for SqliteAnalyticsInput {
                 let previous = match previous {
                     Some(previous)
                         if previous.incarnation == incarnation
-                            && previous.cache_receipts == cache_unknown.fingerprint() =>
+                            && previous
+                                .cache_receipts
+                                .matches_fingerprint(cache_unknown.fingerprint()) =>
                     {
                         Some(validate_cursor(tx, previous.cursor, current)?)
                     }
@@ -208,8 +213,11 @@ impl AnalyticsInput for SqliteAnalyticsInput {
                     checkpoint: encode_checkpoint(&Checkpoint {
                         namespace: namespace.clone(),
                         incarnation: incarnation.into(),
-                        cache_receipts: cache_unknown.fingerprint().into(),
+                        cache_receipts: CacheReceipts::Fingerprint(
+                            cache_unknown.fingerprint().into(),
+                        ),
                         warehouse_versions: None,
+                        inventory_walks: InventoryWalks::default(),
                         cursor: phase,
                     })?,
                     namespace,
@@ -425,13 +433,56 @@ fn read_session(
 
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Checkpoint {
+struct Checkpoint<Receipts = CacheReceipts> {
     namespace: String,
     incarnation: String,
-    cache_receipts: String,
+    cache_receipts: Receipts,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     warehouse_versions: Option<WarehouseVersions>,
+    #[serde(default, skip_serializing_if = "InventoryWalks::is_empty")]
+    inventory_walks: InventoryWalks,
     cursor: Cursor,
+}
+
+/// Inventory starts recorded with the origin's committed warehouse cursor.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InventoryWalks {
+    pub started: u64,
+    pub fallbacks: u64,
+    pub last_started_at_ms: Option<i64>,
+    pub last_fallback_at_ms: Option<i64>,
+}
+
+impl InventoryWalks {
+    fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+pub struct CheckpointStatus {
+    pub pending_work: bool,
+    pub inventory_walks: Option<InventoryWalks>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(untagged)]
+enum CacheReceipts {
+    Fingerprint(String),
+    Pairs(magpie::ReceiptPairs),
+}
+
+impl CacheReceipts {
+    fn matches_fingerprint(&self, fingerprint: &str) -> bool {
+        matches!(self, Self::Fingerprint(saved) if saved == fingerprint)
+    }
+
+    fn pairs(&self) -> Option<&magpie::ReceiptPairs> {
+        match self {
+            Self::Fingerprint(_) => None,
+            Self::Pairs(pairs) => Some(pairs),
+        }
+    }
 }
 
 #[derive(PartialEq, serde::Serialize, serde::Deserialize)]
@@ -464,6 +515,8 @@ enum Cursor {
         after_owner: i64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         after_ts: Option<i64>,
+        #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+        receipt_sessions: BTreeSet<String>,
     },
 }
 
@@ -476,7 +529,13 @@ fn replay_cursor(after: i64, through: i64) -> Cursor {
 }
 
 fn decode_checkpoint(value: &str) -> rusqlite::Result<Checkpoint> {
-    let checkpoint: Checkpoint =
+    decode_checkpoint_as(value)
+}
+
+fn decode_checkpoint_as<Receipts: serde::de::DeserializeOwned>(
+    value: &str,
+) -> rusqlite::Result<Checkpoint<Receipts>> {
+    let checkpoint: Checkpoint<Receipts> =
         serde_json::from_str(value).map_err(|_| rusqlite::Error::InvalidQuery)?;
     if checkpoint.incarnation.len() != 32
         || !checkpoint
@@ -496,8 +555,13 @@ fn decode_checkpoint(value: &str) -> rusqlite::Result<Checkpoint> {
                 base,
                 through,
                 after_owner,
+                receipt_sessions,
                 ..
-            } => *base >= 0 && base < through && *after_owner > 0,
+            } => {
+                *base >= 0
+                    && (base < through || (base == through && !receipt_sessions.is_empty()))
+                    && *after_owner > 0
+            }
         }
     {
         return Err(rusqlite::Error::InvalidQuery);
@@ -505,10 +569,16 @@ fn decode_checkpoint(value: &str) -> rusqlite::Result<Checkpoint> {
     Ok(checkpoint)
 }
 
-/// Whether a published cursor still has an unfinished native input drain.
-pub fn checkpoint_has_pending_work(value: &str) -> Option<bool> {
-    let checkpoint = decode_checkpoint(value).ok()?;
-    Some(!matches!(checkpoint.cursor, Cursor::Incremental { .. }))
+/// Published progress and full-walk counts for a native input cursor.
+pub fn checkpoint_status(value: &str) -> Option<CheckpointStatus> {
+    // The monitoring route needs only cursor metadata. Skip receipt contents.
+    let checkpoint = decode_checkpoint_as::<serde::de::IgnoredAny>(value).ok()?;
+    Some(CheckpointStatus {
+        pending_work: !matches!(checkpoint.cursor, Cursor::Incremental { .. }),
+        inventory_walks: checkpoint
+            .warehouse_versions
+            .map(|_| checkpoint.inventory_walks),
+    })
 }
 
 fn validate_cursor(

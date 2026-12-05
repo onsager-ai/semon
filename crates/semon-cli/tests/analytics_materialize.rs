@@ -2423,6 +2423,57 @@ fn late_claude_continuation_counts_usage_once() {
 }
 
 #[test]
+fn materialization_logs_and_counts_a_full_inventory_fallback_once() {
+    use semon_asi::{Store, Update};
+    use semon_sessions::origin_projection::checkpoint_status;
+
+    let home = fixture::Fixture::new();
+    let root = home.root.join("state/analytics-store");
+    let first = materialize(&home);
+    assert!(String::from_utf8_lossy(&first.stderr).contains("full_inventory_start"));
+    assert_success(first);
+    let mut store = Store::open(&root).unwrap();
+    let (origin, checkpoint) = store.manifest().checkpoints.iter().next().unwrap();
+    let origin = origin.clone();
+    let mut stale: serde_json::Value = serde_json::from_str(checkpoint).unwrap();
+    stale["incarnation"] = serde_json::json!("0".repeat(32));
+    store
+        .publish(&Update {
+            checkpoints: BTreeMap::from([(origin.clone(), stale.to_string())]),
+            versions: store.manifest().versions.clone(),
+            durable_revision: store.manifest().durable_revision,
+            ..Update::default()
+        })
+        .unwrap();
+    drop(store);
+
+    let bounded = ["--batch-sessions", "1", "--max-batches", "1"];
+    let fallback = materialize_with(&home, &bounded);
+    assert!(String::from_utf8_lossy(&fallback.stderr).contains(&format!(
+        "full_inventory_fallback origin={origin:?} reason=index_incarnation_mismatch"
+    )));
+    assert_success(fallback);
+    let walks = || {
+        let manifest = semon_asi::read_manifest(&root).unwrap().unwrap();
+        checkpoint_status(&manifest.checkpoints[&origin])
+            .unwrap()
+            .inventory_walks
+            .unwrap()
+    };
+    let after_fallback = walks();
+    assert_eq!(after_fallback.started, 2);
+    assert_eq!(after_fallback.fallbacks, 1);
+    assert_eq!(
+        after_fallback.last_started_at_ms,
+        after_fallback.last_fallback_at_ms
+    );
+    let resumed = materialize_with(&home, &bounded);
+    assert!(!String::from_utf8_lossy(&resumed.stderr).contains("full_inventory_"));
+    assert_success(resumed);
+    assert_eq!(walks(), after_fallback);
+}
+
+#[test]
 fn bounded_materialization_resumes_without_republishing_and_matches_one_shot_rows() {
     let home = fixture::Fixture::new();
     for index in 3..=5 {
@@ -2510,7 +2561,19 @@ fn bounded_materialization_resumes_without_republishing_and_matches_one_shot_row
             }
         } else {
             assert!(stdout.contains("status=idle more_work=false"), "{stdout}");
-            assert_eq!(manifest.checkpoints, one_shot.checkpoints);
+            let checkpoint = |manifest: &semon_asi::Manifest| {
+                let mut state: serde_json::Value =
+                    serde_json::from_str(&manifest.checkpoints[&namespace]).unwrap();
+                let walks = state
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("inventory_walks")
+                    .unwrap();
+                assert_eq!(walks["started"], 1);
+                assert_eq!(walks["fallbacks"], 0);
+                state
+            };
+            assert_eq!(checkpoint(&manifest), checkpoint(&one_shot));
             assert_eq!(manifest.source_missing, one_shot.source_missing);
         }
     }
@@ -2612,6 +2675,21 @@ fn bounded_materialization_admits_sources_when_checkpoint_evidence_changes() {
             .as_bytes(),
         );
 
+        if change == "cache receipts" {
+            // Finish the pinned inventory first. The next incremental pass
+            // admits the new source and applies the changed receipts together.
+            let resumed = materialize_with(&home, &["--max-batches", "1"]);
+            assert!(!String::from_utf8_lossy(&resumed.stderr).contains("full_inventory_"));
+            let stdout = assert_success(resumed);
+            assert!(
+                stdout.contains("status=partial batches=1 more_work=true"),
+                "{stdout}"
+            );
+            assert_eq!(
+                live_session_rows(&home.root.join("state/analytics-store")).len(),
+                2
+            );
+        }
         finish_warehouse_inventory(&home, 3);
     }
 }

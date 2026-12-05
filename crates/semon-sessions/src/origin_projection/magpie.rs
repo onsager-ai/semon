@@ -1,7 +1,7 @@
 //! Origin-local cache evidence from Magpie routing receipts.
 
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, BTreeSet, HashSet},
     env,
     fs::{self, File},
     io::{self, BufRead, BufReader, Read},
@@ -14,8 +14,32 @@ use sha2::{Digest, Sha256};
 
 #[derive(Default)]
 pub(super) struct CacheUnknown {
-    pairs: HashSet<(String, String)>,
+    pub(super) pairs: ReceiptPairs,
     fingerprint: String,
+}
+
+#[derive(Clone, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(transparent)]
+pub(super) struct ReceiptPairs(BTreeMap<String, BTreeSet<String>>);
+
+impl ReceiptPairs {
+    pub(super) fn contains(&self, session: &str, message: &str) -> bool {
+        self.0
+            .get(session)
+            .is_some_and(|responses| responses.contains(message))
+    }
+
+    pub(super) fn changed_sessions(&self, previous: Option<&Self>) -> BTreeSet<String> {
+        let Some(previous) = previous else {
+            return self.0.keys().cloned().collect();
+        };
+        self.0
+            .keys()
+            .chain(previous.0.keys())
+            .filter(|session| self.0.get(*session) != previous.0.get(*session))
+            .cloned()
+            .collect()
+    }
 }
 
 impl CacheUnknown {
@@ -37,7 +61,7 @@ impl CacheUnknown {
         let Ok(entries) = fs::read_dir(directory) else {
             return Self::default();
         };
-        let mut pairs = HashSet::new();
+        let mut pairs = ReceiptPairs::default();
         for entry in entries.flatten() {
             let name = entry.file_name();
             let Some(name) = name.to_str() else {
@@ -57,19 +81,21 @@ impl CacheUnknown {
                 read_pairs(file)
             };
             if let Ok(receipts) = receipts {
-                pairs.extend(receipts);
+                for (session, response) in receipts {
+                    pairs.0.entry(session).or_default().insert(response);
+                }
             }
         }
-        let mut ordered: Vec<_> = pairs.iter().collect();
-        ordered.sort_unstable();
         let mut hash = Sha256::new();
-        for (session, message) in ordered {
-            for id in [session, message] {
-                hash.update((id.len() as u64).to_le_bytes());
-                hash.update(id.as_bytes());
+        for (session, responses) in &pairs.0 {
+            for response in responses {
+                for id in [session, response] {
+                    hash.update((id.len() as u64).to_le_bytes());
+                    hash.update(id.as_bytes());
+                }
             }
         }
-        let fingerprint = if pairs.is_empty() {
+        let fingerprint = if pairs.0.is_empty() {
             String::new()
         } else {
             format!("{:x}", hash.finalize())
@@ -78,10 +104,7 @@ impl CacheUnknown {
     }
 
     pub(super) fn contains(&self, session: &str, message: &str) -> bool {
-        !self.pairs.is_empty()
-            && self
-                .pairs
-                .contains(&(session.to_owned(), message.to_owned()))
+        self.pairs.contains(session, message)
     }
 
     pub(super) fn fingerprint(&self) -> &str {
@@ -183,7 +206,7 @@ mod tests {
         )
         .unwrap();
         let receipts = CacheUnknown::load(&directory);
-        assert_eq!(receipts.pairs.len(), 3);
+        assert_eq!(receipts.pairs.0.len(), 3);
         for (session, response) in [("a", "one"), ("b", "two"), ("c", "three")] {
             assert!(receipts.contains(session, response));
         }
@@ -192,6 +215,7 @@ mod tests {
         assert!(
             CacheUnknown::load(&directory.join("missing"))
                 .pairs
+                .0
                 .is_empty()
         );
         fs::remove_dir_all(directory).unwrap();

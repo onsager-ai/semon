@@ -320,6 +320,9 @@ pub struct Manifest {
     pub price_prompt_thresholds: Option<Vec<i64>>,
     #[serde(default)]
     pub rollup_days: BTreeMap<String, crate::RollupDay>,
+    /// Rollup input generation for dates whose live map advanced only for metadata.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) rollup_input_generations: BTreeMap<String, u64>,
     pub global_files: Vec<FileEntry>,
     pub partitions: BTreeMap<String, PartitionRef>,
     /// Opaque per-namespace input checkpoint (incarnation, snapshot and cursor).
@@ -355,6 +358,7 @@ impl Manifest {
             midday_price_boundaries: BTreeMap::new(),
             price_prompt_thresholds: None,
             rollup_days: BTreeMap::new(),
+            rollup_input_generations: BTreeMap::new(),
             global_files: Vec::new(),
             partitions: BTreeMap::new(),
             checkpoints: BTreeMap::new(),
@@ -1182,6 +1186,7 @@ impl<C: Clock> Store<C> {
             }
         }
         let mut dirty = BTreeMap::new();
+        let mut event_days = BTreeSet::new();
         let mut sessions = Vec::new();
         for uid in update
             .touched_sessions
@@ -1210,6 +1215,9 @@ impl<C: Clock> Store<C> {
                 let digest = event.map(|slice| slice.digest(&tables)).transpose()?;
                 let event_changed =
                     digest.as_ref() != old.and_then(|entry| entry.event_digest.as_ref());
+                if event_changed && dt != UNKNOWN_DT {
+                    event_days.insert(dt.to_owned());
+                }
                 let session_gen = (session_dt.as_deref() == Some(dt)).then_some(stamp);
                 let old_session_gen = old.and_then(|entry| entry.session_gen);
                 if !event_changed && old_session_gen == session_gen {
@@ -1278,6 +1286,14 @@ impl<C: Clock> Store<C> {
             )));
         }
 
+        let session_days = crate::rollups::changed_session_days(
+            &self.analytics,
+            &self.manifest,
+            &self.index,
+            &sessions,
+            &tables,
+            &event_days,
+        )?;
         self.prepare_files()?;
         for item in tables.iter().filter(|item| !item.table.is_partitioned()) {
             if matches!(item.table.kind, Kind::Dimension | Kind::OriginSnapshot) {
@@ -1302,6 +1318,16 @@ impl<C: Clock> Store<C> {
             }
         }
         for (dt, change) in &mut dirty {
+            if dt != UNKNOWN_DT {
+                if event_days.contains(dt) || session_days.contains(dt) {
+                    manifest.rollup_input_generations.remove(dt);
+                } else if let Some(old) = self.manifest.partitions.get(dt) {
+                    manifest.rollup_input_generations.insert(
+                        dt.clone(),
+                        crate::rollups::source_generation(&self.manifest, dt, &old.live_map),
+                    );
+                }
+            }
             for (index, rows) in &change.rows {
                 let item = &tables[*index];
                 let batch = take_record_batch(&item.batch, &UInt32Array::from(rows.clone()))?;
@@ -1345,14 +1371,6 @@ impl<C: Clock> Store<C> {
             manifest.price_prompt_thresholds = None;
             crate::rollups::ensure_price_metadata(&self.analytics, &mut manifest)?;
         }
-        let session_days = crate::rollups::changed_session_days(
-            &self.analytics,
-            &self.manifest,
-            &self.index,
-            &sessions,
-            &tables,
-            |dt| dirty.contains_key(dt),
-        )?;
         crate::rollups::refresh(
             &self.analytics,
             &mut manifest,
@@ -2135,6 +2153,16 @@ fn decode_manifest(bytes: &[u8]) -> Result<Manifest> {
                     .latest_turn_ms
                     .is_some_and(|ts| dt_from_ms(Some(ts)) != *dt)
         })
+        || manifest
+            .rollup_input_generations
+            .iter()
+            .any(|(dt, &generation)| {
+                dt == UNKNOWN_DT
+                    || generation == 0
+                    || manifest.partitions.get(dt).is_none_or(|partition| {
+                        generation >= crate::rollups::live_generation(&partition.live_map)
+                    })
+            })
     {
         return Err(Error::invalid("invalid analytics rollup metadata"));
     }
@@ -2512,6 +2540,11 @@ mod tests {
             "ts",
             Arc::new(TimestampMillisecondArray::from(vec![0, DAY]).with_timezone("UTC")),
         );
+        first.tables[1].batch = replace_column(
+            &first.tables[1].batch,
+            "started_at",
+            Arc::new(TimestampMillisecondArray::from(vec![-DAY]).with_timezone("UTC")),
+        );
         store.publish(&first).unwrap();
         let days = |manifest: &Manifest| -> BTreeMap<String, FileEntry> {
             manifest
@@ -2525,7 +2558,7 @@ mod tests {
         assert_ne!(initial["1970-01-01"], after_facts["1970-01-01"]);
         assert_eq!(initial["1970-01-02"], after_facts["1970-01-02"]);
 
-        // A linkage-only update leaves the later date's native facts and live map in place.
+        // Relabel events on days other than the session's home partition.
         let later_facts = store.manifest.partitions["1970-01-02"].clone();
         first.tables[1].batch = replace_column(
             &first.tables[1].batch,
