@@ -86,6 +86,7 @@ fn run_report(db: &Connection, spend: bool) -> Value {
         }
         .unwrap();
     }
+    statement.raw_execute().unwrap();
     let mut cursor = statement.raw_query();
     let mut rows = Vec::new();
     while let Some(row) = cursor.next().unwrap() {
