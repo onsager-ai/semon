@@ -543,13 +543,11 @@ fn report_request(
                 exact.extend([dt(last_turn - 5 * 3_600_000), dt(last_turn - 7 * DAY_MS)]);
             }
             let from = dt(window_start);
-            let mut raw_days = Vec::new();
             let mut daily_days = Vec::new();
             for (date, day) in manifest.rollup_days.range(from.clone()..=to.clone()) {
-                if exact.contains(date) || !manifest.rollup_pricing_safe(date, day) {
-                    raw_days.push(date.as_str());
-                } else {
-                    daily_days.push(date.as_str());
+                if !exact.contains(date) && manifest.rollup_pricing_safe(date, day) {
+                    params.push(json!(date));
+                    daily_days.push(format!("${}", params.len()));
                 }
             }
             if daily_days.is_empty() {
@@ -558,25 +556,14 @@ fn report_request(
                     &format!("dt BETWEEN '{from}' AND '{to}'"),
                 );
             } else {
-                // Keep near-all-raw catalog changes within the worker's SQL
-                // limit. Both forms are static Hive file predicates.
-                let (raw, daily) = if raw_days.len() <= daily_days.len() {
-                    (
-                        constant_days(&raw_days, false),
-                        format!(
-                            "dt BETWEEN '{from}' AND '{to}' AND {}",
-                            constant_days(&raw_days, true)
-                        ),
-                    )
-                } else {
-                    (
-                        format!(
-                            "dt BETWEEN '{from}' AND '{to}' AND {}",
-                            constant_days(&daily_days, true)
-                        ),
-                        constant_days(&daily_days, false),
-                    )
-                };
+                // DuckDB 1.5.6 propagates individual comparisons across the
+                // date joins to both Hive scans. IN and NOT IN leave scans unpruned.
+                let raw = daily_days
+                    .iter()
+                    .map(|param| format!("dt <> {param}"))
+                    .collect::<Vec<_>>()
+                    .join(" AND ");
+                let daily = daily_days.join(", ");
                 sql = sql.replace("/* raw_pricing_days */ true", &raw);
                 sql = sql.replace(
                     "/* daily_usage */",
@@ -584,7 +571,7 @@ fn report_request(
                         "UNION ALL SELECT NULL, NULL, dt, NULL, NULL, CAST(dt AS TIMESTAMP),
                             is_turn, NULL, NULL, exact_usd, coalesce(exact_usd, proxy_usd, turn_usd),
                             tokens, row_count
-                         FROM v_usage_daily_cost WHERE {daily}",
+                         FROM v_usage_daily_cost WHERE dt IN ({daily})",
                     ),
                 );
             }
@@ -610,15 +597,6 @@ fn report_request(
         limit: 10_000,
         max_bytes: 4 * 1024 * 1024,
     }
-}
-
-fn constant_days(days: &[&str], negate: bool) -> String {
-    if days.is_empty() {
-        return negate.to_string();
-    }
-    // The list consists only of validated Hive dates from the pinned manifest.
-    let not = if negate { "NOT " } else { "" };
-    format!("dt {not}IN ('{}')", days.join("','"))
 }
 
 pub(crate) fn env_path(name: &str) -> Option<PathBuf> {

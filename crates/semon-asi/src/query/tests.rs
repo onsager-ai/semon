@@ -48,7 +48,7 @@ fn fixture() -> (
     (dir, store, scratch, db, manifest)
 }
 
-fn dated_step_update() -> crate::store::Update {
+fn dated_step_update(timestamps: Vec<Option<i64>>) -> crate::store::Update {
     use arrow::array::TimestampMillisecondArray;
     use std::sync::Arc;
 
@@ -56,10 +56,7 @@ fn dated_step_update() -> crate::store::Update {
     data.tables[0].batch = crate::testutil::replace_column(
         &data.tables[0].batch,
         "ts",
-        Arc::new(
-            TimestampMillisecondArray::from(vec![Some(0), Some(86_400_000), None])
-                .with_timezone("UTC"),
-        ),
+        Arc::new(TimestampMillisecondArray::from(timestamps).with_timezone("UTC")),
     );
     data
 }
@@ -68,7 +65,7 @@ fn dated_step_update() -> crate::store::Update {
 fn hive_dates_remain_text_and_prune_both_file_scans() {
     let dir = tempfile::tempdir().unwrap();
     let mut store = Store::open_with_clock(dir.path(), TestClock::new(0)).unwrap();
-    let mut data = dated_step_update();
+    let mut data = dated_step_update(vec![Some(0), Some(86_400_000), None]);
     store.publish(&data).unwrap();
     let scratch = tempfile::tempdir().unwrap();
     let db = engine::setup(dir.path(), store.manifest(), scratch.path(), "1GiB").unwrap();
@@ -117,7 +114,13 @@ fn step_pricing_hash_joins_resolved_rates_and_prunes_hive_scans() {
 
     let dir = tempfile::tempdir().unwrap();
     let mut store = Store::open_with_clock(dir.path(), TestClock::new(0)).unwrap();
-    store.publish(&dated_step_update()).unwrap();
+    store
+        .publish(&dated_step_update(vec![
+            Some(0),
+            Some(86_400_000),
+            Some(172_800_000),
+        ]))
+        .unwrap();
     store
         .publish_prices(
             "fixture",
@@ -146,43 +149,66 @@ fn step_pricing_hash_joins_resolved_rates_and_prunes_hive_scans() {
         .unwrap();
     let scratch = tempfile::tempdir().unwrap();
     let db = engine::setup(dir.path(), store.manifest(), scratch.path(), "1GiB").unwrap();
-    let plan: String = db
-        .query_row(
-            "EXPLAIN (FORMAT JSON) SELECT sum(exact_usd) FROM v_step_cost WHERE dt IN ('1969-12-31', '1970-01-01')",
-            [],
-            |row| row.get(1),
-        )
-        .unwrap();
-    let tree: Value = serde_json::from_str(&plan).unwrap();
-    let mut nodes: Vec<_> = tree.as_array().unwrap().iter().collect();
-    let mut pricing_joins = 0;
-    let mut partitioned_scans = 0;
-    while let Some(node) = nodes.pop() {
-        let info = &node["extra_info"];
-        let projections = info["Projections"].to_string();
-        if matches!(info["Join Type"].as_str(), Some("LEFT" | "RIGHT"))
-            && (info["Conditions"].to_string().contains("f_model_key")
-                || info["Condition"].to_string().contains("f_model_key"))
-        {
-            assert_eq!(node["name"], "HASH_JOIN", "{plan}");
-            pricing_joins += 1;
+    let cases: [(&str, &[&str], &str, usize); 3] = [
+        (
+            "SELECT * FROM v_step_cost WHERE dt BETWEEN $1 AND $2",
+            &["1969-12-31", "1970-01-01"],
+            "1/3",
+            1,
+        ),
+        (
+            "SELECT * FROM v_step_cost WHERE dt BETWEEN $1 AND $2 AND dt <> $3",
+            &["1970-01-01", "1970-01-03", "1970-01-02"],
+            "2/3",
+            1,
+        ),
+        (
+            "SELECT * FROM v_step_cost WHERE dt BETWEEN $1 AND $2
+             UNION ALL SELECT * FROM v_step_cost WHERE dt BETWEEN $3 AND $4",
+            &["1969-12-31", "1970-01-01", "1970-01-03", "1970-01-04"],
+            "1/3",
+            2,
+        ),
+    ];
+    for (select, params, expected_files, expected_joins) in cases {
+        let plan: String = db
+            .query_row(
+                &format!("EXPLAIN (FORMAT JSON) SELECT sum(exact_usd) FROM ({select})"),
+                duckdb::params_from_iter(params.iter().copied()),
+                |row| row.get(1),
+            )
+            .unwrap();
+        let tree: Value = serde_json::from_str(&plan).unwrap();
+        let mut nodes: Vec<_> = tree.as_array().unwrap().iter().collect();
+        let mut pricing_joins = 0;
+        let mut partitioned_scans = 0;
+        while let Some(node) = nodes.pop() {
+            let info = &node["extra_info"];
+            let projections = info["Projections"].to_string();
+            if matches!(info["Join Type"].as_str(), Some("LEFT" | "RIGHT"))
+                && (info["Conditions"].to_string().contains("f_model_key")
+                    || info["Condition"].to_string().contains("f_model_key"))
+            {
+                assert_eq!(node["name"], "HASH_JOIN", "{plan}");
+                pricing_joins += 1;
+            }
+            if node["name"] == "WINDOW" {
+                assert!(
+                    !projections.contains("session_uid")
+                        && !projections.contains("fact_id")
+                        && !projections.contains("step_uid"),
+                    "{plan}"
+                );
+            }
+            if info["Function"] == "READ_PARQUET" && !projections.contains("valid_from") {
+                assert_eq!(info["Scanning Files"], expected_files, "{plan}");
+                partitioned_scans += 1;
+            }
+            nodes.extend(node["children"].as_array().unwrap());
         }
-        if node["name"] == "WINDOW" {
-            assert!(
-                !projections.contains("session_uid")
-                    && !projections.contains("fact_id")
-                    && !projections.contains("step_uid"),
-                "{plan}"
-            );
-        }
-        if info["Function"] == "READ_PARQUET" && !projections.contains("valid_from") {
-            assert_eq!(info["Scanning Files"], "1/3", "{plan}");
-            partitioned_scans += 1;
-        }
-        nodes.extend(node["children"].as_array().unwrap());
+        assert_eq!(pricing_joins, expected_joins, "{plan}");
+        assert!(partitioned_scans >= 2 * expected_joins, "{plan}");
     }
-    assert_eq!(pricing_joins, 1, "{plan}");
-    assert!(partitioned_scans >= 2, "{plan}");
 }
 
 #[test]

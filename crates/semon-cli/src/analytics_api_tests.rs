@@ -248,16 +248,13 @@ fn daily_report_matches_raw_at_boundaries_and_after_price_publications() {
 
     let routes_midday_to_raw = |manifest: &Manifest| {
         let request = fixture_request(true, manifest);
-        assert!(request.query.contains("FROM v_usage_daily_cost WHERE "));
-        let predicate = request
-            .query
-            .split("FROM v_step_cost")
-            .nth(1)
-            .unwrap()
-            .split("UNION ALL")
-            .next()
-            .unwrap();
-        predicate.contains("'2026-11-15'") != predicate.contains("dt NOT IN")
+        assert!(
+            request
+                .query
+                .contains("FROM v_usage_daily_cost WHERE dt IN")
+        );
+        assert!(request.query.contains("FROM priced_facts WHERE dt <> $9"));
+        !request.params.iter().any(|param| param == "2026-11-15")
     };
     assert!(!routes_midday_to_raw(&manifest));
     compare(&manifest);
@@ -304,6 +301,24 @@ fn daily_report_matches_raw_at_boundaries_and_after_price_publications() {
     ).unwrap();
     // The aggregate still has the custody sum. The catalog takes precedence.
     compare(&manifest);
+
+    // Even a complete 90-day catalog fits the worker's SQL cap.
+    let safe_day = manifest.rollup_days["2026-11-19"].clone();
+    for offset in 0..90 {
+        let dt = semon_asi::schema::dt_from_ms(Some(NOW_MS - offset * 86_400_000));
+        manifest.partitions.insert(
+            dt.clone(),
+            PartitionRef {
+                partition_version: 1,
+                live_map: format!("live/dt={dt}/g1.parquet"),
+                manifest_path: format!("manifests/dt={dt}/v1.json"),
+            },
+        );
+        manifest.rollup_days.insert(dt, safe_day.clone());
+    }
+    let request = fixture_request(true, &manifest);
+    assert!(request.params.len() > 80);
+    assert!(request.query.len() <= query::MAX_SQL_BYTES);
 }
 
 fn assert_report_close(expected: &Value, actual: &Value, path: &str) {

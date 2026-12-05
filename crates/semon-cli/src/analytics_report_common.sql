@@ -98,7 +98,7 @@ WITH bounds AS (
            coalesce(t.runs_24h, 0) > 0 AND coalesce(s.steps_24h, 0) = 0
                AND coalesce(s.turns_24h, 0) = 0 AS silent_over_24h_with_t3_runs
     FROM t3_activity t FULL OUTER JOIN semon_activity s ON t.host = s.host AND t.provider = s.provider
-), priced_raw AS (
+), priced_facts AS (
     SELECT f.step_uid AS id, f.session_uid, f.dt, f.repo_key, NULL AS thread_id,
            epoch_ms(epoch_ms(f.ts)) AS ts, false AS is_turn, s.harness_key, f.model_key,
            f.exact_usd AS exact, coalesce(f.exact_usd, f.proxy_usd) AS usd,
@@ -106,7 +106,7 @@ WITH bounds AS (
                + f.cache_write_1h_tokens AS tokens, 1::BIGINT AS row_count
     FROM v_step_cost f JOIN sessions s ON s.session_uid = f.session_uid CROSS JOIN bounds
     WHERE f.usage_owner = 'exclusive' AND s.harness_key <> 'antigravity'
-      AND f.dt BETWEEN CAST($3 AS VARCHAR) AND CAST($4 AS VARCHAR) AND /* raw_pricing_days */ true
+      AND f.dt BETWEEN CAST($3 AS VARCHAR) AND CAST($4 AS VARCHAR)
       AND epoch_ms(epoch_ms(f.ts)) BETWEEN window_start AND now_utc
     UNION ALL
     SELECT t.turn_uid, t.session_uid, t.dt, NULL, t.thread_id, epoch_ms(epoch_ms(t.started_at)), true,
@@ -115,10 +115,11 @@ WITH bounds AS (
                + coalesce(t.output_tokens, 0) + coalesce(t.cached_input_tokens, 0) + coalesce(t.cache_creation_tokens, 0),
            1::BIGINT
     FROM v_turn_cost t CROSS JOIN bounds
-    WHERE t.dt BETWEEN CAST($3 AS VARCHAR) AND CAST($4 AS VARCHAR) AND /* raw_pricing_days */ true
+    WHERE t.dt BETWEEN CAST($3 AS VARCHAR) AND CAST($4 AS VARCHAR)
       AND epoch_ms(epoch_ms(t.started_at)) BETWEEN window_start AND now_utc
-)
-, priced AS (
+), priced_raw AS (
+    SELECT * FROM priced_facts WHERE /* raw_pricing_days */ true
+), priced AS (
     SELECT * FROM priced_raw
     /* daily_usage */
 )
