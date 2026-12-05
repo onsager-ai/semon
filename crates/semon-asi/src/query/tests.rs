@@ -697,6 +697,45 @@ fn parent_kills_stuck_worker_and_survives_worker_death() {
     }
 }
 
+fn curated_report_request(
+    now_ms: i64,
+    spend: bool,
+    hosts: &str,
+    lanes: &str,
+    quota: Value,
+) -> Request {
+    const SPEND: &str = concat!(
+        include_str!("../../../semon-cli/src/analytics_report_common.sql"),
+        include_str!("../../../semon-cli/src/analytics_spend.sql")
+    );
+    const COMPLETENESS: &str = concat!(
+        include_str!("../../../semon-cli/src/analytics_report_common.sql"),
+        include_str!("../../../semon-cli/src/analytics_completeness.sql")
+    );
+    let mut request = Request::new(if spend { SPEND } else { COMPLETENESS });
+    let day_ms = 86_400_000;
+    let today = now_ms - now_ms.rem_euclid(day_ms);
+    let window_start = if spend {
+        today - 89 * day_ms
+    } else {
+        now_ms - day_ms
+    };
+    let dt = |ms| crate::schema::dt_from_ms(Some(ms));
+    request.params = vec![
+        json!(now_ms),
+        json!(hosts),
+        json!(dt(window_start)),
+        json!(dt(now_ms)),
+        json!(window_start),
+    ];
+    if spend {
+        request
+            .params
+            .extend([json!(lanes), quota, json!(dt(today))]);
+    }
+    request
+}
+
 #[test]
 fn curated_analytics_prices_and_compares_published_usage_grains() {
     let (_dir, _store, _scratch, db, manifest) = fixture();
@@ -758,30 +797,14 @@ fn curated_analytics_prices_and_compares_published_usage_grains() {
     )
     .unwrap();
 
-    let run = |now_ms: i64, spend: u8| {
-        let mut request = Request::new(concat!(
-            include_str!("../../../semon-cli/src/analytics_spend.sql"),
-            include_str!("../../../semon-cli/src/analytics_completeness.sql")
-        ));
-        let day_ms = 86_400_000;
-        let today = now_ms - now_ms.rem_euclid(day_ms);
-        let window_start = if spend == 1 {
-            today - 89 * day_ms
-        } else {
-            now_ms - day_ms
-        };
-        request.params = vec![
-            json!(now_ms),
-            json!(r#"{"origin-f":"build.example"}"#),
-            json!(
-                r#"{"projects":{"build.example:/work/~main":"project lane"},"repos":{"github.com/acme/app":"repo override","github.com/acme/tools":"repo lane","aux":"slug lane"}}"#
-            ),
-            json!(spend),
+    let run = |now_ms, spend| {
+        let request = curated_report_request(
+            now_ms,
+            spend,
+            r#"{"origin-f":"build.example"}"#,
+            r#"{"projects":{"build.example:/work/~main":"project lane"},"repos":{"github.com/acme/app":"repo override","github.com/acme/tools":"repo lane","aux":"slug lane"}}"#,
             json!("2026-12-02T11:00:00Z"),
-            json!(crate::schema::dt_from_ms(Some(window_start))),
-            json!(crate::schema::dt_from_ms(Some(now_ms))),
-            json!(crate::schema::dt_from_ms(Some(today))),
-        ];
+        );
         engine::execute_snapshot(&db, &manifest, &request, Instant::now())
             .unwrap()
             .rows
@@ -793,7 +816,7 @@ fn curated_analytics_prices_and_compares_published_usage_grains() {
             .collect::<Vec<_>>()
     };
 
-    let rows = run(1_796_212_800_000, 1);
+    let rows = run(1_796_212_800_000, true);
     let find = |section: &str, field: &str, label: &str| {
         rows.iter()
             .find(|(key, v)| key == section && v[field] == label)
@@ -835,14 +858,14 @@ fn curated_analytics_prices_and_compares_published_usage_grains() {
     assert_eq!(freshness["latest_activity_utc"], "2026-12-02T03:00:00.000Z");
     assert_eq!(freshness["elapsed_day_fraction"], 0.5);
 
-    let earlier = run(1_796_170_199_000, 1);
+    let earlier = run(1_796_170_199_000, true);
     let freshness = &earlier
         .iter()
         .find(|(key, _)| key == "freshness")
         .unwrap()
         .1;
     assert!(freshness["elapsed_day_fraction"].is_null());
-    let later = run(1_796_212_800_000 + 91 * 86_400_000_i64, 1);
+    let later = run(1_796_212_800_000 + 91 * 86_400_000_i64, true);
     let costs: Vec<_> = later.iter().filter(|(key, _)| key == "cost").collect();
     assert_eq!(costs.len(), 6);
     for (_, row) in costs {
@@ -856,10 +879,10 @@ fn curated_analytics_prices_and_compares_published_usage_grains() {
     assert_eq!(freshness["latest_step_utc"], "2026-12-02T02:00:00.000Z");
     assert_eq!(freshness["latest_turn_utc"], "2026-12-02T03:00:00.000Z");
     assert_eq!(later_report("quota")["burn_proxy_5h_turns"], 0);
-    let completeness = run(1_796_212_800_001, 0);
+    let completeness = run(1_796_212_800_001, false);
     let price = &completeness
         .iter()
-        .find(|(key, value)| key == "cost" && value["label"] == "24h")
+        .find(|(key, _)| key == "pricing_24h")
         .unwrap()
         .1;
     assert_eq!(price["priced_steps"], 5);
@@ -933,44 +956,27 @@ fn v9_migration_preserves_curated_values_and_session_shape() {
     assert_eq!(session_value("usd_est"), 4.5);
 
     let report = |spend| {
-        run(
-            concat!(
-                include_str!("../../../semon-cli/src/analytics_spend.sql"),
-                include_str!("../../../semon-cli/src/analytics_completeness.sql")
-            ),
-            vec![
-                json!(86_400_001),
-                json!("{}"),
-                json!("{}"),
-                json!(spend),
-                Value::Null,
-                json!(if spend == 1 {
-                    "1969-10-05"
-                } else {
-                    "1970-01-01"
-                }),
-                json!("1970-01-02"),
-                json!("1970-01-02"),
-            ],
-        )
-        .rows
-        .into_iter()
-        .map(|row| {
-            (
-                row[0].as_str().unwrap().to_owned(),
-                serde_json::from_str::<Value>(row[1].as_str().unwrap()).unwrap(),
-            )
-        })
-        .collect::<Vec<_>>()
+        let request = curated_report_request(86_400_001, spend, "{}", "{}", Value::Null);
+        engine::execute_snapshot(&db, &snapshot, &request, Instant::now())
+            .unwrap()
+            .rows
+            .into_iter()
+            .map(|row| {
+                (
+                    row[0].as_str().unwrap().to_owned(),
+                    serde_json::from_str::<Value>(row[1].as_str().unwrap()).unwrap(),
+                )
+            })
+            .collect::<Vec<_>>()
     };
-    let spending = report(1);
+    let spending = report(true);
     let daily = spending
         .iter()
         .find(|(_, value)| value["label"] == "24h")
         .unwrap();
     assert_eq!(daily.1["exact_usd"], 1.5);
     assert_eq!(daily.1["priced_steps"], 1);
-    let completeness = report(0);
+    let completeness = report(false);
     let claude = completeness
         .iter()
         .find(|(section, value)| section == "host_provider" && value["provider"] == "claude")

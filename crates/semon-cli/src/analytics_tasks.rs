@@ -321,22 +321,28 @@ fn load_pilot_runs(
 ) -> Result<(), Value> {
     let mut remaining = keys;
     while !remaining.is_empty() {
-        let mut size = remaining.len().min(500);
-        let request = loop {
+        let mut size = remaining.len().min(5_000);
+        let result = loop {
             let request = evidence_request(since, since, now, true, None, &remaining[..size]);
             if serde_json::to_vec(&request)
                 .expect("request serializes")
                 .len()
                 <= MAX_REQUEST_BYTES
             {
-                break request;
-            }
-            if size == 1 {
+                let result = query(&request)?;
+                if !result.truncated {
+                    break result;
+                }
+                // A thread key can match many runs. Retry a smaller slice
+                // before accepting any rows from an oversized result.
+                if size == 1 {
+                    return Err(unavailable("snapshot"));
+                }
+            } else if size == 1 {
                 return Err(unavailable("pilot_keys"));
             }
             size /= 2;
         };
-        let result = query(&request)?;
         runs.extend(
             evidence(&result)?
                 .into_iter()
@@ -587,7 +593,7 @@ pub(crate) fn report(
         &dispatches.keys(),
         since,
         now,
-        |request| backend.query(&manifest, request),
+        |request| backend.query_snapshot(&manifest, request),
         &mut runs,
     )?;
     let mut by_family = BTreeMap::<_, Vec<_>>::new();
@@ -856,39 +862,73 @@ mod tests {
     }
 
     #[test]
-    fn pilot_lookup_batches_cover_all_keys_within_request_limit() {
-        let keys: Vec<_> = (0..500)
-            .map(|index| format!("r:{index}{}", "x".repeat(260)))
+    fn pilot_lookup_batches_cover_all_keys_and_keep_complete_evidence() {
+        let keys: Vec<_> = (0..2_219)
+            .map(|index| format!("r:00000000-0000-4000-8000-{index:012}"))
             .collect();
-        let mut queried = Vec::<String>::new();
-        let mut batches = 0;
-        let mut runs = Vec::new();
-        load_pilot_runs(
-            &keys,
-            0,
-            MINUTE,
-            |request| {
-                batches += 1;
-                assert!(serde_json::to_vec(request).unwrap().len() <= MAX_REQUEST_BYTES);
-                let batch: Vec<String> =
-                    serde_json::from_str(request.params[5].as_str().unwrap()).unwrap();
-                queried.extend(batch);
-                Ok(QueryResult {
-                    asi_schema_version: semon_asi::schema::ASI_SCHEMA_VERSION,
-                    snapshot: "1".into(),
-                    columns: Vec::new(),
-                    rows: Vec::new(),
-                    row_count: 0,
-                    truncated: false,
-                    elapsed_ms: 0,
-                    data_notice: String::new(),
-                })
-            },
-            &mut runs,
-        )
-        .unwrap();
-        assert!(batches > 1);
-        assert_eq!(queried, keys);
+        let long_keys: Vec<_> = keys.iter().map(|key| key.repeat(7)).collect();
+        for (keys, expected_queries, truncate_first) in [
+            (keys.as_slice(), Some(1), false),
+            (keys.as_slice(), Some(3), true),
+            (long_keys.as_slice(), None, false),
+        ] {
+            let mut queried = Vec::<String>::new();
+            let mut queries = 0;
+            let mut runs = Vec::new();
+            load_pilot_runs(
+                keys,
+                0,
+                MINUTE,
+                |request| {
+                    queries += 1;
+                    assert!(serde_json::to_vec(request).unwrap().len() <= MAX_REQUEST_BYTES);
+                    let batch: Vec<String> =
+                        serde_json::from_str(request.params[5].as_str().unwrap()).unwrap();
+                    let truncated = truncate_first && queries == 1;
+                    let rows = vec![vec![
+                        json!("run"),
+                        json!("host"),
+                        json!(vec!["worker"; batch.len()]),
+                        json!(batch.iter().map(|key| &key[2..]).collect::<Vec<_>>()),
+                        json!(vec!["completed"; batch.len()]),
+                        json!(vec!["model"; batch.len()]),
+                        json!(vec![Value::Null; batch.len()]),
+                        json!(vec![0; batch.len()]),
+                        json!(vec![MINUTE; batch.len()]),
+                        json!(vec![1; batch.len()]),
+                    ]];
+                    if !truncated {
+                        queried.extend(batch);
+                    }
+                    Ok(QueryResult {
+                        asi_schema_version: semon_asi::schema::ASI_SCHEMA_VERSION,
+                        snapshot: "1".into(),
+                        columns: Vec::new(),
+                        row_count: rows.len(),
+                        rows,
+                        truncated,
+                        elapsed_ms: 0,
+                        data_notice: String::new(),
+                    })
+                },
+                &mut runs,
+            )
+            .unwrap();
+            if let Some(expected) = expected_queries {
+                assert_eq!(queries, expected);
+            } else {
+                assert!(queries > 1);
+            }
+            assert_eq!(queried.as_slice(), keys);
+            assert_eq!(runs.len(), keys.len());
+            for (run, key) in runs.iter().zip(keys) {
+                assert_eq!(run.run_id, key[2..]);
+                assert_eq!(run.machine_key, "host");
+                assert_eq!(run.thread_id, "worker");
+                assert_eq!(run.started_ms, Some(0));
+                assert_eq!(run.completed_ms, Some(MINUTE));
+            }
+        }
     }
 
     #[test]
