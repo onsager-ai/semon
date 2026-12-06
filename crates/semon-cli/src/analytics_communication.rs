@@ -5,11 +5,14 @@ use std::{
 };
 
 use chrono::{DateTime, Utc};
-use semon_asi::projection::t3::PromptTriageEntry;
+use semon_asi::{
+    projection::t3::PromptTriageEntry,
+    query::{MAX_REQUEST_BYTES, Request},
+};
 use serde_json::{Value, json};
 
 use crate::{
-    analytics_api::Reports,
+    analytics_api::{ReportError, Reports},
     analytics_t3_snapshots::{
         DAY_MS, Evidence, Filters, LaneMap, Snapshots, Threads, evidence, evidence_request,
         local_host, median, messages, minutes, timestamp,
@@ -371,6 +374,52 @@ fn triage<'a>(
            "current": summarize(&rows.summary[1]), "prior": summarize(&rows.summary[0])})
 }
 
+fn communication_request(
+    window: &Window,
+    chief: Option<&str>,
+    lanes: &LaneMap,
+    snapshots: &Snapshots,
+    audit: &[PromptTriageEntry],
+) -> Request {
+    // Sender IDs can refer to another host, so retain all matches for each ID.
+    let mut references = BTreeSet::new();
+    for snapshot in snapshots.values() {
+        for row in &snapshot.wb_messages {
+            if row.is_valid() && window.bucket(row.observed_at).is_some() {
+                references.insert(row.thread_id.as_str());
+                references.extend(
+                    row.sender_thread_id
+                        .as_deref()
+                        .or(row.from_thread.as_deref()),
+                );
+            }
+        }
+    }
+    for row in snapshots
+        .values()
+        .flat_map(|s| &s.prompt_triage)
+        .chain(audit)
+    {
+        if row.is_valid() && window.bucket(row.observed_at).is_some() {
+            references.extend(row.sender_thread_id.as_deref());
+        }
+    }
+    for id in lanes.configured_chiefs() {
+        references.insert(id);
+        references.extend(id.split_once(':').map(|(_, thread)| thread));
+    }
+    let mut request = evidence_request(window.prior, window.current, window.now, false, chief);
+    request.params[7] = json!(json!(references).to_string());
+    if serde_json::to_vec(&request)
+        .expect("request serializes")
+        .len()
+        > MAX_REQUEST_BYTES
+    {
+        request.params[7] = Value::Null;
+    }
+    request
+}
+
 pub(crate) fn report(
     backend: &Reports,
     params: &BTreeMap<String, String>,
@@ -378,22 +427,31 @@ pub(crate) fn report(
 ) -> Result<Value, Value> {
     let filters = Filters::parse(params, 7, &[])?;
     let window = Window::new(filters.days, now);
-    let manifest = backend.manifest()?;
-    let snapshots = backend.t3_snapshots_window(&manifest, window.prior, window.now)?;
+    backend.with_snapshot(|manifest| report_at(backend, manifest, &filters, &window))
+}
+
+fn report_at(
+    backend: &Reports,
+    manifest: &semon_asi::Manifest,
+    filters: &Filters<'_>,
+    window: &Window,
+) -> Result<Value, ReportError> {
+    let snapshots = backend.t3_snapshots_window(manifest, window.prior, window.now)?;
     let lanes = backend.lanes()?;
     let mut threads = Threads::from_snapshots(&snapshots);
     let chief = lanes.chief(&threads);
-    let request = evidence_request(window.prior, window.current, now, false, chief.as_deref());
-    let result = backend.query(&manifest, &request)?;
+    let audit = audit(backend.triage_dir(), window, filters.days);
+    let request = communication_request(window, chief.as_deref(), &lanes, &snapshots, &audit);
+    let result = backend.query(manifest, &request)?;
     let rows = evidence(&result)?;
     for row in rows.iter().filter(|row| row.kind == "thread") {
         threads.apply(*row);
     }
     let chief = chief.or_else(|| lanes.chief(&threads));
     let context = Context {
-        window: &window,
+        window,
         chief: chief.as_deref(),
-        filters: &filters,
+        filters,
         lanes: &lanes,
         threads: &threads,
     };
@@ -401,14 +459,13 @@ pub(crate) fn report(
     report.collect_messages(&context, &snapshots);
     report.collect_evidence(&context, &rows);
     let local = local_host();
-    let audit = audit(backend.triage_dir(), &window, filters.days);
     let triage = triage(&mut report, &context, &snapshots, &local, &audit);
     let sources = json!({
         "telemetryHosts": snapshots.keys().collect::<Vec<_>>(),
         "chiefThreadId": chief, "triageDirectoryAvailable": !audit.is_empty(),
     });
     Ok(report.render(
-        &window,
+        window,
         filters.days,
         manifest.generation.to_string(),
         sources,
@@ -419,6 +476,133 @@ pub(crate) fn report(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pruning_unused_subagents_keeps_communication_attribution() {
+        use semon_asi::{projection::t3::Snapshot, query::QueryResult, read_pricing::Connection};
+
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE dim_t3_thread AS SELECT * FROM (VALUES
+                ('one', 'manager', NULL, '/repo', 'main', 'manager'),
+                ('one', 'pickup', 'manager', NULL, 'unknown', 'subagent'),
+                ('one', 'queued', 'manager', NULL, 'unknown', 'subagent'),
+                ('two', 'anchor', NULL, NULL, 'main', 'manager'),
+                ('two', 'sender', NULL, NULL, 'worker', 'subagent'),
+                ('one', 'unused', 'manager', NULL, 'unknown', 'subagent'),
+                ('one', 'chief', NULL, NULL, 'office', 'manager')
+             ) t(machine_key, thread_id, root_thread_id, workspace_root, repo_key, thread_role);
+             CREATE TABLE fact_t3_run AS
+             SELECT machine_key, thread_id, epoch_ms(1650000000) AS requested_at,
+                    CASE WHEN status = 'done' THEN epoch_ms(1650000010) END AS started_at, status,
+                    NULL::TIMESTAMP AS completed_at, 'r' AS run_id
+             FROM (VALUES ('one', 'pickup', 'done'), ('one', 'queued', 'queued')) t(machine_key, thread_id, status);
+             CREATE TABLE fact_t3_wait AS
+             SELECT 'one' AS machine_key, 'chief' AS thread_id, 'request' AS request_id, 'user_input' AS kind,
+                    'pending' AS status, true AS has_answers, epoch_ms(1650000020) AS issued_at,
+                    NULL::TIMESTAMP AS resolved_at;",
+        ).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let map = dir.path().join("lanes.json");
+        std::fs::write(&map, r#"{"chief_pm":{"thread":"chief"},"repos":{"main":"manager","worker":"workers","office":"coase"}}"#).unwrap();
+        let lanes = LaneMap::load(Some(&map)).unwrap();
+        let now = 20 * DAY_MS;
+        let window = Window::new(7, now);
+        let snapshots = BTreeMap::from([("one".into(), Snapshot::default().into())]);
+        let audit = [PromptTriageEntry {
+            observed_at: now,
+            message_id: None,
+            sender_thread_id: Some("sender".into()),
+            action: "keep".into(),
+            reason: None,
+        }];
+        let mut request = communication_request(&window, Some("chief"), &lanes, &snapshots, &audit);
+        let run = |request: &Request| {
+            let sql = format!("SELECT to_json(t) FROM ({}) t", request.query);
+            let mut query = db.prepare(&sql).unwrap();
+            for (index, param) in request.params.iter().enumerate() {
+                match param {
+                    Value::Null => query.raw_bind_parameter(index + 1, None::<String>),
+                    Value::Number(n) => query.raw_bind_parameter(index + 1, n.as_i64().unwrap()),
+                    Value::String(s) => query.raw_bind_parameter(index + 1, s),
+                    _ => unreachable!(),
+                }
+                .unwrap();
+            }
+            query.raw_execute().unwrap();
+            let mut rows = query.raw_query();
+            let mut packed = Vec::new();
+            while let Some(row) = rows.next().unwrap() {
+                let value: Value = serde_json::from_str(&row.get::<_, String>(0).unwrap()).unwrap();
+                packed.push(
+                    [
+                        "kind",
+                        "host",
+                        "thread_ids",
+                        "item_ids",
+                        "first_texts",
+                        "second_texts",
+                        "flags",
+                        "first_times",
+                        "second_times",
+                        "counts",
+                        "requested_times",
+                        "thread_refs",
+                    ]
+                    .map(|key| value[key].clone())
+                    .to_vec(),
+                );
+            }
+            QueryResult {
+                asi_schema_version: 10,
+                snapshot: "1".into(),
+                columns: vec![],
+                row_count: packed.len(),
+                rows: packed,
+                truncated: false,
+                elapsed_ms: 0,
+                data_notice: String::new(),
+            }
+        };
+        let pruned = run(&request);
+        request.params[7] = Value::Null;
+        let full = run(&request);
+        let pruned = evidence(&pruned).unwrap();
+        let full = evidence(&full).unwrap();
+        assert!(full.iter().any(|row| row.thread == "unused"));
+        assert!(pruned.iter().all(|row| row.thread != "unused"));
+        let params = BTreeMap::new();
+        let filters = Filters::parse(&params, 7, &[]).unwrap();
+        let render = |evidence: &[Evidence<'_>]| {
+            let mut threads = Threads::default();
+            for row in evidence.iter().filter(|row| row.kind == "thread") {
+                threads.apply(*row);
+            }
+            let chief = lanes.chief(&threads);
+            let context = Context {
+                window: &window,
+                chief: chief.as_deref(),
+                filters: &filters,
+                lanes: &lanes,
+                threads: &threads,
+            };
+            let mut rows = ReportRows::default();
+            rows.collect_evidence(&context, evidence);
+            let triage = triage(&mut rows, &context, &snapshots, "one", &audit);
+            rows.render(&window, 7, "1".into(), Value::Null, triage)
+        };
+        let report = render(&pruned);
+        assert_eq!(report, render(&full));
+        assert_eq!(report["summary"]["current"]["pickupCount"], 1);
+        assert_eq!(report["queueBacklog"][0]["lane"], "manager");
+        assert_eq!(
+            report["turnaround"]["coaseToOwner"]["openWaits"][0]["requestId"],
+            "request"
+        );
+        assert!(report["byLaneDay"].as_array().unwrap().iter().any(|row| {
+            row["host"] == "two" && row["lane"] == "workers" && row["current"]["triageKeep"] == 1
+        }));
+    }
 
     #[test]
     fn split_windows_and_report_numeric_delta_without_imputing_missing_ratios() {

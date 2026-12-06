@@ -12,7 +12,7 @@ use semon_asi::{
 use serde_json::{Value, json};
 
 use crate::{
-    analytics_api::{Reports, unavailable},
+    analytics_api::{ReportError, Reports, unavailable},
     analytics_t3_snapshots::{
         DAY_MS, Evidence, Filters, Snapshots, Threads, evidence, evidence_request, invalid, median,
         messages, minutes, timestamp,
@@ -231,8 +231,8 @@ impl TaskCache {
         &self,
         manifest: &Manifest,
         keys: EvidenceKeys,
-        query: impl FnOnce(&Request) -> Result<QueryResult, Value>,
-    ) -> Result<Arc<QueryResult>, Value> {
+        query: impl FnOnce(&Request) -> Result<QueryResult, ReportError>,
+    ) -> Result<Arc<QueryResult>, ReportError> {
         let files = published_files(manifest, &["dim_t3_thread", "fact_t3_run", "fact_t3_wait"]);
         {
             let mut entries = self
@@ -250,9 +250,6 @@ impl TaskCache {
             }
         }
         let result = query(&task_evidence_request(&keys))?;
-        if result.truncated {
-            return Err(unavailable("snapshot"));
-        }
         // Reject invalid packed evidence before storing it.
         evidence(&result)?;
         let results = Arc::new(result);
@@ -540,8 +537,8 @@ fn load_spend(
     manifest: &Manifest,
     now: i64,
     cache: &Mutex<SpendCache>,
-    query: impl Fn(&Request) -> Result<QueryResult, Value>,
-) -> Result<(), Value> {
+    query: impl Fn(&Request) -> Result<QueryResult, ReportError>,
+) -> Result<(), ReportError> {
     if tasks.is_empty() {
         return Ok(());
     }
@@ -598,13 +595,13 @@ fn load_spend(
                 break request;
             }
             if size == 1 {
-                return Err(unavailable("task_windows"));
+                return Err(unavailable("task_windows").into());
             }
             size /= 2;
         };
         let result = query(&request)?;
         if result.rows.len() != size {
-            return Err(unavailable("task_spend"));
+            return Err(unavailable("task_spend").into());
         }
         let mut cache = cache.lock().map_err(|_| unavailable("task_spend"))?;
         cache.select(SpendInputs::new(manifest, hosts));
@@ -612,7 +609,7 @@ fn load_spend(
             let [id, tokens, exact, combined, priced, attributed, watermark]: [Value; 7] =
                 row.try_into().map_err(|_| unavailable("task_spend"))?;
             if id.as_u64() != Some(index as u64) {
-                return Err(unavailable("task_spend"));
+                return Err(unavailable("task_spend").into());
             }
             let spend = serde_json::from_value(json!({
                 "tokens": tokens, "exactUsd": exact, "exactPlusProxyUsd": combined,
@@ -746,9 +743,22 @@ pub(crate) fn report(
         Some("false") => Some(false),
         _ => return Err(invalid("planned")),
     };
-    let manifest = backend.manifest()?;
+    backend.with_snapshot(|manifest| {
+        report_at(backend, manifest, &filters, status, goal, planned, now)
+    })
+}
+
+fn report_at(
+    backend: &Reports,
+    manifest: &Manifest,
+    filters: &Filters<'_>,
+    status: Option<&str>,
+    goal: Option<&str>,
+    planned: Option<bool>,
+    now: i64,
+) -> Result<Value, ReportError> {
     let since = now - filters.days * DAY_MS;
-    let snapshots = backend.t3_snapshots_window(&manifest, since - 7 * DAY_MS, now)?;
+    let snapshots = backend.t3_snapshots_window(manifest, since - 7 * DAY_MS, now)?;
     let lanes = backend.lanes()?;
     let mut openings = BTreeMap::new();
     let mut replies = Replies::new();
@@ -789,12 +799,12 @@ pub(crate) fn report(
         .map(|(host, thread, family)| (host.into(), thread.into(), family.into()))
         .collect();
     let result = backend.task_cache.evidence(
-        &manifest,
+        manifest,
         EvidenceKeys {
             parents,
             all_threads,
         },
-        |request| backend.query_snapshot(&manifest, request),
+        |request| backend.query(manifest, request),
     )?;
     let mut waits = Vec::new();
     let mut runs = Vec::new();
@@ -862,7 +872,7 @@ pub(crate) fn report(
         );
     }
     tasks.sort_by_key(|task| (std::cmp::Reverse(task.opened()), task.id));
-    let mut hosts = backend.hostnames(&manifest);
+    let mut hosts = backend.hostnames(manifest);
     for (origin, identity) in &manifest.origin_identities {
         if let Some((host, _)) = manifest.t3_snapshots.iter().find(|(_, published)| {
             identity.enrollment_id.is_some() && published.enrollment_id == identity.enrollment_id
@@ -871,7 +881,7 @@ pub(crate) fn report(
         }
     }
     if !tasks.is_empty() && !manifest.task_usage_current() {
-        return Err(unavailable("task_usage"));
+        return Err(unavailable("task_usage").into());
     }
     let hosts: Vec<_> = hosts
         .into_iter()
@@ -880,10 +890,10 @@ pub(crate) fn report(
     load_spend(
         &mut tasks,
         &json!(hosts).to_string(),
-        &manifest,
+        manifest,
         now,
         &backend.task_cache.spend,
-        |request| backend.query(&manifest, request),
+        |request| backend.query(manifest, request),
     )?;
     Ok(render(
         &tasks,
