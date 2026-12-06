@@ -11,7 +11,7 @@
            OR (epoch_ms(min_ts) <= now_ms AND epoch_ms(max_ts) > now_ms) AS partial_day
     FROM agg_session_activity a LEFT JOIN dim_machine m USING (machine_key)
     CROSS JOIN activity_bounds
-    WHERE a.dt BETWEEN week_edge AND CAST($4 AS VARCHAR) AND (has_step OR has_turn)
+    WHERE a.dt BETWEEN week_edge AND $4::VARCHAR AND (has_step OR has_turn)
 ), events AS (
     SELECT host, provider, session_uid, epoch_ms(epoch_ms(max_ts)) AS ts, exclusive_non_ag_step_count AS steps, turn_count AS turns
     FROM slices WHERE NOT partial_day
@@ -41,7 +41,7 @@
            epoch_ms(epoch_ms(max(a.last_turn) FILTER (WHERE a.dt < week_edge))) AS last_turn,
            epoch_ms(epoch_ms(max(a.last_ingest))) AS last_ingest
     FROM agg_activity_daily a LEFT JOIN dim_machine m USING (machine_key)
-    CROSS JOIN activity_bounds WHERE a.dt <= CAST($4 AS VARCHAR)
+    CROSS JOIN activity_bounds WHERE a.dt <= $4::VARCHAR
     GROUP BY host, a.provider
 ), activity AS (
     SELECT host, provider, coalesce(sessions_24h, 0) AS sessions_24h, coalesce(sessions_7d, 0) AS sessions_7d,

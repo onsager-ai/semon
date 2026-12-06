@@ -12,7 +12,8 @@ use super::{Column, DATA_NOTICE, Failure, QueryResult, Request, ast};
 use crate::reference::SEMANTIC_VIEWS;
 use crate::schema::{ASI_SCHEMA_VERSION, PartitionKind, TABLES, Type};
 use crate::store::{
-    Manifest, PartitionManifest, all_files, checked_path, read_manifest, read_partitions,
+    Manifest, PartitionManifest, all_files, checked_path, read_manifest, read_partition_live,
+    read_partitions,
 };
 
 fn quote(value: &str) -> String {
@@ -45,11 +46,21 @@ fn dependencies(name: &str) -> &'static [&'static str] {
         "v_turn_cost" => &["fact_turn", "v_price_wide"],
         "task_usage_cost" => &["agg_task_usage", "v_price_wide"],
         "spend_usage_cost" => &[
-            "v_step_cost",
             "v_turn_cost",
             "fact_step",
+            "dim_price_override",
             "fact_turn",
             "dim_session",
+            "dim_machine",
+            "dim_t3_thread",
+            "fact_t3_run",
+        ],
+        "spend_projected_usage_cost" => &[
+            "agg_task_usage",
+            "fact_turn",
+            "v_price_wide",
+            "fact_step",
+            "dim_price_override",
             "dim_machine",
             "dim_t3_thread",
             "fact_t3_run",
@@ -114,6 +125,105 @@ fn paths<'a>(
         .collect()
 }
 
+// Level-zero event files can contain only superseded generations. The live join
+// would reject every row, but only after DuckDB had opened each file.
+fn dead_spend_files<'a>(
+    root: &Path,
+    manifest: &Manifest,
+    partitions: &'a BTreeMap<String, PartitionManifest>,
+) -> Result<BTreeSet<&'a str>, Failure> {
+    let analytics = root.join("analytics");
+    let mut dead = BTreeSet::new();
+    for (dt, partition) in partitions {
+        let files = || {
+            partition
+                .files
+                .iter()
+                .filter(|file| file.level == 0 && file.table == "fact_step")
+        };
+        if files().nth(1).is_none() {
+            continue;
+        }
+        let live = read_partition_live(
+            &analytics,
+            manifest.generation,
+            dt,
+            &manifest.partitions[dt],
+        )
+        .map_err(|_| Failure::unavailable())?;
+        let gens: BTreeSet<u64> = live
+            .values()
+            .filter_map(|entry| entry.event_gen.map(|generation| generation as u64))
+            .collect();
+        dead.extend(files().filter_map(|file| {
+            gens.range(file.min_row_gen..=file.max_row_gen)
+                .next()
+                .is_none()
+                .then_some(file.path.as_str())
+        }));
+    }
+    Ok(dead)
+}
+
+// The task rollup identifies the managed turns in scope. The raw turn view
+// still supplies the distinction between selected and executed model IDs.
+fn register_spend_turn_cost(
+    db: &Connection,
+    partitions: &BTreeMap<String, PartitionManifest>,
+    files: &HashMap<&str, String>,
+) -> Result<(), Failure> {
+    let mut statement = db
+        .prepare(
+            "SELECT DISTINCT l.dt, l._gen FROM _asi_live l
+             SEMI JOIN agg_task_usage u ON l.dt = u.dt AND l.session_uid = u.session_uid
+                 AND u.is_turn AND u.harness_key = 'antigravity'
+             WHERE l._gen IS NOT NULL",
+        )
+        .map_err(classify)?;
+    let mut rows = statement.query([]).map_err(classify)?;
+    let mut gens = BTreeMap::<String, BTreeSet<u64>>::new();
+    while let Some(row) = rows.next().map_err(classify)? {
+        let dt = row.get(0).map_err(classify)?;
+        let generation = row.get(1).map_err(classify)?;
+        gens.entry(dt).or_default().insert(generation);
+    }
+
+    let mut turns = Vec::new();
+    for (dt, partition) in partitions {
+        let Some(gens) = gens.get(dt) else {
+            continue;
+        };
+        turns.extend(
+            partition
+                .files
+                .iter()
+                .filter(|file| {
+                    file.table == "fact_turn"
+                        && gens
+                            .range(file.min_row_gen..=file.max_row_gen)
+                            .next()
+                            .is_some()
+                })
+                .map(|file| files[file.path.as_str()].as_str()),
+        );
+    }
+    let source = if turns.is_empty() {
+        "SELECT * FROM fact_turn WHERE false".to_owned()
+    } else {
+        format!(
+            "SELECT f.* FROM read_parquet([{}]{HIVE_DT}) f
+             JOIN _asi_live l ON f.dt = l.dt AND f.session_uid = l.session_uid AND f._gen = l._gen",
+            turns.join(","),
+        )
+    };
+    let sql =
+        crate::read_pricing::V_TURN_COST_SQL.replace("FROM fact_turn t", "FROM _asi_spend_turn t");
+    db.execute_batch(&format!(
+        "CREATE VIEW _asi_spend_turn AS {source}; CREATE VIEW _asi_spend_turn_cost AS {sql};"
+    ))
+    .map_err(classify)
+}
+
 fn open(scratch: &Path, memory: &str) -> Result<Connection, Failure> {
     let config = Config::default()
         .enable_autoload_extension(false)
@@ -140,6 +250,12 @@ fn register(
         BTreeMap::new()
     };
     let files = paths(root, manifest, &partitions, required)?;
+    let projected_spend = required.contains("spend_projected_usage_cost");
+    if projected_spend {
+        // The projected spend report is CPU-budgeted and opens a small set of
+        // files after pruning. One thread reduces CPU under the service quota.
+        db.execute_batch("SET threads=1;").map_err(classify)?;
+    }
     db.execute_batch(&format!(
         "SET allowed_paths=[{}];",
         files
@@ -164,9 +280,16 @@ fn register(
         db.execute_batch(&format!("CREATE VIEW _asi_live AS {live}"))
             .map_err(classify)?;
     }
+    let dead_spend_files = if projected_spend {
+        dead_spend_files(root, manifest, &partitions)?
+    } else {
+        BTreeSet::new()
+    };
     let mut by_table: HashMap<&str, Vec<&str>> = HashMap::new();
     for file in all_files(manifest, &partitions) {
-        if let Some(path) = files.get(file.path.as_str()) {
+        if let Some(path) = files.get(file.path.as_str())
+            && !dead_spend_files.contains(file.path.as_str())
+        {
             by_table.entry(&file.table).or_default().push(path);
         }
     }
@@ -266,7 +389,12 @@ fn register(
             .map_err(classify)?;
     }
     if required.contains("spend_usage_cost") {
-        db.execute_batch(include_str!("../spend_usage_cost.sql"))
+        db.execute_batch(&crate::read_pricing::spend_usage_cost_macro())
+            .map_err(classify)?;
+    }
+    if projected_spend {
+        register_spend_turn_cost(db, &partitions, &files)?;
+        db.execute_batch(&crate::read_pricing::spend_projected_usage_cost_macro())
             .map_err(classify)?;
     }
     db.execute_batch("SET enable_external_access=false; SET lock_configuration=true;")
@@ -281,7 +409,14 @@ fn all_views() -> BTreeSet<String> {
             .iter()
             .map(|table| table.name.to_owned())
             .chain(SEMANTIC_VIEWS.iter().map(|view| view.name.to_owned()))
-            .chain(["task_usage_cost".to_owned(), "spend_usage_cost".to_owned()])
+            .chain(
+                [
+                    "task_usage_cost",
+                    "spend_usage_cost",
+                    "spend_projected_usage_cost",
+                ]
+                .map(str::to_owned),
+            )
             .collect(),
     )
 }

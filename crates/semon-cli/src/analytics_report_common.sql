@@ -1,7 +1,7 @@
 -- One statement pins pricing, T3 evidence and usage to the same snapshot.
 WITH bounds AS (
-    SELECT epoch_ms(CAST($1 AS BIGINT)) AS now_utc, CAST($2 AS VARCHAR) AS hosts,
-           date_trunc('day', now_utc) AS today, epoch_ms(CAST($5 AS BIGINT)) AS window_start
+    SELECT epoch_ms($1::BIGINT) AS now_utc, $2::VARCHAR AS hosts,
+           date_trunc('day', now_utc) AS today, epoch_ms($5::BIGINT) AS window_start
 )
 /* report activity */
 , source_times AS (
@@ -38,7 +38,7 @@ WITH bounds AS (
     FROM activity
     WHERE last_seen IS NOT NULL AND provider IN ('codex', 'claude', 'kiro', 'antigravity')
 ), host_provider AS (
-    SELECT coalesce(t.host, s.host) AS host, coalesce(t.provider, s.provider) AS provider,
+    SELECT host, provider,
            coalesce(t.runs_24h, 0) AS t3_runs_24h, coalesce(t.runs_7d, 0) AS t3_runs_7d,
            strftime(t.last_run, '%Y-%m-%dT%H:%M:%S.%gZ') AS t3_last_run_utc,
            coalesce(s.sessions_24h, 0) AS semon_sessions_24h,
@@ -48,6 +48,6 @@ WITH bounds AS (
            strftime(s.last_seen, '%Y-%m-%dT%H:%M:%S.%gZ') AS semon_last_seen_utc,
            coalesce(t.runs_24h, 0) > 0 AND coalesce(s.steps_24h, 0) = 0
                AND coalesce(s.turns_24h, 0) = 0 AS silent_over_24h_with_t3_runs
-    FROM t3_activity t FULL OUTER JOIN semon_activity s ON t.host = s.host AND t.provider = s.provider
+    FROM t3_activity t FULL JOIN semon_activity s USING (host, provider)
 )
 /* report pricing */

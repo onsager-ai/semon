@@ -2,11 +2,9 @@
     SELECT $10::VARCHAR AS settings,
            json_extract_string($9::VARCHAR, '$.exact[*]') AS exact_dates
 ), calendar AS (
-    SELECT unnest(json_extract_string(settings, '$.buckets[*].period')) AS period,
-           unnest(json_extract_string(settings, '$.buckets[*].label')) AS label,
-           epoch_ms(unnest(json_extract_string(settings, '$.buckets[*].start'))::BIGINT) AS starts,
-           epoch_ms(unnest(json_extract_string(settings, '$.buckets[*].end'))::BIGINT) AS ends
-    FROM spend_settings
+    SELECT b.period, b.label, epoch_ms(b.start) AS starts, epoch_ms(b."end") AS ends
+    FROM spend_settings,
+         unnest(json_extract(settings, '$.buckets')::STRUCT(period VARCHAR, label VARCHAR, start BIGINT, "end" BIGINT)[]) c(b)
 ), spend_facts AS MATERIALIZED (
     SELECT dt, ts, is_turn, harness_key, exact, usd, tokens, row_count,
            response_id, native_session_id, lane, native_workspace, ms, model, cache_unknown,
