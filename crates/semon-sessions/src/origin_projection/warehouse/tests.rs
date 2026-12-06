@@ -1222,7 +1222,7 @@ fn magpie_receipts_change_warehouse_billing_evidence() {
     crate::refresh_analytics_catalog(&fixture.options, || false).unwrap();
     let path = crate::analytics_index_path(&fixture.options.cache);
     let mut legacy = SqliteAnalyticsInput::open(&path, NAMESPACE).unwrap();
-    legacy.cache_unknown = CacheUnknown::default();
+    legacy.cache_unknown = CacheUnknown::default().into();
     let budget = InputBudget {
         max_sessions: 4,
         max_steps: 4,
@@ -1236,7 +1236,7 @@ fn magpie_receipts_change_warehouse_billing_evidence() {
 
     drop(legacy);
     let mut legacy = SqliteAnalyticsInput::open(&path, NAMESPACE).unwrap();
-    legacy.cache_unknown = CacheUnknown::load(&routing);
+    legacy.cache_unknown = CacheUnknown::load(&routing).into();
     let updated = legacy
         .read_admitted(Some(&initial.checkpoint), budget)
         .unwrap();
@@ -1504,7 +1504,7 @@ fn magpie_matches_continuation_receipts_to_their_native_member() {
     drop(warehouse);
     crate::refresh_analytics_catalog(&fixture.options, || false).unwrap();
     let mut sqlite = SqliteAnalyticsInput::open(&path, NAMESPACE).unwrap();
-    sqlite.cache_unknown = CacheUnknown::default();
+    sqlite.cache_unknown = CacheUnknown::default().into();
     let (_, sqlite_checkpoint) = read(&mut sqlite, None);
     drop(sqlite);
 
@@ -1539,7 +1539,7 @@ fn magpie_matches_continuation_receipts_to_their_native_member() {
     );
 
     let mut sqlite = SqliteAnalyticsInput::open(&path, NAMESPACE).unwrap();
-    sqlite.cache_unknown = CacheUnknown::load(&routing);
+    sqlite.cache_unknown = CacheUnknown::load(&routing).into();
     let (legacy, _) = read(&mut sqlite, Some(&sqlite_checkpoint));
     assert_eq!(after.steps, legacy.steps);
 }
