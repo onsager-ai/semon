@@ -64,23 +64,28 @@ WITH /* projected usage */ reported_hosts AS (
     UNION
     SELECT unique_hostname, native_session_id FROM lane_links
     WHERE unique_hostname IS NOT NULL AND harness_key IN ('codex', 'claude')
+), native_runs AS MATERIALIZED (
+    -- Share the run scan before ranking lane and provider-specific scope matches.
+    SELECT k.host, r.native_session_id, r.provider,
+           th.scope_thread_id, th.root_workspace, th.workspace_root, th.repo_key,
+           r.completed_at, r.requested_at, r.machine_key, r.run_id
+    FROM fact_t3_run r JOIN threads th ON th.machine_key = r.machine_key AND th.thread_id = r.thread_id
+    JOIN step_link_keys k ON k.host = lower(r.machine_key) AND k.native_session_id = r.native_session_id
 ), step_threads AS (
-    -- Legacy lanes use the latest run regardless of provider. Scope matching
-    -- requires the native provider and a unique observed hostname.
-    SELECT host, native_session_id,
-           arg_min(link, run_order) AS lane_thread,
-           arg_min(link, run_order) FILTER (WHERE provider = 'codex') AS codex,
-           arg_min(link, run_order) FILTER (WHERE provider = 'claude') AS claude
-    FROM (
-        SELECT lower(r.machine_key) AS host, r.native_session_id, r.provider,
-               struct_pack(thread_id := th.scope_thread_id, root_workspace := th.root_workspace,
-                           workspace_root := th.workspace_root, repo_key := th.repo_key) AS link,
-               create_sort_key(r.completed_at, 'DESC NULLS LAST', r.requested_at, 'DESC NULLS LAST',
-                               r.machine_key, 'ASC NULLS LAST', r.run_id, 'ASC NULLS LAST') AS run_order
-        FROM fact_t3_run r JOIN threads th ON th.machine_key = r.machine_key AND th.thread_id = r.thread_id
-        SEMI JOIN step_link_keys k ON k.host = lower(r.machine_key) AND k.native_session_id = r.native_session_id
-    ) linked
-    GROUP BY host, native_session_id
+    SELECT host, native_session_id, workspace_root, repo_key
+    FROM native_runs
+    QUALIFY row_number() OVER (
+        PARTITION BY host, native_session_id
+        ORDER BY completed_at DESC NULLS LAST, requested_at DESC, machine_key, run_id
+    ) = 1
+), scope_threads AS (
+    SELECT host, native_session_id, provider, scope_thread_id, root_workspace, repo_key
+    FROM native_runs
+    WHERE provider IN ('codex', 'claude')
+    QUALIFY row_number() OVER (
+        PARTITION BY host, provider, native_session_id
+        ORDER BY completed_at DESC NULLS LAST, requested_at DESC, machine_key, run_id
+    ) = 1
 ), turn_threads AS (
     SELECT lower(th.machine_key) AS host, th.thread_id, th.workspace_root, th.repo_key,
            th.root_workspace, th.scope_thread_id
@@ -94,8 +99,8 @@ WITH /* projected usage */ reported_hosts AS (
     SELECT DISTINCT split_part(project, ':', 1) AS hostname
     FROM unnest(json_keys(lanes, '$.projects')) AS p(project)
 ), attributed_lanes AS (
-    SELECT l.*, lower(coalesce(nullif(l.repo_key, 'unknown'), st.lane_thread.repo_key, tt.repo_key, l.repo_key)) AS repo,
-        coalesce(st.lane_thread.workspace_root, tt.workspace_root) AS t3_workspace,
+    SELECT l.*, lower(coalesce(nullif(l.repo_key, 'unknown'), st.repo_key, tt.repo_key, l.repo_key)) AS repo,
+        coalesce(st.workspace_root, tt.workspace_root) AS t3_workspace,
         coalesce(
         json_extract_string(lanes, concat('/projects/', replace(replace(l.host || ':' ||
              t3_workspace, '~','~0'), '/','~1'))),
@@ -109,15 +114,14 @@ WITH /* projected usage */ reported_hosts AS (
              THEN struct_pack(machine_key := l.machine_key, unique_hostname := l.unique_hostname,
                               harness_key := l.harness_key, native_session_id := l.native_session_id)
         END AS native_workspace,
-        CASE l.harness_key WHEN 'codex' THEN sn.codex WHEN 'claude' THEN sn.claude END AS native_thread,
         coalesce(CASE WHEN l.unique_hostname IS NOT NULL THEN tt.root_workspace END,
-                 struct_extract(native_thread, 'root_workspace')) AS scope_workspace,
+                 sn.root_workspace) AS scope_workspace,
         struct_pack(host := l.hostname, workspace := scope_workspace,
             repo := coalesce(nullif(nullif(lower(trim(l.repo_key)), 'unknown'), ''),
                              CASE WHEN l.unique_hostname IS NOT NULL
                                   THEN nullif(nullif(lower(trim(tt.repo_key)), 'unknown'), '') END,
-                             nullif(nullif(lower(trim(struct_extract(native_thread, 'repo_key'))), 'unknown'), '')),
-            thread_id := coalesce(CASE WHEN l.unique_hostname IS NOT NULL THEN tt.scope_thread_id END, struct_extract(native_thread, 'thread_id')),
+                             nullif(nullif(lower(trim(sn.repo_key)), 'unknown'), '')),
+            thread_id := coalesce(CASE WHEN l.unique_hostname IS NOT NULL THEN tt.scope_thread_id END, sn.scope_thread_id),
             native := CASE WHEN (scope_workspace IS NULL OR native_workspace IS NOT NULL)
                                AND nullif(l.native_session_id, '') IS NOT NULL
                            THEN [l.machine_key, l.harness_key, l.native_session_id] END
@@ -125,9 +129,8 @@ WITH /* projected usage */ reported_hosts AS (
     FROM lane_links l
     LEFT JOIN step_threads st ON st.host = l.host AND st.native_session_id = l.native_id
     LEFT JOIN turn_threads tt ON tt.host = l.host AND tt.thread_id = l.thread_id
-    LEFT JOIN step_threads sn ON sn.host = l.unique_hostname
+    LEFT JOIN scope_threads sn ON sn.host = l.unique_hostname AND sn.provider = l.harness_key
         AND sn.native_session_id = CASE WHEN l.thread_id IS NULL THEN l.native_session_id END
-        AND l.harness_key IN ('codex', 'claude')
     LEFT JOIN project_hosts ph ON ph.hostname = l.unique_hostname
 ), digest_rates(model, input_rate, read_rate, write5_rate, write1_rate, output_rate) AS (
     VALUES ('claude-haiku-5-5', .10, .01, .125, .20, .50),
