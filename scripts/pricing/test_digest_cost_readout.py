@@ -2865,12 +2865,47 @@ class DigestCostReadoutTests(unittest.TestCase):
                         self.assertEqual(parsed["pricing_coverage"]["total_tokens"], 320)
                         self.assertEqual(parsed["antigravity_views"]["plan_amortized"]["monthly_plan_usd"], monthly)
 
-    def test_query_surfaces_stderr_without_decoding_failed_stdout(self):
+    def test_query_requests_maximum_warehouse_timeout(self):
+        response = {"rows": [], "snapshot": "1"}
         with patch.object(subprocess, "run", return_value=subprocess.CompletedProcess(
-                [], 1, stdout="", stderr="\nASI query failed to open the cache\n")) as run:
-            with self.assertRaisesRegex(ValueError, "^ASI query failed to open the cache$"):
-                digest.query("semon", digest.META_SQL, (20261202,), cache="/local/cache")
-        self.assertEqual(run.call_args.args[0][-2:], ["--cache", "/local/cache"])
+                [], 0, stdout=json.dumps(response))) as run:
+            self.assertEqual(digest.query("semon", digest.META_SQL, (20261202,), cache="/local/cache"), response)
+        run.assert_called_once_with(
+            ["semon", "query", "sql", digest.META_SQL, "--timeout-ms", "10000", "--limit", "10000",
+             "--params", "[20261202]", "--cache", "/local/cache"],
+            capture_output=True, text=True, timeout=12,
+        )
+
+    def test_query_surfaces_structured_error_without_detail(self):
+        response = {"error": {"code": "resource_limit", "message": "Query resource limit reached",
+                              "detail": "private detail"}}
+        result = subprocess.CompletedProcess([], 1, stdout=json.dumps(response), stderr="semon: query sql failed\n")
+        with patch.object(subprocess, "run", return_value=result), self.assertRaises(ValueError) as failure:
+            digest.query("semon", digest.META_SQL, (20261202,))
+        self.assertEqual(str(failure.exception), "semon: query sql failed (resource_limit: Query resource limit reached)")
+
+    def test_query_falls_back_to_stderr_without_a_bounded_structured_error(self):
+        response = {"error": {"code": "resource_limit", "message": "Query resource limit reached"}}
+        for stdout in ("", "{", "[]", '{"error": "failed"}', json.dumps(response) + " " * 4096):
+            with self.subTest(stdout_length=len(stdout)), patch.object(
+                subprocess, "run", return_value=subprocess.CompletedProcess(
+                    [], 1, stdout=stdout, stderr="\nASI query failed to open the cache\n")
+            ), self.assertRaisesRegex(ValueError, "^ASI query failed to open the cache$"):
+                digest.query("semon", digest.META_SQL, (20261202,))
+
+    def test_main_keeps_query_error_diagnostics_private(self):
+        response = {"error": {"code": "resource_limit", "message": "Query resource limit reached",
+                              "detail": "private detail"}}
+        result = subprocess.CompletedProcess([], 1, stdout=json.dumps(response), stderr="private stderr")
+        stderr = io.StringIO()
+        with (patch("sys.argv", ["digest", "--cache", "/missing"]), patch.object(digest, "read_peer_lanes"),
+              patch.object(digest, "workspace_origins", return_value={}),
+              patch.object(subprocess, "run", return_value=result) as run, redirect_stderr(stderr),
+              self.assertRaises(SystemExit) as failure):
+            digest.main()
+        run.assert_called_once()
+        self.assertEqual(failure.exception.code, 1)
+        self.assertEqual(stderr.getvalue(), "Semon cost digest unavailable: local analytics read failed\n")
 
     def test_manifest_path_accepts_cache_index_file(self):
         with TemporaryDirectory() as temp:
