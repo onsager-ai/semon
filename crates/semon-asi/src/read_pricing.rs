@@ -506,7 +506,7 @@ pub fn spend_projected_usage_cost_macro() -> String {
         "{before}
         SELECT f.dt, epoch_ms(epoch_ms(f.attributed_at)) AS ts, false AS is_turn, s.harness_key, f.model_key,
                f.exact, f.usd, f.tokens, 1::BIGINT AS row_count, f.response_id,
-               s.session_uid, s.native_session_id, s.host, s.machine_key, f.repo_key, s.unique_hostname,
+               s.session_uid, f.repo_key,
                NULL::VARCHAR AS thread_id, f.cache_unknown, true AS executed, f.prompt_size_tokens AS prompt,
                f.input_tokens AS inputs, f.output_tokens AS outputs, f.cache_read_tokens AS reads,
                f.cache_write_5m_tokens AS writes_5m, f.cache_write_1h_tokens AS writes_1h

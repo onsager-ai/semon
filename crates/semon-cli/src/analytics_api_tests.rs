@@ -996,8 +996,137 @@ fn v2_spend_uses_daily_rollups_for_pricing_safe_detail_dates() {
     }
 }
 
+fn assert_spend_sums(rows: &Value, totals: &Value, fields: &[&str]) {
+    for field in fields {
+        let expected = totals[field].as_f64().unwrap();
+        let actual: f64 = rows
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row[field].as_f64().unwrap())
+            .sum();
+        assert!(
+            (expected - actual).abs() < 1e-8,
+            "{field}: {actual} != {expected}"
+        );
+    }
+}
+
 #[test]
-fn v2_spend_long_ranges_fit_query_limits_with_many_workspace_rows() {
+fn v2_spend_breaks_out_scope_facts_and_comparisons() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(FIXTURE).unwrap();
+    db.execute_batch(
+        "UPDATE dim_session SET repo_key = 'GitHub.com/Org/Repo' WHERE session_uid = 'c';
+         UPDATE dim_session SET repo_key = 'unknown' WHERE session_uid = 'k';
+         UPDATE fact_step SET repo_key = 'unknown' WHERE session_uid = 'k';
+         INSERT INTO dim_t3_thread VALUES ('host', 'agy', 'codex', TIMESTAMP '2026-12-03',
+             '/work/agy', 'org/managed');",
+    )
+    .unwrap();
+    db.execute_batch(include_str!("../../semon-asi/src/spend_usage_cost.sql"))
+        .unwrap();
+    let manifest = Manifest::empty();
+    let window = Window::parse(&BTreeMap::new(), NOW_MS).unwrap();
+    let inputs = SpendInputs {
+        generation: 1,
+        hosts: json!({"origin": "HOST"}),
+        lanes: json!({"projects": {"host:/work/repo": "project"}}),
+        quota: None,
+    };
+    let request = spend_request(NOW_MS, &inputs, &manifest, &window);
+    let result = SpendResult::from_query(run_fixture_query(&db, request)).unwrap();
+    let report = render_spend(
+        &result,
+        &window,
+        NOW_MS,
+        None,
+        &analytics_magpie::Billing::default(),
+    )
+    .unwrap();
+    let scope_rows = report["by_scope"].as_array().unwrap();
+    let codex = scope_rows
+        .iter()
+        .find(|row| row["thread_id"] == "codex")
+        .unwrap();
+    assert_report_close(
+        &json!({
+            "host": "host", "workspace": "/work/repo", "repo": "github.com/org/repo",
+            "thread_id": "codex", "exact_usd": 64.0, "metered_exact_usd": 64.0,
+            "metered_exact_plus_proxy_usd": 192.0, "antigravity_list_usd": 0.0,
+            "exact_plus_proxy_usd": 192.0, "total_tokens": 384, "unpriced_tokens": 0,
+            "priced_steps": 2, "unpriced_steps": 0, "usd_est": 192.0,
+            "usd_range": null, "prev_7d_daily_avg_usd": 62.0 / 7.0,
+        }),
+        codex,
+        "codex",
+    );
+    let agy = scope_rows
+        .iter()
+        .find(|row| row["thread_id"] == "agy")
+        .unwrap();
+    assert_eq!(agy["workspace"], "/work/agy");
+    let standalone = scope_rows
+        .iter()
+        .find(|row| row["thread_id"].is_null())
+        .unwrap();
+    assert!(standalone["workspace"].is_null() && standalone["repo"].is_null());
+    assert_eq!(standalone["unpriced_tokens"], 512);
+    let calendar = report["window"]["by_scope"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["thread_id"] == "codex")
+        .unwrap();
+    let mut expected = codex.clone();
+    expected["prior_exact_usd"] = json!(56.0);
+    assert_report_close(&expected, calendar, "calendar");
+
+    let fields = [
+        "exact_usd",
+        "metered_exact_usd",
+        "metered_exact_plus_proxy_usd",
+        "exact_plus_proxy_usd",
+        "antigravity_list_usd",
+        "total_tokens",
+        "unpriced_tokens",
+        "priced_steps",
+        "unpriced_steps",
+    ];
+    for rows in [&report["by_scope"], &report["by_lane"]] {
+        assert_spend_sums(rows, &report["totals"]["today"], &fields);
+    }
+    assert_spend_sums(
+        &report["window"]["by_scope"],
+        &report["window"]["current"],
+        &fields,
+    );
+    assert_spend_sums(
+        &report["by_scope_model"],
+        &report["totals"]["today"],
+        &["total_tokens", "unpriced_tokens"],
+    );
+    let models = report["by_scope_model"].as_array().unwrap();
+    assert_report_close(
+        &json!({
+            "host": "host", "workspace": "/work/repo", "repo": "github.com/org/repo",
+            "thread_id": "codex", "harness": "codex", "model": "codex-model", "total_tokens": 384,
+            "unpriced_tokens": 0, "usd_est": 192.0, "usd_range": null,
+        }),
+        &models[0],
+        "codex model",
+    );
+    assert_eq!(
+        models
+            .iter()
+            .filter_map(|r| r["usd_est"].as_f64())
+            .sum::<f64>(),
+        194.0
+    );
+}
+
+#[test]
+fn v2_spend_long_ranges_fit_query_limits_with_many_scopes() {
     let (db, manifest) = projected_report_fixture();
     db.execute_batch(
         "INSERT INTO agg_task_usage
@@ -1007,6 +1136,13 @@ fn v2_spend_long_ranges_fit_query_limits_with_many_workspace_rows() {
              SELECT concat('00000000-0000-0000-0000-', lpad(i::VARCHAR, 12, '0')) AS native_id
              FROM range(10050) r(i)
          ) sessions WHERE u.dt = '2026-11-20' AND NOT u.is_turn;
+         INSERT INTO dim_t3_thread
+         SELECT 'host', 'fixture-thread-' || i, NULL, TIMESTAMP '2026-11-20',
+                '/work/repo', 'org/repo' FROM range(2500) r(i);
+         INSERT INTO fact_t3_run
+         SELECT 'host', 'fixture-thread-' || i, 'fixture-run-' || i, 'codex',
+                concat('00000000-0000-0000-0000-', lpad(i::VARCHAR, 12, '0')),
+                TIMESTAMP '2026-11-20', TIMESTAMP '2026-11-20' FROM range(2500) r(i);
          INSERT INTO fact_step
          SELECT f.* REPLACE (concat('fixture/resp_', lpad(i::VARCHAR, 50, '0')) AS step_uid)
          FROM fact_step f CROSS JOIN range(11000) r(i) WHERE f.step_uid = 'midnight';",
@@ -1042,14 +1178,28 @@ fn v2_spend_long_ranges_fit_query_limits_with_many_workspace_rows() {
         assert!(routes["step_count"].as_u64().unwrap() >= 11000, "{range}");
         assert!(routes["sessions"].is_array(), "{range}");
         let result = SpendResult::from_query(query).unwrap();
-        assert!(
-            result
-                .detail
+        let report = render_spend(
+            &result,
+            &window,
+            NOW_MS,
+            None,
+            &analytics_magpie::Billing::default(),
+        )
+        .unwrap();
+        let scopes = report["window"]["by_scope"].as_array().unwrap();
+        assert_eq!(
+            scopes
                 .iter()
-                .filter(|row| row.native_workspace.is_some())
-                .count()
-                >= 10050,
-            "{range}",
+                .filter(|row| row["thread_id"]
+                    .as_str()
+                    .is_some_and(|id| id.starts_with("fixture-thread-")))
+                .count(),
+            2500
+        );
+        assert_spend_sums(
+            &report["window"]["by_scope"],
+            &report["window"]["current"],
+            &["total_tokens", "exact_plus_proxy_usd"],
         );
     }
 }
@@ -1130,8 +1280,8 @@ fn v2_spend_resolves_only_observed_native_sessions_on_unique_hosts() {
         );
         SpendResult::from_query(run_fixture_query(&db, request)).unwrap()
     };
-    let render = |mut result: SpendResult| {
-        reports.resolve_spend_lanes(&manifest, &inputs.lanes, &mut result.detail);
+    let render = |mut result: SpendResult, lanes: &Value| {
+        reports.resolve_spend_workspaces(&manifest, lanes, &mut result);
         render_spend(
             &result,
             &window,
@@ -1142,17 +1292,7 @@ fn v2_spend_resolves_only_observed_native_sessions_on_unique_hosts() {
         .unwrap()
     };
     let result = query(&inputs);
-    let native_sessions: BTreeSet<_> = result
-        .detail
-        .iter()
-        .filter_map(|row| {
-            row.native_workspace
-                .as_ref()
-                .map(|key| key.native_session_id.as_str())
-        })
-        .collect();
-    assert_eq!(native_sessions.len(), 3);
-    let attributed = render(result);
+    let attributed = render(result, &inputs.lanes);
     let by_lane = |report: &Value, lane: &str| {
         report["window"]["by_lane"]
             .as_array()
@@ -1163,6 +1303,20 @@ fn v2_spend_resolves_only_observed_native_sessions_on_unique_hosts() {
     };
     assert_eq!(by_lane(&attributed, "Coase"), Some(5.0));
     assert_eq!(by_lane(&attributed, "agent-workbench"), Some(7.0));
+    let coase = attributed["by_scope"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["workspace"] == "/work/coase")
+        .unwrap();
+    assert_eq!(coase["exact_usd"], 5.0);
+    assert!(coase["thread_id"].is_null());
+    let no_map = query(&SpendInputs {
+        lanes: Value::Null,
+        ..inputs.clone()
+    });
+    let no_map = render(no_map, &Value::Null);
+    assert_eq!(attributed["by_scope"], no_map["by_scope"]);
     assert!(
         attributed["top_drivers_today"]
             .as_array()
@@ -1175,13 +1329,7 @@ fn v2_spend_resolves_only_observed_native_sessions_on_unique_hosts() {
         .unwrap();
     inputs.hosts["duplicate-origin"] = json!("host");
     let result = query(&inputs);
-    assert!(
-        result
-            .detail
-            .iter()
-            .all(|row| row.native_workspace.is_none())
-    );
-    let ambiguous = render(result);
+    let ambiguous = render(result, &inputs.lanes);
     assert_eq!(by_lane(&ambiguous, "Coase"), None);
     assert_eq!(by_lane(&ambiguous, "agent-workbench"), None);
     assert_eq!(by_lane(&ambiguous, "unattributed"), Some(76.0));
@@ -1199,6 +1347,7 @@ fn v2_spend_orders_berlin_fall_back_hours_chronologically() {
         &mut report,
         &window,
         NOW_MS,
+        &[],
         &[],
         None,
         &analytics_magpie::Billing::default(),
@@ -1260,6 +1409,14 @@ fn v2_billing_uses_asi_estimates_and_excludes_kiro_midpoint_from_the_digest_rati
     );
     let kiro = &report["digest"]["kiro_range"];
     assert_eq!(kiro["today_usd_range"], json!([0.010005, 0.100005]));
+    let kiro_model = report["by_scope_model"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["model"] == "claude-haiku-5-5")
+        .unwrap();
+    assert_eq!(kiro_model["usd_range"], json!([0.010005, 0.100005]));
+    assert_eq!(kiro_model["usd_est"], 0.055005);
     assert_eq!(kiro["today_usd_midpoint"], 0.055005);
     assert_eq!(kiro["excluded_from_ratio"], true);
     assert_eq!(

@@ -637,35 +637,30 @@ impl Reports {
         SqliteAnalyticsInput::open(&index, origin).ok()
     }
 
-    fn resolve_spend_lanes(
+    fn resolve_spend_workspaces(
         &self,
         manifest: &Manifest,
         lanes: &Value,
-        detail: &mut [analytics_spend::Detail],
+        result: &mut SpendResult,
     ) {
-        let Some(projects) = lanes["projects"].as_object() else {
-            return;
-        };
         let mut origins = BTreeMap::new();
-        let mut assignments = BTreeMap::new();
-        for row in detail {
-            let Some(workspace) = row.native_workspace.take() else {
+        let mut workspaces = BTreeMap::new();
+        for row in &mut result.scopes {
+            let Some(key) = row.native.take() else {
                 continue;
             };
-            let lane = assignments.entry(workspace).or_insert_with_key(|key| {
-                let origin = origins
-                    .entry(key.machine_key.clone())
-                    .or_insert_with(|| self.spend_origin(manifest, &key.machine_key))
-                    .as_ref()?;
-                let cwd = origin
-                    .session_workspace(&key.harness_key, &key.native_session_id)
-                    .ok()??;
-                projects
-                    .get(&format!("{}:{cwd}", key.unique_hostname))?
-                    .as_str()
-            });
-            if let Some(lane) = lane {
-                row.label = (*lane).to_owned();
+            let workspace =
+                workspaces
+                    .entry(key)
+                    .or_insert_with_key(|(machine, harness, session)| {
+                        let origin = origins
+                            .entry(machine.clone())
+                            .or_insert_with(|| self.spend_origin(manifest, machine))
+                            .as_ref()?;
+                        origin.session_workspace(harness, session).ok()?
+                    });
+            if let Some(workspace) = workspace {
+                row.set_workspace(workspace.clone(), lanes);
             }
         }
     }
@@ -701,7 +696,7 @@ impl Reports {
                     self.query(&manifest, &spend_request(now, &inputs, &manifest, &window))?;
                 let mut result =
                     SpendResult::from_query(query).ok_or_else(|| unavailable("report"))?;
-                self.resolve_spend_lanes(&manifest, &inputs.lanes, &mut result.detail);
+                self.resolve_spend_workspaces(&manifest, &inputs.lanes, &mut result);
                 Ok(result)
             },
         )?;
@@ -849,6 +844,44 @@ fn curated_request(sql: &str, params: Vec<Value>) -> Request {
     }
 }
 
+// Keep the composed spend statement within the query protocol's SQL budget.
+fn compact_spend_sql(sql: &str) -> String {
+    let punctuation = |character| {
+        matches!(
+            character,
+            ',' | '(' | ')' | '[' | ']' | '=' | '.' | ':' | '%'
+        )
+    };
+    let mut compact = String::with_capacity(sql.len());
+    let mut quoted = None;
+    let mut space = false;
+    let mut previous = None;
+    for character in sql.chars() {
+        if let Some(quote) = quoted {
+            if character == quote {
+                quoted = None;
+            }
+        } else if character.is_ascii_whitespace() {
+            space = true;
+            continue;
+        } else {
+            if space
+                && previous.is_some_and(|previous| !punctuation(previous))
+                && !punctuation(character)
+            {
+                compact.push(' ');
+            }
+            if matches!(character, '\'' | '"') {
+                quoted = Some(character);
+            }
+        }
+        compact.push(character);
+        space = false;
+        previous = Some(character);
+    }
+    compact
+}
+
 fn replace_legacy_region(sql: &mut String, label: &str, replacement: &str) {
     let start = format!("/* legacy {label} begin */");
     let end = format!("/* legacy {label} end */");
@@ -944,6 +977,7 @@ UNION ALL SELECT epoch_ms(ts), 'activity' FROM observations
         .replace(
             "/* spend breakdowns result */",
             "UNION ALL SELECT 'detail', payload FROM detail_payloads
+             UNION ALL SELECT 'scope', payload FROM scope_payloads
              UNION ALL SELECT 'route_steps', to_json(r)::VARCHAR FROM route_payload r",
         );
     for region in [
@@ -987,6 +1021,7 @@ UNION ALL SELECT epoch_ms(ts), 'activity' FROM observations
             json!(grain),
         ],
     );
+    request.query = compact_spend_sql(&request.query);
     request.timeout_ms = 10_000;
     request
 }
@@ -1361,17 +1396,23 @@ fn refresh_spend_clock(result: &mut QueryResult, now: i64) -> Option<()> {
 struct SpendResult {
     query: QueryResult,
     detail: Vec<analytics_spend::Detail>,
+    scopes: Vec<analytics_spend::ScopeDetail>,
     routes: Option<analytics_spend::RoutePayload>,
 }
 
 impl SpendResult {
     fn from_query(mut query: QueryResult) -> Option<Self> {
         let mut detail = Vec::new();
+        let mut scopes = Vec::new();
         let mut routes = None;
         query.rows.retain(|row| {
             let payload = row.get(1).and_then(Value::as_str);
             match row.first().and_then(Value::as_str) {
                 Some("detail") => detail.push(payload.and_then(|s| serde_json::from_str(s).ok())),
+                Some("scope") => scopes.push(
+                    payload
+                        .and_then(|s| serde_json::from_str::<analytics_spend::ScopeBatch>(s).ok()),
+                ),
                 Some("route_steps") => routes = payload.and_then(|s| serde_json::from_str(s).ok()),
                 _ => return true,
             }
@@ -1384,6 +1425,12 @@ impl SpendResult {
                 .collect::<Option<Vec<Vec<_>>>>()?
                 .into_iter()
                 .flatten()
+                .collect(),
+            scopes: scopes
+                .into_iter()
+                .collect::<Option<Vec<_>>>()?
+                .into_iter()
+                .flat_map(analytics_spend::ScopeBatch::into_rows)
                 .collect(),
             routes,
         })
@@ -1403,9 +1450,11 @@ fn render_spend(
         window,
         now,
         &result.detail,
+        &result.scopes,
         result.routes.as_ref(),
         magpie,
     )?;
+    analytics_spend::render_scopes(&mut report, &result.scopes);
     Some(report)
 }
 

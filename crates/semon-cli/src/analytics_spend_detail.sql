@@ -7,8 +7,8 @@
          unnest(json_extract(settings, '$.buckets')::STRUCT(period VARCHAR, label VARCHAR, start BIGINT, "end" BIGINT)[]) c(b)
 ), spend_facts AS MATERIALIZED (
     SELECT dt, ts, is_turn, harness_key, exact, usd, tokens, row_count,
-           response_id, native_session_id, lane, native_workspace, ms, model, cache_unknown,
-           estimate, spread, method, cause
+           response_id, native_session_id, lane, native_workspace IS NOT NULL AS native_lane, ms, model, cache_unknown,
+           estimate, spread, method, cause, scope
     FROM spend_usage_cost($3::VARCHAR, $4::VARCHAR, /* detail date list */, $2::VARCHAR, $6::VARCHAR, $8::VARCHAR)
 ), priced AS (
     SELECT dt, ts, is_turn, exact, usd, tokens, row_count, true AS has_event_time
