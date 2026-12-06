@@ -24,8 +24,8 @@ const CAUSES: [&str; 6] = [
 ];
 
 #[derive(Clone, Debug, Default, Deserialize)]
-struct Cost {
-    exact_usd: Option<f64>,
+pub(crate) struct Cost {
+    pub(crate) exact_usd: Option<f64>,
     metered: Option<f64>,
     listed: Option<f64>,
     combined: Option<f64>,
@@ -35,9 +35,9 @@ struct Cost {
     unpriced_steps: u64,
     usd_est: Option<f64>,
     spread: Option<f64>,
-    calls: u64,
+    pub(crate) calls: u64,
     ranges: u64,
-    latest_ms: Option<i64>,
+    pub(crate) latest_ms: Option<i64>,
 }
 
 fn sum(a: Option<f64>, b: Option<f64>) -> Option<f64> {
@@ -109,15 +109,14 @@ impl Cost {
 #[derive(Deserialize)]
 pub(crate) struct Detail {
     period: String,
-    kind: String,
+    pub(crate) kind: String,
     pub(crate) label: String,
     model: String,
     cache_unknown: bool,
     method: String,
     cause: String,
     pub(crate) native_workspace: Option<NativeWorkspace>,
-    #[serde(flatten)]
-    cost: Cost,
+    pub(crate) cost: Cost,
 }
 
 #[derive(Deserialize, PartialEq, Eq, PartialOrd, Ord)]
@@ -281,19 +280,14 @@ fn methods_json(methods: BTreeMap<&str, Cost>) -> Value {
 }
 
 #[derive(Deserialize)]
-struct RouteStep(
-    String,
-    Option<String>,
-    String,
-    String,
-    Option<f64>,
-    f64,
-    Option<u64>,
-);
+struct RouteStep(String, String, Option<f64>, f64, Option<u64>);
+
+#[derive(Deserialize)]
+struct RouteSession(Option<String>, String, Vec<RouteStep>);
 
 #[derive(Deserialize)]
 pub(crate) struct RoutePayload {
-    steps: Option<Vec<RouteStep>>,
+    sessions: Option<Vec<RouteSession>>,
     step_count: usize,
 }
 
@@ -342,7 +336,7 @@ fn routes(
 ) -> (Vec<Value>, Option<BTreeSet<String>>) {
     let mut routes: BTreeMap<(String, &str), RouteCost<'_>> = BTreeMap::new();
     let mut api = None;
-    let payload = payload.filter(|payload| payload.step_count == 0 || payload.steps.is_some());
+    let payload = payload.filter(|payload| payload.step_count == 0 || payload.sessions.is_some());
     let Some(payload) = payload else {
         for row in &today.methods {
             let key = if row.label == "antigravity" {
@@ -354,7 +348,14 @@ fn routes(
         }
         return (sorted_routes(routes), None);
     };
-    let steps = payload.steps.as_deref().unwrap_or_default();
+    let steps: Vec<_> = payload
+        .sessions
+        .iter()
+        .flatten()
+        .flat_map(|RouteSession(session, harness, steps)| {
+            steps.iter().map(move |step| (session, harness, step))
+        })
+        .collect();
     let mut native = BTreeMap::new();
     let mut alternate = BTreeMap::new();
     let mut calls = Vec::new();
@@ -397,13 +398,16 @@ fn routes(
             }
         }
     }
-    let responses: Vec<_> = steps.iter().map(|step| decode_response(&step.0)).collect();
+    let responses: Vec<_> = steps
+        .iter()
+        .map(|(_, _, step)| decode_response(&step.0))
+        .collect();
     let mut usage = vec![0u64; calls.len()];
     let candidates: Vec<_> = steps
         .iter()
         .zip(&responses)
-        .map(|(step, response)| {
-            let key = step.1.as_deref().zip(response.as_deref());
+        .map(|((session, _, _), response)| {
+            let key = session.as_deref().zip(response.as_deref());
             let hit = key.and_then(|key| native.get(&key).or_else(|| alternate.get(&key)));
             if let Some(Some(i)) = hit {
                 usage[*i] += 1;
@@ -411,8 +415,10 @@ fn routes(
             hit.copied()
         })
         .collect();
-    for ((step, hit), response) in steps.iter().zip(candidates).zip(responses) {
-        let RouteStep(_, session, harness, method, estimate, spread, tokens) = step;
+    for (((session, harness, step), hit), response) in
+        steps.into_iter().zip(candidates).zip(responses)
+    {
+        let RouteStep(_, method, estimate, spread, tokens) = step;
         let (route, access) = match hit {
             Some(Some(i)) if usage[i] == 1 => {
                 (format!("magpie:{}", calls[i].provider), calls[i].access)

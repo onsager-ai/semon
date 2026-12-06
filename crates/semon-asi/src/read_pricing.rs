@@ -465,6 +465,56 @@ CREATE MACRO task_usage_cost(from_dt, to_dt, from_ms, to_ms, dates) AS TABLE (
     )
 }
 
+/// Apply the spend window before the raw pricing view builds distinct selectors.
+pub fn spend_usage_cost_macro() -> String {
+    let step_cost = V_STEP_COST_SQL.replace(
+        "FROM fact_step\n",
+        "FROM fact_step WHERE dt BETWEEN from_dt AND to_dt
+         AND (dates IS NULL OR list_contains(dates, dt))\n",
+    );
+    include_str!("spend_usage_cost.sql").replace(
+        "/* projected usage */",
+        &format!("v_step_cost AS ({step_cost}),"),
+    )
+}
+
+/// Spend uses the timestamped rollup for steps and reads raw steps on the one
+/// UTC day whose native response IDs are needed for billing reconciliation.
+pub fn spend_projected_usage_cost_macro() -> String {
+    let template = include_str!("spend_usage_cost.sql");
+    let (before, steps) = template.split_once("/* step usage begin */").unwrap();
+    let (_, after) = steps.split_once("/* step usage end */").unwrap();
+    let after = after.replace("FROM v_turn_cost t", "FROM _asi_spend_turn_cost t");
+    let pricing = task_usage_query(include_str!("spend_projected_steps.sql"));
+    let before = before
+        .replace("spend_usage_cost(", "spend_projected_usage_cost(")
+        .replace(
+            "/* projected usage */",
+            r#"projected_usage AS MATERIALIZED (
+                SELECT * FROM agg_task_usage
+                WHERE dt BETWEEN from_dt AND to_dt AND list_contains(dates, dt)
+            ), projected_sessions AS (
+                SELECT session_uid, native_session_id, harness_key, machine_key,
+                       max(repo_key) FILTER (WHERE is_turn) AS repo_key
+                FROM projected_usage WHERE harness_key IS NOT NULL
+                GROUP BY ALL
+            ),"#,
+        )
+        .replace("FROM dim_session s", "FROM projected_sessions s")
+        .replace("/* projected pricing */", &format!("{pricing},"));
+    format!(
+        "{before}
+        SELECT f.dt, epoch_ms(epoch_ms(f.attributed_at)) AS ts, false AS is_turn, s.harness_key, f.model_key,
+               f.exact, f.usd, f.tokens, 1::BIGINT AS row_count, f.response_id,
+               s.session_uid, s.native_session_id, s.host, s.machine_key, f.repo_key, s.unique_hostname,
+               NULL::VARCHAR AS thread_id, f.cache_unknown, true AS executed, f.prompt_size_tokens AS prompt,
+               f.input_tokens AS inputs, f.output_tokens AS outputs, f.cache_read_tokens AS reads,
+               f.cache_write_5m_tokens AS writes_5m, f.cache_write_1h_tokens AS writes_1h
+        FROM priced_usage f JOIN spend_sessions s USING (session_uid)
+        {after}"
+    )
+}
+
 // Active catalog intervals and prompt thresholds partition inputs into
 // equivalence classes. Only selectors take part in catalog resolution.
 const TASK_USAGE_PRICE_CTES: &str = concat!(

@@ -782,7 +782,7 @@ fn curated_request(sql: &str, params: Vec<Value>) -> Request {
         query: sql
             .lines()
             .map(str::trim)
-            .filter(|line| !line.starts_with("--"))
+            .filter(|line| !line.is_empty() && !line.starts_with("--"))
             .collect::<Vec<_>>()
             .join("\n"),
         params,
@@ -828,6 +828,7 @@ fn spend_request(now: i64, inputs: &SpendInputs, manifest: &Manifest, window: &W
         // timestamped task usage for the remaining exact dates, and daily
         // buckets for dates that do not need original timestamps.
         pricing = pricing
+            .replace("FROM spend_usage_cost(", "FROM spend_projected_usage_cost(")
             .replace(
                 "/* detail date list */",
                 "json_extract_string($10::VARCHAR, '$.dates[*]')",
@@ -885,7 +886,7 @@ UNION ALL SELECT epoch_ms(ts), 'activity' FROM observations
         )
         .replace(
             "/* spend breakdowns result */",
-            "UNION ALL SELECT 'detail', to_json(d)::VARCHAR FROM detail_costs d
+            "UNION ALL SELECT 'detail', payload FROM detail_payloads
              UNION ALL SELECT 'route_steps', to_json(r)::VARCHAR FROM route_payload r",
         );
     for region in [
@@ -1320,7 +1321,12 @@ impl SpendResult {
         });
         Some(Self {
             query,
-            detail: detail.into_iter().collect::<Option<_>>()?,
+            detail: detail
+                .into_iter()
+                .collect::<Option<Vec<Vec<_>>>>()?
+                .into_iter()
+                .flatten()
+                .collect(),
             routes,
         })
     }

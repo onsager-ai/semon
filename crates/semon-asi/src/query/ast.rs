@@ -659,7 +659,8 @@ fn walk(
             "TABLE_FUNCTION" => {
                 if let Some(name) = value["function"]["function_name"].as_str()
                     && (name.eq_ignore_ascii_case("task_usage_cost")
-                        || name.eq_ignore_ascii_case("spend_usage_cost"))
+                        || name.eq_ignore_ascii_case("spend_usage_cost")
+                        || name.eq_ignore_ascii_case("spend_projected_usage_cost"))
                 {
                     tables.insert(name.to_ascii_lowercase());
                 }

@@ -1,6 +1,6 @@
 -- Spend attribution and the digest rate snapshot from scripts/pricing/digest_cost_readout.py.
 CREATE MACRO spend_usage_cost(from_dt, to_dt, dates, hosts, lanes, route_dt) AS TABLE (
-WITH reported_hosts AS (
+WITH /* projected usage */ reported_hosts AS (
     SELECT machine_key, display_name, lower(json_extract_string(hosts, concat('/', machine_key))) AS hostname,
            count(*) OVER (PARTITION BY hostname) AS hostname_count
     FROM dim_machine
@@ -12,7 +12,8 @@ WITH reported_hosts AS (
                 ELSE lower(coalesce(hostname, m.display_name, s.machine_key))
            END AS host
     FROM dim_session s LEFT JOIN reported_hosts m USING (machine_key)
-), usage_rows AS (
+), /* projected pricing */ usage_rows AS MATERIALIZED (
+    /* step usage begin */
     SELECT f.dt, epoch_ms(epoch_ms(f.ts)) AS ts, false AS is_turn, s.harness_key, f.model_key,
            f.exact_usd AS exact, coalesce(f.exact_usd, f.proxy_usd) AS usd,
            f.input_tokens + f.output_tokens + f.cache_read_tokens + f.cache_write_5m_tokens
@@ -27,6 +28,7 @@ WITH reported_hosts AS (
     FROM v_step_cost f JOIN spend_sessions s USING (session_uid)
     WHERE f.usage_owner = 'exclusive' AND s.harness_key <> 'antigravity'
       AND f.dt BETWEEN from_dt AND to_dt AND (dates IS NULL OR list_contains(dates, f.dt))
+    /* step usage end */
     UNION ALL
     SELECT t.dt, epoch_ms(epoch_ms(t.started_at)), true, 'antigravity',
            coalesce(t.executed_model, t.selected_model, 'unknown'), NULL, t.usd_est,
@@ -39,24 +41,11 @@ WITH reported_hosts AS (
     FROM v_turn_cost t JOIN spend_sessions s USING (session_uid)
     WHERE s.harness_key = 'antigravity'
       AND t.dt BETWEEN from_dt AND to_dt AND (dates IS NULL OR list_contains(dates, t.dt))
-), usage_keys AS (
-    -- Attribution and model labels need only the input keys. Read them before
-    -- pricing so these lookups do not require a copy of all priced rows.
-    SELECT f.session_uid, f.repo_key, f.model_key, NULL::VARCHAR AS thread_id
-    FROM fact_step f JOIN spend_sessions s USING (session_uid)
-    WHERE f.usage_owner = 'exclusive' AND s.harness_key <> 'antigravity'
-      AND f.dt BETWEEN from_dt AND to_dt AND (dates IS NULL OR list_contains(dates, f.dt))
-    UNION
-    SELECT t.session_uid, s.repo_key, coalesce(t.executed_model, t.selected_model, 'unknown'), t.thread_id
-    FROM fact_turn t JOIN spend_sessions s USING (session_uid)
-    -- Match the managed turns in v_turn_cost.
-    WHERE s.harness_key = 'antigravity' AND t.provider = 'google' AND t.run_id IS NOT NULL
-      AND t.dt BETWEEN from_dt AND to_dt AND (dates IS NULL OR list_contains(dates, t.dt))
 ), lane_links AS (
-    SELECT DISTINCT s.session_uid, s.host, s.machine_key, p.repo_key, s.unique_hostname,
-           CASE WHEN s.harness_key = 'codex' THEN s.native_session_id END AS native_id,
-           p.thread_id, s.harness_key, s.native_session_id
-    FROM usage_keys p JOIN spend_sessions s USING (session_uid)
+    SELECT DISTINCT session_uid, host, machine_key, repo_key, unique_hostname,
+           CASE WHEN harness_key = 'codex' THEN native_session_id END AS native_id,
+           thread_id, harness_key, native_session_id
+    FROM usage_rows
 ), threads AS (
     SELECT th.machine_key, th.thread_id, th.updated_at,
            coalesce(root.workspace_root, th.workspace_root) AS workspace_root,
@@ -115,7 +104,7 @@ WITH reported_hosts AS (
            regexp_full_match(stripped, '[A-Za-z0-9_][A-Za-z0-9_.:-]*') OR model_key = '<synthetic>' AS valid,
            IF(valid, model_key, 'unknown') AS model,
            IF(valid, stripped, 'unknown') AS native_model
-    FROM (SELECT DISTINCT model_key FROM usage_keys)
+    FROM (SELECT DISTINCT model_key FROM usage_rows)
 ), model_catalog AS (
     SELECT model_key, model, native_model, starts_with(model, 'onsager/codex/') AS gateway,
            regexp_matches(native_model, '^(gpt-|o1|o3|o4)') AS is_openai_family,

@@ -1,5 +1,5 @@
 , spend_bounds AS (
-    SELECT *, CAST($6 AS VARCHAR) AS lanes, TRY_CAST($7 AS TIMESTAMPTZ) AS quota_observed,
+    SELECT *, $6::VARCHAR AS lanes, TRY_CAST($7 AS TIMESTAMPTZ) AS quota_observed,
            now_utc - INTERVAL '24 hours' AS start_24h, now_utc - INTERVAL '7 days' AS start_7d,
            now_utc - INTERVAL '30 days' AS start_30d, now_utc - INTERVAL '1 day' AS yesterday_end
     FROM bounds
@@ -27,12 +27,14 @@
 /* spend lanes */
 /* legacy lane attribution end */
 , periods AS (
-    SELECT 'today' AS period, today AS from_ts, now_utc AS to_ts FROM spend_bounds
-    UNION ALL SELECT '24h', start_24h, now_utc FROM spend_bounds
-    UNION ALL SELECT '7d', start_7d, now_utc FROM spend_bounds
-    UNION ALL SELECT '30d', start_30d, now_utc FROM spend_bounds
-    UNION ALL SELECT 'same_time_yesterday', today - INTERVAL '1 day', yesterday_end FROM spend_bounds
-    UNION ALL SELECT 'prev_7d', today - INTERVAL '7 days', today - INTERVAL '1 millisecond' FROM spend_bounds
+    SELECT w.* FROM spend_bounds, (VALUES
+        ('today', today, now_utc),
+        ('24h', start_24h, now_utc),
+        ('7d', start_7d, now_utc),
+        ('30d', start_30d, now_utc),
+        ('same_time_yesterday', today - INTERVAL '1 day', yesterday_end),
+        ('prev_7d', today - INTERVAL '7 days', today - INTERVAL '1 millisecond')
+    ) w(period, from_ts, to_ts)
 ), report_groups AS (
     SELECT date_trunc('day', p.ts) AS day_bucket,
            -- Split only the UTC days crossed by a rolling-period boundary.
@@ -54,12 +56,12 @@
 ), bucket_costs AS (
     SELECT period_bucket, day_bucket, hour_bucket,
            /* legacy lane columns begin */ lane, harness, model, /* legacy lane columns end */
-           coalesce(sum(exact), 0.0) AS exact_usd,
-           coalesce(sum(usd) FILTER (WHERE NOT is_turn), 0.0) AS metered_exact_plus_proxy_usd,
-           coalesce(sum(usd) FILTER (WHERE is_turn), 0.0) AS antigravity_list_usd,
-           coalesce(sum(usd), 0.0) AS exact_plus_proxy_usd,
-           coalesce(sum(tokens), 0) AS total_tokens,
-           coalesce(sum(tokens) FILTER (WHERE usd IS NULL), 0) AS unpriced_tokens,
+           coalesce(sum(exact), 0.0) AS exact,
+           coalesce(sum(usd) FILTER (WHERE NOT is_turn), 0.0) AS metered,
+           coalesce(sum(usd) FILTER (WHERE is_turn), 0.0) AS listed,
+           coalesce(sum(usd), 0.0) AS combined,
+           coalesce(sum(tokens), 0) AS tokens,
+           coalesce(sum(tokens) FILTER (WHERE usd IS NULL), 0) AS unpriced,
            coalesce(sum(row_count) FILTER (WHERE NOT is_turn AND usd IS NOT NULL), 0) AS priced_steps,
            coalesce(sum(row_count) FILTER (WHERE NOT is_turn AND usd IS NULL), 0) AS unpriced_steps
     FROM report_groups
@@ -67,12 +69,12 @@
         /* legacy lane groups begin */, (lane), (harness, model) /* legacy lane groups end */)
 ), costs AS (
     SELECT 'period' AS section, w.period AS label, NULL AS model,
-           coalesce(sum(p.exact_usd), 0.0) AS exact_usd,
-           coalesce(sum(p.metered_exact_plus_proxy_usd), 0.0) AS metered_exact_plus_proxy_usd,
-           coalesce(sum(p.antigravity_list_usd), 0.0) AS antigravity_list_usd,
-           coalesce(sum(p.exact_plus_proxy_usd), 0.0) AS exact_plus_proxy_usd,
-           coalesce(sum(p.total_tokens), 0) AS total_tokens,
-           coalesce(sum(p.unpriced_tokens), 0) AS unpriced_tokens,
+           coalesce(sum(p.exact), 0.0) AS exact,
+           coalesce(sum(p.metered), 0.0) AS metered,
+           coalesce(sum(p.listed), 0.0) AS listed,
+           coalesce(sum(p.combined), 0.0) AS combined,
+           coalesce(sum(p.tokens), 0) AS tokens,
+           coalesce(sum(p.unpriced), 0) AS unpriced,
            coalesce(sum(p.priced_steps), 0) AS priced_steps,
            coalesce(sum(p.unpriced_steps), 0) AS unpriced_steps
     FROM periods w LEFT JOIN bucket_costs p ON p.period_bucket BETWEEN w.from_ts AND w.to_ts
@@ -83,8 +85,8 @@
                 WHEN lane IS NOT NULL THEN 'by_lane' ELSE 'by_harness_model' END AS section,
            coalesce(strftime(day_bucket, '%Y-%m-%d'), strftime(hour_bucket, '%Y-%m-%dT%H'), lane, harness) AS label,
            model, /* legacy bucket labels end */
-           exact_usd, metered_exact_plus_proxy_usd, antigravity_list_usd, exact_plus_proxy_usd,
-           total_tokens, unpriced_tokens, priced_steps, unpriced_steps
+           exact, metered, listed, combined,
+           tokens, unpriced, priced_steps, unpriced_steps
     FROM bucket_costs
     WHERE label IS NOT NULL
 ), latest AS (
@@ -114,11 +116,15 @@
 )
 /* report watermark */
 /* spend breakdowns */
-SELECT 'cost' AS section, CAST(to_json(c) AS VARCHAR) AS payload FROM costs c
-UNION ALL SELECT 'quota', CAST(to_json(q) AS VARCHAR) FROM quota q
-UNION ALL SELECT 'freshness', CAST(to_json(f) AS VARCHAR) FROM freshness f
-UNION ALL SELECT 'host_provider', CAST(to_json(h) AS VARCHAR) FROM host_provider h
-UNION ALL SELECT 't3_source', CAST(to_json(t) AS VARCHAR) FROM t3_sources t
-UNION ALL SELECT 'source_freshness', CAST(to_json(s) AS VARCHAR) FROM source_freshness s
+SELECT 'cost' AS section, to_json(c)::VARCHAR AS payload FROM (
+    SELECT section, label, model, exact AS exact_usd, metered AS metered_exact_plus_proxy_usd,
+           listed AS antigravity_list_usd, combined AS exact_plus_proxy_usd, tokens AS total_tokens,
+           unpriced AS unpriced_tokens, priced_steps, unpriced_steps FROM costs
+) c
+UNION ALL SELECT 'quota', to_json(q)::VARCHAR FROM quota q
+UNION ALL SELECT 'freshness', to_json(f)::VARCHAR FROM freshness f
+UNION ALL SELECT 'host_provider', to_json(h)::VARCHAR FROM host_provider h
+UNION ALL SELECT 't3_source', to_json(t)::VARCHAR FROM t3_sources t
+UNION ALL SELECT 'source_freshness', to_json(s)::VARCHAR FROM source_freshness s
 /* watermark result */
 /* spend breakdowns result */

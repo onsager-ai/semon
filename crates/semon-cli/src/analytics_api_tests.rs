@@ -128,7 +128,7 @@ fn run_fixture_query(db: &Connection, request: Request) -> QueryResult {
 fn projected_report_fixture() -> (Connection, Manifest) {
     use semon_asi::read_pricing::{
         V_PRICE_WIDE_SQL, V_STEP_COST_SQL, V_TURN_COST_SQL, V_USAGE_DAILY_COST_SQL,
-        task_usage_cost_macro,
+        spend_projected_usage_cost_macro, task_usage_cost_macro,
     };
     let db = Connection::open_in_memory().unwrap();
     db.execute_batch(FIXTURE).unwrap();
@@ -272,6 +272,10 @@ fn projected_report_fixture() -> (Connection, Manifest) {
             .unwrap();
     }
     db.execute_batch(&task_usage_cost_macro()).unwrap();
+    db.execute_batch("CREATE VIEW _asi_spend_turn_cost AS SELECT * FROM v_turn_cost;")
+        .unwrap();
+    db.execute_batch(&spend_projected_usage_cost_macro())
+        .unwrap();
     let mut manifest = Manifest::empty();
     manifest.generation = 1;
     manifest.price_prompt_thresholds = Some(vec![]);
@@ -870,20 +874,6 @@ fn v2_spend_compacts_facts_without_crossing_subhour_or_utc_boundaries() {
     let request = spend_request(NOW_MS, &inputs, &Manifest::empty(), &window);
     assert_eq!(request.timeout_ms, 10_000);
     let query = run_fixture_query(&db, request);
-    let bucket = query
-        .rows
-        .iter()
-        .filter(|row| row[0] == "detail")
-        .map(|row| serde_json::from_str::<Value>(row[1].as_str().unwrap()).unwrap())
-        .find(|row| row["kind"] == "bucket" && row["label"] == "2026-12-03T12:00+05:30")
-        .unwrap();
-    assert_eq!(
-        bucket["latest_ms"],
-        NOW_MS - 5 * 3_600_000 - 30 * 60_000 + 1
-    );
-    assert_eq!(bucket["calls"], 2);
-    assert_eq!(bucket["exact_usd"], 0.75);
-
     let route = query
         .rows
         .iter()
@@ -891,11 +881,28 @@ fn v2_spend_compacts_facts_without_crossing_subhour_or_utc_boundaries() {
         .unwrap();
     let route: Value = serde_json::from_str(route[1].as_str().unwrap()).unwrap();
     assert_eq!(route["step_count"], 4);
-    let after = json!(["after", "native", "codex", "proxy:gpt-6.2-sol", 0.5, 0.0, 8]);
-    assert!(route["steps"].as_array().unwrap().contains(&after));
+    let after = json!(["after", "proxy:gpt-6.2-sol", 0.5, 0.0, 8]);
+    let sessions = route["sessions"].as_array().unwrap();
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0][0], "native");
+    assert_eq!(sessions[0][1], "codex");
+    assert!(sessions[0][2].as_array().unwrap().contains(&after));
+
+    let result = SpendResult::from_query(query).unwrap();
+    let bucket = result
+        .detail
+        .iter()
+        .find(|row| row.kind == "bucket" && row.label == "2026-12-03T12:00+05:30")
+        .unwrap();
+    assert_eq!(
+        bucket.cost.latest_ms,
+        Some(NOW_MS - 5 * 3_600_000 - 30 * 60_000 + 1)
+    );
+    assert_eq!(bucket.cost.calls, 2);
+    assert_eq!(bucket.cost.exact_usd, Some(0.75));
 
     let report = render_spend(
-        &SpendResult::from_query(query).unwrap(),
+        &result,
         &window,
         NOW_MS,
         None,
@@ -986,6 +993,64 @@ fn v2_spend_uses_daily_rollups_for_pricing_safe_detail_dates() {
         ] {
             assert_report_close(&raw[key], &projected[key], key);
         }
+    }
+}
+
+#[test]
+fn v2_spend_long_ranges_fit_query_limits_with_many_workspace_rows() {
+    let (db, manifest) = projected_report_fixture();
+    db.execute_batch(
+        "INSERT INTO agg_task_usage
+         SELECT u.* REPLACE (concat('origin/codex/', native_id) AS session_uid,
+                            native_id AS native_session_id, 'unknown' AS repo_key)
+         FROM agg_task_usage u CROSS JOIN (
+             SELECT concat('00000000-0000-0000-0000-', lpad(i::VARCHAR, 12, '0')) AS native_id
+             FROM range(10050) r(i)
+         ) sessions WHERE u.dt = '2026-11-20' AND NOT u.is_turn;
+         INSERT INTO fact_step
+         SELECT f.* REPLACE (concat('fixture/resp_', lpad(i::VARCHAR, 50, '0')) AS step_uid)
+         FROM fact_step f CROSS JOIN range(11000) r(i) WHERE f.step_uid = 'midnight';",
+    )
+    .unwrap();
+    let inputs = SpendInputs {
+        generation: manifest.generation,
+        hosts: json!({"origin":"host"}),
+        lanes: json!({"source":"peers", "projects":{"host:/work/repo":"project"}}),
+        quota: None,
+    };
+    for range in ["30d", "90d"] {
+        let window =
+            Window::parse(&BTreeMap::from([("range".into(), range.into())]), NOW_MS).unwrap();
+        let request = spend_request(NOW_MS, &inputs, &manifest, &window);
+        let (row_limit, byte_limit) = (request.limit, request.max_bytes);
+        let query = run_fixture_query(&db, request);
+        assert!(query.row_count < row_limit, "{range}");
+        assert!(
+            serde_json::to_vec(&query).unwrap().len() + 512 < byte_limit,
+            "{range}"
+        );
+        let routes: Value = serde_json::from_str(
+            query
+                .rows
+                .iter()
+                .find(|row| row[0] == "route_steps")
+                .unwrap()[1]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(routes["step_count"].as_u64().unwrap() >= 11000, "{range}");
+        assert!(routes["sessions"].is_array(), "{range}");
+        let result = SpendResult::from_query(query).unwrap();
+        assert!(
+            result
+                .detail
+                .iter()
+                .filter(|row| row.native_workspace.is_some())
+                .count()
+                >= 10050,
+            "{range}",
+        );
     }
 }
 
