@@ -34,7 +34,7 @@ use std::{
 };
 
 use semon_asi::{Clock, SystemClock};
-use semon_sessions::{Facts, FactsSource, Input, Options};
+use semon_sessions::{Facts, FactsSource, Input, MagpieRoutingFiles, Options};
 use serde::{Deserialize, Serialize};
 
 mod archives;
@@ -432,6 +432,9 @@ pub struct Client {
     state_path: PathBuf,
     state: State,
     warned_missing_t3_endpoint: bool,
+    warned_missing_magpie_endpoint: bool,
+    magpie_routing_dir: Option<PathBuf>,
+    magpie_routing_files: Option<MagpieRoutingFiles>,
     chunk: usize,
     heads: BTreeMap<String, Vec<u8>>,
     since: Option<Since>,
@@ -511,6 +514,9 @@ impl Client {
             state_path: options.state.clone(),
             state,
             warned_missing_t3_endpoint: false,
+            warned_missing_magpie_endpoint: false,
+            magpie_routing_dir: semon_sessions::local_magpie_routing_dir(),
+            magpie_routing_files: None,
             chunk: UPLOAD_CHUNK_BYTES,
             heads: BTreeMap::new(),
             since: options.since,
@@ -676,25 +682,25 @@ impl Client {
                 continue;
             }
             return match status {
-                401 | 403 => Err(Failure::Remote(format!(
+                401 | 403 => Err(Failure::Refused(format!(
                     "{route}: the receiver refused the token ({status})"
                 ))),
-                503 if receiver_rebuilding(status, &text) => Err(Failure::Remote(
+                503 if receiver_rebuilding(status, &text) => Err(Failure::Refused(
                     "receiver is rebuilding history. Retrying with up to 10 minutes between attempts"
                         .into(),
                 )),
-                507 => Err(Failure::Remote(format!(
+                507 => Err(Failure::Refused(format!(
                     "storage is full: {}; retrying with up to 10 minutes between attempts",
                     error_kind(&text).unwrap_or_else(|| "receiver refused the push (507)".into())
                 ))),
                 413 if error_kind(&text).as_deref() == Some("storage_limit") => {
                     let value: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
-                    Err(Failure::Remote(format!(
+                    Err(Failure::Refused(format!(
                         "storage is full (used {} of {}); nothing more is sent until space is freed; nothing already sent was deleted",
                         value["used"], value["limit"]
                     )))
                 }
-                423 if error_kind(&text).as_deref() == Some("paused") => Err(Failure::Remote(
+                423 if error_kind(&text).as_deref() == Some("paused") => Err(Failure::Refused(
                     "pushes are paused by the owner; they resume when the owner resumes them"
                         .into(),
                 )),
@@ -787,14 +793,46 @@ impl Client {
         }
     }
 
-    fn push_magpie_cache_receipts(
-        &mut self,
-        (bytes, fingerprint, is_empty): (Vec<u8>, String, bool),
-    ) -> std::result::Result<bool, Failure> {
+    fn push_magpie_cache_receipts(&mut self, hold: &Hold) -> std::result::Result<bool, Failure> {
+        let directory = self.magpie_routing_dir.clone();
+        let previous = self.magpie_routing_files.take();
+        let lock = hold.share();
+        let (files, snapshot) = self
+            .stop
+            .run("Magpie cache receipts", move || {
+                let _lock = lock;
+                let files = directory
+                    .as_deref()
+                    .map(MagpieRoutingFiles::scan)
+                    .unwrap_or_default();
+                let snapshot =
+                    (previous.as_ref() != Some(&files)).then(|| files.serialize_receipts());
+                (files, snapshot)
+            })
+            .map_err(Failure::Local)?
+            .ok_or(Failure::Stopped)?;
+        let Some(snapshot) = snapshot else {
+            self.magpie_routing_files = Some(files);
+            return Ok(false);
+        };
+        let (bytes, fingerprint, is_empty) = snapshot.map_err(Failure::Local)?;
         let acknowledged = self.state.last_magpie_cache_receipts_sha256.as_ref();
         if acknowledged == Some(&fingerprint) || (is_empty && acknowledged.is_none()) {
+            self.magpie_routing_files = Some(files);
             return Ok(false);
         }
+        let sent = self.post_magpie_cache_receipts(bytes, fingerprint)?;
+        if sent {
+            self.magpie_routing_files = Some(files);
+        }
+        Ok(sent)
+    }
+
+    fn post_magpie_cache_receipts(
+        &mut self,
+        bytes: Vec<u8>,
+        fingerprint: String,
+    ) -> std::result::Result<bool, Failure> {
         let body = String::from_utf8(bytes).map_err(|error| Failure::Remote(error.to_string()))?;
         match self.post("magpie-cache-receipts", body)? {
             (200, _) => {
@@ -808,9 +846,15 @@ impl Client {
                 }
                 Ok(true)
             }
-            (status, text) => Err(Failure::Remote(format!(
-                "Magpie cache receipts: {status} {}",
-                text.trim()
+            (404, _) => {
+                if !self.warned_missing_magpie_endpoint {
+                    eprintln!("semon push: receiver does not support Magpie cache receipts");
+                    self.warned_missing_magpie_endpoint = true;
+                }
+                Ok(false)
+            }
+            (status, _) => Err(Failure::Remote(format!(
+                "Magpie cache receipts: HTTP {status}"
             ))),
         }
     }
@@ -882,18 +926,14 @@ impl Client {
         } else {
             self.pass(sessions)?
         };
-        let lock = hold.share();
-        let Some(receipts) = self.stop.run("Magpie cache receipts", move || {
-            let _lock = lock;
-            semon_sessions::local_magpie_cache_receipts()
-        })?
-        else {
-            return Ok((report, false));
-        };
-        match self.push_magpie_cache_receipts(receipts?) {
+        match self.push_magpie_cache_receipts(hold) {
             Ok(acknowledged) => Ok((report, acknowledged)),
             Err(Failure::Stopped) => Ok((report, false)),
-            Err(error) => Err(error.message()),
+            Err(Failure::Refused(error)) => Err(error),
+            Err(error) => {
+                eprintln!("semon push: {}", error.message());
+                Ok((report, false))
+            }
         }
     }
 
@@ -1039,7 +1079,7 @@ impl Client {
                     local_failure = true;
                     eprintln!("semon push: {key}: {error}");
                 }
-                Err(Failure::Remote(error)) => {
+                Err(Failure::Remote(error) | Failure::Refused(error)) => {
                     self.save()?;
                     return Err(error);
                 }
@@ -1662,8 +1702,10 @@ impl Client {
 enum Failure {
     /// Reading the local file failed: try again next pass.
     Local(String),
-    /// The receiver failed or refused.
+    /// The request or response failed.
     Remote(String),
+    /// Authentication or a receiver-wide restriction stopped the request.
+    Refused(String),
     /// The push was stopped.
     Stopped,
 }
@@ -1671,7 +1713,7 @@ enum Failure {
 impl Failure {
     fn message(self) -> String {
         match self {
-            Self::Local(message) | Self::Remote(message) => message,
+            Self::Local(message) | Self::Remote(message) | Self::Refused(message) => message,
             Self::Stopped => "stopped".to_owned(),
         }
     }
@@ -2937,8 +2979,17 @@ mod tests {
         let server = Server::http("127.0.0.1:0").unwrap();
         let address = server.server_addr().to_ip().unwrap();
         let options = fixture.push_options(&format!("http://{address}"));
+        let hold = Hold::new(StateLock::acquire(&options.state).unwrap());
         let worker = thread::spawn(move || {
-            for (status, expected) in [(507, "one"), (200, "one"), (200, "two"), (200, "")] {
+            for (status, expected) in [
+                (507, "one"),
+                (503, "one"),
+                (401, "one"),
+                (403, "one"),
+                (200, "one"),
+                (200, "two"),
+                (200, ""),
+            ] {
                 let mut request = server
                     .recv_timeout(Duration::from_secs(10))
                     .unwrap()
@@ -2951,48 +3002,142 @@ mod tests {
                     json!({"session": [expected]})
                 };
                 assert_eq!(body, json!({"version": 1, "pairs": pairs}));
+                let reply = if status == 503 {
+                    json!({"code": wire::RECEIVER_REBUILDING})
+                } else {
+                    json!({})
+                };
+                request
+                    .respond(Response::from_string(reply.to_string()).with_status_code(status))
+                    .unwrap();
+            }
+        });
+        let write_receipt = |id: &str| {
+            let line = json!({"session":"session", "response_id":id, "cache_unknown":true});
+            fixture.write("routing/usage.jsonl", line.to_string().as_bytes())
+        };
+        let mut client = Client::new(&options).unwrap();
+        client.magpie_routing_dir = Some(fixture.root.join("routing"));
+        assert!(!client.push_magpie_cache_receipts(&hold).unwrap());
+        let path = write_receipt("one");
+        let mut backoff = WatchBackoff::default();
+        for expected in ["storage full", "receiver rebuilding"] {
+            let error = client
+                .push_pass(&options.sessions, true, &hold)
+                .unwrap_err();
+            backoff.observe(Some(&error));
+            assert_eq!(backoff.state, Some(expected));
+            assert!(client.state.last_magpie_cache_receipts_sha256.is_none());
+        }
+        for status in [401, 403] {
+            let error = client
+                .push_pass(&options.sessions, true, &hold)
+                .unwrap_err();
+            assert!(error.contains(&format!("refused the token ({status})")));
+        }
+        assert!(client.push_magpie_cache_receipts(&hold).unwrap());
+
+        // An in-place, same-size edit with the original mtime is invisible
+        // to the metadata check. Re-parsing here would send the new pair.
+        let modified = fs::metadata(&path).unwrap().modified().unwrap();
+        write_receipt("two");
+        let file = fs::File::open(&path).unwrap();
+        file.set_modified(modified).unwrap();
+        assert!(!client.push_magpie_cache_receipts(&hold).unwrap());
+
+        file.set_modified(UNIX_EPOCH).unwrap();
+        assert!(client.push_magpie_cache_receipts(&hold).unwrap());
+
+        let mut restarted = Client::new(&options).unwrap();
+        restarted.magpie_routing_dir = client.magpie_routing_dir;
+        assert!(!restarted.push_magpie_cache_receipts(&hold).unwrap());
+        fs::remove_file(path).unwrap();
+        assert!(restarted.push_magpie_cache_receipts(&hold).unwrap());
+        assert!(!restarted.push_magpie_cache_receipts(&hold).unwrap());
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn rejected_magpie_receipts_still_send_facts_and_t3_telemetry() {
+        let fixture = Fixture::new();
+        fixture.write(
+            "routing/usage.jsonl",
+            br#"{"session":"session","response_id":"one","cache_unknown":true}"#,
+        );
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let mut options =
+            fixture.push_options(&format!("http://{}", server.server_addr().to_ip().unwrap()));
+        let db_path = fixture.root.join("t3.sqlite");
+        rusqlite::Connection::open(&db_path)
+            .unwrap()
+            .execute_batch(include_str!(
+                "../../../tests/fixtures/compatibility/t3-telemetry.sql"
+            ))
+            .unwrap();
+        options.t3_db = Some(db_path);
+        let hold = Hold::new(StateLock::acquire(&options.state).unwrap());
+        let stop = Stop::new();
+        let mut client = Client::new(&options).unwrap().with_stop(stop.clone());
+        client.magpie_routing_dir = Some(fixture.root.join("routing"));
+        let worker = thread::spawn(move || {
+            for (route, status) in [
+                ("magpie-cache-receipts", 404),
+                ("facts", 200),
+                ("t3-telemetry", 200),
+                ("magpie-cache-receipts", 404),
+                ("facts", 200),
+                ("magpie-cache-receipts", 400),
+                ("facts", 200),
+                ("magpie-cache-receipts", 200),
+                ("facts", 200),
+            ] {
+                let mut request = server
+                    .recv_timeout(Duration::from_secs(10))
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(request.url(), format!("/v1/push/{route}"));
+                io::copy(request.as_reader(), &mut io::sink()).unwrap();
                 request
                     .respond(Response::from_string("{}").with_status_code(status))
                     .unwrap();
             }
         });
-        let snapshot = |id: &str| {
-            let pairs = if id.is_empty() {
-                json!({})
-            } else {
-                json!({"session": [id]})
-            };
-            (
-                serde_json::to_vec(&json!({"version": 1, "pairs": pairs})).unwrap(),
-                id.to_owned(),
-                id.is_empty(),
-            )
-        };
-        let mut client = Client::new(&options).unwrap();
-        assert!(!client.push_magpie_cache_receipts(snapshot("")).unwrap());
-        let failure = client
-            .push_magpie_cache_receipts(snapshot("one"))
-            .unwrap_err();
-        let mut backoff = WatchBackoff::default();
-        backoff.observe(Some(&failure.message()));
-        assert_eq!(backoff.state, Some("storage full"));
-        assert!(client.push_magpie_cache_receipts(snapshot("one")).unwrap());
-        assert!(!client.push_magpie_cache_receipts(snapshot("one")).unwrap());
-
-        let mut restarted = Client::new(&options).unwrap();
-        assert!(
-            !restarted
-                .push_magpie_cache_receipts(snapshot("one"))
-                .unwrap()
-        );
-        assert!(
-            restarted
-                .push_magpie_cache_receipts(snapshot("two"))
-                .unwrap()
-        );
-        assert!(restarted.push_magpie_cache_receipts(snapshot("")).unwrap());
-        assert!(!restarted.push_magpie_cache_receipts(snapshot("")).unwrap());
+        for _ in 0..3 {
+            push_running(&options, false, &stop, &hold, &mut client).unwrap();
+            assert!(client.warned_missing_magpie_endpoint);
+            assert!(client.state.last_magpie_cache_receipts_sha256.is_none());
+        }
+        assert!(client.state.last_t3_sha256.is_some());
+        push_running(&options, false, &stop, &hold, &mut client).unwrap();
+        assert!(client.state.last_magpie_cache_receipts_sha256.is_some());
         worker.join().unwrap();
+    }
+
+    #[test]
+    fn oversized_magpie_receipts_preserve_watch_progress() {
+        let fixture = Fixture::new();
+        let receiver = receiver();
+        let options = fixture.push_options(&receiver.url);
+        let hold = Hold::new(StateLock::acquire(&options.state).unwrap());
+        let mut client = Client::new(&options).unwrap().with_chunk(3);
+        client.magpie_routing_dir = Some(fixture.root.join("routing"));
+        let line = json!({
+            "session":"session",
+            "response_id":"a".repeat(semon_sessions::MAGPIE_CACHE_RECEIPTS_MAX_BYTES),
+            "cache_unknown":true
+        });
+        fixture.write("routing/usage.jsonl", line.to_string().as_bytes());
+        fixture.write(
+            "claude/projects/-work/pending.jsonl",
+            &b"{}\n".repeat(WATCH_BATCHES + 1),
+        );
+
+        let (report, acknowledged) = client.push_pass(&options.sessions, true, &hold).unwrap();
+        assert_eq!(report.files, 1);
+        assert_eq!(report.bytes, (3 * WATCH_BATCHES) as u64);
+        assert!(client.catchup_pending);
+        assert!(!acknowledged);
+        assert!(client.state.last_magpie_cache_receipts_sha256.is_none());
     }
 
     #[test]

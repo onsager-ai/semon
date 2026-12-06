@@ -5,8 +5,9 @@ use std::{
     env, fmt,
     fs::{self, File, OpenOptions},
     io::{self, BufRead, BufReader, Read},
-    os::unix::fs::OpenOptionsExt,
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
+    time::SystemTime,
 };
 
 use flate2::read::GzDecoder;
@@ -70,12 +71,6 @@ impl ReceiptDocument {
     }
 
     fn validate_pairs(&self) -> Result<(), String> {
-        let valid_id = |id: &str| {
-            !id.is_empty()
-                && id
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
-        };
         if self.pairs.0.iter().any(|(session, responses)| {
             !valid_id(session) || responses.is_empty() || responses.iter().any(|id| !valid_id(id))
         }) {
@@ -87,9 +82,68 @@ impl ReceiptDocument {
     }
 }
 
-/// Extract the allowlisted pairs from all local Magpie routing receipts.
-pub fn local_magpie_cache_receipts() -> Result<(Vec<u8>, String, bool), String> {
-    CacheUnknown::open().serialize_receipts()
+fn valid_id(id: &str) -> bool {
+    !id.is_empty()
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+}
+
+/// Locate the local Magpie routing directory.
+pub fn local_magpie_routing_dir() -> Option<PathBuf> {
+    env::var_os("SEMON_MAGPIE_ROUTING_DIR")
+        .map(PathBuf::from)
+        .or_else(|| {
+            let config = env::var_os("XDG_CONFIG_HOME")
+                .map(PathBuf::from)
+                .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))?;
+            Some(config.join("magpie/routing"))
+        })
+}
+
+/// The regular routing logs and their metadata, ordered by path.
+#[derive(Default, Eq, PartialEq)]
+pub struct MagpieRoutingFiles(BTreeMap<PathBuf, RoutingFileStamp>);
+
+#[derive(Eq, PartialEq)]
+struct RoutingFileStamp {
+    size: u64,
+    modified: Option<SystemTime>,
+    inode: u64,
+}
+
+impl MagpieRoutingFiles {
+    pub fn scan(directory: &Path) -> Self {
+        let files = fs::read_dir(directory)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|entry| {
+                let name = entry.file_name();
+                let name = name.to_str()?;
+                if !(name.ends_with(".jsonl") || name.ends_with(".jsonl.gz")) {
+                    return None;
+                }
+                let metadata = entry.metadata().ok()?;
+                metadata.is_file().then(|| {
+                    (
+                        entry.path(),
+                        RoutingFileStamp {
+                            size: metadata.len(),
+                            modified: metadata.modified().ok(),
+                            inode: metadata.ino(),
+                        },
+                    )
+                })
+            })
+            .collect();
+        Self(files)
+    }
+
+    /// Extract and serialize the allowlisted pairs from these routing logs.
+    pub fn serialize_receipts(&self) -> Result<(Vec<u8>, String, bool), String> {
+        CacheUnknown::load_files(self).serialize_receipts()
+    }
 }
 
 /// Validate a pushed receipt snapshot without exposing its contents in errors.
@@ -133,38 +187,22 @@ impl CacheUnknown {
     }
 
     pub(super) fn open() -> Self {
-        let directory = env::var_os("SEMON_MAGPIE_ROUTING_DIR")
-            .map(PathBuf::from)
-            .or_else(|| {
-                let config = env::var_os("XDG_CONFIG_HOME")
-                    .map(PathBuf::from)
-                    .or_else(|| {
-                        env::var_os("HOME").map(|home| PathBuf::from(home).join(".config"))
-                    })?;
-                Some(config.join("magpie/routing"))
-            });
-        directory.as_deref().map_or_else(Self::default, Self::load)
+        local_magpie_routing_dir()
+            .as_deref()
+            .map_or_else(Self::default, Self::load)
     }
 
     pub(super) fn load(directory: &Path) -> Self {
-        let Ok(entries) = fs::read_dir(directory) else {
-            return Self::default();
-        };
+        Self::load_files(&MagpieRoutingFiles::scan(directory))
+    }
+
+    fn load_files(files: &MagpieRoutingFiles) -> Self {
         let mut pairs = ReceiptPairs::default();
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let Some(name) = name.to_str() else {
+        for path in files.0.keys() {
+            let Ok(file) = File::open(path) else {
                 continue;
             };
-            if !entry.file_type().is_ok_and(|kind| kind.is_file())
-                || !(name.ends_with(".jsonl") || name.ends_with(".jsonl.gz"))
-            {
-                continue;
-            }
-            let Ok(file) = File::open(entry.path()) else {
-                continue;
-            };
-            let receipts = if name.ends_with(".jsonl.gz") {
+            let receipts = if path.extension().is_some_and(|extension| extension == "gz") {
                 read_pairs(GzDecoder::new(file))
             } else {
                 read_pairs(file)
@@ -265,21 +303,22 @@ fn read_pairs(reader: impl Read) -> io::Result<HashSet<(String, String)>> {
 
 fn flagged_pair(receipt: &Value) -> Option<(&str, &str)> {
     let field = |name: &str| receipt.get(name)?.as_str().filter(|id| !id.is_empty());
-    if receipt
+    let (session, response) = if receipt
         .get("usage")
         .and_then(Value::as_array)
         .is_some_and(|usage| usage.iter().any(cache_unknown))
         && let (Some(session), Some(response)) = (field("session"), field("responseId"))
     {
-        Some((session, response))
+        (session, response)
     } else if cache_unknown(receipt) {
-        Some((
+        (
             field("session").or_else(|| field("native_session"))?,
             field("response_id").or_else(|| field("responseId"))?,
-        ))
+        )
     } else {
-        None
-    }
+        return None;
+    };
+    (valid_id(session) && valid_id(response)).then_some((session, response))
 }
 
 fn cache_unknown(value: &Value) -> bool {
@@ -351,6 +390,27 @@ mod tests {
                 .pairs
                 .0
                 .is_empty()
+        );
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn historical_receipt_ids_outside_the_allowlist_are_skipped() {
+        let directory = scratch("historical-ids");
+        fs::write(
+            directory.join("usage.jsonl"),
+            br#"{"session":"bad.session","responseId":"one","usage":[{"cache_unknown":true}]}
+{"session":"good-session","response_id":"bad/response","cache_unknown":true}
+{"session":"good-session","response_id":"good_response","cache_unknown":true}
+"#,
+        )
+        .unwrap();
+        let (bytes, _, _) = MagpieRoutingFiles::scan(&directory)
+            .serialize_receipts()
+            .unwrap();
+        assert_eq!(
+            bytes,
+            br#"{"version":1,"pairs":{"good-session":["good_response"]}}"#
         );
         fs::remove_dir_all(directory).unwrap();
     }

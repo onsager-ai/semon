@@ -2434,6 +2434,25 @@ fn received_magpie_receipts_update_only_their_session_without_native_bytes() {
     let store = home.root.join("state/analytics-store");
     let routed = "00000000-0000-4000-8000-000000000001";
     let direct = "00000000-0000-4000-8000-000000000003";
+    #[cfg(feature = "asi-query")]
+    {
+        use semon_sessions::pricing::parity::{adapt, persist};
+
+        // Read-time pricing needs a dated observation before the fixture usage.
+        let mut table = adapt(
+            include_bytes!("../../semon-sessions/src/pricing/fixtures/models-dev.json"),
+            1,
+        )
+        .unwrap();
+        table.observe_rates(None).unwrap();
+        persist(
+            &home
+                .root
+                .join("semon-state/semon/models-dev-rate-history.json"),
+            &table,
+        )
+        .unwrap();
+    }
     for (id, message) in [(routed, "msg_routed"), (direct, "msg_direct")] {
         let user = json!({
             "type": "user", "uuid": format!("{id}-prompt"), "sessionId": id,
@@ -2519,7 +2538,11 @@ fn received_magpie_receipts_update_only_their_session_without_native_bytes() {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0][0], cache_unknown);
         let (charged, empty) = if cache_unknown { (2, 1) } else { (1, 2) };
-        assert!(rows[0][charged].as_f64().is_some_and(|usd| usd > 0.0));
+        assert!(
+            rows[0][charged].as_f64().is_some_and(|usd| usd > 0.0),
+            "expected positive cost with cache_unknown={cache_unknown}: {:?}",
+            rows[0]
+        );
         assert!(rows[0][empty].is_null());
     };
     #[cfg(feature = "asi-query")]

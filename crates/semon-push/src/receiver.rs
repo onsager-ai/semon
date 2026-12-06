@@ -1278,9 +1278,8 @@ fn is_leftover(name: &str) -> bool {
     name.starts_with('.') && name.ends_with(".tmp")
 }
 
-/// Each machine's bytes under `machines`: its `claude/` and `codex/` trees
-/// and its facts, never following a link. Leftover temporary files are
-/// removed on the way, and not counted.
+/// Each machine's native trees and snapshots under `machines`, without
+/// following links. Leftover temporary files are removed and excluded.
 fn measure(machines: &Path) -> HashMap<String, u64> {
     let mut usage = HashMap::new();
     let Ok(entries) = fs::read_dir(machines) else {
@@ -1306,6 +1305,7 @@ fn measure(machines: &Path) -> HashMap<String, u64> {
             "codex",
             FACTS_FILE,
             T3_TELEMETRY_FILE,
+            MAGPIE_CACHE_RECEIPTS_FILE,
             "status.json",
             "sync-generations",
         ]
@@ -1452,7 +1452,7 @@ mod tests {
     fn magpie_receipts_validate_and_replace_atomically_under_quota() {
         let first = br#"{"version":1,"pairs":{"session":["one"]}}"#;
         let second = br#"{"version":1,"pairs":{"session":["two"]}}"#;
-        let (_dir, receiver) = receiver();
+        let (dir, receiver) = receiver();
         let receiver = receiver.with_max_bytes(first.len() as u64);
         let post = |body: &[u8]| receiver.handle("laptop", Endpoint::MagpieCacheReceipts, body);
 
@@ -1484,8 +1484,18 @@ mod tests {
         assert_eq!(full.body["code"], "machine_storage_full");
         assert_eq!(fs::read(&path).unwrap(), second);
 
+        drop(receiver);
+        let receiver = Receiver::new(&dir.0)
+            .unwrap()
+            .with_max_bytes(first.len() as u64);
+        assert_eq!(receiver.used_bytes("laptop"), second.len() as u64);
         let empty = br#"{"version":1,"pairs":{}}"#;
-        assert_eq!(post(empty).status, 200);
+        assert_eq!(
+            receiver
+                .handle("laptop", Endpoint::MagpieCacheReceipts, empty)
+                .status,
+            200
+        );
         assert_eq!(receiver.used_bytes("laptop"), empty.len() as u64);
     }
 

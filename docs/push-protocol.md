@@ -279,12 +279,17 @@ Rebuilding and storage limits apply as above. A **200** with `{}` acknowledges
 atomic replacement of `DIR/machines/<machine-id>/magpie-cache-receipts.json`
 and wakes session materialization.
 
-Every push pass reads the local Magpie routing directory, including all
-`.jsonl` and `.jsonl.gz` receipts regardless of the native log `--since`
-window. `SEMON_MAGPIE_ROUTING_DIR` overrides the default
+Each push pass checks local Magpie routing file metadata and reads the receipts
+when those files change or a snapshot still needs acknowledgement. It includes
+all `.jsonl` and `.jsonl.gz` files regardless of the native log `--since`
+window and skips local receipts with invalid IDs. `SEMON_MAGPIE_ROUTING_DIR`
+overrides the default
 `$XDG_CONFIG_HOME/magpie/routing` or `$HOME/.config/magpie/routing`.
 Push saves the last acknowledged pair fingerprint and uploads only changes.
 An empty snapshot is sent if it replaces previously acknowledged pairs.
+A **404** is retried on the next pass and warns once per client. Receipt
+errors such as **400** or oversized local snapshots allow native logs, facts
+and T3 telemetry to continue. Token refusal and receiver-wide limits still apply.
 Materialization uses the stored snapshot for that received origin and
 reprojects the sessions whose receipt pairs changed.
 

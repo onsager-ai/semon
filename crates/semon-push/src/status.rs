@@ -148,12 +148,12 @@ impl Heartbeat {
                                 Ok((200..=299, _)) => {
                                     storage_backoff.observe(None);
                                 }
-                                Err(Failure::Remote(error))
+                                Err(Failure::Refused(error))
                                     if error.starts_with("storage is full:") =>
                                 {
                                     storage_backoff.observe(Some(&error));
                                 }
-                                Err(Failure::Remote(error))
+                                Err(Failure::Refused(error))
                                     if error.contains("refused the token") =>
                                 {
                                     *shared_fatal.lock().unwrap_or_else(|e| e.into_inner()) =
