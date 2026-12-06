@@ -110,39 +110,19 @@ impl SqliteAnalyticsInput {
     /// Look up project attribution from index metadata when a billing fact has
     /// no T3 workspace. Multiple source files must agree on the native working
     /// directory before it can identify a project.
-    pub fn workspace_lanes(
+    pub fn session_workspace(
         &self,
-        by_workspace: &std::collections::BTreeMap<&str, &str>,
-        earliest_ms: i64,
-    ) -> rusqlite::Result<Vec<(String, String, String)>> {
-        let projects =
-            serde_json::to_string(by_workspace).map_err(|_| rusqlite::Error::InvalidQuery)?;
-        let mut statement = self.connection.prepare(
-            "WITH candidates AS (
-                 SELECT DISTINCT d.harness, d.native_id
-                 FROM json_each(?1) p JOIN files f ON f.cwd = p.key
-                 JOIN dim_session d ON d.source = f.file_id
-                 WHERE d.harness IN ('codex', 'claude') AND (d.last_ts >= ?2 OR d.last_ts IS NULL)
-             )
-             SELECT c.harness, c.native_id, min(f.cwd)
-             FROM candidates c JOIN dim_session d USING (harness, native_id)
-             JOIN files f ON d.source = f.file_id
-             WHERE f.cwd <> ''
-             GROUP BY c.harness, c.native_id
-             HAVING min(f.cwd) = max(f.cwd)",
-        )?;
-        statement
-            .query_map(rusqlite::params![projects, earliest_ms], |row| {
-                let cwd: String = row.get(2)?;
-                Ok((row.get(0)?, row.get(1)?, cwd))
-            })?
-            .filter_map(|row| match row {
-                Ok((harness, id, cwd)) => by_workspace
-                    .get(cwd.as_str())
-                    .map(|lane| Ok((harness, id, (*lane).to_owned()))),
-                Err(error) => Some(Err(error)),
-            })
-            .collect()
+        harness: &str,
+        native_id: &str,
+    ) -> rusqlite::Result<Option<String>> {
+        self.connection
+            .prepare_cached(
+                "SELECT min(f.cwd) FROM dim_session d JOIN files f ON d.source = f.file_id
+                 WHERE d.harness = ?1 AND d.native_id = ?2 AND f.cwd <> ''
+                 HAVING min(f.cwd) = max(f.cwd)",
+            )?
+            .query_row(params![harness, native_id], |row| row.get(0))
+            .optional()
     }
 }
 

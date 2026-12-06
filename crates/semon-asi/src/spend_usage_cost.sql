@@ -6,8 +6,9 @@ WITH reported_hosts AS (
     FROM dim_machine
 ), spend_sessions AS (
     SELECT s.session_uid, s.native_session_id, s.harness_key, s.repo_key, s.machine_key,
+           CASE WHEN hostname_count = 1 THEN hostname END AS unique_hostname,
            CASE WHEN json_extract_string(lanes, '$.source') = 'peers'
-                THEN CASE WHEN hostname_count = 1 THEN hostname END
+                THEN unique_hostname
                 ELSE lower(coalesce(hostname, m.display_name, s.machine_key))
            END AS host
     FROM dim_session s LEFT JOIN reported_hosts m USING (machine_key)
@@ -16,7 +17,7 @@ WITH reported_hosts AS (
            f.exact_usd AS exact, coalesce(f.exact_usd, f.proxy_usd) AS usd,
            f.input_tokens + f.output_tokens + f.cache_read_tokens + f.cache_write_5m_tokens
                + f.cache_write_1h_tokens AS tokens, 1::BIGINT AS row_count,
-           f.step_uid AS id, s.native_session_id, s.host, s.machine_key, f.repo_key,
+           f.step_uid AS id, s.native_session_id, s.host, s.machine_key, f.repo_key, s.unique_hostname,
            NULL::VARCHAR AS thread_id, coalesce(f.cache_unknown, false) AS cache_unknown,
            true AS executed, f.prompt_size_tokens AS prompt,
            f.input_tokens AS inputs, f.output_tokens AS outputs, f.cache_read_tokens AS reads,
@@ -29,12 +30,13 @@ WITH reported_hosts AS (
            coalesce(t.executed_model, t.selected_model, 'unknown'), NULL, t.usd_est,
            greatest(0, coalesce(t.input_tokens, 0) - coalesce(t.cached_input_tokens, 0) - coalesce(t.cache_creation_tokens, 0))
                + coalesce(t.output_tokens, 0) + coalesce(t.cached_input_tokens, 0) + coalesce(t.cache_creation_tokens, 0), 1,
-           t.turn_uid, s.native_session_id, s.host, s.machine_key, s.repo_key,
+           t.turn_uid, s.native_session_id, s.host, s.machine_key, s.repo_key, s.unique_hostname,
            t.thread_id, false, t.executed_model IS NOT NULL, 0,
            greatest(0, coalesce(t.input_tokens, 0) - coalesce(t.cached_input_tokens, 0) - coalesce(t.cache_creation_tokens, 0)) AS inputs,
            coalesce(t.output_tokens, 0) AS outputs, coalesce(t.cached_input_tokens, 0) AS reads, 0, 0
     FROM v_turn_cost t JOIN spend_sessions s USING (session_uid)
-    WHERE t.dt BETWEEN from_dt AND to_dt AND (dates IS NULL OR list_contains(dates, t.dt))
+    WHERE s.harness_key = 'antigravity'
+      AND t.dt BETWEEN from_dt AND to_dt AND (dates IS NULL OR list_contains(dates, t.dt))
 ), threads AS (
     SELECT th.machine_key, th.thread_id, th.updated_at,
            coalesce(root.workspace_root, th.workspace_root) AS workspace_root,
@@ -54,24 +56,33 @@ WITH reported_hosts AS (
         PARTITION BY lower(machine_key), thread_id ORDER BY updated_at DESC, machine_key
     ) = 1
 ), lane_links AS (
-    SELECT DISTINCT p.host, p.machine_key, p.repo_key,
+    SELECT DISTINCT p.host, p.machine_key, p.repo_key, p.unique_hostname,
            CASE WHEN NOT p.is_turn AND p.harness_key = 'codex' THEN p.native_session_id END AS native_id,
            p.thread_id, p.harness_key, p.native_session_id
     FROM spend_facts p
+), project_hosts AS (
+    SELECT DISTINCT split_part(project, ':', 1) AS hostname
+    FROM unnest(json_keys(lanes, '$.projects')) AS p(project)
 ), attributed_lanes AS (
     SELECT l.*, lower(coalesce(nullif(l.repo_key, 'unknown'), st.repo_key, tt.repo_key, l.repo_key)) AS repo,
+        coalesce(st.workspace_root, tt.workspace_root) AS t3_workspace,
         coalesce(
         json_extract_string(lanes, concat('/projects/', replace(replace(l.host || ':' ||
-             coalesce(st.workspace_root, tt.workspace_root), '~','~0'), '/','~1'))),
-        CASE WHEN coalesce(st.workspace_root, tt.workspace_root) IS NULL THEN
-            json_extract_string(lanes, concat('/native/', replace(replace(l.machine_key, '~','~0'), '/','~1'), '/',
-                replace(replace(l.harness_key || ':' || l.native_session_id, '~','~0'), '/','~1'))) END,
+             t3_workspace, '~','~0'), '/','~1'))),
         json_extract_string(lanes, concat('/repos/', replace(replace(repo, '~','~0'), '/','~1'))),
         json_extract_string(lanes, concat('/repos/', replace(split_part(repo, '/', -1), '~','~0'))),
-        'unattributed') AS lane
+        'unattributed') AS lane,
+        CASE WHEN t3_workspace IS NULL AND ph.hostname IS NOT NULL
+              AND l.thread_id IS NULL AND l.harness_key IN ('claude', 'codex')
+              AND l.native_session_id IS NOT NULL
+              AND (repo = 'unknown' OR (lane = 'unattributed' AND json_extract_string(lanes, '$.source') = 'peers'))
+             THEN struct_pack(machine_key := l.machine_key, unique_hostname := l.unique_hostname,
+                              harness_key := l.harness_key, native_session_id := l.native_session_id)
+        END AS native_workspace
     FROM lane_links l
     LEFT JOIN step_threads st ON st.host = l.host AND st.native_session_id = l.native_id
     LEFT JOIN turn_threads tt ON tt.host = l.host AND tt.thread_id = l.thread_id
+    LEFT JOIN project_hosts ph ON ph.hostname = l.unique_hostname
 ), digest_rates(model, input_rate, read_rate, write5_rate, write1_rate, output_rate) AS (
     VALUES ('claude-haiku-5-5', .10, .01, .125, .20, .50),
            ('claude-haiku-5-5>100000', .50, .05, .625, 1, 2.50),
@@ -82,10 +93,11 @@ WITH reported_hosts AS (
            ('gemini-4-neon', 3, .15, 0, 0, 15), ('gemini-4-hydrogen', 1.50, .075, 0, 0, 7.50),
            ('gemini-4-argon-promo', 2, .10, 0, 0, 10), ('gemini-4-argon', 4, .20, 0, 0, 20)
 ), spend_labels AS (
-    SELECT p.*, l.lane, epoch_ms(ts) AS ms, regexp_extract(id, '[^/]*$') AS response_id,
-           regexp_replace(p.model_key, '^(onsager/codex/|onsager/auto/|group/auto-|codex/)', '') AS native_model,
-           IF(regexp_full_match(native_model, '[A-Za-z0-9_][A-Za-z0-9_.:-]*') OR p.model_key = '<synthetic>',
+    SELECT p.*, l.lane, l.native_workspace, epoch_ms(ts) AS ms, regexp_extract(id, '[^/]*$') AS response_id,
+           IF(regexp_full_match(regexp_replace(p.model_key, '^(onsager/codex/|onsager/auto/|group/auto-|codex/)', ''),
+                                '[A-Za-z0-9_][A-Za-z0-9_.:-]*') OR p.model_key = '<synthetic>',
               p.model_key, 'unknown') AS model,
+           regexp_replace(model, '^(onsager/codex/|onsager/auto/|group/auto-|codex/)', '') AS native_model,
            starts_with(model, 'onsager/codex/') AS gateway
     FROM spend_facts p LEFT JOIN attributed_lanes l
       ON p.machine_key = l.machine_key AND p.repo_key IS NOT DISTINCT FROM l.repo_key

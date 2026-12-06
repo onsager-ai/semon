@@ -14,7 +14,7 @@ use semon_asi::{
     Manifest,
     query::{self, QueryResult, Request},
 };
-use semon_sessions::ViewerAnalytics;
+use semon_sessions::{SqliteAnalyticsInput, ViewerAnalytics};
 use serde_json::{Value, json};
 
 use crate::{
@@ -266,7 +266,7 @@ struct CachedSpend {
     inputs: SpendInputs,
     evaluated_ms: i64,
     next_boundary_ms: i64,
-    result: QueryResult,
+    result: SpendResult,
     rendered: Mutex<Option<(Arc<analytics_magpie::Billing>, Value)>>,
 }
 
@@ -287,7 +287,7 @@ impl CachedSpend {
             .is_none_or(|(cached, _)| !Arc::ptr_eq(cached, &billing))
         {
             let report = render_spend(
-                self.result.clone(),
+                &self.result,
                 window,
                 self.evaluated_ms,
                 self.inputs.quota.clone(),
@@ -306,7 +306,7 @@ impl CachedSpend {
         if !self.valid(inputs, now) {
             return None;
         }
-        let mut result = self.result.clone();
+        let mut result = self.result.query.clone();
         refresh_spend_clock(&mut result, now)?;
         Some(result)
     }
@@ -323,22 +323,27 @@ struct SpendCache {
 
 impl SpendCache {
     fn hit(
-        &self,
+        &mut self,
         window: &Window,
         inputs: &SpendInputs,
         now: i64,
         default: bool,
     ) -> Option<Arc<CachedSpend>> {
-        let cached = if default {
-            self.default.as_ref()
-        } else {
-            self.windows
-                .iter()
-                .rev()
-                .find(|(key, entry)| key == window && entry.inputs == *inputs)
-                .map(|(_, entry)| entry)
-        };
-        cached.filter(|entry| entry.valid(inputs, now)).cloned()
+        if default {
+            return self
+                .default
+                .as_ref()
+                .filter(|entry| entry.valid(inputs, now))
+                .cloned();
+        }
+        let position = self
+            .windows
+            .iter()
+            .position(|(key, entry)| key == window && entry.valid(inputs, now))?;
+        let entry = self.windows.remove(position)?;
+        let hit = Arc::clone(&entry.1);
+        self.windows.push_back(entry);
+        Some(hit)
     }
 
     fn save(&mut self, window: Window, entry: Arc<CachedSpend>, default: bool) {
@@ -360,7 +365,7 @@ impl SpendCache {
         inputs: &SpendInputs,
         now: i64,
         default: bool,
-        query: impl Fn() -> Result<QueryResult, Value>,
+        query: impl Fn() -> Result<SpendResult, Value>,
     ) -> Result<Arc<CachedSpend>, Value> {
         loop {
             let flight = {
@@ -383,7 +388,7 @@ impl SpendCache {
             };
             let entry = flight.get_or_init(|| {
                 let result = query()?;
-                let next_boundary_ms = spend_watermark(&result)
+                let next_boundary_ms = spend_watermark(&result.query)
                     .unwrap_or(now)
                     .min(window.watermark(now));
                 Ok(Arc::new(CachedSpend {
@@ -556,66 +561,57 @@ impl Reports {
             .map_err(|_| unavailable("clock"))
     }
 
-    fn native_spend_lanes(
+    fn spend_origin(&self, manifest: &Manifest, origin: &str) -> Option<SqliteAnalyticsInput> {
+        let identity = manifest.origin_identities.get(origin)?;
+        let index = if let Some(id) = &identity.enrollment_id {
+            if !semon_sessions::machine_id::valid(id) {
+                return None;
+            }
+            let root = self.store_root.join("received-indexes");
+            let directory = root.join(id);
+            real_directory(&root).ok()?;
+            real_directory(&directory).ok()?;
+            semon_sessions::analytics_index_path(&directory.join("sessions-index.json"))
+        } else {
+            self.index_path.clone()
+        };
+        if semon_sessions::read_analytics_namespace(index.parent()?).ok()?? != origin {
+            return None;
+        }
+        SqliteAnalyticsInput::open(&index, origin).ok()
+    }
+
+    fn resolve_spend_lanes(
         &self,
         manifest: &Manifest,
-        inputs: &SpendInputs,
-        earliest: i64,
-    ) -> Value {
-        let Some(projects) = inputs.lanes["projects"].as_object() else {
-            return Value::Null;
+        lanes: &Value,
+        detail: &mut [analytics_spend::Detail],
+    ) {
+        let Some(projects) = lanes["projects"].as_object() else {
+            return;
         };
-        let mut native = BTreeMap::new();
-        let mut bytes = 0usize;
-        for (origin, identity) in &manifest.origin_identities {
-            let Some(host) = inputs.hosts[origin].as_str() else {
+        let mut origins = BTreeMap::new();
+        let mut assignments = BTreeMap::new();
+        for row in detail {
+            let Some(workspace) = row.native_workspace.take() else {
                 continue;
             };
-            let prefix = format!("{}:", host.to_ascii_lowercase());
-            let paths: BTreeMap<_, _> = projects
-                .iter()
-                .filter_map(|(key, lane)| Some((key.strip_prefix(&prefix)?, lane.as_str()?)))
-                .collect();
-            if paths.is_empty() {
-                continue;
-            }
-            let index = if let Some(id) = &identity.enrollment_id {
-                if !semon_sessions::machine_id::valid(id) {
-                    continue;
-                }
-                let root = self.store_root.join("received-indexes");
-                let directory = root.join(id);
-                if real_directory(&root).is_err() || real_directory(&directory).is_err() {
-                    continue;
-                }
-                semon_sessions::analytics_index_path(&directory.join("sessions-index.json"))
-            } else {
-                self.index_path.clone()
-            };
-            if !index.parent().is_some_and(|dir| {
-                semon_sessions::read_analytics_namespace(dir)
-                    .ok()
-                    .flatten()
-                    .as_ref()
-                    == Some(origin)
-            }) {
-                continue;
-            }
-            if let Ok(source) = semon_sessions::SqliteAnalyticsInput::open(&index, origin)
-                && let Ok(assignments) = source.workspace_lanes(&paths, earliest)
-            {
-                let mut lanes = BTreeMap::new();
-                for (harness, id, lane) in assignments {
-                    bytes += harness.len() + id.len() + lane.len() + 12;
-                    if bytes > 48 * 1024 {
-                        return Value::Null;
-                    }
-                    lanes.insert(format!("{harness}:{id}"), lane);
-                }
-                native.insert(origin, lanes);
+            let lane = assignments.entry(workspace).or_insert_with_key(|key| {
+                let origin = origins
+                    .entry(key.machine_key.clone())
+                    .or_insert_with(|| self.spend_origin(manifest, &key.machine_key))
+                    .as_ref()?;
+                let cwd = origin
+                    .session_workspace(&key.harness_key, &key.native_session_id)
+                    .ok()??;
+                projects
+                    .get(&format!("{}:{cwd}", key.unique_hostname))?
+                    .as_str()
+            });
+            if let Some(lane) = lane {
+                row.label = (*lane).to_owned();
             }
         }
-        json!(native)
     }
 
     fn spending(&self, params: &BTreeMap<String, String>) -> Result<Value, Value> {
@@ -644,21 +640,12 @@ impl Reports {
             now,
             params.is_empty(),
             || {
-                let baseline = now - 8 * DAY_MS;
-                let earliest = window
-                    .buckets
-                    .iter()
-                    .map(|b| b.start)
-                    .min()
-                    .unwrap_or(baseline)
-                    .min(baseline);
-                let mut inputs = inputs.clone();
-                let lanes = self.native_spend_lanes(&manifest, &inputs, earliest);
-                if lanes.as_object().is_some_and(|map| !map.is_empty()) && inputs.lanes.is_object()
-                {
-                    inputs.lanes["native"] = lanes;
-                }
-                self.query(&manifest, &spend_request(now, &inputs, &manifest, &window))
+                let query =
+                    self.query(&manifest, &spend_request(now, &inputs, &manifest, &window))?;
+                let mut result =
+                    SpendResult::from_query(query).ok_or_else(|| unavailable("report"))?;
+                self.resolve_spend_lanes(&manifest, &inputs.lanes, &mut result.detail);
+                Ok(result)
             },
         )?;
         let date = chrono::DateTime::from_timestamp_millis(now)
@@ -1276,42 +1263,47 @@ fn refresh_spend_clock(result: &mut QueryResult, now: i64) -> Option<()> {
     Some(())
 }
 
+struct SpendResult {
+    query: QueryResult,
+    detail: Vec<analytics_spend::Detail>,
+    routes: Option<analytics_spend::RoutePayload>,
+}
+
+impl SpendResult {
+    fn from_query(mut query: QueryResult) -> Option<Self> {
+        let mut detail = Vec::new();
+        let mut routes = None;
+        query.rows.retain(|row| {
+            let payload = row.get(1).and_then(Value::as_str);
+            match row.first().and_then(Value::as_str) {
+                Some("detail") => detail.push(payload.and_then(|s| serde_json::from_str(s).ok())),
+                Some("route_steps") => routes = payload.and_then(|s| serde_json::from_str(s).ok()),
+                _ => return true,
+            }
+            false
+        });
+        Some(Self {
+            query,
+            detail: detail.into_iter().collect::<Option<_>>()?,
+            routes,
+        })
+    }
+}
+
 fn render_spend(
-    mut result: QueryResult,
+    result: &SpendResult,
     window: &Window,
     now: i64,
     quota: Option<Value>,
     magpie: &analytics_magpie::Billing,
 ) -> Option<Value> {
-    let mut detail = Vec::new();
-    let mut routes = None;
-    result
-        .rows
-        .retain(|row| match row.first().and_then(Value::as_str) {
-            Some("detail") => {
-                detail.push(
-                    row.get(1)
-                        .and_then(Value::as_str)
-                        .and_then(|s| serde_json::from_str(s).ok()),
-                );
-                false
-            }
-            Some("route_steps") => {
-                routes = row
-                    .get(1)
-                    .and_then(Value::as_str)
-                    .and_then(|s| serde_json::from_str(s).ok());
-                false
-            }
-            _ => true,
-        });
-    let mut report = render_report(result, true, quota)?;
+    let mut report = render_report(result.query.clone(), true, quota)?;
     analytics_spend::enrich(
         &mut report,
         window,
         now,
-        detail.into_iter().collect::<Option<Vec<_>>>()?,
-        routes,
+        &result.detail,
+        result.routes.as_ref(),
         magpie,
     )?;
     Some(report)

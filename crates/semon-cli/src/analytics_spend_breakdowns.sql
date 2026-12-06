@@ -7,6 +7,7 @@
     FROM spend_facts p CROSS JOIN bounds WHERE p.ts BETWEEN today - INTERVAL '7 days' AND now_utc
 ), detail_costs AS (
     SELECT period, k.kind, k.label, k.model, k.cache_unknown, k.method, k.cause,
+           CASE WHEN k.kind IN ('lane', 'driver') THEN native_workspace END AS native_workspace,
            sum(exact) AS exact_usd, sum(usd) FILTER (WHERE NOT is_turn) AS metered,
            sum(usd) FILTER (WHERE is_turn) AS listed, sum(usd) AS combined,
            coalesce(sum(tokens), 0) AS tokens, coalesce(sum(tokens) FILTER (WHERE usd IS NULL), 0) AS unpriced,

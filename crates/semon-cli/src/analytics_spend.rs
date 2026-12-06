@@ -110,13 +110,22 @@ impl Cost {
 pub(crate) struct Detail {
     period: String,
     kind: String,
-    label: String,
+    pub(crate) label: String,
     model: String,
     cache_unknown: bool,
     method: String,
     cause: String,
+    pub(crate) native_workspace: Option<NativeWorkspace>,
     #[serde(flatten)]
     cost: Cost,
+}
+
+#[derive(Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct NativeWorkspace {
+    pub(crate) machine_key: String,
+    pub(crate) unique_hostname: String,
+    pub(crate) harness_key: String,
+    pub(crate) native_session_id: String,
 }
 
 #[derive(Default)]
@@ -125,7 +134,7 @@ struct Period<'a> {
     models: BTreeMap<(&'a str, &'a str, bool), Cost>,
     buckets: BTreeMap<&'a str, Cost>,
     methods: Vec<&'a Detail>,
-    drivers: Vec<&'a Detail>,
+    drivers: BTreeMap<(&'a str, &'a str), Cost>,
     kiro: BTreeMap<&'a str, Cost>,
     total: Cost,
 }
@@ -147,7 +156,11 @@ fn periods(rows: &[Detail]) -> BTreeMap<&str, Period<'_>> {
                 .or_default()
                 .merge(&row.cost),
             "method" => period.methods.push(row),
-            "driver" => period.drivers.push(row),
+            "driver" => period
+                .drivers
+                .entry((&row.label, &row.model))
+                .or_default()
+                .merge(&row.cost),
             "kiro" => period.kiro.entry(&row.label).or_default().merge(&row.cost),
             _ => period.total.merge(&row.cost),
         }
@@ -155,19 +168,21 @@ fn periods(rows: &[Detail]) -> BTreeMap<&str, Period<'_>> {
     periods
 }
 
-fn with_estimates(mut row: Value, now: &Cost, prior: &Cost, week: &Cost) -> Value {
-    row["prior_exact_usd"] = json!(prior.exact_usd.unwrap_or(0.0));
+fn with_estimates(mut row: Value, now: &Cost, prior: Option<f64>, week: &Cost) -> Value {
+    if let Some(prior) = prior {
+        row["prior_exact_usd"] = json!(prior);
+    }
     row["prev_7d_daily_avg_usd"] = json!(week.estimate(7.0));
     row["usd_est"] = json!(now.estimate(1.0));
     row["usd_range"] = json!(now.bounds(1.0));
     row
 }
 
-fn by_lane(current: &Period<'_>, prior: &Period<'_>, week: &Period<'_>) -> Vec<Value> {
+fn by_lane(current: &Period<'_>, prior: Option<&Period<'_>>, week: &Period<'_>) -> Vec<Value> {
     let keys: BTreeSet<_> = current
         .lanes
         .keys()
-        .chain(prior.lanes.keys())
+        .chain(prior.into_iter().flat_map(|period| period.lanes.keys()))
         .chain(week.lanes.keys())
         .collect();
     let empty = Cost::default();
@@ -177,7 +192,13 @@ fn by_lane(current: &Period<'_>, prior: &Period<'_>, week: &Period<'_>) -> Vec<V
             let mut row = with_estimates(
                 cost.totals(),
                 cost,
-                prior.lanes.get(key).unwrap_or(&empty),
+                prior.map(|period| {
+                    period
+                        .lanes
+                        .get(key)
+                        .and_then(|c| c.exact_usd)
+                        .unwrap_or(0.0)
+                }),
                 week.lanes.get(key).unwrap_or(&empty),
             );
             row["lane"] = json!(key);
@@ -186,11 +207,11 @@ fn by_lane(current: &Period<'_>, prior: &Period<'_>, week: &Period<'_>) -> Vec<V
         .collect()
 }
 
-fn by_model(current: &Period<'_>, prior: &Period<'_>, week: &Period<'_>) -> Vec<Value> {
+fn by_model(current: &Period<'_>, prior: Option<&Period<'_>>, week: &Period<'_>) -> Vec<Value> {
     let keys: BTreeSet<_> = current
         .models
         .keys()
-        .chain(prior.models.keys())
+        .chain(prior.into_iter().flat_map(|period| period.models.keys()))
         .chain(week.models.keys())
         .collect();
     let empty = Cost::default();
@@ -201,7 +222,13 @@ fn by_model(current: &Period<'_>, prior: &Period<'_>, week: &Period<'_>) -> Vec<
             let mut row = with_estimates(
                 cost.totals(),
                 cost,
-                prior.models.get(key).unwrap_or(&empty),
+                prior.map(|period| {
+                    period
+                        .models
+                        .get(key)
+                        .and_then(|c| c.exact_usd)
+                        .unwrap_or(0.0)
+                }),
                 week.models.get(key).unwrap_or(&empty),
             );
             row["harness"] = json!(harness);
@@ -310,7 +337,7 @@ fn decode_response(input: &str) -> Option<String> {
 
 fn routes(
     today: &Period<'_>,
-    payload: Option<RoutePayload>,
+    payload: Option<&RoutePayload>,
     magpie: &Billing,
 ) -> (Vec<Value>, Option<BTreeSet<String>>) {
     let mut routes: BTreeMap<(String, &str), RouteCost<'_>> = BTreeMap::new();
@@ -327,7 +354,7 @@ fn routes(
         }
         return (sorted_routes(routes), None);
     };
-    let steps = payload.steps.unwrap_or_default();
+    let steps = payload.steps.as_deref().unwrap_or_default();
     let mut native = BTreeMap::new();
     let mut alternate = BTreeMap::new();
     let mut calls = Vec::new();
@@ -812,45 +839,48 @@ pub(crate) fn enrich(
     report: &mut Value,
     window: &Window,
     now: i64,
-    rows: Vec<Detail>,
-    route_steps: Option<RoutePayload>,
+    rows: &[Detail],
+    route_steps: Option<&RoutePayload>,
     magpie: &Billing,
 ) -> Option<()> {
-    let all = periods(&rows);
+    let all = periods(rows);
     let empty = Period::default();
     let get = |key| all.get(key).unwrap_or(&empty);
     let (today, week) = (get("today"), get("week"));
     let (current, prior, baseline) = (get("w_current"), get("w_prior"), get("w_baseline"));
-    let mut buckets = BTreeMap::new();
+    let mut positions = BTreeMap::new();
+    let mut buckets = Vec::new();
     let zero = Cost::default();
     for bucket in window
         .buckets
         .iter()
         .filter(|bucket| bucket.period == "current" && bucket.start <= now)
     {
-        let row = buckets.entry(&bucket.label).or_insert_with(|| {
+        let position = *positions.entry(&bucket.label).or_insert_with(|| {
             let cost = current.buckets.get(bucket.label.as_str()).unwrap_or(&zero);
-            json!({
+            let position = buckets.len();
+            buckets.push(json!({
                 "bucket": bucket.label, "exact_usd": cost.exact_usd.unwrap_or(0.0),
                 "metered_exact_plus_proxy_usd": cost.metered.unwrap_or(0.0),
                 "antigravity_list_usd": cost.listed.unwrap_or(0.0),
                 "exact_plus_proxy_usd": cost.combined.unwrap_or(0.0),
                 "total_tokens": cost.tokens, "partial": false,
-            })
+            }));
+            position
         });
         if now < bucket.end {
-            row["partial"] = json!(true);
+            buckets[position]["partial"] = json!(true);
         }
     }
     report["window"] = json!({
         "range": window.range, "from_date": window.from.to_string(), "to_date": window.to.to_string(),
         "granularity": window.granularity(), "tz": window.tz,
         "current": current.total.totals(), "prior_comparable": prior.total.totals(),
-        "buckets": buckets.into_values().collect::<Vec<_>>(),
-        "by_lane": by_lane(current, prior, baseline), "by_harness_model": by_model(current, prior, baseline),
+        "buckets": buckets,
+        "by_lane": by_lane(current, Some(prior), baseline), "by_harness_model": by_model(current, Some(prior), baseline),
     });
-    report["by_lane"] = json!(by_lane(today, &empty, week));
-    report["by_harness_model"] = json!(by_model(today, &empty, week));
+    report["by_lane"] = json!(by_lane(today, None, week));
+    report["by_harness_model"] = json!(by_model(today, None, week));
     report["pricing_coverage"] = json!({"today": coverage(today), "prev_7d": coverage(week)});
     let (routes, api_routes) = routes(today, route_steps, magpie);
     let kiro = kiro_report(today, week);
@@ -859,32 +889,28 @@ pub(crate) fn enrich(
         billing_headline(date, today, week, &routes, api_routes, magpie, &kiro);
     report["by_route"] = json!(routes);
     report["quota_headroom"] = json!(magpie.quota);
-    let mut drivers = today.drivers.clone();
-    drivers.sort_by(|a, b| {
-        b.cost
-            .usd_est
+    let mut drivers: Vec<_> = today.drivers.iter().collect();
+    drivers.sort_by(|(a_key, a), (b_key, b)| {
+        b.usd_est
             .is_some()
-            .cmp(&a.cost.usd_est.is_some())
+            .cmp(&a.usd_est.is_some())
             .then_with(|| {
-                b.cost
-                    .usd_est
+                b.usd_est
                     .unwrap_or(0.0)
-                    .total_cmp(&a.cost.usd_est.unwrap_or(0.0))
+                    .total_cmp(&a.usd_est.unwrap_or(0.0))
             })
-            .then_with(|| b.cost.tokens.cmp(&a.cost.tokens))
-            .then_with(|| (&a.label, &a.model).cmp(&(&b.label, &b.model)))
+            .then_with(|| b.tokens.cmp(&a.tokens))
+            .then_with(|| a_key.cmp(b_key))
     });
     report["top_drivers_today"] = json!(
         drivers
             .into_iter()
             .take(3)
-            .filter_map(|row| {
-                let (harness, model) = row.model.split_once('/')?;
-                Some(
-                    json!({"lane": row.label, "harness": harness, "model": model,
-            "total_tokens": row.cost.tokens, "tokens": row.cost.tokens,
-            "usd_est": row.cost.estimate(1.0), "usd_range": row.cost.bounds(1.0)}),
-                )
+            .filter_map(|((lane, model), cost)| {
+                let (harness, model) = model.split_once('/')?;
+                Some(json!({"lane": lane, "harness": harness, "model": model,
+            "total_tokens": cost.tokens, "tokens": cost.tokens,
+            "usd_est": cost.estimate(1.0), "usd_range": cost.bounds(1.0)}))
             })
             .collect::<Vec<_>>()
     );

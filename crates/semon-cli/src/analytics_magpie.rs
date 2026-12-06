@@ -83,13 +83,22 @@ impl Call {
                 .as_str()
                 .filter(|s| !s.trim().is_empty() && s.len() <= 512)
         };
-        let provider = match string("provider") {
-            Some(
-                known @ ("codex" | "copilot" | "kiro" | "openrouter" | "grok" | "anthropic"
-                | "openai" | "claude" | "typesafe"),
-            ) => known,
-            _ => "unknown",
-        };
+        let provider = string("provider")
+            .filter(|p| {
+                matches!(
+                    *p,
+                    "codex"
+                        | "copilot"
+                        | "kiro"
+                        | "openrouter"
+                        | "grok"
+                        | "anthropic"
+                        | "openai"
+                        | "claude"
+                        | "typesafe"
+                )
+            })
+            .unwrap_or("unknown");
         let response = string("response_id");
         let harness = match string("agent") {
             Some("codex") => Some("codex"),
@@ -175,10 +184,11 @@ impl ClientConfig {
         let header_path = env::var_os("SEMON_MAGPIE_HEADER_FILE")
             .map(PathBuf::from)
             .or_else(|| {
-                (usage.origin() == endpoint(USAGE_URL)?.origin()).then(|| {
-                    PathBuf::from(env::var_os("HOME").unwrap_or_default())
-                        .join(".config/magpie/semon-read.hdr")
-                })
+                if usage.origin() != endpoint(USAGE_URL)?.origin() {
+                    return None;
+                }
+                crate::analytics_api::env_path("HOME")
+                    .map(|home| home.join(".config/magpie/semon-read.hdr"))
             })?;
         let header = crate::analytics_api::read_regular_file(&header_path, 8192).ok()?;
         let quotas = env::var("SEMON_MAGPIE_QUOTAS_URL").ok();

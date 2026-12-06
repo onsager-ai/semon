@@ -1,4 +1,5 @@
 use semon_asi::read_pricing::Connection;
+use semon_asi::store::{FileEntry, PartitionRef};
 
 use super::*;
 
@@ -124,16 +125,11 @@ fn run_fixture_query(db: &Connection, request: Request) -> QueryResult {
     }
 }
 
-/// The writer tests verify persistence and dirty-day replacement independently.
-/// Here the same report executes against raw SQL and known daily input buckets.
-#[test]
-fn daily_report_matches_raw_at_boundaries_and_after_price_publications() {
+fn projected_report_fixture() -> (Connection, Manifest) {
     use semon_asi::read_pricing::{
         V_PRICE_WIDE_SQL, V_STEP_COST_SQL, V_TURN_COST_SQL, V_USAGE_DAILY_COST_SQL,
         task_usage_cost_macro,
     };
-    use semon_asi::store::{FileEntry, PartitionRef};
-
     let db = Connection::open_in_memory().unwrap();
     db.execute_batch(FIXTURE).unwrap();
     db.execute_batch(
@@ -298,11 +294,14 @@ fn daily_report_matches_raw_at_boundaries_and_after_price_publications() {
             dead: None,
         });
     }
-    let mut dates = db
+    let dates: Vec<String> = db
         .prepare("SELECT dt FROM fact_step UNION SELECT dt FROM fact_turn")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
         .unwrap();
-    for date in dates.query_map([], |row| row.get::<_, String>(0)).unwrap() {
-        let dt = date.unwrap();
+    for dt in dates {
         manifest.partitions.insert(
             dt.clone(),
             PartitionRef {
@@ -326,6 +325,14 @@ fn daily_report_matches_raw_at_boundaries_and_after_price_publications() {
             },
         );
     }
+    (db, manifest)
+}
+
+/// The writer tests verify persistence and dirty-day replacement independently.
+/// Here the same report executes against raw SQL and known daily input buckets.
+#[test]
+fn daily_report_matches_raw_at_boundaries_and_after_price_publications() {
+    let (db, mut manifest) = projected_report_fixture();
     let compare = |manifest: &Manifest| {
         for spend in [true, false] {
             let expected = run_report(&db, spend);
@@ -363,7 +370,7 @@ fn daily_report_matches_raw_at_boundaries_and_after_price_publications() {
         inputs: params,
         evaluated_ms,
         next_boundary_ms,
-        result,
+        result: SpendResult::from_query(result).unwrap(),
         rendered: Mutex::default(),
     };
     let now = evaluated_ms + 100;
@@ -751,6 +758,12 @@ fn admission_cache_rechecks_the_manifest_namespace_entries_and_published_files()
 fn v2_spend_uses_the_same_priced_rows_for_legacy_and_local_windows() {
     let db = Connection::open_in_memory().unwrap();
     db.execute_batch(FIXTURE).unwrap();
+    db.execute_batch(
+        "UPDATE fact_turn SET selected_model = 'invalid/model' WHERE turn_uid = 'managed';
+         INSERT INTO fact_turn SELECT * REPLACE ('non-antigravity' AS turn_uid, 'c' AS session_uid)
+         FROM fact_turn WHERE turn_uid = 'managed';",
+    )
+    .unwrap();
     db.execute_batch(include_str!("../../semon-asi/src/spend_usage_cost.sql"))
         .unwrap();
     let manifest = Manifest::empty();
@@ -768,7 +781,7 @@ fn v2_spend_uses_the_same_priced_rows_for_legacy_and_local_windows() {
         let window = Window::parse(&params, NOW_MS).unwrap();
         let result = run_fixture_query(&db, spend_request(NOW_MS, &inputs, &manifest, &window));
         render_spend(
-            result,
+            &SpendResult::from_query(result).unwrap(),
             &window,
             NOW_MS,
             None,
@@ -782,6 +795,10 @@ fn v2_spend_uses_the_same_priced_rows_for_legacy_and_local_windows() {
     assert_eq!(utc["totals"], shanghai["totals"]);
     assert_eq!(utc["totals"]["today"]["total_tokens"], 918);
     assert_eq!(utc["window"]["current"]["total_tokens"], 918);
+    assert_eq!(
+        utc["pricing_coverage"]["today"]["by_method"]["proxy:unknown"]["usd_est"],
+        2.0
+    );
     assert_eq!(shanghai["window"]["current"]["exact_usd"], 64.0);
     assert_eq!(
         shanghai["window"]["buckets"]
@@ -813,6 +830,205 @@ fn v2_spend_uses_the_same_priced_rows_for_legacy_and_local_windows() {
         Value::Null
     );
     assert!(!utc["digest"].to_string().contains("cash-burn"));
+    for key in ["by_lane", "by_harness_model"] {
+        assert!(utc[key][0].get("prior_exact_usd").is_none());
+        assert!(utc["window"][key][0].get("prior_exact_usd").is_some());
+    }
+}
+
+#[test]
+fn v2_spend_uses_current_rollups_when_the_window_covers_all_exact_dates() {
+    let (db, manifest) = projected_report_fixture();
+    db.execute_batch(include_str!("../../semon-asi/src/spend_usage_cost.sql"))
+        .unwrap();
+    assert!(has_usage_rollups(&manifest));
+    assert!(!exact_spend_dates(NOW_MS, &manifest).is_empty());
+    let inputs = SpendInputs {
+        generation: manifest.generation,
+        hosts: json!({"origin":"HOST"}),
+        lanes: Value::Null,
+        quota: None,
+    };
+    let window = Window::parse(&BTreeMap::from([("range".into(), "30d".into())]), NOW_MS).unwrap();
+    let projected = spend_request(NOW_MS, &inputs, &manifest, &window);
+    assert!(projected.query.contains("FROM v_usage_daily_cost"));
+    assert_eq!(projected.params[8], "[]");
+    let raw = spend_request(NOW_MS, &inputs, &Manifest::empty(), &window);
+    let render = |request| {
+        let result = SpendResult::from_query(run_fixture_query(&db, request)).unwrap();
+        render_spend(
+            &result,
+            &window,
+            NOW_MS,
+            None,
+            &analytics_magpie::Billing::default(),
+        )
+        .unwrap()
+    };
+    let projected = render(projected);
+    let raw = render(raw);
+    assert_report_close(&raw["window"], &projected["window"], "$.window");
+    assert_report_close(&raw["totals"], &projected["totals"], "$.totals");
+    assert_eq!(
+        projected["buckets"]["daily_90d"],
+        raw["buckets"]["daily_90d"]
+    );
+}
+
+#[test]
+fn v2_spend_resolves_only_observed_native_sessions_on_unique_hosts() {
+    let dir = tempfile::tempdir().unwrap();
+    let reports = Reports::new(
+        AnalyticsSettings {
+            cache: Some(dir.path().join("sessions-index.json")),
+            ..Default::default()
+        },
+        None,
+    )
+    .unwrap();
+    drop(semon_sessions::analytics::initialize(&reports.index_path, None, || false).unwrap());
+    let origin = semon_sessions::read_analytics_namespace(reports.index_path.parent().unwrap())
+        .unwrap()
+        .unwrap();
+    let identity = semon_asi::store::OriginIdentity {
+        enrollment_id: None,
+        analytics_namespace: Some(origin.clone()),
+        host_id: None,
+    };
+    let mut manifest = Manifest::empty();
+    manifest.origin_identities.insert(origin.clone(), identity);
+
+    let index = rusqlite::Connection::open(&reports.index_path).unwrap();
+    index.execute_batch(
+        "WITH RECURSIVE sources(id) AS (SELECT 1 UNION ALL SELECT id + 1 FROM sources WHERE id < 1104)
+         INSERT INTO files (file_id, path, dev, ino, size, mtime_ns, resume_at, head_sha256, tail_sha256,
+                            failed, cwd, pending, tool_ids, yields, busy, links, codex_tokens, codex_tokens_by_model)
+         SELECT id, printf('/fixture/%d.jsonl', id), 0, id, 0, X'', 0, X'', X'', 0,
+                CASE WHEN id = 3 THEN '/work/awb' ELSE '/work/coase' END,
+                '{}', '{}', '{}', '{}', '{}', '{}', '{}' FROM sources;
+         INSERT INTO dim_session (source, harness, native_id, continued, lineage)
+         SELECT file_id, 'claude', printf('native-session-%024d', file_id), 0, file_id FROM files;",
+    ).unwrap();
+    drop(index);
+
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(FIXTURE).unwrap();
+    db.execute_batch(
+        "UPDATE dim_session SET repo_key = 'github.com/onsager-ai/agent-workbench',
+             native_session_id = CASE session_uid WHEN 'k' THEN 'native-session-000000000000000000000001'
+                 ELSE 'native-session-000000000000000000000002' END WHERE session_uid IN ('s', 'k');
+         UPDATE fact_step SET usage_owner = 'exclusive', cache_unknown = false,
+             repo_key = 'github.com/onsager-ai/agent-workbench',
+             exact_usd = CASE step_uid WHEN 'unpriced' THEN 2.0 ELSE 3.0 END
+         WHERE step_uid IN ('shared', 'unpriced');
+         INSERT INTO dim_session SELECT * REPLACE ('awb' AS session_uid,
+             'native-session-000000000000000000000003' AS native_session_id) FROM dim_session WHERE session_uid = 's';
+         INSERT INTO fact_step SELECT * REPLACE ('awb-step' AS step_uid, 'awb' AS session_uid, 7.0 AS exact_usd)
+         FROM fact_step WHERE step_uid = 'shared';",
+    ).unwrap();
+    for table in ["dim_machine", "dim_session"] {
+        db.execute(&format!("UPDATE {table} SET machine_key = ?"), [&origin])
+            .unwrap();
+    }
+    db.execute_batch(include_str!("../../semon-asi/src/spend_usage_cost.sql"))
+        .unwrap();
+
+    let mut inputs = SpendInputs {
+        generation: 1,
+        hosts: json!({(&origin): "HOST"}),
+        lanes: json!({"source":"peers", "projects":{
+            "host:/work/repo":"project", "host:/work/coase":"Coase", "host:/work/awb":"agent-workbench"
+        }, "repos":{"github.com/onsager-ai/managed":"other"}}),
+        quota: None,
+    };
+    let window = Window::parse(&BTreeMap::new(), NOW_MS).unwrap();
+    let query = |inputs: &SpendInputs| {
+        let request = spend_request(NOW_MS, inputs, &manifest, &window);
+        assert!(serde_json::to_vec(&request).unwrap().len() < query::MAX_REQUEST_BYTES / 2);
+        assert_eq!(
+            serde_json::from_str::<Value>(request.params[5].as_str().unwrap()).unwrap(),
+            inputs.lanes
+        );
+        SpendResult::from_query(run_fixture_query(&db, request)).unwrap()
+    };
+    let render = |mut result: SpendResult| {
+        reports.resolve_spend_lanes(&manifest, &inputs.lanes, &mut result.detail);
+        render_spend(
+            &result,
+            &window,
+            NOW_MS,
+            None,
+            &analytics_magpie::Billing::default(),
+        )
+        .unwrap()
+    };
+    let result = query(&inputs);
+    let native_sessions: BTreeSet<_> = result
+        .detail
+        .iter()
+        .filter_map(|row| {
+            row.native_workspace
+                .as_ref()
+                .map(|key| key.native_session_id.as_str())
+        })
+        .collect();
+    assert_eq!(native_sessions.len(), 3);
+    let attributed = render(result);
+    let by_lane = |report: &Value, lane: &str| {
+        report["window"]["by_lane"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["lane"] == lane)
+            .and_then(|row| row["exact_usd"].as_f64())
+    };
+    assert_eq!(by_lane(&attributed, "Coase"), Some(5.0));
+    assert_eq!(by_lane(&attributed, "agent-workbench"), Some(7.0));
+    assert!(
+        attributed["top_drivers_today"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["lane"] == "Coase" && row["usd_est"] == 5.0)
+    );
+
+    db.execute_batch("INSERT INTO dim_machine VALUES ('duplicate-origin', 'fallback')")
+        .unwrap();
+    inputs.hosts["duplicate-origin"] = json!("host");
+    let result = query(&inputs);
+    assert!(
+        result
+            .detail
+            .iter()
+            .all(|row| row.native_workspace.is_none())
+    );
+    let ambiguous = render(result);
+    assert_eq!(by_lane(&ambiguous, "Coase"), None);
+    assert_eq!(by_lane(&ambiguous, "agent-workbench"), None);
+    assert_eq!(by_lane(&ambiguous, "unattributed"), Some(76.0));
+}
+
+#[test]
+fn v2_spend_orders_berlin_fall_back_hours_chronologically() {
+    let params = BTreeMap::from([
+        ("date".into(), "2026-10-25".into()),
+        ("tz".into(), "Europe/Berlin".into()),
+    ]);
+    let window = Window::parse(&params, NOW_MS).unwrap();
+    let mut report = json!({"date_utc":"2026-12-03"});
+    analytics_spend::enrich(
+        &mut report,
+        &window,
+        NOW_MS,
+        &[],
+        None,
+        &analytics_magpie::Billing::default(),
+    )
+    .unwrap();
+    let hours = report["window"]["buckets"].as_array().unwrap();
+    assert_eq!(hours.len(), 25);
+    assert_eq!(hours[2]["bucket"], "2026-10-25T02:00+02:00");
+    assert_eq!(hours[3]["bucket"], "2026-10-25T02:00+01:00");
 }
 
 #[test]
@@ -852,8 +1068,9 @@ fn v2_billing_uses_asi_estimates_and_excludes_kiro_midpoint_from_the_digest_rati
         }),
         quota: Vec::new(),
     };
-    let result = run_fixture_query(&db, spend_request(NOW_MS, &inputs, &manifest, &window));
-    let report = render_spend(result.clone(), &window, NOW_MS, None, &billing).unwrap();
+    let query = run_fixture_query(&db, spend_request(NOW_MS, &inputs, &manifest, &window));
+    let result = SpendResult::from_query(query).unwrap();
+    let report = render_spend(&result, &window, NOW_MS, None, &billing).unwrap();
     assert_eq!(
         report["billing_headline"]["metered_cash"]["today_usd"],
         64.0
@@ -882,7 +1099,7 @@ fn v2_billing_uses_asi_estimates_and_excludes_kiro_midpoint_from_the_digest_rati
         .as_mut()
         .unwrap()
         .push(call("grok", "api", "unknown", "not-observed"));
-    let unavailable = render_spend(result, &window, NOW_MS, None, &missing).unwrap();
+    let unavailable = render_spend(&result, &window, NOW_MS, None, &missing).unwrap();
     assert!(unavailable["billing_headline"]["metered_cash"]["today_usd"].is_null());
     assert_eq!(
         unavailable["digest"]["eod_note"],
@@ -910,7 +1127,7 @@ fn parameterized_spend_queries_coalesce_and_cache_only_through_their_watermark()
     let barrier = Barrier::new(8);
     let query = || {
         count.fetch_add(1, Ordering::SeqCst);
-        Ok(QueryResult {
+        Ok(SpendResult::from_query(QueryResult {
             snapshot: "7".to_owned(),
             asi_schema_version: 10,
             columns: vec![],
@@ -920,6 +1137,7 @@ fn parameterized_spend_queries_coalesce_and_cache_only_through_their_watermark()
             elapsed_ms: 0,
             data_notice: query::DATA_NOTICE.into(),
         })
+        .unwrap())
     };
     std::thread::scope(|scope| {
         for _ in 0..8 {
@@ -937,4 +1155,47 @@ fn parameterized_spend_queries_coalesce_and_cache_only_through_their_watermark()
     SpendCache::load(&cache, &window, &changed, NOW_MS + 10, false, query).unwrap();
     SpendCache::load(&cache, &window, &inputs, NOW_MS + 250, false, query).unwrap();
     assert_eq!(count.load(Ordering::SeqCst), 3);
+}
+
+#[test]
+fn parameterized_spend_cache_keeps_recently_used_windows() {
+    let mut cache = SpendCache::default();
+    let inputs = SpendInputs {
+        generation: 1,
+        hosts: Value::Null,
+        lanes: Value::Null,
+        quota: None,
+    };
+    let entry = Arc::new(CachedSpend {
+        inputs: inputs.clone(),
+        evaluated_ms: NOW_MS,
+        next_boundary_ms: NOW_MS + 10,
+        result: SpendResult::from_query(QueryResult {
+            asi_schema_version: semon_asi::schema::ASI_SCHEMA_VERSION,
+            snapshot: "1".into(),
+            columns: vec![],
+            row_count: 0,
+            rows: vec![],
+            truncated: false,
+            elapsed_ms: 0,
+            data_notice: String::new(),
+        })
+        .unwrap(),
+        rendered: Mutex::default(),
+    });
+    let window = |day| {
+        Window::parse(
+            &BTreeMap::from([("date".into(), format!("2026-11-{day:02}"))]),
+            NOW_MS,
+        )
+        .unwrap()
+    };
+    for day in 1..=16 {
+        cache.save(window(day), Arc::clone(&entry), false);
+    }
+    assert!(cache.hit(&window(1), &inputs, NOW_MS, false).is_some());
+    cache.save(window(17), entry, false);
+    assert_eq!(cache.windows.len(), 16);
+    assert!(cache.hit(&window(1), &inputs, NOW_MS, false).is_some());
+    assert!(cache.hit(&window(2), &inputs, NOW_MS, false).is_none());
 }

@@ -27,9 +27,10 @@ during a fall transition have distinct labels.
 
 The `window` contains the requested calendar interval and the immediately
 preceding interval of the same number of calendar dates. Both include ASI
-estimates and token counts. `window.buckets` contains elapsed buckets and marks
-the in-progress bucket `partial`. `window.by_lane` includes `prior_exact_usd`
-for comparisons across the two intervals. Daily averages on window rows use the
+estimates and token counts. `window.buckets` lists elapsed buckets in
+chronological order and marks the in-progress bucket `partial`.
+`window.by_lane` and `window.by_harness_model` include `prior_exact_usd` for
+comparisons across the two intervals. Daily averages on window rows use the
 seven calendar dates immediately before the requested interval.
 
 The top-level totals, hourly and daily history, completeness, and Antigravity
@@ -37,8 +38,11 @@ quota retain their UTC definitions. Top-level lane, model, route, coverage,
 billing, and digest rows use UTC today and the preceding seven completed UTC
 dates. Lane attribution uses the configured lane map, or the active rows of
 Workbench's `peers.md` when no map is configured. Project matches use T3
-workspace evidence and the native index's working directory when available.
-An explicit repository assignment is used when no project matches.
+workspace evidence. With no T3 workspace, an unknown repository or an
+unassigned peers repository can use a Claude or Codex session's working
+directory from the native index if the origin has a unique observed hostname.
+An explicit repository assignment can supply the lane when project evidence is
+unavailable.
 
 `billing_headline` separates metered harness API costs, recorded monthly plans,
 and subscription usage valued at list rates. Kiro cache-unknown usage uses a
