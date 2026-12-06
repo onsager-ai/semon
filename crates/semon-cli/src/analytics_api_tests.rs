@@ -1032,11 +1032,10 @@ fn v2_spend_breaks_out_scope_facts_and_comparisons() {
              SELECT * REPLACE ('child' AS session_uid, 'child-native' AS native_session_id)
              FROM dim_session WHERE session_uid = 'c';
          UPDATE fact_step SET session_uid = 'child' WHERE step_uid = 'proxy';
-         ALTER TABLE dim_t3_thread ADD COLUMN parent_thread_id VARCHAR;
          INSERT INTO dim_t3_thread VALUES
-             ('host', 'worker', 'codex', TIMESTAMP '2026-12-03', '/work/child', 'org/repo', 'codex'),
-             ('host', 'agy', 'codex', TIMESTAMP '2026-12-03', '/work/agy', 'org/managed', 'codex'),
-             ('host', 'collision', NULL, TIMESTAMP '2026-12-03', '/work/collision', 'org/other', NULL);
+             ('host', 'worker', 'codex', TIMESTAMP '2026-12-03', '/work/child', 'org/repo'),
+             ('host', 'agy', 'codex', TIMESTAMP '2026-12-03', '/work/agy', 'org/managed'),
+             ('host', 'collision', NULL, TIMESTAMP '2026-12-03', '/work/collision', 'org/other');
          INSERT INTO fact_t3_run
              SELECT * REPLACE ('worker' AS thread_id, 'child-native' AS native_session_id,
                                'worker-run' AS run_id)
@@ -1556,13 +1555,62 @@ fn spend_routes_reuse_across_windows_and_refresh_on_snapshot_and_time_changes() 
     ));
     assert_eq!(count.get(), 1);
 
-    inputs.generation += 1;
+    inputs.hosts = json!({"origin": "other-host"});
     load("30d", now, &inputs);
     assert_eq!(count.get(), 2);
-    load("90d", now + 1_000, &inputs);
+    inputs.lanes = json!({"lanes": []});
+    load("90d", now, &inputs);
     assert_eq!(count.get(), 3);
-    load("today", now + 1_000 + SPEND_REUSE_MS, &inputs);
+    inputs.generation += 1;
+    load("30d", now, &inputs);
     assert_eq!(count.get(), 4);
+    load("90d", now + 1_000, &inputs);
+    assert_eq!(count.get(), 5);
+    load("today", now + 1_000 + SPEND_REUSE_MS, &inputs);
+    assert_eq!(count.get(), 6);
+}
+
+#[test]
+fn spend_routes_remove_flights_and_recover_after_panics_and_errors() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    let cache = Mutex::new(SpendCache::default());
+    let inputs = SpendInputs {
+        generation: 1,
+        hosts: Value::Null,
+        lanes: Value::Null,
+        quota: None,
+    };
+    let load = |clock: fn() -> Result<i64, Value>,
+                query: fn() -> Result<analytics_spend::RoutePayload, Value>| {
+        SpendCache::load_routes(&cache, &inputs, NOW_MS, clock, query)
+    };
+    let clock = || Ok(NOW_MS);
+    let query = || Ok(serde_json::from_value(json!({"sessions": null, "step_count": 0})).unwrap());
+
+    assert!(catch_unwind(AssertUnwindSafe(|| load(clock, || panic!("query")))).is_err());
+    assert!(cache.lock().unwrap().route_flights.is_empty());
+    assert!(catch_unwind(AssertUnwindSafe(|| load(|| panic!("clock"), query))).is_err());
+    assert!(cache.lock().unwrap().route_flights.is_empty());
+    assert_eq!(
+        load(clock, || Err(json!("query"))).err(),
+        Some(json!("query"))
+    );
+    assert!(cache.lock().unwrap().route_flights.is_empty());
+    assert_eq!(
+        load(|| Err(json!("clock")), query).err(),
+        Some(json!("clock"))
+    );
+    assert!(cache.lock().unwrap().route_flights.is_empty());
+
+    let entry = load(clock, query).unwrap();
+    let hit = load(
+        || panic!("clock on cache hit"),
+        || panic!("query on cache hit"),
+    )
+    .unwrap();
+    assert!(Arc::ptr_eq(&entry, &hit));
+    assert!(cache.lock().unwrap().route_flights.is_empty());
 }
 
 #[test]

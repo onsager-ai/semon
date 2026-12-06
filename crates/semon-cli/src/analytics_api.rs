@@ -340,11 +340,31 @@ struct SpendFlight {
     entry: OnceLock<Result<Arc<CachedSpend>, Value>>,
 }
 
-struct CachedRoutes {
+#[derive(Clone)]
+struct RouteKey {
     date: String,
     generation: u64,
     hosts: Value,
     lanes: Value,
+}
+
+impl RouteKey {
+    fn matches(&self, date: &str, inputs: &SpendInputs) -> bool {
+        self.date == date
+            && self.generation == inputs.generation
+            && self.hosts == inputs.hosts
+            && self.lanes == inputs.lanes
+    }
+}
+
+struct RouteFlight {
+    key: RouteKey,
+    boundary_ms: i64,
+    entry: OnceLock<Result<Arc<analytics_spend::RoutePayload>, Value>>,
+}
+
+struct CachedRoutes {
+    key: RouteKey,
     evaluated_ms: i64,
     expiry_ms: i64,
     payload: Arc<analytics_spend::RoutePayload>,
@@ -355,7 +375,8 @@ struct SpendCache {
     default: Option<Arc<CachedSpend>>,
     windows: VecDeque<(Window, Arc<CachedSpend>)>,
     flights: Vec<Arc<SpendFlight>>,
-    routes: Arc<Mutex<Option<CachedRoutes>>>,
+    routes: Option<CachedRoutes>,
+    route_flights: Vec<Arc<RouteFlight>>,
 }
 
 struct RemoveSpendFlight<'a> {
@@ -373,6 +394,21 @@ impl Drop for RemoveSpendFlight<'_> {
     }
 }
 
+struct RemoveRouteFlight<'a> {
+    cache: &'a Mutex<SpendCache>,
+    flight: &'a Arc<RouteFlight>,
+}
+
+impl Drop for RemoveRouteFlight<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut cache) = self.cache.lock() {
+            cache
+                .route_flights
+                .retain(|running| !Arc::ptr_eq(running, self.flight));
+        }
+    }
+}
+
 impl SpendCache {
     fn load_routes(
         cache: &Mutex<Self>,
@@ -382,35 +418,62 @@ impl SpendCache {
         query: impl FnOnce() -> Result<analytics_spend::RoutePayload, Value>,
     ) -> Result<Arc<analytics_spend::RoutePayload>, Value> {
         let lock_error = || unavailable("report_cache");
-        let slot = Arc::clone(&cache.lock().map_err(|_| lock_error())?.routes);
-        // Serialize just the route query. Window queries and cached reports
-        // can continue without waiting for this lock.
-        let mut routes = slot.lock().map_err(|_| lock_error())?;
         let date = date_key(now);
-        if let Some(entry) = routes.as_ref().filter(|entry| {
-            entry.date == date
-                && entry.generation == inputs.generation
-                && entry.hosts == inputs.hosts
-                && entry.lanes == inputs.lanes
-                && (entry.evaluated_ms..entry.expiry_ms).contains(&now)
-        }) {
-            return Ok(Arc::clone(&entry.payload));
-        }
-        let payload = Arc::new(query()?);
-        let completed_ms = clock()?;
-        let expiry_ms = (completed_ms + SPEND_REUSE_MS).min(next_utc_hour(now));
-        if (now..expiry_ms).contains(&completed_ms) {
-            *routes = Some(CachedRoutes {
-                date,
-                generation: inputs.generation,
-                hosts: inputs.hosts.clone(),
-                lanes: inputs.lanes.clone(),
-                evaluated_ms: now,
-                expiry_ms,
-                payload: Arc::clone(&payload),
-            });
-        }
-        Ok(payload)
+        let boundary_ms = next_utc_hour(now);
+        let flight = {
+            let mut cache = cache.lock().map_err(|_| lock_error())?;
+            if let Some(entry) = cache.routes.as_ref().filter(|entry| {
+                entry.key.matches(&date, inputs)
+                    && (entry.evaluated_ms..entry.expiry_ms).contains(&now)
+            }) {
+                return Ok(Arc::clone(&entry.payload));
+            }
+            if let Some(flight) = cache.route_flights.iter().find(|flight| {
+                flight.key.matches(&date, inputs) && flight.boundary_ms == boundary_ms
+            }) {
+                Arc::clone(flight)
+            } else {
+                let flight = Arc::new(RouteFlight {
+                    key: RouteKey {
+                        date,
+                        generation: inputs.generation,
+                        hosts: inputs.hosts.clone(),
+                        lanes: inputs.lanes.clone(),
+                    },
+                    boundary_ms,
+                    entry: OnceLock::new(),
+                });
+                cache.route_flights.push(Arc::clone(&flight));
+                flight
+            }
+        };
+        let entry = flight.entry.get_or_init(|| {
+            let _remove = RemoveRouteFlight {
+                cache,
+                flight: &flight,
+            };
+            let payload = Arc::new(query()?);
+            let completed_ms = clock()?;
+            let expiry_ms = (completed_ms + SPEND_REUSE_MS).min(boundary_ms);
+            if (now..expiry_ms).contains(&completed_ms) {
+                let mut cache = cache.lock().map_err(|_| lock_error())?;
+                // A waiter can retry after a panic, but only a registered flight can publish.
+                if cache
+                    .route_flights
+                    .iter()
+                    .any(|running| Arc::ptr_eq(running, &flight))
+                {
+                    cache.routes = Some(CachedRoutes {
+                        key: flight.key.clone(),
+                        evaluated_ms: now,
+                        expiry_ms,
+                        payload: Arc::clone(&payload),
+                    });
+                }
+            }
+            Ok(payload)
+        });
+        entry.clone()
     }
 
     fn hit(
