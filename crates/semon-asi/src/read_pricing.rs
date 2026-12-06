@@ -478,8 +478,8 @@ pub fn spend_usage_cost_macro() -> String {
     )
 }
 
-/// Spend uses the timestamped rollup for steps and reads raw steps on the one
-/// UTC day whose native response IDs are needed for billing reconciliation.
+/// Spend uses the timestamped rollup for steps. The UTC-day route query
+/// supplies a date to read the native response IDs for billing reconciliation.
 pub fn spend_projected_usage_cost_macro() -> String {
     let template = include_str!("spend_usage_cost.sql");
     let (before, steps) = template.split_once("/* step usage begin */").unwrap();
@@ -493,6 +493,7 @@ pub fn spend_projected_usage_cost_macro() -> String {
             r#"projected_usage AS MATERIALIZED (
                 SELECT * FROM agg_task_usage
                 WHERE dt BETWEEN from_dt AND to_dt AND list_contains(dates, dt)
+                  AND (route_dt IS NULL OR (NOT is_turn AND harness_key IN ('codex', 'claude')))
             ), projected_sessions AS (
                 SELECT session_uid, native_session_id, harness_key, machine_key,
                        max(repo_key) FILTER (WHERE is_turn) AS repo_key
@@ -506,7 +507,7 @@ pub fn spend_projected_usage_cost_macro() -> String {
         "{before}
         SELECT f.dt, epoch_ms(epoch_ms(f.attributed_at)) AS ts, false AS is_turn, s.harness_key, f.model_key,
                f.exact, f.usd, f.tokens, 1::BIGINT AS row_count, f.response_id,
-               s.session_uid, s.native_session_id, s.host, s.machine_key, f.repo_key, s.unique_hostname,
+               s.session_uid, f.repo_key,
                NULL::VARCHAR AS thread_id, f.cache_unknown, true AS executed, f.prompt_size_tokens AS prompt,
                f.input_tokens AS inputs, f.output_tokens AS outputs, f.cache_read_tokens AS reads,
                f.cache_write_5m_tokens AS writes_5m, f.cache_write_1h_tokens AS writes_1h

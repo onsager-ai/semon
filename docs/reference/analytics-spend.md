@@ -34,14 +34,42 @@ The `window` contains the requested calendar interval and the immediately
 preceding interval of the same number of calendar dates. Both include ASI
 estimates and token counts. `window.buckets` lists elapsed buckets in
 chronological order and marks the in-progress bucket `partial`.
-`window.by_lane` and `window.by_harness_model` include `prior_exact_usd` for
-comparisons across the two intervals. Daily averages on window rows use the
-seven calendar dates immediately before the requested interval.
+`window.by_scope`, `window.by_lane`, and `window.by_harness_model` include
+`prior_exact_usd` for comparisons across the two intervals. Daily averages on
+window rows use the seven calendar dates immediately before the requested
+interval.
 
 The top-level totals, hourly and daily history, completeness, and Antigravity
 quota retain their UTC definitions. Top-level lane, model, route, coverage,
 billing, and digest rows use UTC today and the preceding seven completed UTC
-dates. Lane attribution uses the configured lane map, or the active rows of
+dates.
+
+`by_scope` and `window.by_scope` group spend by observed facts. Each key is a
+string or null when the fact is unavailable.
+
+| Key | Value |
+| --- | --- |
+| `host` | Lowercase observed hostname from the origin-to-host map. |
+| `workspace` | Matched T3 project workspace, then its root thread's workspace if available, then the native session's working directory from its origin index. |
+| `repo` | Lowercase canonical ASI repository key, for example `github.com/owner/repo` or an opaque `local-…` key. Semon preserves the host and path components of remote keys. The native session or usage fact takes precedence over a matched T3 thread's key. An empty or unknown key is null. |
+| `thread_id` | Recorded T3 thread ID when the session or turn matches a thread on the unique observed host. Standalone sessions have null. |
+
+Each scope row includes `exact_usd`, `metered_exact_usd`,
+`metered_exact_plus_proxy_usd`, `antigravity_list_usd`, `exact_plus_proxy_usd`,
+`total_tokens`, `unpriced_tokens`, `priced_steps`, `unpriced_steps`, `usd_est`,
+`usd_range`, and `prev_7d_daily_avg_usd`. Scopes with usage only in a comparison
+period are included with zero current counts and null current estimates. Scope
+totals sum to UTC today for `by_scope` and to the requested interval for
+`window.by_scope`.
+
+`by_scope_model` groups UTC today's usage by the four scope keys plus `harness`
+and `model`. Each row includes `total_tokens`, `unpriced_tokens`, `usd_est`, and
+`usd_range`. Rows are ordered by descending estimate with nulls last, then by
+descending token count and ascending scope, harness, and model.
+
+`by_lane`, `window.by_lane`, and `top_drivers_today` are deprecated and scheduled
+for removal after Ostrom Phase 2b switches to roster mapping. Lane attribution
+uses the configured lane map, or the active rows of
 Workbench's `peers.md` when no map is configured. Project matches use T3
 workspace evidence. With no T3 workspace, an unknown repository or an
 unassigned peers repository can use a Claude or Codex session's working

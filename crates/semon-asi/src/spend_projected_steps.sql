@@ -6,7 +6,7 @@ matched_usage AS MATERIALIZED (
            false AS is_turn, NULL::VARCHAR AS eligible_google_id, NULL::VARCHAR AS response_id
     FROM projected_usage u
     WHERE NOT u.is_turn
-      AND NOT (u.dt = route_dt AND u.harness_key IN ('codex', 'claude'))
+      AND NOT coalesce(u.dt = route_dt AND u.harness_key IN ('codex', 'claude'), false)
     UNION ALL
     SELECT f.dt, f.session_uid, f.repo_key, f.ts, f.ts, f.model_key, f.model_alias,
            f.provider, f.speed, f.service_tier, coalesce(f.split_unknown, false), coalesce(f.cache_unknown, false),

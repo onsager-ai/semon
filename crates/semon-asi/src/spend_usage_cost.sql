@@ -5,7 +5,7 @@ WITH /* projected usage */ reported_hosts AS (
            count(*) OVER (PARTITION BY hostname) AS hostname_count
     FROM dim_machine
 ), spend_sessions AS (
-    SELECT s.session_uid, s.native_session_id, s.harness_key, s.repo_key, s.machine_key,
+    SELECT s.session_uid, s.native_session_id, s.harness_key, s.repo_key, s.machine_key, hostname,
            CASE WHEN hostname_count = 1 THEN hostname END AS unique_hostname,
            CASE WHEN json_extract_string(lanes, '$.source') = 'peers'
                 THEN unique_hostname
@@ -20,13 +20,14 @@ WITH /* projected usage */ reported_hosts AS (
                + f.cache_write_1h_tokens AS tokens, 1::BIGINT AS row_count,
            CASE WHEN f.dt = route_dt AND s.harness_key IN ('codex', 'claude')
                 THEN split_part(f.step_uid, '/', -1) END AS response_id,
-           s.session_uid, s.native_session_id, s.host, s.machine_key, f.repo_key, s.unique_hostname,
+           s.session_uid, f.repo_key,
            NULL::VARCHAR AS thread_id, coalesce(f.cache_unknown, false) AS cache_unknown,
            true AS executed, f.prompt_size_tokens AS prompt,
            f.input_tokens AS inputs, f.output_tokens AS outputs, f.cache_read_tokens AS reads,
            f.cache_write_5m_tokens AS writes_5m, f.cache_write_1h_tokens AS writes_1h
     FROM v_step_cost f JOIN spend_sessions s USING (session_uid)
     WHERE f.usage_owner = 'exclusive' AND s.harness_key <> 'antigravity'
+      AND (route_dt IS NULL OR s.harness_key IN ('codex', 'claude'))
       AND f.dt BETWEEN from_dt AND to_dt AND (dates IS NULL OR list_contains(dates, f.dt))
     /* step usage end */
     UNION ALL
@@ -34,24 +35,28 @@ WITH /* projected usage */ reported_hosts AS (
            coalesce(t.executed_model, t.selected_model, 'unknown'), NULL, t.usd_est,
            greatest(0, coalesce(t.input_tokens, 0) - coalesce(t.cached_input_tokens, 0) - coalesce(t.cache_creation_tokens, 0))
                + coalesce(t.output_tokens, 0) + coalesce(t.cached_input_tokens, 0) + coalesce(t.cache_creation_tokens, 0), 1,
-           NULL, s.session_uid, s.native_session_id, s.host, s.machine_key, s.repo_key, s.unique_hostname,
+           NULL, s.session_uid, s.repo_key,
            t.thread_id, false, t.executed_model IS NOT NULL, 0,
            greatest(0, coalesce(t.input_tokens, 0) - coalesce(t.cached_input_tokens, 0) - coalesce(t.cache_creation_tokens, 0)) AS inputs,
            coalesce(t.output_tokens, 0) AS outputs, coalesce(t.cached_input_tokens, 0) AS reads, 0, 0
     FROM v_turn_cost t JOIN spend_sessions s USING (session_uid)
-    WHERE s.harness_key = 'antigravity'
+    WHERE route_dt IS NULL AND s.harness_key = 'antigravity'
       AND t.dt BETWEEN from_dt AND to_dt AND (dates IS NULL OR list_contains(dates, t.dt))
 ), lane_links AS (
-    SELECT DISTINCT session_uid, host, machine_key, repo_key, unique_hostname,
-           CASE WHEN harness_key = 'codex' THEN native_session_id END AS native_id,
-           thread_id, harness_key, native_session_id
-    FROM usage_rows
+    -- Join the dimensions after deduplicating usage keys, so host and native
+    -- identity strings do not travel through pricing on every step.
+    SELECT k.*, s.host, s.machine_key, s.unique_hostname, s.hostname,
+           CASE WHEN s.harness_key = 'codex' THEN s.native_session_id END AS native_id,
+           s.harness_key, s.native_session_id
+    FROM (SELECT DISTINCT session_uid, repo_key, thread_id FROM usage_rows) k
+    JOIN spend_sessions s USING (session_uid)
 ), threads AS (
-    SELECT th.machine_key, th.thread_id, th.updated_at,
+    SELECT th.machine_key, th.thread_id, th.updated_at, th.workspace_root AS project_workspace,
            coalesce(root.workspace_root, th.workspace_root) AS workspace_root,
            coalesce(CASE WHEN th.repo_key <> 'unknown' THEN th.repo_key END, root.repo_key) AS repo_key
     FROM dim_t3_thread th
     LEFT JOIN dim_t3_thread root ON root.machine_key = th.machine_key AND root.thread_id = th.root_thread_id
+    WHERE route_dt IS NULL
 ), step_threads AS (
     SELECT lower(r.machine_key) AS host, r.native_session_id, th.workspace_root, th.repo_key
     FROM fact_t3_run r JOIN threads th ON th.machine_key = r.machine_key AND th.thread_id = r.thread_id
@@ -60,11 +65,23 @@ WITH /* projected usage */ reported_hosts AS (
         PARTITION BY lower(r.machine_key), r.native_session_id ORDER BY r.completed_at DESC NULLS LAST, r.requested_at DESC, r.machine_key, r.run_id
     ) = 1
 ), turn_threads AS (
-    SELECT lower(th.machine_key) AS host, th.thread_id, th.workspace_root, th.repo_key
+    SELECT lower(th.machine_key) AS host, th.thread_id, th.workspace_root, th.repo_key, th.project_workspace
     FROM threads th
-    SEMI JOIN lane_links l ON l.host = lower(th.machine_key) AND l.thread_id = th.thread_id
+    SEMI JOIN lane_links l ON l.host = lower(th.machine_key)
+        AND l.thread_id = th.thread_id
     QUALIFY row_number() OVER (
         PARTITION BY lower(th.machine_key), th.thread_id ORDER BY th.updated_at DESC, th.machine_key
+    ) = 1
+), scope_native_threads AS (
+    SELECT lower(r.machine_key) AS host, r.provider, r.native_session_id, th.thread_id,
+           th.project_workspace, th.workspace_root, th.repo_key
+    FROM fact_t3_run r JOIN threads th ON th.machine_key = r.machine_key AND th.thread_id = r.thread_id
+    SEMI JOIN lane_links l ON l.unique_hostname = lower(r.machine_key)
+        AND l.harness_key = r.provider AND l.native_session_id = r.native_session_id
+    WHERE r.provider IN ('codex', 'claude')
+    QUALIFY row_number() OVER (
+        PARTITION BY lower(r.machine_key), r.provider, r.native_session_id
+        ORDER BY r.completed_at DESC NULLS LAST, r.requested_at DESC, r.machine_key, r.run_id
     ) = 1
 ), project_hosts AS (
     SELECT DISTINCT split_part(project, ':', 1) AS hostname
@@ -84,10 +101,25 @@ WITH /* projected usage */ reported_hosts AS (
               AND (repo = 'unknown' OR (lane = 'unattributed' AND json_extract_string(lanes, '$.source') = 'peers'))
              THEN struct_pack(machine_key := l.machine_key, unique_hostname := l.unique_hostname,
                               harness_key := l.harness_key, native_session_id := l.native_session_id)
-        END AS native_workspace
+        END AS native_workspace,
+        coalesce(CASE WHEN l.unique_hostname IS NOT NULL
+                      THEN coalesce(nullif(tt.project_workspace, ''), nullif(tt.workspace_root, '')) END,
+                 nullif(sn.project_workspace, ''), nullif(sn.workspace_root, '')) AS scope_workspace,
+        struct_pack(host := l.hostname, workspace := scope_workspace,
+            repo := coalesce(nullif(nullif(lower(trim(l.repo_key)), 'unknown'), ''),
+                             CASE WHEN l.unique_hostname IS NOT NULL
+                                  THEN nullif(nullif(lower(trim(tt.repo_key)), 'unknown'), '') END,
+                             nullif(nullif(lower(trim(sn.repo_key)), 'unknown'), '')),
+            thread_id := coalesce(CASE WHEN l.unique_hostname IS NOT NULL THEN tt.thread_id END, sn.thread_id),
+            native := CASE WHEN (scope_workspace IS NULL OR native_workspace IS NOT NULL)
+                               AND nullif(l.native_session_id, '') IS NOT NULL
+                           THEN [l.machine_key, l.harness_key, l.native_session_id] END
+        ) AS scope
     FROM lane_links l
     LEFT JOIN step_threads st ON st.host = l.host AND st.native_session_id = l.native_id
     LEFT JOIN turn_threads tt ON tt.host = l.host AND tt.thread_id = l.thread_id
+    LEFT JOIN scope_native_threads sn ON sn.host = l.unique_hostname AND sn.provider = l.harness_key
+        AND sn.native_session_id = CASE WHEN l.thread_id IS NULL THEN l.native_session_id END
     LEFT JOIN project_hosts ph ON ph.hostname = l.unique_hostname
 ), digest_rates(model, input_rate, read_rate, write5_rate, write1_rate, output_rate) AS (
     VALUES ('claude-haiku-5-5', .10, .01, .125, .20, .50),
@@ -114,7 +146,8 @@ WITH /* projected usage */ reported_hosts AS (
            starts_with(model, 'gpt-') AS is_bare_gpt
     FROM model_names
 ), spend_labels AS (
-    SELECT p.*, l.lane, l.native_workspace, epoch_ms(ts) AS ms, mc.* EXCLUDE (model_key)
+    SELECT p.*, l.native_session_id, l.host, l.machine_key, l.unique_hostname,
+           l.lane, l.native_workspace, l.scope, epoch_ms(ts) AS ms, mc.* EXCLUDE (model_key)
     FROM usage_rows p LEFT JOIN attributed_lanes l
       ON p.session_uid = l.session_uid AND p.repo_key IS NOT DISTINCT FROM l.repo_key
       AND p.thread_id IS NOT DISTINCT FROM l.thread_id
@@ -152,6 +185,6 @@ SELECT dt, ts, is_turn, harness_key, model_key, exact, usd, tokens, row_count, r
        host, machine_key, repo_key, unique_hostname, thread_id, cache_unknown, executed, prompt,
        inputs, outputs, reads, writes_5m, writes_1h, lane, native_workspace, ms,
        model, native_model, gateway, input_factor,
-       output_factor, output_cost, high, low, ascribed, fallback, estimate, method, cause, spread
+       output_factor, output_cost, high, low, ascribed, fallback, estimate, method, cause, spread, scope
 FROM estimates
 )

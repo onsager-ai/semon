@@ -885,6 +885,10 @@ fn spend_http_reuses_magpie_and_only_publishes_harness_billing_and_sanitized_quo
     let path = "/api/analytics/spend";
     let cold = receiver.request("GET", path, &receiver.address, Some(bearer));
     assert_eq!(cold.status, 200, "{}", cold.body);
+    assert!(cold.body["by_scope"].is_array());
+    assert!(cold.body["window"]["by_scope"].is_array());
+    assert!(cold.body["by_scope_model"].is_array());
+    assert!(cold.body["digest"]["markdown_lines"].is_array());
     let cash = &cold.body["billing_headline"]["metered_cash"];
     assert_eq!(cash["today_usd"], 0.0);
     assert_eq!(cash["prev_7d_daily_avg_usd"], 1.0);
