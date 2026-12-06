@@ -147,6 +147,33 @@ def mock_magpie(*replies, host="onsager-magpie.fly.dev", port=443):
     return patch.object(digest, "magpie_connection", return_value=connection)
 
 
+def magpie_quota_fixture():
+    return {"data": [
+        {"provider": "copilot", "kind": "subscription", "name": "private@example.invalid",
+         "user": "private@example.invalid", "id": "private-account-id", "windows": [
+             {"name": "Premium requests", "used": 100, "remaining": 0, "unlimited": True},
+             {"name": "Other requests", "used": 10, "remaining": 90},
+             {"name": "Premium requests", "used": 98.146, "remaining": 1.854,
+              "resetsAt": "2027-01-01T01:00:00+01:00", "display": "private-display"},
+         ]},
+        {"provider": "kiro", "kind": "subscription", "windows": [
+            {"name": "Credits", "used": 6.8822, "remaining": 93.1178,
+             "resetsAt": "2027-01-01T00:00:00Z", "amount": 688.22, "limit": 10000, "unit": "credits"},
+        ]},
+        {"provider": "codex", "kind": "subscription", "windows": [
+            {"name": "5 hours", "used": 75, "remaining": 25},
+            {"name": "7 days", "used": 8, "remaining": 92, "resetsAt": "2026-12-09T02:43:17Z"},
+        ]},
+        {"provider": "grok", "kind": "subscription", "windows": [
+            {"name": "7 days", "used": 100, "remaining": 0, "lane": "images"},
+            {"name": "7 days", "used": 90, "remaining": 10, "text": True},
+            {"name": "7 days", "used": float("nan"), "remaining": -1},
+            {"name": "private-window-name", "used": 0, "remaining": 100, "resetsAt": "private-reset"},
+        ]},
+        {"provider": "openrouter", "kind": "api", "windows": [{"used": 50, "remaining": 50}]},
+    ]}
+
+
 def magpie_day(rows=(), *, probes=None, cause=None, truncated=False):
     return {"rows": rows, "probes": probes or {}, "cause": cause, "truncated": truncated}
 
@@ -301,7 +328,7 @@ class MagpieDigestTests(unittest.TestCase):
             with self.subTest(failure=type(failure).__name__):
                 output = io.StringIO()
                 with (patch("sys.argv", ["digest", "--date", str(TODAY), "--no-agy-poll",
-                                          "--no-analytics-manifest", "--ag-log-glob", NO_LOGS]),
+                                          "--no-analytics-manifest", "--no-magpie", "--ag-log-glob", NO_LOGS]),
                       patch.object(digest, "query", side_effect=[aggregate, failure]),
                       patch.object(digest, "read_magpie") as read_magpie,
                       redirect_stdout(output)):
@@ -487,7 +514,7 @@ class MagpieDigestTests(unittest.TestCase):
             return magpie_day(calls)
 
         argv = ["digest", "--date", str(TODAY), "--no-agy-poll",
-                "--no-analytics-manifest", "--ag-log-glob", NO_LOGS]
+                "--no-analytics-manifest", "--no-magpie", "--ag-log-glob", NO_LOGS]
         output = io.StringIO()
         with (patch("sys.argv", argv), patch.object(digest, "query", side_effect=query),
               patch.object(digest, "read_magpie", side_effect=read_magpie), redirect_stdout(output)):
@@ -1204,6 +1231,93 @@ class MagpieDigestTests(unittest.TestCase):
             missing = digest.read_magpie(TODAY, GENERATED, header_file=Path(temp) / "missing")
         self.assertEqual(missing["cause"], "Magpie header file missing, unreadable, or invalid")
 
+    def test_magpie_billing_pages_openrouter_api_cost_in_the_previous_utc_dates(self):
+        rows = [
+            gateway_call("openrouter", stamp="2026-12-01T23:59:59-01:00", access="api", cost=100),
+            gateway_call("openrouter", stamp="2026-12-01T23:59:59Z", access="api", cost=0.0007),
+            gateway_call("openrouter", stamp="2026-11-30T00:00:00Z", cost=100),
+            gateway_call("codex", stamp="2026-11-29T00:00:00Z", access="api", cost=100),
+            gateway_call("openrouter", stamp="2026-11-24T16:00:00-08:00", access="api", cost=0.000907),
+            gateway_call("openrouter", stamp="2026-11-24T23:59:59Z", access="api", cost=100),
+        ]
+        pages = [{"rows": rows[i:i + 2], "total": len(rows)} for i in range(0, len(rows), 2)]
+        with (patch.object(Path, "read_text", return_value="X-Test: fake"),
+              patch.object(digest, "MAGPIE_PAGE_SIZE", 2),
+              mock_magpie(*pages, magpie_quota_fixture()) as connect):
+            cash, quota = digest.read_magpie_billing(TODAY, GENERATED)
+        self.assertEqual(set(cash), {"magpie:openrouter"})
+        self.assertAlmostEqual(cash["magpie:openrouter"], 0.001607 / 7)
+        requests = connect.return_value.request.call_args_list
+        for offset, request in zip((0, 2, 4), requests[:3], strict=True):
+            query = parse_qs(urlsplit(request.args[1]).query)
+            self.assertEqual(query, {"via": ["through"], "period": ["30d"], "provider": ["openrouter"],
+                                     "limit": ["2"], "offset": [str(offset)]})
+        self.assertEqual(requests[-1].args, ("GET", "/v1/magpie/quotas"))
+        self.assertEqual({request.kwargs["headers"]["X-Test"] for request in requests}, {"fake"})
+        self.assertEqual([item["provider"] for item in quota], ["copilot", "kiro", "codex", "grok"])
+
+    def test_magpie_openrouter_week_rejects_a_changing_page_total(self):
+        latest = gateway_call("openrouter", stamp="2026-12-01T00:00:00Z", access="api", cost=1)
+        earlier = gateway_call("openrouter", stamp="2026-11-30T00:00:00Z", access="api", cost=2)
+        with mock_magpie({"rows": [latest], "total": 2}, {"rows": [earlier], "total": 3}) as connect:
+            conn = connect.return_value
+            self.assertIsNone(digest.magpie_openrouter_week(digest.MAGPIE_URL, ("X-Test", "fake"), conn, TODAY))
+            self.assertEqual(conn.request.call_count, 2)
+
+    def test_magpie_billing_keeps_quota_when_history_is_unavailable(self):
+        row = gateway_call("openrouter", stamp="2026-11-30T00:00:00Z", access="api", cost=1)
+        for page in ({"rows": [row], "total": 2}, {"rows": [{**row, "cost": float("inf")}], "total": 1},
+                     magpie_response(b"{}", status=503)):
+            with (self.subTest(page_type=type(page)), patch.object(Path, "read_text", return_value="X-Test: fake"),
+                  patch.object(digest, "MAGPIE_BILLING_MAX_PAGES", 1),
+                  mock_magpie(page, magpie_quota_fixture()) as connect):
+                cash, quota = digest.read_magpie_billing(TODAY, GENERATED)
+                self.assertIsNone(cash)
+                self.assertEqual(len(quota), 4)
+                self.assertEqual(connect.return_value.request.call_count, 2)
+
+    def test_magpie_quota_unavailable_or_cross_origin_does_not_leak_credentials(self):
+        with patch.object(Path, "read_text") as read, patch.object(digest, "magpie_connection") as connect:
+            for options in ({"disabled": True}, {"url": "https://alternate.example/usage"}):
+                self.assertEqual(digest.read_magpie_billing(TODAY, GENERATED, **options), (None, []))
+            read.assert_not_called()
+            connect.assert_not_called()
+        empty_week = {"rows": [], "total": 0}
+        with (patch.object(Path, "read_text", return_value="X-Test: fake"),
+              mock_magpie(empty_week, magpie_response(b"private-error", status=503)) as connect):
+            self.assertEqual(digest.read_magpie_billing(TODAY, GENERATED), ({}, []))
+            self.assertEqual(connect.return_value.request.call_count, 2)
+        with (patch.object(Path, "read_text", return_value="X-Test: fake"), mock_magpie(empty_week) as connect):
+            self.assertEqual(digest.read_magpie_billing(
+                TODAY, GENERATED, quotas_url="https://alternate.example/quotas"), ({}, []))
+            connect.return_value.request.assert_called_once()
+
+    def test_historical_digest_reads_live_quota_without_using_the_current_week(self):
+        with (patch.object(Path, "read_text", return_value="X-Test: fake"),
+              mock_magpie(magpie_quota_fixture()) as connect):
+            cash, quota = digest.read_magpie_billing(TODAY - timedelta(days=1), GENERATED)
+        self.assertIsNone(cash)
+        self.assertEqual(len(quota), 4)
+        connect.return_value.request.assert_called_once()
+        self.assertEqual(connect.return_value.request.call_args.args, ("GET", "/v1/magpie/quotas"))
+
+    def test_cli_supports_a_quota_url_on_the_usage_origin(self):
+        today = datetime.now(timezone.utc).date()
+        argv = ["digest", "--date", str(today), "--no-agy-poll", "--no-analytics-manifest",
+                "--ag-log-glob", NO_LOGS, "--magpie-quotas-url", "https://onsager-magpie.fly.dev/custom-quotas"]
+        output = io.StringIO()
+        with (patch("sys.argv", argv),
+              patch.object(digest, "query", side_effect=[aggregate_response("1"), {"snapshot": "1", "rows": []}]),
+              patch.object(digest, "read_magpie", return_value=magpie_day()),
+              patch.object(Path, "read_text", return_value="X-Test: fake"),
+              mock_magpie({"rows": [], "total": 0}, magpie_quota_fixture()) as connect, redirect_stdout(output)):
+            digest.main()
+        self.assertEqual(connect.return_value.request.call_args.args, ("GET", "/custom-quotas"))
+        report = json.loads(output.getvalue())
+        self.assertEqual(report["billing_headline"]["metered_cash"],
+                         {"today_usd": 0.0, "prev_7d_daily_avg_usd": 0.0, "routes": []})
+        self.assertEqual(report["quota_headroom"][0]["provider"], "copilot")
+
     def test_magpie_rejects_non_https_and_an_alternate_default_credential_origin(self):
         with patch.object(Path, "read_text") as read, patch.object(digest, "magpie_connection") as fetch:
             for url in ("http://onsager-magpie.fly.dev/private", "ftp://onsager-magpie.fly.dev/private",
@@ -1729,6 +1843,132 @@ class MagpieDigestTests(unittest.TestCase):
 
 
 class DigestCostReadoutTests(unittest.TestCase):
+    def test_billing_headline_separates_api_cash_plans_and_subscription_usage(self):
+        gateway = []
+        steps = []
+        for i, (provider, access, cost, harness) in enumerate((
+            ("openrouter", "api", 2, "codex"), ("codex", "subscription", 14, "codex"),
+            ("copilot", "subscription", 21, "claude"), ("copilot", "api", 3, "claude"),
+            ("grok", "subscription", 10, "claude"),
+        )):
+            gateway.append(gateway_call(provider, access=access, agent=harness, native_session="s1",
+                                        response_id=f"r{i}", cost=1000))
+            steps.append(step(step_uid=f"native/r{i}", native_session_id="s1", harness_key=harness, usd_est=cost))
+        gateway.append(gateway_call("kiro", cost=1000))
+        kiro = {"harness_key": "claude", "model_key": "claude-opus-5-5", "cache_unknown": True,
+                "input_tokens": 1_000_000, "output_tokens": 0, "total_tokens": 1_000_000}
+        report = readout([
+            *steps, anti(usd_est=28), anti(date_key=20261201, usd_est=350), step(**kiro),
+            step(date_key=20261201, **kiro),
+            step(date_key=20261201, harness_key="codex", usd_est=70),
+            step(date_key=20261201, harness_key="claude", model_key="codex/gpt-6.2-sol", usd_est=7),
+            step(date_key=20261201, harness_key="claude", model_key="claude-haiku-5-5", usd_est=210),
+        ], magpie=magpie_day(gateway), openrouter_week={"magpie:openrouter": 1.25})
+        headline = report["billing_headline"]
+        self.assertEqual(headline["metered_cash"], {
+            "today_usd": 5, "prev_7d_daily_avg_usd": 1.25, "routes": [
+                {"route": "magpie:copilot", "today_usd": 3, "prev_7d_daily_avg_usd": None},
+                {"route": "magpie:openrouter", "today_usd": 2, "prev_7d_daily_avg_usd": 1.25},
+            ],
+        })
+        self.assertEqual(headline["subscription_plans"], [
+            {"provider": "google_ai_ultra", "label": "Google AI Ultra", "monthly_usd": 250.0,
+             "daily_amortized_usd": 250 / 31, "status": "recorded"},
+            *({"provider": provider, "label": label, "monthly_usd": None, "daily_amortized_usd": None,
+               "status": "price_not_recorded"}
+              for provider, label in (("copilot", "Copilot"), ("kiro", "Kiro"), ("codex", "Codex"))),
+        ])
+        rows = headline["subscription_list_equivalent"]
+        self.assertEqual([row["route"] for row in rows], ["antigravity", "codex", "copilot", "kiro", "grok"])
+        self.assertEqual([(row["today_usd"], row["prev_7d_daily_avg_usd"])
+                          for row in rows if row["kind"] == "point"], [(28, 50), (14, 11), (21, 30), (10, None)])
+        kiro_range = report["eod_projection"]["kiro_range"]
+        self.assertEqual(rows[3], {
+            "route": "kiro", "label": "Kiro", "kind": "range", "today_usd_min": 0.2, "today_usd_max": 4.0,
+            "prev_7d_daily_avg_usd_min": kiro_range["prev_7d_daily_usd_range"][0],
+            "prev_7d_daily_avg_usd_max": kiro_range["prev_7d_daily_usd_range"][1],
+        })
+
+    def test_billing_headline_uses_native_usage_when_magpie_is_unavailable(self):
+        steps = [step(usd_est=2), step(harness_key="claude", model_key="onsager/codex/gpt-6.2-sol", usd_est=3),
+                 step(harness_key="claude", model_key="claude-opus-5-5", usd_est=4)]
+        headline = readout(steps, monthly_plan_usd=310)["billing_headline"]
+        self.assertEqual(headline["metered_cash"], {"today_usd": None, "prev_7d_daily_avg_usd": None, "routes": []})
+        self.assertEqual(headline["subscription_plans"][0]["daily_amortized_usd"], 10)
+        anti_usage, codex, copilot, kiro = headline["subscription_list_equivalent"]
+        self.assertEqual([(row["today_usd"], row["prev_7d_daily_avg_usd"]) for row in (anti_usage, codex, copilot)],
+                         [(0.0, 0.0), (5, 0.0), (4, 0.0)])
+        self.assertEqual([kiro[key] for key in ("today_usd_min", "today_usd_max",
+                                               "prev_7d_daily_avg_usd_min", "prev_7d_daily_avg_usd_max")], [0.0] * 4)
+
+    def test_unattributed_api_activity_has_no_warehouse_cost(self):
+        report = readout([], magpie=magpie_day([gateway_call("openrouter", access="api", cost=5)]),
+                         openrouter_week={})
+        self.assertEqual(report["billing_headline"]["metered_cash"], {
+            "today_usd": None, "prev_7d_daily_avg_usd": 0.0,
+            "routes": [{"route": "magpie:openrouter", "today_usd": None, "prev_7d_daily_avg_usd": 0.0}],
+        })
+
+    def test_non_harness_api_calls_do_not_enter_metered_cash(self):
+        report = readout([], magpie=magpie_day([gateway_call("typesafe", access="api")]))
+        self.assertEqual(report["billing_headline"]["metered_cash"],
+                         {"today_usd": 0.0, "prev_7d_daily_avg_usd": None, "routes": []})
+
+    def test_metered_cash_keeps_known_route_when_another_route_is_unattributed(self):
+        calls = [gateway_call("openrouter", access="api", native_session="s1", response_id="r1"),
+                 gateway_call("copilot", access="api")]
+        report = readout([step(step_uid="native/r1", native_session_id="s1", usd_est=2)],
+                         magpie=magpie_day(calls))
+        self.assertEqual(report["billing_headline"]["metered_cash"], {
+            "today_usd": None, "prev_7d_daily_avg_usd": None, "routes": [
+                {"route": "magpie:copilot", "today_usd": None, "prev_7d_daily_avg_usd": None},
+                {"route": "magpie:openrouter", "today_usd": 2, "prev_7d_daily_avg_usd": None},
+            ],
+        })
+
+    def test_quota_request_counts_are_not_credits_and_negative_zero_is_normalized(self):
+        payload = {"data": [{"provider": "copilot", "kind": "subscription", "windows": [
+            {"name": "Premium requests", "unit": "requests", "amount": 0, "limit": 100, "used": -0.0},
+        ]}]}
+        entry, = digest.magpie_quota_headroom(payload)
+        self.assertNotIn("credits_used", entry)
+        self.assertNotIn("credits_limit", entry)
+        self.assertEqual(entry["summary"], "0.0% used")
+        self.assertEqual(json.dumps(entry["used_pct"]), "0.0")
+
+    def test_billing_markdown_and_quota_only_render_public_fields(self):
+        quota = digest.magpie_quota_headroom(magpie_quota_fixture())
+        self.assertEqual(quota[0], {
+            "provider": "copilot", "label": "Copilot", "summary": "98.1% used (1.9% remaining) until 2027-01-01",
+            "used_pct": 98.146, "remaining_pct": 1.854, "reset_at_utc": "2027-01-01T00:00:00Z",
+        })
+        self.assertEqual((quota[1]["credits_used"], quota[1]["credits_limit"]), (688.22, 10000))
+        self.assertEqual(quota[2]["used_pct"], 8)
+        self.assertEqual(quota[3]["used_pct"], 0)
+        self.assertIsNone(quota[3]["reset_at_utc"])
+        report = readout([], magpie=magpie_day(), openrouter_week={"magpie:openrouter": 0.00022957}, quota_headroom=quota)
+        self.assertEqual(report["billing_headline"]["metered_cash"]["routes"], [
+            {"route": "magpie:openrouter", "today_usd": 0.0, "prev_7d_daily_avg_usd": 0.00022957},
+        ])
+        output = io.StringIO()
+        with redirect_stdout(output):
+            digest.render_markdown(report)
+        markdown = output.getvalue()
+        self.assertIn("Metered cash (access=api): today $0.00 · prev 7d $0.00022957/day", markdown)
+        self.assertIn("Subscription plan cost: Google AI Ultra $8.06/day ($250.00/mo) · "
+                      "Copilot, Kiro, Codex: price not recorded", markdown)
+        self.assertIn("Subscription usage (list-equivalent): Antigravity $0.00 · Codex $0.00 · "
+                      "Copilot $0.00 · Kiro $0.00–$0.00", markdown)
+        self.assertIn("Quota headroom: Copilot 98.1% used (1.9% remaining) until 2027-01-01", markdown)
+        self.assertIn("Kiro 688.22 / 10,000 credits used (6.9%)", markdown)
+        self.assertIn("Codex 8.0% used (92.0% remaining)", markdown)
+        for rendered in (markdown, report["eod_projection"]["note"],
+                         report["antigravity_views"]["digest_headline_view"]["cause"]):
+            self.assertNotIn("cash-burn", rendered.lower())
+        for rendered in (markdown, json.dumps(report, allow_nan=False)):
+            self.assertNotIn("private-", rendered)
+            self.assertNotIn("private@example.invalid", rendered)
+
     def test_claude_freshness_sql_excludes_kiro_at_both_scopes(self):
         predicate = "s.harness_key = 'claude' AND NOT f.cache_unknown"
         self.assertIn(f"max(f.ts) FILTER (WHERE {predicate}) AS claude,", digest.MACHINE_FRESHNESS_SQL)
@@ -2206,7 +2446,7 @@ class DigestCostReadoutTests(unittest.TestCase):
                         if count:
                             self.assertIn(today_label, json.dumps(report))
                             self.assertIn(f"Today ({today_label})", rendered)
-                            self.assertIn(f"Today so far ({today_label})", rendered)
+                            self.assertIn(f"Metered cash (access=api): today ({today_label})", rendered)
                             self.assertIn(window_label, report["eod_projection"]["note"])
                             self.assertIn(window_label, readout([], manifest=manifest)["eod_projection"]["note"])
                             for line in rendered.splitlines():
@@ -2215,6 +2455,8 @@ class DigestCostReadoutTests(unittest.TestCase):
                                     "Month-to-date", "Token burn proxy", "Previous 7-day daily average",
                                 )):
                                     self.assertIn(window_label, line)
+                                if line.startswith("Subscription usage (list-equivalent):"):
+                                    self.assertIn(today_label, line)
                         else:
                             self.assertNotIn("machine(s) skipped", rendered)
                             self.assertNotIn("machine(s) skipped", json.dumps(report))
@@ -2838,7 +3080,7 @@ class DigestCostReadoutTests(unittest.TestCase):
                     argv = ["digest", "--date", str(TODAY), "--cache", "/home/private-cache",
                             "--agy-usage-cache", str(Path(logs) / "missing-agy-cache.json"),
                             "--format", output_format, "--ag-log-glob", glob, "--no-agy-poll",
-                            "--no-analytics-manifest", *flags]
+                            "--no-analytics-manifest", "--no-magpie", *flags]
                     metered = sql_step("private-step", cache_write_1h_tokens=0, usd_est=5.0)
                     aggregate_step = record("step", date_key=20261202, repo_key="unknown", harness_key="codex",
                                              model_key="gpt-6.2-sol", cache_unknown=False, context_threshold=0,
