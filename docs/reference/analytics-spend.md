@@ -50,9 +50,9 @@ string or null when the fact is unavailable.
 | Key | Value |
 | --- | --- |
 | `host` | Lowercase observed hostname from the origin-to-host map. |
-| `workspace` | Matched T3 project workspace, then its root thread's workspace if available, then the native session's working directory from its origin index. |
+| `workspace` | Matched T3 root thread's workspace, then the matched thread's workspace, then the native session's working directory from its origin index. |
 | `repo` | Lowercase canonical ASI repository key, for example `github.com/owner/repo` or an opaque `local-…` key. Semon preserves the host and path components of remote keys. The native session or usage fact takes precedence over a matched T3 thread's key. An empty or unknown key is null. |
-| `thread_id` | Recorded T3 thread ID when the session or turn matches a thread on the unique observed host. Standalone sessions have null. |
+| `thread_id` | Recorded root T3 thread ID when the session or turn matches a thread on the unique observed host. When the source has no resolved root, Semon uses the matched thread ID. Standalone sessions have null. |
 
 Each scope row includes `exact_usd`, `metered_exact_usd`,
 `metered_exact_plus_proxy_usd`, `antigravity_list_usd`, `exact_plus_proxy_usd`,
@@ -63,7 +63,7 @@ totals sum to UTC today for `by_scope` and to the requested interval for
 `window.by_scope`.
 
 `by_scope_model` groups UTC today's usage by the four scope keys plus `harness`
-and `model`. Each row includes `total_tokens`, `unpriced_tokens`, `usd_est`, and
+and `model`. The root thread ID in all three breakdowns lets Ostrom's roster attribute delegated worker spend to its owning Manager thread. Each row includes `total_tokens`, `unpriced_tokens`, `usd_est`, and
 `usd_range`. Rows are ordered by descending estimate with nulls last, then by
 descending token count and ascending scope, harness, and model.
 
