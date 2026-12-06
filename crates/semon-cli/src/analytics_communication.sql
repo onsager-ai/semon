@@ -1,20 +1,13 @@
 WITH args AS (
     SELECT CAST(? AS BIGINT) AS since_ms, CAST(? AS BIGINT) AS pivot_ms,
            CAST(? AS BIGINT) AS now_ms, CAST(? AS BOOLEAN) AS tasks,
-           CAST(? AS VARCHAR) AS chief, CAST(? AS VARCHAR) AS packed_keys,
-           CAST(? AS BOOLEAN) AS base_evidence,
+           CAST(? AS VARCHAR) AS chief,
            CAST(? AS STRUCT(host VARCHAR, thread VARCHAR, family VARCHAR)[]) AS parents,
            CAST(? AS BOOLEAN) AS all_threads
-), pilot_keys AS (
-    SELECT unnest(json_extract_string(
-        CASE WHEN starts_with(packed_keys, '[') THEN packed_keys
-             ELSE concat('["', replace(packed_keys, ',', '","'), '"]') END,
-        '$[*]')) AS lookup_key
-    FROM args
 ), threads AS MATERIALIZED (
     SELECT machine_key, lower(ltrim(rtrim(machine_key))) AS host,
            thread_id, root_thread_id, workspace_root, repo_key, thread_role
-    FROM dim_t3_thread CROSS JOIN args WHERE base_evidence
+    FROM dim_t3_thread
 ), parent_threads AS (
     SELECT p.* FROM (SELECT unnest(parents) AS p FROM args)
 ), requested_families AS MATERIALIZED (
@@ -24,7 +17,7 @@ WITH args AS (
     SELECT lower(ltrim(rtrim(machine_key))) AS host, thread_id, request_id, status, has_answers,
            epoch_ms(issued_at) AS issued_ms, epoch_ms(resolved_at) AS resolved_ms
     FROM fact_t3_wait CROSS JOIN args
-    WHERE tasks AND base_evidence AND kind = 'user_input' AND status = 'pending'
+    WHERE tasks AND kind = 'user_input' AND status = 'pending'
 ), extra_threads AS (
     SELECT host, thread AS thread_id FROM parent_threads
     UNION
@@ -35,18 +28,15 @@ WITH args AS (
     SELECT t.*, f.family IS NOT NULL AS in_family
     FROM threads t LEFT JOIN requested_families f
       ON f.host = t.host AND f.family = coalesce(t.root_thread_id, t.thread_id)
-), task_run_matches AS (
+), task_runs AS (
     SELECT lower(ltrim(rtrim(r.machine_key))) AS host, r.thread_id, r.run_id, r.status,
-           r.executed_model, epoch_ms(r.started_at) AS started_ms,
-           epoch_ms(r.completed_at) AS completed_ms, r.ordinal,
-           epoch_ms(r.requested_at) AS requested_ms,
-           t.thread_role = 'subagent' AND r.started_at IS NOT NULL
-               AND (parents IS NULL OR t.in_family) AS base_run,
-           (concat('t:', r.thread_id) IN (SELECT lookup_key FROM pilot_keys)
-             OR concat('r:', r.run_id) IN (SELECT lookup_key FROM pilot_keys)) AS pilot_run
+           epoch_ms(r.started_at) AS started_ms,
+           epoch_ms(r.completed_at) AS completed_ms,
+           epoch_ms(r.requested_at) AS requested_ms
     FROM fact_t3_run r CROSS JOIN args
-    LEFT JOIN scoped_threads t ON t.machine_key = r.machine_key AND t.thread_id = r.thread_id
-    WHERE tasks AND (base_evidence OR packed_keys <> '[]')
+    JOIN scoped_threads t ON t.machine_key = r.machine_key AND t.thread_id = r.thread_id
+    WHERE tasks AND t.thread_role = 'subagent' AND r.started_at IS NOT NULL
+      AND (parents IS NULL OR t.in_family)
 ), picked_up AS (
     SELECT lower(ltrim(rtrim(r.machine_key))) AS host, r.thread_id,
            epoch_ms(date_trunc('day', epoch_ms(epoch_ms(r.started_at)))) AS day_ms,
@@ -64,11 +54,9 @@ WITH args AS (
     WHERE NOT tasks OR all_threads OR parents IS NULL OR t.in_family
        OR EXISTS (SELECT 1 FROM extra_threads e WHERE e.host = t.host AND e.thread_id = t.thread_id)
     UNION ALL
-    SELECT unnest(CASE WHEN base_run AND pilot_run THEN ['run', 'pilot_run']
-                       WHEN base_run THEN ['run'] ELSE ['pilot_run'] END),
-           host, thread_id, run_id, status, executed_model, NULL,
-           started_ms, completed_ms, ordinal, requested_ms
-    FROM task_run_matches WHERE base_run OR pilot_run
+    SELECT 'run', host, thread_id, run_id, status, NULL, NULL,
+           started_ms, completed_ms, NULL, requested_ms
+    FROM task_runs
     UNION ALL
     SELECT 'wait', host, thread_id, request_id, status, NULL, has_answers,
            issued_ms, resolved_ms, NULL, NULL
@@ -88,7 +76,7 @@ WITH args AS (
     SELECT 'wait', lower(ltrim(rtrim(machine_key))), thread_id, request_id, status, NULL, has_answers,
            epoch_ms(issued_at), epoch_ms(resolved_at), NULL, NULL
     FROM fact_t3_wait CROSS JOIN args
-    WHERE NOT tasks AND base_evidence AND kind = 'user_input' AND epoch_ms(issued_at) <= now_ms
+    WHERE NOT tasks AND kind = 'user_input' AND epoch_ms(issued_at) <= now_ms
       AND (chief IS NULL OR thread_id = chief)
       AND (status = 'pending' OR epoch_ms(issued_at) >= since_ms)
 ), numbered AS (

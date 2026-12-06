@@ -13,9 +13,8 @@ use serde_json::{Value, json};
 
 use crate::{
     analytics_api::{Reports, unavailable},
-    analytics_pilot_attempts::{T3Run, TaskDispatches, median},
     analytics_t3_snapshots::{
-        DAY_MS, Evidence, Filters, Snapshots, Threads, evidence, evidence_request, invalid,
+        DAY_MS, Evidence, Filters, Snapshots, Threads, evidence, evidence_request, invalid, median,
         messages, minutes, timestamp,
     },
 };
@@ -212,14 +211,13 @@ impl SpendCache {
 #[derive(Default, Eq, PartialEq)]
 struct EvidenceKeys {
     parents: Vec<(String, String, String)>,
-    pilots: Vec<String>,
     all_threads: bool,
 }
 
 struct CachedEvidence {
     files: Vec<FileIdentity>,
     keys: EvidenceKeys,
-    results: Arc<Vec<QueryResult>>,
+    results: Arc<QueryResult>,
 }
 
 #[derive(Default)]
@@ -233,8 +231,8 @@ impl TaskCache {
         &self,
         manifest: &Manifest,
         keys: EvidenceKeys,
-        query: impl FnMut(&Request) -> Result<QueryResult, Value>,
-    ) -> Result<Arc<Vec<QueryResult>>, Value> {
+        query: impl FnOnce(&Request) -> Result<QueryResult, Value>,
+    ) -> Result<Arc<QueryResult>, Value> {
         let files = published_files(manifest, &["dim_t3_thread", "fact_t3_run", "fact_t3_wait"]);
         {
             let mut entries = self
@@ -251,14 +249,13 @@ impl TaskCache {
                 return Ok(results);
             }
         }
-        let mut parts = Vec::new();
-        load_task_evidence(&keys, query, |result| {
-            // Reject invalid packed evidence before storing it.
-            evidence(&result)?;
-            parts.push(result);
-            Ok(())
-        })?;
-        let results = Arc::new(parts);
+        let result = query(&task_evidence_request(&keys))?;
+        if result.truncated {
+            return Err(unavailable("snapshot"));
+        }
+        // Reject invalid packed evidence before storing it.
+        evidence(&result)?;
+        let results = Arc::new(result);
         let mut entries = self
             .evidence
             .lock()
@@ -483,72 +480,39 @@ fn mark_overlap(tasks: &mut [Task<'_>]) {
     }
 }
 
-fn active_minutes<'a>(task: &Task<'_>, runs: impl Iterator<Item = &'a T3Run>) -> f64 {
+fn active_minutes<'a>(task: &Task<'_>, runs: impl Iterator<Item = &'a Evidence<'a>>) -> f64 {
     let mut seen = BTreeSet::new();
     runs.filter_map(|run| {
-        let start = run.started_ms?.max(task.opened());
-        let end = run.active_end(task.end)?.min(task.end);
-        (end > start && seen.insert((run.machine_key.as_str(), run.run_id.as_str())))
+        let start = run.first?.max(task.opened());
+        let status = run.text?;
+        let end = run
+            .second
+            .or_else(|| matches!(status, "running" | "waiting").then_some(task.end))?
+            .min(task.end);
+        (end > start && seen.insert((run.host, run.item?)))
             .then(|| minutes(end.saturating_sub(start)))
     })
     .sum()
 }
 
-fn task_evidence_request(keys: &EvidenceKeys, pilots: &[String], base: bool) -> Request {
-    let mut request = evidence_request(0, 0, 0, true, None, pilots, base);
-    if base {
-        let parents: Vec<_> = keys
-            .parents
-            .iter()
-            .map(|(host, thread, family)| json!({"host": host, "thread": thread, "family": family}))
-            .collect();
-        request.params[7] = json!(json!(parents).to_string());
-        request.params[8] = json!(u8::from(keys.all_threads));
+fn task_evidence_request(keys: &EvidenceKeys) -> Request {
+    let mut request = evidence_request(0, 0, 0, true, None);
+    let parents: Vec<_> = keys
+        .parents
+        .iter()
+        .map(|(host, thread, family)| json!({"host": host, "thread": thread, "family": family}))
+        .collect();
+    request.params[5] = json!(json!(parents).to_string());
+    request.params[6] = json!(u8::from(keys.all_threads));
+    if serde_json::to_vec(&request)
+        .expect("request serializes")
+        .len()
+        > MAX_REQUEST_BYTES
+    {
+        // NULL requests all families when the parent list cannot fit on the wire.
+        request.params[5] = Value::Null;
     }
     request
-}
-
-fn load_task_evidence(
-    keys: &EvidenceKeys,
-    mut query: impl FnMut(&Request) -> Result<QueryResult, Value>,
-    mut accept: impl FnMut(QueryResult) -> Result<(), Value>,
-) -> Result<(), Value> {
-    let mut remaining = keys.pilots.as_slice();
-    let mut base_evidence = true;
-    while base_evidence || !remaining.is_empty() {
-        let mut size = remaining.len();
-        let result = loop {
-            let mut request = task_evidence_request(keys, &remaining[..size], base_evidence);
-            let request_len = |request: &Request| {
-                serde_json::to_vec(request)
-                    .expect("request serializes")
-                    .len()
-            };
-            if base_evidence && size == 0 && request_len(&request) > MAX_REQUEST_BYTES {
-                // Keep exact attribution even when the parent list cannot fit
-                // on the query wire. NULL requests the full base lookup.
-                request.params[7] = Value::Null;
-            }
-            if request_len(&request) <= MAX_REQUEST_BYTES {
-                let result = query(&request)?;
-                if !result.truncated {
-                    break result;
-                }
-                // A thread key can match many runs. Discard partial results
-                // and retry with fewer keys, keeping base evidence in one call.
-                if size == 0 || (size == 1 && !base_evidence) {
-                    return Err(unavailable("snapshot"));
-                }
-            } else if size == 1 && !base_evidence {
-                return Err(unavailable("pilot_keys"));
-            }
-            size /= 2;
-        };
-        accept(result)?;
-        remaining = &remaining[size..];
-        base_evidence = false;
-    }
-    Ok(())
 }
 
 fn spend_request(windows: &[Value], hosts: &str) -> Request {
@@ -801,24 +765,6 @@ pub(crate) fn report(
             replies.entry(id).or_default().push((host, row));
         }
     }
-    let retained = openings.iter().filter_map(|(&id, &(host, row))| {
-        (row.observed_at >= since
-            || !after(&replies, id, row.observed_at)
-                .iter()
-                .any(|(_, reply)| reply.kind == "result"))
-        .then_some((host, row))
-    });
-    // A worker can be dispatched before the task opens and still overlap it.
-    let dispatch_start = retained
-        .clone()
-        .map(|(_, row)| row.observed_at)
-        .min()
-        .unwrap_or(since)
-        - DAY_MS;
-    let parents = retained
-        .map(|(host, row)| (host, row.thread_id.as_str()))
-        .collect();
-    let dispatches = TaskDispatches::load(backend.pilot_events(), &parents, dispatch_start)?;
     let chief_needed = openings.iter().any(|(&id, &(_, opening))| {
         let replies = after(&replies, id, opening.observed_at);
         !replies.iter().any(|(_, row)| row.kind == "result")
@@ -842,57 +788,38 @@ pub(crate) fn report(
         .into_iter()
         .map(|(host, thread, family)| (host.into(), thread.into(), family.into()))
         .collect();
-    let parts = backend.task_cache.evidence(
+    let result = backend.task_cache.evidence(
         &manifest,
         EvidenceKeys {
             parents,
-            pilots: dispatches.keys(),
             all_threads,
         },
         |request| backend.query_snapshot(&manifest, request),
     )?;
     let mut waits = Vec::new();
     let mut runs = Vec::new();
-    let mut pilot_runs = Vec::new();
-    for part in parts.iter() {
-        for row in evidence(part)? {
-            match row.kind {
-                "thread" => threads.apply(row),
-                "wait" if row.first.is_some_and(|issued| issued <= now) => waits.push(row),
-                "run"
-                    if row.requested.is_some_and(|requested| requested <= now)
-                        && row.first.is_some_and(|started| started <= now)
-                        && row.second.is_none_or(|ended| ended >= since) =>
-                {
-                    runs.extend(T3Run::from_task_evidence(row));
-                }
-                "pilot_run" if row.requested.is_some_and(|requested| requested <= now) => {
-                    pilot_runs.extend(T3Run::from_task_evidence(row));
-                }
-                _ => {}
+    for row in evidence(&result)? {
+        match row.kind {
+            "thread" => threads.apply(row),
+            "wait" if row.first.is_some_and(|issued| issued <= now) => waits.push(row),
+            "run"
+                if row.requested.is_some_and(|requested| requested <= now)
+                    && row.first.is_some_and(|started| started <= now)
+                    && row.second.is_none_or(|ended| ended >= since) =>
+            {
+                runs.push(row);
             }
+            _ => {}
         }
     }
-    let base_run_count = runs.len();
-    runs.extend(pilot_runs);
     let mut by_family = BTreeMap::<_, Vec<_>>::new();
-    for run in &runs[..base_run_count] {
-        if threads.is_subagent(&run.machine_key, &run.thread_id) {
+    for run in &runs {
+        if threads.is_subagent(run.host, run.thread) {
             by_family
-                .entry((
-                    run.machine_key.as_str(),
-                    threads.family(&run.machine_key, &run.thread_id),
-                ))
+                .entry((run.host, threads.family(run.host, run.thread)))
                 .or_default()
                 .push(run);
         }
-    }
-    let mut by_parent = BTreeMap::<_, Vec<_>>::new();
-    for (parent, run) in dispatches.joined(&runs) {
-        by_parent
-            .entry((run.machine_key.as_str(), parent))
-            .or_default()
-            .push(run);
     }
     let chief = explicit_chief.or_else(|| all_threads.then(|| lanes.chief(&threads)).flatten());
     let extracts = extracts(&snapshots);
@@ -927,16 +854,10 @@ pub(crate) fn report(
     for task in &mut tasks {
         task.active = active_minutes(
             task,
-            by_parent
-                .get(&(task.opening.0, task.opening.1.thread_id.as_str()))
+            by_family
+                .get(&(task.opening.0, task.family))
                 .into_iter()
                 .flatten()
-                .chain(
-                    by_family
-                        .get(&(task.opening.0, task.family))
-                        .into_iter()
-                        .flatten(),
-                )
                 .copied(),
         );
     }
@@ -1148,35 +1069,31 @@ mod tests {
         ];
         let cache = TaskCache::default();
         let lookups = std::cell::Cell::new(0);
-        let load = |manifest: &Manifest, parent: &str, pilot: &str| {
+        let load = |manifest: &Manifest, parent: &str, all_threads| {
             cache
                 .evidence(
                     manifest,
                     EvidenceKeys {
                         parents: vec![("host".into(), parent.into(), parent.into())],
-                        pilots: vec![pilot.into()],
-                        all_threads: false,
+                        all_threads,
                     },
                     |_| {
                         lookups.set(lookups.get() + 1);
-                        Ok(query_result(vec![run_evidence_row("pilot_run", &[pilot])]))
+                        Ok(query_result(Vec::new()))
                     },
                 )
                 .unwrap()
         };
-        let first = load(&manifest, "manager", "r:worker");
+        let first = load(&manifest, "manager", false);
         manifest.generation += 1;
         manifest.global_files[3].generation += 1;
-        assert!(Arc::ptr_eq(&first, &load(&manifest, "manager", "r:worker")));
+        assert!(Arc::ptr_eq(&first, &load(&manifest, "manager", false)));
         assert_eq!(lookups.get(), 1);
-        assert!(!Arc::ptr_eq(&first, &load(&manifest, "manager", "r:other")));
-        assert!(!Arc::ptr_eq(&first, &load(&manifest, "other", "r:worker")));
+        assert!(!Arc::ptr_eq(&first, &load(&manifest, "manager", true)));
+        assert!(!Arc::ptr_eq(&first, &load(&manifest, "other", false)));
         for index in [0, 1, 2, 4] {
             manifest.global_files[index].generation += 1;
-            assert!(!Arc::ptr_eq(
-                &first,
-                &load(&manifest, "manager", "r:worker")
-            ));
+            assert!(!Arc::ptr_eq(&first, &load(&manifest, "manager", false)));
         }
         assert_eq!(lookups.get(), 7);
     }
@@ -1340,94 +1257,16 @@ mod tests {
     }
 
     #[test]
-    fn combined_task_evidence_fits_thousands_of_keys_and_keeps_base_and_pilot_runs() {
-        let keys: Vec<_> = (0..2_501)
-            .map(|index| format!("r:00000000-0000-4000-8000-{index:012}"))
-            .collect();
-        let measured = task_evidence_request(&EvidenceKeys::default(), &keys[..2_219], true);
-        let bytes = serde_json::to_vec(&measured).unwrap().len();
-        assert!((80_000..100_000).contains(&bytes), "{bytes} request bytes");
-
-        let long_keys: Vec<_> = keys.iter().map(|key| key.repeat(7)).collect();
-        for (keys, expected_queries, truncate_first) in [
-            (keys.as_slice(), Some(1), false),
-            (keys.as_slice(), Some(3), true),
-            (long_keys.as_slice(), None, false),
-        ] {
-            let mut queries = 0;
-            let mut results = Vec::new();
-            load_task_evidence(
-                &EvidenceKeys {
-                    pilots: keys.to_vec(),
-                    ..EvidenceKeys::default()
-                },
-                |request| {
-                    queries += 1;
-                    assert!(serde_json::to_vec(request).unwrap().len() <= MAX_REQUEST_BYTES);
-                    let batch = request.params[5].as_str().unwrap().split(',');
-                    let mut rows = Vec::new();
-                    if request.params[6] == json!(1) {
-                        rows.push(run_evidence_row("run", &["base"]));
-                    }
-                    rows.push(run_evidence_row(
-                        "pilot_run",
-                        &batch.map(|key| &key[2..]).collect::<Vec<_>>(),
-                    ));
-                    Ok(QueryResult {
-                        asi_schema_version: semon_asi::schema::ASI_SCHEMA_VERSION,
-                        snapshot: "1".into(),
-                        columns: Vec::new(),
-                        row_count: rows.len(),
-                        rows,
-                        truncated: truncate_first && queries == 1,
-                        elapsed_ms: 0,
-                        data_notice: String::new(),
-                    })
-                },
-                |result| {
-                    results.push(result);
-                    Ok(())
-                },
-            )
-            .unwrap();
-            if let Some(expected) = expected_queries {
-                assert_eq!(queries, expected);
-            } else {
-                assert!(queries > 1);
-            }
-            let rows: Vec<_> = results
-                .iter()
-                .flat_map(|result| evidence(result).unwrap())
-                .collect();
-            assert_eq!(rows.iter().filter(|row| row.kind == "run").count(), 1);
-            assert_eq!(rows[0].item, Some("base"));
-            for (row, key) in rows[1..].iter().zip(keys) {
-                assert_eq!(row.kind, "pilot_run");
-                let run = T3Run::from_task_evidence(*row).unwrap();
-                assert_eq!(run.run_id, key[2..]);
-                assert_eq!(run.machine_key, "host");
-                assert_eq!(run.thread_id, "worker");
-                assert_eq!(run.started_ms, Some(0));
-                assert_eq!(run.completed_ms, Some(MINUTE));
-            }
-            assert_eq!(rows.len(), 1 + keys.len());
-        }
-    }
-
-    fn run_evidence_row(kind: &str, ids: &[&str]) -> Vec<Value> {
-        vec![
-            json!(kind),
-            json!("host"),
-            json!(vec!["worker"; ids.len()]),
-            json!(ids),
-            json!(vec!["completed"; ids.len()]),
-            json!(vec!["model"; ids.len()]),
-            json!(vec![Value::Null; ids.len()]),
-            json!(vec![0; ids.len()]),
-            json!(vec![MINUTE; ids.len()]),
-            json!(vec![1; ids.len()]),
-            json!(vec![0; ids.len()]),
-        ]
+    fn oversized_task_parent_lookup_requests_all_families() {
+        let keys = EvidenceKeys {
+            parents: (0..5_000)
+                .map(|i| ("host".into(), format!("thread-{i}"), "family".into()))
+                .collect(),
+            all_threads: false,
+        };
+        let request = task_evidence_request(&keys);
+        assert_eq!(request.params[5], Value::Null);
+        assert!(serde_json::to_vec(&request).unwrap().len() <= MAX_REQUEST_BYTES);
     }
 
     #[test]
@@ -1455,7 +1294,7 @@ mod tests {
             chief: None,
         };
         let task = lifecycle("id", ("host", &row), "lane", &evidence, 3 * MINUTE);
-        let run = T3Run::from_task_evidence(Evidence {
+        let run = Evidence {
             kind: "run",
             host: "host",
             thread: "worker",
@@ -1467,8 +1306,7 @@ mod tests {
             second: Some(4 * MINUTE),
             count: Some(1),
             requested: Some(-MINUTE),
-        })
-        .unwrap();
+        };
         assert_eq!(active_minutes(&task, [&run, &run].into_iter()), 3.0);
     }
 }

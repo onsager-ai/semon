@@ -307,7 +307,7 @@ fn task_pricing_retains_distinct_thresholds_and_overrides_per_fact() {
 }
 
 #[test]
-fn narrowed_evidence_preserves_family_runs_pilot_matches_and_waits() {
+fn narrowed_evidence_preserves_family_runs_and_waits() {
     let db = Connection::open_in_memory().unwrap();
     db.execute_batch(
         "CREATE TABLE dim_t3_thread AS SELECT *, 'work' AS workspace_root, 'repo' AS repo_key
@@ -315,7 +315,6 @@ fn narrowed_evidence_preserves_family_runs_pilot_matches_and_waits() {
              ('host', 'manager', NULL, 'manager'),
              ('host', 'child', 'manager', 'subagent'),
              ('host', 'other', NULL, 'manager'),
-             ('host', 'pilot', 'other', 'subagent'),
              ('host', 'unrelated', 'other', 'subagent'),
              ('another-host', 'child', 'manager', 'subagent'),
              ('host', 'chief', NULL, 'manager')
@@ -324,7 +323,6 @@ fn narrowed_evidence_preserves_family_runs_pilot_matches_and_waits() {
                 epoch_ms(stamp + 1) AS started_at, epoch_ms(stamp + 2) AS completed_at,
                 'done' AS status, 'model' AS executed_model, 1 AS ordinal
          FROM (VALUES ('host', 'child', 'base', 5),
-                      ('host', 'pilot', 'pilot-id', 15),
                       ('host', 'unrelated', 'outside', 6),
                       ('another-host', 'child', 'wrong-host', 7))
          r(machine_key, thread_id, run_id, stamp);
@@ -335,7 +333,6 @@ fn narrowed_evidence_preserves_family_runs_pilot_matches_and_waits() {
     .unwrap();
     let keys = EvidenceKeys {
         parents: vec![("host".into(), "manager".into(), "manager".into())],
-        pilots: vec!["r:pilot-id".into(), "t:child".into()],
         all_threads: false,
     };
     let lookup = |request: Request| {
@@ -367,24 +364,15 @@ fn narrowed_evidence_preserves_family_runs_pilot_matches_and_waits() {
         }
         output
     };
-    let mut wide = task_evidence_request(&keys, &keys.pilots, true);
-    wide.params[7] = Value::Null;
+    let mut wide = task_evidence_request(&keys);
+    wide.params[5] = Value::Null;
     let expected = lookup(wide)
         .into_iter()
-        .filter(|(kind, host, thread, _, _)| {
-            kind == "pilot_run"
-                || (host == "host" && ["manager", "child", "chief"].contains(&thread.as_str()))
+        .filter(|(_, host, thread, _, _)| {
+            host == "host" && ["manager", "child", "chief"].contains(&thread.as_str())
         })
         .collect::<BTreeSet<_>>();
-    let actual = lookup(task_evidence_request(&keys, &keys.pilots, true));
+    let actual = lookup(task_evidence_request(&keys));
     assert_eq!(actual, expected);
     assert_eq!(actual.iter().filter(|row| row.0 == "run").count(), 1);
-    assert_eq!(actual.iter().filter(|row| row.0 == "pilot_run").count(), 3);
-    assert!(actual.contains(&(
-        "pilot_run".into(),
-        "host".into(),
-        "pilot".into(),
-        Some("pilot-id".into()),
-        Some(15)
-    )));
 }

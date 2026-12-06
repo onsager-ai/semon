@@ -16,3 +16,4 @@ jobs:
       - uses: onsager-ai/onsager/checks/dependencies@e4208781bc9c0d00db7004a4865d0dfd960babd4
         with:
           consumer: Semon
+          enforce: awb-pilot awb-routing
