@@ -21,6 +21,7 @@ import sqlite3
 import ssl
 import stat
 import subprocess
+import sys
 import tempfile
 import unicodedata
 from urllib.parse import unquote, urlencode, urlsplit
@@ -325,6 +326,7 @@ MAGPIE_HEADER_FILE = Path("~/.config/magpie/semon-read.hdr")
 MAGPIE_PAGE_SIZE = 500
 MAGPIE_MAX_PAGES = 100
 MAGPIE_MAX_BODY_BYTES = 2_000_000
+MAGPIE_BILLING_MAX_PAGES = 3
 TRACKED_PROVIDERS = ("codex", "copilot", "kiro", "openrouter", "grok")
 IDLE_PROBES = ("kiro", "openrouter", "grok")
 HARNESS_PROVIDERS = frozenset((*TRACKED_PROVIDERS, "anthropic", "openai", "claude"))
@@ -748,7 +750,7 @@ def parse_utc(ts):
         return None
     try:
         return datetime.fromisoformat(ts.replace("Z", "+00:00")).astimezone(timezone.utc)
-    except ValueError:
+    except (ValueError, OverflowError):
         return None
 
 
@@ -790,9 +792,11 @@ def magpie_connection(endpoint, origin):
                                        context=ssl.create_default_context())
 
 
-def magpie_page(url, header, *, conn=None, **params):
+def magpie_json(url, header, *, conn=None, params=None):
     endpoint, origin = magpie_endpoint(url)
-    path = (endpoint.path or "/") + "?" + urlencode({"via": "through", **params})
+    path = endpoint.path or "/"
+    if params:
+        path += "?" + urlencode(params)
     headers = {header[0]: header[1], "Accept-Encoding": "gzip", "Connection": "keep-alive"}
     owned = conn is None
     if owned:
@@ -861,6 +865,15 @@ def magpie_page(url, header, *, conn=None, **params):
         if owned:
             conn.close()
 
+    return payload
+
+
+def nonnegative_number(value):
+    return value if type(value) in (int, float) and 0 <= value <= sys.float_info.max else None
+
+
+def magpie_page(url, header, *, conn=None, include_cost=False, **params):
+    payload = magpie_json(url, header, conn=conn, params={"via": "through", **params})
     if not isinstance(payload, dict) or not isinstance(payload.get("rows"), list):
         raise ValueError
     fields = ("t", "provider", "access", "callerKeyName", "agent", "native_session", "session", "response_id")
@@ -869,10 +882,31 @@ def magpie_page(url, header, *, conn=None, **params):
         if not isinstance(record, dict) or not parse_utc(record.get("t")):
             raise ValueError
         row = {key: record[key] for key in fields if isinstance(record.get(key), str)}
+        if include_cost:
+            row["cost"] = nonnegative_number(record.get("cost"))
         row["_raw_digest"] = hashlib.sha256(json.dumps(
             record, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")).hexdigest()
         rows.append(row)
     return {"rows": rows, "total": payload.get("total")}
+
+
+def magpie_credentials(url, header_file):
+    try:
+        endpoint, origin = magpie_endpoint(url)
+    except ValueError as exc:
+        raise ValueError("Magpie URL must be a valid HTTPS endpoint without user information") from exc
+    if header_file is None:
+        if origin != magpie_endpoint(MAGPIE_URL)[1]:
+            raise ValueError("Magpie URL uses a different origin and requires --magpie-header-file")
+        header_file = MAGPIE_HEADER_FILE
+    try:
+        name, value = Path(header_file).expanduser().read_text(encoding="utf-8").strip().split(":", 1)
+        value = value.strip()
+        if not re.fullmatch(r"[A-Za-z0-9-]+", name) or not re.fullmatch(r"[ -~]+", value):
+            raise ValueError
+    except (OSError, ValueError) as exc:
+        raise ValueError("Magpie header file missing, unreadable, or invalid") from exc
+    return endpoint, origin, (name, value)
 
 
 def read_magpie(today, now, url=MAGPIE_URL, header_file=None, *, disabled=False):
@@ -882,20 +916,9 @@ def read_magpie(today, now, url=MAGPIE_URL, header_file=None, *, disabled=False)
     if disabled:
         return {**data, "cause": "Magpie lookup disabled"}
     try:
-        endpoint, origin = magpie_endpoint(url)
-    except ValueError:
-        return {**data, "cause": "Magpie URL must be a valid HTTPS endpoint without user information"}
-    if header_file is None:
-        if origin != magpie_endpoint(MAGPIE_URL)[1]:
-            return {**data, "cause": "Magpie URL uses a different origin and requires --magpie-header-file"}
-        header_file = MAGPIE_HEADER_FILE
-    try:
-        name, value = Path(header_file).expanduser().read_text(encoding="utf-8").strip().split(":", 1)
-        value = value.strip()
-        if not re.fullmatch(r"[A-Za-z0-9-]+", name) or not re.fullmatch(r"[ -~]+", value):
-            raise ValueError
-    except (OSError, ValueError):
-        return {**data, "cause": "Magpie header file missing, unreadable, or invalid"}
+        endpoint, origin, (name, value) = magpie_credentials(url, header_file)
+    except ValueError as exc:
+        return {**data, "cause": str(exc)}
 
     collapsed_value = " ".join(value.split())
     token = value.split()[-1]
@@ -978,6 +1001,113 @@ def read_magpie(today, now, url=MAGPIE_URL, header_file=None, *, disabled=False)
         if conn is not None:
             conn.close()
     return data
+
+
+def magpie_openrouter_week(url, header, conn, today):
+    start = today - timedelta(days=7)
+    costs = []
+    offset = 0
+    total = None
+    for _ in range(MAGPIE_BILLING_MAX_PAGES):
+        page = magpie_page(url, header, conn=conn, include_cost=True, period="7d",
+                           provider="openrouter", limit=MAGPIE_PAGE_SIZE, offset=offset)
+        rows = page["rows"]
+        page_total = page["total"]
+        if type(page_total) is not int or page_total < offset + len(rows):
+            return None
+        if total is not None and page_total != total:
+            return None
+        total = page_total
+        for row in rows:
+            if (row.get("provider") == "openrouter" and billing_access(row) == "api"
+                    and start <= parse_utc(row["t"]).date() < today):
+                if row["cost"] is None:
+                    return None
+                costs.append(row["cost"])
+        offset += len(rows)
+        if offset == total:
+            return {"magpie:openrouter": math.fsum(costs) / 7} if costs else {}
+        if not rows:
+            break
+    return None
+
+
+def magpie_quota_headroom(payload):
+    providers = {"copilot": ("Copilot", "Premium requests"), "kiro": ("Kiro", "Credits"),
+                 "codex": ("Codex", "7 days"), "grok": ("Grok", "7 days")}
+    data = payload.get("data") if isinstance(payload, dict) else None
+    if not isinstance(data, list):
+        return []
+    selected = {}
+    for account in data:
+        if not isinstance(account, dict) or account.get("kind") != "subscription":
+            continue
+        provider = account.get("provider")
+        windows = account.get("windows")
+        if not isinstance(provider, str) or provider not in providers or not isinstance(windows, list):
+            continue
+        label, preferred = providers[provider]
+        for window in windows:
+            if (not isinstance(window, dict) or window.get("unlimited") is True or window.get("text") is True
+                    or window.get("lane") == "images"):
+                continue
+            primary = window.get("name") == preferred
+            if provider in selected and (selected[provider][0] or not primary):
+                continue
+            used = nonnegative_number(window.get("used"))
+            remaining = nonnegative_number(window.get("remaining"))
+            amount = nonnegative_number(window.get("amount"))
+            limit = nonnegative_number(window.get("limit"))
+            credits = amount is not None and limit is not None
+            if used is None and remaining is None and not credits:
+                continue
+            reset = parse_utc(window.get("resetsAt"))
+            if credits:
+                amount_text = f"{amount:,.2f}".rstrip("0").rstrip(".")
+                limit_text = f"{limit:,.2f}".rstrip("0").rstrip(".")
+                summary = f"{amount_text} / {limit_text} credits used"
+                if used is not None:
+                    summary += f" ({used:.1f}%)"
+            elif used is not None:
+                summary = f"{used:.1f}% used"
+                if remaining is not None:
+                    summary += f" ({remaining:.1f}% remaining)"
+            else:
+                summary = f"{remaining:.1f}% remaining"
+            if reset:
+                summary += f" until {reset:%Y-%m-%d}"
+            entry = {"provider": provider, "label": label, "summary": summary,
+                     "used_pct": used, "remaining_pct": remaining, "reset_at_utc": utc_string(reset)}
+            if credits or window.get("unit") == "credits":
+                entry.update(credits_used=amount, credits_limit=limit)
+            selected[provider] = (primary, entry)
+    return [selected[provider][1] for provider in providers if provider in selected]
+
+
+def read_magpie_billing(today, now, url=MAGPIE_URL, header_file=None, *, quotas_url=None, disabled=False):
+    if disabled:
+        return None, []
+    try:
+        endpoint, origin, header = magpie_credentials(url, header_file)
+        conn = magpie_connection(endpoint, origin)
+    except (OSError, ValueError, http.client.HTTPException):
+        return None, []
+    openrouter_week = None
+    with closing(conn):
+        if today == now.date():
+            try:
+                openrouter_week = magpie_openrouter_week(url, header, conn, today)
+            except (OSError, ValueError, OverflowError, http.client.HTTPException):
+                conn.close()
+        if quotas_url is None:
+            quotas_url = endpoint._replace(path="/v1/magpie/quotas", query="", fragment="").geturl()
+        try:
+            if magpie_endpoint(quotas_url)[1] != origin:
+                return openrouter_week, []
+            quotas = magpie_quota_headroom(magpie_json(quotas_url, header, conn=conn))
+        except (OSError, ValueError, http.client.HTTPException):
+            quotas = []
+    return openrouter_week, quotas
 
 
 def analytics_manifest_path(cache=None):
@@ -1620,8 +1750,8 @@ def elapsed_fraction(ts, day):
     return min(1.0, seconds / 86400) if seconds >= 600 else None
 
 
-def usd(value):
-    return f"${value:,.2f}" if value is not None else "unavailable"
+def usd(value, *, digits=2):
+    return f"${value:,.{digits}f}" if value is not None else "unavailable"
 
 
 def usd_estimate(fields):
@@ -1659,11 +1789,11 @@ def project_eod(ts, fraction, today_steps, today_all, week_steps, week_all):
 
     note = "End-of-day projection needs activity (step or Antigravity turn) at or after 00:10 UTC on the target date."
     if fraction is not None:
-        note = (f"At {parse_utc(ts):%H:%M}Z ({fraction:.1%} of day), exact metered steps project to "
+        note = (f"At {parse_utc(ts):%H:%M}Z ({fraction:.1%} of day), steps with exact prices project to "
                 f"{usd(exact_projected)} vs {usd(week_exact_daily)}/day 7d baseline")
         if exact_ratio is not None:
             note += f" ({exact_ratio:.2f}×)"
-        note += (f" · All non-Kiro metered steps incl. gateway proxies {usd(non_kiro_projected)} "
+        note += (f" · All non-Kiro steps incl. gateway proxies {usd(non_kiro_projected)} "
                  f"vs {usd(non_kiro_daily)}/day")
         if non_kiro_ratio is not None:
             note += f" ({non_kiro_ratio:.2f}×)"
@@ -1723,11 +1853,75 @@ def antigravity_views(today, fraction, monthly, mtd_tokens, anti, previous_anti,
         },
         "digest_headline_view": {
             "method": "fact-step-list-plus-antigravity-plan",
-            "cause": "Cash-burn estimate uses metered step list estimates plus today's Antigravity plan allocation.",
+            "cause": "Step list estimates plus today's Antigravity plan allocation.",
             "today_cash_burn": headline, "today_fact_step": steps,
             "today_combined_list_equivalent": combined,
         },
     }
+
+
+def metered_cash(by_route, today_api_routes, openrouter_week):
+    api_routes = dict.fromkeys(today_api_routes or ())
+    api_routes.update((row["route"], nonnegative_number(row["usd_est"]))
+                      for row in by_route if row["access"] == "api")
+    week_routes = openrouter_week or {}
+    routes = [
+        {"route": route, "today_usd": api_routes.get(route, 0.0) if today_api_routes is not None else None,
+         "prev_7d_daily_avg_usd": (week_routes.get(route, 0.0)
+                                  if openrouter_week is not None and route == "magpie:openrouter" else None)}
+        for route in sorted(api_routes.keys() | week_routes.keys())
+    ]
+    costs = [cost for cost in api_routes.values() if cost is not None]
+    today_usd = None
+    if today_api_routes is not None and (costs or not api_routes):
+        today_usd = round(math.fsum(costs), 12)
+    week_usd = week_routes.get("magpie:openrouter", 0.0) if openrouter_week is not None else None
+    return {"today_usd": today_usd, "prev_7d_daily_avg_usd": week_usd, "routes": routes}
+
+
+def subscription_step_values(steps, divisor):
+    groups = defaultdict(list)
+    for row in steps:
+        if row["cache_unknown"]:
+            continue
+        if row["harness_key"] == "codex" or "codex/" in row["model_key"]:
+            groups["codex"].append(row)
+        elif row["harness_key"] == "claude":
+            groups["copilot"].append(row)
+    return {route: cost_fields(rows, divisor)["usd_est"] for route, rows in groups.items()}
+
+
+def billing_headline(by_route, today_api_routes, openrouter_week, plan, anti_values, today_steps, week_steps, kiro):
+    def point(route, label, today, previous):
+        return {"route": route, "label": label, "kind": "point", "today_usd": nonnegative_number(today),
+                "prev_7d_daily_avg_usd": nonnegative_number(previous)}
+
+    plans = [{"provider": "google_ai_ultra", "label": plan["plan_name"], "monthly_usd": plan["monthly_plan_usd"],
+              "daily_amortized_usd": plan["daily_prorated_usd"], "status": "recorded"}]
+    for provider, label in (("copilot", "Copilot"), ("kiro", "Kiro"), ("codex", "Codex")):
+        plans.append({"provider": provider, "label": label, "monthly_usd": None, "daily_amortized_usd": None,
+                      "status": "price_not_recorded"})
+
+    subscription_routes = {row["route"].removeprefix("magpie:"): row for row in by_route
+                           if row["access"] == "subscription" and row["route"].startswith("magpie:")}
+    today_values = ({route: row["usd_est"] for route, row in subscription_routes.items()}
+                    if today_api_routes is not None else subscription_step_values(today_steps, 1))
+    week_values = subscription_step_values(week_steps, 7)
+    values = [point("antigravity", "Antigravity", *anti_values)]
+    for route, label in (("codex", "Codex"), ("copilot", "Copilot")):
+        values.append(point(route, label, today_values.get(route, 0.0), week_values.get(route, 0.0)))
+    today_min, today_max = kiro["today_usd_range"] or (None, None)
+    week_min, week_max = kiro["prev_7d_daily_usd_range"] or (None, None)
+    values.append({"route": "kiro", "label": "Kiro", "kind": "range",
+                   "today_usd_min": nonnegative_number(today_min), "today_usd_max": nonnegative_number(today_max),
+                   "prev_7d_daily_avg_usd_min": nonnegative_number(week_min),
+                   "prev_7d_daily_avg_usd_max": nonnegative_number(week_max)})
+    grok = subscription_routes.get("grok")
+    if grok and (grok["tokens"] > 0 or (grok["usd_est"] or 0) > 0):
+        values.append(point("grok", "Grok", grok["usd_est"], None))
+
+    return {"metered_cash": metered_cash(by_route, today_api_routes, openrouter_week),
+            "subscription_plans": plans, "subscription_list_equivalent": values}
 
 
 AG_LOG_GLOB = (str(Path.home() / ".t3/userdata/providers/antigravity")
@@ -1966,7 +2160,7 @@ def cost_readout(groups, meta_row, today, *, snapshot, generated=None,
                  source_freshness_row=None, analytics_manifest=None,
                  stale_threshold_minutes=DEFAULT_STALE_THRESHOLD_MINUTES, machines=(),
                  magpie=None, local_host=None, step_coverage_cause=None, route_steps=None, t3_sources=None,
-                 peer_lanes=None):
+                 peer_lanes=None, openrouter_week=None, quota_headroom=()):
     generated = generated or datetime.now(timezone.utc)
     start = today - timedelta(days=7)
     end = today - timedelta(days=1)
@@ -2071,6 +2265,15 @@ def cost_readout(groups, meta_row, today, *, snapshot, generated=None,
     eod = project_eod(fraction_ts, fraction, today_steps, all_today, week_steps, all_week)
     if coverage_label and (fraction is not None or freshness["today_coverage_label"]):
         eod["note"] += f" ({coverage_label})"
+    views = antigravity_views(today, fraction, monthly_plan_usd, anti_totals["mtd_tokens"],
+                             today_anti, week_anti, cost_fields(today_steps), cost_fields(all_today))
+    listed = views["list_equivalent"]
+    anti_values = (listed["today"]["usd_est"] if today_anti else 0.0,
+                   listed["prev_7d_daily_avg"]["usd_est"] if week_anti else 0.0)
+    today_api_routes = None
+    if not (magpie["cause"] or magpie["truncated"] or step_coverage_cause):
+        today_api_routes = {"magpie:" + report_label(row.get("provider")) for row in magpie["rows"]
+                            if billing_access(row) == "api"}
     return {
         "schema": "semon-digest-cost/v1", "generated_at_utc": utc_string(generated),
         "date_utc": today.isoformat(), "prev_7d_start_utc": start.isoformat(), "prev_7d_end_utc": end.isoformat(),
@@ -2087,9 +2290,11 @@ def cost_readout(groups, meta_row, today, *, snapshot, generated=None,
                              "prev_7d_fact_step_priced_pct": pricing_coverage(week_steps)["priced_pct"],
                              "prev_7d": prior_coverage},
         "top_drivers_today": top[:3],
-        "antigravity_views": antigravity_views(today, fraction, monthly_plan_usd, anti_totals["mtd_tokens"],
-                                             today_anti, week_anti, cost_fields(today_steps), cost_fields(all_today)),
+        "antigravity_views": views,
         "eod_projection": eod,
+        "billing_headline": billing_headline(by_route, today_api_routes, openrouter_week, views["plan_amortized"],
+                                             anti_values, today_steps, week_steps, eod["kiro_range"]),
+        "quota_headroom": list(quota_headroom),
         "antigravity_quota": {**quota_events(today, generated, ag_log_glob),
                               **quota_usage_fields(agy_usage_data or {
                                   "fetched_at_utc": None, "groups": [], "source": "unavailable",
@@ -2098,6 +2303,32 @@ def cost_readout(groups, meta_row, today, *, snapshot, generated=None,
                               "burn_proxy_7d_tokens": anti_totals["burn_7d"],
                               "burn_proxy_as_of_utc": utc_string(parse_utc(anti_totals.get("burn_proxy_as_of_utc")))},
     }
+
+
+def render_billing_headline(headline, quota_headroom, today_partial):
+    def cash_usd(amount):
+        return usd(amount, digits=8 if amount is not None and 0 < amount < 0.01 else 2)
+
+    cash = headline["metered_cash"]
+    previous = cash["prev_7d_daily_avg_usd"]
+    baseline = f"{cash_usd(previous)}/day" if previous is not None else "unavailable"
+    print(f"Metered cash (access=api): today{today_partial} {cash_usd(cash['today_usd'])} · prev 7d {baseline}")
+    plans = headline["subscription_plans"]
+    recorded = [f"{plan['label']} {usd(plan['daily_amortized_usd'])}/day ({usd(plan['monthly_usd'])}/mo)"
+                for plan in plans if plan["status"] == "recorded"]
+    unrecorded = ", ".join(plan["label"] for plan in plans if plan["status"] == "price_not_recorded")
+    print("Subscription plan cost: " + " · ".join([*recorded, f"{unrecorded}: price not recorded"]))
+    usage = []
+    for row in headline["subscription_list_equivalent"]:
+        if row["kind"] == "range":
+            low, high = row["today_usd_min"], row["today_usd_max"]
+            amount = f"{usd(low)}–{usd(high)}" if low is not None and high is not None else "unavailable"
+        else:
+            amount = usd(row["today_usd"])
+        usage.append(f"{row['label']} {amount}")
+    print("Subscription usage (list-equivalent): " + " · ".join(usage) + today_partial)
+    if quota_headroom:
+        print("Quota headroom: " + " · ".join(f"{row['label']} {row['summary']}" for row in quota_headroom))
 
 
 def render_markdown(report):
@@ -2155,10 +2386,7 @@ def render_markdown(report):
               f"({period['exact_pct']:.2f}% exact, {period['proxy_pct']:.2f}% proxy, "
               f"{period['range_pct']:.2f}% range)")
     views = report["antigravity_views"]
-    headline = views["digest_headline_view"]
-    print(f"Today so far{today_partial} · {usd_estimate(headline['today_cash_burn'])} cash-burn estimate "
-          f"(metered steps + Antigravity plan allocation) · "
-          f"{usd_estimate(headline['today_combined_list_equivalent'])} total list-equivalent")
+    render_billing_headline(report["billing_headline"], report["quota_headroom"], today_partial)
     projection = report["eod_projection"]
     print(projection["note"])
     kiro = projection["kiro_range"]
@@ -2266,6 +2494,7 @@ def main():
     parser.add_argument("--no-analytics-manifest", action="store_true",
                         help="skip optional analytics manifest metadata")
     parser.add_argument("--magpie-url", default=MAGPIE_URL, help="Magpie read-only HTTPS usage endpoint")
+    parser.add_argument("--magpie-quotas-url", help="Magpie quota endpoint on the same HTTPS origin as --magpie-url")
     parser.add_argument("--magpie-header-file", type=Path,
                         help="file containing one Magpie authentication header")
     parser.add_argument("--no-magpie", action="store_true", help="skip Magpie network access")
@@ -2326,12 +2555,16 @@ def main():
         if meta_row is None:
             raise ValueError("warehouse metadata is missing")
         resolve_native_workspaces(groups, peer_lanes[0], origins)
+        magpie_now = datetime.now(timezone.utc)
         if step_coverage_cause:
             magpie = {"rows": [], "probes": {}, "truncated": False, "total": None, "cause": step_coverage_cause}
         else:
             # Gateway calls precede warehouse ingestion, so read Magpie after the warehouse snapshot.
-            magpie = read_magpie(today, datetime.now(timezone.utc), args.magpie_url,
+            magpie = read_magpie(today, magpie_now, args.magpie_url,
                                  args.magpie_header_file, disabled=args.no_magpie)
+        openrouter_week, quota_headroom = read_magpie_billing(
+            today, magpie_now, args.magpie_url, args.magpie_header_file,
+            quotas_url=args.magpie_quotas_url, disabled=args.no_magpie)
         manifest_path = (args.analytics_manifest if args.analytics_manifest is not None
                          else default_manifest)
         manifest = None if args.no_analytics_manifest else read_analytics_manifest(manifest_path)
@@ -2344,7 +2577,8 @@ def main():
                               source_freshness_row=source_freshness_row, analytics_manifest=manifest,
                               stale_threshold_minutes=args.stale_threshold_minutes,
                               machines=machines, magpie=magpie, step_coverage_cause=step_coverage_cause,
-                              route_steps=steps, t3_sources=t3_sources, peer_lanes=peer_lanes)
+                              route_steps=steps, t3_sources=t3_sources, peer_lanes=peer_lanes,
+                              openrouter_week=openrouter_week, quota_headroom=quota_headroom)
     except WarehouseQueryTruncated:
         parser.exit(1, "Semon cost digest unavailable: warehouse aggregate exceeded response limit\n")
     except (OSError, ValueError, subprocess.TimeoutExpired):
