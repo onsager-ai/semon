@@ -3,7 +3,9 @@
            now_utc - INTERVAL '24 hours' AS start_24h, now_utc - INTERVAL '7 days' AS start_7d,
            now_utc - INTERVAL '30 days' AS start_30d, now_utc - INTERVAL '1 day' AS yesterday_end
     FROM bounds
-), threads AS (
+)
+/* legacy lane attribution begin */
+, threads AS (
     SELECT th.machine_key, th.thread_id, th.updated_at,
            coalesce(root.workspace_root, th.workspace_root) AS workspace_root,
            coalesce(CASE WHEN th.repo_key <> 'unknown' THEN th.repo_key END, root.repo_key) AS repo_key
@@ -23,6 +25,7 @@
     ) = 1
 )
 /* spend lanes */
+/* legacy lane attribution end */
 , periods AS (
     SELECT 'today' AS period, today AS from_ts, now_utc AS to_ts FROM spend_bounds
     UNION ALL SELECT '24h', start_24h, now_utc FROM spend_bounds
@@ -40,10 +43,14 @@
                CASE WHEN p.ts >= start_30d THEN start_30d END) AS period_bucket,
            CASE WHEN p.ts >= date_trunc('hour', now_utc) - INTERVAL '47 hours'
                 THEN date_trunc('hour', p.ts) END AS hour_bucket,
+           /* legacy lane fields begin */
            l.lane, CASE WHEN p.ts >= today THEN p.harness_key END AS harness,
            CASE WHEN p.ts >= today THEN p.model_key END AS model,
+           /* legacy lane fields end */
            p.exact, p.usd, p.is_turn, p.tokens, p.row_count
+    /* legacy lane join begin */
     FROM priced p LEFT JOIN lanes_today l USING (/* lane key columns */) CROSS JOIN spend_bounds
+    /* legacy lane join end */
 ), bucket_costs AS (
     SELECT period_bucket, day_bucket, hour_bucket, lane, harness, model,
            coalesce(sum(exact), 0.0) AS exact_usd,
@@ -103,6 +110,7 @@
 
 )
 /* report watermark */
+/* spend breakdowns */
 SELECT 'cost' AS section, CAST(to_json(c) AS VARCHAR) AS payload FROM costs c
 UNION ALL SELECT 'quota', CAST(to_json(q) AS VARCHAR) FROM quota q
 UNION ALL SELECT 'freshness', CAST(to_json(f) AS VARCHAR) FROM freshness f
@@ -110,3 +118,4 @@ UNION ALL SELECT 'host_provider', CAST(to_json(h) AS VARCHAR) FROM host_provider
 UNION ALL SELECT 't3_source', CAST(to_json(t) AS VARCHAR) FROM t3_sources t
 UNION ALL SELECT 'source_freshness', CAST(to_json(s) AS VARCHAR) FROM source_freshness s
 /* watermark result */
+/* spend breakdowns result */

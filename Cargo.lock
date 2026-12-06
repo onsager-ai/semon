@@ -1917,6 +1917,7 @@ dependencies = [
  "chunked_transfer",
  "libc",
  "parquet",
+ "reqwest",
  "rusqlite",
  "semon-asi",
  "semon-push",

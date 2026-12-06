@@ -15,7 +15,7 @@ const FIXTURE: &str = "
     CREATE TABLE fact_step AS
         SELECT id AS step_uid, session_uid, CAST(ts AS TIMESTAMP) AS ts, left(ts, 10) AS dt,
                CASE WHEN id = 'shared' THEN 'shared' ELSE 'exclusive' END AS usage_owner,
-               session_uid = 'k' AS cache_unknown,
+               session_uid = 'k' AS cache_unknown, 100::BIGINT AS prompt_size_tokens,
                CASE WHEN session_uid = 'c' THEN 'codex-model' ELSE 'claude-model' END AS model_key,
                CASE WHEN session_uid = 'c' THEN 'org/repo' ELSE 'org/kiro' END AS repo_key,
                CAST(tokens AS BIGINT) AS input_tokens, 0 AS output_tokens, 0 AS cache_read_tokens,
@@ -54,7 +54,8 @@ const FIXTURE: &str = "
                '/work/repo' AS workspace_root, 'org/repo' AS repo_key;
     CREATE TABLE fact_t3_run AS
         SELECT 'host' AS machine_key, 'codex' AS thread_id, *,
-               TIMESTAMP '2026-12-03 10:00:00' AS requested_at
+               TIMESTAMP '2026-12-03 10:00:00' AS requested_at,
+               TIMESTAMP '2026-12-03 10:00:00' AS completed_at
         FROM (VALUES ('c-run', 'codex', 'native'), ('s-run', 'claude', NULL))
         r(run_id, provider, native_session_id);
     CREATE TABLE dim_t3_source AS
@@ -164,7 +165,6 @@ fn daily_report_matches_raw_at_boundaries_and_after_price_publications() {
          ALTER TABLE fact_step ADD COLUMN service_tier VARCHAR;
          ALTER TABLE fact_step ADD COLUMN context_tokens BIGINT;
          ALTER TABLE fact_step ADD COLUMN reasoning_tokens BIGINT;
-         ALTER TABLE fact_step ADD COLUMN prompt_size_tokens BIGINT DEFAULT 100;
          UPDATE fact_step SET prompt_size_tokens = 300 WHERE step_uid = 'high';
          ALTER TABLE fact_step ADD COLUMN split_unknown BOOLEAN DEFAULT false;
          ALTER TABLE fact_step ADD COLUMN evidence_sha256 VARCHAR DEFAULT 'fixture-evidence';
@@ -364,6 +364,7 @@ fn daily_report_matches_raw_at_boundaries_and_after_price_publications() {
         evaluated_ms,
         next_boundary_ms,
         result,
+        rendered: Mutex::default(),
     };
     let now = evaluated_ms + 100;
     let hit = render_report(cache.get(&inputs(), now).unwrap(), true, None).unwrap();
@@ -744,4 +745,196 @@ fn admission_cache_rechecks_the_manifest_namespace_entries_and_published_files()
         cache.load(&index, &root).is_err(),
         "symlinked published file"
     );
+}
+
+#[test]
+fn v2_spend_uses_the_same_priced_rows_for_legacy_and_local_windows() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(FIXTURE).unwrap();
+    db.execute_batch(include_str!("../../semon-asi/src/spend_usage_cost.sql"))
+        .unwrap();
+    let manifest = Manifest::empty();
+    let inputs = SpendInputs {
+        generation: 1,
+        hosts: json!({"origin":"HOST"}),
+        lanes: json!({"projects":{"host:/work/repo":"project"}, "repos":{"managed":"repo"}}),
+        quota: None,
+    };
+    let run = |params: &[(&str, &str)]| {
+        let params = params
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        let window = Window::parse(&params, NOW_MS).unwrap();
+        let result = run_fixture_query(&db, spend_request(NOW_MS, &inputs, &manifest, &window));
+        render_spend(
+            result,
+            &window,
+            NOW_MS,
+            None,
+            &analytics_magpie::Billing::default(),
+        )
+        .unwrap()
+    };
+    let utc = run(&[]);
+    let shanghai = run(&[("tz", "Asia/Shanghai"), ("granularity", "hour")]);
+    assert_eq!(utc["schema"], "semon-analytics-spend/v2");
+    assert_eq!(utc["totals"], shanghai["totals"]);
+    assert_eq!(utc["totals"]["today"]["total_tokens"], 918);
+    assert_eq!(utc["window"]["current"]["total_tokens"], 918);
+    assert_eq!(shanghai["window"]["current"]["exact_usd"], 64.0);
+    assert_eq!(
+        shanghai["window"]["buckets"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap()["bucket"],
+        "2026-12-03T20:00+08:00"
+    );
+    assert_eq!(
+        shanghai["window"]["buckets"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap()["partial"],
+        true
+    );
+    assert_eq!(
+        shanghai["window"]["by_lane"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["lane"] == "project")
+            .unwrap()["exact_usd"],
+        64.0
+    );
+    assert_eq!(
+        utc["billing_headline"]["metered_cash"]["today_usd"],
+        Value::Null
+    );
+    assert!(!utc["digest"].to_string().contains("cash-burn"));
+}
+
+#[test]
+fn v2_billing_uses_asi_estimates_and_excludes_kiro_midpoint_from_the_digest_ratio() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(FIXTURE).unwrap();
+    db.execute_batch(
+        "UPDATE fact_step SET model_key = 'claude-haiku-5-5', input_tokens = 1000000, output_tokens = 10
+         WHERE step_uid = 'unpriced'",
+    ).unwrap();
+    db.execute_batch(include_str!("../../semon-asi/src/spend_usage_cost.sql"))
+        .unwrap();
+    let window = Window::parse(&BTreeMap::new(), NOW_MS).unwrap();
+    let manifest = Manifest::empty();
+    let inputs = SpendInputs {
+        generation: 1,
+        hosts: json!({"origin":"HOST"}),
+        lanes: json!({"projects":{"host:/work/repo":"project"}, "repos":{"managed":"repo"}}),
+        quota: None,
+    };
+    let call = |provider, access, native_session, response_id| {
+        analytics_magpie::Call::parse(&json!({
+            "t": "2026-12-03T00:00:00Z", "provider": provider, "access": access,
+            "native_session": native_session, "response_id": response_id, "cost": 1000.0
+        }))
+        .unwrap()
+    };
+    let billing = analytics_magpie::Billing {
+        today: Some(vec![
+            call("openrouter", "api", "native", "midnight"),
+            call("kiro", "subscription", "kiro", "unpriced"),
+            call("typesafe", "api", "native", "proxy"),
+        ]),
+        openrouter_week: Some(analytics_magpie::OpenRouterWeek {
+            daily: 2.0,
+            observed: true,
+        }),
+        quota: Vec::new(),
+    };
+    let result = run_fixture_query(&db, spend_request(NOW_MS, &inputs, &manifest, &window));
+    let report = render_spend(result.clone(), &window, NOW_MS, None, &billing).unwrap();
+    assert_eq!(
+        report["billing_headline"]["metered_cash"]["today_usd"],
+        64.0
+    );
+    assert_eq!(
+        report["pricing_coverage"]["today"]["range_tokens"],
+        1_000_010
+    );
+    let kiro = &report["digest"]["kiro_range"];
+    assert_eq!(kiro["today_usd_range"], json!([0.010005, 0.100005]));
+    assert_eq!(kiro["today_usd_midpoint"], 0.055005);
+    assert_eq!(kiro["excluded_from_ratio"], true);
+    assert_eq!(
+        report["billing_headline"]["subscription_list_equivalent"][3]["today_usd_min"],
+        0.010005
+    );
+    assert_eq!(
+        report["billing_headline"]["subscription_list_equivalent"][3]["today_usd_max"],
+        0.100005
+    );
+    assert!(!report["by_route"].to_string().contains("typesafe"));
+
+    let mut missing = billing;
+    missing
+        .today
+        .as_mut()
+        .unwrap()
+        .push(call("grok", "api", "unknown", "not-observed"));
+    let unavailable = render_spend(result, &window, NOW_MS, None, &missing).unwrap();
+    assert!(unavailable["billing_headline"]["metered_cash"]["today_usd"].is_null());
+    assert_eq!(
+        unavailable["digest"]["eod_note"],
+        report["digest"]["eod_note"]
+    );
+}
+
+#[test]
+fn parameterized_spend_queries_coalesce_and_cache_only_through_their_watermark() {
+    use std::sync::{
+        Barrier,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    let cache = Mutex::new(SpendCache::default());
+    let inputs = SpendInputs {
+        generation: 7,
+        hosts: Value::Null,
+        lanes: Value::Null,
+        quota: None,
+    };
+    let params = BTreeMap::from([("range".to_owned(), "7d".to_owned())]);
+    let window = Window::parse(&params, NOW_MS).unwrap();
+    let count = AtomicUsize::new(0);
+    let barrier = Barrier::new(8);
+    let query = || {
+        count.fetch_add(1, Ordering::SeqCst);
+        Ok(QueryResult {
+            snapshot: "7".to_owned(),
+            asi_schema_version: 10,
+            columns: vec![],
+            row_count: 1,
+            rows: vec![vec![json!("watermark"), json!((NOW_MS + 250).to_string())]],
+            truncated: false,
+            elapsed_ms: 0,
+            data_notice: query::DATA_NOTICE.into(),
+        })
+    };
+    std::thread::scope(|scope| {
+        for _ in 0..8 {
+            scope.spawn(|| {
+                barrier.wait();
+                SpendCache::load(&cache, &window, &inputs, NOW_MS, false, query).unwrap();
+            });
+        }
+    });
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+    let changed = SpendInputs {
+        generation: 8,
+        ..inputs.clone()
+    };
+    SpendCache::load(&cache, &window, &changed, NOW_MS + 10, false, query).unwrap();
+    SpendCache::load(&cache, &window, &inputs, NOW_MS + 250, false, query).unwrap();
+    assert_eq!(count.load(Ordering::SeqCst), 3);
 }

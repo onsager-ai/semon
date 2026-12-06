@@ -1,12 +1,12 @@
 //! Curated, body-free reports shared by the CLI and receiver.
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     env,
     ffi::OsString,
     fs::{self, OpenOptions},
     io::{self, Read},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -18,8 +18,9 @@ use semon_sessions::ViewerAnalytics;
 use serde_json::{Value, json};
 
 use crate::{
-    ANALYTICS_NAMESPACE_FILE, AnalyticsReport, AnalyticsSettings, ReportAdmission,
-    admit_report_store,
+    ANALYTICS_NAMESPACE_FILE, AnalyticsSettings, ReportAdmission, admit_report_store,
+    analytics_magpie, analytics_spend,
+    analytics_spend_window::{DAY_MS, Window},
     analytics_t3_snapshots::{SnapshotCache, Snapshots},
 };
 
@@ -251,7 +252,7 @@ impl ManifestCache {
     }
 }
 
-#[derive(PartialEq)]
+#[derive(Clone, PartialEq)]
 struct SpendInputs {
     // A change to any active T3 slice advances the generation so lanes_today
     // is recomputed against the same snapshot as the priced usage.
@@ -266,16 +267,144 @@ struct CachedSpend {
     evaluated_ms: i64,
     next_boundary_ms: i64,
     result: QueryResult,
+    rendered: Mutex<Option<(Arc<analytics_magpie::Billing>, Value)>>,
 }
 
 impl CachedSpend {
+    fn valid(&self, inputs: &SpendInputs, now: i64) -> bool {
+        &self.inputs == inputs && (self.evaluated_ms..self.next_boundary_ms).contains(&now)
+    }
+
+    fn render(
+        &self,
+        window: &Window,
+        now: i64,
+        billing: Arc<analytics_magpie::Billing>,
+    ) -> Result<Value, Value> {
+        let mut rendered = self.rendered.lock().map_err(|_| unavailable("report"))?;
+        if rendered
+            .as_ref()
+            .is_none_or(|(cached, _)| !Arc::ptr_eq(cached, &billing))
+        {
+            let report = render_spend(
+                self.result.clone(),
+                window,
+                self.evaluated_ms,
+                self.inputs.quota.clone(),
+                &billing,
+            )
+            .ok_or_else(|| unavailable("report"))?;
+            *rendered = Some((billing, report));
+        }
+        let mut report = rendered.as_ref().expect("rendered spend").1.clone();
+        refresh_report_clock(&mut report, now).ok_or_else(|| unavailable("report"))?;
+        Ok(report)
+    }
+
+    #[cfg(test)]
     fn get(&self, inputs: &SpendInputs, now: i64) -> Option<QueryResult> {
-        if &self.inputs != inputs || !(self.evaluated_ms..self.next_boundary_ms).contains(&now) {
+        if !self.valid(inputs, now) {
             return None;
         }
         let mut result = self.result.clone();
         refresh_spend_clock(&mut result, now)?;
         Some(result)
+    }
+}
+
+type SpendFlight = Arc<OnceLock<Result<Arc<CachedSpend>, Value>>>;
+
+#[derive(Default)]
+struct SpendCache {
+    default: Option<Arc<CachedSpend>>,
+    windows: VecDeque<(Window, Arc<CachedSpend>)>,
+    flights: Vec<(Window, SpendInputs, SpendFlight)>,
+}
+
+impl SpendCache {
+    fn hit(
+        &self,
+        window: &Window,
+        inputs: &SpendInputs,
+        now: i64,
+        default: bool,
+    ) -> Option<Arc<CachedSpend>> {
+        let cached = if default {
+            self.default.as_ref()
+        } else {
+            self.windows
+                .iter()
+                .rev()
+                .find(|(key, entry)| key == window && entry.inputs == *inputs)
+                .map(|(_, entry)| entry)
+        };
+        cached.filter(|entry| entry.valid(inputs, now)).cloned()
+    }
+
+    fn save(&mut self, window: Window, entry: Arc<CachedSpend>, default: bool) {
+        if default {
+            self.default = Some(entry);
+        } else {
+            self.windows
+                .retain(|(old, cached)| old != &window || cached.inputs != entry.inputs);
+            self.windows.push_back((window, entry));
+            if self.windows.len() > 16 {
+                self.windows.pop_front();
+            }
+        }
+    }
+
+    fn load(
+        cache: &Mutex<Self>,
+        window: &Window,
+        inputs: &SpendInputs,
+        now: i64,
+        default: bool,
+        query: impl Fn() -> Result<QueryResult, Value>,
+    ) -> Result<Arc<CachedSpend>, Value> {
+        loop {
+            let flight = {
+                let mut cache = cache.lock().map_err(|_| unavailable("report_cache"))?;
+                if let Some(hit) = cache.hit(window, inputs, now, default) {
+                    return Ok(hit);
+                }
+                cache
+                    .flights
+                    .iter()
+                    .find(|(w, key, _)| w == window && key == inputs)
+                    .map(|(_, _, flight)| Arc::clone(flight))
+                    .unwrap_or_else(|| {
+                        let flight = Arc::new(OnceLock::new());
+                        cache
+                            .flights
+                            .push((window.clone(), inputs.clone(), Arc::clone(&flight)));
+                        flight
+                    })
+            };
+            let entry = flight.get_or_init(|| {
+                let result = query()?;
+                let next_boundary_ms = spend_watermark(&result)
+                    .unwrap_or(now)
+                    .min(window.watermark(now));
+                Ok(Arc::new(CachedSpend {
+                    inputs: inputs.clone(),
+                    evaluated_ms: now,
+                    next_boundary_ms,
+                    result,
+                    rendered: Mutex::default(),
+                }))
+            });
+            let mut cache = cache.lock().map_err(|_| unavailable("report_cache"))?;
+            cache
+                .flights
+                .retain(|(_, _, running)| !Arc::ptr_eq(running, &flight));
+            let entry = entry.as_ref().map_err(Clone::clone)?;
+            if entry.evaluated_ms == now || entry.valid(inputs, now) {
+                cache.save(window.clone(), Arc::clone(entry), default);
+                return Ok(Arc::clone(entry));
+            }
+            // A caller joining across a watermark needs the newly visible rows.
+        }
     }
 }
 
@@ -290,7 +419,8 @@ pub(crate) struct Reports {
     pilot_events: crate::analytics_pilot_attempts::PilotEvents,
     triage_dir: Option<PathBuf>,
     manifest_cache: ManifestCache,
-    spend_cache: Mutex<Option<CachedSpend>>,
+    spend_cache: Mutex<SpendCache>,
+    magpie_cache: analytics_magpie::Cache,
     snapshots_cache: SnapshotCache,
     pub(crate) task_cache: crate::analytics_tasks::TaskCache,
 }
@@ -322,6 +452,7 @@ impl Reports {
                 .or_else(|| env_path("SEMON_PROMPT_TRIAGE_DIR")),
             manifest_cache: ManifestCache::default(),
             spend_cache: Mutex::default(),
+            magpie_cache: analytics_magpie::Cache::default(),
             snapshots_cache: SnapshotCache::default(),
             task_cache: crate::analytics_tasks::TaskCache::default(),
         })
@@ -418,75 +549,139 @@ impl Reports {
         self.triage_dir.as_deref()
     }
 
-    pub(crate) fn report(&self, report: AnalyticsReport) -> Result<Value, Value> {
+    fn clock() -> Result<i64, Value> {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|now| now.as_millis() as i64)
+            .map_err(|_| unavailable("clock"))
+    }
+
+    fn native_spend_lanes(
+        &self,
+        manifest: &Manifest,
+        inputs: &SpendInputs,
+        earliest: i64,
+    ) -> Value {
+        let Some(projects) = inputs.lanes["projects"].as_object() else {
+            return Value::Null;
+        };
+        let mut native = BTreeMap::new();
+        let mut bytes = 0usize;
+        for (origin, identity) in &manifest.origin_identities {
+            let Some(host) = inputs.hosts[origin].as_str() else {
+                continue;
+            };
+            let prefix = format!("{}:", host.to_ascii_lowercase());
+            let paths: BTreeMap<_, _> = projects
+                .iter()
+                .filter_map(|(key, lane)| Some((key.strip_prefix(&prefix)?, lane.as_str()?)))
+                .collect();
+            if paths.is_empty() {
+                continue;
+            }
+            let index = if let Some(id) = &identity.enrollment_id {
+                if !semon_sessions::machine_id::valid(id) {
+                    continue;
+                }
+                let root = self.store_root.join("received-indexes");
+                let directory = root.join(id);
+                if real_directory(&root).is_err() || real_directory(&directory).is_err() {
+                    continue;
+                }
+                semon_sessions::analytics_index_path(&directory.join("sessions-index.json"))
+            } else {
+                self.index_path.clone()
+            };
+            if !index.parent().is_some_and(|dir| {
+                semon_sessions::read_analytics_namespace(dir)
+                    .ok()
+                    .flatten()
+                    .as_ref()
+                    == Some(origin)
+            }) {
+                continue;
+            }
+            if let Ok(source) = semon_sessions::SqliteAnalyticsInput::open(&index, origin)
+                && let Ok(assignments) = source.workspace_lanes(&paths, earliest)
+            {
+                let mut lanes = BTreeMap::new();
+                for (harness, id, lane) in assignments {
+                    bytes += harness.len() + id.len() + lane.len() + 12;
+                    if bytes > 48 * 1024 {
+                        return Value::Null;
+                    }
+                    lanes.insert(format!("{harness}:{id}"), lane);
+                }
+                native.insert(origin, lanes);
+            }
+        }
+        json!(native)
+    }
+
+    fn spending(&self, params: &BTreeMap<String, String>) -> Result<Value, Value> {
+        let now = Self::clock()?;
+        let window = Window::parse(params, now)?;
         let manifest = self.manifest()?;
-        let hosts = json!(self.hostnames(&manifest));
-        let spend = report == AnalyticsReport::Spend;
-        let lanes = if spend {
-            self.lane_map
+        let inputs = SpendInputs {
+            generation: manifest.generation,
+            hosts: json!(self.hostnames(&manifest)),
+            lanes: self
+                .lane_map
                 .as_deref()
                 .map(read_lanes)
                 .transpose()
                 .map_err(|_| unavailable("lane_map"))?
-                .unwrap_or(Value::Null)
-        } else {
-            Value::Null
-        };
-        let quota = if spend {
-            quota_cache_path()
+                .map_or_else(analytics_spend::peer_lanes, Ok)
+                .map_err(|_| unavailable("lane_map"))?,
+            quota: quota_cache_path()
                 .and_then(|path| read_json(&path, CONFIG_LIMIT).ok())
-                .and_then(parse_quota)
-        } else {
-            None
+                .and_then(parse_quota),
         };
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|_| unavailable("clock"))?;
-        let now = now.as_millis() as i64;
-        let inputs = SpendInputs {
-            generation: manifest.generation,
-            hosts,
-            lanes,
-            quota,
-        };
-        if spend
-            && let Ok(cache) = self.spend_cache.lock()
-            && let Some(result) = cache.as_ref().and_then(|cache| cache.get(&inputs, now))
-        {
-            return render_report(result, true, inputs.quota).ok_or_else(|| unavailable("report"));
-        }
-        let request = report_request(
+        let entry = SpendCache::load(
+            &self.spend_cache,
+            &window,
+            &inputs,
             now,
-            spend,
-            &inputs.hosts,
-            &inputs.lanes,
-            inputs.quota.as_ref(),
-            &manifest,
-        );
-        let result = self.query(&manifest, &request)?;
-        let report = render_report(result.clone(), spend, inputs.quota.clone())
-            .ok_or_else(|| unavailable("report"))?;
-        if let Some(next_boundary_ms) = spend_watermark(&result).filter(|&next| next > now)
-            && let Ok(mut cache) = self.spend_cache.lock()
-        {
-            *cache = Some(CachedSpend {
-                inputs,
-                evaluated_ms: now,
-                next_boundary_ms,
-                result,
-            });
-        }
-        Ok(report)
+            params.is_empty(),
+            || {
+                let baseline = now - 8 * DAY_MS;
+                let earliest = window
+                    .buckets
+                    .iter()
+                    .map(|b| b.start)
+                    .min()
+                    .unwrap_or(baseline)
+                    .min(baseline);
+                let mut inputs = inputs.clone();
+                let lanes = self.native_spend_lanes(&manifest, &inputs, earliest);
+                if lanes.as_object().is_some_and(|map| !map.is_empty()) && inputs.lanes.is_object()
+                {
+                    inputs.lanes["native"] = lanes;
+                }
+                self.query(&manifest, &spend_request(now, &inputs, &manifest, &window))
+            },
+        )?;
+        let date = chrono::DateTime::from_timestamp_millis(now)
+            .ok_or_else(|| unavailable("clock"))?
+            .date_naive();
+        // The query worker and the spend cache lock are released before the
+        // independent Magpie lookup.
+        entry.render(&window, now, self.magpie_cache.get(date))
     }
 }
 
 impl ViewerAnalytics for Reports {
-    fn spend(&self) -> Result<Value, Value> {
-        self.report(AnalyticsReport::Spend)
+    fn spend(&self, params: &BTreeMap<String, String>) -> Result<Value, Value> {
+        self.spending(params)
     }
 
     fn completeness(&self) -> Result<Value, Value> {
-        self.report(AnalyticsReport::Completeness)
+        let now = Self::clock()?;
+        let manifest = self.manifest()?;
+        let hosts = json!(self.hostnames(&manifest));
+        let request = report_request(now, false, &hosts, &Value::Null, None, &manifest);
+        render_report(self.query(&manifest, &request)?, false, None)
+            .ok_or_else(|| unavailable("report"))
     }
 
     fn checkpoints(&self) -> Result<Value, Value> {
@@ -545,6 +740,176 @@ pub(crate) fn unavailable(detail: &str) -> Value {
     )
 }
 
+fn has_usage_rollups(manifest: &Manifest) -> bool {
+    !manifest.rollup_days.is_empty() && manifest.rollups_current() && manifest.task_usage_current()
+}
+
+fn date_key(ms: i64) -> String {
+    semon_asi::schema::dt_from_ms(Some(ms.max(0)))
+}
+
+fn exact_spend_dates(now: i64, manifest: &Manifest) -> BTreeSet<String> {
+    let today = now - now.rem_euclid(DAY_MS);
+    let mut exact: BTreeSet<_> = [
+        today,
+        today - DAY_MS,
+        today - 2 * DAY_MS,
+        now - 7 * DAY_MS,
+        now - 30 * DAY_MS,
+    ]
+    .into_iter()
+    .map(date_key)
+    .collect();
+    // Non-daily boundaries need the original timestamps. An older last turn
+    // can move the quota boundaries to dates outside the rolling UTC week.
+    let today_dt = date_key(today);
+    let has_turn_today = manifest
+        .rollup_days
+        .get(&today_dt)
+        .and_then(|day| day.latest_turn_ms)
+        .is_some_and(|last_turn| last_turn <= now);
+    if !has_turn_today
+        && let Some(last_turn) = manifest
+            .rollup_days
+            .range(..today_dt)
+            .rev()
+            .find_map(|(_, day)| day.latest_turn_ms)
+    {
+        exact.extend([
+            date_key(last_turn - 5 * 3_600_000),
+            date_key(last_turn - 7 * DAY_MS),
+        ]);
+    }
+    let from = date_key(today - 89 * DAY_MS);
+    let to = date_key(now);
+    for (date, day) in manifest.rollup_days.range(from.clone()..=to.clone()) {
+        if !manifest.rollup_pricing_safe(date, day) {
+            exact.insert(date.clone());
+        }
+    }
+    exact.range(from..=to).cloned().collect()
+}
+
+fn curated_request(sql: &str, params: Vec<Value>) -> Request {
+    Request {
+        query: sql
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.starts_with("--"))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        params,
+        timeout_ms: 8_000,
+        limit: 10_000,
+        max_bytes: 4 * 1024 * 1024,
+    }
+}
+
+fn replace_legacy_region(sql: &mut String, label: &str, replacement: &str) {
+    let start = format!("/* legacy {label} begin */");
+    let end = format!("/* legacy {label} end */");
+    let begin = sql.find(&start).expect("start of legacy SQL region");
+    let end = sql[begin..].find(&end).expect("end of legacy SQL region") + begin + end.len();
+    sql.replace_range(begin..end, replacement);
+}
+
+fn spend_request(now: i64, inputs: &SpendInputs, manifest: &Manifest, window: &Window) -> Request {
+    let projected = has_usage_rollups(manifest);
+    let today = now - now.rem_euclid(DAY_MS);
+    let legacy_start = today - 89 * DAY_MS;
+    let detail: BTreeSet<_> = window
+        .scan_dates(now)
+        .chain((0..=7).map(|n| date_key(today - n * DAY_MS)))
+        .collect();
+    let mut from = date_key(legacy_start);
+    if let Some(first) = detail.first() {
+        from = from.min(first.clone());
+    }
+    let mut exact = BTreeSet::new();
+    let mut pricing = include_str!("analytics_spend_detail.sql").to_owned();
+    let mut watermark = include_str!("analytics_spend_watermark.sql").to_owned();
+    let activity = if projected {
+        exact = exact_spend_dates(now, manifest);
+        exact.retain(|date| !detail.contains(date));
+        pricing = pricing.replace("/* detail date list */", "(SELECT json_extract_string(settings, '$.dates[*]') FROM spend_settings)")
+            .replace("/* older exact usage */", "UNION ALL SELECT dt, epoch_ms(epoch_ms(attributed_at)), is_turn,
+                harness_key, model_key, exact, usd, tokens, 1
+                FROM task_usage_cost(CAST($3 AS VARCHAR), CAST($4 AS VARCHAR), $5,
+                     $1, json_extract_string(CAST($9 AS VARCHAR), '$[*]'))")
+            .replace("/* daily usage */", "UNION ALL SELECT dt, CAST(dt AS TIMESTAMP), is_turn, NULL, NULL,
+                exact_usd, coalesce(exact_usd, proxy_usd, turn_usd), tokens, row_count
+                FROM v_usage_daily_cost CROSS JOIN spend_settings
+                WHERE dt BETWEEN CAST(CAST(epoch_ms(CAST($5 AS BIGINT)) AS DATE) AS VARCHAR) AND CAST($4 AS VARCHAR)
+                AND dt NOT IN (SELECT unnest(json_extract_string(CAST($9 AS VARCHAR), '$[*]')))
+                AND dt NOT IN (SELECT unnest(json_extract_string(settings, '$.dates[*]')))");
+        include_str!("analytics_report_activity.sql")
+    } else {
+        // The unprojected snapshot prices the same facts for both the requested
+        // dates and the rolling totals.
+        pricing = pricing.replace("/* detail date list */", "NULL").replace(
+            "/* older exact usage */",
+            "WHERE CAST($9 AS VARCHAR) IS NOT NULL",
+        );
+        watermark = watermark
+            .replace("/* activity watermark begin */", "/* raw activity begin")
+            .replace(
+                "/* activity watermark end */",
+                "raw activity end */
+UNION ALL SELECT epoch_ms(ts), 'activity' FROM observations
+
+                         WHERE ts >= CAST(CAST($8 AS VARCHAR) AS TIMESTAMP) - INTERVAL '7 days'
+",
+            );
+        include_str!("analytics_report_activity_raw.sql")
+    };
+    let mut sql = SPEND_SQL
+        .replace("/* report activity */", activity)
+        .replace("/* report pricing */", &pricing)
+        .replace("/* report watermark */", &watermark)
+        .replace(
+            "/* watermark result */",
+            "UNION ALL SELECT 'watermark', CAST(next_boundary_ms AS VARCHAR) FROM spend_watermark",
+        )
+        .replace(
+            "/* spend breakdowns */",
+            include_str!("analytics_spend_breakdowns.sql"),
+        )
+        .replace(
+            "/* spend breakdowns result */",
+            "UNION ALL SELECT 'detail', CAST(to_json(d) AS VARCHAR) FROM detail_costs d
+             UNION ALL SELECT 'route_steps', CAST(to_json(r) AS VARCHAR) FROM route_payload r",
+        );
+    replace_legacy_region(&mut sql, "lane attribution", "");
+    replace_legacy_region(
+        &mut sql,
+        "lane fields",
+        "NULL AS lane, NULL AS harness, NULL AS model,",
+    );
+    replace_legacy_region(
+        &mut sql,
+        "lane join",
+        "FROM priced p CROSS JOIN spend_bounds WHERE p.ts >= window_start",
+    );
+    curated_request(
+        &sql,
+        vec![
+            json!(now),
+            json!(inputs.hosts.to_string()),
+            json!(from),
+            json!(date_key(now)),
+            json!(legacy_start),
+            json!(inputs.lanes.to_string()),
+            inputs
+                .quota
+                .as_ref()
+                .map_or(Value::Null, |cache| cache["fetched_at_utc"].clone()),
+            json!(date_key(today)),
+            json!(json!(exact).to_string()),
+            json!(json!({"dates": detail, "buckets": window.buckets}).to_string()),
+        ],
+    )
+}
+
 fn report_request(
     now_ms: i64,
     spend: bool,
@@ -576,9 +941,7 @@ fn report_request(
         ]);
     }
     let mut sql = if spend { SPEND_SQL } else { COMPLETENESS_SQL }.to_owned();
-    let current = !manifest.rollup_days.is_empty()
-        && manifest.rollups_current()
-        && manifest.task_usage_current();
+    let current = has_usage_rollups(manifest);
     let (activity, pricing, lane_sql) = if current {
         (
             include_str!("analytics_report_activity.sql"),
@@ -624,41 +987,7 @@ fn report_request(
             "/* pricing lane key */",
             include_str!("analytics_spend_lane_key.sql"),
         );
-        let mut exact: BTreeSet<String> = [
-            today,
-            today - DAY_MS,
-            today - 2 * DAY_MS,
-            now_ms - 7 * DAY_MS,
-            now_ms - 30 * DAY_MS,
-        ]
-        .into_iter()
-        .map(dt)
-        .collect();
-        // The oldest hourly bucket can start two UTC dates ago. The quota
-        // cutoffs only need extra dates when the last observed turn is older.
-        let today_dt = dt(today);
-        let has_turn_today = manifest
-            .rollup_days
-            .get(&today_dt)
-            .and_then(|day| day.latest_turn_ms)
-            .is_some_and(|last_turn| last_turn <= now_ms);
-        if !has_turn_today
-            && let Some(last_turn) = manifest
-                .rollup_days
-                .range(..today_dt)
-                .rev()
-                .find_map(|(_, day)| day.latest_turn_ms)
-        {
-            exact.extend([dt(last_turn - 5 * 3_600_000), dt(last_turn - 7 * DAY_MS)]);
-        }
-        let from = dt(window_start);
-        let to = dt(now_ms);
-        for (date, day) in manifest.rollup_days.range(from.clone()..=to.clone()) {
-            if !manifest.rollup_pricing_safe(date, day) {
-                exact.insert(date.clone());
-            }
-        }
-        let exact: Vec<_> = exact.range(from..=to).collect();
+        let exact = exact_spend_dates(now_ms, manifest);
         params.push(json!(json!(exact).to_string()));
         sql = sql
             .replace(
@@ -681,18 +1010,7 @@ fn report_request(
             "list_value(CAST($3 AS VARCHAR), CAST($4 AS VARCHAR))",
         );
     }
-    Request {
-        query: sql
-            .lines()
-            .map(str::trim)
-            .filter(|line| !line.starts_with("--"))
-            .collect::<Vec<_>>()
-            .join("\n"),
-        params,
-        timeout_ms: 8_000,
-        limit: 10_000,
-        max_bytes: 4 * 1024 * 1024,
-    }
+    curated_request(&sql, params)
 }
 
 pub(crate) fn env_path(name: &str) -> Option<PathBuf> {
@@ -883,6 +1201,47 @@ fn spend_watermark(result: &QueryResult) -> Option<i64> {
     })
 }
 
+fn refresh_report_clock(report: &mut Value, now: i64) -> Option<()> {
+    let generated = chrono::DateTime::from_timestamp_millis(now)?
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let elapsed = now.rem_euclid(DAY_MS);
+    let fraction = (elapsed >= 600_000).then_some(elapsed as f64 / DAY_MS as f64);
+    report["generated_at_utc"] = json!(generated);
+    report["freshness"]["generated_at_utc"] = json!(generated);
+    report["freshness"]["elapsed_day_fraction"] = json!(fraction);
+    report["completeness"]["generated_at_utc"] = json!(generated);
+    for source in report["completeness"]["sources"]
+        .as_object_mut()?
+        .values_mut()
+    {
+        if let Some(last_ingest) = source["last_ingest_utc"].as_str() {
+            let last_ingest = chrono::DateTime::parse_from_rfc3339(last_ingest)
+                .ok()?
+                .timestamp_millis();
+            let minutes = ((now - last_ingest) as f64 / 60_000.0).max(0.0);
+            source["lag_minutes"] = json!((minutes * 100.0).round() / 100.0);
+        }
+    }
+    let today = report["totals"]["today"].clone();
+    let eod = &mut report["totals"]["eod_projection"];
+    eod["elapsed_day_fraction"] = json!(fraction);
+    for (name, field) in [
+        ("exact", "exact_usd"),
+        ("exact_plus_proxy", "exact_plus_proxy_usd"),
+    ] {
+        let projected = fraction.zip(today[field].as_f64()).map(|(f, usd)| usd / f);
+        let baseline = eod[format!("{name}_prev_7d_daily_usd")].as_f64()?;
+        eod[format!("{name}_projected_eod_usd")] = json!(projected);
+        eod[format!("{name}_projected_vs_7d_ratio")] = json!(
+            projected
+                .filter(|_| baseline > 0.0)
+                .map(|cost| cost / baseline)
+        );
+    }
+    Some(())
+}
+
+#[cfg(test)]
 fn refresh_spend_clock(result: &mut QueryResult, now: i64) -> Option<()> {
     const DAY_MS: i64 = 86_400_000;
     let generated = chrono::DateTime::from_timestamp_millis(now)?
@@ -915,6 +1274,47 @@ fn refresh_spend_clock(result: &mut QueryResult, now: i64) -> Option<()> {
         }
     }
     Some(())
+}
+
+fn render_spend(
+    mut result: QueryResult,
+    window: &Window,
+    now: i64,
+    quota: Option<Value>,
+    magpie: &analytics_magpie::Billing,
+) -> Option<Value> {
+    let mut detail = Vec::new();
+    let mut routes = None;
+    result
+        .rows
+        .retain(|row| match row.first().and_then(Value::as_str) {
+            Some("detail") => {
+                detail.push(
+                    row.get(1)
+                        .and_then(Value::as_str)
+                        .and_then(|s| serde_json::from_str(s).ok()),
+                );
+                false
+            }
+            Some("route_steps") => {
+                routes = row
+                    .get(1)
+                    .and_then(Value::as_str)
+                    .and_then(|s| serde_json::from_str(s).ok());
+                false
+            }
+            _ => true,
+        });
+    let mut report = render_report(result, true, quota)?;
+    analytics_spend::enrich(
+        &mut report,
+        window,
+        now,
+        detail.into_iter().collect::<Option<Vec<_>>>()?,
+        routes,
+        magpie,
+    )?;
+    Some(report)
 }
 
 fn render_report(result: QueryResult, spend: bool, cached: Option<Value>) -> Option<Value> {
@@ -1005,7 +1405,7 @@ fn render_report(result: QueryResult, spend: bool, cached: Option<Value>) -> Opt
         entries
     };
     Some(json!({
-        "schema": "semon-analytics-spend/v1",
+        "schema": "semon-analytics-spend/v2",
         "date_utc": freshness["date_utc"],
         "generated_at_utc": freshness["generated_at_utc"],
         "snapshot": result.snapshot,

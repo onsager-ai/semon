@@ -80,12 +80,14 @@ that supplied the published enrollments.
 `semon receive --cache PATH` serves the same JSON through
 `GET /api/analytics/spend` and `GET /api/analytics/completeness`. Send the
 read token issued by `semon token --dir DIR` in the `Authorization: Bearer`
-header. The endpoints take no URL arguments. A receiver started before
-materialization returns `503 capability_unavailable` until a snapshot is
+header. Spend accepts calendar-window query parameters. A receiver started
+before materialization returns `503 capability_unavailable` until a snapshot is
 available. Responses carry `Cache-Control: no-store`. The completeness report
 lists the latest published timestamp and lag in minutes (rounded to two decimal
 places) for Claude, Codex, Antigravity, Kiro, and T3 under `sources`. Both
 fields are null when the source has no timestamp.
+The [spend API reference](docs/reference/analytics-spend.md) covers calendar
+windows, billing estimates, and quota headroom.
 
 `GET /api/analytics/owner-interactions` reports per-host T3 owner interaction
 counts from the published ASI snapshot. On `semon receive`, use a read Bearer

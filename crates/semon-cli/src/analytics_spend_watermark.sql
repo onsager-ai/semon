@@ -1,9 +1,11 @@
 , spend_events AS (
     SELECT epoch_ms(ts) AS stamp, 'usage' AS kind FROM priced_raw
+    /* activity watermark begin */
     UNION ALL
     SELECT unnest(event_ms), 'activity' FROM slices
     WHERE dt IN (CAST($8 AS VARCHAR), strftime(epoch_ms(CAST($1 AS BIGINT)) - INTERVAL '1 day', '%Y-%m-%d'),
                  strftime(epoch_ms(CAST($1 AS BIGINT)) - INTERVAL '7 days', '%Y-%m-%d'))
+    /* activity watermark end */
     UNION ALL
     SELECT epoch_ms(requested_at), 't3' FROM fact_t3_run
 ), spend_watermark AS (

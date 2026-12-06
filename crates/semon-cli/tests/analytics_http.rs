@@ -2,9 +2,9 @@
 
 use std::{
     io::{BufRead, BufReader, Read, Write},
-    net::TcpStream,
+    net::{TcpListener, TcpStream},
     path::Path,
-    process::{Child, Output, Stdio},
+    process::{Child, Command, Output, Stdio},
     sync::mpsc,
     thread,
     time::Duration,
@@ -545,11 +545,21 @@ struct Receiver {
 
 impl Receiver {
     fn start(home: &fixture::Fixture, dir: &Path, cache: &Path) -> Self {
+        Self::start_with(home, dir, cache, |_| {})
+    }
+
+    fn start_with(
+        home: &fixture::Fixture,
+        dir: &Path,
+        cache: &Path,
+        configure: impl FnOnce(&mut Command),
+    ) -> Self {
         let mut command = home.command(SEMON);
         let lane_map = home.root.join("semon-state/agent-workbench/lane-map.json");
         if lane_map.is_file() {
             command.env("SEMON_LANE_MAP", lane_map);
         }
+        configure(&mut command);
         let mut child = command
             .args(["receive", "--listen", "127.0.0.1:0", "--dir"])
             .arg(dir)
@@ -726,7 +736,7 @@ fn successful(output: Output) -> Vec<u8> {
 
 fn stable_report(mut value: Value) -> Value {
     value.as_object_mut().unwrap().remove("generated_at_utc");
-    let completeness = if value["schema"] == "semon-analytics-spend/v1" {
+    let completeness = if value["schema"] == "semon-analytics-spend/v2" {
         let freshness = value["freshness"].as_object_mut().unwrap();
         freshness.remove("generated_at_utc");
         freshness.remove("elapsed_day_fraction");
@@ -756,7 +766,7 @@ fn stable_report(mut value: Value) -> Value {
 }
 
 fn assert_report_freshness(report: &Value) {
-    let completeness = if report["schema"] == "semon-analytics-spend/v1" {
+    let completeness = if report["schema"] == "semon-analytics-spend/v2" {
         let clock = report["generated_at_utc"].as_str().unwrap();
         let hours: f64 = clock[11..13].parse().unwrap();
         let minutes: f64 = clock[14..16].parse().unwrap();
@@ -788,6 +798,133 @@ fn assert_report_freshness(report: &Value) {
         let source = &sources[provider];
         assert_eq!(source.get("last_ingest_utc"), Some(&Value::Null));
         assert_eq!(source.get("lag_minutes"), Some(&Value::Null));
+    }
+}
+
+#[test]
+fn spend_http_reuses_magpie_and_only_publishes_harness_billing_and_sanitized_quotas() {
+    let home = fixture::Fixture::new();
+    let cache = home.root.join("analytics-state/index.json");
+    let dir = home.root.join("receiver");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let current_date = Utc::now().date_naive();
+    let start = current_date - Days::new(7);
+    let (calls_tx, calls_rx) = mpsc::channel();
+    let server = thread::spawn(move || {
+        for _ in 0..3 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(&stream);
+            let mut request = String::new();
+            reader.read_line(&mut request).unwrap();
+            let has_auth = reader
+                .lines()
+                .map_while(Result::ok)
+                .take_while(|line| !line.is_empty())
+                .any(|line| line.eq_ignore_ascii_case("authorization: Bearer fixture-read"));
+            assert!(has_auth);
+            let body = if request.contains("period=today") {
+                json!({"total": 1, "rows": [{"t": format!("{current_date}T00:00:00Z"),
+                    "provider":"typesafe", "access":"api", "agent":"claude", "cost":70.0}]})
+            } else if request.contains("period=30d") {
+                assert!(request.contains("provider=openrouter"));
+                json!({"total": 3, "rows": [
+                    {"t":format!("{current_date}T00:00:00Z"),"provider":"openrouter","access":"api","cost":70.0},
+                    {"t":format!("{start}T00:00:00Z"),"provider":"openrouter","access":"api","cost":7.0},
+                    {"t":format!("{}T23:59:59Z", start - Days::new(1)),"provider":"openrouter","access":"api","cost":70.0},
+                ]})
+            } else {
+                assert!(request.contains("/v1/magpie/quotas"));
+                json!({"data": [
+                    {"provider":"copilot","kind":"subscription","user":"redacted@example.invalid", "account":"hidden-id",
+                     "windows":[{"name":"Premium requests","used":-0.0,"remaining":100,"amount":5,"limit":10,"unit":"requests"}]},
+                    {"provider":"kiro","kind":"subscription",
+                     "windows":[{"name":"Credits","amount":10,"limit":20,"unit":"credits"}]}
+                ]})
+            }.to_string();
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+            calls_tx.send(()).unwrap();
+        }
+    });
+    home.write("magpie.hdr", b"Authorization: Bearer fixture-read");
+    let receiver = Receiver::start_with(&home, &dir, &cache, |command| {
+        command
+            .env("SEMON_MAGPIE_TEST_HTTP", "1")
+            .env("SEMON_MAGPIE_URL", format!("{base}/usage"))
+            .env("SEMON_MAGPIE_HEADER_FILE", home.root.join("magpie.hdr"));
+    });
+    let credentials = String::from_utf8(successful(
+        home.command(SEMON)
+            .args(["token", "--dir"])
+            .arg(&dir)
+            .output()
+            .unwrap(),
+    ))
+    .unwrap();
+    let bearer = credentials
+        .lines()
+        .find_map(|line| line.split_once("?t=").map(|(_, token)| token))
+        .unwrap();
+    successful(
+        home.command(SEMON)
+            .args(["analytics", "materialize", "--all", "--proc-root"])
+            .arg(home.root.join("empty-proc"))
+            .arg("--cache")
+            .arg(&cache)
+            .arg("--machines")
+            .arg(&dir)
+            .env("SEMON_PRICING_REFRESH", "off")
+            .output()
+            .unwrap(),
+    );
+    let path = "/api/analytics/spend";
+    let cold = receiver.request("GET", path, &receiver.address, Some(bearer));
+    assert_eq!(cold.status, 200, "{}", cold.body);
+    let cash = &cold.body["billing_headline"]["metered_cash"];
+    assert_eq!(cash["today_usd"], 0.0);
+    assert_eq!(cash["prev_7d_daily_avg_usd"], 1.0);
+    assert_eq!(cash["routes"][0]["route"], "magpie:openrouter");
+    let plans = cold.body["billing_headline"]["subscription_plans"]
+        .as_array()
+        .unwrap();
+    assert_eq!(plans.len(), 4);
+    assert!(
+        plans[1..]
+            .iter()
+            .all(|plan| plan["status"] == "price_not_recorded" && plan["monthly_usd"].is_null())
+    );
+    let quotas = &cold.body["quota_headroom"];
+    assert_eq!(
+        quotas[0]["used_pct"].as_f64().unwrap().to_bits(),
+        0.0f64.to_bits()
+    );
+    assert_eq!(quotas[0]["remaining_pct"], 100.0);
+    assert!(quotas[0].get("credits_used").is_none());
+    assert_eq!(quotas[1]["credits_used"], 10.0);
+    let json = cold.body.to_string();
+    for private in ["example.invalid", "hidden-id", "fixture-read", "cash-burn"] {
+        assert!(!json.contains(private));
+    }
+    for _ in 0..3 {
+        calls_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    }
+    server.join().unwrap();
+    // The mock has closed. Both report keys still share the successful TTL lookup.
+    for suffix in ["", "?range=7d"] {
+        let warm = receiver.request(
+            "GET",
+            &format!("{path}{suffix}"),
+            &receiver.address,
+            Some(bearer),
+        );
+        assert_eq!(warm.status, 200);
+        assert_eq!(warm.body["billing_headline"]["metered_cash"], *cash);
+        assert_eq!(warm.body["quota_headroom"], *quotas);
     }
 }
 
@@ -893,6 +1030,71 @@ fn receiver_admits_only_read_bearers_and_picks_up_a_published_snapshot() {
             .unwrap(),
     );
 
+    for query in [
+        "range=7d&granularity=hour&tz=UTC",
+        "range=30d&granularity=day&tz=Asia%2FShanghai",
+        "from=2026-10-02&to=2026-10-03&granularity=day",
+        "date=2026-10-03&tz=%2B08%3A00",
+    ] {
+        let reply = receiver.request(
+            "GET",
+            &format!("/api/analytics/spend?{query}"),
+            local,
+            credential,
+        );
+        assert_eq!(reply.status, 200, "{query}: {}", reply.body);
+        assert_eq!(reply.body["schema"], "semon-analytics-spend/v2");
+        assert!(reply.body["window"]["buckets"].is_array());
+        assert!(reply.body["window"]["prior_comparable"].is_object());
+        assert_eq!(
+            reply.body["billing_headline"]["metered_cash"]["today_usd"],
+            Value::Null
+        );
+        assert_eq!(reply.body["quota_headroom"], json!([]));
+        assert!(!reply.body["digest"].to_string().contains("cash-burn"));
+    }
+    for query in [
+        "range=30d&granularity=hour",
+        "range=1d",
+        "range=today&date=2026-10-03",
+        "date=2026-02-30",
+        "from=2026-01-01",
+        "from=2026-01-01&to=2026-04-01",
+        "from=2026-10-03&to=2026-10-02",
+        "tz=Asia%2FNoSuchPlace",
+        "tz=%2B24%3A00",
+        "tz=UTC&tz=UTC",
+    ] {
+        let reply = receiver.request(
+            "GET",
+            &format!("/api/analytics/spend?{query}"),
+            local,
+            credential,
+        );
+        assert_eq!(reply.status, 400, "{query}: {}", reply.body);
+        assert_eq!(reply.body["error"]["code"], "invalid_argument");
+    }
+    let markdown = successful(
+        home.command(SEMON)
+            .args([
+                "analytics",
+                "spend",
+                "--range",
+                "today",
+                "--format",
+                "markdown",
+                "--cache",
+            ])
+            .arg(&cache)
+            .env("SEMON_NO_MAGPIE", "1")
+            .output()
+            .unwrap(),
+    );
+    let markdown = String::from_utf8(markdown).unwrap();
+    assert!(markdown.contains("Metered cash"));
+    assert!(markdown.contains("Top drivers"));
+    assert!(!markdown.contains("cash-burn"));
+
     for report in ["spend", "completeness"] {
         let path = format!("/api/analytics/{report}");
         let cli: Value = serde_json::from_slice(&successful(
@@ -905,7 +1107,8 @@ fn receiver_admits_only_read_bearers_and_picks_up_a_published_snapshot() {
                 .unwrap(),
         ))
         .unwrap();
-        assert_eq!(cli["schema"], format!("semon-analytics-{report}/v1"));
+        let version = if report == "spend" { "v2" } else { "v1" };
+        assert_eq!(cli["schema"], format!("semon-analytics-{report}/{version}"));
         assert_report_freshness(&cli);
         for host in [local.as_str(), PUBLIC_HOST] {
             let reply = receiver.request("GET", &path, host, credential);
