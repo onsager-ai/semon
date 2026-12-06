@@ -345,13 +345,25 @@ class WarehouseStepsTruncated(Exception):
 
 
 def query(semon, sql, params, *, cache=None):
-    command = [semon, "query", "sql", sql, "--timeout-ms", "5000", "--limit", "10000",
+    command = [semon, "query", "sql", sql, "--timeout-ms", "10000", "--limit", "10000",
                "--params", json.dumps(list(params))]
     if cache is not None:
         command.extend(["--cache", cache])
-    result = subprocess.run(command, capture_output=True, text=True, timeout=10)
+    # Give the CLI time to report its own deadline before Python stops it.
+    result = subprocess.run(command, capture_output=True, text=True, timeout=12)
     if result.returncode:
-        raise ValueError(result.stderr.strip() or f"ASI query exited with code {result.returncode}")
+        summary = result.stderr.strip() or f"ASI query exited with code {result.returncode}"
+        if len(result.stdout) <= 4096:
+            try:
+                payload = json.loads(result.stdout)
+            except (json.JSONDecodeError, RecursionError):
+                payload = None
+            error = payload.get("error") if isinstance(payload, dict) else None
+            if isinstance(error, dict):
+                code, message = error.get("code"), error.get("message")
+                if isinstance(code, str) and code and isinstance(message, str) and message:
+                    summary = f"{summary} ({code}: {message})"
+        raise ValueError(summary)
     data = json.loads(result.stdout)
     if "error" in data:
         raise ValueError(data["error"])
