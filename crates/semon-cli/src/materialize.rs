@@ -564,6 +564,8 @@ impl Materialization<'_> {
                     next_local_scan = started.elapsed().saturating_add(options.local_scan);
                 }
                 progress.notifier.watchdog_force("sessions finished");
+                // Poll all origins even without a wake, including receipt-only
+                // changes that leave the native Index revision unchanged.
                 next_sessions = started.elapsed().saturating_add(options.poll);
                 // The pass only covers inputs discovered before or during it.
                 // A newer notification gets its own window.
@@ -1361,6 +1363,9 @@ fn drain_targets<'a>(
         config.storage_namespace = machine.to_owned();
         config.machine_display_name = target.display_name.clone();
         config.origin_identity = Some(target.identity.clone());
+        config.magpie_cache_receipts = target
+            .received
+            .map(ReceivedAnalyticsSource::magpie_cache_receipts_path);
         config.input_budget = args.input_budget;
         config.control = control.clone();
         config.compact_after_publish = false;

@@ -99,6 +99,8 @@ pub struct AnalyticsWriterConfig {
     pub storage_namespace: String,
     pub machine_display_name: Option<String>,
     pub origin_identity: Option<semon_asi::store::OriginIdentity>,
+    /// Receipt snapshot for a received origin. None selects local Magpie routing.
+    pub magpie_cache_receipts: Option<PathBuf>,
     /// Read-only native Event Index path.
     pub index_path: PathBuf,
     /// Root that contains `analytics.lock` and the `analytics/` directory.
@@ -131,6 +133,7 @@ impl AnalyticsWriterConfig {
             storage_namespace: "local".into(),
             machine_display_name: None,
             origin_identity: None,
+            magpie_cache_receipts: None,
             index_path: index_path.into(),
             store_root: store_root.into(),
             interval: DEFAULT_ANALYTICS_WRITER_INTERVAL,
@@ -658,6 +661,7 @@ impl Owner {
                 &options,
                 &config.namespace,
                 &config.storage_namespace,
+                config.magpie_cache_receipts.as_deref(),
                 store
                     .manifest()
                     .checkpoints
@@ -683,6 +687,7 @@ impl Owner {
                     &options,
                     &config.namespace,
                     &config.storage_namespace,
+                    config.magpie_cache_receipts.as_deref(),
                     config.control.clone(),
                 )
                 .map(|input| {
@@ -884,7 +889,11 @@ fn maintain_snapshot_with_control(
 
 #[cfg(test)]
 fn open_semantic_input(config: &AnalyticsWriterConfig) -> rusqlite::Result<SqliteAnalyticsInput> {
-    SqliteAnalyticsInput::open(&config.index_path, &config.namespace)
+    SqliteAnalyticsInput::open_with_receipts(
+        &config.index_path,
+        &config.namespace,
+        config.magpie_cache_receipts.as_deref(),
+    )
 }
 
 fn start_thread<C, I>(

@@ -1253,6 +1253,55 @@ fn magpie_receipts_change_warehouse_billing_evidence() {
 }
 
 #[test]
+fn received_receipt_pairs_replace_unrelated_local_pairs_in_one_delta() {
+    let fixture = Fixture::new("received-magpie");
+    fixture.seed("routed");
+    fixture.seed("direct");
+    fixture.admit();
+    let path = fixture.root.join(crate::MAGPIE_CACHE_RECEIPTS_FILE);
+    fs::write(
+        &path,
+        br#"{"version":1,"pairs":{"receiver-only":["receiver-response"]}}"#,
+    )
+    .unwrap();
+    let open = || {
+        WarehouseAnalyticsInput::open_for_with_control(
+            &fixture.options,
+            NAMESPACE,
+            "local",
+            Some(&path),
+            Default::default(),
+        )
+        .unwrap()
+        .with_bounded_drain(true)
+    };
+    let initial = open().read_admitted(None, InputBudget::default()).unwrap();
+    let saved = decode_checkpoint(&initial.checkpoint).unwrap();
+    assert!(initial.complete);
+    fs::write(&path, br#"{"version":1,"pairs":{"routed":["routed-1"]}}"#).unwrap();
+
+    let mut input = open();
+    assert!(matches!(
+        input.resume_bounds(&saved),
+        Ok(Drain::Delta { base, through, before: None }) if base == through
+    ));
+    let next = input
+        .read_admitted(Some(&initial.checkpoint), BUDGET)
+        .unwrap();
+    assert!(next.complete);
+    assert_eq!(next.reconciliation, Reconciliation::Incremental);
+    assert_eq!(
+        decode_checkpoint(&next.checkpoint).unwrap().inventory_walks,
+        saved.inventory_walks
+    );
+    assert!(matches!(
+        next.changes.as_slice(),
+        [SessionChange::SourceRestored { .. }, SessionChange::Admitted(session)]
+            if session.session.native_session_id == "routed" && session.steps[0].billing.cache_unknown
+    ));
+}
+
+#[test]
 fn changed_magpie_receipts_only_reproject_their_owners() {
     let fixture = Fixture::new("magpie-incremental");
     fixture.seed("routed");

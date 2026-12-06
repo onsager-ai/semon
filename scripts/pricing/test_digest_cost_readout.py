@@ -2689,6 +2689,13 @@ class DigestCostReadoutTests(unittest.TestCase):
         self.assertEqual(lines[headline + 1],
                          "Kiro cache_unknown (excluded from ratio): today $0.20–$4.00 ($2.10 midpoint) "
                          "· prev 7d $20.00–$400.00/day ($210.00/day midpoint).")
+        self.assertEqual(lines[headline + 2],
+                         "Kiro cache_unknown by day: 2026-12-01 $140.00–$2,800.00 ($1,470.00 mid), "
+                         "2026-12-02 $0.20–$4.00 ($2.10 mid)")
+        empty = io.StringIO()
+        with redirect_stdout(empty):
+            digest.render_markdown(readout(rows, meta))
+        self.assertNotIn("Kiro cache_unknown by day:", empty.getvalue())
 
     def test_eod_projection_guards_midnight_empty_and_out_of_day(self):
         report = readout([], [FACT_TS, None, 0.0, FACT_TS, None])

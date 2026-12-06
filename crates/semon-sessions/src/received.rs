@@ -82,6 +82,10 @@ impl ReceivedAnalyticsSource {
         self.incoming_root.join("t3-telemetry.json")
     }
 
+    pub fn magpie_cache_receipts_path(&self) -> PathBuf {
+        self.incoming_root.join(crate::MAGPIE_CACHE_RECEIPTS_FILE)
+    }
+
     /// Publish current receiver facts to the shared index's facts path.
     /// Call while holding the analytics writer lock for this cache.
     pub fn sync_analytics_facts(&self) -> io::Result<()> {

@@ -2423,6 +2423,227 @@ fn late_claude_continuation_counts_usage_once() {
 }
 
 #[test]
+fn received_magpie_receipts_update_only_their_session_without_native_bytes() {
+    use semon_asi::schema::FACT_STEP;
+    use semon_push::receiver::{Endpoint, Receiver};
+    use semon_sessions::origin_projection::{InventoryWalks, checkpoint_status};
+    use serde_json::json;
+    use std::time::{Duration, Instant};
+
+    let home = receiver_fixture();
+    let store = home.root.join("state/analytics-store");
+    let routed = "00000000-0000-4000-8000-000000000001";
+    let direct = "00000000-0000-4000-8000-000000000003";
+    #[cfg(feature = "asi-query")]
+    {
+        use semon_sessions::pricing::parity::{adapt, persist};
+
+        // Read-time pricing needs a dated observation before the fixture usage.
+        let mut table = adapt(
+            include_bytes!("../../semon-sessions/src/pricing/fixtures/models-dev.json"),
+            1,
+        )
+        .unwrap();
+        table.observe_rates(None).unwrap();
+        persist(
+            &home
+                .root
+                .join("semon-state/semon/models-dev-rate-history.json"),
+            &table,
+        )
+        .unwrap();
+    }
+    for (id, message) in [(routed, "msg_routed"), (direct, "msg_direct")] {
+        let user = json!({
+            "type": "user", "uuid": format!("{id}-prompt"), "sessionId": id,
+            "timestamp": "2026-10-03T08:00:00Z",
+            "message": {"role": "user", "content": "Synthetic request"}
+        });
+        let assistant = json!({
+            "type": "assistant", "uuid": format!("{id}-reply"), "sessionId": id,
+            "parentUuid": format!("{id}-prompt"), "timestamp": "2026-10-03T08:00:01Z",
+            "message": {"id": message, "role": "assistant", "model": "claude-sonnet-4-5-20250929",
+                       "content": [{"type": "text", "text": "Synthetic reply"}],
+                       "usage": {"input_tokens": 100000, "output_tokens": 1000,
+                                 "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0}}
+        });
+        home.write(
+            &format!("received/machines/{OWNER_MACHINE}/claude/projects/fixture/{id}.jsonl"),
+            format!("{user}\n{assistant}\n").as_bytes(),
+        );
+    }
+    home.write(
+        "local-routing/usage.jsonl",
+        json!({"session":direct,"response_id":"msg_direct","cache_unknown":true})
+            .to_string()
+            .as_bytes(),
+    );
+    let command = || {
+        let mut cmd = home.command(env!("CARGO_BIN_EXE_semon"));
+        cmd.env("SEMON_MAGPIE_ROUTING_DIR", home.root.join("local-routing"))
+            .env("SEMON_PRICING_REFRESH", "off")
+            .args([
+                "analytics",
+                "materialize",
+                "--all",
+                "--machines",
+                "received",
+                "--no-local",
+                "--exclude-machine",
+                HOST_MACHINE,
+                "--exclude-machine",
+                LOCAL_MIRROR,
+                "--cache",
+                "state/index.json",
+            ]);
+        cmd
+    };
+    let first = command().output().unwrap();
+    assert_success(first);
+    let mut before = semon_asi::read_manifest(&store).unwrap().unwrap();
+    let namespace = before.checkpoints.keys().next().unwrap().clone();
+    assert_eq!(before.checkpoints.len(), 1);
+    let live_before = semon_asi::read_live_map(&store, &before).unwrap();
+    let session_uid = format!("{namespace}/claude/{routed}");
+    let direct_uid = format!("{namespace}/claude/{direct}");
+    let column = |name| {
+        FACT_STEP
+            .columns
+            .iter()
+            .filter(|c| c.name != "_gen")
+            .position(|c| c.name == name)
+            .unwrap()
+    };
+    let flagged = |uid: &str| {
+        let rows = live_rows(&store);
+        rows["fact_step"]
+            .iter()
+            .find(|row| row[column("session_uid")] == uid)
+            .unwrap()[column("cache_unknown")]
+        .parse::<bool>()
+        .unwrap()
+    };
+    assert!(!flagged(&session_uid));
+    assert!(!flagged(&direct_uid));
+    #[cfg(feature = "asi-query")]
+    let assert_price_basis = |cache_unknown| {
+        use semon_asi::query;
+        let mut query = query::Request::new(format!(
+            "SELECT cache_unknown, exact_usd, proxy_usd FROM v_step_cost WHERE session_uid = '{session_uid}'"
+        ));
+        query.timeout_ms = 10_000;
+        let rows = query::run(Path::new(env!("CARGO_BIN_EXE_semon")), &store, &query)
+            .unwrap()
+            .rows;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0][0], cache_unknown);
+        let (charged, empty) = if cache_unknown { (2, 1) } else { (1, 2) };
+        assert!(
+            rows[0][charged].as_f64().is_some_and(|usd| usd > 0.0),
+            "expected positive cost with cache_unknown={cache_unknown}: {:?}",
+            rows[0]
+        );
+        assert!(rows[0][empty].is_null());
+    };
+    #[cfg(feature = "asi-query")]
+    assert_price_basis(false);
+
+    // Reproduce a completed checkpoint written with the receiver's local
+    // receipts, including a session absent from this remote Index.
+    let checkpoint = before.checkpoints.get_mut(&namespace).unwrap();
+    let mut saved: serde_json::Value = serde_json::from_str(checkpoint).unwrap();
+    saved["cache_receipts"] = json!({"receiver-only": ["msg_receiver_only"]});
+    saved.as_object_mut().unwrap().remove("inventory_walks");
+    *checkpoint = saved.to_string();
+    fs::write(
+        store.join("analytics/manifest.json"),
+        serde_json::to_vec(&before).unwrap(),
+    )
+    .unwrap();
+    let receiver = Receiver::new(home.root.join("received")).unwrap();
+    let post = |pairs: serde_json::Value| {
+        let body = json!({"version": 1, "pairs": pairs}).to_string();
+        assert_eq!(
+            receiver
+                .handle(
+                    OWNER_MACHINE,
+                    Endpoint::MagpieCacheReceipts,
+                    body.as_bytes()
+                )
+                .status,
+            200
+        );
+    };
+    post(json!({(routed): ["msg_routed"]}));
+    let second = command().output().unwrap();
+    assert!(!String::from_utf8_lossy(&second.stderr).contains("full_inventory_"));
+    assert_success(second);
+
+    let after = semon_asi::read_manifest(&store).unwrap().unwrap();
+    let live_after = semon_asi::read_live_map(&store, &after).unwrap();
+    assert!(live_after[&session_uid] > live_before[&session_uid]);
+    assert_eq!(live_after[&direct_uid], live_before[&direct_uid]);
+    let walks = |manifest: &semon_asi::Manifest| {
+        checkpoint_status(&manifest.checkpoints[&namespace])
+            .unwrap()
+            .inventory_walks
+            .unwrap_or_default()
+    };
+    assert_eq!(walks(&after), InventoryWalks::default());
+    assert!(flagged(&session_uid));
+    assert!(!flagged(&direct_uid));
+    #[cfg(feature = "asi-query")]
+    assert_price_basis(true);
+
+    let stdout_path = home.root.join("watch.stdout");
+    let stderr_path = home.root.join("watch.stderr");
+    let mut watcher = command()
+        .args(["--watch", "--poll-secs", "1"])
+        .stdout(fs::File::create(&stdout_path).unwrap())
+        .stderr(fs::File::create(&stderr_path).unwrap())
+        .spawn()
+        .unwrap();
+    let wait_for = |ready: &mut dyn FnMut() -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < deadline {
+            if ready() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        false
+    };
+    let mut idle = || fs::read_to_string(&stdout_path).is_ok_and(|out| out.contains("status=idle"));
+    let started = wait_for(&mut idle);
+    let mut committed = || {
+        semon_asi::read_manifest(&store).is_ok_and(|latest| {
+            latest.is_some_and(|latest| {
+                latest.checkpoints[&namespace] != after.checkpoints[&namespace]
+            })
+        })
+    };
+    let updated = if started {
+        // Calling the receiver directly writes the snapshot without the HTTP
+        // wake signal. The supervisor must pick it up on its next poll.
+        post(json!({}));
+        wait_for(&mut committed)
+    } else {
+        false
+    };
+    let _ = watcher.kill();
+    watcher.wait().unwrap();
+    let stderr = fs::read_to_string(&stderr_path).unwrap();
+    assert!(
+        started && updated,
+        "watch did not materialize the receipt change: {stderr}"
+    );
+    assert!(!stderr.contains("full_inventory_"));
+    assert!(!flagged(&session_uid));
+    let final_manifest = semon_asi::read_manifest(&store).unwrap().unwrap();
+    assert_eq!(walks(&final_manifest), InventoryWalks::default());
+}
+
+#[test]
 fn materialization_logs_and_counts_a_full_inventory_fallback_once() {
     use semon_asi::{Store, Update};
     use semon_sessions::origin_projection::checkpoint_status;
