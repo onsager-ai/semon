@@ -814,32 +814,46 @@ fn spend_request(now: i64, inputs: &SpendInputs, manifest: &Manifest, window: &W
     {
         from = first.clone();
     }
-    let mut exact = BTreeSet::new();
+    let mut pricing_dates = Value::Null;
     let mut pricing = include_str!("analytics_spend_detail.sql").to_owned();
-    let mut watermark = include_str!("analytics_spend_watermark.sql").to_owned();
+    let mut watermark = include_str!("analytics_spend_watermark.sql")
+        .replace("FROM priced_raw", "FROM priced WHERE has_event_time");
     let activity = if projected {
-        exact = exact_spend_dates(now, manifest);
-        exact.retain(|date| !detail.contains(date));
+        watermark = watermark
+            .replace("/* activity watermark begin */", "")
+            .replace("/* activity watermark end */", "");
+        let exact = exact_spend_dates(now, manifest);
+        let outside_detail: Vec<_> = exact.difference(&detail).collect();
+        // The detail scan already supplies exact dates within its range. Use
+        // timestamped task usage for the remaining exact dates, and daily
+        // buckets for dates that do not need original timestamps.
         pricing = pricing
             .replace(
                 "/* detail date list */",
                 "json_extract_string($10::VARCHAR, '$.dates[*]')",
             )
             .replace(
-                "/* older exact usage */",
-                "UNION ALL SELECT dt, epoch_ms(epoch_ms(attributed_at)), is_turn,
-                exact, usd, tokens, 1 FROM task_usage_cost(epoch_ms($5::BIGINT)::DATE::VARCHAR, $4::VARCHAR,
-                $5, $1, (SELECT exact_dates FROM spend_settings))",
+                "/* exact detail usage */",
+                "WHERE dt IN (SELECT unnest(exact_dates) FROM spend_settings)",
             )
             .replace(
                 "/* daily usage */",
                 "UNION ALL SELECT dt, CAST(dt AS TIMESTAMP), is_turn,
-                exact_usd, coalesce(exact_usd, proxy_usd, turn_usd), tokens, row_count
+                exact_usd, coalesce(exact_usd, proxy_usd, turn_usd), tokens, row_count, false
                 FROM v_usage_daily_cost
                 WHERE dt BETWEEN epoch_ms($5::BIGINT)::DATE::VARCHAR AND $4::VARCHAR
-                AND dt NOT IN (SELECT unnest(exact_dates) FROM spend_settings)
-                AND dt NOT IN (SELECT unnest(detail_dates) FROM spend_settings)",
+                AND dt NOT IN (SELECT unnest(exact_dates) FROM spend_settings)",
             );
+        if !outside_detail.is_empty() {
+            pricing = pricing.replace(
+                "/* older exact usage */",
+                "UNION ALL SELECT dt, epoch_ms(epoch_ms(attributed_at)), is_turn,
+                exact, usd, tokens, 1, true FROM task_usage_cost(epoch_ms($5::BIGINT)::DATE::VARCHAR, $4::VARCHAR,
+                $5, $1, json_extract_string($9::VARCHAR, '$.outside_detail[*]'))",
+            );
+        }
+        pricing_dates =
+            json!(json!({"exact": exact, "outside_detail": outside_detail}).to_string());
         include_str!("analytics_report_activity.sql")
     } else {
         // The unprojected snapshot prices the same facts for both the requested
@@ -892,7 +906,7 @@ UNION ALL SELECT epoch_ms(ts), 'activity' FROM observations
     replace_legacy_region(
         &mut sql,
         "lane join",
-        "FROM priced p CROSS JOIN spend_bounds WHERE p.ts >= window_start",
+        "FROM priced p CROSS JOIN spend_bounds WHERE p.ts BETWEEN window_start AND now_utc",
     );
     let (phase, grain) = window.compaction_grid();
     let mut request = curated_request(
@@ -909,7 +923,7 @@ UNION ALL SELECT epoch_ms(ts), 'activity' FROM observations
                 .as_ref()
                 .map_or(Value::Null, |cache| cache["fetched_at_utc"].clone()),
             json!(date_key(today)),
-            json!(json!(exact).to_string()),
+            pricing_dates,
             json!(json!({"dates": detail, "buckets": window.buckets}).to_string()),
             json!(phase),
             json!(grain),

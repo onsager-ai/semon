@@ -1,6 +1,7 @@
 , compact_facts AS (
-    SELECT p.dt, epoch_ms(p.ms - (((p.ms - $11) % $12 + $12) % $12)) AS ts,
+    SELECT epoch_ms(p.ms - (((p.ms - $11) % $12 + $12) % $12)) AS ts,
            CASE WHEN p.ts >= today THEN 'today' WHEN p.ts >= today - INTERVAL '7 days' THEN 'week' END AS legacy,
+           CASE WHEN legacy IS NOT NULL AND p.cache_unknown THEN p.dt END AS kiro_dt,
            p.lane, p.native_workspace, p.harness_key, p.model, p.cache_unknown,
            CASE WHEN legacy IS NOT NULL THEN p.method END AS method,
            CASE WHEN legacy IS NOT NULL AND p.method = 'unpriced' THEN p.cause ELSE '' END AS cause,
@@ -20,7 +21,7 @@
     SELECT p.*, concat('w_', c.period) AS period, c.label AS bucket
     FROM compact_facts p JOIN calendar c ON p.ts >= c.starts AND p.ts < c.ends
     UNION ALL
-    SELECT p.*, legacy, p.dt FROM compact_facts p WHERE legacy IS NOT NULL
+    SELECT p.*, legacy, p.kiro_dt FROM compact_facts p WHERE legacy IS NOT NULL
 ), detail_costs AS (
     SELECT period, k.*,
            sum(cost.exact_usd) AS exact_usd, sum(cost.metered) AS metered,
@@ -40,7 +41,7 @@
     ) k(kind, label, model, cache_unknown, method, cause, native_workspace)
     GROUP BY ALL
 ), route_steps AS (
-    SELECT json_array(split_part(id, '/', -1), native_session_id, harness_key,
+    SELECT json_array(response_id, native_session_id, harness_key,
                       method, estimate, spread, tokens) AS row
     FROM spend_facts CROSS JOIN bounds
     WHERE dt = $8::VARCHAR AND ts BETWEEN today AND now_utc

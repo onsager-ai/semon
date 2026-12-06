@@ -47,6 +47,8 @@ fn dependencies(name: &str) -> &'static [&'static str] {
         "spend_usage_cost" => &[
             "v_step_cost",
             "v_turn_cost",
+            "fact_step",
+            "fact_turn",
             "dim_session",
             "dim_machine",
             "dim_t3_thread",

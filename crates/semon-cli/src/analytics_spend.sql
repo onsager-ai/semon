@@ -108,7 +108,7 @@
            strftime(l.last_turn, '%Y-%m-%dT%H:%M:%S.%gZ') AS burn_proxy_as_of_utc,
            quota_observed IS NOT NULL AS cache_valid,
            coalesce(epoch_ms(now_utc) - epoch_ms(quota_observed) > 3600000, false) AS stale
-    FROM spend_bounds CROSS JOIN latest l LEFT JOIN priced p ON p.is_turn
+    FROM spend_bounds CROSS JOIN latest l LEFT JOIN priced p ON p.is_turn AND p.ts <= now_utc
     GROUP BY l.last_turn, now_utc, quota_observed
 
 )
