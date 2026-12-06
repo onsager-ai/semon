@@ -27,6 +27,7 @@ WITH /* projected usage */ reported_hosts AS (
            f.cache_write_5m_tokens AS writes_5m, f.cache_write_1h_tokens AS writes_1h
     FROM v_step_cost f JOIN spend_sessions s USING (session_uid)
     WHERE f.usage_owner = 'exclusive' AND s.harness_key <> 'antigravity'
+      AND (route_dt IS NULL OR s.harness_key IN ('codex', 'claude'))
       AND f.dt BETWEEN from_dt AND to_dt AND (dates IS NULL OR list_contains(dates, f.dt))
     /* step usage end */
     UNION ALL
@@ -39,12 +40,12 @@ WITH /* projected usage */ reported_hosts AS (
            greatest(0, coalesce(t.input_tokens, 0) - coalesce(t.cached_input_tokens, 0) - coalesce(t.cache_creation_tokens, 0)) AS inputs,
            coalesce(t.output_tokens, 0) AS outputs, coalesce(t.cached_input_tokens, 0) AS reads, 0, 0
     FROM v_turn_cost t JOIN spend_sessions s USING (session_uid)
-    WHERE s.harness_key = 'antigravity'
+    WHERE route_dt IS NULL AND s.harness_key = 'antigravity'
       AND t.dt BETWEEN from_dt AND to_dt AND (dates IS NULL OR list_contains(dates, t.dt))
 ), lane_links AS (
     -- Join the dimensions after deduplicating usage keys, so host and native
     -- identity strings do not travel through pricing on every step.
-    SELECT k.*, s.host, s.machine_key, s.unique_hostname, s.hostname, s.repo_key AS session_repo,
+    SELECT k.*, s.host, s.machine_key, s.unique_hostname, s.hostname,
            CASE WHEN s.harness_key = 'codex' THEN s.native_session_id END AS native_id,
            s.harness_key, s.native_session_id
     FROM (SELECT DISTINCT session_uid, repo_key, thread_id FROM usage_rows) k
@@ -55,6 +56,7 @@ WITH /* projected usage */ reported_hosts AS (
            coalesce(CASE WHEN th.repo_key <> 'unknown' THEN th.repo_key END, root.repo_key) AS repo_key
     FROM dim_t3_thread th
     LEFT JOIN dim_t3_thread root ON root.machine_key = th.machine_key AND root.thread_id = th.root_thread_id
+    WHERE route_dt IS NULL
 ), step_threads AS (
     SELECT lower(r.machine_key) AS host, r.native_session_id, th.workspace_root, th.repo_key
     FROM fact_t3_run r JOIN threads th ON th.machine_key = r.machine_key AND th.thread_id = r.thread_id
@@ -104,8 +106,7 @@ WITH /* projected usage */ reported_hosts AS (
                       THEN coalesce(nullif(tt.project_workspace, ''), nullif(tt.workspace_root, '')) END,
                  nullif(sn.project_workspace, ''), nullif(sn.workspace_root, '')) AS scope_workspace,
         struct_pack(host := l.hostname, workspace := scope_workspace,
-            repo := coalesce(nullif(nullif(lower(trim(l.session_repo)), 'unknown'), ''),
-                             nullif(nullif(lower(trim(l.repo_key)), 'unknown'), ''),
+            repo := coalesce(nullif(nullif(lower(trim(l.repo_key)), 'unknown'), ''),
                              CASE WHEN l.unique_hostname IS NOT NULL
                                   THEN nullif(nullif(lower(trim(tt.repo_key)), 'unknown'), '') END,
                              nullif(nullif(lower(trim(sn.repo_key)), 'unknown'), '')),

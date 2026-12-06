@@ -696,6 +696,10 @@ impl Reports {
                     self.query(&manifest, &spend_request(now, &inputs, &manifest, &window))?;
                 let mut result =
                     SpendResult::from_query(query).ok_or_else(|| unavailable("report"))?;
+                // Route evidence can fill its own response budget on busy UTC days.
+                let routes =
+                    self.query(&manifest, &spend_routes_request(now, &inputs, &manifest))?;
+                result.routes = Some(spend_routes(&routes).ok_or_else(|| unavailable("report"))?);
                 self.resolve_spend_workspaces(&manifest, &inputs.lanes, &mut result);
                 Ok(result)
             },
@@ -856,11 +860,30 @@ fn compact_spend_sql(sql: &str) -> String {
     let mut quoted = None;
     let mut space = false;
     let mut previous = None;
-    for character in sql.chars() {
+    let mut characters = sql.chars().peekable();
+    while let Some(character) = characters.next() {
         if let Some(quote) = quoted {
             if character == quote {
                 quoted = None;
             }
+        } else if character == '-' && characters.peek() == Some(&'-') {
+            characters.by_ref().find(|&next| next == '\n');
+            space = true;
+            continue;
+        } else if character == '/' && characters.next_if_eq(&'*').is_some() {
+            let mut depth = 1;
+            while let Some(next) = characters.next() {
+                if next == '/' && characters.next_if_eq(&'*').is_some() {
+                    depth += 1;
+                } else if next == '*' && characters.next_if_eq(&'/').is_some() {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+            }
+            space = true;
+            continue;
         } else if character.is_ascii_whitespace() {
             space = true;
             continue;
@@ -977,8 +1000,7 @@ UNION ALL SELECT epoch_ms(ts), 'activity' FROM observations
         .replace(
             "/* spend breakdowns result */",
             "UNION ALL SELECT 'detail', payload FROM detail_payloads
-             UNION ALL SELECT 'scope', payload FROM scope_payloads
-             UNION ALL SELECT 'route_steps', to_json(r)::VARCHAR FROM route_payload r",
+             UNION ALL SELECT 'scope', payload FROM scope_payloads",
         );
     for region in [
         "lane attribution",
@@ -1024,6 +1046,31 @@ UNION ALL SELECT epoch_ms(ts), 'activity' FROM observations
     request.query = compact_spend_sql(&request.query);
     request.timeout_ms = 10_000;
     request
+}
+
+fn spend_routes_request(now: i64, inputs: &SpendInputs, manifest: &Manifest) -> Request {
+    let sql = include_str!("analytics_spend_routes.sql");
+    let params = vec![
+        json!(now),
+        json!(date_key(now)),
+        json!(inputs.hosts.to_string()),
+        json!(inputs.lanes.to_string()),
+    ];
+    if has_usage_rollups(manifest) {
+        curated_request(
+            &sql.replace("FROM spend_usage_cost(", "FROM spend_projected_usage_cost("),
+            params,
+        )
+    } else {
+        curated_request(sql, params)
+    }
+}
+
+fn spend_routes(query: &QueryResult) -> Option<analytics_spend::RoutePayload> {
+    let [row] = query.rows.as_slice() else {
+        return None;
+    };
+    serde_json::from_str(row.get(1)?.as_str()?).ok()
 }
 
 fn report_request(
@@ -1404,7 +1451,6 @@ impl SpendResult {
     fn from_query(mut query: QueryResult) -> Option<Self> {
         let mut detail = Vec::new();
         let mut scopes = Vec::new();
-        let mut routes = None;
         query.rows.retain(|row| {
             let payload = row.get(1).and_then(Value::as_str);
             match row.first().and_then(Value::as_str) {
@@ -1413,7 +1459,6 @@ impl SpendResult {
                     payload
                         .and_then(|s| serde_json::from_str::<analytics_spend::ScopeBatch>(s).ok()),
                 ),
-                Some("route_steps") => routes = payload.and_then(|s| serde_json::from_str(s).ok()),
                 _ => return true,
             }
             false
@@ -1432,7 +1477,7 @@ impl SpendResult {
                 .into_iter()
                 .flat_map(analytics_spend::ScopeBatch::into_rows)
                 .collect(),
-            routes,
+            routes: None,
         })
     }
 }

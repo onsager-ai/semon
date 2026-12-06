@@ -46,17 +46,30 @@
 ),
 -- Scope groups also provide the lane and driver costs after native workspace
 -- resolution. This sends each identity's usage only once.
-scope_costs AS (
+scope_sums AS (
     SELECT scope, lane, native_lane, period,
            CASE WHEN period = 'today' THEN harness_key END AS harness,
            CASE WHEN period = 'today' THEN model END AS m,
-           CASE WHEN period IN ('today', 'w_current') THEN json_array(
-               sum(cost.exact), sum(cost.metered), sum(cost.listed), sum(cost.combined),
-               sum(cost.tokens), sum(cost.unpriced), sum(cost.priced), sum(cost.missing),
-               sum(cost.estimate), sum(cost.spread), sum(cost.ranges))
-               WHEN period = 'w_prior' THEN to_json(coalesce(sum(cost.exact), 0))
-               ELSE to_json(sum(cost.estimate)) END AS a
+           round(sum(cost.exact), 12) AS exact,
+           round(sum(cost.metered), 12) AS metered,
+           round(sum(cost.listed), 12) AS listed,
+           round(sum(cost.combined), 12) AS combined,
+           sum(cost.tokens) AS tokens, sum(cost.unpriced) AS unpriced,
+           sum(cost.priced) AS priced, sum(cost.missing) AS missing,
+           round(sum(cost.estimate), 12) AS estimate,
+           round(sum(cost.spread), 12) AS spread, sum(cost.ranges) AS ranges
     FROM detail_periods GROUP BY 1, 2, 3, 4, 5, 6
+), scope_costs AS (
+    SELECT scope, lane, native_lane, period, harness, m,
+           CASE WHEN period IN ('today', 'w_current') THEN
+               CASE WHEN exact = metered AND exact = combined AND exact = estimate
+                         AND listed IS NULL AND unpriced = 0 AND missing = 0 AND ranges = 0
+                    THEN json_array(exact, tokens, priced)
+                    ELSE json_array(exact, metered, listed, combined, tokens, unpriced,
+                                    priced, missing, estimate, spread, ranges) END
+                WHEN period = 'w_prior' THEN to_json(coalesce(exact, 0))
+                ELSE to_json(estimate) END AS a
+    FROM scope_sums
 ), scope_records AS (
     SELECT scope.host AS h, scope.workspace AS w, scope.repo AS r, lane, native_lane,
         scope.native[1] AS n, scope.native[2] AS k, scope.thread_id AS t, scope.native[3] AS s,
@@ -67,23 +80,12 @@ scope_costs AS (
         first(json_array(a)) FILTER (WHERE period = 'w_baseline') AS baseline
     FROM scope_costs GROUP BY scope, lane, native_lane
 ), scope_payloads AS (
-    -- Group common strings so native IDs and T3 threads need only short records.
+    -- Group common strings and omit unused slots at the end of each record.
     SELECT json_array(h, w, r, lane, native_lane, n, k,
-        list(json_array(t, s, models, current, prior, week, baseline))
+        list(list_value(to_json(t), to_json(s), to_json(models), current, prior, week, baseline)[1:
+            coalesce(if(baseline IS NOT NULL, 7, NULL), if(week IS NOT NULL, 6, NULL),
+                     if(prior IS NOT NULL, 5, NULL), if(current IS NOT NULL, 4, NULL),
+                     if(models IS NOT NULL, 3, NULL), if(s IS NOT NULL, 2, NULL), 1)])
     )::VARCHAR AS payload FROM scope_records
     GROUP BY h, w, r, lane, native_lane, n, k
-), route_steps AS (
-    SELECT native_session_id, harness_key,
-           json_array(response_id, method, estimate, spread, tokens) AS row
-    FROM spend_facts CROSS JOIN bounds
-    WHERE dt = $8::VARCHAR AND ts BETWEEN today AND now_utc
-      AND NOT is_turn AND harness_key IN ('codex', 'claude')
-    LIMIT 16001
-), route_sessions AS (
-    SELECT json_array(native_session_id, harness_key, list(row)) AS route, count(*) AS n
-    FROM route_steps GROUP BY native_session_id, harness_key
-), route_payload AS (
-    SELECT IF(sum(n) <= 16000 AND sum(length(route::VARCHAR)) <= 2000000,
-              to_json(list(route)), NULL) AS sessions,
-           coalesce(sum(n), 0) AS step_count FROM route_sessions
 )

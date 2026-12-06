@@ -874,12 +874,11 @@ fn v2_spend_compacts_facts_without_crossing_subhour_or_utc_boundaries() {
     let request = spend_request(NOW_MS, &inputs, &Manifest::empty(), &window);
     assert_eq!(request.timeout_ms, 10_000);
     let query = run_fixture_query(&db, request);
-    let route = query
-        .rows
-        .iter()
-        .find(|row| row[0] == "route_steps")
-        .unwrap();
-    let route: Value = serde_json::from_str(route[1].as_str().unwrap()).unwrap();
+    let routes = run_fixture_query(
+        &db,
+        spend_routes_request(NOW_MS, &inputs, &Manifest::empty()),
+    );
+    let route: Value = serde_json::from_str(routes.rows[0][1].as_str().unwrap()).unwrap();
     assert_eq!(route["step_count"], 4);
     let after = json!(["after", "proxy:gpt-6.2-sol", 0.5, 0.0, 8]);
     let sessions = route["sessions"].as_array().unwrap();
@@ -970,8 +969,12 @@ fn v2_spend_uses_daily_rollups_for_pricing_safe_detail_dates() {
         let projected = run_fixture_query(&db, projected);
         let raw = run_fixture_query(&db, raw);
         assert_eq!(spend_watermark(&projected), spend_watermark(&raw));
-        let render = |query| {
-            let result = SpendResult::from_query(query).unwrap();
+        let render = |query, manifest| {
+            let mut result = SpendResult::from_query(query).unwrap();
+            result.routes = spend_routes(&run_fixture_query(
+                &db,
+                spend_routes_request(NOW_MS, &inputs, manifest),
+            ));
             render_spend(
                 &result,
                 &window,
@@ -981,15 +984,18 @@ fn v2_spend_uses_daily_rollups_for_pricing_safe_detail_dates() {
             )
             .unwrap()
         };
-        let projected = render(projected);
-        let raw = render(raw);
+        let projected = render(projected, &manifest);
+        let raw = render(raw, &Manifest::empty());
         assert_eq!(projected["antigravity_quota"]["burn_proxy_7d_tokens"], 36);
         for key in [
             "window",
             "totals",
             "buckets",
             "antigravity_quota",
+            "by_scope",
+            "by_scope_model",
             "by_route",
+            "billing_headline",
         ] {
             assert_report_close(&raw[key], &projected[key], key);
         }
@@ -1017,8 +1023,9 @@ fn v2_spend_breaks_out_scope_facts_and_comparisons() {
     let db = Connection::open_in_memory().unwrap();
     db.execute_batch(FIXTURE).unwrap();
     db.execute_batch(
-        "UPDATE dim_session SET repo_key = 'GitHub.com/Org/Repo' WHERE session_uid = 'c';
+        "UPDATE dim_session SET repo_key = 'org/checkout' WHERE session_uid = 'c';
          UPDATE dim_session SET repo_key = 'unknown' WHERE session_uid = 'k';
+         UPDATE fact_step SET repo_key = 'GitHub.com/Org/Repo' WHERE session_uid = 'c';
          UPDATE fact_step SET repo_key = 'unknown' WHERE session_uid = 'k';
          INSERT INTO dim_t3_thread VALUES ('host', 'agy', 'codex', TIMESTAMP '2026-12-03',
              '/work/agy', 'org/managed');",
@@ -1131,9 +1138,10 @@ fn v2_spend_long_ranges_fit_query_limits_with_many_scopes() {
     db.execute_batch(
         "INSERT INTO agg_task_usage
          SELECT u.* REPLACE (concat('origin/codex/', native_id) AS session_uid,
-                            native_id AS native_session_id, 'unknown' AS repo_key)
+                            native_id AS native_session_id, 'unknown' AS repo_key,
+                            0.123456789123456 + i * 0.000000000012345 AS override_usd)
          FROM agg_task_usage u CROSS JOIN (
-             SELECT concat('00000000-0000-0000-0000-', lpad(i::VARCHAR, 12, '0')) AS native_id
+             SELECT concat('00000000-0000-0000-0000-', lpad(i::VARCHAR, 12, '0')) AS native_id, i
              FROM range(10050) r(i)
          ) sessions WHERE u.dt = '2026-11-20' AND NOT u.is_turn;
          INSERT INTO dim_t3_thread
@@ -1154,6 +1162,14 @@ fn v2_spend_long_ranges_fit_query_limits_with_many_scopes() {
         lanes: json!({"source":"peers", "projects":{"host:/work/repo":"project"}}),
         quota: None,
     };
+    let request = spend_routes_request(NOW_MS, &inputs, &manifest);
+    let byte_limit = request.max_bytes;
+    let routes = run_fixture_query(&db, request);
+    assert!(serde_json::to_vec(&routes).unwrap().len() < byte_limit);
+    let routes: Value = serde_json::from_str(routes.rows[0][1].as_str().unwrap()).unwrap();
+    assert!(routes["step_count"].as_u64().unwrap() >= 11000);
+    assert!(routes["sessions"].is_array());
+
     for range in ["30d", "90d"] {
         let window =
             Window::parse(&BTreeMap::from([("range".into(), range.into())]), NOW_MS).unwrap();
@@ -1161,22 +1177,8 @@ fn v2_spend_long_ranges_fit_query_limits_with_many_scopes() {
         let (row_limit, byte_limit) = (request.limit, request.max_bytes);
         let query = run_fixture_query(&db, request);
         assert!(query.row_count < row_limit, "{range}");
-        assert!(
-            serde_json::to_vec(&query).unwrap().len() + 512 < byte_limit,
-            "{range}"
-        );
-        let routes: Value = serde_json::from_str(
-            query
-                .rows
-                .iter()
-                .find(|row| row[0] == "route_steps")
-                .unwrap()[1]
-                .as_str()
-                .unwrap(),
-        )
-        .unwrap();
-        assert!(routes["step_count"].as_u64().unwrap() >= 11000, "{range}");
-        assert!(routes["sessions"].is_array(), "{range}");
+        let bytes = serde_json::to_vec(&query).unwrap().len();
+        assert!(bytes < byte_limit * 3 / 8, "{range}: {bytes} bytes");
         let result = SpendResult::from_query(query).unwrap();
         let report = render_spend(
             &result,
@@ -1202,6 +1204,16 @@ fn v2_spend_long_ranges_fit_query_limits_with_many_scopes() {
             &["total_tokens", "exact_plus_proxy_usd"],
         );
     }
+}
+
+#[test]
+fn spend_sql_compaction_preserves_comment_boundaries_and_quoted_text() {
+    assert_eq!(
+        compact_spend_sql(
+            "SELECT /* outer /* nested */ comment */ '-- literal', -- inline\n \"/* alias */\" FROM t"
+        ),
+        "SELECT '-- literal',\"/* alias */\" FROM t"
+    );
 }
 
 #[test]
@@ -1397,7 +1409,11 @@ fn v2_billing_uses_asi_estimates_and_excludes_kiro_midpoint_from_the_digest_rati
         quota: Vec::new(),
     };
     let query = run_fixture_query(&db, spend_request(NOW_MS, &inputs, &manifest, &window));
-    let result = SpendResult::from_query(query).unwrap();
+    let mut result = SpendResult::from_query(query).unwrap();
+    result.routes = spend_routes(&run_fixture_query(
+        &db,
+        spend_routes_request(NOW_MS, &inputs, &manifest),
+    ));
     let report = render_spend(&result, &window, NOW_MS, None, &billing).unwrap();
     assert_eq!(
         report["billing_headline"]["metered_cash"]["today_usd"],

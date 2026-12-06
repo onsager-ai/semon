@@ -146,7 +146,7 @@ pub(crate) struct ScopeBatch {
     native_lane: bool,
     machine: Option<String>,
     harness: Option<String>,
-    rows: Vec<ScopeCosts>,
+    rows: Vec<ScopeRecord>,
 }
 
 impl ScopeBatch {
@@ -166,7 +166,18 @@ impl ScopeBatch {
                 .map(|((machine, harness), session)| (machine, harness, session)),
             lane: self.lane.clone(),
             native_lane: self.native_lane,
-            costs,
+            costs: ScopeCosts {
+                models: costs.models.map(|models| {
+                    models
+                        .into_iter()
+                        .map(|(harness, model, cost)| (harness, model, cost.into()))
+                        .collect()
+                }),
+                current: costs.current.map(Into::into),
+                prior: costs.prior,
+                week: costs.week,
+                baseline: costs.baseline,
+            },
         })
     }
 }
@@ -188,9 +199,48 @@ struct Scope {
 }
 
 #[derive(Deserialize)]
-struct ScopeCosts {
+struct ScopeRecord {
     thread_id: Option<String>,
+    #[serde(default)]
     session: Option<String>,
+    #[serde(default)]
+    models: Option<Vec<(String, String, ScopeCost)>>,
+    #[serde(default)]
+    current: Option<ScopeCost>,
+    #[serde(default)]
+    prior: Option<f64>,
+    #[serde(default)]
+    week: Option<[Option<f64>; 1]>,
+    #[serde(default)]
+    baseline: Option<[Option<f64>; 1]>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ScopeCost {
+    Exact(f64, u64, u64),
+    Full(Cost),
+}
+
+impl From<ScopeCost> for Cost {
+    fn from(cost: ScopeCost) -> Self {
+        match cost {
+            ScopeCost::Exact(usd, tokens, priced_steps) => Self {
+                exact_usd: Some(usd),
+                metered: Some(usd),
+                combined: Some(usd),
+                usd_est: Some(usd),
+                spread: Some(0.0),
+                tokens,
+                priced_steps,
+                ..Self::default()
+            },
+            ScopeCost::Full(cost) => cost,
+        }
+    }
+}
+
+struct ScopeCosts {
     models: Option<Vec<(String, String, Cost)>>,
     current: Option<Cost>,
     prior: Option<f64>,

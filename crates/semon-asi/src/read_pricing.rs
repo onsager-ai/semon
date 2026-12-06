@@ -478,8 +478,8 @@ pub fn spend_usage_cost_macro() -> String {
     )
 }
 
-/// Spend uses the timestamped rollup for steps and reads raw steps on the one
-/// UTC day whose native response IDs are needed for billing reconciliation.
+/// Spend uses the timestamped rollup for steps. The UTC-day route query
+/// supplies a date to read the native response IDs for billing reconciliation.
 pub fn spend_projected_usage_cost_macro() -> String {
     let template = include_str!("spend_usage_cost.sql");
     let (before, steps) = template.split_once("/* step usage begin */").unwrap();
@@ -493,6 +493,7 @@ pub fn spend_projected_usage_cost_macro() -> String {
             r#"projected_usage AS MATERIALIZED (
                 SELECT * FROM agg_task_usage
                 WHERE dt BETWEEN from_dt AND to_dt AND list_contains(dates, dt)
+                  AND (route_dt IS NULL OR (NOT is_turn AND harness_key IN ('codex', 'claude')))
             ), projected_sessions AS (
                 SELECT session_uid, native_session_id, harness_key, machine_key,
                        max(repo_key) FILTER (WHERE is_turn) AS repo_key
