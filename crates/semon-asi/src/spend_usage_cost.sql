@@ -1,5 +1,5 @@
 -- Spend attribution and the digest rate snapshot from scripts/pricing/digest_cost_readout.py.
-CREATE MACRO spend_usage_cost(from_dt, to_dt, dates, hosts, lanes) AS TABLE (
+CREATE MACRO spend_usage_cost(from_dt, to_dt, dates, hosts, lanes, route_dt) AS TABLE (
 WITH reported_hosts AS (
     SELECT machine_key, display_name, lower(json_extract_string(hosts, concat('/', machine_key))) AS hostname,
            count(*) OVER (PARTITION BY hostname) AS hostname_count
@@ -12,12 +12,14 @@ WITH reported_hosts AS (
                 ELSE lower(coalesce(hostname, m.display_name, s.machine_key))
            END AS host
     FROM dim_session s LEFT JOIN reported_hosts m USING (machine_key)
-), spend_facts AS MATERIALIZED (
+), usage_rows AS (
     SELECT f.dt, epoch_ms(epoch_ms(f.ts)) AS ts, false AS is_turn, s.harness_key, f.model_key,
            f.exact_usd AS exact, coalesce(f.exact_usd, f.proxy_usd) AS usd,
            f.input_tokens + f.output_tokens + f.cache_read_tokens + f.cache_write_5m_tokens
                + f.cache_write_1h_tokens AS tokens, 1::BIGINT AS row_count,
-           f.step_uid AS id, s.native_session_id, s.host, s.machine_key, f.repo_key, s.unique_hostname,
+           CASE WHEN f.dt = route_dt AND s.harness_key IN ('codex', 'claude')
+                THEN split_part(f.step_uid, '/', -1) END AS response_id,
+           s.session_uid, s.native_session_id, s.host, s.machine_key, f.repo_key, s.unique_hostname,
            NULL::VARCHAR AS thread_id, coalesce(f.cache_unknown, false) AS cache_unknown,
            true AS executed, f.prompt_size_tokens AS prompt,
            f.input_tokens AS inputs, f.output_tokens AS outputs, f.cache_read_tokens AS reads,
@@ -30,13 +32,31 @@ WITH reported_hosts AS (
            coalesce(t.executed_model, t.selected_model, 'unknown'), NULL, t.usd_est,
            greatest(0, coalesce(t.input_tokens, 0) - coalesce(t.cached_input_tokens, 0) - coalesce(t.cache_creation_tokens, 0))
                + coalesce(t.output_tokens, 0) + coalesce(t.cached_input_tokens, 0) + coalesce(t.cache_creation_tokens, 0), 1,
-           t.turn_uid, s.native_session_id, s.host, s.machine_key, s.repo_key, s.unique_hostname,
+           NULL, s.session_uid, s.native_session_id, s.host, s.machine_key, s.repo_key, s.unique_hostname,
            t.thread_id, false, t.executed_model IS NOT NULL, 0,
            greatest(0, coalesce(t.input_tokens, 0) - coalesce(t.cached_input_tokens, 0) - coalesce(t.cache_creation_tokens, 0)) AS inputs,
            coalesce(t.output_tokens, 0) AS outputs, coalesce(t.cached_input_tokens, 0) AS reads, 0, 0
     FROM v_turn_cost t JOIN spend_sessions s USING (session_uid)
     WHERE s.harness_key = 'antigravity'
       AND t.dt BETWEEN from_dt AND to_dt AND (dates IS NULL OR list_contains(dates, t.dt))
+), usage_keys AS (
+    -- Attribution and model labels need only the input keys. Read them before
+    -- pricing so these lookups do not require a copy of all priced rows.
+    SELECT f.session_uid, f.repo_key, f.model_key, NULL::VARCHAR AS thread_id
+    FROM fact_step f JOIN spend_sessions s USING (session_uid)
+    WHERE f.usage_owner = 'exclusive' AND s.harness_key <> 'antigravity'
+      AND f.dt BETWEEN from_dt AND to_dt AND (dates IS NULL OR list_contains(dates, f.dt))
+    UNION
+    SELECT t.session_uid, s.repo_key, coalesce(t.executed_model, t.selected_model, 'unknown'), t.thread_id
+    FROM fact_turn t JOIN spend_sessions s USING (session_uid)
+    -- Match the managed turns in v_turn_cost.
+    WHERE s.harness_key = 'antigravity' AND t.provider = 'google' AND t.run_id IS NOT NULL
+      AND t.dt BETWEEN from_dt AND to_dt AND (dates IS NULL OR list_contains(dates, t.dt))
+), lane_links AS (
+    SELECT DISTINCT s.session_uid, s.host, s.machine_key, p.repo_key, s.unique_hostname,
+           CASE WHEN s.harness_key = 'codex' THEN s.native_session_id END AS native_id,
+           p.thread_id, s.harness_key, s.native_session_id
+    FROM usage_keys p JOIN spend_sessions s USING (session_uid)
 ), threads AS (
     SELECT th.machine_key, th.thread_id, th.updated_at,
            coalesce(root.workspace_root, th.workspace_root) AS workspace_root,
@@ -46,20 +66,17 @@ WITH reported_hosts AS (
 ), step_threads AS (
     SELECT lower(r.machine_key) AS host, r.native_session_id, th.workspace_root, th.repo_key
     FROM fact_t3_run r JOIN threads th ON th.machine_key = r.machine_key AND th.thread_id = r.thread_id
-    WHERE r.native_session_id IS NOT NULL
+    SEMI JOIN lane_links l ON l.host = lower(r.machine_key) AND l.native_id = r.native_session_id
     QUALIFY row_number() OVER (
         PARTITION BY lower(r.machine_key), r.native_session_id ORDER BY r.completed_at DESC NULLS LAST, r.requested_at DESC, r.machine_key, r.run_id
     ) = 1
 ), turn_threads AS (
-    SELECT lower(machine_key) AS host, thread_id, workspace_root, repo_key FROM threads
+    SELECT lower(th.machine_key) AS host, th.thread_id, th.workspace_root, th.repo_key
+    FROM threads th
+    SEMI JOIN lane_links l ON l.host = lower(th.machine_key) AND l.thread_id = th.thread_id
     QUALIFY row_number() OVER (
-        PARTITION BY lower(machine_key), thread_id ORDER BY updated_at DESC, machine_key
+        PARTITION BY lower(th.machine_key), th.thread_id ORDER BY th.updated_at DESC, th.machine_key
     ) = 1
-), lane_links AS (
-    SELECT DISTINCT p.host, p.machine_key, p.repo_key, p.unique_hostname,
-           CASE WHEN NOT p.is_turn AND p.harness_key = 'codex' THEN p.native_session_id END AS native_id,
-           p.thread_id, p.harness_key, p.native_session_id
-    FROM spend_facts p
 ), project_hosts AS (
     SELECT DISTINCT split_part(project, ':', 1) AS hostname
     FROM unnest(json_keys(lanes, '$.projects')) AS p(project)
@@ -92,22 +109,30 @@ WITH reported_hosts AS (
            ('gpt-6.2-sol', 2, .10, 0, 0, 10), ('gpt-6.2-astra', 8, .40, 0, 0, 40),
            ('gemini-4-neon', 3, .15, 0, 0, 15), ('gemini-4-hydrogen', 1.50, .075, 0, 0, 7.50),
            ('gemini-4-argon-promo', 2, .10, 0, 0, 10), ('gemini-4-argon', 4, .20, 0, 0, 20)
+), model_names AS (
+    SELECT model_key,
+           regexp_replace(model_key, '^(onsager/codex/|onsager/auto/|group/auto-|codex/)', '') AS stripped,
+           regexp_full_match(stripped, '[A-Za-z0-9_][A-Za-z0-9_.:-]*') OR model_key = '<synthetic>' AS valid,
+           IF(valid, model_key, 'unknown') AS model,
+           IF(valid, stripped, 'unknown') AS native_model
+    FROM (SELECT DISTINCT model_key FROM usage_keys)
+), model_catalog AS (
+    SELECT model_key, model, native_model, starts_with(model, 'onsager/codex/') AS gateway,
+           regexp_matches(native_model, '^(gpt-|o1|o3|o4)') AS is_openai_family,
+           starts_with(native_model, 'gpt-') AS is_gpt,
+           starts_with(model, 'group/auto-') OR starts_with(model, 'onsager/auto/') AS is_alias,
+           starts_with(model, 'onsager/') AS is_onsager,
+           starts_with(model, 'gpt-') AS is_bare_gpt
+    FROM model_names
 ), spend_labels AS (
-    SELECT p.*, l.lane, l.native_workspace, epoch_ms(ts) AS ms, regexp_extract(id, '[^/]*$') AS response_id,
-           IF(regexp_full_match(regexp_replace(p.model_key, '^(onsager/codex/|onsager/auto/|group/auto-|codex/)', ''),
-                                '[A-Za-z0-9_][A-Za-z0-9_.:-]*') OR p.model_key = '<synthetic>',
-              p.model_key, 'unknown') AS model,
-           regexp_replace(model, '^(onsager/codex/|onsager/auto/|group/auto-|codex/)', '') AS native_model,
-           starts_with(model, 'onsager/codex/') AS gateway
-    FROM spend_facts p LEFT JOIN attributed_lanes l
-      ON p.machine_key = l.machine_key AND p.repo_key IS NOT DISTINCT FROM l.repo_key
+    SELECT p.*, l.lane, l.native_workspace, epoch_ms(ts) AS ms, mc.* EXCLUDE (model_key)
+    FROM usage_rows p LEFT JOIN attributed_lanes l
+      ON p.session_uid = l.session_uid AND p.repo_key IS NOT DISTINCT FROM l.repo_key
       AND p.thread_id IS NOT DISTINCT FROM l.thread_id
-      AND p.harness_key = l.harness_key AND p.native_session_id IS NOT DISTINCT FROM l.native_session_id
-      AND (CASE WHEN NOT p.is_turn AND p.harness_key = 'codex' THEN p.native_session_id END) IS NOT DISTINCT FROM l.native_id
-
+    LEFT JOIN model_catalog mc ON p.model_key IS NOT DISTINCT FROM mc.model_key
 ), estimates AS (
     SELECT p.*,
-        IF(prompt > 272000 AND starts_with(native_model, 'gpt-'), 2, 1) AS input_factor,
+        IF(prompt > 272000 AND is_gpt, 2, 1) AS input_factor,
         IF(input_factor = 2, 1.5, 1) AS output_factor,
         outputs * output_rate * output_factor / 1000000.0 AS output_cost,
         inputs * input_rate * input_factor / 1000000.0 + output_cost AS high,
@@ -116,7 +141,7 @@ WITH reported_hosts AS (
         CASE WHEN NOT cache_unknown THEN high + (reads * read_rate * input_factor
                 + writes_5m * write5_rate + writes_1h * write1_rate) / 1000000.0
              ELSE (high + low) / 2 END AS fallback,
-        CASE WHEN tokens > 0 AND (NOT gateway OR regexp_matches(native_model, '^(gpt-|o1|o3|o4)'))
+        CASE WHEN tokens > 0 AND (NOT gateway OR is_openai_family)
              THEN coalesce(ascribed, fallback) ELSE ascribed END AS estimate,
         CASE WHEN estimate IS NULL THEN 'unpriced'
              WHEN cache_unknown THEN 'range'
@@ -125,8 +150,8 @@ WITH reported_hosts AS (
         CASE WHEN is_turn THEN 'antigravity_unpriced'
              WHEN cache_unknown THEN 'cache_unknown'
              WHEN native_model = 'claude-haiku-5-5' AND prompt > 100000 THEN 'haiku_long_context'
-             WHEN starts_with(p.model, 'group/auto-') OR starts_with(p.model, 'onsager/auto/') THEN 'alias'
-             WHEN starts_with(p.model, 'onsager/') OR (harness_key = 'claude' AND starts_with(p.model, 'gpt-'))
+             WHEN is_alias THEN 'alias'
+             WHEN is_onsager OR (harness_key = 'claude' AND is_bare_gpt)
                   THEN 'unmatched_gateway_id' ELSE 'missing_rate' END AS cause,
         CASE WHEN method = 'range' THEN (high - low) / 2 ELSE 0.0 END AS spread
     FROM spend_labels p LEFT JOIN digest_rates r ON r.model =
@@ -134,5 +159,10 @@ WITH reported_hosts AS (
              WHEN native_model = 'claude-haiku-5-5' AND prompt > 100000 THEN native_model || '>100000'
              ELSE native_model END
 )
-SELECT * FROM estimates
+SELECT dt, ts, is_turn, harness_key, model_key, exact, usd, tokens, row_count, response_id, native_session_id,
+       host, machine_key, repo_key, unique_hostname, thread_id, cache_unknown, executed, prompt,
+       inputs, outputs, reads, writes_5m, writes_1h, lane, native_workspace, ms,
+       model, native_model, gateway, input_factor,
+       output_factor, output_cost, high, low, ascribed, fallback, estimate, method, cause, spread
+FROM estimates
 )

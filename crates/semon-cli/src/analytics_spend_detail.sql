@@ -1,22 +1,21 @@
 , spend_settings AS (
-    SELECT CAST($10 AS VARCHAR) AS settings
-), calendar_values AS (
+    SELECT $10::VARCHAR AS settings,
+           json_extract_string($9::VARCHAR, '$.exact[*]') AS exact_dates
+), calendar AS (
     SELECT unnest(json_extract_string(settings, '$.buckets[*].period')) AS period,
            unnest(json_extract_string(settings, '$.buckets[*].label')) AS label,
-           unnest(json_extract_string(settings, '$.buckets[*].start')) AS start_ms,
-           unnest(json_extract_string(settings, '$.buckets[*].end')) AS end_ms
+           epoch_ms(unnest(json_extract_string(settings, '$.buckets[*].start'))::BIGINT) AS starts,
+           epoch_ms(unnest(json_extract_string(settings, '$.buckets[*].end'))::BIGINT) AS ends
     FROM spend_settings
-), calendar AS (
-    SELECT period, label, epoch_ms(CAST(start_ms AS BIGINT)) AS starts,
-           epoch_ms(CAST(end_ms AS BIGINT)) AS ends FROM calendar_values
 ), spend_facts AS MATERIALIZED (
-    SELECT * FROM spend_usage_cost(CAST($3 AS VARCHAR), CAST($4 AS VARCHAR),
-        /* detail date list */, CAST($2 AS VARCHAR), CAST($6 AS VARCHAR))
-), priced_raw AS MATERIALIZED (
-    SELECT dt, ts, is_turn, harness_key, model_key, exact, usd, tokens, row_count
-    FROM spend_facts
-    /* older exact usage */
+    SELECT dt, ts, is_turn, harness_key, exact, usd, tokens, row_count,
+           response_id, native_session_id, lane, native_workspace, ms, model, cache_unknown,
+           estimate, spread, method, cause
+    FROM spend_usage_cost($3::VARCHAR, $4::VARCHAR, /* detail date list */, $2::VARCHAR, $6::VARCHAR, $8::VARCHAR)
 ), priced AS (
-    SELECT * FROM priced_raw WHERE ts <= epoch_ms(CAST($1 AS BIGINT))
+    SELECT dt, ts, is_turn, exact, usd, tokens, row_count, true AS has_event_time
+    FROM spend_facts
+    /* exact detail usage */
+    /* older exact usage */
     /* daily usage */
 )

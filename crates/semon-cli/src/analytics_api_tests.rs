@@ -42,7 +42,7 @@ const FIXTURE: &str = "
                CAST(ts AS TIMESTAMP) AS started_at, left(ts, 10) AS dt,
                NULL::VARCHAR AS executed_model, 'gemini' AS selected_model,
                input_tokens, 2 AS cached_input_tokens, NULL::BIGINT AS cache_creation_tokens,
-               2 AS output_tokens, CAST(usd AS DOUBLE) AS usd_est
+               2 AS output_tokens, CAST(usd AS DOUBLE) AS usd_est, 'google' AS provider
         FROM (VALUES ('boundary', 'r1', '2026-12-03 06:45:00.000', 6, NULL),
                      ('managed',  'r2', '2026-12-03 11:45:00.000', 12, 2.0),
                      ('unmanaged',NULL, '2026-12-03 11:59:00.000', 12, 4.0),
@@ -199,7 +199,6 @@ fn projected_report_fixture() -> (Connection, Manifest) {
          ALTER TABLE fact_turn ADD COLUMN usage_status VARCHAR DEFAULT 'complete';
          ALTER TABLE fact_turn ADD COLUMN reasoning_tokens BIGINT;
          ALTER TABLE fact_turn ADD COLUMN has_subagents BOOLEAN;
-         ALTER TABLE fact_turn ADD COLUMN provider VARCHAR DEFAULT 'google';
          ALTER TABLE fact_turn ADD COLUMN model_alias VARCHAR;
          ALTER TABLE fact_turn ADD COLUMN speed VARCHAR;
          ALTER TABLE fact_turn ADD COLUMN service_tier VARCHAR DEFAULT 'standard';
@@ -837,8 +836,103 @@ fn v2_spend_uses_the_same_priced_rows_for_legacy_and_local_windows() {
 }
 
 #[test]
-fn v2_spend_uses_current_rollups_when_the_window_covers_all_exact_dates() {
-    let (db, manifest) = projected_report_fixture();
+fn v2_spend_compacts_facts_without_crossing_subhour_or_utc_boundaries() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(FIXTURE).unwrap();
+    db.execute_batch(
+        "INSERT INTO fact_step
+         SELECT f.* REPLACE (concat('fixture/native/', s.id) AS step_uid,
+             CAST(s.stamp AS TIMESTAMP) AS ts, left(s.stamp, 10) AS dt,
+             s.tokens AS input_tokens, s.exact AS exact_usd,
+             'onsager/codex/gpt-6.2-sol' AS model_key)
+         FROM fact_step f CROSS JOIN (VALUES
+            ('prior',   '2026-12-02 18:29:59.999', 64,  4.0),
+            ('day',     '2026-12-02 18:30:00.000', 128, 8.0),
+            ('before',  '2026-12-03 06:29:59.999', 2,   0.125),
+            ('at',      '2026-12-03 06:30:00.000', 4,   0.25),
+            ('after',   '2026-12-03 06:30:00.001', 8,   0.5),
+            ('now',     '2026-12-03 12:00:00.000', 16,  1.0),
+            ('future',  '2026-12-03 12:00:00.001', 32,  2.0)
+         ) s(id, stamp, tokens, exact) WHERE f.step_uid = 'midnight';
+         DELETE FROM fact_step WHERE NOT starts_with(step_uid, 'fixture/');
+         DELETE FROM fact_turn;",
+    )
+    .unwrap();
+    db.execute_batch(include_str!("../../semon-asi/src/spend_usage_cost.sql"))
+        .unwrap();
+    let window = Window::parse(&BTreeMap::from([("tz".into(), "+05:30".into())]), NOW_MS).unwrap();
+    let inputs = SpendInputs {
+        generation: 1,
+        hosts: json!({"origin":"HOST"}),
+        lanes: json!({"projects":{"host:/work/repo":"project"}}),
+        quota: None,
+    };
+    let request = spend_request(NOW_MS, &inputs, &Manifest::empty(), &window);
+    assert_eq!(request.timeout_ms, 10_000);
+    let query = run_fixture_query(&db, request);
+    let bucket = query
+        .rows
+        .iter()
+        .filter(|row| row[0] == "detail")
+        .map(|row| serde_json::from_str::<Value>(row[1].as_str().unwrap()).unwrap())
+        .find(|row| row["kind"] == "bucket" && row["label"] == "2026-12-03T12:00+05:30")
+        .unwrap();
+    assert_eq!(
+        bucket["latest_ms"],
+        NOW_MS - 5 * 3_600_000 - 30 * 60_000 + 1
+    );
+    assert_eq!(bucket["calls"], 2);
+    assert_eq!(bucket["exact_usd"], 0.75);
+
+    let route = query
+        .rows
+        .iter()
+        .find(|row| row[0] == "route_steps")
+        .unwrap();
+    let route: Value = serde_json::from_str(route[1].as_str().unwrap()).unwrap();
+    assert_eq!(route["step_count"], 4);
+    let after = json!(["after", "native", "codex", "proxy:gpt-6.2-sol", 0.5, 0.0, 8]);
+    assert!(route["steps"].as_array().unwrap().contains(&after));
+
+    let report = render_spend(
+        &SpendResult::from_query(query).unwrap(),
+        &window,
+        NOW_MS,
+        None,
+        &analytics_magpie::Billing::default(),
+    )
+    .unwrap();
+    assert_eq!(report["totals"]["today"]["total_tokens"], 30);
+    assert_eq!(report["window"]["current"]["total_tokens"], 158);
+    assert_eq!(report["window"]["prior_comparable"]["total_tokens"], 64);
+    assert_eq!(report["window"]["by_lane"][0]["lane"], "project");
+    assert_eq!(report["window"]["by_lane"][0]["exact_usd"], 9.875);
+    assert_eq!(report["window"]["buckets"][11]["total_tokens"], 2);
+    assert_eq!(report["window"]["buckets"][12]["total_tokens"], 12);
+    assert_eq!(report["window"]["buckets"][17]["total_tokens"], 16);
+}
+
+#[test]
+fn v2_spend_uses_daily_rollups_for_pricing_safe_detail_dates() {
+    let (db, mut manifest) = projected_report_fixture();
+    db.execute_batch(
+        "INSERT INTO fact_turn
+         SELECT * REPLACE ('interior-turn' AS turn_uid, '2026-11-29' AS dt,
+                           started_at - INTERVAL '4 days' AS started_at,
+                           ended_at - INTERVAL '4 days' AS ended_at)
+         FROM fact_turn WHERE turn_uid = 'managed';
+         INSERT INTO agg_usage_daily
+         SELECT '2026-11-29', is_turn, provider, model_key, model_alias, speed, service_tier, split_unknown,
+                cache_unknown, true, as_of - INTERVAL '4 days', eligible_google_id, false,
+                prompt_size_tokens, NULL, input_tokens, output_tokens, cache_read_tokens,
+                cache_write_5m_tokens, cache_write_1h_tokens, web_search_requests, tokens, 1
+         FROM agg_task_usage WHERE is_turn AND attributed_at = TIMESTAMP '2026-12-03 11:45:00';",
+    )
+    .unwrap();
+    manifest.rollup_days.insert(
+        "2026-11-29".into(),
+        manifest.rollup_days["2026-11-19"].clone(),
+    );
     db.execute_batch(include_str!("../../semon-asi/src/spend_usage_cost.sql"))
         .unwrap();
     assert!(has_usage_rollups(&manifest));
@@ -849,30 +943,50 @@ fn v2_spend_uses_current_rollups_when_the_window_covers_all_exact_dates() {
         lanes: Value::Null,
         quota: None,
     };
-    let window = Window::parse(&BTreeMap::from([("range".into(), "30d".into())]), NOW_MS).unwrap();
-    let projected = spend_request(NOW_MS, &inputs, &manifest, &window);
-    assert!(projected.query.contains("FROM v_usage_daily_cost"));
-    assert_eq!(projected.params[8], "[]");
-    let raw = spend_request(NOW_MS, &inputs, &Manifest::empty(), &window);
-    let render = |request| {
-        let result = SpendResult::from_query(run_fixture_query(&db, request)).unwrap();
-        render_spend(
-            &result,
-            &window,
+    for ((key, value), needs_task_usage) in [
+        (("range", "today"), true),
+        (("range", "30d"), false),
+        (("date", "2026-11-19"), true),
+    ] {
+        let window = Window::parse(
+            &BTreeMap::from([(key.into(), value.into()), ("tz".into(), "+05:30".into())]),
             NOW_MS,
-            None,
-            &analytics_magpie::Billing::default(),
         )
-        .unwrap()
-    };
-    let projected = render(projected);
-    let raw = render(raw);
-    assert_report_close(&raw["window"], &projected["window"], "$.window");
-    assert_report_close(&raw["totals"], &projected["totals"], "$.totals");
-    assert_eq!(
-        projected["buckets"]["daily_90d"],
-        raw["buckets"]["daily_90d"]
-    );
+        .unwrap();
+        let projected = spend_request(NOW_MS, &inputs, &manifest, &window);
+        assert!(projected.query.contains("FROM v_usage_daily_cost"));
+        assert_eq!(
+            projected.query.contains("FROM task_usage_cost"),
+            needs_task_usage
+        );
+        let raw = spend_request(NOW_MS, &inputs, &Manifest::empty(), &window);
+        let projected = run_fixture_query(&db, projected);
+        let raw = run_fixture_query(&db, raw);
+        assert_eq!(spend_watermark(&projected), spend_watermark(&raw));
+        let render = |query| {
+            let result = SpendResult::from_query(query).unwrap();
+            render_spend(
+                &result,
+                &window,
+                NOW_MS,
+                None,
+                &analytics_magpie::Billing::default(),
+            )
+            .unwrap()
+        };
+        let projected = render(projected);
+        let raw = render(raw);
+        assert_eq!(projected["antigravity_quota"]["burn_proxy_7d_tokens"], 36);
+        for key in [
+            "window",
+            "totals",
+            "buckets",
+            "antigravity_quota",
+            "by_route",
+        ] {
+            assert_report_close(&raw[key], &projected[key], key);
+        }
+    }
 }
 
 #[test]

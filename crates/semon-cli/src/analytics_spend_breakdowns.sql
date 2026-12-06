@@ -1,37 +1,51 @@
-, detail_keys AS (
+, compact_facts AS (
+    SELECT epoch_ms(p.ms - (((p.ms - $11) % $12 + $12) % $12)) AS ts,
+           CASE WHEN p.ts >= today THEN 'today' WHEN p.ts >= today - INTERVAL '7 days' THEN 'week' END AS legacy,
+           CASE WHEN legacy IS NOT NULL AND p.cache_unknown THEN p.dt END AS kiro_dt,
+           p.lane, p.native_workspace, p.harness_key, p.model, p.cache_unknown,
+           CASE WHEN legacy IS NOT NULL THEN p.method END AS method,
+           CASE WHEN legacy IS NOT NULL AND p.method = 'unpriced' THEN p.cause ELSE '' END AS cause,
+           struct_pack(
+               exact_usd := sum(exact), metered := sum(usd) FILTER (WHERE NOT is_turn),
+               listed := sum(usd) FILTER (WHERE is_turn), combined := sum(usd),
+               tokens := sum(tokens), unpriced := sum(tokens) FILTER (WHERE usd IS NULL),
+               priced_steps := count(*) FILTER (WHERE NOT is_turn AND usd IS NOT NULL),
+               unpriced_steps := count(*) FILTER (WHERE NOT is_turn AND usd IS NULL),
+               usd_est := sum(estimate), spread := sum(spread), calls := count(*),
+               ranges := count(*) FILTER (WHERE p.method = 'range'), latest_ms := max(p.ms)
+           ) AS cost
+    FROM spend_facts p CROSS JOIN bounds
+    WHERE p.ts <= now_utc
+    GROUP BY ALL
+), detail_periods AS MATERIALIZED (
     SELECT p.*, concat('w_', c.period) AS period, c.label AS bucket
-    FROM spend_facts p JOIN calendar c ON p.ts >= c.starts AND p.ts < c.ends
-    CROSS JOIN bounds WHERE p.ts <= now_utc
+    FROM compact_facts p JOIN calendar c ON p.ts >= c.starts AND p.ts < c.ends
     UNION ALL
-    SELECT p.*, IF(p.ts >= today, 'today', 'week'), p.dt
-    FROM spend_facts p CROSS JOIN bounds WHERE p.ts BETWEEN today - INTERVAL '7 days' AND now_utc
+    SELECT p.*, legacy, p.kiro_dt FROM compact_facts p WHERE legacy IS NOT NULL
 ), detail_costs AS (
-    SELECT period, k.kind, k.label, k.model, k.cache_unknown, k.method, k.cause,
-           CASE WHEN k.kind IN ('lane', 'driver') THEN native_workspace END AS native_workspace,
-           sum(exact) AS exact_usd, sum(usd) FILTER (WHERE NOT is_turn) AS metered,
-           sum(usd) FILTER (WHERE is_turn) AS listed, sum(usd) AS combined,
-           coalesce(sum(tokens), 0) AS tokens, coalesce(sum(tokens) FILTER (WHERE usd IS NULL), 0) AS unpriced,
-           count(*) FILTER (WHERE NOT is_turn AND usd IS NOT NULL) AS priced_steps,
-           count(*) FILTER (WHERE NOT is_turn AND usd IS NULL) AS unpriced_steps,
-           sum(estimate) AS usd_est, sum(spread) AS spread, count(*) AS calls,
-           count(*) FILTER (WHERE method = 'range') AS ranges, max(ms) AS latest_ms
-    FROM detail_keys,
-    unnest([
-        struct_pack(kind:='total', label:='', model:='', cache_unknown:=false, method:='', cause:=''),
-        struct_pack(kind:='lane', label:=lane, model:='', cache_unknown:=false, method:='', cause:=''),
-        struct_pack(kind:='model', label:=harness_key, model:=model, cache_unknown:=cache_unknown, method:='', cause:=''),
-        IF(period = 'w_current', struct_pack(kind:='bucket', label:=bucket, model:='', cache_unknown:=false, method:='', cause:=''), NULL),
-        IF(period = 'today', struct_pack(kind:='driver', label:=lane, model:=concat(harness_key, '/', model), cache_unknown:=false, method:='', cause:=''), NULL),
-        IF(period IN ('today','week'), struct_pack(kind:='method', label:=harness_key, model:=model, cache_unknown:=cache_unknown, method:=method, cause:=IF(method = 'unpriced', cause, '')), NULL),
-        IF(period IN ('today','week') AND cache_unknown, struct_pack(kind:='kiro', label:=bucket, model:='', cache_unknown:=true, method:='', cause:=''), NULL)
-    ]) keys(k)
-    WHERE k IS NOT NULL
+    SELECT period, k.*,
+           sum(cost.exact_usd) AS exact_usd, sum(cost.metered) AS metered,
+           sum(cost.listed) AS listed, sum(cost.combined) AS combined,
+           coalesce(sum(cost.tokens), 0) AS tokens, coalesce(sum(cost.unpriced), 0) AS unpriced,
+           sum(cost.priced_steps) AS priced_steps, sum(cost.unpriced_steps) AS unpriced_steps,
+           sum(cost.usd_est) AS usd_est, sum(cost.spread) AS spread, sum(cost.calls) AS calls,
+           sum(cost.ranges) AS ranges, max(cost.latest_ms) AS latest_ms
+    FROM detail_periods p, LATERAL (
+        SELECT 'total', '', '', false, '', '', NULL
+        UNION ALL SELECT 'lane', lane, '', false, '', '', native_workspace
+        UNION ALL SELECT 'model', harness_key, model, cache_unknown, '', '', NULL
+        UNION ALL SELECT 'bucket', bucket, '', false, '', '', NULL WHERE period = 'w_current'
+        UNION ALL SELECT 'driver', lane, concat(harness_key, '/', model), false, '', '', native_workspace WHERE period = 'today'
+        UNION ALL SELECT 'method', harness_key, model, cache_unknown, method, cause, NULL WHERE period = legacy
+        UNION ALL SELECT 'kiro', bucket, '', true, '', '', NULL WHERE period = legacy AND cache_unknown
+    ) k(kind, label, model, cache_unknown, method, cause, native_workspace)
     GROUP BY ALL
 ), route_steps AS (
-    SELECT to_json(list_value(to_json(response_id), to_json(native_session_id), to_json(harness_key),
-             to_json(method), to_json(estimate), to_json(spread), to_json(tokens))) AS row
+    SELECT json_array(response_id, native_session_id, harness_key,
+                      method, estimate, spread, tokens) AS row
     FROM spend_facts CROSS JOIN bounds
-    WHERE ts BETWEEN today AND now_utc AND NOT is_turn AND harness_key IN ('codex', 'claude')
+    WHERE dt = $8::VARCHAR AND ts BETWEEN today AND now_utc
+      AND NOT is_turn AND harness_key IN ('codex', 'claude')
     LIMIT 16001
 ), route_payload AS (
     SELECT IF(count(*) <= 16000 AND coalesce(sum(length(CAST(row AS VARCHAR))), 0) <= 2000000,

@@ -52,7 +52,8 @@
     FROM priced p LEFT JOIN lanes_today l USING (/* lane key columns */) CROSS JOIN spend_bounds
     /* legacy lane join end */
 ), bucket_costs AS (
-    SELECT period_bucket, day_bucket, hour_bucket, lane, harness, model,
+    SELECT period_bucket, day_bucket, hour_bucket,
+           /* legacy lane columns begin */ lane, harness, model, /* legacy lane columns end */
            coalesce(sum(exact), 0.0) AS exact_usd,
            coalesce(sum(usd) FILTER (WHERE NOT is_turn), 0.0) AS metered_exact_plus_proxy_usd,
            coalesce(sum(usd) FILTER (WHERE is_turn), 0.0) AS antigravity_list_usd,
@@ -62,7 +63,8 @@
            coalesce(sum(row_count) FILTER (WHERE NOT is_turn AND usd IS NOT NULL), 0) AS priced_steps,
            coalesce(sum(row_count) FILTER (WHERE NOT is_turn AND usd IS NULL), 0) AS unpriced_steps
     FROM report_groups
-    GROUP BY GROUPING SETS ((period_bucket), (day_bucket), (hour_bucket), (lane), (harness, model))
+    GROUP BY GROUPING SETS ((period_bucket), (day_bucket), (hour_bucket)
+        /* legacy lane groups begin */, (lane), (harness, model) /* legacy lane groups end */)
 ), costs AS (
     SELECT 'period' AS section, w.period AS label, NULL AS model,
            coalesce(sum(p.exact_usd), 0.0) AS exact_usd,
@@ -76,11 +78,12 @@
     FROM periods w LEFT JOIN bucket_costs p ON p.period_bucket BETWEEN w.from_ts AND w.to_ts
     GROUP BY w.period
     UNION ALL
-    SELECT CASE WHEN day_bucket IS NOT NULL THEN 'daily_90d'
+    SELECT /* legacy bucket labels begin */ CASE WHEN day_bucket IS NOT NULL THEN 'daily_90d'
                 WHEN hour_bucket IS NOT NULL THEN 'hourly_48h'
                 WHEN lane IS NOT NULL THEN 'by_lane' ELSE 'by_harness_model' END AS section,
            coalesce(strftime(day_bucket, '%Y-%m-%d'), strftime(hour_bucket, '%Y-%m-%dT%H'), lane, harness) AS label,
-           model, exact_usd, metered_exact_plus_proxy_usd, antigravity_list_usd, exact_plus_proxy_usd,
+           model, /* legacy bucket labels end */
+           exact_usd, metered_exact_plus_proxy_usd, antigravity_list_usd, exact_plus_proxy_usd,
            total_tokens, unpriced_tokens, priced_steps, unpriced_steps
     FROM bucket_costs
     WHERE label IS NOT NULL
@@ -105,7 +108,7 @@
            strftime(l.last_turn, '%Y-%m-%dT%H:%M:%S.%gZ') AS burn_proxy_as_of_utc,
            quota_observed IS NOT NULL AS cache_valid,
            coalesce(epoch_ms(now_utc) - epoch_ms(quota_observed) > 3600000, false) AS stale
-    FROM spend_bounds CROSS JOIN latest l LEFT JOIN priced p ON p.is_turn
+    FROM spend_bounds CROSS JOIN latest l LEFT JOIN priced p ON p.is_turn AND p.ts <= now_utc
     GROUP BY l.last_turn, now_utc, quota_observed
 
 )
