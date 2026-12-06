@@ -10,10 +10,9 @@ use serde_json::{Value, json};
 
 use crate::{
     analytics_api::Reports,
-    analytics_pilot_attempts::median,
     analytics_t3_snapshots::{
         DAY_MS, Evidence, Filters, LaneMap, Snapshots, Threads, evidence, evidence_request,
-        local_host, messages, minutes, timestamp,
+        local_host, median, messages, minutes, timestamp,
     },
     analytics_tasks::is_response,
 };
@@ -384,15 +383,7 @@ pub(crate) fn report(
     let lanes = backend.lanes()?;
     let mut threads = Threads::from_snapshots(&snapshots);
     let chief = lanes.chief(&threads);
-    let request = evidence_request(
-        window.prior,
-        window.current,
-        now,
-        false,
-        chief.as_deref(),
-        &[],
-        true,
-    );
+    let request = evidence_request(window.prior, window.current, now, false, chief.as_deref());
     let result = backend.query(&manifest, &request)?;
     let rows = evidence(&result)?;
     for row in rows.iter().filter(|row| row.kind == "thread") {

@@ -29,6 +29,17 @@ pub(crate) fn minutes(ms: i64) -> f64 {
     ms as f64 / 60_000.0
 }
 
+pub(crate) fn median(numbers: &mut [f64]) -> Option<f64> {
+    numbers.sort_unstable_by(f64::total_cmp);
+    let middle = numbers.len() / 2;
+    let upper = *numbers.get(middle)?;
+    Some(if numbers.len().is_multiple_of(2) {
+        f64::midpoint(numbers[middle - 1], upper)
+    } else {
+        upper
+    })
+}
+
 pub(crate) fn normalize(host: &str) -> String {
     host.trim().to_lowercase()
 }
@@ -286,13 +297,11 @@ impl LaneMap {
     }
 
     pub(crate) fn explicit_chief(&self) -> Option<String> {
-        valid_id(&self.0["chief_pm"]["thread"])
-            .or_else(|| {
-                std::env::var("SEMON_CHIEF_PM_THREAD")
-                    .ok()
-                    .filter(|id| valid_token(id))
-            })
-            .or_else(configured_chief)
+        valid_id(&self.0["chief_pm"]["thread"]).or_else(|| {
+            std::env::var("SEMON_CHIEF_PM_THREAD")
+                .ok()
+                .filter(|id| valid_token(id))
+        })
     }
 
     pub(crate) fn chief(&self, threads: &Threads) -> Option<String> {
@@ -326,16 +335,6 @@ fn valid_id(value: &Value) -> Option<String> {
         .as_str()
         .filter(|id| valid_token(id))
         .map(str::to_owned)
-}
-
-fn configured_chief() -> Option<String> {
-    use crate::analytics_api::{CONFIG_LIMIT, env_path, read_json};
-
-    let state = env_path("AGENT_WORKBENCH_STATE_HOME")
-        .or_else(|| env_path("XDG_STATE_HOME"))
-        .or_else(|| Some(env_path("HOME")?.join(".local/state")))?;
-    let workers = read_json(&state.join("agent-workbench/workers.json"), CONFIG_LIMIT).ok()?;
-    valid_id(&workers["base"]["policy"]["chief_pm"]["thread"])
 }
 
 #[derive(Default)]
@@ -481,20 +480,7 @@ pub(crate) fn evidence_request(
     now: i64,
     tasks: bool,
     chief: Option<&str>,
-    pilot_keys: &[String],
-    base_evidence: bool,
 ) -> Request {
-    // Keep common IDs compact on the JSON wire. Send a JSON array for IDs
-    // needing escaping so even commas, quotes, and whitespace round-trip.
-    let packed_keys = if !pilot_keys.is_empty()
-        && pilot_keys.iter().all(|key| {
-            key.bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || b":-._".contains(&byte))
-        }) {
-        pilot_keys.join(",")
-    } else {
-        serde_json::to_string(pilot_keys).expect("pilot keys serialize")
-    };
     Request {
         query: include_str!("analytics_communication.sql").to_owned(),
         params: vec![
@@ -503,8 +489,6 @@ pub(crate) fn evidence_request(
             json!(now),
             json!(u8::from(tasks)),
             json!(chief),
-            json!(packed_keys),
-            json!(u8::from(base_evidence)),
             Value::Null,
             json!(0),
         ],

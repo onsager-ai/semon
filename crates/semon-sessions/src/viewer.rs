@@ -404,7 +404,6 @@ pub trait ViewerAnalytics: Send + Sync {
     fn completeness(&self) -> Result<Value, Value>;
     fn checkpoints(&self) -> Result<Value, Value>;
     fn owner_interactions(&self, days: u32, host: Option<&str>) -> Result<Value, Value>;
-    fn pilot_attempts(&self, params: &BTreeMap<String, String>) -> Result<Value, Value>;
     fn tasks(&self, params: &BTreeMap<String, String>) -> Result<Value, Value>;
     fn communication(&self, params: &BTreeMap<String, String>) -> Result<Value, Value>;
 }
@@ -1035,10 +1034,7 @@ impl Viewer {
         }
         if matches!(
             path,
-            "/api/analytics/spend"
-                | "/api/analytics/pilot-attempts"
-                | TASKS_PATH
-                | COMMUNICATION_PATH
+            "/api/analytics/spend" | TASKS_PATH | COMMUNICATION_PATH
         ) {
             let params = analytics_params(query)?;
             let analytics = self.analytics.as_ref().ok_or_else(unavailable)?;
@@ -1046,7 +1042,7 @@ impl Viewer {
                 "/api/analytics/spend" => analytics.spend(&params),
                 TASKS_PATH => analytics.tasks(&params),
                 COMMUNICATION_PATH => analytics.communication(&params),
-                _ => analytics.pilot_attempts(&params),
+                _ => unreachable!(),
             };
         }
         if !query.is_empty() {
@@ -1130,7 +1126,6 @@ impl Viewer {
                 path,
                 "/api/analytics/spend"
                     | "/api/analytics/completeness"
-                    | "/api/analytics/pilot-attempts"
                     | OWNER_INTERACTIONS_PATH
                     | CHECKPOINTS_PATH
                     | TASKS_PATH
@@ -1141,11 +1136,7 @@ impl Viewer {
             }
         } else if matches!(
             path,
-            "/api/analytics/pilot-attempts"
-                | OWNER_INTERACTIONS_PATH
-                | CHECKPOINTS_PATH
-                | TASKS_PATH
-                | COMMUNICATION_PATH
+            OWNER_INTERACTIONS_PATH | CHECKPOINTS_PATH | TASKS_PATH | COMMUNICATION_PATH
         ) {
             if query.split('&').any(credential_parameter)
                 || if path == CHECKPOINTS_PATH {

@@ -477,7 +477,6 @@ pub(crate) struct Reports {
     store_root: PathBuf,
     machines: Option<PathBuf>,
     lane_map: Option<PathBuf>,
-    pilot_events: crate::analytics_pilot_attempts::PilotEvents,
     triage_dir: Option<PathBuf>,
     manifest_cache: ManifestCache,
     spend_cache: Mutex<SpendCache>,
@@ -505,9 +504,6 @@ impl Reports {
             store_root,
             machines,
             lane_map: settings.lane_map.or_else(|| env_path("SEMON_LANE_MAP")),
-            pilot_events: crate::analytics_pilot_attempts::PilotEvents::new(
-                crate::analytics_pilot_attempts::source_path(settings.pilot_events),
-            ),
             triage_dir: settings
                 .triage_dir
                 .or_else(|| env_path("SEMON_PROMPT_TRIAGE_DIR")),
@@ -600,10 +596,6 @@ impl Reports {
 
     pub(crate) fn lanes(&self) -> Result<crate::analytics_t3_snapshots::LaneMap, Value> {
         crate::analytics_t3_snapshots::LaneMap::load(self.lane_map.as_deref())
-    }
-
-    pub(crate) fn pilot_events(&self) -> &crate::analytics_pilot_attempts::PilotEvents {
-        &self.pilot_events
     }
 
     pub(crate) fn triage_dir(&self) -> Option<&Path> {
@@ -743,19 +735,6 @@ impl ViewerAnalytics for Reports {
             days,
             host,
         )
-    }
-
-    fn pilot_attempts(&self, params: &BTreeMap<String, String>) -> Result<Value, Value> {
-        crate::analytics_pilot_attempts::report(&self.pilot_events, params, |start_ms| {
-            let manifest = self.manifest().ok()?;
-            let result = query::run(
-                &self.executable,
-                &self.store_root,
-                &crate::analytics_pilot_attempts::run_request(start_ms),
-            )
-            .ok()?;
-            (result.snapshot == manifest.generation.to_string()).then_some(result)
-        })
     }
 
     fn tasks(&self, params: &BTreeMap<String, String>) -> Result<Value, Value> {

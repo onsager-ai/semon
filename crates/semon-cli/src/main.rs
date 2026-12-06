@@ -18,8 +18,6 @@ mod analytics_magpie;
 #[cfg(feature = "asi-query")]
 mod analytics_owner_interactions;
 #[cfg(feature = "asi-query")]
-mod analytics_pilot_attempts;
-#[cfg(feature = "asi-query")]
 mod analytics_spend;
 #[cfg(feature = "asi-query")]
 mod analytics_spend_window;
@@ -269,7 +267,6 @@ struct AnalyticsReportArgs {
 struct AnalyticsSettings {
     cache: Option<PathBuf>,
     lane_map: Option<PathBuf>,
-    pilot_events: Option<PathBuf>,
     triage_dir: Option<PathBuf>,
 }
 
@@ -854,9 +851,6 @@ fn parse_analytics_report_args(
             "--lane-map" if report == AnalyticsReport::Spend || t3_report => {
                 settings.lane_map = Some(path()?)
             }
-            "--pilot-events" if report == AnalyticsReport::Tasks => {
-                settings.pilot_events = Some(path()?)
-            }
             "--triage-dir" if report == AnalyticsReport::Communication => {
                 settings.triage_dir = Some(path()?)
             }
@@ -1162,7 +1156,6 @@ fn parse_sessions_args(
             "--watch" => watch = true,
             "--serve" => serve = true,
             "--lane-map" => analytics.lane_map = Some(value()?.into()),
-            "--pilot-events" => analytics.pilot_events = Some(value()?.into()),
             "--triage-dir" => analytics.triage_dir = Some(value()?.into()),
             "--listen" => {
                 listen = value()?;
@@ -1181,7 +1174,6 @@ fn parse_sessions_args(
     if !serve {
         for (value, flag) in [
             (&analytics.lane_map, "--lane-map"),
-            (&analytics.pilot_events, "--pilot-events"),
             (&analytics.triage_dir, "--triage-dir"),
         ] {
             if value.is_some() {
@@ -1686,7 +1678,6 @@ fn parse_receive_args(arguments: impl Iterator<Item = String>) -> Result<Receive
             "--include-local" => include_local = true,
             "--cache" => analytics.cache = Some(value()?.into()),
             "--lane-map" => analytics.lane_map = Some(value()?.into()),
-            "--pilot-events" => analytics.pilot_events = Some(value()?.into()),
             "--triage-dir" => analytics.triage_dir = Some(value()?.into()),
             "-h" | "--help" => return Err(usage()),
             _ => return Err(format!("unknown receive argument: {argument}")),
@@ -1749,11 +1740,7 @@ fn run_receive(args: ReceiveArgs) -> Result<(), String> {
             analytics,
         } => {
             #[cfg(not(feature = "asi-query"))]
-            let _ = (
-                &analytics.lane_map,
-                &analytics.pilot_events,
-                &analytics.triage_dir,
-            );
+            let _ = (&analytics.lane_map, &analytics.triage_dir);
             let server = semon_push::serve::Server::bind(&options)?;
             semon_push::read_token::configure(
                 &options.dir,
@@ -3498,7 +3485,7 @@ fn analytics_usage() -> String {
      Usage: semon analytics spend [--range RANGE | --date DATE | --from DATE --to DATE] \
        [--granularity hour|day] [--tz ZONE] [--format json|markdown] [--cache PATH] [--machines DIR] [--lane-map PATH]\n\
      Usage: semon analytics completeness [--json] [--cache PATH] [--machines DIR]\n\
-     Usage: semon analytics tasks [--json] [--cache PATH] [--machines DIR] [--lane-map PATH] [--pilot-events PATH] [--days N] [--status STATUS] [--lane LANE] [--host HOST] [--goal-id ID] [--planned true|false|all]\n\
+     Usage: semon analytics tasks [--json] [--cache PATH] [--machines DIR] [--lane-map PATH] [--days N] [--status STATUS] [--lane LANE] [--host HOST] [--goal-id ID] [--planned true|false|all]\n\
      Usage: semon analytics communication [--json] [--cache PATH] [--machines DIR] [--lane-map PATH] [--triage-dir PATH] [--days N] [--lane LANE] [--host HOST]\n\
      Read curated reports from one published snapshot (requires asi-query). SEMON_LANE_MAP supplies the default lane map.\n\
      Usage: semon analytics export DESTINATION [--cache PATH]\n\
@@ -3519,7 +3506,7 @@ fn usage() -> String {
         .chain(["proc"])
         .collect::<Vec<_>>()
         .join(",");
-    format!("Usage: semon receive --dir DIR [--listen ADDR] [--public-url https://HOST]... [--max-bytes SIZE] [--include-local] [--cache PATH] [--lane-map PATH] [--pilot-events PATH] [--triage-dir PATH]\n\
+    format!("Usage: semon receive --dir DIR [--listen ADDR] [--public-url https://HOST]... [--max-bytes SIZE] [--include-local] [--cache PATH] [--lane-map PATH] [--triage-dir PATH]\n\
          Usage: semon pair --dir DIR\n\
          Usage: semon pair URL CODE\n\
          Usage: semon unpair [MACHINE_ID --dir DIR]\n\
@@ -3527,7 +3514,7 @@ fn usage() -> String {
          Pair with one receiver and start background sync as a user service.\n\
          HTTPS proxies may forward to a plain HTTP receiver. Tokens work until revoked.\n\
          \n\
-         Usage: semon sessions {home_options} [--claude-json PATH] [--proc-root PATH] [--cache PATH] [--all | --since DURATION] [--session ID] [--facts FILE] [--annotations PATH] [--json] [--watch] [--serve [--listen 127.0.0.1:PORT] [--lane-map PATH] [--pilot-events PATH] [--triage-dir PATH]] [--machines DIR [--no-local]]\n\
+         Usage: semon sessions {home_options} [--claude-json PATH] [--proc-root PATH] [--cache PATH] [--all | --since DURATION] [--session ID] [--facts FILE] [--annotations PATH] [--json] [--watch] [--serve [--listen 127.0.0.1:PORT] [--lane-map PATH] [--triage-dir PATH]] [--machines DIR [--no-local]]\n\
          Shows a read-only tree of native sessions from {sources}.\n\
          --facts takes the machine's side (hostname, live processes, repositories) from FILE instead of this machine.\n\
          --machine DIR (repeated, with --json or --serve): one view over several machines' homes, DIR/{{{machine_dirs}}}.\n\

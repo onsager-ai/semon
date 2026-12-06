@@ -127,31 +127,6 @@ with `projects` and `repos` objects. Project entries use
 evidence. Repository entries can use the full repo key or the repository slug,
 in that order. An unmatched entry is reported as `unattributed`.
 
-### Pilot attempt report
-
-`GET /api/analytics/pilot-attempts` reports AWB worker pilot attempts in builds
-with `asi-query`. It reads the file selected by `--pilot-events PATH` on
-`semon receive` or `semon sessions --serve` (also `semon --serve`), followed by
-`SEMON_PILOT_EVENTS` and
-`${XDG_STATE_HOME:-$HOME/.local/state}/agent-workbench/pilot-events.jsonl`.
-The receiver requires a Bearer read token. The local viewer uses its same-origin
-session cookie. Responses carry `Cache-Control: no-store`.
-
-The default window is 30 UTC calendar days including today. Set `days` to an
-integer from 1 to 90 and optionally filter attempts by `host`, `jobKind`,
-`tier`, `lane`, or `bucket` (`confirmed`, `provisional`, or `in_flight`).
-Diagnostics with timestamps use the same window, and the host filter applies
-to diagnostics too. Malformed lines without timestamps can still be reported.
-The report groups attempts by job kind and tier and takes medians over
-available timings and estimates.
-
-A missing file returns an empty report with `available: false`. The server
-rejects non-regular files and files larger than 32 MiB. When the ASI snapshot
-is unavailable, the report still includes folded pilot attempts and standalone
-wall-clock timings. T3 timing uses up to 10,000 metadata rows and matches the
-event host and child run ID first, then event host and child thread ID. The
-pilot event source is the `awb-pilot/v1` JSONL file.
-
 ### Tasks and communication reports
 
 | HTTP route | CLI | Filters |
@@ -174,10 +149,9 @@ The report compares the final ETA with completion time for done tasks and
 with report time for open tasks. Overall, by-goal, and by-lane totals include
 `plannedCount`, `unplannedCount`, `plannedShare`, and `unplannedShare`.
 Shares are null for empty totals.
-Pilot dispatch lookup starts one day before the earliest task in the window.
-Runs are counted once per task. Overlapping task windows can attribute the
-same usage to several tasks. The report flags those tasks and includes
-priced-token coverage for each task.
+T3 subagent runs in the task's thread family are counted once per task.
+Overlapping task windows can attribute the same usage to several tasks. The
+report flags those tasks and includes priced-token coverage for each task.
 
 Communication compares the current window with the preceding window of the
 same length. It measures request turnaround, T3 pickup time and queue
@@ -189,8 +163,8 @@ triage observations already available in T3 telemetry.
 The reports read body-free local and enrolled receiver T3 snapshot files.
 Their lane map can add a `threads` object keyed by `<host>:<thread_id>` or
 `<thread_id>` ahead of the project and repository rules. Chief PM thread
-resolution checks `chief_pm.thread` in the map, `SEMON_CHIEF_PM_THREAD`, the
-local AWB worker policy, and then a thread attributed to the `coase` lane.
+resolution checks `chief_pm.thread` in the map, `SEMON_CHIEF_PM_THREAD`,
+and then a thread attributed to the `coase` lane.
 
 ## Seeing your agent sessions
 

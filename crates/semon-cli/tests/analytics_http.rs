@@ -214,7 +214,7 @@ fn task_and_communication_reports_join_three_body_free_hosts() {
     let local = Snapshot {
         threads: vec![
             thread("manager", None),
-            thread("worker", None),
+            thread("worker", Some("manager")),
             thread("spend-worker", Some("manager")),
         ],
         runs: vec![run, spend_run],
@@ -390,8 +390,6 @@ fn task_and_communication_reports_join_three_body_free_hosts() {
         json!(now),
         json!(0),
         json!("chief"),
-        json!("[]"),
-        json!(1),
         Value::Null,
         json!(0),
     ];
@@ -399,27 +397,6 @@ fn task_and_communication_reports_join_three_body_free_hosts() {
     assert_eq!(communication.asi_schema_version, 10);
     assert!(!communication.rows.is_empty());
 
-    let dispatch = json!({
-        "schema":"awb-pilot/v1", "event":"dispatch", "host":local_host,
-        "ts_utc": DateTime::<Utc>::from_timestamp_millis(opened - 3 * minute).unwrap().to_rfc3339(),
-        "attempt_id":"fixture-attempt", "attempt_n":1, "lane":"fixture-lane",
-        "job_kind":"repo-change", "tier":"sol", "model":"fixture",
-        "parent_thread_id":"manager", "child_run_id":"worker-run", "child_thread_id":"worker"
-    });
-    let mut events = format!("{dispatch}\n");
-    for index in 0..2_500 {
-        use std::fmt::Write;
-
-        let mut other = dispatch.clone();
-        other["attempt_id"] = json!(format!("unmatched-{index}"));
-        other["child_run_id"] = json!(format!("00000000-0000-4000-8000-{index:012}"));
-        other["child_thread_id"] = Value::Null;
-        writeln!(events, "{other}").unwrap();
-    }
-    home.write(
-        "semon-state/agent-workbench/pilot-events.jsonl",
-        events.as_bytes(),
-    );
     home.write(
         "semon-state/agent-workbench/lane-map.json",
         br#"{"chief_pm":{"thread":"chief"},"threads":{"manager":"fixture-lane","chief":"coase"}}"#,
