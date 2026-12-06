@@ -5,7 +5,7 @@
 `semon receive` is the reference receiver (`semon_push::receiver::Receiver`, see the README's "Receive pushes from your other machines"). It keeps each machine's copy under `DIR/machines/<machine-id>/`, and caps a request body at 6 MiB: one append's 4 MiB of file bytes as base64, plus the JSON around it. Beyond the answers below, it may answer 411 (no `Content-Length`) and **507 Insufficient Storage** when the machine's copy would pass its size cap or the receiver's filesystem runs out of space (ENOSPC). A 507 body keeps the human-readable `error` string and includes a stable `code`: `machine_storage_full` for the per-machine cap, or `receiver_storage_full` for a full receiver volume. Other storage failures remain 500. Failed writes preserve the existing rollback and accounting behavior.
 
 While any received machine's Index is rebuilding, the receiver pauses custody
-writes across all machines. Authenticated appends, facts and T3 telemetry receive
+writes across all machines. Authenticated appends, facts, T3 telemetry and Magpie receipts receive
 **503 Service Unavailable** with `Retry-After: 60` and a JSON body containing a
 human-readable `error` and `"code":"receiver_rebuilding"`. The receiver drains
 admitted writes before taking its inventory and accepts new writes after Index
@@ -14,7 +14,7 @@ A refused append acknowledges no bytes, so the sender retries from its saved
 cursor using the native logs it still holds.
 
 In watch mode, 507 and `receiver_rebuilding` responses use the same backoff: retry
-appends/facts after 1, 2, 4, 8, then at most every 10 minutes, reset after an
+custody writes after 1, 2, 4, 8, then at most every 10 minutes, reset after an
 acknowledged successful pass. The reason is printed once when the episode starts;
 repeated refusals stay quiet. Status heartbeats that themselves receive 507 also
 back off on this schedule; successful heartbeats do not clear append restrictions.
@@ -25,7 +25,7 @@ The receiver's authenticated Viewer exposes `GET /api/viewer/receiver-storage`:
 `time` is the last refusal in Unix seconds; `reason` is one of the 507 codes above.
 The Machines screen shows the storage reason and affected machines. The receiver
 keeps only the latest refusal per machine in memory, with no bodies or paths. An
-accepted append, facts or T3 telemetry write clears that machine's refusal. A status heartbeat
+accepted append, facts, T3 telemetry or Magpie receipt write clears that machine's refusal. A status heartbeat
 does not. Restarting the receiver clears these observations. The endpoint uses
 the existing Viewer read authority and `Cache-Control: no-store`.
 
@@ -149,7 +149,7 @@ Request bodies currently use identity encoding. Response gzip/Brotli and sealed
 storage are independent. See [native archive transport and codec measurements](native-archive-transport.md)
 for the bounded archive reader, coexistence/restart rules and upload experiment.
 
-The client retries append, facts and status requests up to three times after HTTP 502/503/504 or a connection reset/close before a response, using fresh connections and short backoff. The structured 503 `receiver_rebuilding` uses the watch backoff above. Repeat requests are safe under the receiver's offset/head reconciliation or snapshot/sequence semantics.
+The client retries append, facts, status, T3 telemetry and Magpie receipt requests up to three times after HTTP 502/503/504 or a connection reset/close before a response, using fresh connections and short backoff. The structured 503 `receiver_rebuilding` uses the watch backoff above. Repeat requests are safe under the receiver's offset/head reconciliation or snapshot/sequence semantics.
 
 ### `POST <url>/v1/push/append`
 
@@ -261,6 +261,32 @@ files do not enter the five T3 Parquet tables or advance their checkpoint.
 reports ETA predictions and missing IDs without emitting message text. Supply
 one T3 message ID per line in a regular file up to 1 MiB and 10,000 IDs. Blank
 lines and lines starting with `#` are ignored.
+
+### `POST <url>/v1/push/magpie-cache-receipts`
+
+An origin authenticated with its push Bearer token can replace its Magpie cache
+receipt snapshot. The version 1 document contains only session and response IDs
+for steps whose cache split is unknown.
+
+```json
+{"version":1,"pairs":{"session-id":["msg_response_id"]}}
+```
+
+IDs consist of ASCII letters, digits, hyphens and underscores. Each session
+has at least one response ID. The receiver rejects malformed documents, unknown
+fields, unsupported versions, invalid IDs and payloads over 4 MiB with **400**.
+Rebuilding and storage limits apply as above. A **200** with `{}` acknowledges
+atomic replacement of `DIR/machines/<machine-id>/magpie-cache-receipts.json`
+and wakes session materialization.
+
+Every push pass reads the local Magpie routing directory, including all
+`.jsonl` and `.jsonl.gz` receipts regardless of the native log `--since`
+window. `SEMON_MAGPIE_ROUTING_DIR` overrides the default
+`$XDG_CONFIG_HOME/magpie/routing` or `$HOME/.config/magpie/routing`.
+Push saves the last acknowledged pair fingerprint and uploads only changes.
+An empty snapshot is sent if it replaces previously acknowledged pairs.
+Materialization uses the stored snapshot for that received origin and
+reprojects the sessions whose receipt pairs changed.
 
 ## How the client uses it
 

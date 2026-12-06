@@ -811,6 +811,7 @@ fn log_refusal(head: &Head, status: u16) {
         "/v1/unpair" => "/v1/unpair",
         "/v1/push/append" => "/v1/push/append",
         "/v1/push/facts" => "/v1/push/facts",
+        "/v1/push/magpie-cache-receipts" => "/v1/push/magpie-cache-receipts",
         "/v1/push/status" => "/v1/push/status",
         _ => "unknown",
     };
@@ -1005,6 +1006,11 @@ fn answer(shared: &Shared, slot: &mut Slot, connection: &mut Connection, head: &
         return Next::Refuse(411, "a Content-Length is required", &[]);
     };
     slot.authenticated();
+    if endpoint == Endpoint::MagpieCacheReceipts
+        && length > semon_sessions::MAGPIE_CACHE_RECEIPTS_MAX_BYTES as u64
+    {
+        return Next::Refuse(400, "Magpie cache receipts exceed the 4 MiB limit", &[]);
+    }
     if length > MAX_BODY_BYTES as u64 {
         return Next::Refuse(413, "the body is over the 6 MiB limit", &[]);
     }
@@ -1021,7 +1027,9 @@ fn answer(shared: &Shared, slot: &mut Slot, connection: &mut Connection, head: &
     let reply = shared.receiver.handle(&machine, endpoint, &body);
     if reply.status == 200 {
         match endpoint {
-            Endpoint::Append | Endpoint::Facts => shared.wake.bump_sessions(shared.receiver.dir()),
+            Endpoint::Append | Endpoint::Facts | Endpoint::MagpieCacheReceipts => {
+                shared.wake.bump_sessions(shared.receiver.dir())
+            }
             Endpoint::T3Telemetry => shared.wake.bump_t3(shared.receiver.dir()),
             Endpoint::Status => {}
         }
@@ -1033,7 +1041,10 @@ fn answer(shared: &Shared, slot: &mut Slot, connection: &mut Connection, head: &
             reply.body["code"].as_str(),
             matches!(
                 endpoint,
-                Endpoint::Append | Endpoint::Facts | Endpoint::T3Telemetry
+                Endpoint::Append
+                    | Endpoint::Facts
+                    | Endpoint::T3Telemetry
+                    | Endpoint::MagpieCacheReceipts
             ),
         );
     }
@@ -1144,6 +1155,27 @@ mod tests {
         assert!(post("t3-telemetry", &telemetry).starts_with("HTTP/1.1 200 "));
         let next: WakeSignal = serde_json::from_slice(&std::fs::read(&wake).unwrap()).unwrap();
         assert_eq!(next, WakeSignal { t3: 1, ..initial });
+        assert!(post("magpie-cache-receipts", "{").starts_with("HTTP/1.1 400 "));
+        assert_eq!(
+            serde_json::from_slice::<WakeSignal>(&std::fs::read(&wake).unwrap()).unwrap(),
+            next,
+        );
+        assert!(
+            post(
+                "magpie-cache-receipts",
+                r#"{"version":1,"pairs":{"session":["response"]}}"#
+            )
+            .starts_with("HTTP/1.1 200 ")
+        );
+        let next: WakeSignal = serde_json::from_slice(&std::fs::read(&wake).unwrap()).unwrap();
+        assert_eq!(
+            next,
+            WakeSignal {
+                sessions: 2,
+                t3: 1,
+                ..initial
+            }
+        );
 
         // Failure to create the temporary wake file leaves the HTTP ack intact.
         std::fs::create_dir(dir.join(".materialize.wake.tmp")).unwrap();

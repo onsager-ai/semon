@@ -59,6 +59,7 @@ pub const MACHINES_DIR: &str = "machines";
 pub const FACTS_FILE: &str = "facts.json";
 /// A machine's latest T3 metadata snapshot.
 pub const T3_TELEMETRY_FILE: &str = "t3-telemetry.json";
+pub use semon_sessions::MAGPIE_CACHE_RECEIPTS_FILE;
 /// Advisory notification for the analytics writer, beside the machines directory.
 pub const WAKE_FILE: &str = "materialize.wake";
 /// Beside each machine's copy: what each pushed file's bytes were
@@ -151,6 +152,8 @@ pub enum Endpoint {
     Facts,
     /// `POST <url>/v1/push/t3-telemetry`
     T3Telemetry,
+    /// `POST <url>/v1/push/magpie-cache-receipts`
+    MagpieCacheReceipts,
     /// Optional partial observation; never commits full facts.
     Status,
 }
@@ -162,6 +165,7 @@ impl Endpoint {
             "/v1/push/append" => Some(Self::Append),
             "/v1/push/facts" => Some(Self::Facts),
             "/v1/push/t3-telemetry" => Some(Self::T3Telemetry),
+            "/v1/push/magpie-cache-receipts" => Some(Self::MagpieCacheReceipts),
             "/v1/push/status" => Some(Self::Status),
             _ => None,
         }
@@ -378,7 +382,7 @@ impl Receiver {
     /// Parses `body` as `endpoint`'s request and answers it for `machine`.
     /// A body that isn't the request's JSON is a 400.
     pub fn handle(&self, machine: &str, endpoint: Endpoint, body: &[u8]) -> Reply {
-        if body.len() > MAX_BODY_BYTES {
+        if endpoint != Endpoint::MagpieCacheReceipts && body.len() > MAX_BODY_BYTES {
             return Reply::error(
                 413,
                 format!("the body is over the {MAX_BODY_BYTES}-byte limit"),
@@ -399,6 +403,9 @@ impl Receiver {
                     .unwrap_or_else(Refusal::reply),
                 Err(error) => Reply::error(400, format!("the body is not T3 telemetry: {error}")),
             },
+            Endpoint::MagpieCacheReceipts => self
+                .try_magpie_cache_receipts(machine, body)
+                .unwrap_or_else(Refusal::reply),
             Endpoint::Facts => match serde_json::from_slice::<Facts>(body) {
                 Ok(facts) => self.facts(machine, &facts),
                 Err(error) => Reply::error(400, format!("the body is not facts: {error}")),
@@ -908,28 +915,36 @@ impl Receiver {
                 "T3 telemetry is over the {MAX_BODY_BYTES}-byte limit"
             )));
         }
-        self.locks
-            .with(&format!("{machine}/{T3_TELEMETRY_FILE}"), || {
-                let dir = self.directories(&[MACHINES_DIR, machine])?;
-                let old = match fs::symlink_metadata(dir.join(T3_TELEMETRY_FILE)) {
-                    Ok(meta) if meta.is_file() => meta.len(),
-                    Ok(_) => {
-                        return Err(Refusal::Invalid(format!(
-                            "{T3_TELEMETRY_FILE} is not a regular file"
-                        )));
-                    }
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => 0,
-                    Err(error) => return Err(error.into()),
-                };
-                let new = bytes.len() as u64;
-                self.counted(
-                    machine,
-                    new.saturating_sub(old),
-                    old.saturating_sub(new),
-                    || replace_file(&dir, T3_TELEMETRY_FILE, &bytes),
-                )?;
-                Ok(Reply::new(200, json!({})))
-            })
+        self.write_snapshot(machine, T3_TELEMETRY_FILE, &bytes)
+    }
+
+    fn try_magpie_cache_receipts(&self, machine: &str, bytes: &[u8]) -> Result<Reply, Refusal> {
+        let _write = self.custody.admit_write().ok_or(Refusal::Rebuilding)?;
+        check_machine(machine)?;
+        semon_sessions::validate_magpie_cache_receipts(bytes).map_err(Refusal::Invalid)?;
+        self.write_snapshot(machine, MAGPIE_CACHE_RECEIPTS_FILE, bytes)
+    }
+
+    fn write_snapshot(&self, machine: &str, name: &str, bytes: &[u8]) -> Result<Reply, Refusal> {
+        self.locks.with(&format!("{machine}/{name}"), || {
+            let dir = self.directories(&[MACHINES_DIR, machine])?;
+            let old = match fs::symlink_metadata(dir.join(name)) {
+                Ok(meta) if meta.is_file() => meta.len(),
+                Ok(_) => {
+                    return Err(Refusal::Invalid(format!("{name} is not a regular file")));
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => 0,
+                Err(error) => return Err(error.into()),
+            };
+            let new = bytes.len() as u64;
+            self.counted(
+                machine,
+                new.saturating_sub(old),
+                old.saturating_sub(new),
+                || replace_file(&dir, name, bytes),
+            )?;
+            Ok(Reply::new(200, json!({})))
+        })
     }
 
     fn write_facts(&self, machine: &str, bytes: &[u8]) -> Result<Reply, Refusal> {
@@ -1431,6 +1446,47 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let receiver = Receiver::new(&dir).unwrap();
         (Dir(dir), receiver)
+    }
+
+    #[test]
+    fn magpie_receipts_validate_and_replace_atomically_under_quota() {
+        let first = br#"{"version":1,"pairs":{"session":["one"]}}"#;
+        let second = br#"{"version":1,"pairs":{"session":["two"]}}"#;
+        let (_dir, receiver) = receiver();
+        let receiver = receiver.with_max_bytes(first.len() as u64);
+        let post = |body: &[u8]| receiver.handle("laptop", Endpoint::MagpieCacheReceipts, body);
+
+        assert_eq!(post(first), Reply::new(200, json!({})));
+        let path = receiver
+            .machine_dir("laptop")
+            .join(MAGPIE_CACHE_RECEIPTS_FILE);
+        let mut previous = fs::File::open(&path).unwrap();
+        assert_eq!(post(second), Reply::new(200, json!({})));
+        let mut old = Vec::new();
+        previous.read_to_end(&mut old).unwrap();
+        assert_eq!(old, first);
+        assert_eq!(fs::read(&path).unwrap(), second);
+        assert_eq!(receiver.used_bytes("laptop"), second.len() as u64);
+
+        for invalid in [
+            b"{".as_slice(),
+            br#"{"version":1,"pairs":{},"body":"private"}"#,
+            br#"{"version":1,"pairs":{"session":[""]}}"#,
+            br#"{"version":1,"pairs":{"":["response"]}}"#,
+            br#"{"version":2,"pairs":{}}"#,
+        ] {
+            assert_eq!(post(invalid).status, 400);
+        }
+        let oversized = vec![b' '; semon_sessions::MAGPIE_CACHE_RECEIPTS_MAX_BYTES + 1];
+        assert_eq!(post(&oversized).status, 400);
+        let full = post(br#"{"version":1,"pairs":{"session":["one","two"]}}"#);
+        assert_eq!(full.status, 507);
+        assert_eq!(full.body["code"], "machine_storage_full");
+        assert_eq!(fs::read(&path).unwrap(), second);
+
+        let empty = br#"{"version":1,"pairs":{}}"#;
+        assert_eq!(post(empty).status, 200);
+        assert_eq!(receiver.used_bytes("laptop"), empty.len() as u64);
     }
 
     #[test]

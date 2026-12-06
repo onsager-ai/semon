@@ -2,15 +2,100 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
-    env,
-    fs::{self, File},
+    env, fmt,
+    fs::{self, File, OpenOptions},
     io::{self, BufRead, BufReader, Read},
+    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
 };
 
 use flate2::read::GzDecoder;
+use serde::de::{Error, MapAccess, Visitor};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+
+pub const MAGPIE_CACHE_RECEIPTS_FILE: &str = "magpie-cache-receipts.json";
+pub const MAGPIE_CACHE_RECEIPTS_MAX_BYTES: usize = 4 * 1024 * 1024;
+const RECEIPTS_VERSION: u32 = 1;
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReceiptDocument {
+    version: u32,
+    #[serde(deserialize_with = "read_document_pairs")]
+    pairs: ReceiptPairs,
+}
+
+fn read_document_pairs<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<ReceiptPairs, D::Error> {
+    struct Pairs;
+    impl<'de> Visitor<'de> for Pairs {
+        type Value = ReceiptPairs;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("an object of Magpie receipt pairs")
+        }
+
+        fn visit_map<M: MapAccess<'de>>(self, mut values: M) -> Result<ReceiptPairs, M::Error> {
+            let mut pairs = BTreeMap::new();
+            while let Some((session, responses)) = values.next_entry()? {
+                if pairs.insert(session, responses).is_some() {
+                    return Err(M::Error::custom("duplicate Magpie receipt session"));
+                }
+            }
+            Ok(ReceiptPairs(pairs))
+        }
+    }
+    deserializer.deserialize_map(Pairs)
+}
+
+impl ReceiptDocument {
+    fn parse(bytes: &[u8]) -> Result<Self, String> {
+        if bytes.len() > MAGPIE_CACHE_RECEIPTS_MAX_BYTES {
+            return Err("Magpie cache receipts exceed the 4 MiB limit".into());
+        }
+        if bytes.iter().find(|byte| !byte.is_ascii_whitespace()) != Some(&b'{') {
+            return Err("invalid Magpie cache receipts JSON".into());
+        }
+        // Serde errors can echo untrusted input. Keep the error free of IDs
+        // and values so it is safe for receivers and clients to log.
+        let document: Self =
+            serde_json::from_slice(bytes).map_err(|_| "invalid Magpie cache receipts JSON")?;
+        if document.version != RECEIPTS_VERSION {
+            return Err("unsupported Magpie cache receipts version".into());
+        }
+        document.validate_pairs()?;
+        Ok(document)
+    }
+
+    fn validate_pairs(&self) -> Result<(), String> {
+        let valid_id = |id: &str| {
+            !id.is_empty()
+                && id
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+        };
+        if self.pairs.0.iter().any(|(session, responses)| {
+            !valid_id(session) || responses.is_empty() || responses.iter().any(|id| !valid_id(id))
+        }) {
+            return Err(
+                "Magpie cache receipts require valid, non-empty session and response IDs".into(),
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Extract the allowlisted pairs from all local Magpie routing receipts.
+pub fn local_magpie_cache_receipts() -> Result<(Vec<u8>, String, bool), String> {
+    CacheUnknown::open().serialize_receipts()
+}
+
+/// Validate a pushed receipt snapshot without exposing its contents in errors.
+pub fn validate_magpie_cache_receipts(bytes: &[u8]) -> Result<(), String> {
+    ReceiptDocument::parse(bytes).map(drop)
+}
 
 #[derive(Default)]
 pub(super) struct CacheUnknown {
@@ -43,6 +128,10 @@ impl ReceiptPairs {
 }
 
 impl CacheUnknown {
+    pub(super) fn for_origin(receipt_file: Option<&Path>) -> Self {
+        receipt_file.map_or_else(Self::open, Self::load_receipt_file)
+    }
+
     pub(super) fn open() -> Self {
         let directory = env::var_os("SEMON_MAGPIE_ROUTING_DIR")
             .map(PathBuf::from)
@@ -86,6 +175,51 @@ impl CacheUnknown {
                 }
             }
         }
+        Self::from_pairs(pairs)
+    }
+
+    pub(super) fn load_receipt_file(path: &Path) -> Self {
+        let read = || -> io::Result<Self> {
+            let file = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(path)?;
+            if !file.metadata()?.is_file() {
+                return Err(io::Error::other(
+                    "Magpie cache receipts are not a regular file",
+                ));
+            }
+            let mut bytes = Vec::new();
+            file.take((MAGPIE_CACHE_RECEIPTS_MAX_BYTES + 1) as u64)
+                .read_to_end(&mut bytes)?;
+            let document = ReceiptDocument::parse(&bytes).map_err(io::Error::other)?;
+            Ok(Self::from_pairs(document.pairs))
+        };
+        match read() {
+            Ok(receipts) => receipts,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Self::default(),
+            Err(error) => {
+                eprintln!("semon: cannot read received Magpie cache receipts: {error}");
+                Self::default()
+            }
+        }
+    }
+
+    fn serialize_receipts(self) -> Result<(Vec<u8>, String, bool), String> {
+        let is_empty = self.pairs.0.is_empty();
+        let document = ReceiptDocument {
+            version: RECEIPTS_VERSION,
+            pairs: self.pairs,
+        };
+        document.validate_pairs()?;
+        let bytes = serde_json::to_vec(&document).map_err(|error| error.to_string())?;
+        if bytes.len() > MAGPIE_CACHE_RECEIPTS_MAX_BYTES {
+            return Err("Magpie cache receipts exceed the 4 MiB limit".into());
+        }
+        Ok((bytes, self.fingerprint, is_empty))
+    }
+
+    fn from_pairs(pairs: ReceiptPairs) -> Self {
         let mut hash = Sha256::new();
         for (session, responses) in &pairs.0 {
             for response in responses {
@@ -238,9 +372,39 @@ mod tests {
         let rotated = CacheUnknown::load(&directory);
         assert!(rotated.contains("a", "one"));
         assert_eq!(rotated.fingerprint(), before.fingerprint());
+        let (bytes, fingerprint, empty) = rotated.serialize_receipts().unwrap();
+        assert_eq!(bytes, br#"{"version":1,"pairs":{"a":["one"]}}"#);
+        assert!(!empty);
+        let pushed = directory.join(MAGPIE_CACHE_RECEIPTS_FILE);
+        assert!(
+            CacheUnknown::load_receipt_file(&pushed)
+                .fingerprint()
+                .is_empty()
+        );
+        fs::write(&pushed, bytes).unwrap();
+        let received = CacheUnknown::load_receipt_file(&pushed);
+        assert_eq!(received.fingerprint(), fingerprint);
+        assert!(received.contains("a", "one"));
 
         fs::write(&gzip, &compressed[..compressed.len() - 4]).unwrap();
         assert!(!CacheUnknown::load(&directory).contains("a", "one"));
         fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn pushed_document_rejects_invalid_shapes_and_ids() {
+        for invalid in [
+            r#"[1,{}]"#,
+            r#"{"version":2,"pairs":{}}"#,
+            r#"{"version":1,"pairs":{},"metadata":{}}"#,
+            r#"{"version":1,"pairs":{"":["response"]}}"#,
+            r#"{"version":1,"pairs":{"session":[""]}}"#,
+            r#"{"version":1,"pairs":{"session":[]}}"#,
+            r#"{"version":1,"pairs":{"session":["some/path"]}}"#,
+            r#"{"version":1,"pairs":{"session":[""],"session":["response"]}}"#,
+        ] {
+            assert!(validate_magpie_cache_receipts(invalid.as_bytes()).is_err());
+        }
+        validate_magpie_cache_receipts(br#"{"version":1,"pairs":{}}"#).unwrap();
     }
 }

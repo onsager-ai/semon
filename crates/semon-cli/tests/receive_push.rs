@@ -256,6 +256,65 @@ fn pair_fixture(dir: &Path) -> String {
 }
 
 #[test]
+fn push_cli_syncs_historical_magpie_receipts_without_log_changes() {
+    use semon_push::receiver::MAGPIE_CACHE_RECEIPTS_FILE;
+
+    let mut fixture = Fixture::new();
+    let token = pair_fixture(&fixture.dir());
+    fixture.write("token", token.as_bytes());
+    private(&fixture.path("token"));
+    let url = fixture.start_receiver();
+    let command = || {
+        let mut command = fixture.push_command(&url);
+        command
+            .arg("--since")
+            .arg("1d")
+            .env("SEMON_MAGPIE_ROUTING_DIR", fixture.path("routing"));
+        command
+    };
+    let receipt = "routing/2020-01-01.jsonl";
+    fixture.write(
+        receipt,
+        br#"{"native_session":"fixture","response_id":"msg_first","cache_unknown":true,"body":"PRIVATE_FIXTURE_BODY","path":"/private/fixture"}"#,
+    );
+    assert_ok(&command().output().unwrap(), "first receipt push");
+    let first = br#"{"version":1,"pairs":{"fixture":["msg_first"]}}"#;
+    assert_eq!(fixture.copy(MAGPIE_CACHE_RECEIPTS_FILE), first);
+    let route = "/v1/push/magpie-cache-receipts";
+    assert!(
+        http(&url, route, "", Some(std::str::from_utf8(first).unwrap()))
+            .starts_with("HTTP/1.1 401")
+    );
+    let headers = format!("Authorization: Bearer {token}\r\n");
+    let oversized = semon_sessions::MAGPIE_CACHE_RECEIPTS_MAX_BYTES + 1;
+    // The server rejects the declared length before reading the body.
+    let address = url.strip_prefix("http://").unwrap();
+    let mut socket = std::net::TcpStream::connect(address).unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    use std::io::{Read, Write};
+    write!(
+        socket,
+        "POST {route} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n{headers}Content-Length: {}\r\n\r\n",
+        oversized
+    ).unwrap();
+    let mut reply = String::new();
+    socket.read_to_string(&mut reply).unwrap();
+    assert!(reply.starts_with("HTTP/1.1 400"), "{reply}");
+
+    fixture.write(
+        receipt,
+        br#"{"session":"fixture","responseId":"msg_second","usage":[{"cache_unknown":true}]}"#,
+    );
+    assert_ok(&command().output().unwrap(), "changed receipt push");
+    assert_eq!(
+        fixture.copy(MAGPIE_CACHE_RECEIPTS_FILE),
+        br#"{"version":1,"pairs":{"fixture":["msg_second"]}}"#
+    );
+}
+
+#[test]
 fn push_cli_sends_t3_metadata_to_the_authenticated_size_limited_route() {
     use semon_push::{
         receiver::{MAX_BODY_BYTES, T3_TELEMETRY_FILE},
@@ -717,6 +776,10 @@ fn push_watch_ships_through_rebuilds_on_both_hosts_and_viewer_serves_history() {
         (
             "/v1/push/t3-telemetry",
             serde_json::to_string(&telemetry).unwrap(),
+        ),
+        (
+            "/v1/push/magpie-cache-receipts",
+            r#"{"version":1,"pairs":{"session":["response"]}}"#.to_owned(),
         ),
     ] {
         let reply = http(&url, route, &push_headers, Some(&payload));

@@ -391,6 +391,8 @@ struct State {
     files: BTreeMap<String, FileState>,
     #[serde(skip_serializing_if = "Option::is_none")]
     last_t3_sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_magpie_cache_receipts_sha256: Option<String>,
 }
 
 /// What one pass sent.
@@ -499,6 +501,7 @@ impl Client {
                 url: url.clone(),
                 files: BTreeMap::new(),
                 last_t3_sha256: None,
+                last_magpie_cache_receipts_sha256: None,
             });
         Ok(Self {
             url,
@@ -625,15 +628,17 @@ impl Client {
                 }
             }
             // Appends are offset/head checked, status is sequenced, and facts
-            // and T3 telemetry are snapshots. These requests can be repeated.
+            // and sidecars are snapshots. These requests can be repeated.
             let transient = |answer: &std::result::Result<(u16, String, u64), String>| {
-                matches!(route, "append" | "facts" | "status" | "t3-telemetry")
-                    && match answer {
-                        Ok((status, text, _)) => {
-                            matches!(status, 502..=504) && !receiver_rebuilding(*status, text)
-                        }
-                        Err(_) => true,
+                matches!(
+                    route,
+                    "append" | "facts" | "status" | "t3-telemetry" | "magpie-cache-receipts"
+                ) && match answer {
+                    Ok((status, text, _)) => {
+                        matches!(status, 502..=504) && !receiver_rebuilding(*status, text)
                     }
+                    Err(_) => true,
+                }
             };
             let answer = match answer {
                 Ok(Some(Err(_) | Ok(Err(_)))) if self.stop.is_stopped() => {
@@ -782,6 +787,34 @@ impl Client {
         }
     }
 
+    fn push_magpie_cache_receipts(
+        &mut self,
+        (bytes, fingerprint, is_empty): (Vec<u8>, String, bool),
+    ) -> std::result::Result<bool, Failure> {
+        let acknowledged = self.state.last_magpie_cache_receipts_sha256.as_ref();
+        if acknowledged == Some(&fingerprint) || (is_empty && acknowledged.is_none()) {
+            return Ok(false);
+        }
+        let body = String::from_utf8(bytes).map_err(|error| Failure::Remote(error.to_string()))?;
+        match self.post("magpie-cache-receipts", body)? {
+            (200, _) => {
+                let previous = self
+                    .state
+                    .last_magpie_cache_receipts_sha256
+                    .replace(fingerprint);
+                if let Err(error) = self.save() {
+                    self.state.last_magpie_cache_receipts_sha256 = previous;
+                    return Err(Failure::Remote(error));
+                }
+                Ok(true)
+            }
+            (status, text) => Err(Failure::Remote(format!(
+                "Magpie cache receipts: {status} {}",
+                text.trim()
+            ))),
+        }
+    }
+
     fn append(&self, append: &Append) -> std::result::Result<Answer, Failure> {
         let body =
             serde_json::to_string(append).map_err(|error| Failure::Remote(error.to_string()))?;
@@ -836,6 +869,32 @@ impl Client {
 
     fn watch_pass(&mut self, sessions: &Options) -> Result<Report> {
         self.pass_limited(sessions, Some(WATCH_BATCHES))
+    }
+
+    fn push_pass(
+        &mut self,
+        sessions: &Options,
+        watch: bool,
+        hold: &Hold,
+    ) -> Result<(Report, bool)> {
+        let report = if watch {
+            self.watch_pass(sessions)?
+        } else {
+            self.pass(sessions)?
+        };
+        let lock = hold.share();
+        let Some(receipts) = self.stop.run("Magpie cache receipts", move || {
+            let _lock = lock;
+            semon_sessions::local_magpie_cache_receipts()
+        })?
+        else {
+            return Ok((report, false));
+        };
+        match self.push_magpie_cache_receipts(receipts?) {
+            Ok(acknowledged) => Ok((report, acknowledged)),
+            Err(Failure::Stopped) => Ok((report, false)),
+            Err(error) => Err(error.message()),
+        }
     }
 
     fn pass_limited(&mut self, sessions: &Options, batch_limit: Option<usize>) -> Result<Report> {
@@ -1846,11 +1905,7 @@ fn push_running(
     hold: &Hold,
     client: &mut Client,
 ) -> Result<()> {
-    let initial_pass = if watch {
-        client.watch_pass(&options.sessions)
-    } else {
-        client.pass(&options.sessions)
-    };
+    let initial_pass = client.push_pass(&options.sessions, watch, hold);
     if let Err(error) = &initial_pass
         && error.contains("refused the token")
     {
@@ -1859,7 +1914,10 @@ fn push_running(
     if !watch && let Err(error) = &initial_pass {
         return Err(error.clone());
     }
-    let report = initial_pass.as_ref().copied().unwrap_or_default();
+    let report = initial_pass
+        .as_ref()
+        .map(|&(report, _)| report)
+        .unwrap_or_default();
     if stop.is_stopped() {
         return Ok(());
     }
@@ -1923,7 +1981,7 @@ fn push_running(
         }
         // An idle pass made no request, so it cannot prove the receiver
         // resumed accepting appends. Keep the restriction until a real ack.
-        let idle = matches!(&pass, Ok(report) if report.files == 0);
+        let idle = matches!(&pass, Ok((report, false)) if report.files == 0);
         let catchup_pending = pass.is_ok() && client.catchup_pending;
         let messages = if idle && backoff.state.is_some() {
             Vec::new()
@@ -1954,7 +2012,7 @@ fn push_running(
                 .phase = phase;
         }
         if backoff.state.is_none()
-            && let Some(end) = after_pass(pass, stop)
+            && let Some(end) = after_pass(pass.map(|(report, _)| report), stop)
         {
             return end;
         }
@@ -2025,7 +2083,7 @@ fn push_running(
                 return Ok(());
             }
         }
-        pass = client.watch_pass(&options.sessions);
+        pass = client.push_pass(&options.sessions, true, hold);
     }
 }
 
@@ -2871,6 +2929,70 @@ mod tests {
         drop(lock);
         server.unblock();
         http.join().unwrap();
+    }
+
+    #[test]
+    fn magpie_receipt_sender_remembers_only_acknowledged_fingerprints() {
+        let fixture = Fixture::new();
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let address = server.server_addr().to_ip().unwrap();
+        let options = fixture.push_options(&format!("http://{address}"));
+        let worker = thread::spawn(move || {
+            for (status, expected) in [(507, "one"), (200, "one"), (200, "two"), (200, "")] {
+                let mut request = server
+                    .recv_timeout(Duration::from_secs(10))
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(request.url(), "/v1/push/magpie-cache-receipts");
+                let body: serde_json::Value = serde_json::from_reader(request.as_reader()).unwrap();
+                let pairs = if expected.is_empty() {
+                    json!({})
+                } else {
+                    json!({"session": [expected]})
+                };
+                assert_eq!(body, json!({"version": 1, "pairs": pairs}));
+                request
+                    .respond(Response::from_string("{}").with_status_code(status))
+                    .unwrap();
+            }
+        });
+        let snapshot = |id: &str| {
+            let pairs = if id.is_empty() {
+                json!({})
+            } else {
+                json!({"session": [id]})
+            };
+            (
+                serde_json::to_vec(&json!({"version": 1, "pairs": pairs})).unwrap(),
+                id.to_owned(),
+                id.is_empty(),
+            )
+        };
+        let mut client = Client::new(&options).unwrap();
+        assert!(!client.push_magpie_cache_receipts(snapshot("")).unwrap());
+        let failure = client
+            .push_magpie_cache_receipts(snapshot("one"))
+            .unwrap_err();
+        let mut backoff = WatchBackoff::default();
+        backoff.observe(Some(&failure.message()));
+        assert_eq!(backoff.state, Some("storage full"));
+        assert!(client.push_magpie_cache_receipts(snapshot("one")).unwrap());
+        assert!(!client.push_magpie_cache_receipts(snapshot("one")).unwrap());
+
+        let mut restarted = Client::new(&options).unwrap();
+        assert!(
+            !restarted
+                .push_magpie_cache_receipts(snapshot("one"))
+                .unwrap()
+        );
+        assert!(
+            restarted
+                .push_magpie_cache_receipts(snapshot("two"))
+                .unwrap()
+        );
+        assert!(restarted.push_magpie_cache_receipts(snapshot("")).unwrap());
+        assert!(!restarted.push_magpie_cache_receipts(snapshot("")).unwrap());
+        worker.join().unwrap();
     }
 
     #[test]

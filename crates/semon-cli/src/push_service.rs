@@ -46,6 +46,7 @@ impl Service {
                 "CLAUDE_CONFIG_DIR",
                 "CODEX_HOME",
                 "COPILOT_HOME",
+                "SEMON_MAGPIE_ROUTING_DIR",
                 "SEMON_T3_DB",
             ]
             .into_iter()

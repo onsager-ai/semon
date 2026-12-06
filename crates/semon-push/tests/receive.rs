@@ -327,7 +327,12 @@ fn unknown_endpoints_are_404_and_known_endpoints_require_a_token() {
         assert_eq!(answer.status, 404);
         assert!(!answer.head.contains("WWW-Authenticate"));
     }
-    for route in [APPEND, "/v1/push/facts", "/v1/push/status"] {
+    for route in [
+        APPEND,
+        "/v1/push/facts",
+        "/v1/push/magpie-cache-receipts",
+        "/v1/push/status",
+    ] {
         for token in [None, Some("unknown-token")] {
             let answer = post(receiving.address, route, token, b"{}");
             assert_eq!(answer.status, 401, "{route}");
@@ -380,7 +385,7 @@ fn malformed_bodies_are_400() {
     let (receiving, tokens) = receiving(&["machine-6754a9c100000001"]);
     let bodies: [&[u8]; 5] = [b"", b"{", b"[1,2]", b"\"text\"", b"\xff"];
     for body in bodies {
-        for route in [APPEND, "/v1/push/facts"] {
+        for route in [APPEND, "/v1/push/facts", "/v1/push/magpie-cache-receipts"] {
             let answer = post(receiving.address, route, Some(&tokens[0]), body);
             assert_eq!(answer.status, 400, "{route} {body:?}");
             assert!(answer.body["error"].is_string());

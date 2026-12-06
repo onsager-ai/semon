@@ -1651,6 +1651,9 @@ def project_eod(ts, fraction, today_steps, today_all, week_steps, week_all):
 
     today_kiro = [row for row in today_steps if row["cache_unknown"]]
     week_kiro = [row for row in week_steps if row["cache_unknown"]]
+    kiro_by_day = defaultdict(list)
+    for row in week_kiro + today_kiro:
+        kiro_by_day[row["date_key"]].append(row)
     kiro_today = cost_fields(today_kiro) if today_kiro else {"usd_est": 0.0, "usd_range": [0.0, 0.0]}
     kiro_daily = cost_fields(week_kiro, 7) if week_kiro else {"usd_est": 0.0, "usd_range": [0.0, 0.0]}
 
@@ -1684,6 +1687,10 @@ def project_eod(ts, fraction, today_steps, today_all, week_steps, week_all):
             "prev_7d_daily_tokens": token_sum(week_kiro) / 7,
             "prev_7d_daily_usd_midpoint": kiro_daily["usd_est"],
             "prev_7d_daily_usd_range": kiro_daily.get("usd_range"),
+            "by_day": {
+                datetime.strptime(str(day), "%Y%m%d").date().isoformat(): cost_fields(rows)
+                for day, rows in sorted(kiro_by_day.items())
+            },
             "excluded_from_ratio": True,
             "note": ("Kiro/Magpie cache_unknown range (status-only); excluded from headline ratio "
                      "so today and prior 7d compare the same sources."),
@@ -2165,6 +2172,17 @@ def render_markdown(report):
             low, high = bounds
             periods.append(f"{usd(low)}–{usd(high)}{unit} ({usd(midpoint)}{unit} midpoint)")
     print(f"Kiro cache_unknown (excluded from ratio): today {periods[0]} · prev 7d {periods[1]}{partial}.")
+    by_day = []
+    for day, fields in kiro.get("by_day", {}).items():
+        midpoint = usd(fields["usd_est"])
+        bounds = fields.get("usd_range")
+        if bounds is not None:
+            low, high = bounds
+            by_day.append(f"{day} {usd(low)}–{usd(high)} ({midpoint} mid)")
+        else:
+            by_day.append(f"{day} {midpoint}")
+    if by_day:
+        print("Kiro cache_unknown by day: " + ", ".join(by_day))
 
     listed, plan = views["list_equivalent"], views["plan_amortized"]
     print("\n### Antigravity\n")

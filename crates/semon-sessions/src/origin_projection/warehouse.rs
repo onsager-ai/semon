@@ -294,6 +294,7 @@ impl WarehouseAnalyticsInput {
             options,
             namespace,
             storage_namespace,
+            None,
             ProgressControl::default(),
         )
     }
@@ -302,12 +303,21 @@ impl WarehouseAnalyticsInput {
         options: &Options,
         namespace: impl Into<String>,
         storage_namespace: &str,
+        receipt_file: Option<&std::path::Path>,
         control: ProgressControl,
     ) -> rusqlite::Result<Self> {
         let index = events::EventCache::path(&options.cache);
-        Self::open_snapshot(&index, options, namespace, storage_namespace, control)?.ok_or_else(
-            || rusqlite::Error::InvalidParameterName("session index is not initialized".to_owned()),
-        )
+        Self::open_snapshot(
+            &index,
+            options,
+            namespace,
+            storage_namespace,
+            receipt_file,
+            control,
+        )?
+        .ok_or_else(|| {
+            rusqlite::Error::InvalidParameterName("session index is not initialized".to_owned())
+        })
     }
 
     #[cfg(test)]
@@ -321,6 +331,7 @@ impl WarehouseAnalyticsInput {
             options,
             namespace,
             storage_namespace,
+            None,
             checkpoint,
             ProgressControl::default(),
         )
@@ -330,6 +341,7 @@ impl WarehouseAnalyticsInput {
         options: &Options,
         namespace: &str,
         storage_namespace: &str,
+        receipt_file: Option<&std::path::Path>,
         checkpoint: Option<&str>,
         control: ProgressControl,
     ) -> rusqlite::Result<Option<Self>> {
@@ -345,17 +357,23 @@ impl WarehouseAnalyticsInput {
             return Ok(None);
         }
         let index = events::EventCache::path(&options.cache);
-        let input =
-            match Self::open_snapshot(&index, options, namespace, storage_namespace, control) {
-                Err(error)
-                    if error.sqlite_error_code() == Some(rusqlite::ErrorCode::CannotOpen)
-                        && std::fs::symlink_metadata(&index)
-                            .is_err_and(|error| error.kind() == io::ErrorKind::NotFound) =>
-                {
-                    return Ok(None);
-                }
-                result => result?,
-            };
+        let input = match Self::open_snapshot(
+            &index,
+            options,
+            namespace,
+            storage_namespace,
+            receipt_file,
+            control,
+        ) {
+            Err(error)
+                if error.sqlite_error_code() == Some(rusqlite::ErrorCode::CannotOpen)
+                    && std::fs::symlink_metadata(&index)
+                        .is_err_and(|error| error.kind() == io::ErrorKind::NotFound) =>
+            {
+                return Ok(None);
+            }
+            result => result?,
+        };
         let Some(input) = input else {
             return Ok(None);
         };
@@ -368,6 +386,7 @@ impl WarehouseAnalyticsInput {
         options: &Options,
         namespace: impl Into<String>,
         storage_namespace: &str,
+        receipt_file: Option<&std::path::Path>,
         control: ProgressControl,
     ) -> rusqlite::Result<Option<Self>> {
         // Facts JSON and its authority are published under one fence. Release
@@ -427,7 +446,7 @@ impl WarehouseAnalyticsInput {
             through,
             options: options.clone(),
             machine,
-            cache_unknown: CacheUnknown::open(),
+            cache_unknown: CacheUnknown::for_origin(receipt_file),
             opened_at_ms: SystemClock.now_ms(),
             repo_cache: RefCell::new(BTreeMap::new()),
             bounded_drain: false,
