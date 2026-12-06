@@ -1026,6 +1026,31 @@ fn receiver_admits_only_read_bearers_and_picks_up_a_published_snapshot() {
         );
         assert_eq!(reply.status, 200, "{query}: {}", reply.body);
         assert_eq!(reply.body["schema"], "semon-analytics-spend/v2");
+        assert!(reply.body.get("by_lane").is_none());
+        assert!(reply.body["window"].get("by_lane").is_none());
+        assert!(reply.body.get("top_drivers_today").is_none());
+        assert!(reply.body["totals"].is_object());
+        assert!(reply.body["by_route"].is_array());
+        assert!(reply.body["digest"]["markdown_lines"].is_array());
+        for (rows, total) in [
+            (&reply.body["by_scope"], &reply.body["totals"]["today"]),
+            (
+                &reply.body["by_scope_model"],
+                &reply.body["totals"]["today"],
+            ),
+            (
+                &reply.body["window"]["by_scope"],
+                &reply.body["window"]["current"],
+            ),
+        ] {
+            let tokens: u64 = rows
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| row["total_tokens"].as_u64().unwrap())
+                .sum();
+            assert_eq!(Some(tokens), total["total_tokens"].as_u64());
+        }
         assert!(reply.body["window"]["buckets"].is_array());
         assert!(reply.body["window"]["prior_comparable"].is_object());
         assert_eq!(
@@ -1069,6 +1094,7 @@ fn receiver_admits_only_read_bearers_and_picks_up_a_published_snapshot() {
             ])
             .arg(&cache)
             .env("SEMON_NO_MAGPIE", "1")
+            .env("SEMON_LANE_MAP", home.root.join("missing-lane-map.json"))
             .output()
             .unwrap(),
     );

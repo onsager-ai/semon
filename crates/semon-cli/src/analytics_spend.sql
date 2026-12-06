@@ -1,31 +1,9 @@
 , spend_bounds AS (
-    SELECT *, $6::VARCHAR AS lanes, TRY_CAST($7 AS TIMESTAMPTZ) AS quota_observed,
+    SELECT *, TRY_CAST($6 AS TIMESTAMPTZ) AS quota_observed,
            now_utc - INTERVAL '24 hours' AS start_24h, now_utc - INTERVAL '7 days' AS start_7d,
            now_utc - INTERVAL '30 days' AS start_30d, now_utc - INTERVAL '1 day' AS yesterday_end
     FROM bounds
 )
-/* legacy lane attribution begin */
-, threads AS (
-    SELECT th.machine_key, th.thread_id, th.updated_at,
-           coalesce(root.workspace_root, th.workspace_root) AS workspace_root,
-           coalesce(CASE WHEN th.repo_key <> 'unknown' THEN th.repo_key END, root.repo_key) AS repo_key
-    FROM dim_t3_thread th
-    LEFT JOIN dim_t3_thread root ON root.machine_key = th.machine_key AND root.thread_id = th.root_thread_id
-), step_threads AS (
-    SELECT lower(r.machine_key) AS host, r.native_session_id, th.workspace_root, th.repo_key
-    FROM fact_t3_run r JOIN threads th ON th.machine_key = r.machine_key AND th.thread_id = r.thread_id
-    WHERE r.provider = 'codex' AND r.native_session_id IS NOT NULL
-    QUALIFY row_number() OVER (
-        PARTITION BY lower(r.machine_key), r.native_session_id ORDER BY r.requested_at DESC, r.machine_key, r.run_id
-    ) = 1
-), turn_threads AS (
-    SELECT lower(machine_key) AS host, thread_id, workspace_root, repo_key FROM threads
-    QUALIFY row_number() OVER (
-        PARTITION BY lower(machine_key), thread_id ORDER BY updated_at DESC, machine_key
-    ) = 1
-)
-/* spend lanes */
-/* legacy lane attribution end */
 , periods AS (
     SELECT w.* FROM spend_bounds, (VALUES
         ('today', today, now_utc),
@@ -45,17 +23,10 @@
                CASE WHEN p.ts >= start_30d THEN start_30d END) AS period_bucket,
            CASE WHEN p.ts >= date_trunc('hour', now_utc) - INTERVAL '47 hours'
                 THEN date_trunc('hour', p.ts) END AS hour_bucket,
-           /* legacy lane fields begin */
-           l.lane, CASE WHEN p.ts >= today THEN p.harness_key END AS harness,
-           CASE WHEN p.ts >= today THEN p.model_key END AS model,
-           /* legacy lane fields end */
            p.exact, p.usd, p.is_turn, p.tokens, p.row_count
-    /* legacy lane join begin */
-    FROM priced p LEFT JOIN lanes_today l USING (/* lane key columns */) CROSS JOIN spend_bounds
-    /* legacy lane join end */
+    FROM priced p CROSS JOIN spend_bounds WHERE p.ts BETWEEN window_start AND now_utc
 ), bucket_costs AS (
     SELECT period_bucket, day_bucket, hour_bucket,
-           /* legacy lane columns begin */ lane, harness, model, /* legacy lane columns end */
            coalesce(sum(exact), 0.0) AS exact,
            coalesce(sum(usd) FILTER (WHERE NOT is_turn), 0.0) AS metered,
            coalesce(sum(usd) FILTER (WHERE is_turn), 0.0) AS listed,
@@ -65,10 +36,9 @@
            coalesce(sum(row_count) FILTER (WHERE NOT is_turn AND usd IS NOT NULL), 0) AS priced_steps,
            coalesce(sum(row_count) FILTER (WHERE NOT is_turn AND usd IS NULL), 0) AS unpriced_steps
     FROM report_groups
-    GROUP BY GROUPING SETS ((period_bucket), (day_bucket), (hour_bucket)
-        /* legacy lane groups begin */, (lane), (harness, model) /* legacy lane groups end */)
+    GROUP BY GROUPING SETS ((period_bucket), (day_bucket), (hour_bucket))
 ), costs AS (
-    SELECT 'period' AS section, w.period AS label, NULL AS model,
+    SELECT 'period' AS section, w.period AS label,
            coalesce(sum(p.exact), 0.0) AS exact,
            coalesce(sum(p.metered), 0.0) AS metered,
            coalesce(sum(p.listed), 0.0) AS listed,
@@ -80,11 +50,8 @@
     FROM periods w LEFT JOIN bucket_costs p ON p.period_bucket BETWEEN w.from_ts AND w.to_ts
     GROUP BY w.period
     UNION ALL
-    SELECT /* legacy bucket labels begin */ CASE WHEN day_bucket IS NOT NULL THEN 'daily_90d'
-                WHEN hour_bucket IS NOT NULL THEN 'hourly_48h'
-                WHEN lane IS NOT NULL THEN 'by_lane' ELSE 'by_harness_model' END AS section,
-           coalesce(strftime(day_bucket, '%Y-%m-%d'), strftime(hour_bucket, '%Y-%m-%dT%H'), lane, harness) AS label,
-           model, /* legacy bucket labels end */
+    SELECT IF(day_bucket IS NOT NULL, 'daily_90d', 'hourly_48h') AS section,
+           coalesce(strftime(day_bucket, '%Y-%m-%d'), strftime(hour_bucket, '%Y-%m-%dT%H')) AS label,
            exact, metered, listed, combined,
            tokens, unpriced, priced_steps, unpriced_steps
     FROM bucket_costs
@@ -117,7 +84,7 @@
 /* report watermark */
 /* spend breakdowns */
 SELECT 'cost' AS section, to_json(c)::VARCHAR AS payload FROM (
-    SELECT section, label, model, exact AS exact_usd, metered AS metered_exact_plus_proxy_usd,
+    SELECT section, label, exact AS exact_usd, metered AS metered_exact_plus_proxy_usd,
            listed AS antigravity_list_usd, combined AS exact_plus_proxy_usd, tokens AS total_tokens,
            unpriced AS unpriced_tokens, priced_steps, unpriced_steps FROM costs
 ) c

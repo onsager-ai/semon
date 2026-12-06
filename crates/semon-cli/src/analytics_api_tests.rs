@@ -68,14 +68,18 @@ const FIXTURE: &str = "
 ";
 
 fn fixture_request(spend: bool, manifest: &Manifest) -> Request {
-    report_request(
-        NOW_MS,
-        spend,
-        &json!({"origin":"HOST"}),
-        &json!({"projects":{"host:/work/repo":"project"}, "repos":{"managed":"repo"}}),
-        None,
-        manifest,
-    )
+    let hosts = json!({"origin":"HOST"});
+    if spend {
+        let inputs = SpendInputs {
+            generation: manifest.generation,
+            hosts,
+            quota: None,
+        };
+        let window = Window::parse(&BTreeMap::new(), NOW_MS).unwrap();
+        spend_request(NOW_MS, &inputs, manifest, &window)
+    } else {
+        completeness_request(NOW_MS, &hosts, manifest)
+    }
 }
 
 fn run_report(db: &Connection, spend: bool) -> Value {
@@ -97,7 +101,20 @@ fn bind_report(statement: &mut semon_asi::read_pricing::DuckdbStatement<'_>, par
 }
 
 fn run_fixture_report(db: &Connection, spend: bool, request: Request) -> Value {
-    render_report(run_fixture_query(db, request), spend, None).unwrap()
+    let result = run_fixture_query(db, request);
+    if spend {
+        let window = Window::parse(&BTreeMap::new(), NOW_MS).unwrap();
+        render_spend(
+            &SpendResult::from_query(result).unwrap(),
+            &window,
+            NOW_MS,
+            None,
+            &analytics_magpie::Billing::default(),
+        )
+        .unwrap()
+    } else {
+        render_report(result, false, None).unwrap()
+    }
 }
 
 fn run_fixture_query(db: &Connection, request: Request) -> QueryResult {
@@ -271,6 +288,8 @@ fn projected_report_fixture() -> (Connection, Manifest) {
         db.execute_batch(&format!("CREATE VIEW {name} AS {sql}"))
             .unwrap();
     }
+    db.execute_batch(include_str!("../../semon-asi/src/spend_usage_cost.sql"))
+        .unwrap();
     db.execute_batch(&task_usage_cost_macro()).unwrap();
     db.execute_batch("CREATE VIEW _asi_spend_turn_cost AS SELECT * FROM v_turn_cost;")
         .unwrap();
@@ -346,23 +365,23 @@ fn daily_report_matches_raw_at_boundaries_and_after_price_publications() {
 
     let uses_exact = |manifest: &Manifest, dt: &str| {
         let request = fixture_request(true, manifest);
-        assert!(request.query.contains("FROM task_usage_cost("));
         assert!(request.query.contains("FROM v_usage_daily_cost"));
-        let dates: Vec<String> = serde_json::from_str(request.params[8].as_str().unwrap()).unwrap();
-        dates.iter().any(|date| date == dt)
+        let dates = serde_json::from_str::<Value>(request.params[7].as_str().unwrap()).unwrap();
+        dates["outside_detail"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|date| date == dt)
     };
     // Exercise the cache both in a quiet interval and at an inclusive edge.
     let inputs = || SpendInputs {
         generation: manifest.generation,
         hosts: json!({"origin": "HOST"}),
-        lanes: json!({"projects": {"host:/work/repo": "project"}, "repos": {"managed": "repo"}}),
         quota: None,
     };
     let run_at = |now: i64, inputs: &SpendInputs| {
-        run_fixture_query(
-            &db,
-            report_request(now, true, &inputs.hosts, &inputs.lanes, None, &manifest),
-        )
+        let window = Window::parse(&BTreeMap::new(), now).unwrap();
+        run_fixture_query(&db, spend_request(now, inputs, &manifest, &window))
     };
     let params = inputs();
     let evaluated_ms = NOW_MS + 2;
@@ -378,7 +397,8 @@ fn daily_report_matches_raw_at_boundaries_and_after_price_publications() {
     };
     let now = evaluated_ms + 100;
     let hit = render_report(cache.get(&inputs(), now).unwrap(), true, None).unwrap();
-    let uncached = render_report(run_at(now, &inputs()), true, None).unwrap();
+    let result = SpendResult::from_query(run_at(now, &inputs())).unwrap();
+    let uncached = render_report(result.query, true, None).unwrap();
     assert_eq!(hit, uncached);
     assert!(cache.get(&inputs(), evaluated_ms - 1).is_none());
     assert!(cache.get(&inputs(), next_boundary_ms).is_none());
@@ -386,7 +406,7 @@ fn daily_report_matches_raw_at_boundaries_and_after_price_publications() {
     changed.generation += 1;
     assert!(cache.get(&changed, now).is_none());
     let mut changed = inputs();
-    changed.lanes = json!({"projects": {"host:/work/repo": "renamed"}});
+    changed.hosts = json!({"origin": "renamed"});
     assert!(cache.get(&changed, now).is_none());
     let edge = run_at(NOW_MS, &inputs());
     assert_eq!(spend_watermark(&edge), Some(NOW_MS + 1));
@@ -464,9 +484,15 @@ fn daily_report_matches_raw_at_boundaries_and_after_price_publications() {
     compare(&manifest);
 
     let expected = [run_report(&db, true), run_report(&db, false)];
-    db.execute_batch("DROP VIEW v_step_cost; DROP VIEW v_turn_cost;
-         DROP TABLE fact_step; DROP TABLE fact_turn; DROP TABLE dim_session; DROP TABLE dim_price_override;")
-        .unwrap();
+    // The projected macro still binds the raw route branch, but the report
+    // must prune it. Give the plan the projected turn input directly.
+    db.execute_batch(
+        "CREATE TABLE projected_turn_cost AS SELECT * FROM v_turn_cost;
+         CREATE OR REPLACE VIEW _asi_spend_turn_cost AS SELECT * FROM projected_turn_cost;
+         DROP VIEW v_step_cost; DROP VIEW v_turn_cost;
+         DROP TABLE fact_turn; DROP TABLE dim_session;",
+    )
+    .unwrap();
     for (spend, expected) in [true, false].into_iter().zip(expected) {
         let request = fixture_request(spend, &manifest);
         let mut statement = db
@@ -518,8 +544,8 @@ fn daily_report_matches_raw_at_boundaries_and_after_price_publications() {
     assert!(request.query.len() <= query::MAX_SQL_BYTES);
     manifest.price_prompt_thresholds = Some(vec![1_000_000]);
     let exact = fixture_request(true, &manifest);
-    let dates: Vec<String> = serde_json::from_str(exact.params[8].as_str().unwrap()).unwrap();
-    assert_eq!(dates.len(), 90);
+    let dates: Value = serde_json::from_str(exact.params[7].as_str().unwrap()).unwrap();
+    assert_eq!(dates["exact"].as_array().unwrap().len(), 90);
     assert!(exact.query.len() <= query::MAX_SQL_BYTES);
 }
 
@@ -566,10 +592,12 @@ fn publish_prices_accepts_an_explicit_custody_bundle() {
 }
 
 #[test]
-fn report_rollups_keep_period_edges_lane_prices_and_completeness() {
+fn report_rollups_keep_period_edges_prices_and_completeness() {
     let db = Connection::open_in_memory().unwrap();
     db.execute_batch(FIXTURE).unwrap();
 
+    db.execute_batch(include_str!("../../semon-asi/src/spend_usage_cost.sql"))
+        .unwrap();
     let spend = run_report(&db, true);
     let totals = &spend["totals"];
     for (period, exact, metered, list, tokens, unpriced, priced_steps, unpriced_steps) in [
@@ -593,12 +621,6 @@ fn report_rollups_keep_period_edges_lane_prices_and_completeness() {
     assert_eq!(spend["pricing_coverage"]["prev_7d"]["total_tokens"], 124);
     assert_eq!(spend["buckets"]["daily_90d"][0]["total_tokens"], 3);
     assert_eq!(spend["buckets"]["hourly_48h"].as_array().unwrap().len(), 6);
-    assert_eq!(spend["by_lane"][0]["lane"], "project");
-    assert_eq!(spend["by_lane"][0]["metered_exact_plus_proxy_usd"], 192.0);
-    assert_eq!(spend["by_lane"][1]["lane"], "repo");
-    assert_eq!(spend["by_lane"][1]["antigravity_list_usd"], 2.0);
-    assert_eq!(spend["by_lane"][2]["lane"], "unattributed");
-    assert_eq!(spend["by_lane"][2]["unpriced_tokens"], 512);
     assert_eq!(spend["by_harness_model"][0]["model"], "gemini");
     assert_eq!(spend["by_harness_model"][0]["total_tokens"], 22);
     assert_eq!(
@@ -801,7 +823,6 @@ fn v2_spend_uses_the_same_priced_rows_for_legacy_and_local_windows() {
     let inputs = SpendInputs {
         generation: 1,
         hosts: json!({"origin":"HOST"}),
-        lanes: json!({"projects":{"host:/work/repo":"project"}, "repos":{"managed":"repo"}}),
         quota: None,
     };
     let run = |params: &[(&str, &str)]| {
@@ -823,6 +844,20 @@ fn v2_spend_uses_the_same_priced_rows_for_legacy_and_local_windows() {
     let utc = run(&[]);
     let shanghai = run(&[("tz", "Asia/Shanghai"), ("granularity", "hour")]);
     assert_eq!(utc["schema"], "semon-analytics-spend/v2");
+    assert!(utc.get("by_lane").is_none());
+    assert!(utc["window"].get("by_lane").is_none());
+    assert!(utc.get("top_drivers_today").is_none());
+    assert!(utc["by_route"].is_array());
+    assert_eq!(utc["quota_headroom"], json!([]));
+    assert!(
+        utc["digest"]["markdown_lines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|line| line
+                .as_str()
+                .is_some_and(|line| line.starts_with("Top drivers: org/repo / codex/codex-model")))
+    );
     assert_eq!(utc["totals"], shanghai["totals"]);
     assert_eq!(utc["totals"]["today"]["total_tokens"], 918);
     assert_eq!(utc["window"]["current"]["total_tokens"], 918);
@@ -848,11 +883,11 @@ fn v2_spend_uses_the_same_priced_rows_for_legacy_and_local_windows() {
         true
     );
     assert_eq!(
-        shanghai["window"]["by_lane"]
+        shanghai["window"]["by_scope"]
             .as_array()
             .unwrap()
             .iter()
-            .find(|r| r["lane"] == "project")
+            .find(|r| r["repo"] == "org/repo")
             .unwrap()["exact_usd"],
         64.0
     );
@@ -861,7 +896,7 @@ fn v2_spend_uses_the_same_priced_rows_for_legacy_and_local_windows() {
         Value::Null
     );
     assert!(!utc["digest"].to_string().contains("cash-burn"));
-    for key in ["by_lane", "by_harness_model"] {
+    for key in ["by_scope", "by_harness_model"] {
         assert!(utc[key][0].get("prior_exact_usd").is_none());
         assert!(utc["window"][key][0].get("prior_exact_usd").is_some());
     }
@@ -896,7 +931,6 @@ fn v2_spend_compacts_facts_without_crossing_subhour_or_utc_boundaries() {
     let inputs = SpendInputs {
         generation: 1,
         hosts: json!({"origin":"HOST"}),
-        lanes: json!({"projects":{"host:/work/repo":"project"}}),
         quota: None,
     };
     let request = spend_request(NOW_MS, &inputs, &Manifest::empty(), &window);
@@ -939,8 +973,7 @@ fn v2_spend_compacts_facts_without_crossing_subhour_or_utc_boundaries() {
     assert_eq!(report["totals"]["today"]["total_tokens"], 30);
     assert_eq!(report["window"]["current"]["total_tokens"], 158);
     assert_eq!(report["window"]["prior_comparable"]["total_tokens"], 64);
-    assert_eq!(report["window"]["by_lane"][0]["lane"], "project");
-    assert_eq!(report["window"]["by_lane"][0]["exact_usd"], 9.875);
+    assert_eq!(report["window"]["by_scope"][0]["exact_usd"], 9.875);
     assert_eq!(report["window"]["buckets"][11]["total_tokens"], 2);
     assert_eq!(report["window"]["buckets"][12]["total_tokens"], 12);
     assert_eq!(report["window"]["buckets"][17]["total_tokens"], 16);
@@ -967,14 +1000,11 @@ fn v2_spend_uses_daily_rollups_for_pricing_safe_detail_dates() {
         "2026-11-29".into(),
         manifest.rollup_days["2026-11-19"].clone(),
     );
-    db.execute_batch(include_str!("../../semon-asi/src/spend_usage_cost.sql"))
-        .unwrap();
     assert!(has_usage_rollups(&manifest));
     assert!(!exact_spend_dates(NOW_MS, &manifest).is_empty());
     let inputs = SpendInputs {
         generation: manifest.generation,
         hosts: json!({"origin":"HOST"}),
-        lanes: Value::Null,
         quota: None,
     };
     for ((key, value), needs_task_usage) in [
@@ -1081,7 +1111,6 @@ fn v2_spend_breaks_out_scope_facts_and_comparisons() {
     let inputs = SpendInputs {
         generation: 1,
         hosts: json!({"origin": "HOST"}),
-        lanes: json!({"projects": {"host:/work/repo": "project", "host:/work/collision": "legacy"}}),
         quota: None,
     };
     let request = spend_request(NOW_MS, &inputs, &manifest, &window);
@@ -1132,13 +1161,6 @@ fn v2_spend_breaks_out_scope_facts_and_comparisons() {
         .unwrap();
     assert!(standalone["workspace"].is_null() && standalone["repo"].is_null());
     assert_eq!(standalone["unpriced_tokens"], 512);
-    let legacy = report["by_lane"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|row| row["lane"] == "legacy")
-        .unwrap();
-    assert_eq!(legacy["total_tokens"], 128);
     let calendar = report["window"]["by_scope"]
         .as_array()
         .unwrap()
@@ -1160,9 +1182,7 @@ fn v2_spend_breaks_out_scope_facts_and_comparisons() {
         "priced_steps",
         "unpriced_steps",
     ];
-    for rows in [&report["by_scope"], &report["by_lane"]] {
-        assert_spend_sums(rows, &report["totals"]["today"], &fields);
-    }
+    assert_spend_sums(&report["by_scope"], &report["totals"]["today"], &fields);
     assert_spend_sums(
         &report["window"]["by_scope"],
         &report["window"]["current"],
@@ -1219,7 +1239,6 @@ fn v2_spend_long_ranges_fit_query_limits_with_many_scopes() {
     let inputs = SpendInputs {
         generation: manifest.generation,
         hosts: json!({"origin":"host"}),
-        lanes: json!({"source":"peers", "projects":{"host:/work/repo":"project"}}),
         quota: None,
     };
     let request = spend_routes_request(NOW_MS, &inputs, &manifest);
@@ -1277,7 +1296,7 @@ fn spend_sql_compaction_preserves_comment_boundaries_and_quoted_text() {
 }
 
 #[test]
-fn v2_spend_resolves_only_observed_native_sessions_on_unique_hosts() {
+fn v2_spend_resolves_native_workspaces_and_requires_unique_hosts_for_t3_links() {
     let dir = tempfile::tempdir().unwrap();
     let reports = Reports::new(
         AnalyticsSettings {
@@ -1337,23 +1356,16 @@ fn v2_spend_resolves_only_observed_native_sessions_on_unique_hosts() {
     let mut inputs = SpendInputs {
         generation: 1,
         hosts: json!({(&origin): "HOST"}),
-        lanes: json!({"source":"peers", "projects":{
-            "host:/work/repo":"project", "host:/work/coase":"Coase", "host:/work/awb":"agent-workbench"
-        }, "repos":{"github.com/onsager-ai/managed":"other"}}),
         quota: None,
     };
     let window = Window::parse(&BTreeMap::new(), NOW_MS).unwrap();
     let query = |inputs: &SpendInputs| {
         let request = spend_request(NOW_MS, inputs, &manifest, &window);
         assert!(serde_json::to_vec(&request).unwrap().len() < query::MAX_REQUEST_BYTES / 2);
-        assert_eq!(
-            serde_json::from_str::<Value>(request.params[5].as_str().unwrap()).unwrap(),
-            inputs.lanes
-        );
         SpendResult::from_query(run_fixture_query(&db, request)).unwrap()
     };
-    let render = |mut result: SpendResult, lanes: &Value| {
-        reports.resolve_spend_workspaces(&manifest, lanes, &mut result);
+    let render = |mut result: SpendResult| {
+        reports.resolve_spend_workspaces(&manifest, &mut result);
         render_spend(
             &result,
             &window,
@@ -1363,48 +1375,35 @@ fn v2_spend_resolves_only_observed_native_sessions_on_unique_hosts() {
         )
         .unwrap()
     };
-    let result = query(&inputs);
-    let attributed = render(result, &inputs.lanes);
-    let by_lane = |report: &Value, lane: &str| {
-        report["window"]["by_lane"]
+    let report = render(query(&inputs));
+    let by_workspace = |report: &Value, workspace: &str| {
+        report["by_scope"]
             .as_array()
             .unwrap()
             .iter()
-            .find(|row| row["lane"] == lane)
+            .find(|row| row["workspace"] == workspace)
             .and_then(|row| row["exact_usd"].as_f64())
     };
-    assert_eq!(by_lane(&attributed, "Coase"), Some(5.0));
-    assert_eq!(by_lane(&attributed, "agent-workbench"), Some(7.0));
-    let coase = attributed["by_scope"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|row| row["workspace"] == "/work/coase")
-        .unwrap();
-    assert_eq!(coase["exact_usd"], 5.0);
-    assert!(coase["thread_id"].is_null());
-    let no_map = query(&SpendInputs {
-        lanes: Value::Null,
-        ..inputs.clone()
-    });
-    let no_map = render(no_map, &Value::Null);
-    assert_eq!(attributed["by_scope"], no_map["by_scope"]);
+    assert_eq!(by_workspace(&report, "/work/coase"), Some(5.0));
+    assert_eq!(by_workspace(&report, "/work/awb"), Some(7.0));
     assert!(
-        attributed["top_drivers_today"]
+        report["by_scope_model"]
             .as_array()
             .unwrap()
             .iter()
-            .any(|row| row["lane"] == "Coase" && row["usd_est"] == 5.0)
+            .any(|row| row["workspace"] == "/work/coase"
+                && row["thread_id"].is_null()
+                && row["usd_est"] == 5.0)
     );
 
     db.execute_batch("INSERT INTO dim_machine VALUES ('duplicate-origin', 'fallback')")
         .unwrap();
     inputs.hosts["duplicate-origin"] = json!("host");
-    let result = query(&inputs);
-    let ambiguous = render(result, &inputs.lanes);
-    assert_eq!(by_lane(&ambiguous, "Coase"), None);
-    assert_eq!(by_lane(&ambiguous, "agent-workbench"), None);
-    assert_eq!(by_lane(&ambiguous, "unattributed"), Some(76.0));
+    let ambiguous = render(query(&inputs));
+    assert_eq!(by_workspace(&ambiguous, "/work/coase"), Some(5.0));
+    assert_eq!(by_workspace(&ambiguous, "/work/awb"), Some(7.0));
+    assert_eq!(by_workspace(&ambiguous, "/work/repo"), None);
+    assert_eq!(ambiguous["totals"], report["totals"]);
 }
 
 #[test]
@@ -1446,7 +1445,6 @@ fn v2_billing_uses_asi_estimates_and_excludes_kiro_midpoint_from_the_digest_rati
     let inputs = SpendInputs {
         generation: 1,
         hosts: json!({"origin":"HOST"}),
-        lanes: json!({"projects":{"host:/work/repo":"project"}, "repos":{"managed":"repo"}}),
         quota: None,
     };
     let call = |provider, access, native_session, response_id| {
@@ -1528,7 +1526,6 @@ fn spend_routes_reuse_across_windows_and_refresh_on_snapshot_and_time_changes() 
     let mut inputs = SpendInputs {
         generation: 7,
         hosts: json!({"origin": "host"}),
-        lanes: Value::Null,
         quota: None,
     };
     let count = Cell::new(0);
@@ -1586,16 +1583,13 @@ fn spend_routes_reuse_across_windows_and_refresh_on_snapshot_and_time_changes() 
     inputs.hosts = json!({"origin": "other-host"});
     load("30d", now, &inputs);
     assert_eq!(count.get(), 2);
-    inputs.lanes = json!({"lanes": []});
-    load("90d", now, &inputs);
-    assert_eq!(count.get(), 3);
     inputs.generation += 1;
     load("30d", now, &inputs);
-    assert_eq!(count.get(), 4);
+    assert_eq!(count.get(), 3);
     load("90d", now + 1_000, &inputs);
-    assert_eq!(count.get(), 5);
+    assert_eq!(count.get(), 4);
     load("today", now + 1_000 + SPEND_REUSE_MS, &inputs);
-    assert_eq!(count.get(), 6);
+    assert_eq!(count.get(), 5);
 }
 
 #[test]
@@ -1606,7 +1600,6 @@ fn spend_routes_remove_flights_and_recover_after_panics_and_errors() {
     let inputs = SpendInputs {
         generation: 1,
         hosts: Value::Null,
-        lanes: Value::Null,
         quota: None,
     };
     let load = |clock: fn() -> Result<i64, Value>,
@@ -1655,7 +1648,6 @@ fn parameterized_spend_queries_coalesce_and_reuse_from_completion() {
     let inputs = SpendInputs {
         generation: 7,
         hosts: Value::Null,
-        lanes: Value::Null,
         quota: None,
     };
     let params = BTreeMap::from([("range".to_owned(), "7d".to_owned())]);
@@ -1740,7 +1732,6 @@ fn spend_cache_removes_a_flight_when_query_or_clock_panics() {
     let inputs = SpendInputs {
         generation: 1,
         hosts: Value::Null,
-        lanes: Value::Null,
         quota: None,
     };
     let window = Window::parse(&BTreeMap::new(), NOW_MS).unwrap();
@@ -1782,7 +1773,6 @@ fn spend_cache_expires_at_calendar_and_quota_edges() {
     let inputs = SpendInputs {
         generation: 1,
         hosts: Value::Null,
-        lanes: Value::Null,
         quota: None,
     };
     let quota_edge = NOW_MS + 15_000;
@@ -1844,7 +1834,6 @@ fn parameterized_spend_cache_keeps_recently_used_windows() {
     let inputs = SpendInputs {
         generation: 1,
         hosts: Value::Null,
-        lanes: Value::Null,
         quota: None,
     };
     let entry = Arc::new(CachedSpend {

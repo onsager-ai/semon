@@ -1,8 +1,8 @@
 , compact_facts AS (
-    SELECT epoch_ms(p.ms - (((p.ms - $11) % $12 + $12) % $12)) AS ts,
+    SELECT epoch_ms(p.ms - (((p.ms - $10) % $11 + $11) % $11)) AS ts,
            CASE WHEN p.ts >= today THEN 'today' WHEN p.ts >= today - INTERVAL '7 days' THEN 'week' END AS legacy,
            CASE WHEN legacy IS NOT NULL AND p.cache_unknown THEN p.dt END AS kiro_dt,
-           p.lane, p.native_lane, p.scope, p.harness_key, p.model, p.cache_unknown,
+           p.scope, p.harness_key, p.model, p.cache_unknown,
            CASE WHEN legacy IS NOT NULL THEN p.method END AS method,
            CASE WHEN legacy IS NOT NULL AND p.method = 'unpriced' THEN p.cause ELSE '' END AS cause,
            struct_pack(
@@ -44,10 +44,8 @@
     SELECT to_json(list(json_array(period, kind, label, model, cache_unknown, method, cause, amounts)))::VARCHAR AS payload
     FROM detail_costs GROUP BY period, kind
 ),
--- Scope groups also provide the lane and driver costs after native workspace
--- resolution. This sends each identity's usage only once.
 scope_sums AS (
-    SELECT scope, lane, native_lane, period,
+    SELECT scope, period,
            CASE WHEN period = 'today' THEN harness_key END AS harness,
            CASE WHEN period = 'today' THEN model END AS m,
            round(sum(cost.exact), 12) AS exact,
@@ -58,9 +56,9 @@ scope_sums AS (
            sum(cost.priced) AS priced, sum(cost.missing) AS missing,
            round(sum(cost.estimate), 12) AS estimate,
            round(sum(cost.spread), 12) AS spread, sum(cost.ranges) AS ranges
-    FROM detail_periods GROUP BY 1, 2, 3, 4, 5, 6
+    FROM detail_periods GROUP BY scope, period, harness, m
 ), scope_costs AS (
-    SELECT scope, lane, native_lane, period, harness, m,
+    SELECT scope, period, harness, m,
            CASE WHEN period IN ('today', 'w_current') THEN
                CASE WHEN exact = metered AND exact = combined AND exact = estimate
                          AND listed IS NULL AND unpriced = 0 AND missing = 0 AND ranges = 0
@@ -71,21 +69,21 @@ scope_sums AS (
                 ELSE to_json(estimate) END AS a
     FROM scope_sums
 ), scope_records AS (
-    SELECT scope.host AS h, scope.workspace AS w, scope.repo AS r, lane, native_lane,
+    SELECT scope.host AS h, scope.workspace AS w, scope.repo AS r,
         scope.native[1] AS n, scope.native[2] AS k, scope.thread_id AS t, scope.native[3] AS s,
         list(json_array(harness, m, a)) FILTER (WHERE period = 'today') AS models,
         first(a) FILTER (WHERE period = 'w_current') AS current,
         first(a) FILTER (WHERE period = 'w_prior') AS prior,
         first(json_array(a)) FILTER (WHERE period = 'week') AS week,
         first(json_array(a)) FILTER (WHERE period = 'w_baseline') AS baseline
-    FROM scope_costs GROUP BY scope, lane, native_lane
+    FROM scope_costs GROUP BY scope
 ), scope_payloads AS (
     -- Group common strings and omit unused slots at the end of each record.
-    SELECT json_array(h, w, r, lane, native_lane, n, k,
+    SELECT json_array(h, w, r, n, k,
         list(list_value(to_json(t), to_json(s), to_json(models), current, prior, week, baseline)[1:
             coalesce(if(baseline IS NOT NULL, 7, NULL), if(week IS NOT NULL, 6, NULL),
                      if(prior IS NOT NULL, 5, NULL), if(current IS NOT NULL, 4, NULL),
                      if(models IS NOT NULL, 3, NULL), if(s IS NOT NULL, 2, NULL), 1)])
     )::VARCHAR AS payload FROM scope_records
-    GROUP BY h, w, r, lane, native_lane, n, k
+    GROUP BY h, w, r, n, k
 )

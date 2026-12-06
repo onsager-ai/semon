@@ -34,13 +34,13 @@ The `window` contains the requested calendar interval and the immediately
 preceding interval of the same number of calendar dates. Both include ASI
 estimates and token counts. `window.buckets` lists elapsed buckets in
 chronological order and marks the in-progress bucket `partial`.
-`window.by_scope`, `window.by_lane`, and `window.by_harness_model` include
+`window.by_scope` and `window.by_harness_model` include
 `prior_exact_usd` for comparisons across the two intervals. Daily averages on
 window rows use the seven calendar dates immediately before the requested
 interval.
 
 The top-level totals, hourly and daily history, completeness, and Antigravity
-quota retain their UTC definitions. Top-level lane, model, route, coverage,
+quota retain their UTC definitions. Top-level scope, model, route, coverage,
 billing, and digest rows use UTC today and the preceding seven completed UTC
 dates.
 
@@ -67,21 +67,13 @@ and `model`. The root thread ID in all three breakdowns lets Ostrom's roster att
 `usd_range`. Rows are ordered by descending estimate with nulls last, then by
 descending token count and ascending scope, harness, and model.
 
-`by_lane`, `window.by_lane`, and `top_drivers_today` are deprecated and scheduled
-for removal after Ostrom Phase 2b switches to roster mapping. Lane attribution
-uses the configured lane map, or the active rows of
-Workbench's `peers.md` when no map is configured. Project matches use T3
-workspace evidence. With no T3 workspace, an unknown repository or an
-unassigned peers repository can use a Claude or Codex session's working
-directory from the native index if the origin has a unique observed hostname.
-An explicit repository assignment can supply the lane when project evidence is
-unavailable.
-
 `billing_headline` separates metered harness API costs, recorded monthly plans,
 and subscription usage valued at list rates. Kiro cache-unknown usage uses a
 range from cached to uncached input prices and stays outside the digest
 projection ratio. `digest.markdown_lines` contains the same report values in the
-CLI's Markdown format.
+CLI's Markdown format. Its top drivers are the three highest-ranked
+`by_scope_model` rows. The labels use the observed repository, workspace, or
+host when available, followed by the harness and model.
 
 Magpie usage and quotas share a 60-second cache. The first lookup for a UTC day
 waits for a fetch. An expired same-day lookup serves the cached values while a

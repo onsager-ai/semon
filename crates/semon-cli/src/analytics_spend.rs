@@ -1,9 +1,5 @@
 //! Render the spend API from one snapshot's grouped ASI rows and one Magpie lookup.
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    io,
-    path::PathBuf,
-};
+use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, Datelike, Days, NaiveDate};
 use serde::Deserialize;
@@ -142,8 +138,6 @@ pub(crate) struct ScopeBatch {
     host: Option<String>,
     workspace: Option<String>,
     repo: Option<String>,
-    lane: String,
-    native_lane: bool,
     machine: Option<String>,
     harness: Option<String>,
     rows: Vec<ScopeRecord>,
@@ -164,8 +158,6 @@ impl ScopeBatch {
                 .zip(self.harness.clone())
                 .zip(costs.session.take())
                 .map(|((machine, harness), session)| (machine, harness, session)),
-            lane: self.lane.clone(),
-            native_lane: self.native_lane,
             costs: ScopeCosts {
                 models: costs.models.map(|models| {
                     models
@@ -185,8 +177,6 @@ impl ScopeBatch {
 pub(crate) struct ScopeDetail {
     facts: Scope,
     pub(crate) native: Option<NativeSession>,
-    lane: String,
-    native_lane: bool,
     costs: ScopeCosts,
 }
 
@@ -249,13 +239,7 @@ struct ScopeCosts {
 }
 
 impl ScopeDetail {
-    pub(crate) fn set_workspace(&mut self, workspace: String, lanes: &Value) {
-        if self.native_lane
-            && let Some(host) = &self.facts.host
-            && let Some(lane) = lanes["projects"][format!("{host}:{workspace}")].as_str()
-        {
-            self.lane = lane.to_owned();
-        }
+    pub(crate) fn set_workspace(&mut self, workspace: String) {
         if self.facts.workspace.is_none() {
             self.facts.workspace = Some(workspace);
         }
@@ -281,7 +265,7 @@ fn scope_row(scope: &Scope, cost: &Cost, prior: Option<f64>, week: &Cost) -> Val
     row
 }
 
-pub(crate) fn render_scopes(report: &mut Value, rows: &[ScopeDetail]) {
+fn render_scopes(report: &mut Value, rows: &[ScopeDetail]) {
     let mut scopes: BTreeMap<&Scope, ScopeTotals<'_>> = BTreeMap::new();
     for row in rows {
         let totals = scopes.entry(&row.facts).or_default();
@@ -355,16 +339,14 @@ pub(crate) fn render_scopes(report: &mut Value, rows: &[ScopeDetail]) {
 
 #[derive(Default)]
 struct Period<'a> {
-    lanes: BTreeMap<&'a str, Cost>,
     models: BTreeMap<(&'a str, &'a str, bool), Cost>,
     buckets: BTreeMap<&'a str, Cost>,
     methods: Vec<&'a Detail>,
-    drivers: BTreeMap<(&'a str, &'a str, &'a str), Cost>,
     kiro: BTreeMap<&'a str, Cost>,
     total: Cost,
 }
 
-fn periods<'a>(rows: &'a [Detail], scopes: &'a [ScopeDetail]) -> BTreeMap<&'a str, Period<'a>> {
+fn periods(rows: &[Detail]) -> BTreeMap<&str, Period<'_>> {
     let mut periods: BTreeMap<_, Period<'_>> = BTreeMap::new();
     for row in rows {
         let period = periods.entry(row.period.as_str()).or_default();
@@ -384,54 +366,6 @@ fn periods<'a>(rows: &'a [Detail], scopes: &'a [ScopeDetail]) -> BTreeMap<&'a st
             _ => period.total.merge(&row.cost),
         }
     }
-    for row in scopes {
-        let lane = row.lane.as_str();
-        if let Some(models) = &row.costs.models {
-            let today = periods.entry("today").or_default();
-            for (harness, model, cost) in models {
-                today.lanes.entry(lane).or_default().merge(cost);
-                today
-                    .drivers
-                    .entry((lane, harness, model))
-                    .or_default()
-                    .merge(cost);
-            }
-        }
-        for (period, cost) in [
-            ("w_current", row.costs.current.clone()),
-            (
-                "w_prior",
-                row.costs.prior.map(|exact_usd| Cost {
-                    exact_usd: Some(exact_usd),
-                    ..Cost::default()
-                }),
-            ),
-            (
-                "w_baseline",
-                row.costs.baseline.map(|[usd_est]| Cost {
-                    usd_est,
-                    ..Cost::default()
-                }),
-            ),
-            (
-                "week",
-                row.costs.week.map(|[usd_est]| Cost {
-                    usd_est,
-                    ..Cost::default()
-                }),
-            ),
-        ] {
-            if let Some(cost) = cost {
-                periods
-                    .entry(period)
-                    .or_default()
-                    .lanes
-                    .entry(lane)
-                    .or_default()
-                    .merge(&cost);
-            }
-        }
-    }
     periods
 }
 
@@ -443,35 +377,6 @@ fn with_estimates(mut row: Value, now: &Cost, prior: Option<f64>, week: &Cost) -
     row["usd_est"] = json!(now.estimate(1.0));
     row["usd_range"] = json!(now.bounds(1.0));
     row
-}
-
-fn by_lane(current: &Period<'_>, prior: Option<&Period<'_>>, week: &Period<'_>) -> Vec<Value> {
-    let keys: BTreeSet<_> = current
-        .lanes
-        .keys()
-        .chain(prior.into_iter().flat_map(|period| period.lanes.keys()))
-        .chain(week.lanes.keys())
-        .collect();
-    let empty = Cost::default();
-    keys.into_iter()
-        .map(|key| {
-            let cost = current.lanes.get(key).unwrap_or(&empty);
-            let mut row = with_estimates(
-                cost.totals(),
-                cost,
-                prior.map(|period| {
-                    period
-                        .lanes
-                        .get(key)
-                        .and_then(|c| c.exact_usd)
-                        .unwrap_or(0.0)
-                }),
-                week.lanes.get(key).unwrap_or(&empty),
-            );
-            row["lane"] = json!(key);
-            row
-        })
-        .collect()
 }
 
 fn by_model(current: &Period<'_>, prior: Option<&Period<'_>>, week: &Period<'_>) -> Vec<Value> {
@@ -1080,22 +985,23 @@ fn markdown(report: &Value, kiro: &Value, note: &str) -> Vec<String> {
             .collect();
         lines.push(format!("Kiro cache_unknown by day: {}", details.join(", ")));
     }
-    let drivers: Vec<_> = report["top_drivers_today"]
+    let drivers: Vec<_> = report["by_scope_model"]
         .as_array()
         .into_iter()
         .flatten()
+        .take(3)
         .filter_map(|row| {
             let price = if row["usd_range"].is_null() {
                 value_usd(&row["usd_est"])
             } else {
                 range_usd(&row["usd_range"], "")
             };
-            Some(format!(
-                "{} / {} / {} · {price}",
-                row["lane"].as_str()?,
-                row["harness"].as_str()?,
-                row["model"].as_str()?
-            ))
+            let model = format!("{}/{}", row["harness"].as_str()?, row["model"].as_str()?);
+            let scope = ["repo", "workspace", "host"]
+                .into_iter()
+                .find_map(|key| row[key].as_str());
+            let label = scope.map_or_else(|| model.clone(), |scope| format!("{scope} / {model}"));
+            Some(format!("{label} · {price}"))
         })
         .collect();
     lines.push(format!(
@@ -1118,7 +1024,7 @@ pub(crate) fn enrich(
     route_steps: Option<&RoutePayload>,
     magpie: &Billing,
 ) -> Option<()> {
-    let all = periods(rows, scopes);
+    let all = periods(rows);
     let empty = Period::default();
     let get = |key| all.get(key).unwrap_or(&empty);
     let (today, week) = (get("today"), get("week"));
@@ -1152,9 +1058,8 @@ pub(crate) fn enrich(
         "granularity": window.granularity(), "tz": window.tz,
         "current": current.total.totals(), "prior_comparable": prior.total.totals(),
         "buckets": buckets,
-        "by_lane": by_lane(current, Some(prior), baseline), "by_harness_model": by_model(current, Some(prior), baseline),
+        "by_harness_model": by_model(current, Some(prior), baseline),
     });
-    report["by_lane"] = json!(by_lane(today, None, week));
     report["by_harness_model"] = json!(by_model(today, None, week));
     report["pricing_coverage"] = json!({"today": coverage(today), "prev_7d": coverage(week)});
     let (routes, api_routes) = routes(today, route_steps, magpie);
@@ -1164,110 +1069,8 @@ pub(crate) fn enrich(
         billing_headline(date, today, week, &routes, api_routes, magpie, &kiro);
     report["by_route"] = json!(routes);
     report["quota_headroom"] = json!(magpie.quota);
-    let mut drivers: Vec<_> = today.drivers.iter().collect();
-    drivers.sort_by(|(a_key, a), (b_key, b)| a.driver_order(b).then_with(|| a_key.cmp(b_key)));
-    report["top_drivers_today"] = json!(
-        drivers
-            .into_iter()
-            .take(3)
-            .map(|((lane, harness, model), cost)| {
-                json!({"lane": lane, "harness": harness, "model": model,
-                    "total_tokens": cost.tokens, "tokens": cost.tokens,
-                    "usd_est": cost.estimate(1.0), "usd_range": cost.bounds(1.0)})
-            })
-            .collect::<Vec<_>>()
-    );
+    render_scopes(report, scopes);
     let note = projection_note(today, week);
     report["digest"] = json!({"kiro_range": kiro, "eod_note": note, "markdown_lines": markdown(report, &kiro, &note)});
     Some(())
-}
-
-pub(crate) fn peer_lanes() -> io::Result<Value> {
-    let Some(home) = std::env::var_os("HOME") else {
-        return Ok(Value::Null);
-    };
-    let path = PathBuf::from(home).join(".agents/skills/workbench-personal/peers.md");
-    match crate::analytics_api::read_regular_file(&path, super::analytics_api::CONFIG_LIMIT) {
-        Ok(bytes) => String::from_utf8(bytes)
-            .map(|text| parse_peer_lanes(&text))
-            .map_err(io::Error::other),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Value::Null),
-        Err(error) => Err(error),
-    }
-}
-
-fn parse_peer_lanes(text: &str) -> Value {
-    let mut projects = BTreeMap::new();
-    let mut repos: BTreeMap<String, BTreeSet<&str>> = BTreeMap::new();
-    for line in text.lines().filter(|line| line.starts_with('|')) {
-        let fields: Vec<_> = line
-            .trim()
-            .trim_matches('|')
-            .split('|')
-            .map(str::trim)
-            .collect();
-        if !(5..=7).contains(&fields.len())
-            || fields[4] != "active"
-            || fields[0].is_empty()
-            || fields[1].is_empty()
-        {
-            continue;
-        }
-        let lane = match fields[0] {
-            "AWB · Harness" => "agent-workbench",
-            "Crawlab · Commercial" => "crawlab",
-            "Deming · Fleet" => "infra",
-            "Duhem · QA" => "duhem",
-            "Hayek · Research" => "hayek",
-            "Kirzner · Growth" => "kirzner",
-            "Ostrom · Control Plane" => "ostrom",
-            "Perrow · Infra Operator" => "perrow",
-            "Semon · Telemetry" => "semon",
-            "Tolmap · Code Maps" => "tolmap",
-            name => name,
-        };
-        if let Some(paths) = fields.get(5) {
-            let unique: BTreeSet<_> = paths
-                .split(';')
-                .map(str::trim)
-                .filter(|path| path.starts_with('/'))
-                .collect();
-            for path in unique {
-                projects
-                    .entry(format!("{}:{path}", fields[1].to_ascii_lowercase()))
-                    .and_modify(|value| *value = "unattributed")
-                    .or_insert(lane);
-            }
-        }
-        if let Some(origins) = fields.get(6) {
-            for origin in origins.split(';') {
-                let repo = origin
-                    .trim()
-                    .split_once(" (")
-                    .map_or(origin.trim(), |(repo, _)| repo);
-                let valid = |part: &str| {
-                    !part.is_empty()
-                        && part
-                            .bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
-                };
-                if let Some((owner, name)) = repo.split_once('/')
-                    && valid(owner)
-                    && valid(name)
-                    && !repo.eq_ignore_ascii_case("onsager-ai/agent-workbench")
-                {
-                    repos
-                        .entry(format!("github.com/{}", repo.to_ascii_lowercase()))
-                        .or_default()
-                        .insert(lane);
-                }
-            }
-        }
-    }
-    let repos: BTreeMap<_, _> = repos
-        .into_iter()
-        .filter(|(_, lanes)| lanes.len() == 1)
-        .filter_map(|(key, lanes)| Some((key, lanes.into_iter().next()?)))
-        .collect();
-    json!({"source": "peers", "projects": projects, "repos": repos})
 }

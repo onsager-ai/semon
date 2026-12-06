@@ -1035,7 +1035,6 @@ fn curated_report_request(
     now_ms: i64,
     spend: bool,
     hosts: &str,
-    lanes: &str,
     quota: Value,
     projected: bool,
 ) -> Request {
@@ -1047,54 +1046,31 @@ fn curated_report_request(
         include_str!("../../../semon-cli/src/analytics_report_common.sql"),
         include_str!("../../../semon-cli/src/analytics_completeness.sql")
     );
-    let (activity, pricing, lanes_sql) = if projected {
+    let (activity, pricing) = if projected {
         (
             include_str!("../../../semon-cli/src/analytics_report_activity.sql"),
             include_str!("../../../semon-cli/src/analytics_report_pricing.sql"),
-            include_str!("../../../semon-cli/src/analytics_spend_lanes.sql"),
         )
     } else {
         (
             include_str!("../../../semon-cli/src/analytics_report_activity_raw.sql"),
             include_str!("../../../semon-cli/src/analytics_report_pricing_raw.sql"),
-            include_str!("../../../semon-cli/src/analytics_spend_lanes_raw.sql"),
         )
+    };
+    let projected_spend_pricing;
+    let pricing = if spend && projected {
+        // The projected fixture publishes usage on these two dates.
+        projected_spend_pricing = pricing.replace(
+            "list_value(CAST($3 AS VARCHAR), CAST($4 AS VARCHAR))",
+            "list_value('1970-01-01', '1970-01-02')",
+        ) + ", priced AS (SELECT * FROM priced_raw)";
+        &projected_spend_pricing
+    } else {
+        pricing
     };
     let sql = if spend { SPEND } else { COMPLETENESS }
         .replace("/* report activity */", activity)
-        .replace("/* report pricing */", pricing)
-        .replace("/* spend lanes */", lanes_sql)
-        .replace(
-            "/* lane key columns */",
-            if projected { "lane_key" } else { "id, is_turn" },
-        )
-        .replace("/* exact pricing dates */", "list_value('1970-01-01', '1970-01-02')")
-        .replace(
-            "/* report watermark */",
-            if spend && projected {
-                include_str!("../../../semon-cli/src/analytics_spend_watermark.sql")
-            } else {
-                ""
-            },
-        )
-        .replace(
-            "/* watermark result */",
-            if spend && projected {
-                "UNION ALL SELECT 'watermark', CAST(next_boundary_ms AS VARCHAR) FROM spend_watermark"
-            } else {
-                ""
-            },
-        )
-        .replace("/* pricing upper bound */", if spend { "epoch_ms(CAST(CAST($8 AS VARCHAR) AS TIMESTAMP)) + 86399999" } else { "$1" })
-        .replace("/* exact rows */", if spend { "WHERE ts <= epoch_ms(CAST($1 AS BIGINT))" } else { "" });
-    let sql = if spend && projected {
-        sql.replace(
-            "/* pricing lane key */",
-            include_str!("../../../semon-cli/src/analytics_spend_lane_key.sql"),
-        )
-    } else {
-        sql
-    };
+        .replace("/* report pricing */", pricing);
     let mut request = Request::new(sql);
     let day_ms = 86_400_000;
     let today = now_ms - now_ms.rem_euclid(day_ms);
@@ -1103,7 +1079,7 @@ fn curated_report_request(
     } else {
         now_ms - day_ms
     };
-    let dt = |ms| crate::schema::dt_from_ms(Some(ms));
+    let dt = |ms: i64| crate::schema::dt_from_ms(Some(ms.max(0)));
     request.params = vec![
         json!(now_ms),
         json!(hosts),
@@ -1112,9 +1088,7 @@ fn curated_report_request(
         json!(window_start),
     ];
     if spend {
-        request
-            .params
-            .extend([json!(lanes), quota, json!(dt(today))]);
+        request.params.push(quota);
     }
     request
 }
@@ -1185,7 +1159,6 @@ fn curated_analytics_prices_and_compares_published_usage_grains() {
             now_ms,
             spend,
             r#"{"origin-f":"build.example"}"#,
-            r#"{"projects":{"build.example:/work/~main":"project lane"},"repos":{"github.com/acme/app":"repo override","github.com/acme/tools":"repo lane","aux":"slug lane"}}"#,
             json!("2026-12-02T11:00:00Z"),
             false,
         );
@@ -1221,14 +1194,16 @@ fn curated_analytics_prices_and_compares_published_usage_grains() {
     assert_eq!(yesterday["exact_plus_proxy_usd"], 16.0);
     assert_eq!(yesterday["unpriced_steps"], 1);
     assert_eq!(yesterday["unpriced_tokens"], 101);
-    for (lane, usd) in [
-        ("project lane", 5.0),
-        ("repo lane", 3.0),
-        ("slug lane", 4.0),
-        ("unattributed", 11.0),
-    ] {
-        assert_eq!(find("cost", "label", lane)["exact_plus_proxy_usd"], usd);
-    }
+    assert!(
+        rows.iter()
+            .filter(|(key, _)| key == "cost")
+            .all(|(_, row)| {
+                matches!(
+                    row["section"].as_str(),
+                    Some("period" | "daily_90d" | "hourly_48h")
+                )
+            })
+    );
     let claude = find("host_provider", "provider", "claude");
     assert_eq!(claude["host"], "build.example");
     assert_eq!(claude["silent_over_24h_with_t3_runs"], true);
@@ -1348,7 +1323,7 @@ fn v9_migration_preserves_curated_values_and_session_shape() {
     assert_eq!(session_value("usd_est"), 4.5);
 
     let report = |spend, projected| {
-        let request = curated_report_request(86_400_001, spend, "{}", "{}", Value::Null, projected);
+        let request = curated_report_request(86_400_001, spend, "{}", Value::Null, projected);
         engine::execute_snapshot(&db, &snapshot, &request, Instant::now())
             .unwrap()
             .rows

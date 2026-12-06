@@ -3,7 +3,7 @@
     /* activity watermark begin */
     UNION ALL
     SELECT unnest(event_ms), 'activity' FROM slices
-    WHERE dt IN ($8::VARCHAR, strftime(epoch_ms($1::BIGINT) - INTERVAL '1 day', '%Y-%m-%d'),
+    WHERE dt IN ($7::VARCHAR, strftime(epoch_ms($1::BIGINT) - INTERVAL '1 day', '%Y-%m-%d'),
                  strftime(epoch_ms($1::BIGINT) - INTERVAL '7 days', '%Y-%m-%d'))
     /* activity watermark end */
     UNION ALL
