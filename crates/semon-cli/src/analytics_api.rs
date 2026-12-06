@@ -809,8 +809,10 @@ fn spend_request(now: i64, inputs: &SpendInputs, manifest: &Manifest, window: &W
         .chain((0..=7).map(|n| date_key(today - n * DAY_MS)))
         .collect();
     let mut from = date_key(legacy_start);
-    if let Some(first) = detail.first() {
-        from = from.min(first.clone());
+    if let Some(first) = detail.first()
+        && (projected || first < &from)
+    {
+        from = first.clone();
     }
     let mut exact = BTreeSet::new();
     let mut pricing = include_str!("analytics_spend_detail.sql").to_owned();
@@ -818,25 +820,31 @@ fn spend_request(now: i64, inputs: &SpendInputs, manifest: &Manifest, window: &W
     let activity = if projected {
         exact = exact_spend_dates(now, manifest);
         exact.retain(|date| !detail.contains(date));
-        pricing = pricing.replace("/* detail date list */", "(SELECT json_extract_string(settings, '$.dates[*]') FROM spend_settings)")
-            .replace("/* older exact usage */", "UNION ALL SELECT dt, epoch_ms(epoch_ms(attributed_at)), is_turn,
-                harness_key, model_key, exact, usd, tokens, 1
-                FROM task_usage_cost(CAST($3 AS VARCHAR), CAST($4 AS VARCHAR), $5,
-                     $1, json_extract_string(CAST($9 AS VARCHAR), '$[*]'))")
-            .replace("/* daily usage */", "UNION ALL SELECT dt, CAST(dt AS TIMESTAMP), is_turn, NULL, NULL,
+        pricing = pricing
+            .replace(
+                "/* detail date list */",
+                "json_extract_string($10::VARCHAR, '$.dates[*]')",
+            )
+            .replace(
+                "/* older exact usage */",
+                "UNION ALL SELECT dt, epoch_ms(epoch_ms(attributed_at)), is_turn,
+                exact, usd, tokens, 1 FROM task_usage_cost(epoch_ms($5::BIGINT)::DATE::VARCHAR, $4::VARCHAR,
+                $5, $1, (SELECT exact_dates FROM spend_settings))",
+            )
+            .replace(
+                "/* daily usage */",
+                "UNION ALL SELECT dt, CAST(dt AS TIMESTAMP), is_turn,
                 exact_usd, coalesce(exact_usd, proxy_usd, turn_usd), tokens, row_count
-                FROM v_usage_daily_cost CROSS JOIN spend_settings
-                WHERE dt BETWEEN CAST(CAST(epoch_ms(CAST($5 AS BIGINT)) AS DATE) AS VARCHAR) AND CAST($4 AS VARCHAR)
-                AND dt NOT IN (SELECT unnest(json_extract_string(CAST($9 AS VARCHAR), '$[*]')))
-                AND dt NOT IN (SELECT unnest(json_extract_string(settings, '$.dates[*]')))");
+                FROM v_usage_daily_cost
+                WHERE dt BETWEEN epoch_ms($5::BIGINT)::DATE::VARCHAR AND $4::VARCHAR
+                AND dt NOT IN (SELECT unnest(exact_dates) FROM spend_settings)
+                AND dt NOT IN (SELECT unnest(detail_dates) FROM spend_settings)",
+            );
         include_str!("analytics_report_activity.sql")
     } else {
         // The unprojected snapshot prices the same facts for both the requested
         // dates and the rolling totals.
-        pricing = pricing.replace("/* detail date list */", "NULL").replace(
-            "/* older exact usage */",
-            "WHERE CAST($9 AS VARCHAR) IS NOT NULL",
-        );
+        pricing = pricing.replace("/* detail date list */", "NULL");
         watermark = watermark
             .replace("/* activity watermark begin */", "/* raw activity begin")
             .replace(
@@ -855,7 +863,7 @@ UNION ALL SELECT epoch_ms(ts), 'activity' FROM observations
         .replace("/* report watermark */", &watermark)
         .replace(
             "/* watermark result */",
-            "UNION ALL SELECT 'watermark', CAST(next_boundary_ms AS VARCHAR) FROM spend_watermark",
+            "UNION ALL SELECT 'watermark', next_boundary_ms::VARCHAR FROM spend_watermark",
         )
         .replace(
             "/* spend breakdowns */",
@@ -863,21 +871,31 @@ UNION ALL SELECT epoch_ms(ts), 'activity' FROM observations
         )
         .replace(
             "/* spend breakdowns result */",
-            "UNION ALL SELECT 'detail', CAST(to_json(d) AS VARCHAR) FROM detail_costs d
-             UNION ALL SELECT 'route_steps', CAST(to_json(r) AS VARCHAR) FROM route_payload r",
+            "UNION ALL SELECT 'detail', to_json(d)::VARCHAR FROM detail_costs d
+             UNION ALL SELECT 'route_steps', to_json(r)::VARCHAR FROM route_payload r",
         );
-    replace_legacy_region(&mut sql, "lane attribution", "");
+    for region in [
+        "lane attribution",
+        "lane fields",
+        "lane columns",
+        "lane groups",
+    ] {
+        replace_legacy_region(&mut sql, region, "");
+    }
     replace_legacy_region(
         &mut sql,
-        "lane fields",
-        "NULL AS lane, NULL AS harness, NULL AS model,",
+        "bucket labels",
+        "IF(day_bucket IS NOT NULL, 'daily_90d', 'hourly_48h') AS section,
+         coalesce(strftime(day_bucket, '%Y-%m-%d'), strftime(hour_bucket, '%Y-%m-%dT%H')) AS label,
+         NULL AS model,",
     );
     replace_legacy_region(
         &mut sql,
         "lane join",
         "FROM priced p CROSS JOIN spend_bounds WHERE p.ts >= window_start",
     );
-    curated_request(
+    let (phase, grain) = window.compaction_grid();
+    let mut request = curated_request(
         &sql,
         vec![
             json!(now),
@@ -893,8 +911,12 @@ UNION ALL SELECT epoch_ms(ts), 'activity' FROM observations
             json!(date_key(today)),
             json!(json!(exact).to_string()),
             json!(json!({"dates": detail, "buckets": window.buckets}).to_string()),
+            json!(phase),
+            json!(grain),
         ],
-    )
+    );
+    request.timeout_ms = 10_000;
+    request
 }
 
 fn report_request(

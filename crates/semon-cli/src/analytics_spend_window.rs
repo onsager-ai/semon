@@ -293,6 +293,21 @@ impl Window {
             })
     }
 
+    pub(crate) fn compaction_grid(&self) -> (i64, i64) {
+        // Anchor the grid to a calendar edge so fixed-offset daily windows
+        // can use day-sized groups. IANA transitions can have second precision.
+        let origin = self.buckets[0].start;
+        let grain = [DAY_MS, HOUR_MS, 900_000, 60_000, 1_000]
+            .into_iter()
+            .find(|grain| {
+                self.buckets.iter().all(|bucket| {
+                    (bucket.start - origin) % grain == 0 && (bucket.end - origin) % grain == 0
+                })
+            })
+            .expect("calendar edges have second precision");
+        (origin.rem_euclid(grain), grain)
+    }
+
     pub(crate) fn watermark(&self, now: i64) -> i64 {
         self.buckets
             .iter()

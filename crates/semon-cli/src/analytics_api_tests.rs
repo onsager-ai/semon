@@ -837,6 +837,83 @@ fn v2_spend_uses_the_same_priced_rows_for_legacy_and_local_windows() {
 }
 
 #[test]
+fn v2_spend_compacts_facts_without_crossing_subhour_or_utc_boundaries() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(FIXTURE).unwrap();
+    db.execute_batch(
+        "INSERT INTO fact_step
+         SELECT f.* REPLACE (concat('fixture/native/', s.id) AS step_uid,
+             CAST(s.stamp AS TIMESTAMP) AS ts, left(s.stamp, 10) AS dt,
+             s.tokens AS input_tokens, s.exact AS exact_usd,
+             'onsager/codex/gpt-6.2-sol' AS model_key)
+         FROM fact_step f CROSS JOIN (VALUES
+            ('prior',   '2026-12-02 18:29:59.999', 64,  4.0),
+            ('day',     '2026-12-02 18:30:00.000', 128, 8.0),
+            ('before',  '2026-12-03 06:29:59.999', 2,   0.125),
+            ('at',      '2026-12-03 06:30:00.000', 4,   0.25),
+            ('after',   '2026-12-03 06:30:00.001', 8,   0.5),
+            ('now',     '2026-12-03 12:00:00.000', 16,  1.0),
+            ('future',  '2026-12-03 12:00:00.001', 32,  2.0)
+         ) s(id, stamp, tokens, exact) WHERE f.step_uid = 'midnight';
+         DELETE FROM fact_step WHERE NOT starts_with(step_uid, 'fixture/');
+         DELETE FROM fact_turn;",
+    )
+    .unwrap();
+    db.execute_batch(include_str!("../../semon-asi/src/spend_usage_cost.sql"))
+        .unwrap();
+    let window = Window::parse(&BTreeMap::from([("tz".into(), "+05:30".into())]), NOW_MS).unwrap();
+    let inputs = SpendInputs {
+        generation: 1,
+        hosts: json!({"origin":"HOST"}),
+        lanes: json!({"projects":{"host:/work/repo":"project"}}),
+        quota: None,
+    };
+    let request = spend_request(NOW_MS, &inputs, &Manifest::empty(), &window);
+    assert_eq!(request.timeout_ms, 10_000);
+    let query = run_fixture_query(&db, request);
+    let bucket = query
+        .rows
+        .iter()
+        .filter(|row| row[0] == "detail")
+        .map(|row| serde_json::from_str::<Value>(row[1].as_str().unwrap()).unwrap())
+        .find(|row| row["kind"] == "bucket" && row["label"] == "2026-12-03T12:00+05:30")
+        .unwrap();
+    assert_eq!(
+        bucket["latest_ms"],
+        NOW_MS - 5 * 3_600_000 - 30 * 60_000 + 1
+    );
+    assert_eq!(bucket["calls"], 2);
+    assert_eq!(bucket["exact_usd"], 0.75);
+
+    let route = query
+        .rows
+        .iter()
+        .find(|row| row[0] == "route_steps")
+        .unwrap();
+    let route: Value = serde_json::from_str(route[1].as_str().unwrap()).unwrap();
+    assert_eq!(route["step_count"], 4);
+    let after = json!(["after", "native", "codex", "proxy:gpt-6.2-sol", 0.5, 0.0, 8]);
+    assert!(route["steps"].as_array().unwrap().contains(&after));
+
+    let report = render_spend(
+        &SpendResult::from_query(query).unwrap(),
+        &window,
+        NOW_MS,
+        None,
+        &analytics_magpie::Billing::default(),
+    )
+    .unwrap();
+    assert_eq!(report["totals"]["today"]["total_tokens"], 30);
+    assert_eq!(report["window"]["current"]["total_tokens"], 158);
+    assert_eq!(report["window"]["prior_comparable"]["total_tokens"], 64);
+    assert_eq!(report["window"]["by_lane"][0]["lane"], "project");
+    assert_eq!(report["window"]["by_lane"][0]["exact_usd"], 9.875);
+    assert_eq!(report["window"]["buckets"][11]["total_tokens"], 2);
+    assert_eq!(report["window"]["buckets"][12]["total_tokens"], 12);
+    assert_eq!(report["window"]["buckets"][17]["total_tokens"], 16);
+}
+
+#[test]
 fn v2_spend_uses_current_rollups_when_the_window_covers_all_exact_dates() {
     let (db, manifest) = projected_report_fixture();
     db.execute_batch(include_str!("../../semon-asi/src/spend_usage_cost.sql"))
@@ -852,6 +929,7 @@ fn v2_spend_uses_current_rollups_when_the_window_covers_all_exact_dates() {
     let window = Window::parse(&BTreeMap::from([("range".into(), "30d".into())]), NOW_MS).unwrap();
     let projected = spend_request(NOW_MS, &inputs, &manifest, &window);
     assert!(projected.query.contains("FROM v_usage_daily_cost"));
+    assert_eq!(projected.params[2], date_key(NOW_MS - 59 * DAY_MS));
     assert_eq!(projected.params[8], "[]");
     let raw = spend_request(NOW_MS, &inputs, &Manifest::empty(), &window);
     let render = |request| {
