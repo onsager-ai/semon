@@ -19,7 +19,8 @@ pub use worker_outcome::worker_tasks;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    path::Path,
+    path::{Path, PathBuf},
+    sync::OnceLock,
 };
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
@@ -66,7 +67,8 @@ fn indexed_source_witness(sources: &[CatalogSource]) -> rusqlite::Result<SourceW
 pub struct SqliteAnalyticsInput {
     namespace: String,
     connection: Connection,
-    cache_unknown: magpie::CacheUnknown,
+    receipt_file: Option<PathBuf>,
+    cache_unknown: OnceLock<magpie::CacheUnknown>,
 }
 
 impl SqliteAnalyticsInput {
@@ -103,7 +105,8 @@ impl SqliteAnalyticsInput {
         Ok(Self {
             namespace: namespace.into(),
             connection,
-            cache_unknown: magpie::CacheUnknown::for_origin(receipt_file),
+            receipt_file: receipt_file.map(Path::to_path_buf),
+            cache_unknown: OnceLock::new(),
         })
     }
 
@@ -139,13 +142,16 @@ impl AnalyticsInput for SqliteAnalyticsInput {
         }
         let previous = checkpoint.map(decode_checkpoint).transpose()?;
         let namespace = self.namespace.clone();
-        let cache_unknown = &self.cache_unknown;
         if previous
             .as_ref()
             .is_some_and(|previous| previous.namespace != namespace)
         {
             return Err(rusqlite::Error::InvalidQuery);
         }
+        // Capture receipt evidence once for the admitted read and its checkpoint.
+        let cache_unknown = self
+            .cache_unknown
+            .get_or_init(|| magpie::CacheUnknown::for_origin(self.receipt_file.as_deref()));
         crate::events::store::read_silver_snapshot(
             &mut self.connection,
             |tx, incarnation, current| {
@@ -1327,6 +1333,41 @@ mod tests {
 
     fn transaction(connection: &mut Connection) -> rusqlite::Transaction<'_> {
         connection.transaction().unwrap()
+    }
+
+    #[test]
+    fn workspace_lookup_leaves_magpie_receipts_unloaded() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = dir.path().join("index.sqlite");
+        crate::events::store::initialize_analytics_index(&index, "local").unwrap();
+        let receipts = dir.path().join(magpie::MAGPIE_CACHE_RECEIPTS_FILE);
+        std::fs::write(
+            &receipts,
+            br#"{"version":1,"pairs":{"session":["response"]}}"#,
+        )
+        .unwrap();
+
+        let mut input =
+            SqliteAnalyticsInput::open_with_receipts(&index, "local", Some(&receipts)).unwrap();
+        assert_eq!(input.session_workspace("kiro", "session").unwrap(), None);
+        assert!(input.cache_unknown.get().is_none());
+
+        input
+            .read_admitted(
+                None,
+                InputBudget {
+                    max_sessions: 1,
+                    max_steps: 1,
+                },
+            )
+            .unwrap();
+        assert!(
+            input
+                .cache_unknown
+                .get()
+                .unwrap()
+                .contains("session", "response")
+        );
     }
 
     fn catalog_row(
