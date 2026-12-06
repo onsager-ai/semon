@@ -1250,11 +1250,19 @@ class MagpieDigestTests(unittest.TestCase):
         requests = connect.return_value.request.call_args_list
         for offset, request in zip((0, 2, 4), requests[:3], strict=True):
             query = parse_qs(urlsplit(request.args[1]).query)
-            self.assertEqual(query, {"via": ["through"], "period": ["7d"], "provider": ["openrouter"],
+            self.assertEqual(query, {"via": ["through"], "period": ["30d"], "provider": ["openrouter"],
                                      "limit": ["2"], "offset": [str(offset)]})
         self.assertEqual(requests[-1].args, ("GET", "/v1/magpie/quotas"))
         self.assertEqual({request.kwargs["headers"]["X-Test"] for request in requests}, {"fake"})
         self.assertEqual([item["provider"] for item in quota], ["copilot", "kiro", "codex", "grok"])
+
+    def test_magpie_openrouter_week_rejects_a_changing_page_total(self):
+        latest = gateway_call("openrouter", stamp="2026-12-01T00:00:00Z", access="api", cost=1)
+        earlier = gateway_call("openrouter", stamp="2026-11-30T00:00:00Z", access="api", cost=2)
+        with mock_magpie({"rows": [latest], "total": 2}, {"rows": [earlier], "total": 3}) as connect:
+            conn = connect.return_value
+            self.assertIsNone(digest.magpie_openrouter_week(digest.MAGPIE_URL, ("X-Test", "fake"), conn, TODAY))
+            self.assertEqual(conn.request.call_count, 2)
 
     def test_magpie_billing_keeps_quota_when_history_is_unavailable(self):
         row = gateway_call("openrouter", stamp="2026-11-30T00:00:00Z", access="api", cost=1)
@@ -1900,6 +1908,33 @@ class DigestCostReadoutTests(unittest.TestCase):
             "today_usd": None, "prev_7d_daily_avg_usd": 0.0,
             "routes": [{"route": "magpie:openrouter", "today_usd": None, "prev_7d_daily_avg_usd": 0.0}],
         })
+
+    def test_non_harness_api_calls_do_not_enter_metered_cash(self):
+        report = readout([], magpie=magpie_day([gateway_call("typesafe", access="api")]))
+        self.assertEqual(report["billing_headline"]["metered_cash"],
+                         {"today_usd": 0.0, "prev_7d_daily_avg_usd": None, "routes": []})
+
+    def test_metered_cash_keeps_known_route_when_another_route_is_unattributed(self):
+        calls = [gateway_call("openrouter", access="api", native_session="s1", response_id="r1"),
+                 gateway_call("copilot", access="api")]
+        report = readout([step(step_uid="native/r1", native_session_id="s1", usd_est=2)],
+                         magpie=magpie_day(calls))
+        self.assertEqual(report["billing_headline"]["metered_cash"], {
+            "today_usd": None, "prev_7d_daily_avg_usd": None, "routes": [
+                {"route": "magpie:copilot", "today_usd": None, "prev_7d_daily_avg_usd": None},
+                {"route": "magpie:openrouter", "today_usd": 2, "prev_7d_daily_avg_usd": None},
+            ],
+        })
+
+    def test_quota_request_counts_are_not_credits_and_negative_zero_is_normalized(self):
+        payload = {"data": [{"provider": "copilot", "kind": "subscription", "windows": [
+            {"name": "Premium requests", "unit": "requests", "amount": 0, "limit": 100, "used": -0.0},
+        ]}]}
+        entry, = digest.magpie_quota_headroom(payload)
+        self.assertNotIn("credits_used", entry)
+        self.assertNotIn("credits_limit", entry)
+        self.assertEqual(entry["summary"], "0.0% used")
+        self.assertEqual(json.dumps(entry["used_pct"]), "0.0")
 
     def test_billing_markdown_and_quota_only_render_public_fields(self):
         quota = digest.magpie_quota_headroom(magpie_quota_fixture())

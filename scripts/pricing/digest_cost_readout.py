@@ -869,7 +869,9 @@ def magpie_json(url, header, *, conn=None, params=None):
 
 
 def nonnegative_number(value):
-    return value if type(value) in (int, float) and 0 <= value <= sys.float_info.max else None
+    if type(value) not in (int, float) or not 0 <= value <= sys.float_info.max:
+        return None
+    return 0.0 if value == 0 else value
 
 
 def magpie_page(url, header, *, conn=None, include_cost=False, **params):
@@ -1009,7 +1011,8 @@ def magpie_openrouter_week(url, header, conn, today):
     offset = 0
     total = None
     for _ in range(MAGPIE_BILLING_MAX_PAGES):
-        page = magpie_page(url, header, conn=conn, include_cost=True, period="7d",
+        # Magpie's rolling 7d window can omit the early hours of the first UTC day.
+        page = magpie_page(url, header, conn=conn, include_cost=True, period="30d",
                            provider="openrouter", limit=MAGPIE_PAGE_SIZE, offset=offset)
         rows = page["rows"]
         page_total = page["total"]
@@ -1058,11 +1061,13 @@ def magpie_quota_headroom(payload):
             remaining = nonnegative_number(window.get("remaining"))
             amount = nonnegative_number(window.get("amount"))
             limit = nonnegative_number(window.get("limit"))
-            credits = amount is not None and limit is not None
-            if used is None and remaining is None and not credits:
+            unit = window.get("unit")
+            credit_window = isinstance(unit, str) and unit.strip().lower() == "credits"
+            has_credit_totals = credit_window and amount is not None and limit is not None
+            if used is None and remaining is None and not has_credit_totals:
                 continue
             reset = parse_utc(window.get("resetsAt"))
-            if credits:
+            if has_credit_totals:
                 amount_text = f"{amount:,.2f}".rstrip("0").rstrip(".")
                 limit_text = f"{limit:,.2f}".rstrip("0").rstrip(".")
                 summary = f"{amount_text} / {limit_text} credits used"
@@ -1078,7 +1083,7 @@ def magpie_quota_headroom(payload):
                 summary += f" until {reset:%Y-%m-%d}"
             entry = {"provider": provider, "label": label, "summary": summary,
                      "used_pct": used, "remaining_pct": remaining, "reset_at_utc": utc_string(reset)}
-            if credits or window.get("unit") == "credits":
+            if credit_window:
                 entry.update(credits_used=amount, credits_limit=limit)
             selected[provider] = (primary, entry)
     return [selected[provider][1] for provider in providers if provider in selected]
@@ -1735,7 +1740,11 @@ def day_attribution(steps, anti, anti_last, machines, local_host, manifest, sour
                              sum(row.get("calls", 1) for row in anti), anti_last, anti_hosts, today, now, threshold)
     reconciliation = {"truncated": magpie["truncated"], "status": "coverage_unknown" if reconciliation_cause
                       else "available", "cause": reconciliation_cause, "by_host": dict(sorted(by_host.items()))}
-    return by_route, reconciliation, harnesses, routes
+    today_api_routes = None
+    if not reconciliation_cause:
+        today_api_routes = {"magpie:" + provider for provider, calls in gateway_routes.items()
+                            if any(billing_access(call) == "api" for call in calls)}
+    return by_route, reconciliation, harnesses, routes, today_api_routes
 
 
 def midnight(day):
@@ -1873,7 +1882,7 @@ def metered_cash(by_route, today_api_routes, openrouter_week):
     ]
     costs = [cost for cost in api_routes.values() if cost is not None]
     today_usd = None
-    if today_api_routes is not None and (costs or not api_routes):
+    if today_api_routes is not None and len(costs) == len(api_routes):
         today_usd = round(math.fsum(costs), 12)
     week_usd = week_routes.get("magpie:openrouter", 0.0) if openrouter_week is not None else None
     return {"today_usd": today_usd, "prev_7d_daily_avg_usd": week_usd, "routes": routes}
@@ -2256,7 +2265,7 @@ def cost_readout(groups, meta_row, today, *, snapshot, generated=None,
             row = dict(payload, kind=kind)
             apply_price(row)
             priced_steps.append(row)
-    by_route, reconciliation, harnesses, routes = day_attribution(
+    by_route, reconciliation, harnesses, routes, today_api_routes = day_attribution(
         priced_steps, today_anti,
         parse_utc(anti_report_ts), machines, local_host, analytics_manifest, freshness["sources"],
         magpie, today, generated, stale_threshold_minutes, step_coverage_cause=step_coverage_cause,
@@ -2270,10 +2279,6 @@ def cost_readout(groups, meta_row, today, *, snapshot, generated=None,
     listed = views["list_equivalent"]
     anti_values = (listed["today"]["usd_est"] if today_anti else 0.0,
                    listed["prev_7d_daily_avg"]["usd_est"] if week_anti else 0.0)
-    today_api_routes = None
-    if not (magpie["cause"] or magpie["truncated"] or step_coverage_cause):
-        today_api_routes = {"magpie:" + report_label(row.get("provider")) for row in magpie["rows"]
-                            if billing_access(row) == "api"}
     return {
         "schema": "semon-digest-cost/v1", "generated_at_utc": utc_string(generated),
         "date_utc": today.isoformat(), "prev_7d_start_utc": start.isoformat(), "prev_7d_end_utc": end.isoformat(),
