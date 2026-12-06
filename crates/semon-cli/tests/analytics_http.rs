@@ -392,6 +392,7 @@ fn task_and_communication_reports_join_three_body_free_hosts() {
         json!("chief"),
         Value::Null,
         json!(0),
+        Value::Null,
     ];
     let communication = semon_asi::query::run(Path::new(SEMON), &root, &query).unwrap();
     assert_eq!(communication.asi_schema_version, 10);

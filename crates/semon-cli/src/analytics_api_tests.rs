@@ -703,56 +703,84 @@ fn admission_cache_rechecks_the_manifest_namespace_entries_and_published_files()
     fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
 
     let cache = ManifestCache::default();
-    let first = cache.load(&index, &root).unwrap();
-    assert!(Arc::ptr_eq(&first, &cache.load(&index, &root).unwrap()));
-    manifest.generation = 2;
+    let first = cache.load(&index, &root, None).unwrap();
+    assert!(Arc::ptr_eq(
+        &first,
+        &cache.load(&index, &root, None).unwrap()
+    ));
     let stage = analytics.join("next.json");
-    fs::write(&stage, serde_json::to_vec(&manifest).unwrap()).unwrap();
-    fs::rename(&stage, &manifest_path).unwrap();
-    let next = cache.load(&index, &root).unwrap();
+    let mut attempted = Vec::new();
+    let next = with_snapshot_retry(
+        |stale| cache.load(&index, &root, stale),
+        |pinned| {
+            attempted.push(pinned.generation);
+            if attempted.len() == 1 {
+                manifest.generation = 2;
+                fs::write(&stage, serde_json::to_vec(&manifest).unwrap()).unwrap();
+                fs::rename(&stage, &manifest_path).unwrap();
+            }
+            validate_snapshot(pinned, snapshot_result(2, false))
+        },
+    )
+    .unwrap();
+    assert_eq!(attempted, [1, 2]);
+    assert_eq!(next.snapshot, "2");
+    let next = cache.load(&index, &root, None).unwrap();
     assert_eq!(next.generation, 2);
     assert!(!Arc::ptr_eq(&first, &next));
 
     fs::remove_file(&activity_data).unwrap();
     assert!(
-        cache.load(&index, &root).is_err(),
+        cache.load(&index, &root, None).is_err(),
         "missing session activity projection"
     );
     fs::write(&activity_data, b"data").unwrap();
-    cache.load(&index, &root).unwrap();
+    cache.load(&index, &root, None).unwrap();
 
     // Even an empty enrolled state changes the exact entry set.
     let machine = received.join("machine-1234567890abcdef");
     fs::create_dir(&machine).unwrap();
-    let with_machine = cache.load(&index, &root).unwrap();
+    let with_machine = cache.load(&index, &root, None).unwrap();
     assert!(!Arc::ptr_eq(&next, &with_machine));
     let machine_namespace = machine.join(ANALYTICS_NAMESPACE_FILE);
     fs::write(&machine_namespace, identity.to_string()).unwrap();
-    assert!(cache.load(&index, &root).is_err(), "duplicate namespace");
+    assert!(
+        cache.load(&index, &root, None).is_err(),
+        "duplicate namespace"
+    );
     fs::remove_file(&machine_namespace).unwrap();
-    cache.load(&index, &root).unwrap();
+    cache.load(&index, &root, None).unwrap();
 
     symlink(&namespace, &machine_namespace).unwrap();
-    assert!(cache.load(&index, &root).is_err(), "symlinked namespace");
+    assert!(
+        cache.load(&index, &root, None).is_err(),
+        "symlinked namespace"
+    );
     fs::remove_file(&machine_namespace).unwrap();
     fs::remove_dir(&machine).unwrap();
-    cache.load(&index, &root).unwrap();
+    cache.load(&index, &root, None).unwrap();
 
     fs::rename(&manifest_path, &stage).unwrap();
     symlink(&stage, &manifest_path).unwrap();
-    assert!(cache.load(&index, &root).is_err(), "symlinked manifest");
+    assert!(
+        cache.load(&index, &root, None).is_err(),
+        "symlinked manifest"
+    );
     fs::rename(&stage, &manifest_path).unwrap();
-    cache.load(&index, &root).unwrap();
+    cache.load(&index, &root, None).unwrap();
 
     fs::write(&data, b"changed size").unwrap();
-    assert!(cache.load(&index, &root).is_err(), "corrupt published file");
+    assert!(
+        cache.load(&index, &root, None).is_err(),
+        "corrupt published file"
+    );
     fs::write(&data, b"data").unwrap();
-    cache.load(&index, &root).unwrap();
+    cache.load(&index, &root, None).unwrap();
     let moved = analytics.join("backup.parquet");
     fs::rename(&data, &moved).unwrap();
     symlink(&moved, &data).unwrap();
     assert!(
-        cache.load(&index, &root).is_err(),
+        cache.load(&index, &root, None).is_err(),
         "symlinked published file"
     );
 }
@@ -1582,7 +1610,7 @@ fn spend_routes_remove_flights_and_recover_after_panics_and_errors() {
         quota: None,
     };
     let load = |clock: fn() -> Result<i64, Value>,
-                query: fn() -> Result<analytics_spend::RoutePayload, Value>| {
+                query: fn() -> Result<analytics_spend::RoutePayload, ReportError>| {
         SpendCache::load_routes(&cache, &inputs, NOW_MS, clock, query)
     };
     let clock = || Ok(NOW_MS);
@@ -1593,13 +1621,13 @@ fn spend_routes_remove_flights_and_recover_after_panics_and_errors() {
     assert!(catch_unwind(AssertUnwindSafe(|| load(|| panic!("clock"), query))).is_err());
     assert!(cache.lock().unwrap().route_flights.is_empty());
     assert_eq!(
-        load(clock, || Err(json!("query"))).err(),
-        Some(json!("query"))
+        load(clock, || Err(json!("query").into())).err(),
+        Some(json!("query").into())
     );
     assert!(cache.lock().unwrap().route_flights.is_empty());
     assert_eq!(
         load(|| Err(json!("clock")), query).err(),
-        Some(json!("clock"))
+        Some(json!("clock").into())
     );
     assert!(cache.lock().unwrap().route_flights.is_empty());
 
@@ -1716,7 +1744,8 @@ fn spend_cache_removes_a_flight_when_query_or_clock_panics() {
         quota: None,
     };
     let window = Window::parse(&BTreeMap::new(), NOW_MS).unwrap();
-    let load = |clock: fn() -> Result<i64, Value>, query: fn() -> Result<SpendResult, Value>| {
+    let load = |clock: fn() -> Result<i64, Value>,
+                query: fn() -> Result<SpendResult, ReportError>| {
         SpendCache::load(&cache, &window, &inputs, NOW_MS, true, clock, query)
     };
     let query = || {
@@ -1850,4 +1879,60 @@ fn parameterized_spend_cache_keeps_recently_used_windows() {
     assert_eq!(cache.windows.len(), 16);
     assert!(cache.hit(&window(1), &inputs, NOW_MS, false).is_some());
     assert!(cache.hit(&window(2), &inputs, NOW_MS, false).is_none());
+}
+
+fn snapshot_result(generation: u64, truncated: bool) -> QueryResult {
+    QueryResult {
+        snapshot: generation.to_string(),
+        asi_schema_version: semon_asi::schema::ASI_SCHEMA_VERSION,
+        columns: vec![],
+        row_count: 0,
+        rows: vec![],
+        truncated,
+        elapsed_ms: 0,
+        data_notice: String::new(),
+    }
+}
+
+#[test]
+fn persistent_snapshot_drift_stops_after_one_refresh() {
+    let mut loads = 0;
+    let mut attempts = Vec::new();
+    let error = with_snapshot_retry(
+        |stale| {
+            loads += 1;
+            assert_eq!(
+                stale.map(|manifest| manifest.generation),
+                (loads == 2).then_some(1)
+            );
+            let mut manifest = Manifest::empty();
+            manifest.generation = loads;
+            Ok(Arc::new(manifest))
+        },
+        |manifest| {
+            attempts.push(manifest.generation);
+            validate_snapshot(manifest, snapshot_result(manifest.generation + 1, false))
+        },
+    )
+    .unwrap_err();
+    assert_eq!(error, unavailable("snapshot"));
+    assert_eq!(attempts, [1, 2]);
+}
+
+#[test]
+fn truncated_snapshot_does_not_refresh_even_if_generation_drifted() {
+    let mut attempts = 0;
+    let error = with_snapshot_retry(
+        |stale| {
+            assert!(stale.is_none());
+            Ok(Arc::new(Manifest::empty()))
+        },
+        |manifest| {
+            attempts += 1;
+            validate_snapshot(manifest, snapshot_result(manifest.generation + 1, true))
+        },
+    )
+    .unwrap_err();
+    assert_eq!(error, unavailable("snapshot"));
+    assert_eq!(attempts, 1);
 }

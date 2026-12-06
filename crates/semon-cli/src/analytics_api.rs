@@ -210,12 +210,18 @@ struct AdmittedManifest {
 struct ManifestCache(Mutex<Option<AdmittedManifest>>);
 
 impl ManifestCache {
-    fn load(&self, index: &Path, root: &Path) -> Result<Arc<Manifest>, Value> {
+    fn load(
+        &self,
+        index: &Path,
+        root: &Path,
+        stale: Option<&Arc<Manifest>>,
+    ) -> Result<Arc<Manifest>, Value> {
         let error = || unavailable("store");
         let mut cache = self.0.lock().map_err(|_| error())?;
         let inputs = AdmissionInputs::read(index, root);
         if let Ok(inputs) = &inputs
             && let Some(cached) = &*cache
+            && !stale.is_some_and(|stale| Arc::ptr_eq(stale, &cached.manifest))
             && &cached.inputs == inputs
             && cached.published.unchanged()
         {
@@ -337,7 +343,7 @@ struct SpendFlight {
     window: Window,
     inputs: SpendInputs,
     boundary_ms: i64,
-    entry: OnceLock<Result<Arc<CachedSpend>, Value>>,
+    entry: OnceLock<Result<Arc<CachedSpend>, ReportError>>,
 }
 
 #[derive(Clone)]
@@ -360,7 +366,7 @@ impl RouteKey {
 struct RouteFlight {
     key: RouteKey,
     boundary_ms: i64,
-    entry: OnceLock<Result<Arc<analytics_spend::RoutePayload>, Value>>,
+    entry: OnceLock<Result<Arc<analytics_spend::RoutePayload>, ReportError>>,
 }
 
 struct CachedRoutes {
@@ -415,8 +421,8 @@ impl SpendCache {
         inputs: &SpendInputs,
         now: i64,
         clock: impl FnOnce() -> Result<i64, Value>,
-        query: impl FnOnce() -> Result<analytics_spend::RoutePayload, Value>,
-    ) -> Result<Arc<analytics_spend::RoutePayload>, Value> {
+        query: impl FnOnce() -> Result<analytics_spend::RoutePayload, ReportError>,
+    ) -> Result<Arc<analytics_spend::RoutePayload>, ReportError> {
         let lock_error = || unavailable("report_cache");
         let date = date_key(now);
         let boundary_ms = next_utc_hour(now);
@@ -520,8 +526,8 @@ impl SpendCache {
         now: i64,
         default: bool,
         clock: impl FnOnce() -> Result<i64, Value>,
-        query: impl FnOnce() -> Result<SpendResult, Value>,
-    ) -> Result<Arc<CachedSpend>, Value> {
+        query: impl FnOnce() -> Result<SpendResult, ReportError>,
+    ) -> Result<Arc<CachedSpend>, ReportError> {
         let lock_error = || unavailable("report_cache");
         let boundary_ms = spend_calendar_boundary(window, now)
             .min(spend_quota_boundary(inputs, now).unwrap_or(i64::MAX));
@@ -582,6 +588,50 @@ impl SpendCache {
         });
         entry.clone()
     }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum ReportError {
+    SnapshotDrift,
+    Unavailable(Value),
+}
+
+impl From<Value> for ReportError {
+    fn from(value: Value) -> Self {
+        Self::Unavailable(value)
+    }
+}
+
+impl From<ReportError> for Value {
+    fn from(error: ReportError) -> Self {
+        match error {
+            ReportError::SnapshotDrift => unavailable("snapshot"),
+            ReportError::Unavailable(value) => value,
+        }
+    }
+}
+
+fn with_snapshot_retry<T>(
+    mut load: impl FnMut(Option<&Arc<Manifest>>) -> Result<Arc<Manifest>, Value>,
+    mut report: impl FnMut(&Manifest) -> Result<T, ReportError>,
+) -> Result<T, Value> {
+    let manifest = load(None)?;
+    match report(&manifest) {
+        Err(ReportError::SnapshotDrift) => {
+            report(load(Some(&manifest))?.as_ref()).map_err(Value::from)
+        }
+        result => result.map_err(Value::from),
+    }
+}
+
+fn validate_snapshot(manifest: &Manifest, result: QueryResult) -> Result<QueryResult, ReportError> {
+    if result.truncated {
+        return Err(unavailable("snapshot").into());
+    }
+    if result.snapshot != manifest.generation.to_string() {
+        return Err(ReportError::SnapshotDrift);
+    }
+    Ok(result)
 }
 
 pub(crate) struct Reports {
@@ -657,27 +707,24 @@ impl Reports {
         hosts
     }
 
-    pub(crate) fn manifest(&self) -> Result<Arc<Manifest>, Value> {
-        self.manifest_cache.load(&self.index_path, &self.store_root)
+    pub(crate) fn with_snapshot<T>(
+        &self,
+        report: impl FnMut(&Manifest) -> Result<T, ReportError>,
+    ) -> Result<T, Value> {
+        with_snapshot_retry(
+            |stale| {
+                self.manifest_cache
+                    .load(&self.index_path, &self.store_root, stale)
+            },
+            report,
+        )
     }
 
     pub(crate) fn query(
         &self,
-        manifest: &semon_asi::Manifest,
+        manifest: &Manifest,
         request: &Request,
-    ) -> Result<QueryResult, Value> {
-        let result = self.query_snapshot(manifest, request)?;
-        if result.truncated {
-            return Err(unavailable("snapshot"));
-        }
-        Ok(result)
-    }
-
-    pub(crate) fn query_snapshot(
-        &self,
-        manifest: &semon_asi::Manifest,
-        request: &Request,
-    ) -> Result<QueryResult, Value> {
+    ) -> Result<QueryResult, ReportError> {
         let cold = || query::run(&self.executable, &self.store_root, request);
         #[cfg(unix)]
         let result = self.workers.as_ref().map_or_else(cold, |workers| {
@@ -686,10 +733,7 @@ impl Reports {
         #[cfg(not(unix))]
         let result = cold();
         let result = result.map_err(|failure| unavailable(&failure.error.code))?;
-        if result.snapshot != manifest.generation.to_string() {
-            return Err(unavailable("snapshot"));
-        }
-        Ok(result)
+        validate_snapshot(manifest, result)
     }
 
     pub(crate) fn t3_snapshots_window(
@@ -775,10 +819,19 @@ impl Reports {
     fn spending(&self, params: &BTreeMap<String, String>) -> Result<Value, Value> {
         let now = Self::clock()?;
         let window = Window::parse(params, now)?;
-        let manifest = self.manifest()?;
+        self.with_snapshot(|manifest| self.spending_at(params, now, &window, manifest))
+    }
+
+    fn spending_at(
+        &self,
+        params: &BTreeMap<String, String>,
+        now: i64,
+        window: &Window,
+        manifest: &Manifest,
+    ) -> Result<Value, ReportError> {
         let inputs = SpendInputs {
             generation: manifest.generation,
-            hosts: json!(self.hostnames(&manifest)),
+            hosts: json!(self.hostnames(manifest)),
             lanes: self
                 .lane_map
                 .as_deref()
@@ -793,14 +846,13 @@ impl Reports {
         };
         let entry = SpendCache::load(
             &self.spend_cache,
-            &window,
+            window,
             &inputs,
             now,
             params.is_empty(),
             Self::clock,
             || {
-                let query =
-                    self.query(&manifest, &spend_request(now, &inputs, &manifest, &window))?;
+                let query = self.query(manifest, &spend_request(now, &inputs, manifest, window))?;
                 let mut result =
                     SpendResult::from_query(query).ok_or_else(|| unavailable("report"))?;
                 // Route evidence can fill its own response budget on busy UTC days.
@@ -811,11 +863,11 @@ impl Reports {
                     Self::clock,
                     || {
                         let routes =
-                            self.query(&manifest, &spend_routes_request(now, &inputs, &manifest))?;
-                        spend_routes(&routes).ok_or_else(|| unavailable("report"))
+                            self.query(manifest, &spend_routes_request(now, &inputs, manifest))?;
+                        Ok(spend_routes(&routes).ok_or_else(|| unavailable("report"))?)
                     },
                 )?);
-                self.resolve_spend_workspaces(&manifest, &inputs.lanes, &mut result);
+                self.resolve_spend_workspaces(manifest, &inputs.lanes, &mut result);
                 Ok(result)
             },
         )?;
@@ -824,7 +876,7 @@ impl Reports {
             .date_naive();
         // The query worker and the spend cache lock are released before the
         // independent Magpie lookup.
-        entry.render(&window, now, self.magpie_cache.get(date))
+        Ok(entry.render(window, now, self.magpie_cache.get(date))?)
     }
 }
 
@@ -835,11 +887,12 @@ impl ViewerAnalytics for Reports {
 
     fn completeness(&self) -> Result<Value, Value> {
         let now = Self::clock()?;
-        let manifest = self.manifest()?;
-        let hosts = json!(self.hostnames(&manifest));
-        let request = report_request(now, false, &hosts, &Value::Null, None, &manifest);
-        render_report(self.query(&manifest, &request)?, false, None)
-            .ok_or_else(|| unavailable("report"))
+        self.with_snapshot(|manifest| {
+            let hosts = json!(self.hostnames(manifest));
+            let request = report_request(now, false, &hosts, &Value::Null, None, manifest);
+            Ok(render_report(self.query(manifest, &request)?, false, None)
+                .ok_or_else(|| unavailable("report"))?)
+        })
     }
 
     fn checkpoints(&self) -> Result<Value, Value> {

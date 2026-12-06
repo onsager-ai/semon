@@ -306,27 +306,43 @@ impl LaneMap {
 
     pub(crate) fn chief(&self, threads: &Threads) -> Option<String> {
         self.explicit_chief()
+            .or_else(|| self.inferred_chief(threads))
+    }
+
+    fn inferred_chief(&self, threads: &Threads) -> Option<String> {
+        threads
+            .0
+            .iter()
+            .find_map(|(host, entries)| {
+                entries
+                    .iter()
+                    .find(|(id, entry)| !entry.subagent && self.lane(host, id, threads) == "coase")
+                    .map(|(id, _)| id.clone())
+            })
             .or_else(|| {
-                threads.0.iter().find_map(|(host, entries)| {
-                    entries
-                        .keys()
-                        .find(|id| self.lane(host, id, threads) == "coase")
-                        .cloned()
+                self.configured_chiefs().find_map(|id| {
+                    let known = id
+                        .split_once(':')
+                        .filter(|(host, _)| threads.0.contains_key(*host));
+                    let thread = known.map_or(id, |(_, thread)| thread);
+                    let subagent = match known {
+                        Some((host, _)) => threads.is_subagent(host, thread),
+                        None => threads
+                            .0
+                            .keys()
+                            .any(|host| threads.is_subagent(host, thread)),
+                    };
+                    (!subagent).then(|| thread.to_owned())
                 })
             })
-            .or_else(|| {
-                self.0["threads"]
-                    .as_object()?
-                    .iter()
-                    .find_map(|(id, lane)| {
-                        (lane == "coase").then(|| {
-                            id.split_once(':')
-                                .filter(|(host, _)| threads.0.contains_key(*host))
-                                .map_or(id.as_str(), |(_, tail)| tail)
-                                .to_owned()
-                        })
-                    })
-            })
+    }
+
+    pub(crate) fn configured_chiefs(&self) -> impl Iterator<Item = &str> {
+        self.0["threads"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter_map(|(id, lane)| (lane == "coase").then_some(id.as_str()))
     }
 }
 
@@ -491,6 +507,7 @@ pub(crate) fn evidence_request(
             json!(chief),
             Value::Null,
             json!(0),
+            Value::Null,
         ],
         timeout_ms: 8_000,
         limit: 10_000,
@@ -516,21 +533,31 @@ pub(crate) struct Evidence<'a> {
 pub(crate) fn evidence(result: &QueryResult) -> Result<Vec<Evidence<'_>>, Value> {
     let invalid = || unavailable("t3_evidence");
     let mut rows = Vec::new();
+    let mut thread_ids = BTreeMap::new();
     for row in &result.rows {
-        let [kind, host, arrays @ ..] = row.as_slice() else {
+        let [kind, host, thread, columns @ ..] = row.as_slice() else {
             return Err(invalid());
         };
-        let (kind, host) = (
+        let (kind, host, thread) = (
             kind.as_str().ok_or_else(invalid)?,
             host.as_str().ok_or_else(invalid)?,
+            thread.as_array().ok_or_else(invalid)?,
         );
-        let columns: Vec<_> = arrays
+        let columns: Vec<_> = columns
             .iter()
-            .map(Value::as_array)
+            .map(|column| {
+                if column.is_null() {
+                    Some(&[][..])
+                } else {
+                    column
+                        .as_array()
+                        .filter(|values| values.len() == thread.len())
+                        .map(Vec::as_slice)
+                }
+            })
             .collect::<Option<_>>()
             .ok_or_else(invalid)?;
         let [
-            thread,
             item,
             text,
             extra,
@@ -539,35 +566,71 @@ pub(crate) fn evidence(result: &QueryResult) -> Result<Vec<Evidence<'_>>, Value>
             second,
             count,
             requested,
+            refs,
         ] = columns.as_slice()
         else {
             return Err(invalid());
         };
-        if columns.iter().any(|column| column.len() != thread.len()) {
-            return Err(invalid());
-        }
-        for index in 0..thread.len() {
-            rows.push(Evidence {
-                kind,
-                host,
-                thread: thread[index].as_str().ok_or_else(invalid)?,
-                item: item[index].as_str(),
-                text: text[index].as_str(),
-                extra: extra[index].as_str(),
-                flag: flag[index].as_bool(),
-                first: first[index].as_i64(),
-                second: second[index].as_i64(),
-                count: count[index].as_u64(),
-                requested: requested[index].as_i64(),
-            });
+        for (index, id) in thread.iter().enumerate() {
+            let reference = refs.get(index).and_then(Value::as_u64);
+            let id = id.as_str();
+            if let (Some(reference), Some(id)) = (reference, id) {
+                thread_ids.insert((host, reference), id);
+            }
+            rows.push((
+                Evidence {
+                    kind,
+                    host,
+                    thread: id.unwrap_or_default(),
+                    item: item.get(index).and_then(Value::as_str),
+                    text: text.get(index).and_then(Value::as_str),
+                    extra: extra.get(index).and_then(Value::as_str),
+                    flag: flag.get(index).and_then(Value::as_bool),
+                    first: first.get(index).and_then(Value::as_i64),
+                    second: second.get(index).and_then(Value::as_i64),
+                    count: count.get(index).and_then(Value::as_u64),
+                    requested: requested.get(index).and_then(Value::as_i64),
+                },
+                id,
+                reference,
+            ));
         }
     }
-    Ok(rows)
+    rows.into_iter()
+        .map(|(mut row, id, reference)| {
+            row.thread = id
+                .or_else(|| thread_ids.get(&(row.host, reference?)).copied())
+                .ok_or_else(invalid)?;
+            Ok(row)
+        })
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inferred_chief_ignores_subagents_in_metadata_and_configured_threads() {
+        let mut threads = Threads::default();
+        let entries = threads.0.entry("host".into()).or_default();
+        for (id, subagent) in [("a-child", true), ("z-chief", false)] {
+            entries.insert(
+                id.into(),
+                Thread {
+                    family: "z-chief".into(),
+                    workspace: None,
+                    repository: Some("office".into()),
+                    subagent,
+                },
+            );
+        }
+        let lanes = LaneMap(json!({"repos": {"office": "coase"}}));
+        assert_eq!(lanes.inferred_chief(&threads).as_deref(), Some("z-chief"));
+
+        let lanes = LaneMap(json!({"threads": {"host:a-child": "coase"}}));
+        assert_eq!(lanes.inferred_chief(&threads), None);
+    }
 
     #[test]
     fn local_shard_cache_hits_and_invalidates_on_mtime_and_size() {
