@@ -265,14 +265,14 @@ struct SpendInputs {
 struct CachedSpend {
     inputs: SpendInputs,
     evaluated_ms: i64,
-    next_boundary_ms: i64,
+    expiry_ms: i64,
     result: SpendResult,
     rendered: Mutex<Option<(Arc<analytics_magpie::Billing>, Value)>>,
 }
 
 impl CachedSpend {
     fn valid(&self, inputs: &SpendInputs, now: i64) -> bool {
-        &self.inputs == inputs && (self.evaluated_ms..self.next_boundary_ms).contains(&now)
+        &self.inputs == inputs && (self.evaluated_ms..self.expiry_ms).contains(&now)
     }
 
     fn render(
@@ -312,13 +312,37 @@ impl CachedSpend {
     }
 }
 
-type SpendFlight = Arc<OnceLock<Result<Arc<CachedSpend>, Value>>>;
+const SPEND_REUSE_MS: i64 = 60_000;
+const UTC_HOUR_MS: i64 = 3_600_000;
+
+fn spend_calendar_boundary(window: &Window, now: i64) -> i64 {
+    window
+        .watermark(now)
+        .min((now.div_euclid(UTC_HOUR_MS) + 1) * UTC_HOUR_MS)
+}
+
+fn spend_quota_boundary(inputs: &SpendInputs, now: i64) -> Option<i64> {
+    let observed = inputs.quota.as_ref()?["fetched_at_utc"].as_str()?;
+    let stale_at = chrono::DateTime::parse_from_rfc3339(observed)
+        .ok()?
+        .timestamp_millis()
+        + UTC_HOUR_MS
+        + 1;
+    (stale_at > now).then_some(stale_at)
+}
+
+struct SpendFlight {
+    window: Window,
+    inputs: SpendInputs,
+    boundary_ms: i64,
+    entry: OnceLock<Result<Arc<CachedSpend>, Value>>,
+}
 
 #[derive(Default)]
 struct SpendCache {
     default: Option<Arc<CachedSpend>>,
     windows: VecDeque<(Window, Arc<CachedSpend>)>,
-    flights: Vec<(Window, SpendInputs, SpendFlight)>,
+    flights: Vec<Arc<SpendFlight>>,
 }
 
 impl SpendCache {
@@ -365,51 +389,64 @@ impl SpendCache {
         inputs: &SpendInputs,
         now: i64,
         default: bool,
-        query: impl Fn() -> Result<SpendResult, Value>,
+        clock: impl FnOnce() -> Result<i64, Value>,
+        query: impl FnOnce() -> Result<SpendResult, Value>,
     ) -> Result<Arc<CachedSpend>, Value> {
-        loop {
-            let flight = {
-                let mut cache = cache.lock().map_err(|_| unavailable("report_cache"))?;
-                if let Some(hit) = cache.hit(window, inputs, now, default) {
-                    return Ok(hit);
-                }
-                cache
-                    .flights
-                    .iter()
-                    .find(|(w, key, _)| w == window && key == inputs)
-                    .map(|(_, _, flight)| Arc::clone(flight))
-                    .unwrap_or_else(|| {
-                        let flight = Arc::new(OnceLock::new());
-                        cache
-                            .flights
-                            .push((window.clone(), inputs.clone(), Arc::clone(&flight)));
-                        flight
-                    })
-            };
-            let entry = flight.get_or_init(|| {
-                let result = query()?;
-                let next_boundary_ms = spend_watermark(&result.query)
-                    .unwrap_or(now)
-                    .min(window.watermark(now));
-                Ok(Arc::new(CachedSpend {
-                    inputs: inputs.clone(),
-                    evaluated_ms: now,
-                    next_boundary_ms,
-                    result,
-                    rendered: Mutex::default(),
-                }))
-            });
-            let mut cache = cache.lock().map_err(|_| unavailable("report_cache"))?;
-            cache
-                .flights
-                .retain(|(_, _, running)| !Arc::ptr_eq(running, &flight));
-            let entry = entry.as_ref().map_err(Clone::clone)?;
-            if entry.evaluated_ms == now || entry.valid(inputs, now) {
-                cache.save(window.clone(), Arc::clone(entry), default);
-                return Ok(Arc::clone(entry));
+        let lock_error = || unavailable("report_cache");
+        let boundary_ms = spend_calendar_boundary(window, now)
+            .min(spend_quota_boundary(inputs, now).unwrap_or(i64::MAX));
+        let flight = {
+            let mut cache = cache.lock().map_err(|_| lock_error())?;
+            if let Some(hit) = cache.hit(window, inputs, now, default) {
+                return Ok(hit);
             }
-            // A caller joining across a watermark needs the newly visible rows.
-        }
+            if let Some(flight) = cache.flights.iter().find(|flight| {
+                &flight.window == window
+                    && &flight.inputs == inputs
+                    && flight.boundary_ms == boundary_ms
+            }) {
+                Arc::clone(flight)
+            } else {
+                let flight = Arc::new(SpendFlight {
+                    window: window.clone(),
+                    inputs: inputs.clone(),
+                    boundary_ms,
+                    entry: OnceLock::new(),
+                });
+                cache.flights.push(Arc::clone(&flight));
+                flight
+            }
+        };
+        let entry = flight.entry.get_or_init(|| {
+            let result = query()?;
+            let completed_ms = clock()?;
+            // SQL describes the evaluation time. If the query crossed a
+            // calendar or quota edge, its result is already past that edge.
+            let expiry_ms = (completed_ms + SPEND_REUSE_MS)
+                .min(spend_calendar_boundary(window, completed_ms))
+                .min(boundary_ms);
+            let entry = Arc::new(CachedSpend {
+                inputs: inputs.clone(),
+                evaluated_ms: now,
+                expiry_ms,
+                result,
+                rendered: Mutex::default(),
+            });
+            if entry.valid(inputs, completed_ms) {
+                cache.lock().map_err(|_| lock_error())?.save(
+                    window.clone(),
+                    Arc::clone(&entry),
+                    default,
+                );
+            }
+            Ok(entry)
+        });
+        cache
+            .lock()
+            .map_err(|_| lock_error())?
+            .flights
+            .retain(|running| !Arc::ptr_eq(running, &flight));
+        entry.clone()
     }
 }
 
@@ -639,6 +676,7 @@ impl Reports {
             &inputs,
             now,
             params.is_empty(),
+            Self::clock,
             || {
                 let query =
                     self.query(&manifest, &spend_request(now, &inputs, &manifest, &window))?;
@@ -1218,6 +1256,7 @@ fn quota_report(mut burn: Value, cached: Option<Value>) -> Option<Value> {
     Some(burn)
 }
 
+#[cfg(test)]
 fn spend_watermark(result: &QueryResult) -> Option<i64> {
     result.rows.iter().find_map(|row| match row.as_slice() {
         [section, value] if section == "watermark" => value.as_str()?.parse().ok(),

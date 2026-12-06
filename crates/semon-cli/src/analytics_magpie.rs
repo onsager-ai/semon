@@ -6,6 +6,7 @@ use std::{
     io::Read,
     path::PathBuf,
     sync::{Arc, Mutex},
+    thread,
     time::{Duration, Instant},
 };
 
@@ -23,30 +24,92 @@ const MAX_BODY: usize = 2 * 1024 * 1024;
 const PAGE_SIZE: usize = 500;
 const TTL: Duration = Duration::from_secs(60);
 
+const TODAY_PAGES: usize = 100;
+const REFRESH_PAGES: usize = 3;
+const PAGE_WORKERS: usize = 4;
+
 #[derive(Default)]
-pub(crate) struct Cache(Mutex<Option<(NaiveDate, Instant, Arc<Billing>)>>);
+pub(crate) struct Cache(Arc<Mutex<CacheState>>);
+
+#[derive(Default)]
+struct CacheState {
+    entry: Option<CacheEntry>,
+    refreshing: bool,
+}
+
+struct CacheEntry {
+    date: NaiveDate,
+    completed: Instant,
+    billing: Arc<Billing>,
+}
+
+impl CacheEntry {
+    fn new(date: NaiveDate, billing: Arc<Billing>) -> Self {
+        Self {
+            date,
+            completed: Instant::now(),
+            billing,
+        }
+    }
+}
+
+struct Refresh {
+    state: Arc<Mutex<CacheState>>,
+    previous: Arc<Billing>,
+}
+
+impl Drop for Refresh {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.state.lock() {
+            state.refreshing = false;
+        }
+    }
+}
 
 impl Cache {
     pub(crate) fn get(&self, date: NaiveDate) -> Arc<Billing> {
-        self.get_with(date, || {
-            ClientConfig::from_env().map_or_else(Billing::default, |client| client.fetch(date))
+        self.get_with(date, move |previous| {
+            ClientConfig::from_env()
+                .map_or_else(Billing::default, |client| client.fetch(date, previous))
         })
     }
 
-    fn get_with(&self, date: NaiveDate, fetch: impl FnOnce() -> Billing) -> Arc<Billing> {
-        // This lock only protects Magpie. It coalesces cold lookups and also
-        // caches failed lookups so callers can keep using ASI during outages.
-        let Ok(mut cache) = self.0.lock() else {
+    fn get_with(
+        &self,
+        date: NaiveDate,
+        fetch: impl FnOnce(Option<&Billing>) -> Billing + Send + 'static,
+    ) -> Arc<Billing> {
+        let Ok(mut state) = self.0.lock() else {
             return Arc::default();
         };
-        if let Some((cached_date, completed, billing)) = cache.as_ref()
-            && *cached_date == date
-            && completed.elapsed() < TTL
-        {
-            return Arc::clone(billing);
+        let Some(entry) = state.entry.as_ref().filter(|entry| entry.date == date) else {
+            let billing = Arc::new(fetch(None));
+            state.entry = Some(CacheEntry::new(date, Arc::clone(&billing)));
+            return billing;
+        };
+        let billing = Arc::clone(&entry.billing);
+        if entry.completed.elapsed() >= TTL && !state.refreshing {
+            state.refreshing = true;
+            drop(state);
+            let refresh = Refresh {
+                state: Arc::clone(&self.0),
+                previous: Arc::clone(&billing),
+            };
+            // Moving the guard into the closure also clears the flag if the
+            // thread cannot start or the fetch panics.
+            let _ = thread::Builder::new().spawn(move || {
+                let updated = Arc::new(fetch(Some(&refresh.previous)));
+                if let Ok(mut state) = refresh.state.lock()
+                    && state
+                        .entry
+                        .as_ref()
+                        .is_some_and(|entry| Arc::ptr_eq(&entry.billing, &refresh.previous))
+                {
+                    state.entry = Some(CacheEntry::new(date, updated));
+                }
+                drop(refresh);
+            });
         }
-        let billing = Arc::new(fetch());
-        *cache = Some((date, Instant::now(), Arc::clone(&billing)));
         billing
     }
 }
@@ -72,7 +135,7 @@ pub(crate) struct Call {
     pub native_session: Option<String>,
     pub session: Option<String>,
     pub response: Option<String>,
-    date: NaiveDate,
+    stamp: DateTime<Utc>,
     cost: Option<f64>,
 }
 
@@ -122,7 +185,7 @@ impl Call {
             native_session: string("native_session").map(str::to_owned),
             session: string("session").map(str::to_owned),
             response: response.map(str::to_owned),
-            date: timestamp(&row["t"])?.date_naive(),
+            stamp: timestamp(&row["t"])?,
             cost: number(&row["cost"]),
         })
     }
@@ -255,74 +318,58 @@ impl ClientConfig {
         serde_json::from_slice(&body).ok()
     }
 
-    fn pages(&self, today: NaiveDate, openrouter: bool) -> Option<Vec<Call>> {
-        let mut collected = Vec::new();
-        let mut first_total = None;
-        let mut previous_total = 0;
-        let mut offset = 0;
-        for _ in 0..if openrouter { 3 } else { 100 } {
-            let mut url = self.usage.clone();
-            url.query_pairs_mut().extend_pairs([
-                ("via", "through"),
-                ("period", if openrouter { "30d" } else { "today" }),
-                ("limit", &PAGE_SIZE.to_string()),
-                ("offset", &offset.to_string()),
-            ]);
-            if openrouter {
-                url.query_pairs_mut().append_pair("provider", "openrouter");
-            }
-            let reply = self.get(url)?;
-            let total = usize::try_from(reply["total"].as_u64()?).ok()?;
-            let raw = reply["rows"].as_array()?;
-            if raw.len() > PAGE_SIZE
-                || offset + raw.len() > total
-                || total < previous_total
-                || (openrouter && first_total.is_some_and(|first| total != first))
-            {
-                return None;
-            }
-            let first = *first_total.get_or_insert(total);
-            previous_total = total;
-            let rows: Vec<_> = raw.iter().map(Call::parse).collect::<Option<_>>()?;
-            if !openrouter && rows.iter().any(|row| row.date != today) {
-                return None;
-            }
-            // New rows prepend to the daily feed. Confirm the overlap before
-            // consuming rows, so moving offsets cannot silently double-count.
-            let shift = total - first;
-            let end = shift + collected.len();
-            let overlap = offset.max(shift)..(offset + rows.len()).min(end);
-            if overlap
-                .into_iter()
-                .any(|i| rows[i - offset] != collected[i - shift])
-            {
-                return None;
-            }
-            collected.extend(rows.into_iter().skip(end.saturating_sub(offset)));
-            if collected.len() == first {
-                return Some(collected);
-            }
-            let next = shift + collected.len();
-            if raw.is_empty() || next <= offset {
-                return None;
-            }
-            offset = next;
+    fn page(&self, today: NaiveDate, openrouter: bool, offset: usize) -> Option<Page> {
+        let mut url = self.usage.clone();
+        url.query_pairs_mut().extend_pairs([
+            ("via", "through"),
+            ("period", if openrouter { "30d" } else { "today" }),
+            ("limit", &PAGE_SIZE.to_string()),
+            ("offset", &offset.to_string()),
+        ]);
+        if openrouter {
+            url.query_pairs_mut().append_pair("provider", "openrouter");
         }
-        None
+        let reply = self.get(url)?;
+        let total = usize::try_from(reply["total"].as_u64()?).ok()?;
+        let raw = reply["rows"].as_array()?;
+        if raw.len() > PAGE_SIZE || raw.len() > total.checked_sub(offset)? {
+            return None;
+        }
+        let rows: Vec<_> = raw.iter().map(Call::parse).collect::<Option<_>>()?;
+        if !openrouter && rows.iter().any(|row| row.stamp.date_naive() != today) {
+            return None;
+        }
+        Some(Page { total, rows })
     }
 
-    fn fetch(&self, today: NaiveDate) -> Billing {
+    fn openrouter_pages(&self, today: NaiveDate) -> Option<Vec<Call>> {
+        let first = self.page(today, true, 0)?;
+        let mut rows = first.rows;
+        for _ in 1..3 {
+            if rows.len() == first.total {
+                break;
+            }
+            let page = self.page(today, true, rows.len())?;
+            if page.total != first.total || page.rows.is_empty() {
+                return None;
+            }
+            rows.extend(page.rows);
+        }
+        (rows.len() == first.total).then_some(rows)
+    }
+
+    fn fetch(&self, today: NaiveDate, previous: Option<&Billing>) -> Billing {
         let start = today - Days::new(7);
         std::thread::scope(|scope| {
             let week = scope.spawn(|| {
-                let rows = self.pages(today, true)?;
+                let rows = self.openrouter_pages(today)?;
                 let mut observed = false;
                 let total = rows
                     .iter()
                     .filter(|row| {
                         row.provider == "openrouter"
                             && row.access == "api"
-                            && (start..today).contains(&row.date)
+                            && (start..today).contains(&row.stamp.date_naive())
                     })
                     .try_fold(0.0, |sum, row| {
                         observed = true;
@@ -341,12 +388,147 @@ impl ClientConfig {
                     .unwrap_or_default()
             });
             Billing {
-                today: self.pages(today, false),
+                today: today_pages(
+                    |offset| self.page(today, false, offset),
+                    previous.and_then(|billing| billing.today.as_deref()),
+                ),
                 openrouter_week: week.join().unwrap_or_default(),
                 quota: quotas.join().unwrap_or_default(),
             }
         })
     }
+}
+
+struct Page {
+    total: usize,
+    rows: Vec<Call>,
+}
+
+impl Page {
+    fn aligned(self, offset: usize, first_total: usize) -> Option<(usize, Vec<Call>)> {
+        // The daily feed prepends new rows. Translate the offset back to the
+        // first page's snapshot using the total returned with these rows.
+        let shift = self.total.checked_sub(first_total)?;
+        let start = offset.saturating_sub(shift);
+        let skip = shift.saturating_sub(offset).min(self.rows.len());
+        Some((start, self.rows.into_iter().skip(skip).collect()))
+    }
+}
+
+fn merge_page(collected: &mut Vec<Call>, start: usize, rows: Vec<Call>) -> Option<()> {
+    let overlap = collected.get(start..)?.len().min(rows.len());
+    // Use feed position plus the parsed call (including its full timestamp).
+    // Keep distinct occurrences even when their accounting fields match.
+    if collected[start..start + overlap] != rows[..overlap] {
+        return None;
+    }
+    collected.extend(rows.into_iter().skip(overlap));
+    Some(())
+}
+
+fn incremental_today(
+    fetch: &impl Fn(usize) -> Option<Page>,
+    first: &Page,
+    previous: &[Call],
+) -> Option<Vec<Call>> {
+    if previous.is_empty() {
+        return None;
+    }
+    let anchor = first.total.checked_sub(previous.len())?;
+    if anchor >= REFRESH_PAGES * PAGE_SIZE {
+        return None;
+    }
+    let mut rows = first.rows.clone();
+    let mut shift = 0;
+    for _ in 1..REFRESH_PAGES {
+        if rows.len() > anchor {
+            break;
+        }
+        let offset = rows.len() + shift;
+        let page = fetch(offset)?;
+        shift = page.total.checked_sub(first.total)?;
+        let (start, page) = page.aligned(offset, first.total)?;
+        merge_page(&mut rows, start, page)?;
+    }
+    // The total locates the old head even if distinct calls share a key.
+    // Compare all overlap already fetched before trusting the cached tail.
+    let overlap = rows.get(anchor..)?;
+    if overlap.is_empty() || !previous.starts_with(overlap) {
+        return None;
+    }
+    rows.truncate(anchor);
+    rows.extend_from_slice(previous);
+    Some(rows)
+}
+
+fn today_pages(
+    fetch: impl Fn(usize) -> Option<Page> + Sync,
+    previous: Option<&[Call]>,
+) -> Option<Vec<Call>> {
+    let first = fetch(0)?;
+    if first.rows.len() == first.total {
+        return Some(first.rows);
+    }
+    if first.rows.is_empty() || first.total > TODAY_PAGES * PAGE_SIZE {
+        return None;
+    }
+    if let Some(rows) = previous.and_then(|rows| incremental_today(&fetch, &first, rows)) {
+        return Some(rows);
+    }
+
+    let total = first.total;
+    let mut rows = first.rows;
+    let offsets = (rows.len()..total).step_by(PAGE_SIZE).collect::<Vec<_>>();
+    let (mut pages, mut latest_total) = thread::scope(|scope| {
+        let workers: Vec<_> = (0..PAGE_WORKERS.min(offsets.len()))
+            .map(|worker| {
+                let fetch = &fetch;
+                let offsets = &offsets;
+                scope.spawn(move || {
+                    offsets
+                        .iter()
+                        .copied()
+                        .skip(worker)
+                        .step_by(PAGE_WORKERS)
+                        .map(|offset| Some((offset, fetch(offset)?)))
+                        .collect::<Option<Vec<_>>>()
+                })
+            })
+            .collect();
+        let mut pages = Vec::with_capacity(offsets.len());
+        let mut latest_total = total;
+        for worker in workers {
+            for (offset, page) in worker.join().ok()?? {
+                latest_total = latest_total.max(page.total);
+                pages.push(page.aligned(offset, total)?);
+            }
+        }
+        Some((pages, latest_total))
+    })?;
+    pages.sort_by_key(|(start, _)| *start);
+    let mut remaining = TODAY_PAGES.checked_sub(1 + offsets.len())?;
+    let mut fill_gap = |rows: &mut Vec<Call>, end| {
+        while rows.len() < end {
+            remaining = remaining.checked_sub(1)?;
+            let offset = latest_total - total + rows.len();
+            let page = fetch(offset)?;
+            if page.total < latest_total || page.rows.is_empty() {
+                return None;
+            }
+            latest_total = page.total;
+            let (start, page) = page.aligned(offset, total)?;
+            merge_page(rows, start, page)?;
+        }
+        Some(())
+    };
+    for (start, page) in pages {
+        fill_gap(&mut rows, start)?;
+        merge_page(&mut rows, start, page)?;
+    }
+    // Moving offsets (or short pages) can leave gaps between the parallel
+    // responses and after the final response. Read only the missing ranges.
+    fill_gap(&mut rows, total)?;
+    (rows.len() == total).then_some(rows)
 }
 
 fn quota_headroom(payload: &Value) -> Vec<Value> {
@@ -436,7 +618,7 @@ mod tests {
         net::TcpListener,
         sync::{
             Barrier,
-            atomic::{AtomicUsize, Ordering},
+            atomic::{AtomicBool, AtomicUsize, Ordering},
         },
         thread,
     };
@@ -500,7 +682,7 @@ mod tests {
         let url = endpoint(&format!("http://{address}/usage")).unwrap();
         let config =
             ClientConfig::new(url.clone(), None, "Authorization: Bearer fixture-only").unwrap();
-        let report = config.fetch(NaiveDate::from_ymd_opt(2026, 12, 3).unwrap());
+        let report = config.fetch(NaiveDate::from_ymd_opt(2026, 12, 3).unwrap(), None);
         mock.join().unwrap();
         assert_eq!(
             report.openrouter_week,
@@ -539,7 +721,7 @@ mod tests {
         )
         .unwrap();
         assert!(config.quotas.is_none());
-        let failed = config.fetch(NaiveDate::from_ymd_opt(2026, 12, 3).unwrap());
+        let failed = config.fetch(NaiveDate::from_ymd_opt(2026, 12, 3).unwrap(), None);
         assert!(
             failed.today.is_none() && failed.openrouter_week.is_none() && failed.quota.is_empty()
         );
@@ -547,17 +729,115 @@ mod tests {
         assert!(endpoint("https://user@example.invalid/usage").is_none());
     }
 
+    fn calls(count: usize, start: u64) -> Vec<Call> {
+        (start..start + count as u64)
+            .rev()
+            .map(|id| {
+                Call::parse(&json!({
+                    "t": "2026-12-03T01:00:00Z",
+                    "provider": "openrouter",
+                    "response_id": format!("fixture-{id}"),
+                    "cost": 0.125
+                }))
+                .unwrap()
+            })
+            .collect()
+    }
+
+    fn fixture_page(rows: &[Call], offset: usize) -> Page {
+        Page {
+            total: rows.len(),
+            rows: rows.iter().skip(offset).take(PAGE_SIZE).cloned().collect(),
+        }
+    }
+
     #[test]
-    fn cold_callers_and_failures_share_the_ttl_lookup() {
+    fn parallel_today_pages_match_the_sequential_snapshot_during_prepends() {
+        let mut original = calls(PAGE_SIZE * 5 + 49, 0);
+        // Identical billable calls can straddle a page boundary.
+        original[PAGE_SIZE] = original[PAGE_SIZE - 1].clone();
+        let mut early = calls(2, 50_000);
+        early.extend_from_slice(&original);
+        let mut late = calls(5, 51_000);
+        late.extend_from_slice(&early);
+        let active = AtomicUsize::new(0);
+        let peak = AtomicUsize::new(0);
+        let shifted = AtomicBool::new(false);
+        let merged = today_pages(
+            |offset| {
+                if offset == 0 {
+                    return Some(fixture_page(&original, offset));
+                }
+                let concurrent = active.fetch_add(1, Ordering::SeqCst) + 1;
+                peak.fetch_max(concurrent, Ordering::SeqCst);
+                thread::sleep(Duration::from_millis(20));
+                active.fetch_sub(1, Ordering::SeqCst);
+                // One response sees an earlier total than neighboring
+                // responses, so the merge has both overlaps and gaps.
+                let feed = if offset == PAGE_SIZE * 2 && !shifted.swap(true, Ordering::SeqCst) {
+                    &early
+                } else {
+                    &late
+                };
+                Some(fixture_page(feed, offset))
+            },
+            None,
+        )
+        .unwrap();
+        let sequential: Vec<_> = (0..original.len())
+            .step_by(PAGE_SIZE)
+            .flat_map(|offset| fixture_page(&original, offset).rows)
+            .collect();
+        assert_eq!(merged, sequential);
+        assert!((2..=PAGE_WORKERS).contains(&peak.load(Ordering::SeqCst)));
+    }
+
+    #[test]
+    fn same_day_refresh_reads_the_head_and_recovers_from_a_missing_anchor() {
+        let old = calls(PAGE_SIZE * 2 + 10, 0);
+        let mut current = calls(7, 20_000);
+        current.extend_from_slice(&old);
+        let count = AtomicUsize::new(0);
+        let merged = today_pages(
+            |offset| {
+                count.fetch_add(1, Ordering::SeqCst);
+                Some(fixture_page(&current, offset))
+            },
+            Some(&old),
+        )
+        .unwrap();
+        assert_eq!(merged, current);
+        assert_eq!(count.swap(0, Ordering::SeqCst), 1);
+
+        let replaced = calls(current.len(), 40_000);
+        let merged = today_pages(
+            |offset| {
+                count.fetch_add(1, Ordering::SeqCst);
+                Some(fixture_page(&replaced, offset))
+            },
+            Some(&old),
+        )
+        .unwrap();
+        assert_eq!(merged, replaced);
+        assert_eq!(
+            count.load(Ordering::SeqCst),
+            replaced.len().div_ceil(PAGE_SIZE)
+        );
+    }
+
+    #[test]
+    fn cold_callers_share_failed_lookups_and_a_new_day_fetches_synchronously() {
         let cache = Cache::default();
         let day = NaiveDate::from_ymd_opt(2026, 12, 3).unwrap();
-        let count = AtomicUsize::new(0);
+        let count = Arc::new(AtomicUsize::new(0));
         let barrier = Barrier::new(6);
         thread::scope(|scope| {
             for _ in 0..6 {
                 scope.spawn(|| {
                     barrier.wait();
-                    let report = cache.get_with(day, || {
+                    let count = Arc::clone(&count);
+                    let report = cache.get_with(day, move |previous| {
+                        assert!(previous.is_none());
                         count.fetch_add(1, Ordering::SeqCst);
                         Billing::default()
                     });
@@ -566,13 +846,73 @@ mod tests {
             }
         });
         assert_eq!(count.load(Ordering::SeqCst), 1);
-        let mut storage = cache.0.lock().unwrap();
-        storage.as_mut().unwrap().1 = Instant::now() - TTL;
-        drop(storage);
-        cache.get_with(day, || {
-            count.fetch_add(1, Ordering::SeqCst);
-            Billing::default()
+
+        let next_day = day.succ_opt().unwrap();
+        let next = cache.get_with(next_day, |previous| {
+            assert!(previous.is_none());
+            Billing {
+                today: Some(Vec::new()),
+                ..Billing::default()
+            }
         });
-        assert_eq!(count.load(Ordering::SeqCst), 2);
+        assert_eq!(next.today.as_deref(), Some(&[][..]));
+    }
+
+    #[test]
+    fn expired_warm_callers_share_the_previous_billing_during_one_refresh() {
+        use std::sync::mpsc;
+
+        let cache = Cache::default();
+        let day = NaiveDate::from_ymd_opt(2026, 12, 3).unwrap();
+        let old = cache.get_with(day, |_| Billing::default());
+        cache.0.lock().unwrap().entry.as_mut().unwrap().completed = Instant::now() - TTL;
+
+        let (started_tx, started_rx) = mpsc::channel();
+        let (finish_tx, finish_rx) = mpsc::channel();
+        let (stale_tx, stale_rx) = mpsc::channel();
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                let stale = cache.get_with(day, move |previous| {
+                    assert!(previous.is_some());
+                    started_tx.send(()).unwrap();
+                    finish_rx.recv().unwrap();
+                    Billing {
+                        today: Some(calls(1, 0)),
+                        ..Billing::default()
+                    }
+                });
+                stale_tx.send(stale).unwrap();
+            });
+            let deadline = Duration::from_secs(2);
+            let started = started_rx.recv_timeout(deadline);
+            let stale = stale_rx.recv_timeout(deadline);
+            let checks = if let Ok(stale) = &stale {
+                assert!(Arc::ptr_eq(&old, stale));
+                (0..6)
+                    .map(|_| scope.spawn(|| cache.get_with(day, |_| panic!("duplicate refresh"))))
+                    .collect::<Vec<_>>()
+            } else {
+                Vec::new()
+            };
+            for check in checks {
+                assert!(Arc::ptr_eq(&old, &check.join().unwrap()));
+            }
+            finish_tx.send(()).unwrap();
+            started.unwrap();
+            stale.unwrap();
+        });
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let state = cache.0.lock().unwrap();
+            if !state.refreshing {
+                let updated = &state.entry.as_ref().unwrap().billing;
+                assert_eq!(updated.today.as_ref().unwrap().len(), 1);
+                assert!(!Arc::ptr_eq(&old, updated));
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            drop(state);
+            thread::yield_now();
+        }
     }
 }
