@@ -924,6 +924,12 @@ fn run_analytics_report(args: AnalyticsReportArgs) -> Result<(), String> {
     #[cfg(feature = "asi-query")]
     {
         let backend = analytics_api::Reports::new(settings, machines)?;
+        #[cfg(unix)]
+        let backend = if report == AnalyticsReport::Spend {
+            backend.with_warm_workers()
+        } else {
+            backend
+        };
         use semon_sessions::ViewerAnalytics;
         let result = match report {
             AnalyticsReport::Spend => backend.spend(&params),

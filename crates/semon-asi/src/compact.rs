@@ -19,6 +19,7 @@
 //! groups are subdivided; a single row larger than the cap is an error.
 
 use std::borrow::Cow;
+use std::cmp::Reverse;
 use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::ErrorKind;
@@ -246,80 +247,106 @@ fn select<'a>(
             inputs,
         }));
     }
+    let mut manifests = Vec::new();
+    let mut candidates = Vec::new();
     for partition in partitions {
         if !proceed() {
             return Ok(None);
         }
-        let mut partition = partition?;
-        let cold = partition.dt != UNKNOWN_DT && partition.dt.as_str() < today;
+        let partition = partition?;
         for table in TABLES
             .iter()
             .copied()
             .chain([&crate::provenance::TABLE])
             .filter(|table| table.uses_live_map())
         {
-            let mut files: Vec<_> = partition
+            let mut level0 = 0;
+            let mut present = false;
+            for file in partition
                 .files
-                .iter_mut()
+                .iter()
                 .filter(|file| file.table == table.name)
-                .collect();
-            let level0 = files.iter().filter(|file| file.level == 0).count();
-            let cold_merge = cold
-                && files.len() > policy.cold_partition_max_files
-                && (level0 != 0
-                    || (files.iter().map(|file| file.memory).sum::<u64>()
-                        <= policy.max_input_bytes
-                        && files.iter().map(|file| file.bytes).sum::<u64>()
-                            <= policy.level1_max_bytes));
-            let mut live = None;
-            let mut counted = false;
-            let mut memory = 0u64;
-            if !cold_merge {
-                for file in files
-                    .iter_mut()
-                    .filter(|file| file.level == 1 && file.dead.is_none())
-                {
-                    if counted && memory.saturating_add(file.memory) > policy.max_input_bytes {
-                        break;
-                    }
-                    if !proceed() {
-                        return Ok(None);
-                    }
-                    if live.is_none() {
-                        live = Some(load_live(&partition.dt)?);
-                    }
-                    let Some(dead) = count_dead(
-                        analytics,
-                        file,
-                        table,
-                        live.as_deref().expect("loaded partition"),
-                        proceed,
-                    )?
-                    else {
-                        return Ok(None);
-                    };
-                    file.dead = Some(dead);
-                    counted = true;
-                    memory = memory.saturating_add(file.memory);
+            {
+                present = true;
+                level0 += usize::from(file.level == 0);
+            }
+            if present {
+                candidates.push((manifests.len(), table, level0));
+            }
+        }
+        manifests.push(partition);
+    }
+
+    // Rank from manifest metadata before reading live maps or Parquet. A
+    // recurring cold merge must yield to a table over the level-0 threshold.
+    candidates.sort_unstable_by_key(|&(index, table, level0)| {
+        (Reverse(level0), &manifests[index].dt, table.name)
+    });
+    for (index, table, level0) in candidates {
+        if !proceed() {
+            return Ok(None);
+        }
+        let partition = &mut manifests[index];
+        let cold = partition.dt != UNKNOWN_DT && partition.dt.as_str() < today;
+        let mut files: Vec<_> = partition
+            .files
+            .iter_mut()
+            .filter(|file| file.table == table.name)
+            .collect();
+        let cold_merge = cold
+            && files.len() > policy.cold_partition_max_files
+            && (level0 != 0
+                || (files.iter().map(|file| file.memory).sum::<u64>() <= policy.max_input_bytes
+                    && files.iter().map(|file| file.bytes).sum::<u64>()
+                        <= policy.level1_max_bytes));
+        let mut live = None;
+        let mut counted = false;
+        let mut memory = 0u64;
+        if !cold_merge {
+            for file in files
+                .iter_mut()
+                .filter(|file| file.level == 1 && file.dead.is_none())
+            {
+                if counted && memory.saturating_add(file.memory) > policy.max_input_bytes {
+                    break;
                 }
-            }
-            let inputs = choose_inputs(files.iter().map(|file| &**file), cold_merge, policy);
-            if !inputs.is_empty() || counted {
-                let live = if inputs.is_empty() {
-                    None
-                } else {
-                    Some(match live {
-                        Some(live) => live.into_owned(),
-                        None => load_live(&partition.dt)?.into_owned(),
-                    })
-                };
-                return Ok(Some(Plan {
+                if !proceed() {
+                    return Ok(None);
+                }
+                if live.is_none() {
+                    live = Some(load_live(&partition.dt)?);
+                }
+                let Some(dead) = count_dead(
+                    analytics,
+                    file,
                     table,
-                    partition: Some(partition),
-                    live,
-                    inputs,
-                }));
+                    live.as_deref().expect("loaded partition"),
+                    proceed,
+                )?
+                else {
+                    return Ok(None);
+                };
+                file.dead = Some(dead);
+                counted = true;
+                memory = memory.saturating_add(file.memory);
             }
+        }
+        let inputs = choose_inputs(files.iter().map(|file| &**file), cold_merge, policy);
+        if !inputs.is_empty() || counted {
+            let live = if inputs.is_empty() {
+                None
+            } else {
+                Some(match live {
+                    Some(live) => live.into_owned(),
+                    None => load_live(&partition.dt)?.into_owned(),
+                })
+            };
+            return Ok(Some(Plan {
+                table,
+                partition: Some(manifests.swap_remove(index)),
+                live,
+                inputs,
+            }));
         }
     }
     Ok(None)
@@ -745,6 +772,62 @@ mod tests {
     }
 
     #[test]
+    fn largest_level0_backlog_precedes_cold_merges() {
+        let partition = |dt: &str, level0: u64, level1: u64| PartitionManifest {
+            dt: dt.into(),
+            partition_version: 1,
+            files: (0..level0 + level1)
+                .map(|index| FileEntry {
+                    table: FACT_STEP.name.into(),
+                    path: format!("fact_step/dt={dt}/g{index}.parquet"),
+                    level: u8::from(index >= level0),
+                    generation: index,
+                    min_row_gen: index,
+                    max_row_gen: index,
+                    rows: 1,
+                    bytes: 1,
+                    memory: 1,
+                    dead: Some(0),
+                })
+                .collect(),
+        };
+        let select_dates = |dates: Vec<PartitionManifest>| {
+            select(
+                Path::new(""),
+                &Manifest::empty(),
+                dates.into_iter().map(Ok),
+                |_| Ok(Cow::Owned(LivePartition::new())),
+                "2026-12-06",
+                &policy(),
+                &mut || true,
+            )
+            .unwrap()
+            .unwrap()
+        };
+        let cold = partition("2026-11-30", 1, 1);
+        let plan = select_dates(vec![
+            cold.clone(),
+            partition("2026-12-04", 3, 0),
+            partition("2026-12-05", 4, 0),
+            partition("2026-12-06", 4, 0),
+        ]);
+        assert_eq!(plan.partition.unwrap().dt, "2026-12-05");
+        assert_eq!(plan.inputs.len(), 4);
+
+        let plan = select_dates(vec![
+            cold.clone(),
+            partition("2026-12-05", 3, 0),
+            partition("2026-12-06", 4, 0),
+        ]);
+        assert_eq!(plan.partition.unwrap().dt, "2026-12-06");
+        assert_eq!(plan.inputs.len(), 4);
+
+        let plan = select_dates(vec![cold, partition("2026-12-06", 2, 0)]);
+        assert_eq!(plan.partition.unwrap().dt, "2026-11-30");
+        assert_eq!(plan.inputs.len(), 2);
+    }
+
+    #[test]
     fn cold_date_converges_without_rereading_clean_partitions() {
         let dir = tempfile::tempdir().unwrap();
         let clock = TestClock::new(172_800_000);
@@ -899,6 +982,7 @@ mod tests {
             .unwrap();
         assert_eq!(store.compact(&CompactionPolicy::default()).unwrap(), None);
         assert_eq!(store.compact(&policy()).unwrap(), Some(4));
+        assert_eq!(store.compact(&policy()).unwrap(), Some(5));
         assert!(levels(&store, 0).is_empty());
         assert_eq!(levels(&store, 1).len(), 1);
     }
@@ -1002,7 +1086,7 @@ mod tests {
         store
             .publish(&update(&[("a/claude/c", 2)], "x", 10))
             .unwrap();
-        store.compact(&policy()).unwrap().expect("a generation");
+        while store.compact(&policy()).unwrap().is_some() {}
 
         let files = levels(&store, 1);
         let batches = read_batches(&store.analytics_dir().join(&files[0].path), None).unwrap();
@@ -1061,7 +1145,7 @@ mod tests {
             publish_range(&mut store, start..start + 10, "x");
         }
         let split = one_group_per_file(10);
-        store.compact(&split).unwrap().expect("a generation");
+        while store.compact(&split).unwrap().is_some() {}
         let files = levels(&store, 1);
         assert_eq!(files.len(), 3);
 
@@ -1086,7 +1170,8 @@ mod tests {
         for start in [0, 10, 20] {
             publish_range(&mut store, start..start + 10, "x");
         }
-        store.compact(&one_group_per_file(10)).unwrap();
+        let split = one_group_per_file(10);
+        while store.compact(&split).unwrap().is_some() {}
         publish_range(&mut store, 0..30, "new");
         let before = store
             .files()
@@ -1118,7 +1203,7 @@ mod tests {
             ..policy()
         };
 
-        // Four passes take the oldest step files, then four compact provenance.
+        // Each pass takes one file from the larger step or provenance backlog.
         let mut passes = 0;
         let mut taken = Vec::new();
         while store.compact(&bounded).unwrap().is_some() {
@@ -1127,7 +1212,7 @@ mod tests {
             assert!(passes < 10, "compaction does not converge");
         }
         assert_eq!(passes, 8);
-        assert_eq!(taken, [5, 4, 3, 2, 2, 2, 2, 2]);
+        assert_eq!(taken, [5, 5, 4, 4, 3, 3, 2, 2]);
         assert_eq!(levels(&store, 1).len(), 4);
         assert_eq!(all_rows(&store, &FACT_TABLES), before);
 
@@ -1236,7 +1321,7 @@ mod tests {
                 .unwrap();
         }
         let inputs = levels(&store, 0);
-        store.compact(&policy()).unwrap().expect("a generation");
+        while store.compact(&policy()).unwrap().is_some() {}
         for file in &inputs {
             assert!(store.manifest().unpublished.contains_key(&file.path));
             assert!(store.analytics_dir().join(&file.path).is_file());

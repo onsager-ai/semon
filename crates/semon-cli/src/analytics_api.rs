@@ -315,10 +315,12 @@ impl CachedSpend {
 const SPEND_REUSE_MS: i64 = 60_000;
 const UTC_HOUR_MS: i64 = 3_600_000;
 
+fn next_utc_hour(now: i64) -> i64 {
+    (now.div_euclid(UTC_HOUR_MS) + 1) * UTC_HOUR_MS
+}
+
 fn spend_calendar_boundary(window: &Window, now: i64) -> i64 {
-    window
-        .watermark(now)
-        .min((now.div_euclid(UTC_HOUR_MS) + 1) * UTC_HOUR_MS)
+    window.watermark(now).min(next_utc_hour(now))
 }
 
 fn spend_quota_boundary(inputs: &SpendInputs, now: i64) -> Option<i64> {
@@ -338,11 +340,43 @@ struct SpendFlight {
     entry: OnceLock<Result<Arc<CachedSpend>, Value>>,
 }
 
+#[derive(Clone)]
+struct RouteKey {
+    date: String,
+    generation: u64,
+    hosts: Value,
+    lanes: Value,
+}
+
+impl RouteKey {
+    fn matches(&self, date: &str, inputs: &SpendInputs) -> bool {
+        self.date == date
+            && self.generation == inputs.generation
+            && self.hosts == inputs.hosts
+            && self.lanes == inputs.lanes
+    }
+}
+
+struct RouteFlight {
+    key: RouteKey,
+    boundary_ms: i64,
+    entry: OnceLock<Result<Arc<analytics_spend::RoutePayload>, Value>>,
+}
+
+struct CachedRoutes {
+    key: RouteKey,
+    evaluated_ms: i64,
+    expiry_ms: i64,
+    payload: Arc<analytics_spend::RoutePayload>,
+}
+
 #[derive(Default)]
 struct SpendCache {
     default: Option<Arc<CachedSpend>>,
     windows: VecDeque<(Window, Arc<CachedSpend>)>,
     flights: Vec<Arc<SpendFlight>>,
+    routes: Option<CachedRoutes>,
+    route_flights: Vec<Arc<RouteFlight>>,
 }
 
 struct RemoveSpendFlight<'a> {
@@ -360,7 +394,88 @@ impl Drop for RemoveSpendFlight<'_> {
     }
 }
 
+struct RemoveRouteFlight<'a> {
+    cache: &'a Mutex<SpendCache>,
+    flight: &'a Arc<RouteFlight>,
+}
+
+impl Drop for RemoveRouteFlight<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut cache) = self.cache.lock() {
+            cache
+                .route_flights
+                .retain(|running| !Arc::ptr_eq(running, self.flight));
+        }
+    }
+}
+
 impl SpendCache {
+    fn load_routes(
+        cache: &Mutex<Self>,
+        inputs: &SpendInputs,
+        now: i64,
+        clock: impl FnOnce() -> Result<i64, Value>,
+        query: impl FnOnce() -> Result<analytics_spend::RoutePayload, Value>,
+    ) -> Result<Arc<analytics_spend::RoutePayload>, Value> {
+        let lock_error = || unavailable("report_cache");
+        let date = date_key(now);
+        let boundary_ms = next_utc_hour(now);
+        let flight = {
+            let mut cache = cache.lock().map_err(|_| lock_error())?;
+            if let Some(entry) = cache.routes.as_ref().filter(|entry| {
+                entry.key.matches(&date, inputs)
+                    && (entry.evaluated_ms..entry.expiry_ms).contains(&now)
+            }) {
+                return Ok(Arc::clone(&entry.payload));
+            }
+            if let Some(flight) = cache.route_flights.iter().find(|flight| {
+                flight.key.matches(&date, inputs) && flight.boundary_ms == boundary_ms
+            }) {
+                Arc::clone(flight)
+            } else {
+                let flight = Arc::new(RouteFlight {
+                    key: RouteKey {
+                        date,
+                        generation: inputs.generation,
+                        hosts: inputs.hosts.clone(),
+                        lanes: inputs.lanes.clone(),
+                    },
+                    boundary_ms,
+                    entry: OnceLock::new(),
+                });
+                cache.route_flights.push(Arc::clone(&flight));
+                flight
+            }
+        };
+        let entry = flight.entry.get_or_init(|| {
+            let _remove = RemoveRouteFlight {
+                cache,
+                flight: &flight,
+            };
+            let payload = Arc::new(query()?);
+            let completed_ms = clock()?;
+            let expiry_ms = (completed_ms + SPEND_REUSE_MS).min(boundary_ms);
+            if (now..expiry_ms).contains(&completed_ms) {
+                let mut cache = cache.lock().map_err(|_| lock_error())?;
+                // A waiter can retry after a panic, but only a registered flight can publish.
+                if cache
+                    .route_flights
+                    .iter()
+                    .any(|running| Arc::ptr_eq(running, &flight))
+                {
+                    cache.routes = Some(CachedRoutes {
+                        key: flight.key.clone(),
+                        evaluated_ms: now,
+                        expiry_ms,
+                        payload: Arc::clone(&payload),
+                    });
+                }
+            }
+            Ok(payload)
+        });
+        entry.clone()
+    }
+
     fn hit(
         &mut self,
         window: &Window,
@@ -689,9 +804,17 @@ impl Reports {
                 let mut result =
                     SpendResult::from_query(query).ok_or_else(|| unavailable("report"))?;
                 // Route evidence can fill its own response budget on busy UTC days.
-                let routes =
-                    self.query(&manifest, &spend_routes_request(now, &inputs, &manifest))?;
-                result.routes = Some(spend_routes(&routes).ok_or_else(|| unavailable("report"))?);
+                result.routes = Some(SpendCache::load_routes(
+                    &self.spend_cache,
+                    &inputs,
+                    now,
+                    Self::clock,
+                    || {
+                        let routes =
+                            self.query(&manifest, &spend_routes_request(now, &inputs, &manifest))?;
+                        spend_routes(&routes).ok_or_else(|| unavailable("report"))
+                    },
+                )?);
                 self.resolve_spend_workspaces(&manifest, &inputs.lanes, &mut result);
                 Ok(result)
             },
@@ -1423,7 +1546,7 @@ struct SpendResult {
     query: QueryResult,
     detail: Vec<analytics_spend::Detail>,
     scopes: Vec<analytics_spend::ScopeDetail>,
-    routes: Option<analytics_spend::RoutePayload>,
+    routes: Option<Arc<analytics_spend::RoutePayload>>,
 }
 
 impl SpendResult {
@@ -1475,7 +1598,7 @@ fn render_spend(
         now,
         &result.detail,
         &result.scopes,
-        result.routes.as_ref(),
+        result.routes.as_deref(),
         magpie,
     )?;
     analytics_spend::render_scopes(&mut report, &result.scopes);

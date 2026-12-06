@@ -974,7 +974,8 @@ fn v2_spend_uses_daily_rollups_for_pricing_safe_detail_dates() {
             result.routes = spend_routes(&run_fixture_query(
                 &db,
                 spend_routes_request(NOW_MS, &inputs, manifest),
-            ));
+            ))
+            .map(Arc::new);
             render_spend(
                 &result,
                 &window,
@@ -1027,8 +1028,22 @@ fn v2_spend_breaks_out_scope_facts_and_comparisons() {
          UPDATE dim_session SET repo_key = 'unknown' WHERE session_uid = 'k';
          UPDATE fact_step SET repo_key = 'GitHub.com/Org/Repo' WHERE session_uid = 'c';
          UPDATE fact_step SET repo_key = 'unknown' WHERE session_uid = 'k';
-         INSERT INTO dim_t3_thread VALUES ('host', 'agy', 'codex', TIMESTAMP '2026-12-03',
-             '/work/agy', 'org/managed');",
+         INSERT INTO dim_session
+             SELECT * REPLACE ('child' AS session_uid, 'child-native' AS native_session_id)
+             FROM dim_session WHERE session_uid = 'c';
+         UPDATE fact_step SET session_uid = 'child' WHERE step_uid = 'proxy';
+         INSERT INTO dim_t3_thread VALUES
+             ('host', 'worker', 'codex', TIMESTAMP '2026-12-03', '/work/child', 'org/repo'),
+             ('host', 'agy', 'codex', TIMESTAMP '2026-12-03', '/work/agy', 'org/managed'),
+             ('host', 'collision', NULL, TIMESTAMP '2026-12-03', '/work/collision', 'org/other');
+         INSERT INTO fact_t3_run
+             SELECT * REPLACE ('worker' AS thread_id, 'child-native' AS native_session_id,
+                               'worker-run' AS run_id)
+             FROM fact_t3_run WHERE run_id = 'c-run';
+         INSERT INTO fact_t3_run
+             SELECT * REPLACE ('collision' AS thread_id, 'claude' AS provider,
+                               'collision-run' AS run_id, completed_at + INTERVAL '1 hour' AS completed_at)
+             FROM fact_t3_run WHERE run_id = 'c-run';",
     )
     .unwrap();
     db.execute_batch(include_str!("../../semon-asi/src/spend_usage_cost.sql"))
@@ -1038,7 +1053,7 @@ fn v2_spend_breaks_out_scope_facts_and_comparisons() {
     let inputs = SpendInputs {
         generation: 1,
         hosts: json!({"origin": "HOST"}),
-        lanes: json!({"projects": {"host:/work/repo": "project"}}),
+        lanes: json!({"projects": {"host:/work/repo": "project", "host:/work/collision": "legacy"}}),
         quota: None,
     };
     let request = spend_request(NOW_MS, &inputs, &manifest, &window);
@@ -1070,15 +1085,32 @@ fn v2_spend_breaks_out_scope_facts_and_comparisons() {
     );
     let agy = scope_rows
         .iter()
-        .find(|row| row["thread_id"] == "agy")
+        .find(|row| row["thread_id"] == "codex" && row["repo"] != "github.com/org/repo")
         .unwrap();
-    assert_eq!(agy["workspace"], "/work/agy");
+    assert_eq!(agy["workspace"], "/work/repo");
+    for rows in [
+        scope_rows,
+        report["window"]["by_scope"].as_array().unwrap(),
+        report["by_scope_model"].as_array().unwrap(),
+    ] {
+        assert!(
+            rows.iter()
+                .all(|row| matches!(row["thread_id"].as_str(), Some("codex") | None))
+        );
+    }
     let standalone = scope_rows
         .iter()
         .find(|row| row["thread_id"].is_null())
         .unwrap();
     assert!(standalone["workspace"].is_null() && standalone["repo"].is_null());
     assert_eq!(standalone["unpriced_tokens"], 512);
+    let legacy = report["by_lane"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["lane"] == "legacy")
+        .unwrap();
+    assert_eq!(legacy["total_tokens"], 128);
     let calendar = report["window"]["by_scope"]
         .as_array()
         .unwrap()
@@ -1413,7 +1445,8 @@ fn v2_billing_uses_asi_estimates_and_excludes_kiro_midpoint_from_the_digest_rati
     result.routes = spend_routes(&run_fixture_query(
         &db,
         spend_routes_request(NOW_MS, &inputs, &manifest),
-    ));
+    ))
+    .map(Arc::new);
     let report = render_spend(&result, &window, NOW_MS, None, &billing).unwrap();
     assert_eq!(
         report["billing_headline"]["metered_cash"]["today_usd"],
@@ -1457,6 +1490,127 @@ fn v2_billing_uses_asi_estimates_and_excludes_kiro_midpoint_from_the_digest_rati
         unavailable["digest"]["eod_note"],
         report["digest"]["eod_note"]
     );
+}
+
+#[test]
+fn spend_routes_reuse_across_windows_and_refresh_on_snapshot_and_time_changes() {
+    use std::cell::Cell;
+
+    let cache = Mutex::new(SpendCache::default());
+    let mut inputs = SpendInputs {
+        generation: 7,
+        hosts: json!({"origin": "host"}),
+        lanes: Value::Null,
+        quota: None,
+    };
+    let count = Cell::new(0);
+    let load = |range: &str, now, inputs: &SpendInputs| {
+        let params = BTreeMap::from([("range".to_owned(), range.to_owned())]);
+        let window = Window::parse(&params, now).unwrap();
+        SpendCache::load(
+            &cache,
+            &window,
+            inputs,
+            now,
+            false,
+            || Ok(now),
+            || {
+                let payload = SpendCache::load_routes(
+                    &cache,
+                    inputs,
+                    now,
+                    || Ok(now),
+                    || {
+                        count.set(count.get() + 1);
+                        Ok(
+                            serde_json::from_value(json!({"sessions": null, "step_count": 0}))
+                                .unwrap(),
+                        )
+                    },
+                )?;
+                let mut result = SpendResult::from_query(QueryResult {
+                    snapshot: inputs.generation.to_string(),
+                    asi_schema_version: 10,
+                    columns: vec![],
+                    row_count: 0,
+                    rows: vec![],
+                    truncated: false,
+                    elapsed_ms: 0,
+                    data_notice: query::DATA_NOTICE.into(),
+                })
+                .unwrap();
+                result.routes = Some(payload);
+                Ok(result)
+            },
+        )
+        .unwrap()
+    };
+
+    let now = NOW_MS + 12 * UTC_HOUR_MS - 1000;
+    let today = load("today", now, &inputs);
+    let week = load("7d", now, &inputs);
+    assert!(Arc::ptr_eq(
+        today.result.routes.as_ref().unwrap(),
+        week.result.routes.as_ref().unwrap()
+    ));
+    assert_eq!(count.get(), 1);
+
+    inputs.hosts = json!({"origin": "other-host"});
+    load("30d", now, &inputs);
+    assert_eq!(count.get(), 2);
+    inputs.lanes = json!({"lanes": []});
+    load("90d", now, &inputs);
+    assert_eq!(count.get(), 3);
+    inputs.generation += 1;
+    load("30d", now, &inputs);
+    assert_eq!(count.get(), 4);
+    load("90d", now + 1_000, &inputs);
+    assert_eq!(count.get(), 5);
+    load("today", now + 1_000 + SPEND_REUSE_MS, &inputs);
+    assert_eq!(count.get(), 6);
+}
+
+#[test]
+fn spend_routes_remove_flights_and_recover_after_panics_and_errors() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    let cache = Mutex::new(SpendCache::default());
+    let inputs = SpendInputs {
+        generation: 1,
+        hosts: Value::Null,
+        lanes: Value::Null,
+        quota: None,
+    };
+    let load = |clock: fn() -> Result<i64, Value>,
+                query: fn() -> Result<analytics_spend::RoutePayload, Value>| {
+        SpendCache::load_routes(&cache, &inputs, NOW_MS, clock, query)
+    };
+    let clock = || Ok(NOW_MS);
+    let query = || Ok(serde_json::from_value(json!({"sessions": null, "step_count": 0})).unwrap());
+
+    assert!(catch_unwind(AssertUnwindSafe(|| load(clock, || panic!("query")))).is_err());
+    assert!(cache.lock().unwrap().route_flights.is_empty());
+    assert!(catch_unwind(AssertUnwindSafe(|| load(|| panic!("clock"), query))).is_err());
+    assert!(cache.lock().unwrap().route_flights.is_empty());
+    assert_eq!(
+        load(clock, || Err(json!("query"))).err(),
+        Some(json!("query"))
+    );
+    assert!(cache.lock().unwrap().route_flights.is_empty());
+    assert_eq!(
+        load(|| Err(json!("clock")), query).err(),
+        Some(json!("clock"))
+    );
+    assert!(cache.lock().unwrap().route_flights.is_empty());
+
+    let entry = load(clock, query).unwrap();
+    let hit = load(
+        || panic!("clock on cache hit"),
+        || panic!("query on cache hit"),
+    )
+    .unwrap();
+    assert!(Arc::ptr_eq(&entry, &hit));
+    assert!(cache.lock().unwrap().route_flights.is_empty());
 }
 
 #[test]
