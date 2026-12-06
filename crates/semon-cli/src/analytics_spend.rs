@@ -1,0 +1,1010 @@
+//! Render the spend API from one snapshot's grouped ASI rows and one Magpie lookup.
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io,
+    path::PathBuf,
+};
+
+use chrono::{DateTime, Datelike, Days, NaiveDate};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::{
+    analytics_magpie::Billing,
+    analytics_spend_window::{DAY_MS, Window},
+};
+
+const CAUSES: [&str; 6] = [
+    "unmatched_gateway_id",
+    "alias",
+    "cache_unknown",
+    "missing_rate",
+    "haiku_long_context",
+    "antigravity_unpriced",
+];
+
+#[derive(Clone, Debug, Default, Deserialize)]
+struct Cost {
+    exact_usd: Option<f64>,
+    metered: Option<f64>,
+    listed: Option<f64>,
+    combined: Option<f64>,
+    tokens: u64,
+    unpriced: u64,
+    priced_steps: u64,
+    unpriced_steps: u64,
+    usd_est: Option<f64>,
+    spread: Option<f64>,
+    calls: u64,
+    ranges: u64,
+    latest_ms: Option<i64>,
+}
+
+fn sum(a: Option<f64>, b: Option<f64>) -> Option<f64> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a + b),
+        _ => a.or(b),
+    }
+}
+
+fn amount(value: Option<f64>) -> Option<f64> {
+    value
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .map(|v| if v == 0.0 { 0.0 } else { v })
+}
+
+fn round(value: f64) -> f64 {
+    (value * 1e12).round() / 1e12
+}
+
+impl Cost {
+    fn merge(&mut self, other: &Self) {
+        self.exact_usd = sum(self.exact_usd, other.exact_usd);
+        self.metered = sum(self.metered, other.metered);
+        self.listed = sum(self.listed, other.listed);
+        self.combined = sum(self.combined, other.combined);
+        self.usd_est = sum(self.usd_est, other.usd_est);
+        self.spread = sum(self.spread, other.spread);
+        self.tokens += other.tokens;
+        self.unpriced += other.unpriced;
+        self.priced_steps += other.priced_steps;
+        self.unpriced_steps += other.unpriced_steps;
+        self.calls += other.calls;
+        self.ranges += other.ranges;
+        self.latest_ms = self.latest_ms.max(other.latest_ms);
+    }
+
+    fn totals(&self) -> Value {
+        json!({
+            "exact_usd": self.exact_usd.unwrap_or(0.0),
+            "metered_exact_usd": self.exact_usd.unwrap_or(0.0),
+            "metered_exact_plus_proxy_usd": self.metered.unwrap_or(0.0),
+            "antigravity_list_usd": self.listed.unwrap_or(0.0),
+            "exact_plus_proxy_usd": self.combined.unwrap_or(0.0),
+            "total_tokens": self.tokens, "unpriced_tokens": self.unpriced,
+            "priced_steps": self.priced_steps, "unpriced_steps": self.unpriced_steps,
+        })
+    }
+
+    fn estimate(&self, divisor: f64) -> Option<f64> {
+        amount(self.usd_est.map(|usd| round(usd) / divisor))
+    }
+
+    fn bounds(&self, divisor: f64) -> Option<[f64; 2]> {
+        if self.ranges == 0 {
+            return None;
+        }
+        let (estimate, spread) = (self.usd_est?, self.spread.unwrap_or(0.0));
+        Some([
+            amount(Some(round((estimate - spread).max(0.0)) / divisor))?,
+            amount(Some(round(estimate + spread) / divisor))?,
+        ])
+    }
+
+    fn estimates(&self, divisor: f64) -> Value {
+        json!({"usd_est": self.estimate(divisor), "usd_range": self.bounds(divisor)})
+    }
+}
+
+#[derive(Deserialize)]
+pub(crate) struct Detail {
+    period: String,
+    kind: String,
+    pub(crate) label: String,
+    model: String,
+    cache_unknown: bool,
+    method: String,
+    cause: String,
+    pub(crate) native_workspace: Option<NativeWorkspace>,
+    #[serde(flatten)]
+    cost: Cost,
+}
+
+#[derive(Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct NativeWorkspace {
+    pub(crate) machine_key: String,
+    pub(crate) unique_hostname: String,
+    pub(crate) harness_key: String,
+    pub(crate) native_session_id: String,
+}
+
+#[derive(Default)]
+struct Period<'a> {
+    lanes: BTreeMap<&'a str, Cost>,
+    models: BTreeMap<(&'a str, &'a str, bool), Cost>,
+    buckets: BTreeMap<&'a str, Cost>,
+    methods: Vec<&'a Detail>,
+    drivers: BTreeMap<(&'a str, &'a str), Cost>,
+    kiro: BTreeMap<&'a str, Cost>,
+    total: Cost,
+}
+
+fn periods(rows: &[Detail]) -> BTreeMap<&str, Period<'_>> {
+    let mut periods: BTreeMap<_, Period<'_>> = BTreeMap::new();
+    for row in rows {
+        let period = periods.entry(row.period.as_str()).or_default();
+        match row.kind.as_str() {
+            "lane" => period.lanes.entry(&row.label).or_default().merge(&row.cost),
+            "model" => period
+                .models
+                .entry((&row.label, &row.model, row.cache_unknown))
+                .or_default()
+                .merge(&row.cost),
+            "bucket" => period
+                .buckets
+                .entry(&row.label)
+                .or_default()
+                .merge(&row.cost),
+            "method" => period.methods.push(row),
+            "driver" => period
+                .drivers
+                .entry((&row.label, &row.model))
+                .or_default()
+                .merge(&row.cost),
+            "kiro" => period.kiro.entry(&row.label).or_default().merge(&row.cost),
+            _ => period.total.merge(&row.cost),
+        }
+    }
+    periods
+}
+
+fn with_estimates(mut row: Value, now: &Cost, prior: Option<f64>, week: &Cost) -> Value {
+    if let Some(prior) = prior {
+        row["prior_exact_usd"] = json!(prior);
+    }
+    row["prev_7d_daily_avg_usd"] = json!(week.estimate(7.0));
+    row["usd_est"] = json!(now.estimate(1.0));
+    row["usd_range"] = json!(now.bounds(1.0));
+    row
+}
+
+fn by_lane(current: &Period<'_>, prior: Option<&Period<'_>>, week: &Period<'_>) -> Vec<Value> {
+    let keys: BTreeSet<_> = current
+        .lanes
+        .keys()
+        .chain(prior.into_iter().flat_map(|period| period.lanes.keys()))
+        .chain(week.lanes.keys())
+        .collect();
+    let empty = Cost::default();
+    keys.into_iter()
+        .map(|key| {
+            let cost = current.lanes.get(key).unwrap_or(&empty);
+            let mut row = with_estimates(
+                cost.totals(),
+                cost,
+                prior.map(|period| {
+                    period
+                        .lanes
+                        .get(key)
+                        .and_then(|c| c.exact_usd)
+                        .unwrap_or(0.0)
+                }),
+                week.lanes.get(key).unwrap_or(&empty),
+            );
+            row["lane"] = json!(key);
+            row
+        })
+        .collect()
+}
+
+fn by_model(current: &Period<'_>, prior: Option<&Period<'_>>, week: &Period<'_>) -> Vec<Value> {
+    let keys: BTreeSet<_> = current
+        .models
+        .keys()
+        .chain(prior.into_iter().flat_map(|period| period.models.keys()))
+        .chain(week.models.keys())
+        .collect();
+    let empty = Cost::default();
+    keys.into_iter()
+        .map(|key| {
+            let cost = current.models.get(key).unwrap_or(&empty);
+            let (harness, model, unknown) = *key;
+            let mut row = with_estimates(
+                cost.totals(),
+                cost,
+                prior.map(|period| {
+                    period
+                        .models
+                        .get(key)
+                        .and_then(|c| c.exact_usd)
+                        .unwrap_or(0.0)
+                }),
+                week.models.get(key).unwrap_or(&empty),
+            );
+            row["harness"] = json!(harness);
+            row["model"] = json!(model);
+            row["cache_unknown"] = json!(unknown);
+            row
+        })
+        .collect()
+}
+
+fn coverage(period: &Period<'_>) -> Value {
+    let mut types = BTreeMap::from([("exact", 0), ("proxy", 0), ("range", 0), ("unpriced", 0)]);
+    let mut methods: BTreeMap<&str, Cost> = BTreeMap::new();
+    let mut causes: BTreeMap<_, _> = CAUSES.into_iter().map(|cause| (cause, 0)).collect();
+    for row in &period.methods {
+        *types
+            .entry(row.method.split(':').next().unwrap_or("unpriced"))
+            .or_default() += row.cost.tokens;
+        if row.method == "unpriced" {
+            *causes.entry(row.cause.as_str()).or_default() += row.cost.tokens;
+        }
+        methods.entry(&row.method).or_default().merge(&row.cost);
+    }
+    let total = period.total.tokens;
+    types.insert("priced", total.saturating_sub(types["unpriced"]));
+    let mut result = json!({"total_tokens": total, "by_method": methods_json(methods), "unpriced_by_cause": causes});
+    for (kind, tokens) in types {
+        result[format!("{kind}_tokens")] = json!(tokens);
+        result[format!("{kind}_pct")] = json!(if total == 0 {
+            0.0
+        } else {
+            100.0 * tokens as f64 / total as f64
+        });
+    }
+    result
+}
+
+fn methods_json(methods: BTreeMap<&str, Cost>) -> Value {
+    Value::Object(
+        methods
+            .into_iter()
+            .filter(|(_, cost)| cost.tokens != 0 || cost.usd_est.unwrap_or(0.0) != 0.0)
+            .map(|(method, cost)| {
+                let mut value = cost.estimates(1.0);
+                value["tokens"] = json!(cost.tokens);
+                (method.to_owned(), value)
+            })
+            .collect(),
+    )
+}
+
+#[derive(Deserialize)]
+struct RouteStep(
+    String,
+    Option<String>,
+    String,
+    String,
+    Option<f64>,
+    f64,
+    Option<u64>,
+);
+
+#[derive(Deserialize)]
+pub(crate) struct RoutePayload {
+    steps: Option<Vec<RouteStep>>,
+    step_count: usize,
+}
+
+#[derive(Default)]
+struct RouteCost<'a> {
+    cost: Cost,
+    methods: BTreeMap<&'a str, Cost>,
+}
+
+impl<'a> RouteCost<'a> {
+    fn add(&mut self, method: &'a str, cost: &Cost) {
+        self.cost.merge(cost);
+        self.methods.entry(method).or_default().merge(cost);
+    }
+
+    fn json(self, route: String, access: &str) -> Value {
+        let mut row = self.cost.estimates(1.0);
+        row["route"] = json!(route);
+        row["access"] = json!(access);
+        row["calls"] = json!(self.cost.calls);
+        row["tokens"] = json!(self.cost.tokens);
+        row["by_method"] = methods_json(self.methods);
+        row
+    }
+}
+
+fn decode_response(input: &str) -> Option<String> {
+    let mut decoded = Vec::with_capacity(input.len());
+    let mut bytes = input.as_bytes().iter().copied();
+    while let Some(byte) = bytes.next() {
+        if byte == b'%' {
+            let high = (bytes.next()? as char).to_digit(16)?;
+            let low = (bytes.next()? as char).to_digit(16)?;
+            decoded.push((16 * high + low) as u8);
+        } else {
+            decoded.push(byte);
+        }
+    }
+    String::from_utf8(decoded).ok()
+}
+
+fn routes(
+    today: &Period<'_>,
+    payload: Option<&RoutePayload>,
+    magpie: &Billing,
+) -> (Vec<Value>, Option<BTreeSet<String>>) {
+    let mut routes: BTreeMap<(String, &str), RouteCost<'_>> = BTreeMap::new();
+    let mut api = None;
+    let payload = payload.filter(|payload| payload.step_count == 0 || payload.steps.is_some());
+    let Some(payload) = payload else {
+        for row in &today.methods {
+            let key = if row.label == "antigravity" {
+                ("google_ultra".into(), "subscription")
+            } else {
+                (format!("unmatched:{}", row.label), "unknown")
+            };
+            routes.entry(key).or_default().add(&row.method, &row.cost);
+        }
+        return (sorted_routes(routes), None);
+    };
+    let steps = payload.steps.as_deref().unwrap_or_default();
+    let mut native = BTreeMap::new();
+    let mut alternate = BTreeMap::new();
+    let mut calls = Vec::new();
+    let mut gateway_harnesses = BTreeSet::new();
+    let mut unjoinable = BTreeSet::new();
+    if let Some(observed) = magpie.today.as_ref() {
+        let api_routes = api.insert(BTreeSet::new());
+        for call in observed.iter().filter(|call| call.is_harness()) {
+            let i = calls.len();
+            calls.push(call);
+            for harness in call.harness.map_or(&["claude", "codex"][..], |h| {
+                if h == "codex" {
+                    &["codex"]
+                } else {
+                    &["claude"]
+                }
+            }) {
+                gateway_harnesses.insert(*harness);
+                if call.response.is_none()
+                    || (call.native_session.is_none() && call.session.is_none())
+                {
+                    unjoinable.insert(*harness);
+                }
+            }
+            if call.access == "api" {
+                api_routes.insert(format!("magpie:{}", call.provider));
+            }
+            if let Some(response) = call.response.as_deref() {
+                for (index, session) in [
+                    (&mut native, &call.native_session),
+                    (&mut alternate, &call.session),
+                ] {
+                    if let Some(session) = session.as_deref() {
+                        index
+                            .entry((session, response))
+                            .and_modify(|slot| *slot = None)
+                            .or_insert(Some(i));
+                    }
+                }
+            }
+        }
+    }
+    let responses: Vec<_> = steps.iter().map(|step| decode_response(&step.0)).collect();
+    let mut usage = vec![0u64; calls.len()];
+    let candidates: Vec<_> = steps
+        .iter()
+        .zip(&responses)
+        .map(|(step, response)| {
+            let key = step.1.as_deref().zip(response.as_deref());
+            let hit = key.and_then(|key| native.get(&key).or_else(|| alternate.get(&key)));
+            if let Some(Some(i)) = hit {
+                usage[*i] += 1;
+            }
+            hit.copied()
+        })
+        .collect();
+    for ((step, hit), response) in steps.iter().zip(candidates).zip(responses) {
+        let RouteStep(_, session, harness, method, estimate, spread, tokens) = step;
+        let (route, access) = match hit {
+            Some(Some(i)) if usage[i] == 1 => {
+                (format!("magpie:{}", calls[i].provider), calls[i].access)
+            }
+            _ => {
+                let unknown = api.is_none()
+                    || hit.is_some()
+                    || unjoinable.contains(harness.as_str())
+                    || (gateway_harnesses.contains(harness.as_str())
+                        && (session.as_ref().is_none_or(String::is_empty)
+                            || response.as_ref().is_none_or(String::is_empty)));
+                let prefix = if unknown { "unmatched" } else { "direct" };
+                (format!("{prefix}:{harness}"), "unknown")
+            }
+        };
+        let cost = Cost {
+            usd_est: *estimate,
+            spread: Some(*spread),
+            calls: 1,
+            tokens: tokens.unwrap_or(0),
+            ranges: u64::from(method == "range"),
+            ..Cost::default()
+        };
+        routes
+            .entry((route, access))
+            .or_default()
+            .add(method, &cost);
+    }
+    for row in &today.methods {
+        let key = match row.label.as_str() {
+            "antigravity" => ("google_ultra".into(), "subscription"),
+            "codex" | "claude" => continue,
+            other => (format!("unmatched:{other}"), "unknown"),
+        };
+        routes.entry(key).or_default().add(&row.method, &row.cost);
+    }
+    (sorted_routes(routes), api)
+}
+
+fn sorted_routes(routes: BTreeMap<(String, &str), RouteCost<'_>>) -> Vec<Value> {
+    let mut rows: Vec<_> = routes
+        .into_iter()
+        .map(|((route, access), cost)| cost.json(route, access))
+        .collect();
+    rows.sort_by(|a, b| {
+        b["usd_est"]
+            .as_f64()
+            .unwrap_or(0.0)
+            .total_cmp(&a["usd_est"].as_f64().unwrap_or(0.0))
+    });
+    rows
+}
+
+fn kiro_report(today: &Period<'_>, week: &Period<'_>) -> Value {
+    let summarize = |period: &Period<'_>| {
+        let mut result = Cost::default();
+        for cost in period.kiro.values() {
+            result.merge(cost);
+        }
+        result
+    };
+    let current = summarize(today);
+    let previous = summarize(week);
+    let fields = |cost: &Cost, divisor| {
+        if cost.calls == 0 {
+            (Some(0.0), Some([0.0, 0.0]))
+        } else {
+            (cost.estimate(divisor), cost.bounds(divisor))
+        }
+    };
+    let (current_midpoint, current_range) = fields(&current, 1.0);
+    let (previous_midpoint, previous_range) = fields(&previous, 7.0);
+    let days: BTreeMap<_, _> = week
+        .kiro
+        .iter()
+        .chain(today.kiro.iter())
+        .map(|(date, cost)| (*date, cost.estimates(1.0)))
+        .collect();
+    json!({
+        "today_tokens": current.tokens, "today_usd_midpoint": current_midpoint, "today_usd_range": current_range,
+        "prev_7d_daily_tokens": previous.tokens as f64 / 7.0, "prev_7d_daily_usd_midpoint": previous_midpoint,
+        "prev_7d_daily_usd_range": previous_range, "by_day": days, "excluded_from_ratio": true,
+    })
+}
+
+fn subscription(period: &Period<'_>, provider: &str, divisor: f64) -> Option<f64> {
+    let (mut saw_usage, mut cost) = (false, None);
+    for row in &period.methods {
+        let harness = row.label.as_str();
+        let route = if harness == "antigravity" {
+            "antigravity"
+        } else if harness == "codex" || row.model.contains("codex/") {
+            "codex"
+        } else {
+            "copilot"
+        };
+        if route == provider
+            && !row.cache_unknown
+            && matches!(harness, "antigravity" | "codex" | "claude")
+        {
+            saw_usage = true;
+            cost = sum(cost, row.cost.usd_est);
+        }
+    }
+    if saw_usage {
+        amount(cost.map(|cost| round(cost) / divisor))
+    } else {
+        Some(0.0)
+    }
+}
+
+fn billing_headline(
+    day: NaiveDate,
+    today: &Period<'_>,
+    week: &Period<'_>,
+    routes: &[Value],
+    api_routes: Option<BTreeSet<String>>,
+    magpie: &Billing,
+    kiro: &Value,
+) -> Value {
+    let mut api: BTreeMap<_, Option<f64>> = api_routes
+        .iter()
+        .flatten()
+        .map(|route| (route.as_str(), None))
+        .collect();
+    let mut subscriptions = BTreeMap::new();
+    for row in routes {
+        let route = row["route"].as_str().unwrap_or_default();
+        match row["access"].as_str() {
+            Some("api") => {
+                api.insert(route, row["usd_est"].as_f64());
+            }
+            Some("subscription") => {
+                subscriptions.insert(route, row);
+            }
+            _ => {}
+        }
+    }
+    let today_cash = api_routes
+        .as_ref()
+        .and_then(|_| api.values().try_fold(0.0, |sum, cost| Some(sum + (*cost)?)));
+    let week_cash = magpie.openrouter_week.map(|week| week.daily);
+    if magpie.openrouter_week.is_some_and(|week| week.observed) {
+        api.entry("magpie:openrouter")
+            .or_insert_with(|| api_routes.as_ref().map(|_| 0.0));
+    }
+    let cash_routes: Vec<_> = api.into_iter().map(|(route, today)| json!({
+        "route": route, "today_usd": amount(today),
+        "prev_7d_daily_avg_usd": if route == "magpie:openrouter" { week_cash } else { None },
+    })).collect();
+    let monthly = std::env::var("SEMON_ANTIGRAVITY_PLAN_USD")
+        .ok()
+        .and_then(|value| amount(value.parse().ok()))
+        .unwrap_or(250.0);
+    let next_month = day
+        .with_day(1)
+        .and_then(|day| (day + Days::new(32)).with_day(1))
+        .expect("next month");
+    let month_days = (next_month - day.with_day(1).expect("month start")).num_days();
+    let plans = [
+        json!({"provider": "google_ai_ultra", "label": "Google AI Ultra", "monthly_usd": monthly,
+               "daily_amortized_usd": monthly / month_days as f64, "status": "recorded"}),
+        missing_plan("copilot", "Copilot"),
+        missing_plan("kiro", "Kiro"),
+        missing_plan("codex", "Codex"),
+    ];
+    let point = |route, label, today, previous| {
+        json!({
+            "route": route, "label": label, "kind": "point", "today_usd": amount(today),
+            "prev_7d_daily_avg_usd": amount(previous),
+        })
+    };
+    let mut listed = vec![point(
+        "antigravity",
+        "Antigravity",
+        subscription(today, "antigravity", 1.0),
+        subscription(week, "antigravity", 7.0),
+    )];
+    for (route, label) in [("codex", "Codex"), ("copilot", "Copilot")] {
+        let current = if api_routes.is_some() {
+            subscriptions
+                .get(format!("magpie:{route}").as_str())
+                .map_or(Some(0.0), |row| row["usd_est"].as_f64())
+        } else {
+            subscription(today, route, 1.0)
+        };
+        listed.push(point(route, label, current, subscription(week, route, 7.0)));
+    }
+    listed.push(json!({
+        "route": "kiro", "label": "Kiro", "kind": "range",
+        "today_usd_min": kiro["today_usd_range"][0], "today_usd_max": kiro["today_usd_range"][1],
+        "prev_7d_daily_avg_usd_min": kiro["prev_7d_daily_usd_range"][0],
+        "prev_7d_daily_avg_usd_max": kiro["prev_7d_daily_usd_range"][1],
+    }));
+    if let Some(row) = subscriptions.get("magpie:grok")
+        && (row["tokens"].as_u64().unwrap_or(0) > 0 || row["usd_est"].as_f64().unwrap_or(0.0) > 0.0)
+    {
+        listed.push(point("grok", "Grok", row["usd_est"].as_f64(), None));
+    }
+    json!({
+        "metered_cash": {"today_usd": amount(today_cash.map(round)),
+                         "prev_7d_daily_avg_usd": week_cash, "routes": cash_routes},
+        "subscription_plans": plans, "subscription_list_equivalent": listed,
+    })
+}
+
+fn missing_plan(provider: &str, label: &str) -> Value {
+    json!({"provider": provider, "label": label, "monthly_usd": null,
+           "daily_amortized_usd": null, "status": "price_not_recorded"})
+}
+
+fn projection_note(today: &Period<'_>, week: &Period<'_>) -> String {
+    let latest = today
+        .methods
+        .iter()
+        .filter(|row| row.label != "antigravity")
+        .filter_map(|row| row.cost.latest_ms)
+        .max()
+        .or(today.total.latest_ms);
+    let Some((stamp, fraction)) = latest
+        .and_then(|ms| {
+            let elapsed = ms.rem_euclid(DAY_MS);
+            (elapsed >= 600_000).then(|| {
+                (
+                    DateTime::from_timestamp_millis(ms),
+                    elapsed as f64 / DAY_MS as f64,
+                )
+            })
+        })
+        .and_then(|(stamp, fraction)| Some((stamp?, fraction)))
+    else {
+        return "End-of-day projection needs activity (step or Antigravity turn) at or after 00:10 UTC on the target date.".into();
+    };
+    let total = |period: &Period<'_>, pick: fn(&Detail) -> bool| {
+        period
+            .methods
+            .iter()
+            .filter(|row| !row.cache_unknown && pick(row))
+            .fold(None, |total, row| sum(total, row.cost.usd_est))
+            .map(round)
+    };
+    let exact = |row: &Detail| row.label != "antigravity" && row.method == "exact";
+    let metered = |row: &Detail| row.label != "antigravity";
+    let segment = |pred: fn(&Detail) -> bool| {
+        let projected = total(today, pred).map(|n| n / fraction);
+        let baseline = total(week, pred).map(|n| n / 7.0);
+        let ratio = projected
+            .zip(baseline)
+            .filter(|(_, b)| *b > 0.0)
+            .map_or_else(String::new, |(p, b)| format!(" ({:.2}×)", p / b));
+        format!("{} vs {}/day{ratio}", usd(projected), usd(baseline))
+    };
+    format!(
+        "At {}Z ({:.1}% of day), steps with exact prices project to {} · All non-Kiro steps incl. gateway proxies {} · Combined non-Kiro list-equivalent {}.",
+        stamp.format("%H:%M"),
+        100.0 * fraction,
+        segment(exact),
+        segment(metered),
+        usd(total(today, |_| true).map(|n| n / fraction)),
+    )
+}
+
+fn usd(amount: Option<f64>) -> String {
+    amount.map_or_else(|| "unavailable".into(), |amount| format!("${amount:.2}"))
+}
+
+fn value_usd(value: &Value) -> String {
+    usd(value.as_f64())
+}
+
+fn cash_usd(value: &Value) -> String {
+    match value.as_f64() {
+        Some(amount) if amount > 0.0 && amount < 0.01 => format!("${amount:.8}"),
+        value => usd(value),
+    }
+}
+
+fn range_usd(value: &Value, unit: &str) -> String {
+    match (value[0].as_f64(), value[1].as_f64()) {
+        (Some(low), Some(high)) => format!("{}–{}{unit}", usd(Some(low)), usd(Some(high))),
+        _ => "unavailable".into(),
+    }
+}
+
+fn markdown(report: &Value, kiro: &Value, note: &str) -> Vec<String> {
+    let coverage = &report["pricing_coverage"];
+    let mut lines = Vec::new();
+    for (label, period) in [
+        ("Today", &coverage["today"]),
+        ("Previous 7 days", &coverage["prev_7d"]),
+    ] {
+        lines.push(format!(
+            "{label} · {} tokens · {:.2}% priced ({:.2}% exact, {:.2}% proxy, {:.2}% range)",
+            period["total_tokens"],
+            period["priced_pct"].as_f64().unwrap_or(0.0),
+            period["exact_pct"].as_f64().unwrap_or(0.0),
+            period["proxy_pct"].as_f64().unwrap_or(0.0),
+            period["range_pct"].as_f64().unwrap_or(0.0)
+        ));
+    }
+    let billing = &report["billing_headline"];
+    let cash = &billing["metered_cash"];
+    let previous = &cash["prev_7d_daily_avg_usd"];
+    let baseline = if previous.is_null() {
+        "unavailable".into()
+    } else {
+        format!("{}/day", cash_usd(previous))
+    };
+    lines.push(format!(
+        "Metered cash (access=api): today {} · prev 7d {baseline}",
+        cash_usd(&cash["today_usd"])
+    ));
+    let plan = &billing["subscription_plans"][0];
+    lines.push(format!("Subscription plan cost: Google AI Ultra {}/day ({}/mo) · Copilot, Kiro, Codex: price not recorded",
+        value_usd(&plan["daily_amortized_usd"]), value_usd(&plan["monthly_usd"])));
+    let listed: Vec<_> = billing["subscription_list_equivalent"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|row| {
+            let label = row["label"].as_str().unwrap_or_default();
+            let value = if row["kind"] == "range" {
+                range_usd(&json!([row["today_usd_min"], row["today_usd_max"]]), "")
+            } else {
+                value_usd(&row["today_usd"])
+            };
+            format!("{label} {value}")
+        })
+        .collect();
+    lines.push(format!(
+        "Subscription usage (list-equivalent): {}",
+        listed.join(" · ")
+    ));
+    let quotas: Vec<_> = report["quota_headroom"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|row| {
+            Some(format!(
+                "{} {}",
+                row["label"].as_str()?,
+                row["summary"].as_str()?
+            ))
+        })
+        .collect();
+    lines.push(format!(
+        "Quota headroom: {}",
+        if quotas.is_empty() {
+            "unavailable".into()
+        } else {
+            quotas.join(" · ")
+        }
+    ));
+    lines.push(note.to_owned());
+    let kiro_period = |prefix, unit| {
+        let midpoint = &kiro[format!("{prefix}_usd_midpoint")];
+        let bounds = &kiro[format!("{prefix}_usd_range")];
+        if midpoint.as_f64().is_some_and(|n| n > 0.0) && !bounds.is_null() {
+            format!(
+                "{} ({}{unit} midpoint)",
+                range_usd(bounds, unit),
+                value_usd(midpoint)
+            )
+        } else {
+            format!(
+                "{}{}",
+                value_usd(midpoint),
+                if midpoint.is_null() { "" } else { unit }
+            )
+        }
+    };
+    lines.push(format!(
+        "Kiro cache_unknown (excluded from ratio): today {} · prev 7d {}.",
+        kiro_period("today", ""),
+        kiro_period("prev_7d_daily", "/day")
+    ));
+    if let Some(entries) = kiro["by_day"].as_object().filter(|days| !days.is_empty()) {
+        let details: Vec<_> = entries
+            .iter()
+            .map(|(day, row)| {
+                let midpoint = value_usd(&row["usd_est"]);
+                if row["usd_range"].is_null() {
+                    format!("{day} {midpoint}")
+                } else {
+                    format!(
+                        "{day} {} ({midpoint} mid)",
+                        range_usd(&row["usd_range"], "")
+                    )
+                }
+            })
+            .collect();
+        lines.push(format!("Kiro cache_unknown by day: {}", details.join(", ")));
+    }
+    let drivers: Vec<_> = report["top_drivers_today"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|row| {
+            let price = if row["usd_range"].is_null() {
+                value_usd(&row["usd_est"])
+            } else {
+                range_usd(&row["usd_range"], "")
+            };
+            Some(format!(
+                "{} / {} / {} · {price}",
+                row["lane"].as_str()?,
+                row["harness"].as_str()?,
+                row["model"].as_str()?
+            ))
+        })
+        .collect();
+    lines.push(format!(
+        "Top drivers: {}",
+        if drivers.is_empty() {
+            "none".into()
+        } else {
+            drivers.join("; ")
+        }
+    ));
+    lines
+}
+
+pub(crate) fn enrich(
+    report: &mut Value,
+    window: &Window,
+    now: i64,
+    rows: &[Detail],
+    route_steps: Option<&RoutePayload>,
+    magpie: &Billing,
+) -> Option<()> {
+    let all = periods(rows);
+    let empty = Period::default();
+    let get = |key| all.get(key).unwrap_or(&empty);
+    let (today, week) = (get("today"), get("week"));
+    let (current, prior, baseline) = (get("w_current"), get("w_prior"), get("w_baseline"));
+    let mut positions = BTreeMap::new();
+    let mut buckets = Vec::new();
+    let zero = Cost::default();
+    for bucket in window
+        .buckets
+        .iter()
+        .filter(|bucket| bucket.period == "current" && bucket.start <= now)
+    {
+        let position = *positions.entry(&bucket.label).or_insert_with(|| {
+            let cost = current.buckets.get(bucket.label.as_str()).unwrap_or(&zero);
+            let position = buckets.len();
+            buckets.push(json!({
+                "bucket": bucket.label, "exact_usd": cost.exact_usd.unwrap_or(0.0),
+                "metered_exact_plus_proxy_usd": cost.metered.unwrap_or(0.0),
+                "antigravity_list_usd": cost.listed.unwrap_or(0.0),
+                "exact_plus_proxy_usd": cost.combined.unwrap_or(0.0),
+                "total_tokens": cost.tokens, "partial": false,
+            }));
+            position
+        });
+        if now < bucket.end {
+            buckets[position]["partial"] = json!(true);
+        }
+    }
+    report["window"] = json!({
+        "range": window.range, "from_date": window.from.to_string(), "to_date": window.to.to_string(),
+        "granularity": window.granularity(), "tz": window.tz,
+        "current": current.total.totals(), "prior_comparable": prior.total.totals(),
+        "buckets": buckets,
+        "by_lane": by_lane(current, Some(prior), baseline), "by_harness_model": by_model(current, Some(prior), baseline),
+    });
+    report["by_lane"] = json!(by_lane(today, None, week));
+    report["by_harness_model"] = json!(by_model(today, None, week));
+    report["pricing_coverage"] = json!({"today": coverage(today), "prev_7d": coverage(week)});
+    let (routes, api_routes) = routes(today, route_steps, magpie);
+    let kiro = kiro_report(today, week);
+    let date = NaiveDate::parse_from_str(report["date_utc"].as_str()?, "%Y-%m-%d").ok()?;
+    report["billing_headline"] =
+        billing_headline(date, today, week, &routes, api_routes, magpie, &kiro);
+    report["by_route"] = json!(routes);
+    report["quota_headroom"] = json!(magpie.quota);
+    let mut drivers: Vec<_> = today.drivers.iter().collect();
+    drivers.sort_by(|(a_key, a), (b_key, b)| {
+        b.usd_est
+            .is_some()
+            .cmp(&a.usd_est.is_some())
+            .then_with(|| {
+                b.usd_est
+                    .unwrap_or(0.0)
+                    .total_cmp(&a.usd_est.unwrap_or(0.0))
+            })
+            .then_with(|| b.tokens.cmp(&a.tokens))
+            .then_with(|| a_key.cmp(b_key))
+    });
+    report["top_drivers_today"] = json!(
+        drivers
+            .into_iter()
+            .take(3)
+            .filter_map(|((lane, model), cost)| {
+                let (harness, model) = model.split_once('/')?;
+                Some(json!({"lane": lane, "harness": harness, "model": model,
+            "total_tokens": cost.tokens, "tokens": cost.tokens,
+            "usd_est": cost.estimate(1.0), "usd_range": cost.bounds(1.0)}))
+            })
+            .collect::<Vec<_>>()
+    );
+    let note = projection_note(today, week);
+    report["digest"] = json!({"kiro_range": kiro, "eod_note": note, "markdown_lines": markdown(report, &kiro, &note)});
+    Some(())
+}
+
+pub(crate) fn peer_lanes() -> io::Result<Value> {
+    let Some(home) = std::env::var_os("HOME") else {
+        return Ok(Value::Null);
+    };
+    let path = PathBuf::from(home).join(".agents/skills/workbench-personal/peers.md");
+    match crate::analytics_api::read_regular_file(&path, super::analytics_api::CONFIG_LIMIT) {
+        Ok(bytes) => String::from_utf8(bytes)
+            .map(|text| parse_peer_lanes(&text))
+            .map_err(io::Error::other),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Value::Null),
+        Err(error) => Err(error),
+    }
+}
+
+fn parse_peer_lanes(text: &str) -> Value {
+    let mut projects = BTreeMap::new();
+    let mut repos: BTreeMap<String, BTreeSet<&str>> = BTreeMap::new();
+    for line in text.lines().filter(|line| line.starts_with('|')) {
+        let fields: Vec<_> = line
+            .trim()
+            .trim_matches('|')
+            .split('|')
+            .map(str::trim)
+            .collect();
+        if !(5..=7).contains(&fields.len())
+            || fields[4] != "active"
+            || fields[0].is_empty()
+            || fields[1].is_empty()
+        {
+            continue;
+        }
+        let lane = match fields[0] {
+            "AWB · Harness" => "agent-workbench",
+            "Crawlab · Commercial" => "crawlab",
+            "Deming · Fleet" => "infra",
+            "Duhem · QA" => "duhem",
+            "Hayek · Research" => "hayek",
+            "Kirzner · Growth" => "kirzner",
+            "Ostrom · Control Plane" => "ostrom",
+            "Perrow · Infra Operator" => "perrow",
+            "Semon · Telemetry" => "semon",
+            "Tolmap · Code Maps" => "tolmap",
+            name => name,
+        };
+        if let Some(paths) = fields.get(5) {
+            let unique: BTreeSet<_> = paths
+                .split(';')
+                .map(str::trim)
+                .filter(|path| path.starts_with('/'))
+                .collect();
+            for path in unique {
+                projects
+                    .entry(format!("{}:{path}", fields[1].to_ascii_lowercase()))
+                    .and_modify(|value| *value = "unattributed")
+                    .or_insert(lane);
+            }
+        }
+        if let Some(origins) = fields.get(6) {
+            for origin in origins.split(';') {
+                let repo = origin
+                    .trim()
+                    .split_once(" (")
+                    .map_or(origin.trim(), |(repo, _)| repo);
+                let valid = |part: &str| {
+                    !part.is_empty()
+                        && part
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+                };
+                if let Some((owner, name)) = repo.split_once('/')
+                    && valid(owner)
+                    && valid(name)
+                    && !repo.eq_ignore_ascii_case("onsager-ai/agent-workbench")
+                {
+                    repos
+                        .entry(format!("github.com/{}", repo.to_ascii_lowercase()))
+                        .or_default()
+                        .insert(lane);
+                }
+            }
+        }
+    }
+    let repos: BTreeMap<_, _> = repos
+        .into_iter()
+        .filter(|(_, lanes)| lanes.len() == 1)
+        .filter_map(|(key, lanes)| Some((key, lanes.into_iter().next()?)))
+        .collect();
+    json!({"source": "peers", "projects": projects, "repos": repos})
+}

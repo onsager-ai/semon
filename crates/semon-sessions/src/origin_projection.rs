@@ -106,6 +106,24 @@ impl SqliteAnalyticsInput {
             cache_unknown: magpie::CacheUnknown::for_origin(receipt_file),
         })
     }
+
+    /// Look up project attribution from index metadata when a billing fact has
+    /// no T3 workspace. Multiple source files must agree on the native working
+    /// directory before it can identify a project.
+    pub fn session_workspace(
+        &self,
+        harness: &str,
+        native_id: &str,
+    ) -> rusqlite::Result<Option<String>> {
+        self.connection
+            .prepare_cached(
+                "SELECT min(f.cwd) FROM dim_session d JOIN files f ON d.source = f.file_id
+                 WHERE d.harness = ?1 AND d.native_id = ?2 AND f.cwd <> ''
+                 HAVING min(f.cwd) = max(f.cwd)",
+            )?
+            .query_row(params![harness, native_id], |row| row.get(0))
+            .optional()
+    }
 }
 
 impl AnalyticsInput for SqliteAnalyticsInput {

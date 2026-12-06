@@ -14,9 +14,15 @@ mod analytics_checkpoints;
 #[cfg(feature = "asi-query")]
 mod analytics_communication;
 #[cfg(feature = "asi-query")]
+mod analytics_magpie;
+#[cfg(feature = "asi-query")]
 mod analytics_owner_interactions;
 #[cfg(feature = "asi-query")]
 mod analytics_pilot_attempts;
+#[cfg(feature = "asi-query")]
+mod analytics_spend;
+#[cfg(feature = "asi-query")]
+mod analytics_spend_window;
 #[cfg(feature = "asi-query")]
 mod analytics_t3_snapshots;
 #[cfg(feature = "asi-query")]
@@ -256,6 +262,7 @@ struct AnalyticsReportArgs {
     machines: Option<PathBuf>,
     params: std::collections::BTreeMap<String, String>,
     json: bool,
+    markdown: bool,
 }
 
 #[derive(Default)]
@@ -829,6 +836,7 @@ fn parse_analytics_report_args(
     let mut machines = None;
     let mut params = std::collections::BTreeMap::new();
     let mut json = false;
+    let mut markdown = false;
     let t3_report = matches!(
         report,
         AnalyticsReport::Tasks | AnalyticsReport::Communication
@@ -863,10 +871,23 @@ fn parse_analytics_report_args(
                 };
                 insert_report_arg(&mut params, key, &mut arguments)?;
             }
+            "--range" | "--date" | "--from" | "--to" | "--granularity" | "--tz"
+                if report == AnalyticsReport::Spend =>
+            {
+                insert_report_arg(&mut params, &argument[2..], &mut arguments)?;
+            }
+            "--format" if report == AnalyticsReport::Spend => match arguments.next().as_deref() {
+                Some("json") => json = true,
+                Some("markdown") => markdown = true,
+                _ => return Err("--format requires json or markdown".into()),
+            },
             "--json" => json = true,
             "-h" | "--help" => return Err(analytics_usage()),
             _ => return Err(format!("unknown analytics report argument: {argument}")),
         }
+    }
+    if json && markdown {
+        return Err("choose one analytics report format".into());
     }
     Ok(Command::AnalyticsReport(AnalyticsReportArgs {
         report,
@@ -874,6 +895,7 @@ fn parse_analytics_report_args(
         machines,
         params,
         json,
+        markdown,
     }))
 }
 
@@ -898,10 +920,11 @@ fn run_analytics_report(args: AnalyticsReportArgs) -> Result<(), String> {
         machines,
         params,
         json,
+        markdown,
     } = args;
     #[cfg(not(feature = "asi-query"))]
     {
-        let _ = (report, settings, machines, params, json);
+        let _ = (report, settings, machines, params, json, markdown);
         Err("analytics reports require a build with asi-query".into())
     }
     #[cfg(feature = "asi-query")]
@@ -909,12 +932,21 @@ fn run_analytics_report(args: AnalyticsReportArgs) -> Result<(), String> {
         let backend = analytics_api::Reports::new(settings, machines)?;
         use semon_sessions::ViewerAnalytics;
         let result = match report {
-            AnalyticsReport::Spend | AnalyticsReport::Completeness => backend.report(report),
+            AnalyticsReport::Spend => backend.spend(&params),
+            AnalyticsReport::Completeness => backend.completeness(),
             AnalyticsReport::Tasks => backend.tasks(&params),
             AnalyticsReport::Communication => backend.communication(&params),
         }
         .map_err(|error| error.to_string())?;
-        if json {
+        if markdown {
+            for line in result["digest"]["markdown_lines"]
+                .as_array()
+                .into_iter()
+                .flatten()
+            {
+                println!("{}", line.as_str().unwrap_or_default());
+            }
+        } else if json {
             println!("{result}");
         } else {
             println!(
@@ -3463,7 +3495,8 @@ fn analytics_usage() -> String {
      Usage: semon analytics coverage [--cache PATH] [--codex-home DIR] [--json]\n\
      Usage: semon analytics eval-extractor --extractor eta --t3-db PATH --ids FILE [--json]\n\
      Reports one published live-row snapshot and checks for compressed rollouts in the local Codex home.\n\n\
-     Usage: semon analytics spend [--json] [--cache PATH] [--machines DIR] [--lane-map PATH]\n\
+     Usage: semon analytics spend [--range RANGE | --date DATE | --from DATE --to DATE] \
+       [--granularity hour|day] [--tz ZONE] [--format json|markdown] [--cache PATH] [--machines DIR] [--lane-map PATH]\n\
      Usage: semon analytics completeness [--json] [--cache PATH] [--machines DIR]\n\
      Usage: semon analytics tasks [--json] [--cache PATH] [--machines DIR] [--lane-map PATH] [--pilot-events PATH] [--days N] [--status STATUS] [--lane LANE] [--host HOST] [--goal-id ID] [--planned true|false|all]\n\
      Usage: semon analytics communication [--json] [--cache PATH] [--machines DIR] [--lane-map PATH] [--triage-dir PATH] [--days N] [--lane LANE] [--host HOST]\n\

@@ -400,7 +400,7 @@ pub trait ViewerAsi: Send + Sync {
 
 /// Curated analytics reports supplied by the HTTP host.
 pub trait ViewerAnalytics: Send + Sync {
-    fn spend(&self) -> Result<Value, Value>;
+    fn spend(&self, params: &BTreeMap<String, String>) -> Result<Value, Value>;
     fn completeness(&self) -> Result<Value, Value>;
     fn checkpoints(&self) -> Result<Value, Value>;
     fn owner_interactions(&self, days: u32, host: Option<&str>) -> Result<Value, Value>;
@@ -1035,11 +1035,15 @@ impl Viewer {
         }
         if matches!(
             path,
-            "/api/analytics/pilot-attempts" | TASKS_PATH | COMMUNICATION_PATH
+            "/api/analytics/spend"
+                | "/api/analytics/pilot-attempts"
+                | TASKS_PATH
+                | COMMUNICATION_PATH
         ) {
             let params = analytics_params(query)?;
             let analytics = self.analytics.as_ref().ok_or_else(unavailable)?;
             return match path {
+                "/api/analytics/spend" => analytics.spend(&params),
                 TASKS_PATH => analytics.tasks(&params),
                 COMMUNICATION_PATH => analytics.communication(&params),
                 _ => analytics.pilot_attempts(&params),
@@ -1054,7 +1058,6 @@ impl Viewer {
         }
         let analytics = self.analytics.as_ref().ok_or_else(unavailable)?;
         match path {
-            "/api/analytics/spend" => analytics.spend(),
             CHECKPOINTS_PATH => analytics.checkpoints(),
             _ => analytics.completeness(),
         }

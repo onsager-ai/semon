@@ -44,6 +44,14 @@ fn dependencies(name: &str) -> &'static [&'static str] {
         "v_step_cost" => &["fact_step", "v_price_wide", "dim_price_override"],
         "v_turn_cost" => &["fact_turn", "v_price_wide"],
         "task_usage_cost" => &["agg_task_usage", "v_price_wide"],
+        "spend_usage_cost" => &[
+            "v_step_cost",
+            "v_turn_cost",
+            "dim_session",
+            "dim_machine",
+            "dim_t3_thread",
+            "fact_t3_run",
+        ],
         "v_usage_daily_cost" => &["agg_usage_daily", "v_price_wide"],
         "v_transcript_step_cost" => &["fact_antigravity_transcript_step", "v_price_wide"],
         "v_session_cost" => &["dim_session", "v_step_cost", "v_turn_cost"],
@@ -255,6 +263,10 @@ fn register(
         db.execute_batch(&crate::read_pricing::task_usage_cost_macro())
             .map_err(classify)?;
     }
+    if required.contains("spend_usage_cost") {
+        db.execute_batch(include_str!("../spend_usage_cost.sql"))
+            .map_err(classify)?;
+    }
     db.execute_batch("SET enable_external_access=false; SET lock_configuration=true;")
         .map_err(classify)?;
     Ok(())
@@ -267,7 +279,7 @@ fn all_views() -> BTreeSet<String> {
             .iter()
             .map(|table| table.name.to_owned())
             .chain(SEMANTIC_VIEWS.iter().map(|view| view.name.to_owned()))
-            .chain(["task_usage_cost".to_owned()])
+            .chain(["task_usage_cost".to_owned(), "spend_usage_cost".to_owned()])
             .collect(),
     )
 }

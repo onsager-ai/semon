@@ -292,6 +292,7 @@ pub const FUNCTIONS: &[&str] = &[
     "list_sort",
     "struct_pack",
     "task_usage_cost",
+    "spend_usage_cost",
     "json_extract",
     "json_extract_string",
     "json_valid",

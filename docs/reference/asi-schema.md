@@ -889,6 +889,7 @@ Grain: One live exclusive step or managed Google turn for task attribution. Kind
 - `list_sort`
 - `struct_pack`
 - `task_usage_cost`
+- `spend_usage_cost`
 - `json_extract`
 - `json_extract_string`
 - `json_valid`
