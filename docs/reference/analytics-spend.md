@@ -12,6 +12,11 @@ semon analytics spend --format markdown
 With no arguments, the response uses today's UTC calendar date and hourly
 buckets. The response schema is `semon-analytics-spend/v2`.
 
+The receiver reuses the ASI result for the same inputs for up to 60 seconds
+after the query completes. A new snapshot, a UTC hour or requested calendar
+boundary, or the Antigravity quota becoming stale invalidates the result.
+Rolling totals use the query's evaluation time during that interval.
+
 | Query parameter | Accepted values |
 | --- | --- |
 | `range` | `today`, `7d`, `30d`, or `90d`. The final date is today in the requested timezone. |
@@ -50,7 +55,9 @@ range from cached to uncached input prices and stays outside the digest
 projection ratio. `digest.markdown_lines` contains the same report values in the
 CLI's Markdown format.
 
-Magpie usage and quotas share a 60-second cache. Set `SEMON_NO_MAGPIE=1` to
+Magpie usage and quotas share a 60-second cache. The first lookup for a UTC day
+waits for a fetch. An expired same-day lookup serves the cached values while a
+background refresh runs. Set `SEMON_NO_MAGPIE=1` to
 disable the lookup. `SEMON_MAGPIE_URL` and `SEMON_MAGPIE_QUOTAS_URL` override the
 HTTPS endpoints. The quota endpoint must share the usage endpoint's origin. The
 default read-header file is `~/.config/magpie/semon-read.hdr`. An alternate usage

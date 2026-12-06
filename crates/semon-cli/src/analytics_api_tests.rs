@@ -372,7 +372,7 @@ fn daily_report_matches_raw_at_boundaries_and_after_price_publications() {
     let cache = CachedSpend {
         inputs: params,
         evaluated_ms,
-        next_boundary_ms,
+        expiry_ms: next_boundary_ms,
         result: SpendResult::from_query(result).unwrap(),
         rendered: Mutex::default(),
     };
@@ -1287,10 +1287,13 @@ fn v2_billing_uses_asi_estimates_and_excludes_kiro_midpoint_from_the_digest_rati
 }
 
 #[test]
-fn parameterized_spend_queries_coalesce_and_cache_only_through_their_watermark() {
-    use std::sync::{
-        Barrier,
-        atomic::{AtomicUsize, Ordering},
+fn parameterized_spend_queries_coalesce_and_reuse_from_completion() {
+    use std::{
+        sync::{
+            Barrier,
+            atomic::{AtomicUsize, Ordering},
+        },
+        time::{Duration, Instant},
     };
 
     let cache = Mutex::new(SpendCache::default());
@@ -1303,37 +1306,180 @@ fn parameterized_spend_queries_coalesce_and_cache_only_through_their_watermark()
     let params = BTreeMap::from([("range".to_owned(), "7d".to_owned())]);
     let window = Window::parse(&params, NOW_MS).unwrap();
     let count = AtomicUsize::new(0);
-    let barrier = Barrier::new(8);
+    let callers_count = 8;
+    let barrier = Barrier::new(callers_count);
+    let completed = NOW_MS + 4_000;
     let query = || {
-        count.fetch_add(1, Ordering::SeqCst);
+        if count.fetch_add(1, Ordering::SeqCst) == 0 {
+            // Keep the query in flight until every caller has joined it.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !cache
+                .lock()
+                .unwrap()
+                .flights
+                .first()
+                .is_some_and(|flight| Arc::strong_count(flight) > callers_count)
+            {
+                assert!(
+                    Instant::now() < deadline,
+                    "callers did not join the spend flight"
+                );
+                std::thread::yield_now();
+            }
+        }
         Ok(SpendResult::from_query(QueryResult {
             snapshot: "7".to_owned(),
             asi_schema_version: 10,
             columns: vec![],
             row_count: 1,
-            rows: vec![vec![json!("watermark"), json!((NOW_MS + 250).to_string())]],
+            rows: vec![vec![json!("watermark"), json!((NOW_MS + 500).to_string())]],
             truncated: false,
             elapsed_ms: 0,
             data_notice: query::DATA_NOTICE.into(),
         })
         .unwrap())
     };
-    std::thread::scope(|scope| {
-        for _ in 0..8 {
-            scope.spawn(|| {
+    let entry = std::thread::scope(|scope| {
+        let mut callers = Vec::new();
+        for _ in 0..callers_count {
+            callers.push(scope.spawn(|| {
                 barrier.wait();
-                SpendCache::load(&cache, &window, &inputs, NOW_MS, false, query).unwrap();
-            });
+                SpendCache::load(
+                    &cache,
+                    &window,
+                    &inputs,
+                    NOW_MS,
+                    false,
+                    || Ok(completed),
+                    query,
+                )
+                .unwrap()
+            }));
         }
+        let entry = callers.pop().unwrap().join().unwrap();
+        for caller in callers {
+            assert!(Arc::ptr_eq(&entry, &caller.join().unwrap()));
+        }
+        entry
     });
     assert_eq!(count.load(Ordering::SeqCst), 1);
+    let load = |inputs: &SpendInputs, now| {
+        SpendCache::load(&cache, &window, inputs, now, false, || Ok(now), query).unwrap()
+    };
+    let expiry = completed + SPEND_REUSE_MS;
+    assert!(Arc::ptr_eq(&entry, &load(&inputs, expiry - 1)));
     let changed = SpendInputs {
         generation: 8,
         ..inputs.clone()
     };
-    SpendCache::load(&cache, &window, &changed, NOW_MS + 10, false, query).unwrap();
-    SpendCache::load(&cache, &window, &inputs, NOW_MS + 250, false, query).unwrap();
+    assert!(!Arc::ptr_eq(&entry, &load(&changed, expiry - 1)));
+    assert!(!Arc::ptr_eq(&entry, &load(&inputs, expiry)));
     assert_eq!(count.load(Ordering::SeqCst), 3);
+}
+
+#[test]
+fn spend_cache_removes_a_flight_when_query_or_clock_panics() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    let cache = Mutex::new(SpendCache::default());
+    let inputs = SpendInputs {
+        generation: 1,
+        hosts: Value::Null,
+        lanes: Value::Null,
+        quota: None,
+    };
+    let window = Window::parse(&BTreeMap::new(), NOW_MS).unwrap();
+    let load = |clock: fn() -> Result<i64, Value>, query: fn() -> Result<SpendResult, Value>| {
+        SpendCache::load(&cache, &window, &inputs, NOW_MS, true, clock, query)
+    };
+    let query = || {
+        Ok(SpendResult::from_query(QueryResult {
+            snapshot: "1".into(),
+            asi_schema_version: semon_asi::schema::ASI_SCHEMA_VERSION,
+            columns: vec![],
+            row_count: 0,
+            rows: vec![],
+            truncated: false,
+            elapsed_ms: 0,
+            data_notice: String::new(),
+        })
+        .unwrap())
+    };
+
+    assert!(catch_unwind(AssertUnwindSafe(|| load(|| Ok(NOW_MS), || panic!("query")))).is_err());
+    assert!(cache.lock().unwrap().flights.is_empty());
+    assert!(catch_unwind(AssertUnwindSafe(|| load(|| panic!("clock"), query))).is_err());
+    assert!(cache.lock().unwrap().flights.is_empty());
+
+    let entry = load(|| Ok(NOW_MS), query).unwrap();
+    let hit = load(
+        || panic!("clock on cache hit"),
+        || panic!("query on cache hit"),
+    )
+    .unwrap();
+    assert!(Arc::ptr_eq(&entry, &hit));
+    assert!(cache.lock().unwrap().flights.is_empty());
+}
+
+#[test]
+fn spend_cache_expires_at_calendar_and_quota_edges() {
+    let inputs = SpendInputs {
+        generation: 1,
+        hosts: Value::Null,
+        lanes: Value::Null,
+        quota: None,
+    };
+    let quota_edge = NOW_MS + 15_000;
+    let observed = chrono::DateTime::from_timestamp_millis(quota_edge - UTC_HOUR_MS - 1).unwrap();
+    let with_quota = SpendInputs {
+        quota: Some(json!({"fetched_at_utc": observed.to_rfc3339()})),
+        ..inputs.clone()
+    };
+    let query = || {
+        Ok(SpendResult::from_query(QueryResult {
+            snapshot: "1".into(),
+            asi_schema_version: semon_asi::schema::ASI_SCHEMA_VERSION,
+            columns: vec![],
+            row_count: 0,
+            rows: vec![],
+            truncated: false,
+            elapsed_ms: 0,
+            data_notice: String::new(),
+        })
+        .unwrap())
+    };
+    let empty = BTreeMap::new();
+    let offset_hour = BTreeMap::from([("tz".into(), "+05:30".into())]);
+    for (params, inputs, edge) in [
+        (&empty, &inputs, NOW_MS + UTC_HOUR_MS),
+        (&offset_hour, &inputs, NOW_MS + UTC_HOUR_MS / 2),
+        (&empty, &with_quota, quota_edge),
+    ] {
+        let cache = Mutex::new(SpendCache::default());
+        let load = |now, completed| {
+            SpendCache::load(
+                &cache,
+                &Window::parse(params, now).unwrap(),
+                inputs,
+                now,
+                params.is_empty(),
+                || Ok(completed),
+                query,
+            )
+            .unwrap()
+        };
+        let entry = load(edge - 5_000, edge - 1_000);
+        assert_eq!(entry.expiry_ms, edge);
+        assert!(Arc::ptr_eq(&entry, &load(edge - 1, edge - 1)));
+        assert!(!Arc::ptr_eq(&entry, &load(edge, edge)));
+        let crossed = load(edge + UTC_HOUR_MS - 1, edge + UTC_HOUR_MS);
+        if inputs.quota.is_none() {
+            assert!(!Arc::ptr_eq(
+                &crossed,
+                &load(edge + UTC_HOUR_MS, edge + UTC_HOUR_MS)
+            ));
+        }
+    }
 }
 
 #[test]
@@ -1348,7 +1494,7 @@ fn parameterized_spend_cache_keeps_recently_used_windows() {
     let entry = Arc::new(CachedSpend {
         inputs: inputs.clone(),
         evaluated_ms: NOW_MS,
-        next_boundary_ms: NOW_MS + 10,
+        expiry_ms: NOW_MS + 10,
         result: SpendResult::from_query(QueryResult {
             asi_schema_version: semon_asi::schema::ASI_SCHEMA_VERSION,
             snapshot: "1".into(),
