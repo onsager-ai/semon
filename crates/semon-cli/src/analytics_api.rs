@@ -345,6 +345,21 @@ struct SpendCache {
     flights: Vec<Arc<SpendFlight>>,
 }
 
+struct RemoveSpendFlight<'a> {
+    cache: &'a Mutex<SpendCache>,
+    flight: &'a Arc<SpendFlight>,
+}
+
+impl Drop for RemoveSpendFlight<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut cache) = self.cache.lock() {
+            cache
+                .flights
+                .retain(|running| !Arc::ptr_eq(running, self.flight));
+        }
+    }
+}
+
 impl SpendCache {
     fn hit(
         &mut self,
@@ -418,6 +433,10 @@ impl SpendCache {
             }
         };
         let entry = flight.entry.get_or_init(|| {
+            let _remove = RemoveSpendFlight {
+                cache,
+                flight: &flight,
+            };
             let result = query()?;
             let completed_ms = clock()?;
             // SQL describes the evaluation time. If the query crossed a
@@ -433,19 +452,19 @@ impl SpendCache {
                 rendered: Mutex::default(),
             });
             if entry.valid(inputs, completed_ms) {
-                cache.lock().map_err(|_| lock_error())?.save(
-                    window.clone(),
-                    Arc::clone(&entry),
-                    default,
-                );
+                let mut cache = cache.lock().map_err(|_| lock_error())?;
+                // A waiter can retry this OnceLock after the initial query
+                // panics. Only a registered flight can publish to the cache.
+                if cache
+                    .flights
+                    .iter()
+                    .any(|running| Arc::ptr_eq(running, &flight))
+                {
+                    cache.save(window.clone(), Arc::clone(&entry), default);
+                }
             }
             Ok(entry)
         });
-        cache
-            .lock()
-            .map_err(|_| lock_error())?
-            .flights
-            .retain(|running| !Arc::ptr_eq(running, &flight));
         entry.clone()
     }
 }

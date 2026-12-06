@@ -1378,6 +1378,50 @@ fn parameterized_spend_queries_coalesce_and_reuse_from_completion() {
 }
 
 #[test]
+fn spend_cache_removes_a_flight_when_query_or_clock_panics() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    let cache = Mutex::new(SpendCache::default());
+    let inputs = SpendInputs {
+        generation: 1,
+        hosts: Value::Null,
+        lanes: Value::Null,
+        quota: None,
+    };
+    let window = Window::parse(&BTreeMap::new(), NOW_MS).unwrap();
+    let load = |clock: fn() -> Result<i64, Value>, query: fn() -> Result<SpendResult, Value>| {
+        SpendCache::load(&cache, &window, &inputs, NOW_MS, true, clock, query)
+    };
+    let query = || {
+        Ok(SpendResult::from_query(QueryResult {
+            snapshot: "1".into(),
+            asi_schema_version: semon_asi::schema::ASI_SCHEMA_VERSION,
+            columns: vec![],
+            row_count: 0,
+            rows: vec![],
+            truncated: false,
+            elapsed_ms: 0,
+            data_notice: String::new(),
+        })
+        .unwrap())
+    };
+
+    assert!(catch_unwind(AssertUnwindSafe(|| load(|| Ok(NOW_MS), || panic!("query")))).is_err());
+    assert!(cache.lock().unwrap().flights.is_empty());
+    assert!(catch_unwind(AssertUnwindSafe(|| load(|| panic!("clock"), query))).is_err());
+    assert!(cache.lock().unwrap().flights.is_empty());
+
+    let entry = load(|| Ok(NOW_MS), query).unwrap();
+    let hit = load(
+        || panic!("clock on cache hit"),
+        || panic!("query on cache hit"),
+    )
+    .unwrap();
+    assert!(Arc::ptr_eq(&entry, &hit));
+    assert!(cache.lock().unwrap().flights.is_empty());
+}
+
+#[test]
 fn spend_cache_expires_at_calendar_and_quota_edges() {
     let inputs = SpendInputs {
         generation: 1,
