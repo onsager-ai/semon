@@ -1347,13 +1347,13 @@ fn v2_spend_breaks_out_scope_facts_and_comparisons() {
         .unwrap();
     assert!(standalone["workspace"].is_null() && standalone["repo"].is_null());
     assert_eq!(standalone["unpriced_tokens"], 512);
-    let legacy = report["by_lane"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|row| row["lane"] == "legacy")
-        .unwrap();
-    assert_eq!(legacy["total_tokens"], 128);
+    assert!(
+        report["by_lane"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row["lane"] != "legacy")
+    );
     let calendar = report["window"]["by_scope"]
         .as_array()
         .unwrap()
