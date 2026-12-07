@@ -576,8 +576,7 @@ impl Receiver {
         if lane_map.is_file() {
             command.env("SEMON_LANE_MAP", lane_map);
         }
-        configure(&mut command);
-        let mut child = command
+        command
             .args(["receive", "--listen", "127.0.0.1:0", "--dir"])
             .arg(dir)
             .arg("--cache")
@@ -587,7 +586,9 @@ impl Receiver {
                 "https://semon.onsager.ai",
                 "--public-url",
                 "https://tailnet.example:8737",
-            ])
+            ]);
+        configure(&mut command);
+        let mut child = command
             .env("SEMON_PRICING_REFRESH", "off")
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
