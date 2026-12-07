@@ -1278,28 +1278,45 @@ fn spend_sql_compaction_preserves_comment_boundaries_and_quoted_text() {
 
 #[test]
 fn v2_spend_resolves_only_observed_native_sessions_on_unique_hosts() {
+    assert_v2_spend_native_workspaces(false);
+}
+
+#[test]
+fn v2_spend_resolves_received_native_workspaces() {
+    assert_v2_spend_native_workspaces(true);
+}
+
+fn assert_v2_spend_native_workspaces(received: bool) {
     let dir = tempfile::tempdir().unwrap();
     let reports = Reports::new(
         AnalyticsSettings {
             cache: Some(dir.path().join("sessions-index.json")),
             ..Default::default()
         },
-        None,
+        received.then(|| dir.path().join("receiver")),
     )
     .unwrap();
-    drop(semon_sessions::analytics::initialize(&reports.index_path, None, || false).unwrap());
-    let origin = semon_sessions::read_analytics_namespace(reports.index_path.parent().unwrap())
+    let enrollment_id = received.then_some("machine-0000000000000001");
+    let index_path = if let Some(id) = enrollment_id {
+        let staged = reports.store_root.join("received-indexes").join(id);
+        std::fs::create_dir_all(&staged).unwrap();
+        semon_sessions::analytics_index_path(&staged.join("sessions-index.json"))
+    } else {
+        reports.index_path.clone()
+    };
+    drop(semon_sessions::analytics::initialize(&index_path, None, || false).unwrap());
+    let origin = semon_sessions::read_analytics_namespace(index_path.parent().unwrap())
         .unwrap()
         .unwrap();
     let identity = semon_asi::store::OriginIdentity {
-        enrollment_id: None,
+        enrollment_id: enrollment_id.map(str::to_owned),
         analytics_namespace: Some(origin.clone()),
         host_id: None,
     };
     let mut manifest = Manifest::empty();
     manifest.origin_identities.insert(origin.clone(), identity);
 
-    let index = rusqlite::Connection::open(&reports.index_path).unwrap();
+    let index = rusqlite::Connection::open(&index_path).unwrap();
     index.execute_batch(
         "WITH RECURSIVE sources(id) AS (SELECT 1 UNION ALL SELECT id + 1 FROM sources WHERE id < 1104)
          INSERT INTO files (file_id, path, dev, ino, size, mtime_ns, resume_at, head_sha256, tail_sha256,
@@ -1307,8 +1324,15 @@ fn v2_spend_resolves_only_observed_native_sessions_on_unique_hosts() {
          SELECT id, printf('/fixture/%d.jsonl', id), 0, id, 0, X'', 0, X'', X'', 0,
                 CASE WHEN id = 3 THEN '/work/awb' ELSE '/work/coase' END,
                 '{}', '{}', '{}', '{}', '{}', '{}', '{}' FROM sources;
+         INSERT INTO warehouse_source (source, origin, harness, logical_source, incarnation, carrier, ledger)
+         SELECT file_id + 1104, 'fixture', CASE WHEN file_id = 4 THEN 'codex' ELSE 'claude' END,
+                path, 1, path, '{\"offset\":0}' FROM files;
+         INSERT INTO warehouse_current (path, source)
+         SELECT carrier, source FROM warehouse_source;
          INSERT INTO dim_session (source, harness, native_id, continued, lineage)
-         SELECT file_id, 'claude', printf('native-session-%024d', file_id), 0, file_id FROM files;",
+         SELECT s.source, s.harness,
+                CASE WHEN s.harness = 'codex' THEN 'native' ELSE printf('native-session-%024d', f.file_id) END,
+                0, s.source FROM warehouse_source s JOIN files f ON f.path = s.carrier;",
     ).unwrap();
     drop(index);
 
@@ -1325,7 +1349,11 @@ fn v2_spend_resolves_only_observed_native_sessions_on_unique_hosts() {
          INSERT INTO dim_session SELECT * REPLACE ('awb' AS session_uid,
              'native-session-000000000000000000000003' AS native_session_id) FROM dim_session WHERE session_uid = 's';
          INSERT INTO fact_step SELECT * REPLACE ('awb-step' AS step_uid, 'awb' AS session_uid, 7.0 AS exact_usd)
-         FROM fact_step WHERE step_uid = 'shared';",
+         FROM fact_step WHERE step_uid = 'shared';
+         INSERT INTO dim_t3_thread VALUES
+             ('host', 'child', 'codex', TIMESTAMP '2026-12-03', '/work/child', 'org/repo');
+         UPDATE fact_t3_run SET thread_id = 'child' WHERE run_id = 'c-run';
+         UPDATE fact_t3_run SET provider = 'claudeAgent' WHERE run_id = 's-run';",
     ).unwrap();
     for table in ["dim_machine", "dim_session"] {
         db.execute(&format!("UPDATE {table} SET machine_key = ?"), [&origin])
@@ -1375,14 +1403,66 @@ fn v2_spend_resolves_only_observed_native_sessions_on_unique_hosts() {
     };
     assert_eq!(by_lane(&attributed, "Coase"), Some(5.0));
     assert_eq!(by_lane(&attributed, "agent-workbench"), Some(7.0));
-    let coase = attributed["by_scope"]
+    assert!(
+        attributed["by_lane"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| { row["lane"] == "Coase" && row["exact_usd"] == 5.0 })
+    );
+    for rows in [
+        &attributed["by_scope"],
+        &attributed["window"]["by_scope"],
+        &attributed["by_scope_model"],
+    ] {
+        let rows = rows.as_array().unwrap();
+        let coase = rows
+            .iter()
+            .find(|row| row["workspace"] == "/work/coase")
+            .unwrap();
+        assert_eq!(coase["repo"], "github.com/onsager-ai/agent-workbench");
+        assert_eq!(coase["usd_est"], 5.0);
+        assert!(coase["thread_id"].is_null());
+        assert!(
+            rows.iter()
+                .any(|row| { row["workspace"] == "/work/repo" && row["thread_id"] == "codex" })
+        );
+        assert!(!rows.iter().any(|row| row["workspace"] == "/work/child"));
+    }
+    for (rows, totals) in [
+        (&attributed["by_scope"], &attributed["totals"]["today"]),
+        (
+            &attributed["by_scope_model"],
+            &attributed["totals"]["today"],
+        ),
+        (
+            &attributed["window"]["by_scope"],
+            &attributed["window"]["current"],
+        ),
+    ] {
+        assert_spend_sums(rows, totals, &["total_tokens", "unpriced_tokens"]);
+    }
+    for (rows, totals) in [
+        (&attributed["by_scope"], &attributed["totals"]["today"]),
+        (
+            &attributed["window"]["by_scope"],
+            &attributed["window"]["current"],
+        ),
+    ] {
+        assert_spend_sums(rows, totals, &["exact_usd", "exact_plus_proxy_usd"]);
+    }
+    let model_usd: f64 = attributed["by_scope_model"]
         .as_array()
         .unwrap()
         .iter()
-        .find(|row| row["workspace"] == "/work/coase")
-        .unwrap();
-    assert_eq!(coase["exact_usd"], 5.0);
-    assert!(coase["thread_id"].is_null());
+        .filter_map(|row| row["usd_est"].as_f64())
+        .sum();
+    assert_eq!(
+        model_usd,
+        attributed["totals"]["today"]["exact_plus_proxy_usd"]
+            .as_f64()
+            .unwrap()
+    );
     let no_map = query(&SpendInputs {
         lanes: Value::Null,
         ..inputs.clone()

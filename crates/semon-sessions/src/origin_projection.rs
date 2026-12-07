@@ -112,7 +112,9 @@ impl SqliteAnalyticsInput {
 
     /// Look up project attribution from index metadata when a billing fact has
     /// no T3 workspace. Multiple source files must agree on the native working
-    /// directory before it can identify a project.
+    /// directory before it can identify a project. Warehouse source IDs and
+    /// file IDs are allocated independently. Use their current path binding
+    /// and the committed offset, as the Catalog does.
     pub fn session_workspace(
         &self,
         harness: &str,
@@ -120,7 +122,10 @@ impl SqliteAnalyticsInput {
     ) -> rusqlite::Result<Option<String>> {
         self.connection
             .prepare_cached(
-                "SELECT min(f.cwd) FROM dim_session d JOIN files f ON d.source = f.file_id
+                "SELECT min(f.cwd) FROM dim_session d
+                 JOIN warehouse_current c ON c.source = d.source
+                 JOIN warehouse_source s ON s.source = c.source AND s.carrier = c.path
+                 JOIN files f ON f.path = c.path AND f.resume_at = json_extract(s.ledger, '$.offset')
                  WHERE d.harness = ?1 AND d.native_id = ?2 AND f.cwd <> ''
                  HAVING min(f.cwd) = max(f.cwd)",
             )?
