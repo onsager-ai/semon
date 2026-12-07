@@ -46,8 +46,9 @@ For `?range=7d&tz=UTC`, the top-level bounds are `[D - 6 days, A)` and
 
 ## Budget-alert fields
 
-Use existing `agg_task_usage` and `agg_usage_daily` facts and the report's
-pricing and scope resolution. The ASI Parquet schema stays unchanged.
+Use existing `agg_task_usage`, `agg_usage_daily`, and `fact_turn` (via
+`_asi_spend_turn_cost`) as read inputs, with the report's pricing and scope
+resolution. The ASI Parquet schema stays unchanged.
 
 1. **UTC calendar day.** `totals.today` reports elapsed UTC-day spend with the
    declared window and the verified and estimated amounts below.
@@ -58,29 +59,44 @@ pricing and scope resolution. The ASI Parquet schema stays unchanged.
 3. **Verified and estimated spend.** Add the following to `totals.today`,
    `totals.prev_7d`, and hourly attribution buckets.
 
-   | Field | Calculation |
-   | --- | --- |
-   | `verified_usd` | Exact catalog or override metered step spend (`NOT is_turn AND method = 'exact'`). |
-   | `estimate_components.metered_proxy_usd` | Metered point estimates (`NOT is_turn AND method LIKE 'proxy:%'`). |
-   | `estimate_components.subscription_list_usd` | Subscription list-rate point estimates (`is_turn AND NOT cache_unknown`). |
-   | `estimate_usd` | Sum of the two estimate components. |
-   | `combined_usd` | `verified_usd + estimate_usd`. |
-   | `cache_unknown_usd_range` | Sum of eligible lower and upper USD endpoints as `[low, high]`, or `null` when no row has both rates. |
-   | `unpriced_steps`, `unpriced_tokens` | Preserve the existing spend report counting rules. |
+   | Field | Calculation | Rows |
+   | --- | --- | --- |
+   | `verified_usd` | `COALESCE(SUM(exact), 0.0)` | `NOT is_turn AND exact IS NOT NULL` |
+   | `estimate_components.metered_proxy_usd` | `COALESCE(SUM(estimate), 0.0)` | `NOT is_turn AND exact IS NULL AND NOT cache_unknown AND estimate IS NOT NULL` |
+   | `estimate_components.subscription_list_usd` | `COALESCE(SUM(estimate), 0.0)` | `is_turn AND NOT cache_unknown AND estimate IS NOT NULL` |
+   | `estimate_usd` | `metered_proxy_usd + subscription_list_usd` | The two estimate partitions above |
+   | `combined_usd` | `verified_usd + estimate_usd` | All three point-amount partitions above |
+   | `cache_unknown_usd_range` | `[SUM(low), SUM(high)]`, or `null` when no row qualifies | `cache_unknown AND method = 'range'` |
+   | `unpriced_steps` | `COALESCE(SUM(row_count), 0)` | `NOT is_turn AND usd IS NULL` |
+   | `unpriced_tokens` | `COALESCE(SUM(tokens), 0)` | `usd IS NULL` |
 
-   Sum available point amounts, using zero for empty sums. Keep cache-unknown
-   ranges outside point amounts. Classify subscription turns separately before
-   aggregating the new fields. Executed-model turns can receive `method = 'exact'`
-   in [spend pricing](../../crates/semon-asi/src/spend_usage_cost.sql). The
-   existing `pricing_coverage.*.by_method.exact` is a pricing-method count.
-   Consumers should use `verified_usd` for verified metered spend.
+   Like `metered_exact_usd`, `verified_usd` sums exact catalog or override
+   spend for metered steps and excludes gateway proxies and subscription turns.
+   [Read pricing](../../crates/semon-asi/src/read_pricing.rs) excludes
+   `onsager/codex/*`, `onsager/auto/*`, and `group/auto-*` from `exact`.
+   The metered estimate partition includes point estimates for those gateway
+   models and fallback-estimated metered steps. The partitions count every
+   metered point amount once. Align
+   [spend pricing](../../crates/semon-asi/src/spend_usage_cost.sql) with that
+   boundary by classifying priced `is_alias` rows (`group/auto-*` and
+   `onsager/auto/*`) under `proxy:*`.
+
+   For subscription turns, `estimate` includes list-priced amounts reported
+   by `antigravity_list_usd` and digest-rate fallback amounts. Executed-model
+   turns can have `method = 'exact'` and belong to the subscription estimate
+   partition when priced. `pricing_coverage.*.by_method.exact` is an aggregate
+   object with `tokens`, `usd_est`, `usd_range`, `cache_unknown_usd_range`,
+   `cache_unknown_tokens`, and `cache_unknown_steps`. Use `verified_usd` for
+   verified metered spend. The unpriced counts continue to use the existing
+   `usd`-based counting rules.
 4. **Hourly attribution.** `hourly_attribution` covers `[D, A)` even when the
    requested calendar window differs. Emit elapsed UTC hours in chronological
    order, including empty hours. `bucket` is the UTC hour's ISO 8601 start.
    `start` and `end` are the bucket bounds, with the current hour clipped to
-   `A`. Mark that bucket `partial: true`. At an exact hour boundary, omit the
-   new zero-length bucket. Each bucket has the costs and counts above plus
-   `total_tokens`, `priced_steps`, and `top_scopes`.
+   `A`. Mark that bucket `partial: true` and completed buckets `partial: false`,
+   as in `window.buckets`. At an exact hour boundary, omit the new zero-length
+   bucket. Each bucket has the costs and counts above plus `total_tokens`,
+   `priced_steps`, and `top_scopes`.
 
    Derive hourly groups from `compact_facts` in the
    [spend breakdown query](../../crates/semon-cli/src/analytics_spend_breakdowns.sql).
@@ -106,16 +122,27 @@ one pricing input set, and one `as_of` per publish pass.
 Write under `{store_root}/analytics/published/spend/` with mode `0700` on the
 spend directory and `0600` on each file. Each JSON envelope carries
 `schema_version` (initially `1` for this file format), `manifest_generation`,
-`as_of`, `generated_at`, and `payload` (the spend `v2` response). Set `as_of`
-once before querying and `generated_at` when rendering completes. Prepare all
-three sibling `.tmp` files and call `sync_all()` on each before replacing the
-published files with `fs::rename()`. Call `sync_dir()` on the containing
-directory. Each rename is atomic. Separate route requests can observe adjacent
+`as_of`, `generated_at`, `payload` (the spend `v2` response), and `route_inputs`.
+During publication, use
+[the route query](../../crates/semon-cli/src/analytics_spend_routes.sql) to
+produce the UTC-today `RoutePayload` and extend it to include the compact
+today and week (`prev_7d`) method summaries used by the billing overlay.
+Retain the harness, model, method, cache status, and cost aggregates in those
+summaries for route attribution and subscription valuation.
+Store the route payload and both summaries in `route_inputs` alongside
+`payload` in the same file. Set `as_of` once before querying and `generated_at`
+when rendering completes. Prepare all three sibling `.tmp` files and call
+`sync_all()` on each before replacing the published files with `fs::rename()`.
+Call `sync_dir()` on the containing directory. Each rename is atomic.
+Separate route requests can observe adjacent
 publish passes during replacement, and a completed pass uses the same `as_of`
 and generation across all three files.
 
 **Option A (primary).** Publish from `semon analytics materialize --watch`
 under `analytics.lock`, using its thermal pause and resume and systemd watchdog.
+Use the same local quota cache path as the receiver. Preserve existing lane-map
+input behavior until the separately queued removal of deprecated `by_lane`
+fields and their lane-map input.
 Publish the initial set once inputs are ready. Coalesce materialization and
 price changes on a 300-second debounce. Refresh at least every 300 seconds in
 steady state and schedule a refresh at UTC hour and day rollover, even with
@@ -129,14 +156,15 @@ background loop in `semon receive`. Use one publisher per store.
 ## HTTP serving and freshness
 
 After existing authorization and parameter validation, normalize defaults and
-match the canonical UTC shapes. Bare requests, `?range=today`, `?tz=UTC`,
+match only `range=today|7d|30d` with `tz=UTC` and the corresponding default
+granularity. Bare requests, `?range=today`, `?tz=UTC`,
 `?range=today&tz=UTC`, and `?range=today&granularity=hour&tz=UTC` all read
 `today-utc.json`. Normalize the omitted granularity on `7d` and `30d` to `day`.
-An explicit `date` or `from`/`to` can reuse an existing snapshot when its
-resolved dates, timezone, and granularity match the payload. Preserve the
-request's selector metadata when reusing that payload. Other explicit dates
-and spans, non-UTC timezones, `90d`, and noncanonical granularities use the
-existing bounded live DuckDB path.
+Explicit `?date=` and `?from=&to=` queries, non-UTC timezones, `range=90d`,
+and noncanonical granularities use the bounded DuckDB path and report
+`served_from: "live_query"`. This keeps `?date=<yesterday>&tz=UTC` from
+returning a stale partial-day snapshot across UTC rollover while the publisher
+is paused.
 
 Canonical reads load the published file through a `FileStamp`-keyed in-memory
 `Arc` cache. Target under 10 ms of receiver handling time even on the first read
@@ -147,7 +175,9 @@ time, windows, and projections fixed.
 
 Expose `as_of`, `generated_at`, `snapshot_age_seconds`, `stale`,
 `stale_after_seconds`, and `served_from` at the HTTP response root alongside
-the existing fields. `snapshot_age_seconds` is elapsed time since `as_of`,
+the existing fields. Root `generated_at_utc` remains equal to `as_of`, the
+evaluation time used by existing `v2` consumers. `generated_at` records
+render completion time. `snapshot_age_seconds` is elapsed time since `as_of`,
 clamped at zero. Set `stale` when age exceeds `stale_after_seconds` (default
 900). Use `served_from: "published_snapshot"` for disk-backed responses and
 `"live_query"` for the bounded query path, with the live result's evaluation
@@ -155,13 +185,18 @@ and completion times. During a delayed publish, serve the last good snapshot
 with HTTP 200 and flag it when stale, including across UTC rollover. Use HTTP
 503 with `detail: "snapshot_uninitialized"` only when the canonical snapshot
 file has yet to be published. Report unreadable or invalid files and keep
-serving the last good cached snapshot when available. Return HTTP 500 if an
-invalid or unreadable file leaves no usable snapshot.
+serving the last good cached snapshot when available. Return HTTP 500 with
+`code: "internal_error"` and `detail: "snapshot_corrupt"` if an invalid or
+unreadable file leaves no usable snapshot. Add the `snapshot_corrupt` detail
+mapping in [`asi_reply`](../../crates/semon-sessions/src/viewer.rs).
 
-Keep external cash and quota reconciliation in
-[the gateway overlay](../../crates/semon-cli/src/analytics_magpie.rs) outside
-the on-disk snapshot. Serve the applicable cached overlay or `null` while
-refreshing asynchronously. HTTP snapshot reads never wait for outbound HTTPS.
+At HTTP serve time, `semon receive` applies the
+[external gateway overlay](../../crates/semon-cli/src/analytics_magpie.rs)
+in memory over `payload` and `route_inputs`. The overlay is non-blocking and
+uses cached gateway data or `null` while refreshing asynchronously. Target
+under 1 ms for the overlay with zero DuckDB queries. Update `by_route`,
+`billing_headline.metered_cash`, `billing_headline.subscription_list_equivalent`,
+`quota_headroom`, and `digest.markdown_lines` in the served response.
 
 ## Observability and rollout
 
@@ -176,11 +211,13 @@ Seed all three files before enabling canonical snapshot serving. Extend
 `served_from`, freshness, and declared bounds for the default and canonical
 aliases. Exercise the first read after receiver restart and confirm it succeeds
 within the read target before DuckDB warmup, with an ad-hoc query still using
-the live path. Check HTTP 503 on an uninitialized store. Verify a paused
-publisher serves the last good result through rollover and sets `stale` after
-900 seconds without advancing `as_of`. If verification fails, redeploy the
-previous receiver and materializer builds. Leave the derived files in place
-and preserve the ASI store.
+the live path. Check HTTP 503 on an uninitialized store and HTTP 500 on a
+corrupt snapshot with no usable cached copy. Verify a paused publisher serves
+the last good result through rollover and sets `stale` after 900 seconds
+without advancing `as_of`. Confirm an explicit UTC date for yesterday uses the
+live path across that rollover. If verification fails, redeploy the previous
+receiver and materializer builds. Leave the derived files in place and preserve
+the ASI store.
 
 ## Review alignment points
 
