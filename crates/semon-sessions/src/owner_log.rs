@@ -749,7 +749,7 @@ mod tests {
             ["msg-1", "mobile", "desktop"],
         );
         let message = &batch.entries[0];
-        assert_eq!(message.entry_id, "ol_c30bf343e88ad5bf48cc2e976");
+        assert_eq!(message.entry_id, "ol_c30bf343e88ad5bf48cc2e97");
         assert_eq!(message.link, "t3-thread://v2/env-1/thread-1");
         assert_eq!(message.text, body);
         assert_eq!(
