@@ -20,6 +20,8 @@ mod analytics_owner_interactions;
 #[cfg(feature = "asi-query")]
 mod analytics_spend;
 #[cfg(feature = "asi-query")]
+mod analytics_spend_snapshots;
+#[cfg(feature = "asi-query")]
 mod analytics_spend_window;
 #[cfg(feature = "asi-query")]
 mod analytics_t3_snapshots;
@@ -237,6 +239,8 @@ enum AsiFormat {
 struct MaterializeArgs {
     home: HomeArgs,
     watch: Option<Box<materialize::WatchOptions>>,
+    #[cfg(feature = "asi-query")]
+    publish_spend: bool,
     input_budget: semon_sessions::InputBudget,
     max_batches: Option<NonZeroUsize>,
     max_wall_time: Option<Duration>,
@@ -604,6 +608,7 @@ fn parse_materialize_args(
 ) -> Result<MaterializeArgs, String> {
     let mut home = HomeArgs::default();
     let mut watch = false;
+    let mut publish_spend = false;
     let mut watch_options = materialize::WatchOptions::default();
     let mut watch_flag = None;
     let mut thermal_threshold = false;
@@ -629,6 +634,7 @@ fn parse_materialize_args(
         }
         match argument.as_str() {
             "--watch" => watch = true,
+            "--publish-spend" => publish_spend = true,
             "--debounce-secs"
             | "--poll-secs"
             | "--local-scan-secs"
@@ -746,6 +752,14 @@ fn parse_materialize_args(
         }
     }
     home.check()?;
+    if publish_spend {
+        if !cfg!(feature = "asi-query") {
+            return Err("--publish-spend requires a build with asi-query".into());
+        }
+        if watch || max_batches.is_some() || max_wall_time.is_some() || t3_db.is_some() {
+            return Err("--publish-spend requires an unbounded native materialize one-shot".into());
+        }
+    }
     if !watch && let Some(flag) = watch_flag {
         return Err(format!("{flag} requires --watch"));
     }
@@ -813,6 +827,8 @@ fn parse_materialize_args(
     Ok(MaterializeArgs {
         home,
         watch: watch.then(|| Box::new(watch_options)),
+        #[cfg(feature = "asi-query")]
+        publish_spend,
         input_budget,
         max_batches,
         max_wall_time,
@@ -1817,7 +1833,8 @@ fn run_receive(args: ReceiveArgs) -> Result<(), String> {
             );
             #[cfg(feature = "asi-query")]
             let viewer = {
-                let reports = analytics_api::Reports::new(analytics, Some(options.dir.clone()))?;
+                let reports = analytics_api::Reports::new(analytics, Some(options.dir.clone()))?
+                    .with_published_spend();
                 #[cfg(unix)]
                 let reports = {
                     let reports = reports.with_warm_workers(query_workers);
@@ -2408,6 +2425,7 @@ fn run_materialize(mut args: MaterializeArgs) -> Result<(), String> {
     config.interval = Duration::ZERO;
     config.retirement = semon_sessions::analytics_writer::RetirementSchedule::BeforeCompaction;
     let started = Instant::now();
+    let as_of_ms = semon_asi::Clock::now_ms(&semon_asi::SystemClock);
     let stop = semon_push::Stop::new();
     let control = semon_sessions::ProgressControl {
         stop: Some(stop.flag()),
@@ -2437,6 +2455,29 @@ fn run_materialize(mut args: MaterializeArgs) -> Result<(), String> {
         writer.stop_and_join();
     }
     report(batches);
+    let complete_at = (batches.is_none()
+        && !stop.is_stopped()
+        && args
+            .max_wall_time
+            .is_none_or(|limit| started.elapsed() < limit))
+    .then_some(as_of_ms);
+    materialize::record_watermark(
+        &store_root,
+        args.lock_wait,
+        || stop.is_stopped(),
+        complete_at,
+    )
+    .map_err(|error| format!("recording materialization watermark: {error}"))?;
+    #[cfg(feature = "asi-query")]
+    if args.publish_spend {
+        if complete_at.is_none() {
+            return Err("spend publication needs a complete materialization".into());
+        }
+        let publisher = materialize::spend_publisher(options.cache, None)?;
+        if !materialize::publish_spend(&publisher, &store_root, args.lock_wait, &stop, || true)? {
+            return Err("spend publication needs a matched materialization watermark".into());
+        }
+    }
     Ok(())
 }
 
@@ -3505,7 +3546,7 @@ fn native_home_options() -> String {
 fn analytics_usage() -> String {
     let home_options = native_home_options();
     format!(
-        "Usage: semon analytics materialize [--watch | [--max-batches N] [--max-wall-secs SECS]] [--lock-wait-secs SECS] [--batch-sessions N] [--batch-steps N] [--machines DIR [--no-local] [--exclude-machine ID_OR_NAME]...] [--since DURATION | --all] {home_options} [--claude-json PATH] [--proc-root PATH] [--cache PATH] [--facts FILE]\n\
+        "Usage: semon analytics materialize [--watch | --publish-spend | [--max-batches N] [--max-wall-secs SECS]] [--lock-wait-secs SECS] [--batch-sessions N] [--batch-steps N] [--machines DIR [--no-local] [--exclude-machine ID_OR_NAME]...] [--since DURATION | --all] {home_options} [--claude-json PATH] [--proc-root PATH] [--cache PATH] [--facts FILE]\n\
      Admits native logs to each selected Event Index, then materializes the committed warehouses.\n\
      --machines DIR adds enrolled machines from DIR/machines/ to the same Analytics Store. It skips received copies of this host by owner name or hostname.\n\
      --no-local leaves the local Event Index alone. Repeat --exclude-machine to skip received machines by ID, owner name or hostname. Both flags require --machines.\n\
@@ -3584,7 +3625,7 @@ fn usage() -> String {
          Usage: semon query TOOL [ARGUMENTS] [--json] [--since DURATION | --all] [home options as for sessions, and --machine DIR]\n\
          The agent read surface over native session evidence. `semon query` alone lists each tool's arguments.\n\
          \n\
-         Usage: semon analytics materialize [--watch | [--max-batches N] [--max-wall-secs SECS]] [--lock-wait-secs SECS] [--batch-sessions N] [--batch-steps N] [--machines DIR [--no-local] [--exclude-machine ID_OR_NAME]...] [--since DURATION | --all] [home options as for sessions]\n\
+         Usage: semon analytics materialize [--watch | --publish-spend | [--max-batches N] [--max-wall-secs SECS]] [--lock-wait-secs SECS] [--batch-sessions N] [--batch-steps N] [--machines DIR [--no-local] [--exclude-machine ID_OR_NAME]...] [--since DURATION | --all] [home options as for sessions]\n\
          Explicitly admits native logs and materializes analytics from the selected Event Index warehouses. Nothing starts this writer by default.\n\
          Batch limits default to 64 sessions and 8192 steps; an oversize session stays whole. Limits are positive and at most min(usize::MAX, i64::MAX).\n\
          \n\
@@ -3698,6 +3739,8 @@ mod tests {
             Command::Materialize(MaterializeArgs {
                 home: HomeArgs::default(),
                 watch: watch.then(Box::default),
+                #[cfg(feature = "asi-query")]
+                publish_spend: false,
                 input_budget: semon_sessions::InputBudget {
                     max_sessions: 1,
                     max_steps: 1,
@@ -3874,6 +3917,8 @@ mod tests {
                 ..Default::default()
             },
             watch: None,
+            #[cfg(feature = "asi-query")]
+            publish_spend: false,
             input_budget: semon_sessions::InputBudget {
                 max_sessions: 16,
                 max_steps: 4096,

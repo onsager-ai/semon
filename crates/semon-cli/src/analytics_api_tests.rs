@@ -1904,7 +1904,39 @@ fn v2_billing_reports_a_pure_cache_unknown_route_as_a_band() {
         spend_routes_request(NOW_MS, &inputs, &manifest),
     ))
     .map(Arc::new);
+    let mut cold = render_spend(
+        &result,
+        &window,
+        NOW_MS,
+        None,
+        &analytics_magpie::Billing::default(),
+    )
+    .unwrap();
+    let routes = spend_routes(&run_fixture_query(
+        &db,
+        spend_routes_request(NOW_MS, &inputs, &manifest),
+    ))
+    .unwrap();
+    let mut routes = analytics_spend::RouteInputs::new(routes);
+    routes.summarize(&result.detail);
+    let routes: analytics_spend::RouteInputs =
+        serde_json::from_value(serde_json::to_value(routes).unwrap()).unwrap();
+    let before = cold.clone();
+    let mut billing = billing;
+    billing.quota = vec![json!({"label": "Fixture quota", "summary": "75% remaining"})];
+    routes.apply(&mut cold, &billing);
     let report = render_spend(&result, &window, NOW_MS, None, &billing).unwrap();
+    assert_eq!(cold, report);
+    for path in [
+        "/by_route",
+        "/billing_headline/metered_cash",
+        "/billing_headline/subscription_list_equivalent",
+        "/quota_headroom",
+        "/digest/markdown_lines",
+    ] {
+        assert_ne!(before.pointer(path), report.pointer(path), "{path}");
+    }
+
     assert_eq!(
         report["billing_headline"]["metered_cash"]["today_usd"],
         64.0
@@ -2984,4 +3016,276 @@ fn truncated_snapshot_does_not_refresh_even_if_generation_drifted() {
     .unwrap_err();
     assert_eq!(error, unavailable("snapshot"));
     assert_eq!(attempts, 1);
+}
+
+#[test]
+fn published_spend_uses_a_fixed_watermark_through_utc_rollover() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(FIXTURE).unwrap();
+    register_fixture_spend(&db);
+    let manifest = Manifest::empty();
+    let inputs = SpendInputs {
+        price_fingerprint: 0,
+        spend_fingerprint: 0,
+        hosts: Value::Null,
+        lanes: Value::Null,
+        quota: None,
+    };
+    let midnight = NOW_MS + 12 * HOUR_MS;
+    let as_of = midnight - 15 * 60 * 1000;
+    let render = |evaluated_at, params: BTreeMap<String, String>| {
+        let clock = SpendClock {
+            evaluated_at,
+            as_of,
+        };
+        let window = Window::parse(&params, evaluated_at).unwrap();
+        let request = spend_request_at(clock, &inputs, &manifest, &window);
+        assert!(request.query.len() <= query::MAX_SQL_BYTES);
+        query::check_sql(&db, &request.query).unwrap();
+        let result = SpendResult::from_query(run_fixture_query(&db, request)).unwrap();
+        let billing = analytics_magpie::Billing::default();
+        let report = render_spend_at(&result, &window, clock, None, None, &billing).unwrap();
+        crate::analytics_spend_snapshots::freshness(report, evaluated_at, as_of)
+    };
+    let before = render(midnight - 1, BTreeMap::new());
+    let boundary = render(midnight, BTreeMap::new());
+    let after = render(midnight + 1000, BTreeMap::new());
+    assert!(before["totals"]["today"]["total_tokens"].as_u64().unwrap() > 0);
+    assert_eq!(after["totals"]["today"]["total_tokens"], 0);
+    assert_eq!(after["hourly_attribution"], json!([]));
+    assert_eq!(after["as_of"], before["as_of"]);
+    assert_ne!(after["evaluated_at"], before["evaluated_at"]);
+    assert_eq!(boundary["snapshot_age_seconds"], 900);
+    assert_eq!(boundary["stale"], false);
+    assert_eq!(after["snapshot_age_seconds"], 901);
+    assert_eq!(after["stale"], true);
+    assert_eq!(after["window"]["start"], json!(timestamp(midnight)));
+    assert_eq!(after["window"]["end"], json!(timestamp(as_of)));
+
+    let dated_params = BTreeMap::from([("date".into(), "2026-12-03".into())]);
+    let dated = render(midnight + 1000, dated_params.clone());
+    let window = Window::parse(&dated_params, midnight + 1000).unwrap();
+    assert!(Canonical::of(&window).is_none());
+    assert_eq!(dated["served_from"], "live_query");
+    assert_eq!(dated["window"]["end"], after["as_of"]);
+    assert_eq!(
+        dated["window"]["current"]["total_tokens"],
+        before["window"]["current"]["total_tokens"]
+    );
+}
+
+/// Check the vocabulary used by the additive spend schema without a runtime
+/// schema dependency. An added assertion keyword must be handled here.
+fn matches_spend_schema(value: &Value, schema: &Value, root: &Value) -> bool {
+    schema
+        .as_object()
+        .unwrap()
+        .iter()
+        .all(|(key, rule)| match key.as_str() {
+            "$schema" | "title" | "$defs" => true,
+            "$ref" => matches_spend_schema(
+                value,
+                root.pointer(rule.as_str().unwrap().strip_prefix('#').unwrap())
+                    .unwrap(),
+                root,
+            ),
+            "anyOf" => rule
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|schema| matches_spend_schema(value, schema, root)),
+            "const" => value == rule,
+            "enum" => rule.as_array().unwrap().contains(value),
+            "type" => {
+                let has_type = |kind: &Value| match kind.as_str().unwrap() {
+                    "object" => value.is_object(),
+                    "array" => value.is_array(),
+                    "string" => value.is_string(),
+                    "number" => value.is_number(),
+                    "integer" => value.as_i64().is_some() || value.as_u64().is_some(),
+                    "boolean" => value.is_boolean(),
+                    "null" => value.is_null(),
+                    kind => panic!("unsupported spend schema type {kind}"),
+                };
+                rule.as_array()
+                    .map_or_else(|| has_type(rule), |kinds| kinds.iter().any(has_type))
+            }
+            "required" => rule
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|key| value.get(key.as_str().unwrap()).is_some()),
+            "properties" => rule.as_object().unwrap().iter().all(|(key, schema)| {
+                value
+                    .get(key)
+                    .is_none_or(|item| matches_spend_schema(item, schema, root))
+            }),
+            "items" => value.as_array().is_none_or(|items| {
+                items
+                    .iter()
+                    .all(|item| matches_spend_schema(item, rule, root))
+            }),
+            "minimum" => value.as_f64().is_none_or(|v| v >= rule.as_f64().unwrap()),
+            "minItems" => value
+                .as_array()
+                .is_none_or(|v| v.len() as u64 >= rule.as_u64().unwrap()),
+            "maxItems" => value
+                .as_array()
+                .is_none_or(|v| v.len() as u64 <= rule.as_u64().unwrap()),
+            "pattern" if rule == "Z$" => value.as_str().unwrap().ends_with('Z'),
+            "format" if rule == "date-time" => {
+                chrono::DateTime::parse_from_rfc3339(value.as_str().unwrap()).is_ok()
+            }
+            _ => panic!("unsupported spend schema assertion {key}={rule}"),
+        })
+}
+
+#[test]
+fn published_spend_files_match_the_golden_envelopes_and_additive_schema() {
+    use crate::analytics_spend_snapshots::{Envelope, publish};
+
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(FIXTURE).unwrap();
+    db.execute_batch(
+        "DELETE FROM fact_step WHERE step_uid NOT IN ('midnight', 'proxy', 'unpriced');
+         UPDATE fact_step SET exact_usd = 7.0 WHERE step_uid = 'midnight';
+         UPDATE fact_step SET ts = TIMESTAMP '2026-12-03 01:10:00',
+             model_key = 'group/auto-gpt-6.1-sol', proxy_usd = 14.0
+         WHERE step_uid = 'proxy';
+         UPDATE fact_step SET ts = TIMESTAMP '2026-12-03 01:15:00',
+             model_key = 'claude-opus-5-5', input_tokens = 1000000, proxy_usd = 2.1
+         WHERE step_uid = 'unpriced';
+         INSERT INTO fact_step SELECT * REPLACE (
+             'missing-rate' AS step_uid, TIMESTAMP '2026-12-03 01:20:00' AS ts,
+             'unknown-model' AS model_key, 16 AS input_tokens, false AS cache_unknown,
+             NULL AS exact_usd
+         ) FROM fact_step WHERE step_uid = 'midnight';
+         INSERT INTO fact_step SELECT * REPLACE (
+             'prior-' || step_uid AS step_uid, ts - INTERVAL '1 day' AS ts, '2026-12-02' AS dt
+         ) FROM fact_step;
+         DELETE FROM fact_turn WHERE turn_uid <> 'managed';
+         UPDATE fact_turn SET started_at = TIMESTAMP '2026-12-03 00:30:00', usd_est = 7.0;
+         INSERT INTO fact_turn SELECT * REPLACE (
+             'prior-turn' AS turn_uid, 'prior-run' AS run_id,
+             started_at - INTERVAL '1 day' AS started_at, '2026-12-02' AS dt
+         ) FROM fact_turn;",
+    )
+    .unwrap();
+    register_fixture_spend(&db);
+    let root = tempfile::tempdir().unwrap();
+    let mut manifest = Manifest::empty();
+    manifest.generation = 1;
+    let analytics = root.path().join("analytics");
+    fs::create_dir(&analytics).unwrap();
+    fs::write(
+        analytics.join("manifest.json"),
+        serde_json::to_vec(&manifest).unwrap(),
+    )
+    .unwrap();
+    let lock = semon_asi::WriterLock::acquire(root.path()).unwrap();
+    let evaluated_at = "2026-12-03T01:30:00.000Z";
+    let generated_at = "2026-12-03T01:30:02.000Z";
+    let evaluated_ms = chrono::DateTime::parse_from_rfc3339(evaluated_at)
+        .unwrap()
+        .timestamp_millis();
+    lock.write_materialize_watermark(evaluated_ms).unwrap();
+    let watermark = MaterializeWatermark::matched(root.path(), &manifest)
+        .unwrap()
+        .unwrap();
+    let clock = SpendClock {
+        evaluated_at: evaluated_ms,
+        as_of: watermark.as_of_ms,
+    };
+    let inputs = SpendInputs {
+        price_fingerprint: 0,
+        spend_fingerprint: 0,
+        hosts: Value::Null,
+        lanes: Value::Null,
+        quota: None,
+    };
+    let route_steps = spend_routes(&run_fixture_query(
+        &db,
+        spend_routes_request_at(clock, &inputs, &manifest),
+    ))
+    .unwrap();
+    let mut routes = analytics_spend::RouteInputs::new(route_steps);
+    let reports = Canonical::ALL.map(|key| {
+        let window = key.window(clock.evaluated_at).unwrap();
+        let result = SpendResult::from_query(run_fixture_query(
+            &db,
+            spend_request_at(clock, &inputs, &manifest, &window),
+        ))
+        .unwrap();
+        if matches!(key, Canonical::Today) {
+            routes.summarize(&result.detail);
+        }
+        let payload = render_spend_at(
+            &result,
+            &window,
+            clock,
+            None,
+            Some(routes.steps()),
+            &analytics_magpie::Billing::default(),
+        )
+        .unwrap();
+        (key, payload)
+    });
+    let envelopes = reports.map(|(key, payload)| {
+        (
+            key,
+            Envelope::new(&watermark, evaluated_at, generated_at, payload, &routes),
+        )
+    });
+    publish(root.path(), envelopes).unwrap();
+    let schema: Value = serde_json::from_str(include_str!(
+        "../../../docs/reference/schemas/analytics-spend-v2-additions.schema.json"
+    ))
+    .unwrap();
+    for (name, expected) in [
+        (
+            "today-utc.json",
+            include_str!("../../../docs/reference/fixtures/spend-v2/today-utc.json"),
+        ),
+        (
+            "7d-utc.json",
+            include_str!("../../../docs/reference/fixtures/spend-v2/7d-utc.json"),
+        ),
+        (
+            "30d-utc.json",
+            include_str!("../../../docs/reference/fixtures/spend-v2/30d-utc.json"),
+        ),
+    ] {
+        let path = analytics.join("published/spend").join(name);
+        let mut actual: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        let expected: Value = serde_json::from_str(expected).unwrap();
+        for envelope in [&actual, &expected] {
+            assert!(
+                matches_spend_schema(&envelope["payload"], &schema, &schema),
+                "{name}"
+            );
+        }
+
+        // DuckDB GROUP BY and list aggregates do not order the internal evidence.
+        let routes = &mut actual["route_inputs"];
+        let sessions = routes["route_steps"]["sessions"].as_array_mut().unwrap();
+        sessions.sort_by_cached_key(|session| session[1].as_str().unwrap().to_owned());
+        for session in sessions {
+            session[2]
+                .as_array_mut()
+                .unwrap()
+                .sort_by_cached_key(|step| step["response"].as_str().unwrap().to_owned());
+        }
+        for period in ["today", "prev_7d"] {
+            routes[period]
+                .as_array_mut()
+                .unwrap()
+                .sort_by_cached_key(|row| {
+                    (
+                        row["harness"].as_str().unwrap().to_owned(),
+                        row["model"].as_str().unwrap().to_owned(),
+                    )
+                });
+        }
+        assert_eq!(actual, expected, "{name}");
+    }
 }
