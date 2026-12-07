@@ -7,7 +7,7 @@ use std::{
     collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
-    process::{Output, Stdio},
+    process::{Command, Output, Stdio},
 };
 
 fn materialize(home: &fixture::Fixture) -> Output {
@@ -19,15 +19,19 @@ fn materialize_with(home: &fixture::Fixture, arguments: &[&str]) -> Output {
 }
 
 fn materialize_at(home: &fixture::Fixture, cache: &str, arguments: &[&str]) -> Output {
-    home.command(env!("CARGO_BIN_EXE_semon"))
+    let mut command = materialize_command(home, cache);
+    command.args(arguments).output().unwrap()
+}
+
+fn materialize_command(home: &fixture::Fixture, cache: &str) -> Command {
+    let mut command = home.command(env!("CARGO_BIN_EXE_semon"));
+    command
         .env("SEMON_HOST_ID_PATH", home.root.join("machine-id"))
         .args(["analytics", "materialize", "--all", "--proc-root"])
         .arg(home.root.join("empty-proc"))
         .arg("--cache")
-        .arg(home.root.join(cache))
-        .args(arguments)
-        .output()
-        .unwrap()
+        .arg(home.root.join(cache));
+    command
 }
 
 const OWNER_MACHINE: &str = "machine-aaaaaaaaaaaaaaaa";
@@ -3507,6 +3511,7 @@ fn standalone_t3_commit_requalifies_spend_before_the_next_session_poll() {
     use semon_asi::store::MaterializeWatermark;
 
     let home = fixture::Fixture::new();
+    home.write("machine-id", b"11111111111111111111111111111111\n");
     let root = home.root.join("state/analytics-store");
     let snapshot_path = root.join("analytics/published/spend/today-utc.json");
     let db = rusqlite::Connection::open(home.root.join("t3.sqlite3")).unwrap();
@@ -3515,20 +3520,10 @@ fn standalone_t3_commit_requalifies_spend_before_the_next_session_poll() {
     ))
     .unwrap();
 
-    let mut watcher = home
-        .command(env!("CARGO_BIN_EXE_semon"))
+    let mut watcher = materialize_command(&home, "state/index.json")
         .env("SEMON_PRICING_REFRESH", "off")
         .args([
-            "analytics",
-            "materialize",
             "--watch",
-            "--all",
-            "--proc-root",
-        ])
-        .arg(home.root.join("empty-proc"))
-        .args([
-            "--cache",
-            "state/index.json",
             "--t3-db",
             "t3.sqlite3",
             "--t3-interval-secs",
