@@ -619,6 +619,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn explicit_lane_map_takes_precedence_over_peer_registry() {
+        let temp = tempfile::tempdir().unwrap();
+        let lane_map = temp.path().join("lane-map.json");
+        let peers_file = temp.path().join("peers.md");
+        fs::write(
+            &lane_map,
+            br#"{"repos":{"example-org/telemetry":"explicit"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            &peers_file,
+            "| Fixture lane | host-a | env | thread | active | /work/telemetry | example-org/telemetry |\n",
+        )
+        .unwrap();
+
+        let lanes = LaneMap::load(Some(&lane_map), Some(&peers_file)).unwrap();
+        assert_eq!(
+            lanes.into_value()["repos"]["example-org/telemetry"],
+            "explicit"
+        );
+    }
+
+    #[test]
     fn inferred_chief_ignores_subagents_in_metadata_and_configured_threads() {
         let mut threads = Threads::default();
         let entries = threads.0.entry("host".into()).or_default();

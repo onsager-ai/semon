@@ -36,7 +36,7 @@ SOURCE_FRESH = {
 }
 FRESH_MANIFEST = {"manifest_mtime_utc": "2026-12-02T14:30:00Z", "generation": 7,
                   "warehouse_cursor_phase": None}
-SEMON_REPO = "github.com/onsager-ai/semon"
+SEMON_REPO = "github.com/example-org/telemetry"
 AWB_REPO = "github.com/onsager-ai/agent-workbench"
 COASE_PROJECT = "/home/operator-a/agent-workbench"
 AWB_PROJECT = "/home/operator-b/agent-workbench"
@@ -48,7 +48,7 @@ PEERS = f"""\
 | --- | --- | --- | --- | --- | --- | --- |
 | Coase · Chief of Staff | host-c | env | thread | active | {COASE_PROJECT} | example-org/operator-config (review/approval) |
 | AWB · Harness | host-b | env | thread | active | {AWB_PROJECT} | onsager-ai/agent-workbench |
-| Semon · Telemetry | host-b | env | thread | active | /home/operator-b/semon | onsager-ai/semon |
+| Semon · Telemetry | host-b | env | thread | active | /work/telemetry | example-org/telemetry |
 | Kirzner · Growth | host-b | env | thread | active | /work/kirzner; /work/blog | onsager-ai/kirzner; example-org/blog |
 | Blog | host-b | env | thread | parked | /work/blog | example-org/blog |
 | Hayek · Research | host-b | env | thread | active | {HAYEK_PROJECT} | onsager-ai/hayek |
