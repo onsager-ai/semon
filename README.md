@@ -262,6 +262,8 @@ Add `--include-local` to `semon receive` to include the receiver host's native
 sessions in that Viewer. The host appears under its hostname with the source key
 `local`, using the same native homes, index cache and archive custody as
 `semon sessions --serve`. The default Viewer includes received machines only.
+On Unix with the `asi-query` feature, set `semon receive --query-workers N`
+to limit concurrent warm analytics queries to 1–4 workers. The default is 2.
 
 Semon authenticates all three: `/v1/pair` accepts only the one-time code,
 `/v1/push/*` accepts only that machine's write token, and Viewer pages/APIs accept

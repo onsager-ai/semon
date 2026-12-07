@@ -302,6 +302,7 @@ enum ReceiveArgs {
         public_urls: Vec<String>,
         include_local: bool,
         analytics: AnalyticsSettings,
+        query_workers: usize,
     },
     Machines {
         dir: PathBuf,
@@ -927,7 +928,7 @@ fn run_analytics_report(args: AnalyticsReportArgs) -> Result<(), String> {
         let backend = analytics_api::Reports::new(settings, machines)?;
         #[cfg(unix)]
         let backend = if report == AnalyticsReport::Spend {
-            backend.with_warm_workers()
+            backend.with_warm_workers(semon_asi::query::DEFAULT_WORKERS)
         } else {
             backend
         };
@@ -1673,6 +1674,7 @@ fn parse_receive_args(arguments: impl Iterator<Item = String>) -> Result<Receive
     let mut listen = semon_push::serve::DEFAULT_LISTEN.to_owned();
     let mut max_bytes = semon_push::receiver::DEFAULT_MAX_BYTES;
     let mut owner_log_config = None;
+    let mut query_workers = 2;
     while let Some(argument) = arguments.next() {
         let mut value = || {
             arguments
@@ -1694,6 +1696,13 @@ fn parse_receive_args(arguments: impl Iterator<Item = String>) -> Result<Receive
             "--cache" => analytics.cache = Some(value()?.into()),
             "--lane-map" => analytics.lane_map = Some(value()?.into()),
             "--triage-dir" => analytics.triage_dir = Some(value()?.into()),
+            "--query-workers" => {
+                query_workers = value()?
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|count| (1..=4).contains(count))
+                    .ok_or("--query-workers must be an integer from 1 to 4")?;
+            }
             "-h" | "--help" => return Err(usage()),
             _ => return Err(format!("unknown receive argument: {argument}")),
         }
@@ -1713,6 +1722,7 @@ fn parse_receive_args(arguments: impl Iterator<Item = String>) -> Result<Receive
         public_urls,
         include_local,
         analytics,
+        query_workers,
     })
 }
 
@@ -1755,9 +1765,12 @@ fn run_receive(args: ReceiveArgs) -> Result<(), String> {
             public_urls,
             include_local,
             analytics,
+            query_workers,
         } => {
             #[cfg(not(feature = "asi-query"))]
             let _ = (&analytics.lane_map, &analytics.triage_dir);
+            #[cfg(not(all(unix, feature = "asi-query")))]
+            let _ = query_workers;
             let server = semon_push::serve::Server::bind(&options)?;
             let server = if let Some(path) = owner_log_config {
                 server.with_owner_log(&path)?
@@ -1806,7 +1819,7 @@ fn run_receive(args: ReceiveArgs) -> Result<(), String> {
             let viewer = {
                 let reports = analytics_api::Reports::new(analytics, Some(options.dir.clone()))?;
                 #[cfg(unix)]
-                let reports = reports.with_warm_workers();
+                let reports = reports.with_warm_workers(query_workers);
                 viewer.with_analytics(std::sync::Arc::new(reports))
             };
             let server = server.with_viewer(viewer)?;
@@ -3541,7 +3554,8 @@ fn usage() -> String {
         .chain(["proc"])
         .collect::<Vec<_>>()
         .join(",");
-    format!("Usage: semon receive --dir DIR [--listen ADDR] [--public-url https://HOST]... [--max-bytes SIZE] [--owner-log-config PATH] [--include-local] [--cache PATH] [--lane-map PATH] [--triage-dir PATH]\n\
+    format!("Usage: semon receive --dir DIR [--listen ADDR] [--public-url https://HOST]... [--max-bytes SIZE] [--owner-log-config PATH] [--include-local] [--cache PATH] [--lane-map PATH] [--triage-dir PATH] [--query-workers N]\n\
+         --query-workers sets the warm analytics query limit on Unix with asi-query (1 to 4, default 2).\n\
          Usage: semon pair --dir DIR\n\
          Usage: semon pair URL CODE [--owner-log-targets PATH]\n\
          Usage: semon unpair [MACHINE_ID --dir DIR]\n\
@@ -3692,6 +3706,7 @@ mod tests {
             public_urls: Vec::new(),
             include_local: false,
             analytics: AnalyticsSettings::default(),
+            query_workers: 2,
         });
         let machines = Command::Receive(ReceiveArgs::Machines {
             dir: PathBuf::new(),
@@ -4051,6 +4066,7 @@ mod tests {
             default,
             Ok(ReceiveArgs::Serve {
                 include_local: false,
+                query_workers: 2,
                 ..
             })
         ));
@@ -4082,6 +4098,7 @@ mod tests {
             public_urls,
             include_local,
             analytics,
+            ..
         } = parse_receive_args(args.map(str::to_owned).into_iter()).unwrap()
         else {
             panic!("expected receiver service options");
@@ -4106,6 +4123,32 @@ mod tests {
             analytics.lane_map.as_deref(),
             Some(Path::new("/state/lanes.json"))
         );
+    }
+
+    #[test]
+    fn receive_query_workers_accepts_only_supported_counts() {
+        for (arg, expected) in [("1", 1), ("4", 4)] {
+            let result = parse_receive_args(
+                ["--dir", "/unused", "--query-workers", arg]
+                    .map(str::to_owned)
+                    .into_iter(),
+            );
+            assert!(matches!(
+                result,
+                Ok(ReceiveArgs::Serve { query_workers, .. }) if query_workers == expected
+            ));
+        }
+        for arg in ["0", "5", "invalid"] {
+            let result = parse_receive_args(
+                ["--dir", "/unused", "--query-workers", arg]
+                    .map(str::to_owned)
+                    .into_iter(),
+            );
+            assert_eq!(
+                result.err().as_deref(),
+                Some("--query-workers must be an integer from 1 to 4")
+            );
+        }
     }
 
     #[test]

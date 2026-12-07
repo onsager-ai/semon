@@ -361,7 +361,7 @@ fn daily_report_matches_raw_at_boundaries_and_after_price_publications() {
     };
     // Exercise the cache both in a quiet interval and at an inclusive edge.
     let inputs = || SpendInputs {
-        generation: manifest.generation,
+        spend_fingerprint: spend_fingerprint(&manifest),
         hosts: json!({"origin": "HOST"}),
         lanes: json!({"projects": {"host:/work/repo": "project"}, "repos": {"managed": "repo"}}),
         quota: None,
@@ -379,8 +379,10 @@ fn daily_report_matches_raw_at_boundaries_and_after_price_publications() {
     assert!(next_boundary_ms > evaluated_ms + 100);
     let cache = CachedSpend {
         inputs: params,
+        started: Instant::now(),
         evaluated_ms,
         expiry_ms: next_boundary_ms,
+        boundary_ms: next_boundary_ms,
         result: SpendResult::from_query(result).unwrap(),
         rendered: Mutex::default(),
     };
@@ -391,7 +393,7 @@ fn daily_report_matches_raw_at_boundaries_and_after_price_publications() {
     assert!(cache.get(&inputs(), evaluated_ms - 1).is_none());
     assert!(cache.get(&inputs(), next_boundary_ms).is_none());
     let mut changed = inputs();
-    changed.generation += 1;
+    changed.spend_fingerprint += 1;
     assert!(cache.get(&changed, now).is_none());
     let mut changed = inputs();
     changed.lanes = json!({"projects": {"host:/work/repo": "renamed"}});
@@ -808,7 +810,7 @@ fn v2_spend_uses_the_same_priced_rows_for_legacy_and_local_windows() {
     register_fixture_spend(&db);
     let manifest = Manifest::empty();
     let inputs = SpendInputs {
-        generation: 1,
+        spend_fingerprint: 1,
         hosts: json!({"origin":"HOST"}),
         lanes: json!({"projects":{"host:/work/repo":"project"}, "repos":{"managed":"repo"}}),
         quota: None,
@@ -902,7 +904,7 @@ fn v2_spend_compacts_facts_without_crossing_subhour_or_utc_boundaries() {
     register_fixture_spend(&db);
     let window = Window::parse(&BTreeMap::from([("tz".into(), "+05:30".into())]), NOW_MS).unwrap();
     let inputs = SpendInputs {
-        generation: 1,
+        spend_fingerprint: 1,
         hosts: json!({"origin":"HOST"}),
         lanes: json!({"projects":{"host:/work/repo":"project"}}),
         quota: None,
@@ -1000,7 +1002,7 @@ fn v2_spend_uses_daily_rollups_for_pricing_safe_detail_dates() {
     assert!(has_usage_rollups(&manifest));
     assert!(!exact_spend_dates(NOW_MS, &manifest).is_empty());
     let inputs = SpendInputs {
-        generation: manifest.generation,
+        spend_fingerprint: spend_fingerprint(&manifest),
         hosts: json!({"origin":"HOST"}),
         lanes: Value::Null,
         quota: None,
@@ -1136,7 +1138,7 @@ fn v2_spend_breaks_out_scope_facts_and_comparisons() {
     let manifest = Manifest::empty();
     let window = Window::parse(&BTreeMap::new(), NOW_MS).unwrap();
     let inputs = SpendInputs {
-        generation: 1,
+        spend_fingerprint: 1,
         hosts: json!({"origin": "HOST"}),
         lanes: json!({"projects": {"host:/work/repo": "project", "host:/work/collision": "legacy"}}),
         quota: None,
@@ -1276,7 +1278,7 @@ fn v2_spend_long_ranges_fit_query_limits_with_many_scopes() {
     )
     .unwrap();
     let inputs = SpendInputs {
-        generation: manifest.generation,
+        spend_fingerprint: spend_fingerprint(&manifest),
         hosts: json!({"origin":"host"}),
         lanes: json!({"source":"peers", "projects":{"host:/work/repo":"project"}}),
         quota: None,
@@ -1421,7 +1423,7 @@ fn assert_v2_spend_native_workspaces(received: bool) {
     register_fixture_spend(&db);
 
     let mut inputs = SpendInputs {
-        generation: 1,
+        spend_fingerprint: 1,
         hosts: json!({(&origin): "HOST"}),
         lanes: json!({"source":"peers", "projects":{
             "host:/work/repo":"project", "host:/work/coase":"Coase", "host:/work/awb":"agent-workbench"
@@ -1597,7 +1599,7 @@ fn v2_spend_keeps_cache_unknown_separate_in_mixed_scopes_and_buckets() {
     let window = Window::parse(&BTreeMap::new(), NOW_MS).unwrap();
     let manifest = Manifest::empty();
     let inputs = SpendInputs {
-        generation: 1,
+        spend_fingerprint: 1,
         hosts: json!({"origin":"HOST"}),
         lanes: json!({"projects":{"host:/work/repo":"mixed"}, "repos":{"repo":"mixed"}}),
         quota: None,
@@ -1713,7 +1715,7 @@ fn v2_billing_reports_a_pure_cache_unknown_route_as_a_band() {
     let window = Window::parse(&BTreeMap::new(), NOW_MS).unwrap();
     let manifest = Manifest::empty();
     let inputs = SpendInputs {
-        generation: 1,
+        spend_fingerprint: 1,
         hosts: json!({"origin":"HOST"}),
         lanes: json!({"projects":{"host:/work/repo":"project"}, "repos":{"managed":"repo"}}),
         quota: None,
@@ -1852,13 +1854,349 @@ fn load_cached_spend(
     Ok(cached.unwrap())
 }
 
+fn spend_cache_manifest() -> Manifest {
+    let mut manifest = Manifest::empty();
+    manifest.generation = 1;
+    manifest.global_files = ["fact_t3_run", "dim_machine", "fact_t3_wait", "fact_label"]
+        .into_iter()
+        .map(|table| FileEntry {
+            table: table.into(),
+            path: format!("{table}/g1.parquet"),
+            level: 0,
+            generation: 1,
+            min_row_gen: 1,
+            max_row_gen: 1,
+            rows: 1,
+            bytes: 1,
+            memory: 1,
+            dead: None,
+        })
+        .collect();
+    manifest
+}
+
+fn spend_cache_inputs(manifest: &Manifest) -> SpendInputs {
+    SpendInputs {
+        spend_fingerprint: spend_fingerprint(manifest),
+        hosts: Value::Null,
+        lanes: Value::Null,
+        quota: None,
+    }
+}
+
+fn load_spend_snapshot(
+    cache: &Mutex<SpendCache>,
+    lookup: SpendLookup<'_>,
+    query: impl FnOnce() -> u64,
+) -> SpendResponse {
+    SpendCache::load(
+        cache,
+        lookup,
+        SpendTiming::new(Instant::now(), 0),
+        || Ok(lookup.now),
+        |_| Ok(SpendResult::from_query(snapshot_result(query(), false)).unwrap()),
+        |entry, _| {
+            let report = json!(entry.result.query.snapshot);
+            *entry.rendered.lock().unwrap() = Some((Arc::default(), report.clone()));
+            Ok(report)
+        },
+    )
+}
+
+#[test]
+fn non_spend_publications_reuse_spend_and_routes_without_queries() {
+    let mut manifest = spend_cache_manifest();
+    let inputs = spend_cache_inputs(&manifest);
+    let now = NOW_MS;
+    let window = Window::parse(&BTreeMap::new(), now).unwrap();
+    let lookup = SpendLookup {
+        window: &window,
+        inputs: &inputs,
+        now,
+        default: true,
+    };
+    let cache = Arc::new(Mutex::new(SpendCache::default()));
+    assert_eq!(
+        load_spend_snapshot(&cache, lookup, || manifest.generation),
+        Ok(json!("1"))
+    );
+    let routes = SpendCache::load_routes(
+        &cache,
+        &inputs,
+        now,
+        || Ok(now),
+        || Ok(serde_json::from_value(json!({"sessions": null, "step_count": 0})).unwrap()),
+    )
+    .unwrap();
+
+    for table in ["fact_t3_wait", "fact_label"] {
+        manifest.generation += 1;
+        let file = manifest
+            .global_files
+            .iter_mut()
+            .find(|file| file.table == table)
+            .unwrap();
+        file.generation = manifest.generation;
+        file.path = format!("{table}/g{}.parquet", manifest.generation);
+        manifest.global_files.reverse();
+        let updated = spend_cache_inputs(&manifest);
+        assert_eq!(updated.spend_fingerprint, inputs.spend_fingerprint);
+        let lookup = SpendLookup {
+            inputs: &updated,
+            now: now + 1,
+            ..lookup
+        };
+        assert!(matches!(
+            SpendCache::lookup(&cache, lookup).unwrap(),
+            Some(SpendHit::Fresh(_))
+        ));
+        assert_eq!(
+            load_spend_snapshot(&cache, lookup, || panic!("queried spend on cache hit")),
+            Ok(json!("1"))
+        );
+        let hit = SpendCache::load_routes(
+            &cache,
+            &updated,
+            lookup.now,
+            || panic!("evaluated clock on route cache hit"),
+            || panic!("queried routes on cache hit"),
+        )
+        .unwrap();
+        assert!(Arc::ptr_eq(&routes, &hit));
+    }
+}
+
+#[test]
+fn spend_serves_recent_stale_windows_during_one_background_refresh() {
+    use std::sync::mpsc;
+
+    let mut manifest = spend_cache_manifest();
+    let inputs = spend_cache_inputs(&manifest);
+    let window = Window::parse(&BTreeMap::new(), NOW_MS).unwrap();
+    let week = Window::parse(&BTreeMap::from([("range".into(), "7d".into())]), NOW_MS).unwrap();
+    let cache = Arc::new(Mutex::new(SpendCache::default()));
+    let initial = SpendLookup {
+        window: &window,
+        inputs: &inputs,
+        now: NOW_MS,
+        default: true,
+    };
+    for lookup in [
+        initial,
+        SpendLookup {
+            window: &week,
+            default: false,
+            ..initial
+        },
+    ] {
+        assert_eq!(load_spend_snapshot(&cache, lookup, || 1), Ok(json!("1")));
+    }
+
+    manifest.generation = 2;
+    manifest.global_files[0].generation = 2;
+    let updated = spend_cache_inputs(&manifest);
+    assert_ne!(updated.spend_fingerprint, inputs.spend_fingerprint);
+    let lookup = SpendLookup {
+        inputs: &updated,
+        now: NOW_MS + SPEND_STALE_MAX_MS,
+        ..initial
+    };
+    let Some(SpendHit::Stale(stale, Some(refresh))) = SpendCache::lookup(&cache, lookup).unwrap()
+    else {
+        panic!("expected a stale hit with a refresh");
+    };
+    let (entered, waiting) = mpsc::channel();
+    let (resume, paused) = mpsc::channel();
+    let worker = {
+        let cache = Arc::clone(&cache);
+        let (window, updated) = (window.clone(), updated.clone());
+        refresh
+            .spawn(move || {
+                let lookup = SpendLookup {
+                    window: &window,
+                    inputs: &updated,
+                    now: NOW_MS + SPEND_STALE_MAX_MS,
+                    default: true,
+                };
+                assert_eq!(
+                    load_spend_snapshot(&cache, lookup, || {
+                        entered.send(()).unwrap();
+                        paused.recv_timeout(Duration::from_secs(5)).unwrap();
+                        2
+                    }),
+                    Ok(json!("2"))
+                );
+            })
+            .unwrap()
+    };
+    waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(stale.stale_response(), Ok(json!("1")));
+    for lookup in [
+        lookup,
+        SpendLookup {
+            window: &week,
+            default: false,
+            ..lookup
+        },
+    ] {
+        let Some(SpendHit::Stale(stale, None)) = SpendCache::lookup(&cache, lookup).unwrap() else {
+            panic!("expected a stale hit while the refresh was running");
+        };
+        assert_eq!(stale.stale_response(), Ok(json!("1")));
+    }
+    resume.send(()).unwrap();
+    worker.join().unwrap();
+    assert!(!cache.lock().unwrap().bg_refresh_in_flight);
+    let Some(SpendHit::Fresh(fresh)) = SpendCache::lookup(&cache, lookup).unwrap() else {
+        panic!("expected the refreshed response");
+    };
+    assert_eq!(fresh.stale_response(), Ok(json!("2")));
+}
+
+#[test]
+fn spend_loads_in_foreground_without_a_compatible_recent_entry() {
+    let mut manifest = spend_cache_manifest();
+    let date = date_key(NOW_MS);
+    manifest.partitions.insert(
+        date.clone(),
+        PartitionRef {
+            partition_version: 1,
+            live_map: String::new(),
+            manifest_path: String::new(),
+        },
+    );
+    let inputs = spend_cache_inputs(&manifest);
+    manifest
+        .partitions
+        .get_mut(&date)
+        .unwrap()
+        .partition_version = 2;
+    let updated = spend_cache_inputs(&manifest);
+    assert_ne!(updated.spend_fingerprint, inputs.spend_fingerprint);
+    let params = BTreeMap::new();
+    let window = Window::parse(&params, NOW_MS).unwrap();
+    let week = Window::parse(&BTreeMap::from([("range".into(), "7d".into())]), NOW_MS).unwrap();
+    let lookup = SpendLookup {
+        window: &window,
+        inputs: &updated,
+        now: NOW_MS + 1,
+        default: true,
+    };
+    let host = SpendInputs {
+        hosts: json!({"fixture-origin": "fixture-host"}),
+        ..updated.clone()
+    };
+    let lanes = SpendInputs {
+        lanes: json!({"lanes": []}),
+        ..updated.clone()
+    };
+    let quota = SpendInputs {
+        quota: Some(json!({})),
+        ..updated.clone()
+    };
+    let edge = lookup.boundary_ms();
+    let cases = [
+        (None, lookup),
+        (
+            Some(NOW_MS),
+            SpendLookup {
+                now: NOW_MS + SPEND_STALE_MAX_MS + 1,
+                ..lookup
+            },
+        ),
+        (
+            Some(edge - 1),
+            SpendLookup {
+                now: edge,
+                ..lookup
+            },
+        ),
+        (
+            Some(NOW_MS),
+            SpendLookup {
+                window: &week,
+                default: false,
+                ..lookup
+            },
+        ),
+        (
+            Some(NOW_MS),
+            SpendLookup {
+                inputs: &host,
+                ..lookup
+            },
+        ),
+        (
+            Some(NOW_MS),
+            SpendLookup {
+                inputs: &lanes,
+                ..lookup
+            },
+        ),
+        (
+            Some(NOW_MS),
+            SpendLookup {
+                inputs: &quota,
+                ..lookup
+            },
+        ),
+    ];
+    for (cached_at, lookup) in cases {
+        let cache = Arc::new(Mutex::new(SpendCache::default()));
+        if let Some(now) = cached_at {
+            let prior = SpendLookup {
+                window: &window,
+                inputs: &inputs,
+                now,
+                default: true,
+            };
+            assert_eq!(load_spend_snapshot(&cache, prior, || 1), Ok(json!("1")));
+        }
+        assert!(SpendCache::lookup(&cache, lookup).unwrap().is_none());
+        let requester = thread::current().id();
+        let response = load_spend_snapshot(&cache, lookup, || {
+            assert_eq!(thread::current().id(), requester);
+            2
+        });
+        assert_eq!(response, Ok(json!("2")));
+        assert!(!cache.lock().unwrap().bg_refresh_in_flight);
+    }
+}
+
+#[test]
+fn spend_does_not_cache_a_failed_render() {
+    let cache = Mutex::new(SpendCache::default());
+    let inputs = spend_cache_inputs(&spend_cache_manifest());
+    let window = Window::parse(&BTreeMap::new(), NOW_MS).unwrap();
+    let lookup = SpendLookup {
+        window: &window,
+        inputs: &inputs,
+        now: NOW_MS,
+        default: true,
+    };
+    let error = unavailable("report");
+    assert_eq!(
+        SpendCache::load(
+            &cache,
+            lookup,
+            SpendTiming::new(Instant::now(), 0),
+            || Ok(NOW_MS),
+            |_| Ok(SpendResult::from_query(snapshot_result(1, false)).unwrap()),
+            |_, _| Err(error.clone().into()),
+        ),
+        Err(error.into())
+    );
+    assert!(cache.lock().unwrap().default.is_none());
+    assert_eq!(load_spend_snapshot(&cache, lookup, || 2), Ok(json!("2")));
+}
+
 #[test]
 fn spend_routes_reuse_across_windows_and_refresh_on_snapshot_and_time_changes() {
     use std::cell::Cell;
 
     let cache = Mutex::new(SpendCache::default());
     let mut inputs = SpendInputs {
-        generation: 7,
+        spend_fingerprint: 7,
         hosts: json!({"origin": "host"}),
         lanes: Value::Null,
         quota: None,
@@ -1891,7 +2229,7 @@ fn spend_routes_reuse_across_windows_and_refresh_on_snapshot_and_time_changes() 
                     },
                 )?;
                 let mut result = SpendResult::from_query(QueryResult {
-                    snapshot: inputs.generation.to_string(),
+                    snapshot: "7".into(),
                     asi_schema_version: 10,
                     columns: vec![],
                     row_count: 0,
@@ -1923,7 +2261,7 @@ fn spend_routes_reuse_across_windows_and_refresh_on_snapshot_and_time_changes() 
     inputs.lanes = json!({"lanes": []});
     load("90d", now, &inputs);
     assert_eq!(count.get(), 3);
-    inputs.generation += 1;
+    inputs.spend_fingerprint += 1;
     load("30d", now, &inputs);
     assert_eq!(count.get(), 4);
     load("90d", now + 1_000, &inputs);
@@ -1938,7 +2276,7 @@ fn spend_routes_remove_flights_and_recover_after_panics_and_errors() {
 
     let cache = Mutex::new(SpendCache::default());
     let inputs = SpendInputs {
-        generation: 1,
+        spend_fingerprint: 1,
         hosts: Value::Null,
         lanes: Value::Null,
         quota: None,
@@ -1996,7 +2334,7 @@ fn wait_for_spend_waiters(cache: &Mutex<SpendCache>, count: usize) {
 fn parameterized_spend_responses_coalesce_and_reuse_from_completion() {
     let cache = Mutex::new(SpendCache::default());
     let inputs = SpendInputs {
-        generation: 7,
+        spend_fingerprint: 7,
         hosts: Value::Null,
         lanes: Value::Null,
         quota: None,
@@ -2071,7 +2409,7 @@ fn parameterized_spend_responses_coalesce_and_reuse_from_completion() {
     let expiry = completed + SPEND_REUSE_MS;
     assert!(Arc::ptr_eq(&entry, &load(&inputs, expiry - 1)));
     let changed = SpendInputs {
-        generation: 8,
+        spend_fingerprint: 8,
         ..inputs.clone()
     };
     assert!(!Arc::ptr_eq(&entry, &load(&changed, expiry - 1)));
@@ -2085,7 +2423,7 @@ fn spend_flight_shares_errors_and_wakes_waiters_if_the_leader_panics() {
 
     let cache = Mutex::new(SpendCache::default());
     let inputs = SpendInputs {
-        generation: 1,
+        spend_fingerprint: 1,
         hosts: Value::Null,
         lanes: Value::Null,
         quota: None,
@@ -2142,7 +2480,7 @@ fn spend_cache_removes_a_flight_when_query_or_clock_panics() {
 
     let cache = Mutex::new(SpendCache::default());
     let inputs = SpendInputs {
-        generation: 1,
+        spend_fingerprint: 1,
         hosts: Value::Null,
         lanes: Value::Null,
         quota: None,
@@ -2194,7 +2532,7 @@ fn spend_cache_removes_a_flight_when_query_or_clock_panics() {
 #[test]
 fn spend_cache_expires_at_calendar_and_quota_edges() {
     let inputs = SpendInputs {
-        generation: 1,
+        spend_fingerprint: 1,
         hosts: Value::Null,
         lanes: Value::Null,
         quota: None,
@@ -2258,15 +2596,17 @@ fn spend_cache_expires_at_calendar_and_quota_edges() {
 fn parameterized_spend_cache_keeps_recently_used_windows() {
     let mut cache = SpendCache::default();
     let inputs = SpendInputs {
-        generation: 1,
+        spend_fingerprint: 1,
         hosts: Value::Null,
         lanes: Value::Null,
         quota: None,
     };
     let entry = Arc::new(CachedSpend {
         inputs: inputs.clone(),
+        started: Instant::now(),
         evaluated_ms: NOW_MS,
         expiry_ms: NOW_MS + 10,
+        boundary_ms: NOW_MS + 10,
         result: SpendResult::from_query(QueryResult {
             asi_schema_version: semon_asi::schema::ASI_SCHEMA_VERSION,
             snapshot: "1".into(),

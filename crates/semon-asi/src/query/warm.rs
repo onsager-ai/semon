@@ -14,17 +14,16 @@ use super::{
 };
 
 const MAX_FRAME_REQUEST: usize = MAX_REQUEST_BYTES + 4096;
+pub const DEFAULT_WORKERS: usize = 2;
 
-#[derive(Default)]
 pub struct WorkerPool {
     state: Mutex<PoolState>,
     available: Condvar,
 }
 
-#[derive(Default)]
 struct PoolState {
-    slots: [Option<Worker>; 2],
-    in_use: [bool; 2],
+    slots: Vec<Option<Worker>>,
+    in_use: Vec<bool>,
 }
 
 struct Checkout<'a> {
@@ -46,7 +45,24 @@ impl Drop for Checkout<'_> {
     }
 }
 
+impl Default for WorkerPool {
+    fn default() -> Self {
+        Self::with_capacity(DEFAULT_WORKERS)
+    }
+}
+
 impl WorkerPool {
+    pub fn with_capacity(capacity: usize) -> Self {
+        let capacity = capacity.clamp(1, 4);
+        Self {
+            state: Mutex::new(PoolState {
+                slots: (0..capacity).map(|_| None).collect(),
+                in_use: vec![false; capacity],
+            }),
+            available: Condvar::new(),
+        }
+    }
+
     fn checkout(&self, deadline: Instant) -> Result<Checkout<'_>, Failure> {
         let state = self.state.lock().map_err(|_| Failure::unavailable())?;
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -57,11 +73,7 @@ impl WorkerPool {
             })
             .map_err(|_| Failure::unavailable())?;
         let index = state.in_use.iter().position(|&used| !used).ok_or_else(|| {
-            Failure::new(
-                "store_busy",
-                "Two report queries already running",
-                "concurrency",
-            )
+            Failure::new("store_busy", "Report query workers busy", "concurrency")
         })?;
         let worker = state.slots[index].take();
         state.in_use[index] = true;
@@ -285,6 +297,37 @@ mod tests {
     use std::panic::{AssertUnwindSafe, catch_unwind};
 
     use super::*;
+
+    #[test]
+    fn single_worker_checkout_waits_for_slot_zero_or_returns_store_busy() {
+        let pool = WorkerPool::with_capacity(1);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let first = pool.checkout(deadline).unwrap();
+        let busy_at = Instant::now() + Duration::from_millis(25);
+        let failure = pool.checkout(busy_at).err().unwrap();
+        assert!(Instant::now() >= busy_at);
+        assert_eq!(failure.error.code, "store_busy");
+        assert_eq!(failure.error.detail, "concurrency");
+        let (send, receive) = mpsc::channel();
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                send.send(pool.checkout(deadline).map(|lease| lease.index))
+                    .unwrap();
+            });
+            assert!(matches!(
+                receive.recv_timeout(Duration::from_millis(25)),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            ));
+            drop(first);
+            assert_eq!(
+                receive
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap()
+                    .unwrap(),
+                0
+            );
+        });
+    }
 
     #[test]
     fn third_checkout_waits_for_a_slot() {
