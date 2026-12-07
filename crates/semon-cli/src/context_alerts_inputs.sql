@@ -24,10 +24,10 @@ WITH step_scan AS (
           UNION SELECT session_uid FROM turn_scan
       )
 ), known_hosts AS (
-    SELECT k.machine_key, lower(trim(coalesce(
-        nullif(trim(json_extract_string(CAST($5 AS VARCHAR), concat('/', k.machine_key))), ''),
+    SELECT k.machine_key, lower(ltrim(rtrim(coalesce(
+        nullif(ltrim(rtrim(json_extract_string(CAST($5 AS VARCHAR), concat('/', k.machine_key)))), ''),
         m.display_name, k.machine_key
-    ))) AS host
+    )))) AS host
     FROM (SELECT DISTINCT machine_key FROM window_sessions) k
     LEFT JOIN dim_machine m USING (machine_key)
 ), eligible AS (

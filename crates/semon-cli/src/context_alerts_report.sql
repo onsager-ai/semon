@@ -27,21 +27,23 @@ latest_calls AS (
     WHERE (c.session_uid IS NOT NULL OR b.session_uid IS NOT NULL OR t.session_uid IS NOT NULL)
       AND (CAST($8 AS BIGINT) IS NULL OR c.context_tokens >= CAST($8 AS BIGINT))
 ), latest_runs AS (
-    SELECT o.session_uid, o.host, lower(trim(r.thread_id)) AS thread_key
+    SELECT o.session_uid, o.host, lower(ltrim(rtrim(r.thread_id))) AS thread_key
     FROM observed o JOIN fact_t3_run r
-      ON o.host = lower(trim(r.machine_key)) AND r.native_session_id = o.native_session_id
+      ON o.host = lower(ltrim(rtrim(r.machine_key))) AND r.native_session_id = o.native_session_id
      AND r.provider = o.harness
     WHERE o.harness = 'codex' AND epoch_ms(r.requested_at) < CAST($4 AS BIGINT)
     QUALIFY row_number() OVER (
         PARTITION BY o.session_uid ORDER BY r.requested_at DESC, r.machine_key, r.run_id
     ) = 1
 ), direct_threads AS (
-    SELECT lower(trim(t.machine_key)) AS host, lower(trim(t.thread_id)) AS thread_key, t.thread_id
+    SELECT lower(ltrim(rtrim(t.machine_key))) AS host,
+           lower(ltrim(rtrim(t.thread_id))) AS thread_key, t.thread_id
     FROM dim_t3_thread t
     SEMI JOIN latest_runs r
-      ON r.host = lower(trim(t.machine_key)) AND r.thread_key = lower(trim(t.thread_id))
+      ON r.host = lower(ltrim(rtrim(t.machine_key)))
+     AND r.thread_key = lower(ltrim(rtrim(t.thread_id)))
     QUALIFY row_number() OVER (
-        PARTITION BY lower(trim(t.machine_key)), lower(trim(t.thread_id))
+        PARTITION BY lower(ltrim(rtrim(t.machine_key))), lower(ltrim(rtrim(t.thread_id)))
         ORDER BY t.updated_at DESC NULLS LAST, t.machine_key, t.thread_id
     ) = 1
 ), attributed AS (
