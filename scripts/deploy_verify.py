@@ -239,7 +239,8 @@ def wait_ready(probe, ready_timeout, probe_timeout, *, worker_ready_timeout=60, 
     while True:
         try:
             body = probe(CHECKPOINTS, timeout_secs=probe_timeout, max_transient_retries=0,
-                         deadline=worker_deadline or startup_deadline)
+                         deadline=(worker_deadline if worker_deadline is not None
+                                   else startup_deadline))
         except ProbeError as error:
             if (worker_deadline is not None or error.status not in (None, 502, 504)
                     or time.monotonic() + 1 >= startup_deadline):
@@ -261,8 +262,10 @@ def wait_ready(probe, ready_timeout, probe_timeout, *, worker_ready_timeout=60, 
         now = time.monotonic()
         if worker_deadline is None:
             worker_deadline = now + worker_ready_timeout
-        if now < worker_deadline:
-            sleep_fn(min(1, worker_deadline - now))
+        if now >= worker_deadline:
+            raise ProbeError(f"GET {CHECKPOINTS} query worker not ready after "
+                             f"{worker_ready_timeout:g} s", status=200)
+        sleep_fn(min(1, worker_deadline - now))
         if time.monotonic() >= worker_deadline:
             raise ProbeError(f"GET {CHECKPOINTS} query worker not ready after "
                              f"{worker_ready_timeout:g} s", status=200)

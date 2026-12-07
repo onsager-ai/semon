@@ -20,7 +20,7 @@ use super::{
 };
 
 const MAX_FRAME_REQUEST: usize = MAX_REQUEST_BYTES + 4096;
-const PREWARM_TIMEOUT: Duration = Duration::from_secs(30);
+const PREWARM_TIMEOUT: Duration = Duration::from_secs(55);
 pub const DEFAULT_WORKERS: usize = 2;
 
 #[derive(Serialize, Deserialize)]
@@ -353,7 +353,7 @@ pub fn warm_worker_stdio() -> i32 {
                         )?;
                     }
                     engine = Some(initialized);
-                    Ok(serde_json::to_vec(&true))
+                    Ok::<_, Failure>(serde_json::to_vec(&true))
                 }
                 WarmCall::Query(wire) => {
                     wire.request.validate()?;
