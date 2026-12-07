@@ -41,6 +41,7 @@ fn query_rows(db: &Connection, params: &Params) -> Value {
         }
         .unwrap();
     }
+    statement.raw_execute().unwrap();
     let mut cursor = statement.raw_query();
     let row = cursor.next().unwrap().unwrap();
     let mut values: Vec<_> = (0..10)
