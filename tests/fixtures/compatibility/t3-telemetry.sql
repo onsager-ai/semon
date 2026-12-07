@@ -86,12 +86,13 @@ INSERT INTO orchestration_v2_projection_turn_items VALUES
 INSERT INTO orchestration_v2_projection_provider_threads VALUES
     ('provider-codex', 'thread-codex', 'local-codex-instance', 'codex', '{"nativeThreadRef":{"driver":"codex","strength":"strong","nativeId":"00000000-0000-4000-8000-000000000002"}}'),
     ('provider-claude', 'thread-claude', 'local-claude-instance', 'claude', '{"nativeThreadRef":{"driver":"claude","strength":"strong","nativeId":"claude-id"}}'),
+    ('provider-claude-agent', 'thread-claude', 'fixture-claude-agent', 'claudeAgent', '{"nativeThreadRef":{"driver":"claudeAgent","strength":"strong","nativeId":"00000000-0000-4000-8000-000000000003"}}'),
     ('provider-ag', 'thread-ag', 'local-ag-instance', 'antigravity', '{"nativeThreadRef":{"driver":"antigravity","strength":"strong","nativeId":"mutable-id"}}'),
-    ('provider-weak', 'thread-codex', 'local-codex-instance', 'codex', '{"nativeThreadRef":{"driver":"codex","strength":"weak","nativeId":"weak-id"}}'),
-    ('provider-mismatch', 'thread-codex', 'local-codex-instance', 'codex', '{"nativeThreadRef":{"driver":"claude","strength":"strong","nativeId":"mismatch-id"}}'),
-    ('provider-empty', 'thread-codex', 'local-codex-instance', 'codex', '{"nativeThreadRef":{"driver":"codex","strength":"strong","nativeId":""}}'),
-    ('provider-whitespace', 'thread-codex', 'local-codex-instance', 'codex', '{"nativeThreadRef":{"driver":"codex","strength":"strong","nativeId":"  "}}'),
-    ('provider-number', 'thread-codex', 'local-codex-instance', 'codex', '{"nativeThreadRef":{"driver":"codex","strength":"strong","nativeId":12}}'),
+    ('provider-weak', 'thread-codex', 'local-codex-instance', 'claudeAgent', '{"nativeThreadRef":{"driver":"claudeAgent","strength":"weak","nativeId":"weak-id"}}'),
+    ('provider-mismatch', 'thread-codex', 'local-codex-instance', 'claudeAgent', '{"nativeThreadRef":{"driver":"claude","strength":"strong","nativeId":"mismatch-id"}}'),
+    ('provider-empty', 'thread-codex', 'local-codex-instance', 'claudeAgent', '{"nativeThreadRef":{"driver":"claudeAgent","strength":"strong","nativeId":""}}'),
+    ('provider-whitespace', 'thread-codex', 'local-codex-instance', 'claudeAgent', '{"nativeThreadRef":{"driver":"claudeAgent","strength":"strong","nativeId":" \t\r\n"}}'),
+    ('provider-number', 'thread-codex', 'local-codex-instance', 'claudeAgent', '{"nativeThreadRef":{"driver":"claudeAgent","strength":"strong","nativeId":12}}'),
     ('provider-object', 'thread-codex', 'local-codex-instance', 'codex', '{"nativeThreadRef":{"driver":"codex","strength":"strong","nativeId":{}}}'),
     ('provider-null', 'thread-codex', 'local-codex-instance', 'codex', '{"nativeThreadRef":{"driver":"codex","strength":"strong","nativeId":null}}'),
     ('provider-invalid', 'thread-codex', 'local-codex-instance', 'codex', '{invalid');
@@ -99,6 +100,8 @@ INSERT INTO orchestration_v2_projection_provider_threads VALUES
 INSERT INTO orchestration_v2_projection_runs VALUES
     ('run-codex', 'thread-codex', 1, 'local-codex-instance', 'provider-codex', 'local-codex-instance', 'completed', '2026-11-30T22:45:00Z', '2026-11-30T22:50:03.456Z', '{"startedAt":"2026-11-30T22:50:00.123Z","modelSelection":{"model":"fixture-codex-selected"},"output":{"value":"PRIVATE_FIXTURE_BODY"}}'),
     ('run-claude', 'thread-claude', 3, 'local-claude-instance', 'provider-claude', 'local-claude-instance', 'failed', '2026-11-30T23:00:00Z', '2026-11-30T23:15:00Z', '{"startedAt":"2026-11-30T23:01:00Z"}'),
+    ('run-claude-agent', 'thread-claude', 4, 'fixture-claude-agent', 'provider-claude-agent', 'fixture-claude-agent', 'completed', '2026-11-30T23:16:00Z', '2026-11-30T23:19:00Z', '{}'),
+    ('run-claude-queued', 'thread-claude', 5, 'claudeAgent', NULL, NULL, 'queued', '2026-11-30T23:20:00Z', NULL, '{}'),
     ('run-ag', 'thread-ag', 1, 'local-ag-instance', 'provider-ag', 'local-ag-instance', 'waiting', '2026-12-01T00:22:00Z', NULL, '{}'),
     ('run-queued', 'thread-codex', 2, 'codex', NULL, NULL, 'queued', '2026-12-01T01:22:00Z', NULL, '{}'),
     ('run-custom', 'thread-custom', 1, 'local-custom-instance', NULL, 'local-custom-instance', 'cancelled', '2026-12-01T02:30:00.789Z', NULL, '{}');

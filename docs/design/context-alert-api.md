@@ -48,14 +48,14 @@ Use the receiver's [`hostnames(manifest)`](../../crates/semon-cli/src/analytics_
 mapping first, then [`dim_machine.display_name`](../../crates/semon-asi/src/schema.rs#L860-L862)
 for the same key. Trim and lowercase the resolved label to produce `host`,
 following the label precedence in
-[task attribution](../../crates/semon-cli/src/analytics_tasks.sql#L35-L45)
+[task attribution](../../crates/semon-cli/src/analytics_tasks.sql#L38-L48)
 and [spend attribution](../../crates/semon-asi/src/spend_usage_cost.sql#L3-L14).
 
-For Codex attribution, match [`fact_t3_run`](../../crates/semon-asi/src/schema.rs#L1234)
+For Codex and Claude Code attribution, match [`fact_t3_run`](../../crates/semon-asi/src/schema.rs#L1234)
 on `host = lower(ltrim(rtrim(fact_t3_run.machine_key)))`, provider, and native
 session ID. Choose the latest run requested before the window end, breaking
 ties by `machine_key`, then `run_id`, as in
-[task attribution](../../crates/semon-cli/src/analytics_tasks.sql#L20-L29).
+[task attribution](../../crates/semon-cli/src/analytics_tasks.sql#L20-L32).
 Before joining [`dim_t3_thread`](../../crates/semon-asi/src/schema.rs#L1125),
 keep one row per normalized `machine_key` (trimmed and lowercased) and
 `thread_id`, ordered by `updated_at DESC, machine_key`, as in
@@ -70,9 +70,9 @@ a roster name or slug. External consumers must map `thread_id` through their
 own authoritative roster or orchestration registry and must not infer the
 mapping from `host` or a thread title.
 The [T3 reader](../../crates/semon-sessions/src/t3_telemetry.rs#L116) extracts
-only strong Codex native references into `fact_t3_run.native_session_id`.
-Claude alerts use `thread_id: null` until the reader qualifies strong Claude
-references in that same column.
+strong Codex and Claude Code native references into
+`fact_t3_run.native_session_id`. Map the T3 driver `claudeAgent` to the native
+harness key `claude` for the join.
 
 ## Alert evaluation
 

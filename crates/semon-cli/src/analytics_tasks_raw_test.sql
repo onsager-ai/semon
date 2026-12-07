@@ -23,13 +23,16 @@ WITH args AS (
     )))) AS host
     FROM dim_session s LEFT JOIN dim_machine m ON m.machine_key = s.machine_key CROSS JOIN args
 ), native_links AS (
-    SELECT lower(ltrim(rtrim(r.machine_key))) AS host, r.provider, r.native_session_id, r.thread_id
+    SELECT lower(ltrim(rtrim(r.machine_key))) AS host,
+           IF(r.provider = 'claudeAgent', 'claude', r.provider) AS provider,
+           r.native_session_id, r.thread_id
     FROM fact_t3_run r
     WHERE r.native_session_id IS NOT NULL AND EXISTS (
         SELECT 1 FROM windows w WHERE w.host = lower(ltrim(rtrim(r.machine_key)))
     )
     QUALIFY row_number() OVER (
-        PARTITION BY lower(ltrim(rtrim(r.machine_key))), r.provider, r.native_session_id
+        PARTITION BY lower(ltrim(rtrim(r.machine_key))),
+                     IF(r.provider = 'claudeAgent', 'claude', r.provider), r.native_session_id
         ORDER BY r.requested_at DESC, r.machine_key, r.run_id
     ) = 1
 ), raw_usage AS (
