@@ -1819,7 +1819,11 @@ fn run_receive(args: ReceiveArgs) -> Result<(), String> {
             let viewer = {
                 let reports = analytics_api::Reports::new(analytics, Some(options.dir.clone()))?;
                 #[cfg(unix)]
-                let reports = reports.with_warm_workers(query_workers);
+                let reports = {
+                    let reports = reports.with_warm_workers(query_workers);
+                    reports.prewarm_query_worker();
+                    reports
+                };
                 viewer.with_analytics(std::sync::Arc::new(reports))
             };
             let server = server.with_viewer(viewer)?;
@@ -3024,6 +3028,13 @@ impl AsiMcp {
                     "request",
                 )
             })?;
+            if !(1..=10_000).contains(&request.timeout_ms) {
+                return Err(asi_error(
+                    "invalid_argument",
+                    "Invalid query or limits",
+                    "request",
+                ));
+            }
         }
         Ok(request)
     }

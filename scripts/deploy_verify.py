@@ -231,19 +231,44 @@ def verify_running_binary(unit, binary, expected_sha):
     verify_sha(exe, expected_sha, f"{unit} MainPID {pid} executable")
 
 
-def wait_ready(probe, ready_timeout, probe_timeout, *, sleep_fn=None):
+def wait_ready(probe, ready_timeout, probe_timeout, *, worker_ready_timeout=60, sleep_fn=None):
     if sleep_fn is None:
         sleep_fn = time.sleep
-    deadline = time.monotonic() + ready_timeout
+    startup_deadline = time.monotonic() + ready_timeout
+    worker_deadline = None
     while True:
         try:
-            probe(CHECKPOINTS, timeout_secs=probe_timeout, max_transient_retries=0,
-                  deadline=deadline)
-            return
+            body = probe(CHECKPOINTS, timeout_secs=probe_timeout, max_transient_retries=0,
+                         deadline=(worker_deadline if worker_deadline is not None
+                                   else startup_deadline))
         except ProbeError as error:
-            if error.status not in (None, 502, 504) or time.monotonic() + 1 >= deadline:
+            if (worker_deadline is not None or error.status not in (None, 502, 504)
+                    or time.monotonic() + 1 >= startup_deadline):
                 raise
             sleep_fn(1)
+            continue
+
+        try:
+            report = json.loads(body)
+        except (ValueError, RecursionError):
+            raise ProbeError(f"GET {CHECKPOINTS} expected a JSON object", status=200) from None
+        if not isinstance(report, dict):
+            raise ProbeError(f"GET {CHECKPOINTS} expected a JSON object", status=200)
+        ready = report.get("queryWorkerReady", True)
+        if ready is True:
+            return
+        if ready is not False:
+            raise ProbeError(f"GET {CHECKPOINTS} queryWorkerReady must be a boolean", status=200)
+        now = time.monotonic()
+        if worker_deadline is None:
+            worker_deadline = now + worker_ready_timeout
+        if now >= worker_deadline:
+            raise ProbeError(f"GET {CHECKPOINTS} query worker not ready after "
+                             f"{worker_ready_timeout:g} s", status=200)
+        sleep_fn(min(1, worker_deadline - now))
+        if time.monotonic() >= worker_deadline:
+            raise ProbeError(f"GET {CHECKPOINTS} query worker not ready after "
+                             f"{worker_ready_timeout:g} s", status=200)
 
 
 def wait_sweep(unit, invocation_id, restart_epoch, timeout, quiet):
@@ -441,7 +466,8 @@ def cutover(args, probe):
         swap(args.candidate, args.binary, args.expected_candidate_sha256,
              before_replace=mark_binary_replaced)
         restart(args.receive_unit)
-        wait_ready(probe, args.ready_timeout, args.probe_timeout)
+        wait_ready(probe, args.ready_timeout, args.probe_timeout,
+                   worker_ready_timeout=args.worker_ready_timeout)
         verify_receive(args, probe, range_path)
 
         print("Restarting materialization daemon", flush=True)
@@ -532,6 +558,7 @@ def parse_args(argv):
                         help="Require a dotted JSON field on the dated spend response")
     parser.add_argument("--require-spend-lane", help="Require an exact dated spend lane")
     parser.add_argument("--ready-timeout", default=20, type=seconds_arg)
+    parser.add_argument("--worker-ready-timeout", default=60, type=seconds_arg)
     parser.add_argument("--probe-timeout", default=30, type=seconds_arg)
     parser.add_argument("--sweep-timeout", default=90, type=seconds_arg)
     parser.add_argument("--sweep-quiet-secs", default=6, type=seconds_arg)

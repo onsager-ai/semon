@@ -165,8 +165,42 @@ class ProbeTests(unittest.TestCase):
                 self.assertEqual([entry.kwargs["timeout"]
                                   for entry in probe.opener.open.call_args_list], [3, 2, 1])
 
+    def test_readiness_polls_until_worker_is_ready(self):
+        clock = Clock()
+        with patch.object(deploy, "build_opener"), patch.object(deploy, "time", clock):
+            probe = deploy.HttpProbe(BASE, TOKEN)
+            probe.opener.open.side_effect = [
+                response({"queryWorkerReady": False}),
+                response({"queryWorkerReady": False}),
+                response({"queryWorkerReady": True}),
+            ]
+            with contextlib.redirect_stdout(io.StringIO()):
+                deploy.wait_ready(probe, ready_timeout=1, probe_timeout=30, worker_ready_timeout=5)
+            self.assertEqual(clock.sleeps, [1, 1])
+            self.assertEqual([entry.kwargs["timeout"]
+                              for entry in probe.opener.open.call_args_list], [1, 4, 3])
+
+    def test_readiness_stops_at_worker_ready_deadline(self):
+        clock = Clock()
+        with patch.object(deploy, "build_opener"), patch.object(deploy, "time", clock):
+            probe = deploy.HttpProbe(BASE, TOKEN)
+            probe.opener.open.side_effect = lambda *a, **k: response({"queryWorkerReady": False})
+            with contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaisesRegex(deploy.ProbeError, "query worker not ready after 3 s"):
+                    deploy.wait_ready(probe, ready_timeout=1, probe_timeout=30,
+                                      worker_ready_timeout=3)
+            self.assertEqual(clock.sleeps, [1, 1, 1])
+            self.assertEqual([entry.kwargs["timeout"]
+                              for entry in probe.opener.open.call_args_list], [1, 2, 1])
+
+    def test_readiness_requires_a_boolean_when_worker_status_is_present(self):
+        probe = Mock(return_value=b'{"queryWorkerReady": "true"}')
+        with self.assertRaisesRegex(deploy.ProbeError, "queryWorkerReady must be a boolean"):
+            deploy.wait_ready(probe, ready_timeout=1, probe_timeout=30)
+        probe.assert_called_once()
+
     def test_readiness_fails_immediately_on_other_http_errors(self):
-        for status, detail in ((401, "Unauthorized"), (403, "Forbidden"),
+        for status, detail in ((302, "Redirect"), (401, "Unauthorized"), (403, "Forbidden"),
                                (500, "Internal Server Error"),
                                (503, "store_busy"), (503, "query_timeout")):
             clock = Clock()
@@ -258,6 +292,8 @@ class CutoverTests(unittest.TestCase):
                     raise http_error(*failure)
             if path == deploy.PILOT_ATTEMPTS:
                 raise http_error(404, b"")
+            if phase == "baseline" and path == deploy.CHECKPOINTS:
+                return response({"queryWorkerReady": False})
             if path == deploy.TASKS:
                 return response({"byLane": [{"lane": "example-lane"}]})
             if path == deploy.COMMUNICATION:

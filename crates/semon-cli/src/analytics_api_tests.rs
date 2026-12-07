@@ -913,12 +913,11 @@ fn v2_spend_compacts_facts_without_crossing_subhour_or_utc_boundaries() {
         quota: None,
     };
     let request = spend_request(NOW_MS, &inputs, &Manifest::empty(), &window);
-    assert_eq!(request.timeout_ms, 10_000);
+    assert_eq!(request.timeout_ms, 20_000);
     let query = run_fixture_query(&db, request);
-    let routes = run_fixture_query(
-        &db,
-        spend_routes_request(NOW_MS, &inputs, &Manifest::empty()),
-    );
+    let request = spend_routes_request(NOW_MS, &inputs, &Manifest::empty());
+    assert_eq!(request.timeout_ms, 20_000);
+    let routes = run_fixture_query(&db, request);
     let route: Value = serde_json::from_str(routes.rows[0][1].as_str().unwrap()).unwrap();
     assert_eq!(route["step_count"], 4);
     let after = json!(["after", "proxy:gpt-6.2-sol", 0.5, 8, null]);

@@ -35,10 +35,28 @@ fn warm_worker_recovers_after_timeout_and_query_error() {
             .unwrap(),
     );
     let root = home.root.join("state/analytics-store");
+    let prepared = WorkerPool::with_capacity(1);
+    let mut count = Request::new("SELECT COUNT(*) >= 0 FROM fact_step");
+    count.timeout_ms = 20_000;
+    prepared
+        .prewarm(
+            Path::new(SEMON),
+            Some((root.as_path(), vec![count.query.clone()])),
+        )
+        .unwrap();
+    assert!(prepared.is_ready());
+    assert_eq!(
+        prepared.run(Path::new(SEMON), &root, &count).unwrap().rows,
+        vec![vec![json!(true)]]
+    );
+    drop(prepared);
+
     let workers = WorkerPool::default();
     let query = |request| workers.run(Path::new(SEMON), &root, &request);
     let good = || query(Request::new("SELECT 42")).unwrap().rows;
+    assert!(!workers.is_ready());
     assert_eq!(good(), vec![vec![json!(42)]]);
+    assert!(workers.is_ready());
 
     let mut slow = Request::new(
         "WITH n AS (SELECT * FROM (VALUES (1), (2), (3), (4), (5), (6), (7), (8), (9), (10)) t(i))
@@ -1428,8 +1446,20 @@ fn checkpoints_serve_shared_and_local_metadata_with_read_auth() {
     for credential in [None, Some(snapshot.expose())] {
         assert_eq!(receiver.request("GET", ROUTE, host, credential).status, 403);
     }
-    let empty = receiver.request("GET", ROUTE, host, Some(token));
-    assert_eq!(empty.status, 200, "{}", empty.body);
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let empty = loop {
+        let reply = receiver.request("GET", ROUTE, host, Some(token));
+        assert_eq!(reply.status, 200, "{}", reply.body);
+        if reply.body["queryWorkerReady"] == true {
+            break reply;
+        }
+        assert_eq!(reply.body["queryWorkerReady"], false);
+        assert!(
+            std::time::Instant::now() < deadline,
+            "query worker never became ready"
+        );
+        thread::sleep(Duration::from_millis(25));
+    };
     assert_eq!(empty.body["asiSnapshot"], "0");
     assert_eq!(empty.body["sources"], json!([]));
     assert_eq!(empty.body["inventoryWalks"], json!([]));
@@ -1466,6 +1496,7 @@ fn checkpoints_serve_shared_and_local_metadata_with_read_auth() {
     let reply = local.request_with_headers("GET", ROUTE, local_host, [cookie.as_str()]);
     assert_eq!(reply.status, 200, "{}", reply.body);
     assert_eq!(reply.body["schema"], "semon-analytics-checkpoints/v1");
+    assert_eq!(reply.body["queryWorkerReady"], true);
     assert_eq!(
         local
             .request_with_headers("POST", ROUTE, local_host, [cookie.as_str()])
@@ -1594,7 +1625,8 @@ fn checkpoints_serve_shared_and_local_metadata_with_read_auth() {
         let reply = receiver.request_with_headers("GET", ROUTE, host, [headers]);
         assert_eq!(reply.status, 200, "{}", reply.body);
         let report = reply.body;
-        assert_eq!(report.as_object().unwrap().len(), 7);
+        assert_eq!(report.as_object().unwrap().len(), 8);
+        assert!(report["queryWorkerReady"].is_boolean());
         assert_eq!(report["schema"], "semon-analytics-checkpoints/v1");
         assert_eq!(report["asiSnapshot"], generation.to_string());
         for key in ["observedAt", "storeUpdatedAt"] {

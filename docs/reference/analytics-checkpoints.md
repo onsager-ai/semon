@@ -4,6 +4,11 @@
 read-authorized analytics Viewer. The `semon-analytics-checkpoints/v1` response
 includes `inventoryWalks`, with one row per warehouse origin.
 
+`queryWorkerReady` is false until the receiver's warm query pool has opened
+its first DuckDB connection. The startup worker also prepares the default
+spend report views when a store has been published. A Viewer without a warm
+pool reports true.
+
 | Field | Meaning |
 | --- | --- |
 | `origin` | Stable analytics origin namespace. Use this to track counters across scrapes. |
