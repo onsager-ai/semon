@@ -1,12 +1,15 @@
 , compact_facts AS (
     SELECT epoch_ms(p.ms - (((p.ms - $11) % $12 + $12) % $12)) AS ts,
            CASE WHEN p.ts >= today THEN 'today' WHEN p.ts >= today - INTERVAL '7 days' THEN 'week' END AS legacy,
-           CASE WHEN legacy IS NOT NULL AND p.cache_unknown THEN p.dt END AS kiro_dt,
+           if(legacy IS NOT NULL AND p.cache_unknown, p.dt, NULL) AS kiro_dt,
            p.lane, p.native_lane, p.scope, p.harness_key, p.model, p.cache_unknown,
-           CASE WHEN legacy IS NOT NULL THEN p.method END AS method,
-           CASE WHEN legacy IS NOT NULL AND p.method = 'unpriced' THEN p.cause ELSE '' END AS cause,
+           if(legacy IS NOT NULL, p.method, NULL) AS method,
+           if(legacy IS NOT NULL AND p.method = 'unpriced', p.cause, '') AS cause,
            struct_pack(
-               exact := sum(exact), listed := sum(usd) FILTER (WHERE is_turn),
+               exact := sum(exact),
+               metered := sum(usd) FILTER (WHERE NOT is_turn AND NOT p.cache_unknown),
+               listed := sum(usd) FILTER (WHERE is_turn),
+               combined := sum(usd) FILTER (WHERE NOT p.cache_unknown),
                tokens := coalesce(sum(tokens), 0), unpriced := coalesce(sum(tokens) FILTER (WHERE usd IS NULL), 0),
                priced := count(*) FILTER (WHERE NOT is_turn AND usd IS NOT NULL),
                missing := count(*) FILTER (WHERE NOT is_turn AND usd IS NULL),
@@ -36,7 +39,7 @@
         FROM detail_periods WHERE period = legacy AND cache_unknown
 ), detail_costs AS (
     SELECT * EXCLUDE (cost), json_array(
-        sum(cost.exact), sum(cost.listed),
+        sum(cost.exact), sum(cost.metered), sum(cost.listed), sum(cost.combined),
         sum(cost.tokens), sum(cost.unpriced),
         sum(cost.priced), sum(cost.missing), sum(cost.estimate), sum(cost.low), sum(cost.high),
         sum(cost.cache_tokens), sum(cost.cache_steps), sum(cost.calls), max(cost.latest_ms)
@@ -50,10 +53,12 @@
 -- resolution. This sends each identity's usage only once.
 scope_sums AS (
     SELECT scope, lane, native_lane, period,
-           CASE WHEN period = 'today' THEN harness_key END AS harness,
-           CASE WHEN period = 'today' THEN model END AS m,
+           if(period = 'today', harness_key, NULL) AS harness,
+           if(period = 'today', model, NULL) AS m,
            round(sum(cost.exact), 12) AS exact,
+           round(sum(cost.metered), 12) AS metered,
            round(sum(cost.listed), 12) AS listed,
+           round(sum(cost.combined), 12) AS combined,
            sum(cost.tokens) AS tokens, sum(cost.unpriced) AS unpriced,
            sum(cost.priced) AS priced, sum(cost.missing) AS missing,
            round(sum(cost.estimate), 12) AS estimate,
@@ -63,10 +68,10 @@ scope_sums AS (
 ), scope_costs AS (
     SELECT scope, lane, native_lane, period, harness, m,
            CASE WHEN period IN ('today', 'w_current') THEN
-               CASE WHEN exact = estimate
+               CASE WHEN exact = metered AND exact = combined AND exact = estimate
                          AND listed IS NULL AND unpriced = 0 AND missing = 0 AND cache_steps = 0
                     THEN json_array(exact, tokens, priced)
-                    ELSE json_array(exact, listed, tokens, unpriced, priced, missing, estimate,
+                    ELSE json_array(exact, metered, listed, combined, tokens, unpriced, priced, missing, estimate,
                                     low, high, cache_tokens, cache_steps) END
                 WHEN period = 'w_prior' THEN to_json(coalesce(exact, 0))
                 ELSE to_json(estimate) END AS a

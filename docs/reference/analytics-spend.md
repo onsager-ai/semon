@@ -53,12 +53,12 @@ all cache-unknown usage, including rows without rates, and are zero when absent.
 These fields also appear on scope, scope/model, lane, harness/model, driver,
 and route rows.
 
-The retained `metered_exact_plus_proxy_usd` field equals `exact_usd`.
-`exact_plus_proxy_usd` equals `exact_usd + antigravity_list_usd`. On breakdown
-and route rows, `usd_est` covers only usage with a point estimate and is null
-when a row has only cache-unknown usage. Other point proxies can contribute to
-`usd_est`. The `usd_range` field on those rows is an alias of
-`cache_unknown_usd_range`.
+`metered_exact_plus_proxy_usd` includes exact metered spend and point proxies
+for usage with a known cache split. `exact_plus_proxy_usd` also includes
+`antigravity_list_usd`. Both omit the 50/50 cache-unknown midpoint. On
+breakdown and route rows, `usd_est` also retains point estimates for usage
+with a known cache split and is null for cache-unknown-only usage. The
+`usd_range` field on those rows is an alias of `cache_unknown_usd_range`.
 
 `by_scope` and `window.by_scope` group spend by observed facts. Each key is a
 string or null when the fact is unavailable.

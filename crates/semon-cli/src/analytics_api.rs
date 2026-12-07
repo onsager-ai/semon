@@ -1176,11 +1176,7 @@ UNION ALL SELECT epoch_ms(ts), 'activity' FROM observations
         "lane join",
         "FROM priced p CROSS JOIN spend_bounds WHERE p.ts BETWEEN window_start AND now_utc",
     );
-    replace_legacy_region(
-        &mut sql,
-        "cache bands",
-        "p.cache_unknown, p.cache_low, p.cache_high",
-    );
+    replace_legacy_region(&mut sql, "cache bands", "p.cache_low, p.cache_high");
     let (phase, grain) = window.compaction_grid();
     let mut request = curated_request(
         &sql,
@@ -1319,7 +1315,7 @@ fn report_request(
             .replace(
                 "/* daily usage */",
                 "UNION ALL SELECT dt, CAST(dt AS TIMESTAMP), is_turn, NULL, NULL, exact_usd,
-                coalesce(exact_usd, proxy_usd, turn_usd), tokens, row_count, NULL
+                coalesce(exact_usd, proxy_usd, turn_usd), tokens, row_count, cache_unknown, NULL
              FROM v_usage_daily_cost
              WHERE dt BETWEEN CAST($3 AS VARCHAR) AND CAST($4 AS VARCHAR)
                AND dt NOT IN (SELECT unnest(json_extract_string(CAST($9 AS VARCHAR), '$[*]')))",

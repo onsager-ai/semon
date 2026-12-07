@@ -578,21 +578,22 @@ fn report_rollups_keep_period_edges_lane_prices_and_completeness() {
 
     let spend = run_report(&db, true);
     let totals = &spend["totals"];
-    for (period, exact, list, tokens, unpriced, priced_steps, unpriced_steps) in [
-        ("today", 64.0, 2.0, 918, 520, 2, 1),
-        ("24h", 112.0, 2.0, 1_014, 520, 4, 1),
-        ("7d", 124.0, 2.0, 1_038, 520, 6, 1),
-        ("30d", 127.0, 2.0, 1_044, 520, 8, 1),
-        ("same_time_yesterday", 24.0, 0.0, 48, 0, 2, 0),
+    for (period, exact, metered, list, tokens, unpriced, priced_steps, unpriced_steps) in [
+        ("today", 64.0, 192.0, 2.0, 918, 520, 2, 1),
+        ("24h", 112.0, 240.0, 2.0, 1_014, 520, 4, 1),
+        ("7d", 124.0, 252.0, 2.0, 1_038, 520, 6, 1),
+        ("30d", 127.0, 255.0, 2.0, 1_044, 520, 8, 1),
+        ("same_time_yesterday", 24.0, 24.0, 0.0, 48, 0, 2, 0),
     ] {
         assert_eq!(
             totals[period],
             json!({
-                "exact_usd": exact, "metered_exact_usd": exact, "metered_exact_plus_proxy_usd": exact,
-                "antigravity_list_usd": list, "exact_plus_proxy_usd": exact + list,
+                "exact_usd": exact, "metered_exact_usd": exact, "metered_exact_plus_proxy_usd": metered,
+                "antigravity_list_usd": list, "exact_plus_proxy_usd": metered + list,
                 "total_tokens": tokens, "unpriced_tokens": unpriced,
                 "priced_steps": priced_steps, "unpriced_steps": unpriced_steps,
-                "cache_unknown_usd_range": null, "cache_unknown_tokens": 0, "cache_unknown_steps": 0,
+                "cache_unknown_usd_range": null, "cache_unknown_tokens": 512 * unpriced_steps,
+                "cache_unknown_steps": unpriced_steps,
             }),
             "{period}"
         );
@@ -601,7 +602,7 @@ fn report_rollups_keep_period_edges_lane_prices_and_completeness() {
     assert_eq!(spend["buckets"]["daily_90d"][0]["total_tokens"], 3);
     assert_eq!(spend["buckets"]["hourly_48h"].as_array().unwrap().len(), 6);
     assert_eq!(spend["by_lane"][0]["lane"], "project");
-    assert_eq!(spend["by_lane"][0]["metered_exact_plus_proxy_usd"], 64.0);
+    assert_eq!(spend["by_lane"][0]["metered_exact_plus_proxy_usd"], 192.0);
     assert_eq!(spend["by_lane"][1]["lane"], "repo");
     assert_eq!(spend["by_lane"][1]["antigravity_list_usd"], 2.0);
     assert_eq!(spend["by_lane"][2]["lane"], "unattributed");
@@ -1018,6 +1019,11 @@ fn v2_spend_uses_daily_rollups_for_pricing_safe_detail_dates() {
             projected.query.contains("FROM task_usage_cost"),
             needs_task_usage
         );
+        assert!(
+            projected.query.len() <= query::MAX_SQL_BYTES,
+            "projected spend SQL is {} bytes",
+            projected.query.len()
+        );
         query::check_sql(&db, &projected.query).unwrap();
         let pricing_dates: Value =
             serde_json::from_str(projected.params[8].as_str().unwrap()).unwrap();
@@ -1152,8 +1158,8 @@ fn v2_spend_breaks_out_scope_facts_and_comparisons() {
         &json!({
             "host": "host", "workspace": "/work/repo", "repo": "github.com/org/repo",
             "thread_id": "codex", "exact_usd": 64.0, "metered_exact_usd": 64.0,
-            "metered_exact_plus_proxy_usd": 64.0, "antigravity_list_usd": 0.0,
-            "exact_plus_proxy_usd": 64.0, "total_tokens": 384, "unpriced_tokens": 0,
+            "metered_exact_plus_proxy_usd": 192.0, "antigravity_list_usd": 0.0,
+            "exact_plus_proxy_usd": 192.0, "total_tokens": 384, "unpriced_tokens": 0,
             "priced_steps": 2, "unpriced_steps": 0, "usd_est": 192.0,
             "usd_range": null, "prev_7d_daily_avg_usd": 62.0 / 7.0,
             "cache_unknown_usd_range": null, "cache_unknown_tokens": 0, "cache_unknown_steps": 0,
@@ -1511,14 +1517,9 @@ fn assert_v2_spend_native_workspaces(received: bool) {
     let headline = attributed["totals"]["today"]["exact_plus_proxy_usd"]
         .as_f64()
         .unwrap();
-    // The fixture's known-cache proxy contributes to estimates while the
-    // headline sums exact step spend and Antigravity list spend.
-    assert_eq!(headline, 78.0);
-    assert_eq!(
-        point_estimates(&attributed["by_scope_model"]),
-        headline + 128.0
-    );
-    assert_eq!(point_estimates(&attributed["by_scope"]), headline + 128.0);
+    assert_eq!(headline, 206.0);
+    assert_eq!(point_estimates(&attributed["by_scope_model"]), headline);
+    assert_eq!(point_estimates(&attributed["by_scope"]), headline);
     let no_map = query(&SpendInputs {
         lanes: Value::Null,
         ..inputs.clone()

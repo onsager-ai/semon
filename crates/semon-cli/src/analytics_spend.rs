@@ -26,7 +26,9 @@ const CAUSES: [&str; 6] = [
 #[derive(Clone, Debug, Default, Deserialize)]
 pub(crate) struct Cost {
     pub(crate) exact_usd: Option<f64>,
+    metered: Option<f64>,
     listed: Option<f64>,
+    combined: Option<f64>,
     tokens: u64,
     unpriced: u64,
     priced_steps: u64,
@@ -62,7 +64,9 @@ fn round(value: f64) -> f64 {
 impl Cost {
     fn merge(&mut self, other: &Self) {
         self.exact_usd = sum(self.exact_usd, other.exact_usd);
+        self.metered = sum(self.metered, other.metered);
         self.listed = sum(self.listed, other.listed);
+        self.combined = sum(self.combined, other.combined);
         self.usd_est = sum(self.usd_est, other.usd_est);
         self.cache_low = sum(self.cache_low, other.cache_low);
         self.cache_high = sum(self.cache_high, other.cache_high);
@@ -102,9 +106,9 @@ impl Cost {
         self.with_band(json!({
             "exact_usd": exact,
             "metered_exact_usd": exact,
-            "metered_exact_plus_proxy_usd": exact,
+            "metered_exact_plus_proxy_usd": self.metered.unwrap_or(0.0),
             "antigravity_list_usd": listed,
-            "exact_plus_proxy_usd": exact + listed,
+            "exact_plus_proxy_usd": self.combined.unwrap_or(0.0),
             "total_tokens": self.tokens, "unpriced_tokens": self.unpriced,
             "priced_steps": self.priced_steps, "unpriced_steps": self.unpriced_steps,
         }))
@@ -242,6 +246,8 @@ impl From<ScopeCost> for Cost {
         match cost {
             ScopeCost::Exact(usd, tokens, priced_steps) => Self {
                 exact_usd: Some(usd),
+                metered: Some(usd),
+                combined: Some(usd),
                 usd_est: Some(usd),
                 tokens,
                 priced_steps,
@@ -1130,8 +1136,8 @@ pub(crate) fn enrich(
             let (exact, listed) = (cost.exact_usd.unwrap_or(0.0), cost.listed.unwrap_or(0.0));
             buckets.push(cost.with_band(json!({
                 "bucket": bucket.label, "exact_usd": exact,
-                "metered_exact_plus_proxy_usd": exact, "antigravity_list_usd": listed,
-                "exact_plus_proxy_usd": exact + listed, "total_tokens": cost.tokens, "partial": false,
+                "metered_exact_plus_proxy_usd": cost.metered.unwrap_or(0.0), "antigravity_list_usd": listed,
+                "exact_plus_proxy_usd": cost.combined.unwrap_or(0.0), "total_tokens": cost.tokens, "partial": false,
             })));
             position
         });
@@ -1300,18 +1306,15 @@ mod tests {
             }),
         );
     }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
 
     #[test]
     fn merging_costs_adds_each_band_endpoint_and_preserves_the_point_estimate() {
         let mut cost = Cost {
             exact_usd: Some(10.0),
+            metered: Some(12.0),
             listed: Some(3.0),
-            usd_est: Some(13.0),
+            combined: Some(15.0),
+            usd_est: Some(15.0),
             ..Cost::default()
         };
         let cache = Cost {
@@ -1328,11 +1331,12 @@ mod tests {
         );
         cost.merge(&cache);
         cost.merge(&cache);
-        assert_eq!(cost.totals()["exact_plus_proxy_usd"], 13.0);
+        assert_eq!(cost.totals()["metered_exact_plus_proxy_usd"], 12.0);
+        assert_eq!(cost.totals()["exact_plus_proxy_usd"], 15.0);
         assert_eq!(
             cost.estimates(),
             json!({
-                "usd_est": 13.0, "usd_range": [2.5, 8.0], "cache_unknown_usd_range": [2.5, 8.0],
+                "usd_est": 15.0, "usd_range": [2.5, 8.0], "cache_unknown_usd_range": [2.5, 8.0],
                 "cache_unknown_tokens": 200, "cache_unknown_steps": 4,
             })
         );

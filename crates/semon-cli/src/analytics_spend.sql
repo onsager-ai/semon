@@ -50,7 +50,8 @@
            CASE WHEN p.ts >= today THEN p.model_key END AS model,
            /* legacy lane fields end */
            p.exact, p.usd, p.is_turn, p.tokens, p.row_count,
-           /* legacy cache bands begin */ false AS cache_unknown, NULL::DOUBLE AS cache_low, NULL::DOUBLE AS cache_high /* legacy cache bands end */
+           p.cache_unknown,
+           /* legacy cache bands begin */ NULL::DOUBLE AS cache_low, NULL::DOUBLE AS cache_high /* legacy cache bands end */
     /* legacy lane join begin */
     FROM priced p LEFT JOIN lanes_today l USING (/* lane key columns */) CROSS JOIN spend_bounds
     /* legacy lane join end */
@@ -58,7 +59,9 @@
     SELECT period_bucket, day_bucket, hour_bucket,
            /* legacy lane columns begin */ lane, harness, model, /* legacy lane columns end */
            coalesce(sum(exact), 0.0) AS exact,
+           coalesce(sum(usd) FILTER (WHERE NOT is_turn AND NOT cache_unknown), 0.0) AS metered,
            coalesce(sum(usd) FILTER (WHERE is_turn), 0.0) AS listed,
+           coalesce(sum(usd) FILTER (WHERE NOT cache_unknown), 0.0) AS combined,
            coalesce(sum(tokens), 0) AS tokens,
            coalesce(sum(tokens) FILTER (WHERE usd IS NULL), 0) AS unpriced,
            coalesce(sum(row_count) FILTER (WHERE NOT is_turn AND usd IS NOT NULL), 0) AS priced_steps,
@@ -72,7 +75,9 @@
 ), costs AS (
     SELECT 'period' AS section, w.period AS label, NULL AS model,
            coalesce(sum(p.exact), 0.0) AS exact,
+           coalesce(sum(p.metered), 0.0) AS metered,
            coalesce(sum(p.listed), 0.0) AS listed,
+           coalesce(sum(p.combined), 0.0) AS combined,
            coalesce(sum(p.tokens), 0) AS tokens,
            coalesce(sum(p.unpriced), 0) AS unpriced,
            coalesce(sum(p.priced_steps), 0) AS priced_steps,
@@ -88,7 +93,7 @@
                 WHEN lane IS NOT NULL THEN 'by_lane' ELSE 'by_harness_model' END AS section,
            coalesce(strftime(day_bucket, '%Y-%m-%d'), strftime(hour_bucket, '%Y-%m-%dT%H'), lane, harness) AS label,
            model, /* legacy bucket labels end */
-           exact, listed, tokens, unpriced, priced_steps, unpriced_steps,
+           exact, metered, listed, combined, tokens, unpriced, priced_steps, unpriced_steps,
            low, high, cache_tokens, cache_steps
     FROM bucket_costs
     WHERE label IS NOT NULL
@@ -120,8 +125,8 @@
 /* report watermark */
 /* spend breakdowns */
 SELECT 'cost' AS section, to_json(c)::VARCHAR AS payload FROM (
-    SELECT section, label, model, exact AS exact_usd, exact AS metered_exact_plus_proxy_usd,
-           listed AS antigravity_list_usd, exact + listed AS exact_plus_proxy_usd, tokens AS total_tokens,
+    SELECT section, label, model, exact AS exact_usd, metered AS metered_exact_plus_proxy_usd,
+           listed AS antigravity_list_usd, combined AS exact_plus_proxy_usd, tokens AS total_tokens,
            unpriced AS unpriced_tokens, priced_steps, unpriced_steps,
            CASE WHEN isfinite(low) AND isfinite(high) AND low >= 0 AND high >= low
                 THEN [round(low, 12), round(high, 12)] END AS cache_unknown_usd_range,
