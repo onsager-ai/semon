@@ -282,7 +282,8 @@ def wait_ready(probe, ready_timeout, probe_timeout, *, worker_ready_timeout=60,
                          deadline=(worker_deadline if worker_deadline is not None
                                    else startup_deadline))
         except ProbeError as error:
-            if (cold_spend_timeout is not None and cold_spend_budget_ms is not None
+            if (error.status != 502 and cold_spend_timeout is not None
+                    and cold_spend_budget_ms is not None
                     and (time.monotonic() - started) * 1000 >= cold_spend_budget_ms):
                 raise
             if (worker_deadline is not None or error.status not in (None, 502, 504)
@@ -418,21 +419,27 @@ def prepare_seed_drop_in(args):
             raise DeployError(f"seed drop-in is not a regular file: {path}")
         previous, mode = path.read_bytes(), stat.S_IMODE(metadata.st_mode)
 
-    prefix, executable, argv = seed_exec_start(args.daemon_unit)
-    existing = {value for flag, value in zip(argv, argv[1:]) if flag == "--exclude-machine"}
-    missing = dict.fromkeys(machine for machine in args.exclude_machine if machine not in existing)
     directives = []
-    if missing:
-        if argv[0] == executable:
-            argv = argv[1:]
-        else:
-            prefix += "@"
-        command = [prefix + executable, *argv]
-        for machine in missing:
-            command.extend(("--exclude-machine", machine))
-        directives.extend(("ExecStart=", "ExecStart=" + " ".join(map(systemd_quote, command))))
-    directives.extend(f"Environment={systemd_quote(f'{key}={value}')}"
-                      for key, value in args.seed_env)
+    if args.exclude_machine:
+        prefix, executable, argv = seed_exec_start(args.daemon_unit)
+        existing = {value for flag, value in zip(argv, argv[1:]) if flag == "--exclude-machine"}
+        missing = dict.fromkeys(machine for machine in args.exclude_machine if machine not in existing)
+        if missing:
+            if argv[0] == executable:
+                command_args = argv[1:]
+            else:
+                prefix += "@"
+                command_args = list(argv)
+            for machine in missing:
+                command_args.extend(("--exclude-machine", machine))
+            command = [prefix + systemd_quote(executable), *map(systemd_quote, command_args)]
+            directives.extend(("ExecStart=", "ExecStart=" + " ".join(command)))
+    environment = [f"Environment={systemd_quote(f'{key}={value}')}" for key, value in args.seed_env]
+    if not directives and environment and previous:
+        suffix = ("\n" + "\n".join(environment) + "\n").encode()
+        if previous.endswith(suffix):
+            return None
+    directives.extend(environment)
     if directives:
         block = ("[Service]\n" + "\n".join(directives) + "\n").encode()
         if previous is not None and previous.endswith(block):

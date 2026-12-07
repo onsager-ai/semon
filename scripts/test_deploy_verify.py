@@ -210,6 +210,46 @@ class ProbeTests(unittest.TestCase):
                 self.assertEqual([entry.kwargs["timeout"]
                                   for entry in probe.opener.open.call_args_list], [3, 2, 1])
 
+    def test_readiness_retries_slow_proxy_502_during_cold_spend(self):
+        clock = Clock()
+        with patch.object(deploy, "build_opener"), patch.object(deploy, "time", clock):
+            probe = deploy.HttpProbe(BASE, TOKEN)
+
+            remaining = iter([
+                (0.2, http_error(502, b"Bad Gateway")),
+                (0.025, response(spend_response("today"), headers=[("Cache-Control", "max-age=300")])),
+                (0, response({})),
+            ])
+
+            def open_response(req, *, timeout):
+                elapsed, result = next(remaining)
+                clock.now += elapsed
+                if isinstance(result, HTTPError):
+                    raise result
+                return result
+
+            probe.opener.open.side_effect = open_response
+            with contextlib.redirect_stdout(io.StringIO()):
+                cold_ms = deploy.wait_ready(probe, ready_timeout=5, probe_timeout=3,
+                                            cold_spend_timeout=1, cold_spend_budget_ms=100)
+        self.assertAlmostEqual(cold_ms, 25)
+        self.assertEqual(clock.sleeps, [1])
+        self.assertEqual([entry.args[0].full_url for entry in probe.opener.open.call_args_list],
+                         [BASE + path for path in (deploy.SPEND, deploy.SPEND, deploy.CHECKPOINTS)])
+
+    def test_readiness_fails_fast_on_slow_cold_spend_timeout(self):
+        clock = Clock()
+
+        def probe(*args, **kwargs):
+            clock.now += 1
+            raise deploy.ProbeError("timed out")
+
+        with patch.object(deploy, "time", clock):
+            with self.assertRaisesRegex(deploy.ProbeError, "timed out"):
+                deploy.wait_ready(Mock(side_effect=probe), ready_timeout=5, probe_timeout=3,
+                                  cold_spend_timeout=1, cold_spend_budget_ms=100)
+        self.assertEqual(clock.sleeps, [])
+
     def test_readiness_polls_until_worker_is_ready(self):
         clock = Clock()
         with patch.object(deploy, "build_opener"), patch.object(deploy, "time", clock):
@@ -892,7 +932,7 @@ class SeedFirstTests(unittest.TestCase):
                  unit_path, "org.freedesktop.systemd1.Service", "ExecStartEx"),
         ])
         self.assertEqual(drop_in.updated.decode(), (
-            '[Service]\nExecStart=\nExecStart="-:@/srv/semon/bin/semon" "example-argv0" '
+            '[Service]\nExecStart=\nExecStart=-:@"/srv/semon/bin/semon" "example-argv0" '
             '"two words" "" "a\\"b" ";" "$EXAMPLE" "one\\\\two" "literal%%sign" '
             f'"--exclude-machine" "{self.FIRST_MACHINE}"\n'
         ))
@@ -919,6 +959,24 @@ class SeedFirstTests(unittest.TestCase):
             self.assertIsNone(deploy.prepare_seed_drop_in(args))
         self.assertEqual(self.drop_in.read_bytes(),
                          previous + b'\n\n[Service]\nEnvironment="EXAMPLE=next value"\n')
+
+    def test_seed_env_only_does_not_query_exec_start(self):
+        args = deploy.parse_args([*self.args, "--seed-env", "EXAMPLE=example value"])
+        with patch.object(deploy, "run_command") as command:
+            drop_in = deploy.prepare_seed_drop_in(args)
+        command.assert_not_called()
+        self.assertEqual(drop_in.updated, b'[Service]\nEnvironment="EXAMPLE=example value"\n')
+
+    def test_same_exclusions_and_environment_leave_first_drop_in_intact(self):
+        args = deploy.parse_args([*self.args, *self.settings])
+        installed_args = [*self.EXEC_ARGS, "--exclude-machine", self.SECOND_MACHINE]
+        with patch.object(deploy, "seed_exec_start", side_effect=[
+            ("", self.EXECUTABLE, self.EXEC_ARGS), ("", self.EXECUTABLE, installed_args),
+        ]):
+            drop_in = deploy.prepare_seed_drop_in(args)
+            drop_in.install()
+            self.assertIsNone(deploy.prepare_seed_drop_in(args))
+        self.assertEqual(self.drop_in.read_bytes(), drop_in.updated)
 
     def run_cutover(self, *, previous=None, fail_at=None, cold_seconds=0.025):
         events = []
