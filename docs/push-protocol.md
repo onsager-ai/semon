@@ -293,6 +293,58 @@ and T3 telemetry to continue. Token refusal and receiver-wide limits still apply
 Materialization uses the stored snapshot for that received origin and
 reprojects the sessions whose receipt pairs changed.
 
+### Private owner log
+
+`semon push --t3-db PATH --owner-log-targets PATH` enables the verbatim owner
+log for the configured T3 threads. The targets file is a private regular JSON
+file with `source_env_id`, `source_host`, `threads` and optional `backfill_days`
+(default 7). Environment and thread IDs must be URL-safe path segments.
+`semon pair URL CODE --owner-log-targets PATH` can pass the file to the managed
+push service when `SEMON_T3_DB` is set.
+
+Enable the receiver with `semon receive --owner-log-config PATH`. The private
+regular JSON file contains `store_path`, `allowed_machines` and `tokens`. Use a
+dedicated SQLite path outside the received machine and analytics directories.
+Both configuration files require zero group or other permission bits on Unix.
+Each token has an `id`, a hex-encoded `sha256` digest of the bearer, and a list of
+`scopes`. The receiver opens the database in WAL mode with mode-0600 files.
+
+`POST /v1/push/owner-log` uses the paired machine's bearer. An empty
+`allowed_machines` list permits all paired machines. The version-1 push
+envelope contains `version`, `entries`, and `gaps`. Each list carries at most
+200 records and the entire request has the 6 MiB push body limit. Entries use
+the read shape without `capturedAt` or `private`. Gaps use the read shape
+without `recordedAt`. The 200 response reports `accepted_entries`,
+`duplicate_entries`, `accepted_gaps` and `duplicate_gaps`. The client checkpoints
+after the receiver acknowledges every batch. Request resolution time and ID
+jointly advance the card-answer cursor, including requests resolved in place.
+Duplicate pushes preserve the original data and its privacy setting.
+
+The `semon-owner-log/v1` read API uses only the configured owner-log bearer
+tokens. `owner-log:read` grants read access to unmarked entries.
+`owner-log:read-private` grants read access to all entries.
+`owner-log:mark-private` grants permission to set or clear an entry's private
+flag. The API and push routes return 404 when the feature is unconfigured.
+The API sends JSON with `Cache-Control: no-store`.
+
+- `GET /api/owner-log/entries` supports `q` (literal search terms), `since`,
+  `until`, `kind`, `ids` (up to 200 comma-separated entry IDs), `limit` (1 to
+  200, default 50), `cursor` (from `nextCursor`), and `includePrivate`. It
+  returns entries in descending authored timestamp and entry ID order, the
+  latest capture timestamp visible to the caller, and the total gap count.
+- `GET /api/owner-log/entries/:entryId` returns the requested visible entry.
+  Private entries hidden from the caller return the same 404 as missing entries
+  and are omitted from lists, searches, and ID lookups.
+- `PUT /api/owner-log/entries/:entryId/privacy` accepts `{"private":true}` or
+  `{"private":false}` and returns the flag and update time.
+- `GET /api/owner-log/gaps` supports `since`, `until` (matching gaps that
+  overlap the interval) and `limit`. Gaps report apparent missing T3 history
+  or unreadable payloads without attempting reconstruction.
+
+The verbatim bodies flow only through these routes and the dedicated SQLite
+store. T3 telemetry, native archive push, the session index, Viewer, analytics,
+and Hub exports never ingest this store.
+
 ## How the client uses it
 
 - **Complete lines only.** A `.jsonl` file is sent up to the end of its last complete line, so a line being written is held back until its newline arrives. No redaction pattern spans a newline, so redacting line by line and redacting the whole file give the same bytes.

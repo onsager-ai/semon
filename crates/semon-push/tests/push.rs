@@ -621,6 +621,7 @@ impl Home {
             sessions: self.options.clone(),
             stream_cards: false,
             t3_db: None,
+            owner_log_targets: None,
             since: None,
             max_rate: None,
             state: self.root.join("state/push.json"),
