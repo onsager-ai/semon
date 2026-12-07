@@ -399,7 +399,9 @@ fn daily_report_matches_raw_at_boundaries_and_after_price_publications() {
     changed.lanes = json!({"projects": {"host:/work/repo": "renamed"}});
     assert!(!cache.valid(&changed, now));
     let edge = run_at(NOW_MS, &inputs());
-    assert_eq!(spend_watermark(&edge), Some(NOW_MS + 2));
+    // The noon row from yesterday enters same_time_yesterday and leaves 24h
+    // once their shared boundary advances past it by one millisecond.
+    assert_eq!(spend_watermark(&edge), Some(NOW_MS + 1));
 
     assert!(!uses_exact(&manifest, "2026-11-15"));
     compare(&manifest);
@@ -625,8 +627,9 @@ fn report_rollups_keep_period_edges_lane_prices_and_completeness() {
         spend["freshness"]["latest_activity_utc"],
         spend["freshness"]["latest_turn_utc"]
     );
-    assert_eq!(spend["antigravity_quota"]["burn_proxy_5h_turns"], 1);
-    assert_eq!(spend["antigravity_quota"]["burn_proxy_5h_tokens"], 14);
+    // The 06:45 turn is exactly five hours before the 11:45 turn.
+    assert_eq!(spend["antigravity_quota"]["burn_proxy_5h_turns"], 2);
+    assert_eq!(spend["antigravity_quota"]["burn_proxy_5h_tokens"], 22);
     assert_eq!(spend["antigravity_quota"]["burn_proxy_7d_tokens"], 22);
 
     let complete = run_report(&db, false);

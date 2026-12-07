@@ -774,7 +774,10 @@ fn stable_report(mut value: Value) -> Value {
                 }
             }
         }
-        if let Some(last) = value["hourly_attribution"].as_array_mut().unwrap().last_mut()
+        if let Some(last) = value["hourly_attribution"]
+            .as_array_mut()
+            .unwrap()
+            .last_mut()
             && last["partial"] == true
         {
             last.as_object_mut().unwrap().remove("end");
