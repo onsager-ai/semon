@@ -1093,6 +1093,18 @@ fn spend_request(now: i64, inputs: &SpendInputs, manifest: &Manifest, window: &W
         // The detail scan already supplies exact dates within its range. Use
         // timestamped task usage for the remaining exact dates, and daily
         // buckets for dates that do not need original timestamps.
+        let historical = include_str!("analytics_spend_history.sql");
+        let historical = if outside_detail.is_empty() {
+            historical.to_owned()
+        } else {
+            historical.replace(
+                "/* older exact usage */",
+                "UNION ALL SELECT dt, epoch_ms(epoch_ms(attributed_at)), is_turn,
+                exact, usd, tokens, 1, true, cache_unknown, cache_low, cache_high
+                FROM task_usage_cost(epoch_ms($5::BIGINT)::DATE::VARCHAR, $4::VARCHAR,
+                $5, $1, json_extract_string($9::VARCHAR, '$.outside_detail[*]'))",
+            )
+        };
         pricing = pricing
             .replace("FROM spend_usage_cost(", "FROM spend_projected_usage_cost(")
             .replace(
@@ -1103,22 +1115,11 @@ fn spend_request(now: i64, inputs: &SpendInputs, manifest: &Manifest, window: &W
                 "/* exact detail usage */",
                 "WHERE dt IN (SELECT unnest(exact_dates) FROM spend_settings)",
             )
+            .replace("/* historical pricing */", &historical)
             .replace(
-                "/* daily usage */",
-                "UNION ALL SELECT dt, CAST(dt AS TIMESTAMP), is_turn,
-                exact_usd, coalesce(exact_usd, proxy_usd, turn_usd), tokens, row_count, false
-                FROM v_usage_daily_cost
-                WHERE dt BETWEEN epoch_ms($5::BIGINT)::DATE::VARCHAR AND $4::VARCHAR
-                AND dt NOT IN (SELECT unnest(exact_dates) FROM spend_settings)",
+                "/* historical usage */",
+                "UNION ALL SELECT * FROM historical_usage",
             );
-        if !outside_detail.is_empty() {
-            pricing = pricing.replace(
-                "/* older exact usage */",
-                "UNION ALL SELECT dt, epoch_ms(epoch_ms(attributed_at)), is_turn,
-                exact, usd, tokens, 1, true FROM task_usage_cost(epoch_ms($5::BIGINT)::DATE::VARCHAR, $4::VARCHAR,
-                $5, $1, json_extract_string($9::VARCHAR, '$.outside_detail[*]'))",
-            );
-        }
         pricing_dates =
             json!(json!({"exact": exact, "outside_detail": outside_detail}).to_string());
         include_str!("analytics_report_activity.sql")
@@ -1175,6 +1176,7 @@ UNION ALL SELECT epoch_ms(ts), 'activity' FROM observations
         "lane join",
         "FROM priced p CROSS JOIN spend_bounds WHERE p.ts BETWEEN window_start AND now_utc",
     );
+    replace_legacy_region(&mut sql, "cache bands", "p.cache_low, p.cache_high");
     let (phase, grain) = window.compaction_grid();
     let mut request = curated_request(
         &sql,
@@ -1313,7 +1315,7 @@ fn report_request(
             .replace(
                 "/* daily usage */",
                 "UNION ALL SELECT dt, CAST(dt AS TIMESTAMP), is_turn, NULL, NULL, exact_usd,
-                coalesce(exact_usd, proxy_usd, turn_usd), tokens, row_count, NULL
+                coalesce(exact_usd, proxy_usd, turn_usd), tokens, row_count, cache_unknown, NULL
              FROM v_usage_daily_cost
              WHERE dt BETWEEN CAST($3 AS VARCHAR) AND CAST($4 AS VARCHAR)
                AND dt NOT IN (SELECT unnest(json_extract_string(CAST($9 AS VARCHAR), '$[*]')))",

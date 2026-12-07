@@ -49,7 +49,9 @@
            l.lane, CASE WHEN p.ts >= today THEN p.harness_key END AS harness,
            CASE WHEN p.ts >= today THEN p.model_key END AS model,
            /* legacy lane fields end */
-           p.exact, p.usd, p.is_turn, p.tokens, p.row_count
+           p.exact, p.usd, p.is_turn, p.tokens, p.row_count,
+           p.cache_unknown,
+           /* legacy cache bands begin */ NULL::DOUBLE AS cache_low, NULL::DOUBLE AS cache_high /* legacy cache bands end */
     /* legacy lane join begin */
     FROM priced p LEFT JOIN lanes_today l USING (/* lane key columns */) CROSS JOIN spend_bounds
     /* legacy lane join end */
@@ -57,13 +59,16 @@
     SELECT period_bucket, day_bucket, hour_bucket,
            /* legacy lane columns begin */ lane, harness, model, /* legacy lane columns end */
            coalesce(sum(exact), 0.0) AS exact,
-           coalesce(sum(usd) FILTER (WHERE NOT is_turn), 0.0) AS metered,
+           coalesce(sum(usd) FILTER (WHERE NOT is_turn AND NOT cache_unknown), 0.0) AS metered,
            coalesce(sum(usd) FILTER (WHERE is_turn), 0.0) AS listed,
-           coalesce(sum(usd), 0.0) AS combined,
+           coalesce(sum(usd) FILTER (WHERE NOT cache_unknown), 0.0) AS combined,
            coalesce(sum(tokens), 0) AS tokens,
            coalesce(sum(tokens) FILTER (WHERE usd IS NULL), 0) AS unpriced,
            coalesce(sum(row_count) FILTER (WHERE NOT is_turn AND usd IS NOT NULL), 0) AS priced_steps,
-           coalesce(sum(row_count) FILTER (WHERE NOT is_turn AND usd IS NULL), 0) AS unpriced_steps
+           coalesce(sum(row_count) FILTER (WHERE NOT is_turn AND usd IS NULL), 0) AS unpriced_steps,
+           sum(cache_low) AS low, sum(cache_high) AS high,
+           coalesce(sum(tokens) FILTER (WHERE cache_unknown), 0) AS cache_tokens,
+           coalesce(sum(row_count) FILTER (WHERE cache_unknown), 0) AS cache_steps
     FROM report_groups
     GROUP BY GROUPING SETS ((period_bucket), (day_bucket), (hour_bucket)
         /* legacy lane groups begin */, (lane), (harness, model) /* legacy lane groups end */)
@@ -76,7 +81,10 @@
            coalesce(sum(p.tokens), 0) AS tokens,
            coalesce(sum(p.unpriced), 0) AS unpriced,
            coalesce(sum(p.priced_steps), 0) AS priced_steps,
-           coalesce(sum(p.unpriced_steps), 0) AS unpriced_steps
+           coalesce(sum(p.unpriced_steps), 0) AS unpriced_steps,
+           sum(p.low) AS low, sum(p.high) AS high,
+           coalesce(sum(p.cache_tokens), 0) AS cache_tokens,
+           coalesce(sum(p.cache_steps), 0) AS cache_steps
     FROM periods w LEFT JOIN bucket_costs p ON p.period_bucket BETWEEN w.from_ts AND w.to_ts
     GROUP BY w.period
     UNION ALL
@@ -85,8 +93,8 @@
                 WHEN lane IS NOT NULL THEN 'by_lane' ELSE 'by_harness_model' END AS section,
            coalesce(strftime(day_bucket, '%Y-%m-%d'), strftime(hour_bucket, '%Y-%m-%dT%H'), lane, harness) AS label,
            model, /* legacy bucket labels end */
-           exact, metered, listed, combined,
-           tokens, unpriced, priced_steps, unpriced_steps
+           exact, metered, listed, combined, tokens, unpriced, priced_steps, unpriced_steps,
+           low, high, cache_tokens, cache_steps
     FROM bucket_costs
     WHERE label IS NOT NULL
 ), latest AS (
@@ -119,7 +127,11 @@
 SELECT 'cost' AS section, to_json(c)::VARCHAR AS payload FROM (
     SELECT section, label, model, exact AS exact_usd, metered AS metered_exact_plus_proxy_usd,
            listed AS antigravity_list_usd, combined AS exact_plus_proxy_usd, tokens AS total_tokens,
-           unpriced AS unpriced_tokens, priced_steps, unpriced_steps FROM costs
+           unpriced AS unpriced_tokens, priced_steps, unpriced_steps,
+           CASE WHEN isfinite(low) AND isfinite(high) AND low >= 0 AND high >= low
+                THEN [round(low, 12), round(high, 12)] END AS cache_unknown_usd_range,
+           cache_tokens AS cache_unknown_tokens, cache_steps AS cache_unknown_steps
+    FROM costs
 ) c
 UNION ALL SELECT 'quota', to_json(q)::VARCHAR FROM quota q
 UNION ALL SELECT 'freshness', to_json(f)::VARCHAR FROM freshness f

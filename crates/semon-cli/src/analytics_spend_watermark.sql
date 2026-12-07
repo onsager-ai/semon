@@ -2,9 +2,10 @@
     SELECT epoch_ms(ts) AS stamp, 'usage' AS kind FROM priced_raw
     /* activity watermark begin */
     UNION ALL
-    SELECT unnest(event_ms), 'activity' FROM slices
+    SELECT unnest(event_ms), 'activity' FROM agg_session_activity
     WHERE dt IN ($8::VARCHAR, strftime(epoch_ms($1::BIGINT) - INTERVAL '1 day', '%Y-%m-%d'),
                  strftime(epoch_ms($1::BIGINT) - INTERVAL '7 days', '%Y-%m-%d'))
+      AND (has_step OR has_turn)
     /* activity watermark end */
     UNION ALL
     SELECT epoch_ms(requested_at), 't3' FROM fact_t3_run

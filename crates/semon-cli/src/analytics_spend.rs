@@ -34,8 +34,10 @@ pub(crate) struct Cost {
     priced_steps: u64,
     unpriced_steps: u64,
     usd_est: Option<f64>,
-    spread: Option<f64>,
-    ranges: u64,
+    cache_low: Option<f64>,
+    cache_high: Option<f64>,
+    cache_tokens: u64,
+    cache_steps: u64,
     #[serde(default)]
     pub(crate) calls: u64,
     #[serde(default)]
@@ -66,13 +68,15 @@ impl Cost {
         self.listed = sum(self.listed, other.listed);
         self.combined = sum(self.combined, other.combined);
         self.usd_est = sum(self.usd_est, other.usd_est);
-        self.spread = sum(self.spread, other.spread);
+        self.cache_low = sum(self.cache_low, other.cache_low);
+        self.cache_high = sum(self.cache_high, other.cache_high);
+        self.cache_tokens += other.cache_tokens;
+        self.cache_steps += other.cache_steps;
         self.tokens += other.tokens;
         self.unpriced += other.unpriced;
         self.priced_steps += other.priced_steps;
         self.unpriced_steps += other.unpriced_steps;
         self.calls += other.calls;
-        self.ranges += other.ranges;
         self.latest_ms = self.latest_ms.max(other.latest_ms);
     }
 
@@ -87,19 +91,27 @@ impl Cost {
                     .unwrap_or(0.0)
                     .total_cmp(&self.usd_est.unwrap_or(0.0))
             })
+            .then_with(|| {
+                other
+                    .cache_high
+                    .unwrap_or(0.0)
+                    .total_cmp(&self.cache_high.unwrap_or(0.0))
+            })
             .then_with(|| other.tokens.cmp(&self.tokens))
     }
 
     fn totals(&self) -> Value {
-        json!({
-            "exact_usd": self.exact_usd.unwrap_or(0.0),
-            "metered_exact_usd": self.exact_usd.unwrap_or(0.0),
+        let exact = self.exact_usd.unwrap_or(0.0);
+        let listed = self.listed.unwrap_or(0.0);
+        self.with_band(json!({
+            "exact_usd": exact,
+            "metered_exact_usd": exact,
             "metered_exact_plus_proxy_usd": self.metered.unwrap_or(0.0),
-            "antigravity_list_usd": self.listed.unwrap_or(0.0),
+            "antigravity_list_usd": listed,
             "exact_plus_proxy_usd": self.combined.unwrap_or(0.0),
             "total_tokens": self.tokens, "unpriced_tokens": self.unpriced,
             "priced_steps": self.priced_steps, "unpriced_steps": self.unpriced_steps,
-        })
+        }))
     }
 
     fn estimate(&self, divisor: f64) -> Option<f64> {
@@ -107,18 +119,25 @@ impl Cost {
     }
 
     fn bounds(&self, divisor: f64) -> Option<[f64; 2]> {
-        if self.ranges == 0 {
+        let (low, high) = (self.cache_low?, self.cache_high?);
+        if high < low {
             return None;
         }
-        let (estimate, spread) = (self.usd_est?, self.spread.unwrap_or(0.0));
         Some([
-            amount(Some(round((estimate - spread).max(0.0)) / divisor))?,
-            amount(Some(round(estimate + spread) / divisor))?,
+            amount(Some(round(low) / divisor))?,
+            amount(Some(round(high) / divisor))?,
         ])
     }
 
-    fn estimates(&self, divisor: f64) -> Value {
-        json!({"usd_est": self.estimate(divisor), "usd_range": self.bounds(divisor)})
+    fn with_band(&self, mut row: Value) -> Value {
+        row["cache_unknown_usd_range"] = json!(self.bounds(1.0));
+        row["cache_unknown_tokens"] = json!(self.cache_tokens);
+        row["cache_unknown_steps"] = json!(self.cache_steps);
+        row
+    }
+
+    fn estimates(&self) -> Value {
+        self.with_band(json!({"usd_est": self.estimate(1.0), "usd_range": self.bounds(1.0)}))
     }
 }
 
@@ -230,7 +249,6 @@ impl From<ScopeCost> for Cost {
                 metered: Some(usd),
                 combined: Some(usd),
                 usd_est: Some(usd),
-                spread: Some(0.0),
                 tokens,
                 priced_steps,
                 ..Self::default()
@@ -347,7 +365,7 @@ pub(crate) fn render_scopes(report: &mut Value, rows: &[ScopeDetail]) {
                 row["unpriced_tokens"] = json!(cost.unpriced);
                 row["usd_est"] = json!(cost.estimate(1.0));
                 row["usd_range"] = json!(cost.bounds(1.0));
-                row
+                cost.with_band(row)
             })
             .collect(),
     );
@@ -539,7 +557,7 @@ fn methods_json(methods: BTreeMap<&str, Cost>) -> Value {
             .into_iter()
             .filter(|(_, cost)| cost.tokens != 0 || cost.usd_est.unwrap_or(0.0) != 0.0)
             .map(|(method, cost)| {
-                let mut value = cost.estimates(1.0);
+                let mut value = cost.estimates();
                 value["tokens"] = json!(cost.tokens);
                 (method.to_owned(), value)
             })
@@ -548,7 +566,13 @@ fn methods_json(methods: BTreeMap<&str, Cost>) -> Value {
 }
 
 #[derive(Deserialize)]
-struct RouteStep(String, String, Option<f64>, f64, Option<u64>);
+struct RouteStep {
+    response: String,
+    method: String,
+    estimate: Option<f64>,
+    tokens: Option<u64>,
+    cache_band: Option<[Option<f64>; 2]>,
+}
 
 #[derive(Deserialize)]
 struct RouteSession(Option<String>, String, Vec<RouteStep>);
@@ -572,7 +596,7 @@ impl<'a> RouteCost<'a> {
     }
 
     fn json(self, route: String, access: &str) -> Value {
-        let mut row = self.cost.estimates(1.0);
+        let mut row = self.cost.estimates();
         row["route"] = json!(route);
         row["access"] = json!(access);
         row["calls"] = json!(self.cost.calls);
@@ -668,7 +692,7 @@ fn routes(
     }
     let responses: Vec<_> = steps
         .iter()
-        .map(|(_, _, step)| decode_response(&step.0))
+        .map(|(_, _, step)| decode_response(&step.response))
         .collect();
     let mut usage = vec![0u64; calls.len()];
     let candidates: Vec<_> = steps
@@ -686,7 +710,6 @@ fn routes(
     for (((session, harness, step), hit), response) in
         steps.into_iter().zip(candidates).zip(responses)
     {
-        let RouteStep(_, method, estimate, spread, tokens) = step;
         let (route, access) = match hit {
             Some(Some(i)) if usage[i] == 1 => {
                 (format!("magpie:{}", calls[i].provider), calls[i].access)
@@ -702,18 +725,22 @@ fn routes(
                 (format!("{prefix}:{harness}"), "unknown")
             }
         };
+        let tokens = step.tokens.unwrap_or(0);
+        let [cache_low, cache_high] = step.cache_band.unwrap_or_default();
         let cost = Cost {
-            usd_est: *estimate,
-            spread: Some(*spread),
+            usd_est: step.estimate,
             calls: 1,
-            tokens: tokens.unwrap_or(0),
-            ranges: u64::from(method == "range"),
+            tokens,
+            cache_low,
+            cache_high,
+            cache_tokens: if step.cache_band.is_some() { tokens } else { 0 },
+            cache_steps: u64::from(step.cache_band.is_some()),
             ..Cost::default()
         };
         routes
             .entry((route, access))
             .or_default()
-            .add(method, &cost);
+            .add(&step.method, &cost);
     }
     for row in &today.methods {
         let key = match row.label.as_str() {
@@ -727,17 +754,11 @@ fn routes(
 }
 
 fn sorted_routes(routes: BTreeMap<(String, &str), RouteCost<'_>>) -> Vec<Value> {
-    let mut rows: Vec<_> = routes
-        .into_iter()
+    let mut rows: Vec<_> = routes.into_iter().collect();
+    rows.sort_by(|(_, a), (_, b)| a.cost.driver_order(&b.cost));
+    rows.into_iter()
         .map(|((route, access), cost)| cost.json(route, access))
-        .collect();
-    rows.sort_by(|a, b| {
-        b["usd_est"]
-            .as_f64()
-            .unwrap_or(0.0)
-            .total_cmp(&a["usd_est"].as_f64().unwrap_or(0.0))
-    });
-    rows
+        .collect()
 }
 
 fn kiro_report(today: &Period<'_>, week: &Period<'_>) -> Value {
@@ -751,11 +772,13 @@ fn kiro_report(today: &Period<'_>, week: &Period<'_>) -> Value {
     let current = summarize(today);
     let previous = summarize(week);
     let fields = |cost: &Cost, divisor| {
-        if cost.calls == 0 {
-            (Some(0.0), Some([0.0, 0.0]))
+        let range = if cost.cache_steps == 0 {
+            Some([0.0, 0.0])
         } else {
-            (cost.estimate(divisor), cost.bounds(divisor))
-        }
+            cost.bounds(divisor)
+        };
+        let midpoint = range.map(|[low, high]| round((low + high) / 2.0));
+        (midpoint, range)
     };
     let (current_midpoint, current_range) = fields(&current, 1.0);
     let (previous_midpoint, previous_range) = fields(&previous, 7.0);
@@ -763,7 +786,7 @@ fn kiro_report(today: &Period<'_>, week: &Period<'_>) -> Value {
         .kiro
         .iter()
         .chain(today.kiro.iter())
-        .map(|(date, cost)| (*date, cost.estimates(1.0)))
+        .map(|(date, cost)| (*date, cost.estimates()))
         .collect();
     json!({
         "today_tokens": current.tokens, "today_usd_midpoint": current_midpoint, "today_usd_range": current_range,
@@ -1041,54 +1064,30 @@ fn markdown(report: &Value, kiro: &Value, note: &str) -> Vec<String> {
         }
     ));
     lines.push(note.to_owned());
-    let kiro_period = |prefix, unit| {
-        let midpoint = &kiro[format!("{prefix}_usd_midpoint")];
-        let bounds = &kiro[format!("{prefix}_usd_range")];
-        if midpoint.as_f64().is_some_and(|n| n > 0.0) && !bounds.is_null() {
-            format!(
-                "{} ({}{unit} midpoint)",
-                range_usd(bounds, unit),
-                value_usd(midpoint)
-            )
-        } else {
-            format!(
-                "{}{}",
-                value_usd(midpoint),
-                if midpoint.is_null() { "" } else { unit }
-            )
-        }
-    };
     lines.push(format!(
-        "Kiro cache_unknown (excluded from ratio): today {} · prev 7d {}.",
-        kiro_period("today", ""),
-        kiro_period("prev_7d_daily", "/day")
+        "cache_unknown cost band: today {} · prev 7d {}.",
+        range_usd(&kiro["today_usd_range"], ""),
+        range_usd(&kiro["prev_7d_daily_usd_range"], "/day")
     ));
     if let Some(entries) = kiro["by_day"].as_object().filter(|days| !days.is_empty()) {
         let details: Vec<_> = entries
             .iter()
-            .map(|(day, row)| {
-                let midpoint = value_usd(&row["usd_est"]);
-                if row["usd_range"].is_null() {
-                    format!("{day} {midpoint}")
-                } else {
-                    format!(
-                        "{day} {} ({midpoint} mid)",
-                        range_usd(&row["usd_range"], "")
-                    )
-                }
-            })
+            .map(|(day, row)| format!("{day} {}", range_usd(&row["usd_range"], "")))
             .collect();
-        lines.push(format!("Kiro cache_unknown by day: {}", details.join(", ")));
+        lines.push(format!("cache_unknown by day: {}", details.join(", ")));
     }
     let drivers: Vec<_> = report["top_drivers_today"]
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(|row| {
-            let price = if row["usd_range"].is_null() {
-                value_usd(&row["usd_est"])
-            } else {
-                range_usd(&row["usd_range"], "")
+            let point = row["usd_est"].as_f64().map(|value| usd(Some(value)));
+            let band = (!row["usd_range"].is_null())
+                .then(|| format!("cache_unknown {}", range_usd(&row["usd_range"], "")));
+            let price = match (point, band) {
+                (Some(point), Some(band)) => format!("{point} · {band}"),
+                (Some(price), None) | (None, Some(price)) => price,
+                (None, None) => "unavailable".into(),
             };
             Some(format!(
                 "{} / {} / {} · {price}",
@@ -1134,13 +1133,12 @@ pub(crate) fn enrich(
         let position = *positions.entry(&bucket.label).or_insert_with(|| {
             let cost = current.buckets.get(bucket.label.as_str()).unwrap_or(&zero);
             let position = buckets.len();
-            buckets.push(json!({
-                "bucket": bucket.label, "exact_usd": cost.exact_usd.unwrap_or(0.0),
-                "metered_exact_plus_proxy_usd": cost.metered.unwrap_or(0.0),
-                "antigravity_list_usd": cost.listed.unwrap_or(0.0),
-                "exact_plus_proxy_usd": cost.combined.unwrap_or(0.0),
-                "total_tokens": cost.tokens, "partial": false,
-            }));
+            let (exact, listed) = (cost.exact_usd.unwrap_or(0.0), cost.listed.unwrap_or(0.0));
+            buckets.push(cost.with_band(json!({
+                "bucket": bucket.label, "exact_usd": exact,
+                "metered_exact_plus_proxy_usd": cost.metered.unwrap_or(0.0), "antigravity_list_usd": listed,
+                "exact_plus_proxy_usd": cost.combined.unwrap_or(0.0), "total_tokens": cost.tokens, "partial": false,
+            })));
             position
         });
         if now < bucket.end {
@@ -1171,9 +1169,13 @@ pub(crate) fn enrich(
             .into_iter()
             .take(3)
             .map(|((lane, harness, model), cost)| {
-                json!({"lane": lane, "harness": harness, "model": model,
-                    "total_tokens": cost.tokens, "tokens": cost.tokens,
-                    "usd_est": cost.estimate(1.0), "usd_range": cost.bounds(1.0)})
+                let mut row = cost.estimates();
+                row["lane"] = json!(lane);
+                row["harness"] = json!(harness);
+                row["model"] = json!(model);
+                row["total_tokens"] = json!(cost.tokens);
+                row["tokens"] = json!(cost.tokens);
+                row
             })
             .collect::<Vec<_>>()
     );
@@ -1302,6 +1304,41 @@ mod tests {
                 "projects": {"host-a:/work/project": "Fixture lane"},
                 "repos": {"github.com/example-org/project": "Fixture lane"},
             }),
+        );
+    }
+
+    #[test]
+    fn merging_costs_adds_each_band_endpoint_and_preserves_the_point_estimate() {
+        let mut cost = Cost {
+            exact_usd: Some(10.0),
+            metered: Some(12.0),
+            listed: Some(3.0),
+            combined: Some(15.0),
+            usd_est: Some(15.0),
+            ..Cost::default()
+        };
+        let cache = Cost {
+            cache_low: Some(1.25),
+            cache_high: Some(4.0),
+            cache_tokens: 100,
+            cache_steps: 2,
+            ..Cost::default()
+        };
+        assert_eq!(cost.driver_order(&cache), std::cmp::Ordering::Less);
+        assert_eq!(
+            cache.driver_order(&Cost::default()),
+            std::cmp::Ordering::Less
+        );
+        cost.merge(&cache);
+        cost.merge(&cache);
+        assert_eq!(cost.totals()["metered_exact_plus_proxy_usd"], 12.0);
+        assert_eq!(cost.totals()["exact_plus_proxy_usd"], 15.0);
+        assert_eq!(
+            cost.estimates(),
+            json!({
+                "usd_est": 15.0, "usd_range": [2.5, 8.0], "cache_unknown_usd_range": [2.5, 8.0],
+                "cache_unknown_tokens": 200, "cache_unknown_steps": 4,
+            })
         );
     }
 }

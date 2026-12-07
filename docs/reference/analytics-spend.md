@@ -44,6 +44,22 @@ quota retain their UTC definitions. Top-level lane, model, route, coverage,
 billing, and digest rows use UTC today and the preceding seven completed UTC
 dates.
 
+Spend totals and buckets expose three fields for usage with an unknown cache split.
+`cache_unknown_usd_range` is a two-value USD band from cached to uncached input
+pricing. Its endpoints are rounded to 12 decimal places. The range is null
+when no matching usage has rates for both endpoints. The endpoints cover only
+usage with those rates. `cache_unknown_tokens` and `cache_unknown_steps` count
+all cache-unknown usage, including rows without rates, and are zero when absent.
+These fields also appear on scope, scope/model, lane, harness/model, driver,
+and route rows.
+
+`metered_exact_plus_proxy_usd` includes exact metered spend and point proxies
+for usage with a known cache split. `exact_plus_proxy_usd` also includes
+`antigravity_list_usd`. Both omit the 50/50 cache-unknown midpoint. On
+breakdown and route rows, `usd_est` also retains point estimates for usage
+with a known cache split and is null for cache-unknown-only usage. The
+`usd_range` field on those rows is an alias of `cache_unknown_usd_range`.
+
 `by_scope` and `window.by_scope` group spend by observed facts. Each key is a
 string or null when the fact is unavailable.
 
@@ -65,7 +81,9 @@ totals sum to UTC today for `by_scope` and to the requested interval for
 `by_scope_model` groups UTC today's usage by the four scope keys plus `harness`
 and `model`. The root thread ID in all three breakdowns lets Ostrom's roster attribute delegated worker spend to its owning Manager thread. Each row includes `total_tokens`, `unpriced_tokens`, `usd_est`, and
 `usd_range`. Rows are ordered by descending estimate with nulls last, then by
-descending token count and ascending scope, harness, and model.
+descending band upper endpoint, descending token count, and ascending scope,
+harness, and model. Scope, lane, and harness/model breakdowns retain their key
+order.
 
 `by_lane`, `window.by_lane`, and `top_drivers_today` are deprecated and scheduled
 for removal after Ostrom Phase 2b switches to roster mapping. Lane attribution
@@ -82,10 +100,9 @@ An explicit repository assignment can supply the lane when project evidence is
 unavailable.
 
 `billing_headline` separates metered harness API costs, recorded monthly plans,
-and subscription usage valued at list rates. Kiro cache-unknown usage uses a
-range from cached to uncached input prices and stays outside the digest
-projection ratio. `digest.markdown_lines` contains the same report values in the
-CLI's Markdown format.
+and subscription usage valued at list rates. Cache-unknown usage stays outside
+the digest projection ratio. `digest.markdown_lines` shows its cost band in a
+separate line in the CLI's Markdown output.
 
 Magpie usage and quotas share a 60-second cache. The first lookup for a UTC day
 waits for a fetch. An expired same-day lookup serves the cached values while a
