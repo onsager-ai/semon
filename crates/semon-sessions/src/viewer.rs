@@ -410,9 +410,10 @@ pub trait ViewerAnalytics: Send + Sync {
 
 /// Headers the viewer sends on every response, whatever its status. A server
 /// embedding [`ViewerCore`] sends them too: the page relies on this CSP (no
-/// inline script or style), nothing it serves may be cached or framed, and
-/// every body is exactly the type it is sent as. An attachment's image is
-/// the one exception, as [`ViewerReply::headers`] says.
+/// inline script or style), nothing it serves may be framed, and every body
+/// is exactly the type it is sent as. Responses use `no-store` by default.
+/// Attachment images and authenticated spend snapshots specify their own
+/// cache policy.
 pub const SECURITY_HEADERS: [(&str, &str); 5] = [
     ("Cache-Control", "no-store"),
     (
@@ -632,7 +633,13 @@ fn respond(request: Request, reply: ViewerReply, cookie: Option<&str>) {
     }
     response.add_header(header("Content-Type", reply.content_type));
     for (name, value) in headers {
-        response.add_header(header(name, value));
+        if !reply
+            .extra_headers
+            .iter()
+            .any(|(extra, _)| extra.eq_ignore_ascii_case(name))
+        {
+            response.add_header(header(name, value));
+        }
     }
     for (name, value) in &reply.extra_headers {
         response.add_header(header(name, value));
@@ -839,7 +846,16 @@ fn asi_error(code: &str, message: &str, detail: &str) -> Value {
 
 fn asi_reply(result: Result<Value, Value>) -> ViewerReply {
     match result {
-        Ok(value) => json_reply(200, value),
+        Ok(value) => {
+            let published = value["served_from"] == "published_snapshot";
+            let mut reply = json_reply(200, value);
+            if published {
+                reply
+                    .extra_headers
+                    .push(("Cache-Control", "max-age=300".into()));
+            }
+            reply
+        }
         Err(value) => {
             let status = match value["error"]["code"].as_str().unwrap_or("") {
                 "capability_unavailable"
@@ -848,6 +864,7 @@ fn asi_reply(result: Result<Value, Value>) -> ViewerReply {
                 | "not_materialized"
                 | "schema_mismatch"
                 | "body_unavailable" => 503,
+                "internal_error" => 500,
                 "not_found" => 404,
                 _ => 400,
             };
@@ -2180,8 +2197,8 @@ mod tests {
         assert_eq!(owner_interaction_params(""), Some((35, None)));
         assert_eq!(owner_interaction_params("days=1"), Some((1, None)));
         assert_eq!(
-            owner_interaction_params("host=hp%2Dcode%2D1&days=90"),
-            Some((90, Some("hp-code-1".to_owned())))
+            owner_interaction_params("host=host%2Da&days=90"),
+            Some((90, Some("host-a".to_owned())))
         );
         for query in [
             "days=0",

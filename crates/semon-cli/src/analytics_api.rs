@@ -1,18 +1,25 @@
 //! Curated, body-free reports shared by the CLI and receiver.
 use std::{
+    cell::Cell,
     collections::{BTreeMap, BTreeSet, VecDeque},
     env,
     ffi::OsString,
+    fmt::Write as _,
     fs::{self, OpenOptions},
-    io::{self, Read},
+    hash::{DefaultHasher, Hash, Hasher},
+    io::{self, Read, Write as _},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, OnceLock},
-    time::{SystemTime, UNIX_EPOCH},
+    sync::{
+        Arc, Condvar, Mutex, OnceLock, PoisonError,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
 use semon_asi::{
     Manifest,
     query::{self, QueryResult, Request},
+    store::MaterializeWatermark,
 };
 use semon_sessions::{SqliteAnalyticsInput, ViewerAnalytics};
 use serde_json::{Value, json};
@@ -20,7 +27,8 @@ use serde_json::{Value, json};
 use crate::{
     ANALYTICS_NAMESPACE_FILE, AnalyticsSettings, ReportAdmission, admit_report_store,
     analytics_magpie, analytics_spend,
-    analytics_spend_window::{DAY_MS, Window},
+    analytics_spend_snapshots::{Canonical, Envelope, PublishedSpend},
+    analytics_spend_window::{DAY_MS, HOUR_MS, Window, timestamp},
     analytics_t3_snapshots::{SnapshotCache, Snapshots},
 };
 
@@ -32,6 +40,9 @@ const COMPLETENESS_SQL: &str = concat!(
     include_str!("analytics_report_common.sql"),
     include_str!("analytics_completeness.sql"),
 );
+// Stopgap until published analytics snapshots land. Cold spend queries need
+// headroom on CPU-throttled receivers within the existing CPU quota.
+const SPEND_TIMEOUT_MS: u64 = 20_000;
 pub(crate) const CONFIG_LIMIT: u64 = 128 * 1024;
 pub(crate) const FACTS_LIMIT: u64 = 16 * 1024 * 1024;
 
@@ -258,19 +269,84 @@ impl ManifestCache {
     }
 }
 
+fn hash_global_files(
+    manifest: &Manifest,
+    hash: &mut DefaultHasher,
+    include: impl Fn(&str) -> bool,
+) {
+    let mut files: Vec<_> = manifest
+        .global_files
+        .iter()
+        .filter(|file| include(&file.table))
+        .map(|file| (&file.table, &file.path, file.generation))
+        .collect();
+    files.sort_unstable();
+    files.hash(hash);
+}
+
+fn price_fingerprint(manifest: &Manifest) -> u64 {
+    let mut hash = DefaultHasher::new();
+    manifest.active_price_version.hash(&mut hash);
+    hash_global_files(manifest, &mut hash, |table| {
+        matches!(table, "dim_price" | "dim_price_override")
+    });
+    hash.finish()
+}
+
+fn spend_fingerprint(manifest: &Manifest) -> u64 {
+    let mut hash = DefaultHasher::new();
+    hash_global_files(manifest, &mut hash, |table| {
+        matches!(
+            table,
+            "dim_t3_source"
+                | "dim_t3_thread"
+                | "fact_t3_run"
+                | "dim_machine"
+                | "agg_task_usage"
+                | "agg_usage_daily"
+                | "agg_activity_daily"
+                | "agg_session_activity"
+        )
+    });
+    manifest.partitions.len().hash(&mut hash);
+    for (date, partition) in &manifest.partitions {
+        (date, partition.partition_version).hash(&mut hash);
+    }
+    has_usage_rollups(manifest).hash(&mut hash);
+    manifest.rollup_days.len().hash(&mut hash);
+    for (date, day) in &manifest.rollup_days {
+        (
+            date,
+            day.latest_turn_ms,
+            manifest.rollup_pricing_safe(date, day),
+        )
+            .hash(&mut hash);
+    }
+    hash.finish()
+}
+
 #[derive(Clone, PartialEq)]
 struct SpendInputs {
-    // A change to an active T3 slice advances the generation so scope facts
-    // are recomputed against the same snapshot as the priced usage.
-    generation: u64,
+    price_fingerprint: u64,
+    spend_fingerprint: u64,
     hosts: Value,
     quota: Option<Value>,
 }
 
+impl SpendInputs {
+    fn same_config(&self, other: &Self) -> bool {
+        self.price_fingerprint == other.price_fingerprint
+            && self.hosts == other.hosts
+            && self.quota == other.quota
+    }
+}
+
 struct CachedSpend {
     inputs: SpendInputs,
+    started: Instant,
     evaluated_ms: i64,
     expiry_ms: i64,
+    boundary_ms: i64,
     result: SpendResult,
     rendered: Mutex<Option<(Arc<analytics_magpie::Billing>, Value)>>,
 }
@@ -280,18 +356,24 @@ impl CachedSpend {
         &self.inputs == inputs && (self.evaluated_ms..self.expiry_ms).contains(&now)
     }
 
+    fn stale_response(&self) -> SpendResponse {
+        let rendered = self.rendered.lock().map_err(|_| unavailable("report"))?;
+        let (_, report) = rendered.as_ref().ok_or_else(|| unavailable("report"))?;
+        Ok(report.clone())
+    }
+
     fn render(
         &self,
         window: &Window,
-        now: i64,
         billing: Arc<analytics_magpie::Billing>,
+        overlay: analytics_magpie::Overlay,
     ) -> Result<Value, Value> {
         let mut rendered = self.rendered.lock().map_err(|_| unavailable("report"))?;
         if rendered
             .as_ref()
             .is_none_or(|(cached, _)| !Arc::ptr_eq(cached, &billing))
         {
-            let report = render_spend(
+            let mut report = render_spend(
                 &self.result,
                 window,
                 self.evaluated_ms,
@@ -299,29 +381,21 @@ impl CachedSpend {
                 &billing,
             )
             .ok_or_else(|| unavailable("report"))?;
+            let generated_at = timestamp(Reports::clock()?).ok_or_else(|| unavailable("clock"))?;
+            report["generated_at"] = json!(generated_at);
             *rendered = Some((billing, report));
         }
-        let mut report = rendered.as_ref().expect("rendered spend").1.clone();
-        refresh_report_clock(&mut report, now).ok_or_else(|| unavailable("report"))?;
-        Ok(report)
-    }
-
-    #[cfg(test)]
-    fn get(&self, inputs: &SpendInputs, now: i64) -> Option<QueryResult> {
-        if !self.valid(inputs, now) {
-            return None;
-        }
-        let mut result = self.result.query.clone();
-        refresh_spend_clock(&mut result, now)?;
-        Some(result)
+        let (_, report) = rendered.as_mut().expect("rendered spend");
+        overlay.apply(report);
+        Ok(report.clone())
     }
 }
 
 const SPEND_REUSE_MS: i64 = 60_000;
-const UTC_HOUR_MS: i64 = 3_600_000;
+const SPEND_STALE_MAX_MS: i64 = 120_000;
 
 fn next_utc_hour(now: i64) -> i64 {
-    (now.div_euclid(UTC_HOUR_MS) + 1) * UTC_HOUR_MS
+    (now.div_euclid(HOUR_MS) + 1) * HOUR_MS
 }
 
 fn spend_calendar_boundary(window: &Window, now: i64) -> i64 {
@@ -333,28 +407,111 @@ fn spend_quota_boundary(inputs: &SpendInputs, now: i64) -> Option<i64> {
     let stale_at = chrono::DateTime::parse_from_rfc3339(observed)
         .ok()?
         .timestamp_millis()
-        + UTC_HOUR_MS
+        + HOUR_MS
         + 1;
     (stale_at > now).then_some(stale_at)
 }
+
+type SpendResponse = Result<Value, ReportError>;
 
 struct SpendFlight {
     window: Window,
     inputs: SpendInputs,
     boundary_ms: i64,
-    entry: OnceLock<Result<Arc<CachedSpend>, ReportError>>,
+    response: Mutex<Option<Arc<SpendResponse>>>,
+    ready: Condvar,
+    waiters: AtomicUsize,
+}
+
+#[derive(Clone, Copy)]
+struct SpendLookup<'a> {
+    window: &'a Window,
+    inputs: &'a SpendInputs,
+    now: i64,
+    default: bool,
+}
+
+impl SpendLookup<'_> {
+    fn boundary_ms(&self) -> i64 {
+        spend_calendar_boundary(self.window, self.now)
+            .min(spend_quota_boundary(self.inputs, self.now).unwrap_or(i64::MAX))
+    }
+
+    fn matches_flight(&self, flight: &SpendFlight, boundary_ms: i64) -> bool {
+        self.window == &flight.window
+            && self.inputs == &flight.inputs
+            && boundary_ms == flight.boundary_ms
+    }
+}
+
+struct SpendTiming {
+    started: Instant,
+    admit_ms: u128,
+    phases: Vec<(&'static str, u128)>,
+    magpie_source: Option<&'static str>,
+    mode: &'static str,
+}
+
+impl SpendTiming {
+    fn new(started: Instant, admit_ms: u128) -> Self {
+        Self {
+            started,
+            admit_ms,
+            phases: Vec::new(),
+            magpie_source: None,
+            mode: "fg",
+        }
+    }
+
+    fn measure<T>(&mut self, phase: &'static str, run: impl FnOnce() -> T) -> T {
+        let started = Instant::now();
+        let result = run();
+        self.phases.push((phase, started.elapsed().as_millis()));
+        result
+    }
+
+    fn log(&self, response: &SpendResponse, coalesced_waiters: usize) {
+        let mut phases = String::new();
+        for (phase, ms) in &self.phases {
+            let _ = write!(phases, " {phase}={ms}");
+        }
+        if let Some(source) = self.magpie_source {
+            let _ = write!(phases, " magpie_source={source}");
+        }
+        // Spend errors expose fixed codes and details. Messages may include
+        // query diagnostics, so leave them out of the timing line.
+        let (outcome, detail) = match response {
+            Ok(_) => ("ok", "-"),
+            Err(ReportError::SnapshotDrift) => ("capability_unavailable", "snapshot"),
+            Err(ReportError::Unavailable(value)) => (
+                value["error"]["code"].as_str().unwrap_or("error"),
+                value["error"]["detail"].as_str().unwrap_or("-"),
+            ),
+        };
+        let total_ms = self.started.elapsed().as_millis();
+        let _ = writeln!(
+            io::stderr().lock(),
+            "semon receive: spend_timing admit_ms={}{phases} total_ms={total_ms} coalesced_waiters={coalesced_waiters} outcome={outcome} detail={detail} mode={}",
+            self.admit_ms,
+            self.mode
+        );
+    }
 }
 
 #[derive(Clone)]
 struct RouteKey {
     date: String,
-    generation: u64,
+    price_fingerprint: u64,
+    spend_fingerprint: u64,
     hosts: Value,
 }
 
 impl RouteKey {
     fn matches(&self, date: &str, inputs: &SpendInputs) -> bool {
-        self.date == date && self.generation == inputs.generation && self.hosts == inputs.hosts
+        self.date == date
+            && self.price_fingerprint == inputs.price_fingerprint
+            && self.spend_fingerprint == inputs.spend_fingerprint
+            && self.hosts == inputs.hosts
     }
 }
 
@@ -373,25 +530,74 @@ struct CachedRoutes {
 
 #[derive(Default)]
 struct SpendCache {
-    default: Option<Arc<CachedSpend>>,
+    default: Option<(Window, Arc<CachedSpend>)>,
     windows: VecDeque<(Window, Arc<CachedSpend>)>,
     flights: Vec<Arc<SpendFlight>>,
     routes: Option<CachedRoutes>,
     route_flights: Vec<Arc<RouteFlight>>,
+    bg_refresh_in_flight: bool,
 }
 
-struct RemoveSpendFlight<'a> {
-    cache: &'a Mutex<SpendCache>,
-    flight: &'a Arc<SpendFlight>,
+enum SpendHit {
+    Fresh(Arc<CachedSpend>),
+    Stale(Arc<CachedSpend>, Option<SpendRefresh>),
 }
 
-impl Drop for RemoveSpendFlight<'_> {
+struct SpendRefresh(Arc<Mutex<SpendCache>>);
+
+impl SpendRefresh {
+    fn spawn(
+        self,
+        refresh: impl FnOnce() + Send + 'static,
+    ) -> io::Result<std::thread::JoinHandle<()>> {
+        // The closure owns the reservation even when spawning fails.
+        std::thread::Builder::new()
+            .name("semon-spend-swr".into())
+            .spawn(move || {
+                let _refresh = self;
+                refresh();
+            })
+    }
+}
+
+impl Drop for SpendRefresh {
     fn drop(&mut self) {
-        if let Ok(mut cache) = self.cache.lock() {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .bg_refresh_in_flight = false;
+    }
+}
+
+struct SpendLeader<'a> {
+    cache: &'a Mutex<SpendCache>,
+    flight: Arc<SpendFlight>,
+    timing: SpendTiming,
+    response: Option<Arc<SpendResponse>>,
+}
+
+impl Drop for SpendLeader<'_> {
+    fn drop(&mut self) {
+        let response = self
+            .response
+            .take()
+            .unwrap_or_else(|| Arc::new(Err(unavailable("report").into())));
+        let waiters = {
+            let mut cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut ready = self
+                .flight
+                .response
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            *ready = Some(Arc::clone(&response));
             cache
                 .flights
-                .retain(|running| !Arc::ptr_eq(running, self.flight));
-        }
+                .retain(|running| !Arc::ptr_eq(running, &self.flight));
+            // A caller can only register as a waiter while the cache lock is held.
+            self.flight.waiters.load(Ordering::Relaxed)
+        };
+        self.flight.ready.notify_all();
+        self.timing.log(&response, waiters);
     }
 }
 
@@ -437,7 +643,8 @@ impl SpendCache {
                 let flight = Arc::new(RouteFlight {
                     key: RouteKey {
                         date,
-                        generation: inputs.generation,
+                        price_fingerprint: inputs.price_fingerprint,
+                        spend_fingerprint: inputs.spend_fingerprint,
                         hosts: inputs.hosts.clone(),
                     },
                     boundary_ms,
@@ -487,8 +694,8 @@ impl SpendCache {
             return self
                 .default
                 .as_ref()
-                .filter(|entry| entry.valid(inputs, now))
-                .cloned();
+                .filter(|(key, entry)| key == window && entry.valid(inputs, now))
+                .map(|(_, entry)| Arc::clone(entry));
         }
         let position = self
             .windows
@@ -500,12 +707,66 @@ impl SpendCache {
         Some(hit)
     }
 
+    fn lookup(
+        shared: &Arc<Mutex<Self>>,
+        lookup: SpendLookup<'_>,
+    ) -> Result<Option<SpendHit>, ReportError> {
+        let mut cache = shared.lock().map_err(|_| unavailable("report_cache"))?;
+        if let Some(hit) = cache.hit(lookup.window, lookup.inputs, lookup.now, lookup.default) {
+            return Ok(Some(SpendHit::Fresh(hit)));
+        }
+        let boundary_ms = lookup.boundary_ms();
+        let stale = cache
+            .default
+            .iter()
+            .chain(&cache.windows)
+            .filter(|(window, entry)| {
+                window == lookup.window
+                    && entry.boundary_ms == boundary_ms
+                    && entry.inputs.spend_fingerprint != lookup.inputs.spend_fingerprint
+                    && entry.inputs.same_config(lookup.inputs)
+                    && (0..=SPEND_STALE_MAX_MS).contains(&(lookup.now - entry.evaluated_ms))
+            })
+            .max_by_key(|(_, entry)| entry.started)
+            .map(|(_, entry)| Arc::clone(entry));
+        let Some(stale) = stale else {
+            return Ok(None);
+        };
+        let refresh = if cache.bg_refresh_in_flight
+            || cache
+                .flights
+                .iter()
+                .any(|flight| lookup.matches_flight(flight, boundary_ms))
+        {
+            None
+        } else {
+            cache.bg_refresh_in_flight = true;
+            Some(SpendRefresh(Arc::clone(shared)))
+        };
+        Ok(Some(SpendHit::Stale(stale, refresh)))
+    }
+
     fn save(&mut self, window: Window, entry: Arc<CachedSpend>, default: bool) {
         if default {
-            self.default = Some(entry);
+            // A foreground request can publish while an older refresh runs.
+            if self
+                .default
+                .as_ref()
+                .is_none_or(|(_, cached)| cached.started <= entry.started)
+            {
+                self.default = Some((window, entry));
+            }
         } else {
-            self.windows
-                .retain(|(old, cached)| old != &window || cached.inputs != entry.inputs);
+            if self.windows.iter().any(|(old, cached)| {
+                old == &window
+                    && cached.inputs.same_config(&entry.inputs)
+                    && cached.started > entry.started
+            }) {
+                return;
+            }
+            self.windows.retain(|(old, cached)| {
+                old != &window || !cached.inputs.same_config(&entry.inputs)
+            });
             self.windows.push_back((window, entry));
             if self.windows.len() > 16 {
                 self.windows.pop_front();
@@ -515,44 +776,62 @@ impl SpendCache {
 
     fn load(
         cache: &Mutex<Self>,
-        window: &Window,
-        inputs: &SpendInputs,
-        now: i64,
-        default: bool,
+        lookup: SpendLookup<'_>,
+        mut timing: SpendTiming,
         clock: impl FnOnce() -> Result<i64, Value>,
-        query: impl FnOnce() -> Result<SpendResult, ReportError>,
-    ) -> Result<Arc<CachedSpend>, ReportError> {
+        query: impl FnOnce(&mut SpendTiming) -> Result<SpendResult, ReportError>,
+        render: impl FnOnce(Arc<CachedSpend>, &mut SpendTiming) -> SpendResponse,
+    ) -> SpendResponse {
+        let SpendLookup {
+            window,
+            inputs,
+            now,
+            default,
+        } = lookup;
         let lock_error = || unavailable("report_cache");
-        let boundary_ms = spend_calendar_boundary(window, now)
-            .min(spend_quota_boundary(inputs, now).unwrap_or(i64::MAX));
+        let boundary_ms = lookup.boundary_ms();
         let flight = {
             let mut cache = cache.lock().map_err(|_| lock_error())?;
             if let Some(hit) = cache.hit(window, inputs, now, default) {
-                return Ok(hit);
+                drop(cache);
+                return render(hit, &mut timing);
             }
-            if let Some(flight) = cache.flights.iter().find(|flight| {
-                &flight.window == window
-                    && &flight.inputs == inputs
-                    && flight.boundary_ms == boundary_ms
-            }) {
-                Arc::clone(flight)
-            } else {
-                let flight = Arc::new(SpendFlight {
-                    window: window.clone(),
-                    inputs: inputs.clone(),
-                    boundary_ms,
-                    entry: OnceLock::new(),
-                });
-                cache.flights.push(Arc::clone(&flight));
-                flight
+            if let Some(flight) = cache
+                .flights
+                .iter()
+                .find(|flight| lookup.matches_flight(flight, boundary_ms))
+            {
+                let flight = Arc::clone(flight);
+                flight.waiters.fetch_add(1, Ordering::Relaxed);
+                drop(cache);
+                let ready = flight.response.lock().map_err(|_| lock_error())?;
+                let ready = flight
+                    .ready
+                    .wait_while(ready, |response| response.is_none())
+                    .map_err(|_| lock_error())?;
+                let response = Arc::clone(ready.as_ref().expect("finished spend flight"));
+                drop(ready);
+                return Arc::unwrap_or_clone(response);
             }
+            let flight = Arc::new(SpendFlight {
+                window: window.clone(),
+                inputs: inputs.clone(),
+                boundary_ms,
+                response: Mutex::default(),
+                ready: Condvar::new(),
+                waiters: AtomicUsize::new(0),
+            });
+            cache.flights.push(Arc::clone(&flight));
+            flight
         };
-        let entry = flight.entry.get_or_init(|| {
-            let _remove = RemoveSpendFlight {
-                cache,
-                flight: &flight,
-            };
-            let result = query()?;
+        let mut leader = SpendLeader {
+            cache,
+            flight,
+            timing,
+            response: None,
+        };
+        let response = Arc::new((|| {
+            let result = query(&mut leader.timing)?;
             let completed_ms = clock()?;
             // SQL describes the evaluation time. If the query crossed a
             // calendar or quota edge, its result is already past that edge.
@@ -561,26 +840,25 @@ impl SpendCache {
                 .min(boundary_ms);
             let entry = Arc::new(CachedSpend {
                 inputs: inputs.clone(),
+                started: leader.timing.started,
                 evaluated_ms: now,
                 expiry_ms,
+                boundary_ms,
                 result,
                 rendered: Mutex::default(),
             });
-            if entry.valid(inputs, completed_ms) {
-                let mut cache = cache.lock().map_err(|_| lock_error())?;
-                // A waiter can retry this OnceLock after the initial query
-                // panics. Only a registered flight can publish to the cache.
-                if cache
-                    .flights
-                    .iter()
-                    .any(|running| Arc::ptr_eq(running, &flight))
-                {
-                    cache.save(window.clone(), Arc::clone(&entry), default);
-                }
+            let response = render(Arc::clone(&entry), &mut leader.timing);
+            if response.is_ok() && entry.valid(inputs, completed_ms) {
+                cache
+                    .lock()
+                    .map_err(|_| lock_error())?
+                    .save(window.clone(), entry, default);
             }
-            Ok(entry)
-        });
-        entry.clone()
+            response
+        })());
+        leader.response = Some(Arc::clone(&response));
+        drop(leader);
+        Arc::unwrap_or_clone(response)
     }
 }
 
@@ -607,13 +885,11 @@ impl From<ReportError> for Value {
 
 fn with_snapshot_retry<T>(
     mut load: impl FnMut(Option<&Arc<Manifest>>) -> Result<Arc<Manifest>, Value>,
-    mut report: impl FnMut(&Manifest) -> Result<T, ReportError>,
+    mut report: impl FnMut(&Arc<Manifest>) -> Result<T, ReportError>,
 ) -> Result<T, Value> {
     let manifest = load(None)?;
     match report(&manifest) {
-        Err(ReportError::SnapshotDrift) => {
-            report(load(Some(&manifest))?.as_ref()).map_err(Value::from)
-        }
+        Err(ReportError::SnapshotDrift) => report(&load(Some(&manifest))?).map_err(Value::from),
         result => result.map_err(Value::from),
     }
 }
@@ -628,20 +904,23 @@ fn validate_snapshot(manifest: &Manifest, result: QueryResult) -> Result<QueryRe
     Ok(result)
 }
 
+#[derive(Clone)]
 pub(crate) struct Reports {
     executable: PathBuf,
     #[cfg(unix)]
-    workers: Option<query::WorkerPool>,
+    workers: Option<Arc<query::WorkerPool>>,
     index_path: PathBuf,
     store_root: PathBuf,
     machines: Option<PathBuf>,
     lane_map: Option<PathBuf>,
+    peers_file: Option<PathBuf>,
     triage_dir: Option<PathBuf>,
-    manifest_cache: ManifestCache,
-    spend_cache: Mutex<SpendCache>,
-    magpie_cache: analytics_magpie::Cache,
-    snapshots_cache: SnapshotCache,
-    pub(crate) task_cache: crate::analytics_tasks::TaskCache,
+    manifest_cache: Arc<ManifestCache>,
+    spend_cache: Arc<Mutex<SpendCache>>,
+    magpie_cache: Arc<analytics_magpie::Cache>,
+    snapshots_cache: Arc<SnapshotCache>,
+    published_spend: Option<Arc<PublishedSpend>>,
+    pub(crate) task_cache: Arc<crate::analytics_tasks::TaskCache>,
 }
 
 impl Reports {
@@ -662,22 +941,94 @@ impl Reports {
             index_path,
             store_root,
             machines,
-            lane_map: settings.lane_map,
+            lane_map: settings.lane_map.or_else(|| env_path("SEMON_LANE_MAP")),
+            peers_file: env_path("SEMON_PEERS_FILE"),
             triage_dir: settings
                 .triage_dir
                 .or_else(|| env_path("SEMON_PROMPT_TRIAGE_DIR")),
-            manifest_cache: ManifestCache::default(),
-            spend_cache: Mutex::default(),
-            magpie_cache: analytics_magpie::Cache::default(),
-            snapshots_cache: SnapshotCache::default(),
-            task_cache: crate::analytics_tasks::TaskCache::default(),
+            manifest_cache: Arc::default(),
+            spend_cache: Arc::default(),
+            magpie_cache: Arc::default(),
+            snapshots_cache: Arc::default(),
+            published_spend: None,
+            task_cache: Arc::default(),
         })
     }
 
-    #[cfg(unix)]
-    pub(crate) fn with_warm_workers(mut self) -> Self {
-        self.workers = Some(query::WorkerPool::default());
+    pub(crate) fn with_published_spend(mut self) -> Self {
+        self.published_spend = Some(Arc::default());
         self
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn with_warm_workers(mut self, workers: usize) -> Self {
+        self.workers = Some(Arc::new(query::WorkerPool::with_capacity(workers)));
+        self
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn prewarm_query_worker(&self) {
+        let reports = self.clone();
+        let result = std::thread::Builder::new()
+            .name("semon-worker-prewarm".into())
+            .spawn(move || {
+                if let Err(reason) = reports.prepare_query_worker() {
+                    eprintln!("semon receive: query worker pre-warm failed ({reason})");
+                }
+            });
+        if result.is_err() {
+            eprintln!("semon receive: could not start query worker pre-warm thread");
+        }
+    }
+
+    #[cfg(unix)]
+    fn prepare_query_worker(&self) -> Result<(), String> {
+        let Some(workers) = &self.workers else {
+            return Ok(());
+        };
+        let published = admit_report_store(
+            &self.index_path,
+            &self.store_root,
+            ReportAdmission::Metadata,
+        )
+        .map_err(|_| "store_unavailable")?
+        .is_some();
+        let store = if published {
+            let manifest = self
+                .manifest_cache
+                .load(&self.index_path, &self.store_root, None)
+                .map_err(|_| "store_unavailable")?;
+            let now = Self::clock().map_err(|_| "clock_unavailable")?;
+            let window =
+                Window::parse(&BTreeMap::new(), now).map_err(|_| "invalid_spend_window")?;
+            // Prepare the same views as spend without reading report inputs or executing its SQL.
+            let inputs = SpendInputs {
+                price_fingerprint: 0,
+                spend_fingerprint: 0,
+                hosts: Value::Null,
+                quota: None,
+            };
+            Some((
+                self.store_root.as_path(),
+                vec![
+                    spend_request(now, &inputs, &manifest, &window).query,
+                    spend_routes_request(now, &inputs, &manifest).query,
+                ],
+            ))
+        } else {
+            None
+        };
+        workers
+            .prewarm(&self.executable, store)
+            .map_err(|failure| failure.error.code)
+    }
+
+    fn query_worker_ready(&self) -> bool {
+        #[cfg(unix)]
+        if let Some(workers) = &self.workers {
+            return workers.is_ready();
+        }
+        true
     }
 
     pub(crate) fn hostnames<'a>(
@@ -703,14 +1054,14 @@ impl Reports {
 
     pub(crate) fn with_snapshot<T>(
         &self,
-        report: impl FnMut(&Manifest) -> Result<T, ReportError>,
+        mut report: impl FnMut(&Manifest) -> Result<T, ReportError>,
     ) -> Result<T, Value> {
         with_snapshot_retry(
             |stale| {
                 self.manifest_cache
                     .load(&self.index_path, &self.store_root, stale)
             },
-            report,
+            |manifest| report(manifest),
         )
     }
 
@@ -748,14 +1099,10 @@ impl Reports {
     }
 
     pub(crate) fn lanes(&self) -> Result<crate::analytics_t3_snapshots::LaneMap, Value> {
-        let default;
-        let path = if let Some(path) = self.lane_map.as_deref() {
-            Some(path)
-        } else {
-            default = env_path("SEMON_LANE_MAP");
-            default.as_deref()
-        };
-        crate::analytics_t3_snapshots::LaneMap::load(path)
+        crate::analytics_t3_snapshots::LaneMap::load(
+            self.lane_map.as_deref(),
+            self.peers_file.as_deref(),
+        )
     }
 
     pub(crate) fn triage_dir(&self) -> Option<&Path> {
@@ -815,62 +1162,319 @@ impl Reports {
     fn spending(&self, params: &BTreeMap<String, String>) -> Result<Value, Value> {
         let now = Self::clock()?;
         let window = Window::parse(params, now)?;
-        self.with_snapshot(|manifest| self.spending_at(params, now, &window, manifest))
+        self.with_spend_snapshot(|manifest, timing| {
+            self.spending_at(params.is_empty(), now, &window, manifest, timing)
+        })
     }
 
-    fn spending_at(
+    fn receiver_spending(
         &self,
+        published: &PublishedSpend,
         params: &BTreeMap<String, String>,
-        now: i64,
-        window: &Window,
+    ) -> Result<Value, Value> {
+        let now = Self::clock()?;
+        let window = Window::parse(params, now)?;
+        if let Some(key) = Canonical::of(&window) {
+            return published.serve(&self.store_root, key, now, &self.magpie_cache);
+        }
+
+        let _live_query = published.live()?;
+        let evaluated_at = Self::clock()?;
+        let window = Window::parse(params, evaluated_at)?;
+        self.with_spend_snapshot(|manifest, _| {
+            let watermark = match MaterializeWatermark::matched(&self.store_root, manifest) {
+                Ok(watermark) => watermark,
+                Err(error) => {
+                    eprintln!("semon receive: reading materialization watermark: {error}");
+                    None
+                }
+            };
+            let clock = SpendClock {
+                evaluated_at,
+                as_of: watermark.map_or(evaluated_at, |stamp| stamp.as_of_ms),
+            };
+            let inputs = self.spend_inputs(manifest);
+            let result = self.query_spend(manifest, &inputs, &window, clock)?;
+            let route_steps = self.query_route_steps(manifest, &inputs, clock)?;
+            let (billing, _, overlay) = self.magpie_cache.get_nonblocking(clock.date()?);
+            let mut report = render_spend_at(
+                &result,
+                &window,
+                clock,
+                inputs.quota,
+                Some(&route_steps),
+                &billing,
+            )
+            .ok_or_else(|| unavailable("report"))?;
+            let served_at = Self::clock()?;
+            let generated_at = timestamp(served_at).ok_or_else(|| unavailable("clock"))?;
+            report["generated_at"] = json!(generated_at);
+            let mut report =
+                crate::analytics_spend_snapshots::freshness(report, served_at, clock.as_of);
+            overlay.apply(&mut report);
+            Ok(report)
+        })
+    }
+
+    fn query_spend(
+        &self,
         manifest: &Manifest,
-    ) -> Result<Value, ReportError> {
-        let inputs = SpendInputs {
-            generation: manifest.generation,
+        inputs: &SpendInputs,
+        window: &Window,
+        clock: SpendClock,
+    ) -> Result<SpendResult, ReportError> {
+        let query = self.query(manifest, &spend_request_at(clock, inputs, manifest, window))?;
+        let mut result = SpendResult::from_query(query).ok_or_else(|| unavailable("report"))?;
+        self.resolve_spend_workspaces(manifest, &mut result);
+        Ok(result)
+    }
+
+    fn query_route_steps(
+        &self,
+        manifest: &Manifest,
+        inputs: &SpendInputs,
+        clock: SpendClock,
+    ) -> Result<analytics_spend::RoutePayload, ReportError> {
+        let request = spend_routes_request_at(clock, inputs, manifest);
+        let routes = self.query(manifest, &request)?;
+        spend_routes(&routes).ok_or_else(|| unavailable("report").into())
+    }
+
+    /// Render all files while the materializer holds the store's writer lock.
+    pub(crate) fn publish_spend(
+        &self,
+        mut before_query: impl FnMut() -> bool,
+    ) -> Result<bool, Value> {
+        let Some(watermark) = MaterializeWatermark::read(&self.store_root).map_err(|error| {
+            eprintln!("semon analytics materialize: reading materialization watermark: {error}");
+            unavailable("watermark")
+        })?
+        else {
+            return Ok(false);
+        };
+        let manifest = self
+            .manifest_cache
+            .load(&self.index_path, &self.store_root, None)?;
+        if watermark.manifest_generation != manifest.generation {
+            return Ok(false);
+        }
+        let started = Instant::now();
+        let clock = SpendClock {
+            evaluated_at: Self::clock()?,
+            as_of: watermark.as_of_ms,
+        };
+        let inputs = self.spend_inputs(&manifest);
+        if !before_query() {
+            return Ok(false);
+        }
+        let route_steps = self
+            .query_route_steps(&manifest, &inputs, clock)
+            .map_err(Value::from)?;
+        let mut reports = Vec::new();
+        let mut route_inputs = analytics_spend::RouteInputs::new(route_steps);
+        for key in Canonical::ALL {
+            if !before_query() {
+                return Ok(false);
+            }
+            let window = key.window(clock.evaluated_at)?;
+            let result = self
+                .query_spend(&manifest, &inputs, &window, clock)
+                .map_err(Value::from)?;
+            if matches!(key, Canonical::Today) {
+                route_inputs.summarize(&result.detail);
+            }
+            let report = render_spend_at(
+                &result,
+                &window,
+                clock,
+                inputs.quota.clone(),
+                Some(route_inputs.steps()),
+                &analytics_magpie::Billing::default(),
+            )
+            .ok_or_else(|| unavailable("report"))?;
+            reports.push((key, report));
+        }
+        if !before_query() {
+            return Ok(false);
+        }
+        let evaluated_at = timestamp(clock.evaluated_at).ok_or_else(|| unavailable("clock"))?;
+        let generated_at = timestamp(Self::clock()?).ok_or_else(|| unavailable("clock"))?;
+        let envelopes = reports.into_iter().map(|(key, report)| {
+            (
+                key,
+                Envelope::new(
+                    &watermark,
+                    &evaluated_at,
+                    &generated_at,
+                    report,
+                    &route_inputs,
+                ),
+            )
+        });
+        crate::analytics_spend_snapshots::publish(&self.store_root, envelopes).map_err(
+            |error| {
+                crate::asi_error(
+                    "internal_error",
+                    "Spend publication failed",
+                    &error.to_string(),
+                )
+            },
+        )?;
+        eprintln!(
+            "spend_snapshot_published as_of={} evaluated_at={} generated_at={} manifest_generation={} duration_ms={}",
+            watermark.as_of,
+            evaluated_at,
+            generated_at,
+            watermark.manifest_generation,
+            started.elapsed().as_millis()
+        );
+        Ok(true)
+    }
+
+    fn with_spend_snapshot(
+        &self,
+        mut report: impl FnMut(&Manifest, SpendTiming) -> SpendResponse,
+    ) -> Result<Value, Value> {
+        let admission = Cell::new((Instant::now(), 0));
+        with_snapshot_retry(
+            |stale| {
+                let started = Instant::now();
+                let result = self
+                    .manifest_cache
+                    .load(&self.index_path, &self.store_root, stale);
+                admission.set((started, started.elapsed().as_millis()));
+                result
+            },
+            |manifest| {
+                let (started, admit_ms) = admission.get();
+                report(manifest, SpendTiming::new(started, admit_ms))
+            },
+        )
+    }
+
+    fn spend_inputs(&self, manifest: &Manifest) -> SpendInputs {
+        SpendInputs {
+            price_fingerprint: price_fingerprint(manifest),
+            spend_fingerprint: spend_fingerprint(manifest),
             hosts: json!(self.hostnames(manifest)),
             quota: quota_cache_path()
                 .and_then(|path| read_json(&path, CONFIG_LIMIT).ok())
                 .and_then(parse_quota),
-        };
-        let entry = SpendCache::load(
-            &self.spend_cache,
+        }
+    }
+
+    fn spending_at(
+        &self,
+        default: bool,
+        now: i64,
+        window: &Window,
+        manifest: &Manifest,
+        mut timing: SpendTiming,
+    ) -> SpendResponse {
+        let inputs = self.spend_inputs(manifest);
+        let lookup = SpendLookup {
             window,
-            &inputs,
+            inputs: &inputs,
             now,
-            params.is_empty(),
+            default,
+        };
+        match SpendCache::lookup(&self.spend_cache, lookup)? {
+            Some(SpendHit::Fresh(entry)) => self.render_spending(&entry, lookup, &mut timing),
+            Some(SpendHit::Stale(entry, refresh)) => {
+                if let Some(refresh) = refresh {
+                    let reports = self.clone();
+                    let window = window.clone();
+                    let _ = refresh.spawn(move || {
+                        let _ = reports.with_spend_snapshot(|manifest, mut timing| {
+                            timing.mode = "bg";
+                            let inputs = reports.spend_inputs(manifest);
+                            let lookup = SpendLookup {
+                                window: &window,
+                                inputs: &inputs,
+                                now,
+                                default,
+                            };
+                            reports.load_spending(lookup, manifest, timing)
+                        });
+                    });
+                }
+                entry.stale_response()
+            }
+            None => self.load_spending(lookup, manifest, timing),
+        }
+    }
+
+    fn load_spending(
+        &self,
+        lookup: SpendLookup<'_>,
+        manifest: &Manifest,
+        timing: SpendTiming,
+    ) -> SpendResponse {
+        let SpendLookup {
+            window,
+            inputs,
+            now,
+            ..
+        } = lookup;
+        SpendCache::load(
+            &self.spend_cache,
+            lookup,
+            timing,
             Self::clock,
-            || {
-                let query = self.query(manifest, &spend_request(now, &inputs, manifest, window))?;
+            |timing| {
+                let query = timing.measure("detail_ms", || {
+                    self.query(manifest, &spend_request(now, inputs, manifest, window))
+                })?;
                 let mut result =
                     SpendResult::from_query(query).ok_or_else(|| unavailable("report"))?;
                 // Route evidence can fill its own response budget on busy UTC days.
                 result.routes = Some(SpendCache::load_routes(
                     &self.spend_cache,
-                    &inputs,
+                    inputs,
                     now,
                     Self::clock,
                     || {
-                        let routes =
-                            self.query(manifest, &spend_routes_request(now, &inputs, manifest))?;
+                        let routes = timing.measure("routes_ms", || {
+                            self.query(manifest, &spend_routes_request(now, inputs, manifest))
+                        })?;
                         Ok(spend_routes(&routes).ok_or_else(|| unavailable("report"))?)
                     },
                 )?);
-                self.resolve_spend_workspaces(manifest, &mut result);
+                timing.measure("workspaces_ms", || {
+                    self.resolve_spend_workspaces(manifest, &mut result);
+                });
                 Ok(result)
             },
-        )?;
-        let date = chrono::DateTime::from_timestamp_millis(now)
+            |entry, timing| self.render_spending(&entry, lookup, timing),
+        )
+    }
+
+    fn render_spending(
+        &self,
+        entry: &CachedSpend,
+        lookup: SpendLookup<'_>,
+        timing: &mut SpendTiming,
+    ) -> SpendResponse {
+        let date = chrono::DateTime::from_timestamp_millis(lookup.now)
             .ok_or_else(|| unavailable("clock"))?
             .date_naive();
-        // The query worker and the spend cache lock are released before the
-        // independent Magpie lookup.
-        Ok(entry.render(window, now, self.magpie_cache.get(date))?)
+        let (billing, source, overlay) =
+            timing.measure("magpie_ms", || self.magpie_cache.get(date));
+        timing.magpie_source = Some(source);
+        timing
+            .measure("render_ms", || {
+                entry.render(lookup.window, billing, overlay)
+            })
+            .map_err(ReportError::from)
     }
 }
 
 impl ViewerAnalytics for Reports {
     fn spend(&self, params: &BTreeMap<String, String>) -> Result<Value, Value> {
-        self.spending(params)
+        match &self.published_spend {
+            Some(published) => self.receiver_spending(published, params),
+            None => self.spending(params),
+        }
     }
 
     fn completeness(&self) -> Result<Value, Value> {
@@ -888,6 +1492,7 @@ impl ViewerAnalytics for Reports {
             &self.index_path,
             &self.store_root,
             self.machines.as_deref(),
+            self.query_worker_ready(),
         )
     }
 
@@ -996,7 +1601,7 @@ fn compact_spend_sql(sql: &str) -> String {
     let punctuation = |character| {
         matches!(
             character,
-            ',' | '(' | ')' | '[' | ']' | '=' | '.' | ':' | '%'
+            ',' | '(' | ')' | '[' | ']' | '=' | '.' | ':' | '%' | '+' | '*' | '<' | '>'
         )
     };
     let mut compact = String::with_capacity(sql.len());
@@ -1048,59 +1653,99 @@ fn compact_spend_sql(sql: &str) -> String {
     compact
 }
 
+#[derive(Clone, Copy)]
+struct SpendClock {
+    evaluated_at: i64,
+    as_of: i64,
+}
+
+impl SpendClock {
+    fn today(self) -> i64 {
+        self.evaluated_at.div_euclid(DAY_MS) * DAY_MS
+    }
+
+    fn date(self) -> Result<chrono::NaiveDate, Value> {
+        Ok(chrono::DateTime::from_timestamp_millis(self.evaluated_at)
+            .ok_or_else(|| unavailable("clock"))?
+            .date_naive())
+    }
+}
+
 fn spend_request(now: i64, inputs: &SpendInputs, manifest: &Manifest, window: &Window) -> Request {
+    spend_request_at(
+        SpendClock {
+            evaluated_at: now,
+            as_of: now,
+        },
+        inputs,
+        manifest,
+        window,
+    )
+}
+
+fn spend_request_at(
+    clock: SpendClock,
+    inputs: &SpendInputs,
+    manifest: &Manifest,
+    window: &Window,
+) -> Request {
+    let now = clock.as_of;
     let projected = has_usage_rollups(manifest);
-    let today = now - now.rem_euclid(DAY_MS);
-    let legacy_start = today - 89 * DAY_MS;
+    let today = clock.today();
+    let legacy_start = now.div_euclid(DAY_MS) * DAY_MS - 89 * DAY_MS;
     let detail: BTreeSet<_> = window
         .scan_dates(now)
         .chain((0..=7).map(|n| date_key(today - n * DAY_MS)))
         .collect();
     let mut from = date_key(legacy_start);
-    if let Some(first) = detail.first()
+    // Point estimates need original model and prompt detail for rolling
+    // periods. The legacy daily history still uses pricing-safe rollups.
+    let rolling_start = now - 30 * DAY_MS;
+    let valuation: BTreeSet<_> = detail
+        .iter()
+        .cloned()
+        .chain((0..=30).map(|n| date_key(rolling_start + n * DAY_MS)))
+        .collect();
+    if let Some(first) = valuation.first()
         && (projected || first < &from)
     {
         from = first.clone();
     }
     let mut pricing_dates = Value::Null;
     let mut pricing = include_str!("analytics_spend_detail.sql").to_owned();
-    let mut watermark = include_str!("analytics_spend_watermark.sql")
-        .replace("FROM priced_raw", "FROM priced WHERE has_event_time");
     let activity = if projected {
-        watermark = watermark
-            .replace("/* activity watermark begin */", "")
-            .replace("/* activity watermark end */", "");
         let exact = exact_spend_dates(now, manifest);
-        let outside_detail: Vec<_> = exact.difference(&detail).collect();
+        let outside_detail: Vec<_> = exact.difference(&valuation).collect();
         // The detail scan already supplies exact dates within its range. Use
         // timestamped task usage for the remaining exact dates, and daily
         // buckets for dates that do not need original timestamps.
+        let historical = include_str!("analytics_spend_history.sql");
+        let historical = if outside_detail.is_empty() {
+            historical.to_owned()
+        } else {
+            historical.replace(
+                "/* older exact usage */",
+                "UNION ALL SELECT dt, epoch_ms(epoch_ms(attributed_at)), is_turn,
+                exact, usd, tokens, 1, cache_unknown, cache_low, cache_high
+                FROM task_usage_cost(epoch_ms($5::BIGINT)::DATE::VARCHAR, $4::VARCHAR,
+                $5, $1, json_extract_string($7::VARCHAR, '$.outside_detail[*]'))",
+            )
+        };
         pricing = pricing
             .replace("FROM spend_usage_cost(", "FROM spend_projected_usage_cost(")
             .replace(
                 "/* detail date list */",
-                "json_extract_string($9::VARCHAR, '$.dates[*]')",
+                "json_extract_string($8::VARCHAR, '$.valuation[*]')",
             )
             .replace(
                 "/* exact detail usage */",
                 "WHERE dt IN (SELECT unnest(exact_dates) FROM spend_settings)",
             )
+            .replace("/* historical pricing */", &historical)
             .replace(
-                "/* daily usage */",
-                "UNION ALL SELECT dt, CAST(dt AS TIMESTAMP), is_turn,
-                exact_usd, coalesce(exact_usd, proxy_usd, turn_usd), tokens, row_count, false
-                FROM v_usage_daily_cost
-                WHERE dt BETWEEN epoch_ms($5::BIGINT)::DATE::VARCHAR AND $4::VARCHAR
-                AND dt NOT IN (SELECT unnest(exact_dates) FROM spend_settings)",
+                "/* historical usage */",
+                "UNION ALL SELECT * FROM historical_usage",
             );
-        if !outside_detail.is_empty() {
-            pricing = pricing.replace(
-                "/* older exact usage */",
-                "UNION ALL SELECT dt, epoch_ms(epoch_ms(attributed_at)), is_turn,
-                exact, usd, tokens, 1, true FROM task_usage_cost(epoch_ms($5::BIGINT)::DATE::VARCHAR, $4::VARCHAR,
-                $5, $1, json_extract_string($8::VARCHAR, '$.outside_detail[*]'))",
-            );
-        }
         pricing_dates =
             json!(json!({"exact": exact, "outside_detail": outside_detail}).to_string());
         include_str!("analytics_report_activity.sql")
@@ -1108,26 +1753,11 @@ fn spend_request(now: i64, inputs: &SpendInputs, manifest: &Manifest, window: &W
         // The unprojected snapshot prices the same facts for both the requested
         // dates and the rolling totals.
         pricing = pricing.replace("/* detail date list */", "NULL");
-        watermark = watermark
-            .replace("/* activity watermark begin */", "/* raw activity begin")
-            .replace(
-                "/* activity watermark end */",
-                "raw activity end */
-UNION ALL SELECT epoch_ms(ts), 'activity' FROM observations
-
-                         WHERE ts >= CAST(CAST($7 AS VARCHAR) AS TIMESTAMP) - INTERVAL '7 days'
-",
-            );
         include_str!("analytics_report_activity_raw.sql")
     };
-    let sql = SPEND_SQL
+    let mut sql = SPEND_SQL
         .replace("/* report activity */", activity)
         .replace("/* report pricing */", &pricing)
-        .replace("/* report watermark */", &watermark)
-        .replace(
-            "/* watermark result */",
-            "UNION ALL SELECT 'watermark', next_boundary_ms::VARCHAR FROM spend_watermark",
-        )
         .replace(
             "/* spend breakdowns */",
             include_str!("analytics_spend_breakdowns.sql"),
@@ -1135,48 +1765,77 @@ UNION ALL SELECT epoch_ms(ts), 'activity' FROM observations
         .replace(
             "/* spend breakdowns result */",
             "UNION ALL SELECT 'detail', payload FROM detail_payloads
-             UNION ALL SELECT 'scope', payload FROM scope_payloads",
+             UNION ALL SELECT 'scope', payload FROM scope_payloads
+             UNION ALL SELECT 'period_estimate', json_array(period, proxy, subscription)::VARCHAR FROM period_estimates
+             UNION ALL SELECT 'hourly',
+                json_array(epoch_ms(utc_hour), rank,
+                    scope_key,
+                    json_array(verified, proxy, subscription, low, high, tokens, unpriced, priced, missing)
+                )::VARCHAR FROM hourly_ranked",
         );
     let (phase, grain) = window.compaction_grid();
-    let mut request = curated_request(
-        &sql,
-        vec![
-            json!(now),
-            json!(inputs.hosts.to_string()),
-            json!(from),
-            json!(date_key(now)),
-            json!(legacy_start),
-            inputs
-                .quota
-                .as_ref()
-                .map_or(Value::Null, |cache| cache["fetched_at_utc"].clone()),
-            json!(date_key(today)),
-            pricing_dates,
-            json!(json!({"dates": detail, "buckets": window.buckets}).to_string()),
-            json!(phase),
-            json!(grain),
-        ],
-    );
+    let mut params = vec![
+        json!(now),
+        json!(inputs.hosts.to_string()),
+        json!(from),
+        json!(date_key(now)),
+        json!(legacy_start),
+        inputs
+            .quota
+            .as_ref()
+            .map_or(Value::Null, |cache| cache["fetched_at_utc"].clone()),
+        pricing_dates,
+        json!(
+            json!({
+                "dates": detail, "valuation": valuation, "buckets": window.buckets,
+            })
+            .to_string()
+        ),
+        json!(phase),
+        json!(grain),
+    ];
+    if today != now.div_euclid(DAY_MS) * DAY_MS {
+        sql = sql.replace("date_trunc('day', now_utc)", "epoch_ms($11::BIGINT)");
+        params.push(json!(today));
+    }
+    let mut request = curated_request(&sql, params);
     request.query = compact_spend_sql(&request.query);
-    request.timeout_ms = 10_000;
+    request.timeout_ms = SPEND_TIMEOUT_MS;
     request
 }
 
 fn spend_routes_request(now: i64, inputs: &SpendInputs, manifest: &Manifest) -> Request {
+    spend_routes_request_at(
+        SpendClock {
+            evaluated_at: now,
+            as_of: now,
+        },
+        inputs,
+        manifest,
+    )
+}
+
+fn spend_routes_request_at(
+    clock: SpendClock,
+    inputs: &SpendInputs,
+    manifest: &Manifest,
+) -> Request {
     let sql = include_str!("analytics_spend_routes.sql");
     let params = vec![
-        json!(now),
-        json!(date_key(now)),
+        json!(clock.as_of),
+        json!(date_key(clock.today())),
         json!(inputs.hosts.to_string()),
     ];
-    if has_usage_rollups(manifest) {
+    let mut request = if has_usage_rollups(manifest) {
         curated_request(
             &sql.replace("FROM spend_usage_cost(", "FROM spend_projected_usage_cost("),
             params,
         )
     } else {
         curated_request(sql, params)
-    }
+    };
+    request.timeout_ms = SPEND_TIMEOUT_MS;
+    request
 }
 
 fn spend_routes(query: &QueryResult) -> Option<analytics_spend::RoutePayload> {
@@ -1394,100 +2053,21 @@ fn quota_report(mut burn: Value, cached: Option<Value>) -> Option<Value> {
     Some(burn)
 }
 
-#[cfg(test)]
-fn spend_watermark(result: &QueryResult) -> Option<i64> {
-    result.rows.iter().find_map(|row| match row.as_slice() {
-        [section, value] if section == "watermark" => value.as_str()?.parse().ok(),
-        _ => None,
-    })
-}
-
-fn refresh_report_clock(report: &mut Value, now: i64) -> Option<()> {
-    let generated = chrono::DateTime::from_timestamp_millis(now)?
-        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-    let elapsed = now.rem_euclid(DAY_MS);
-    let fraction = (elapsed >= 600_000).then_some(elapsed as f64 / DAY_MS as f64);
-    report["generated_at_utc"] = json!(generated);
-    report["freshness"]["generated_at_utc"] = json!(generated);
-    report["freshness"]["elapsed_day_fraction"] = json!(fraction);
-    report["completeness"]["generated_at_utc"] = json!(generated);
-    for source in report["completeness"]["sources"]
-        .as_object_mut()?
-        .values_mut()
-    {
-        if let Some(last_ingest) = source["last_ingest_utc"].as_str() {
-            let last_ingest = chrono::DateTime::parse_from_rfc3339(last_ingest)
-                .ok()?
-                .timestamp_millis();
-            let minutes = ((now - last_ingest) as f64 / 60_000.0).max(0.0);
-            source["lag_minutes"] = json!((minutes * 100.0).round() / 100.0);
-        }
-    }
-    let today = report["totals"]["today"].clone();
-    let eod = &mut report["totals"]["eod_projection"];
-    eod["elapsed_day_fraction"] = json!(fraction);
-    for (name, field) in [
-        ("exact", "exact_usd"),
-        ("exact_plus_proxy", "exact_plus_proxy_usd"),
-    ] {
-        let projected = fraction.zip(today[field].as_f64()).map(|(f, usd)| usd / f);
-        let baseline = eod[format!("{name}_prev_7d_daily_usd")].as_f64()?;
-        eod[format!("{name}_projected_eod_usd")] = json!(projected);
-        eod[format!("{name}_projected_vs_7d_ratio")] = json!(
-            projected
-                .filter(|_| baseline > 0.0)
-                .map(|cost| cost / baseline)
-        );
-    }
-    Some(())
-}
-
-#[cfg(test)]
-fn refresh_spend_clock(result: &mut QueryResult, now: i64) -> Option<()> {
-    const DAY_MS: i64 = 86_400_000;
-    let generated = chrono::DateTime::from_timestamp_millis(now)?
-        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-    for row in &mut result.rows {
-        let [section, payload] = row.as_mut_slice() else {
-            return None;
-        };
-        match section.as_str()? {
-            "freshness" => {
-                let mut freshness: Value = serde_json::from_str(payload.as_str()?).ok()?;
-                let elapsed = now.rem_euclid(DAY_MS);
-                freshness["generated_at_utc"] = json!(generated);
-                freshness["elapsed_day_fraction"] =
-                    json!((elapsed >= 600_000).then_some(elapsed as f64 / DAY_MS as f64));
-                *payload = json!(freshness.to_string());
-            }
-            "source_freshness" => {
-                let mut source: Value = serde_json::from_str(payload.as_str()?).ok()?;
-                if let Some(last_ingest) = source["last_ingest_utc"].as_str() {
-                    let last_ingest = chrono::DateTime::parse_from_rfc3339(last_ingest)
-                        .ok()?
-                        .timestamp_millis();
-                    let minutes = ((now - last_ingest) as f64 / 60_000.0).max(0.0);
-                    source["lag_minutes"] = json!((minutes * 100.0).round() / 100.0);
-                    *payload = json!(source.to_string());
-                }
-            }
-            _ => {}
-        }
-    }
-    Some(())
-}
-
 struct SpendResult {
     query: QueryResult,
     detail: Vec<analytics_spend::Detail>,
     scopes: Vec<analytics_spend::ScopeDetail>,
     routes: Option<Arc<analytics_spend::RoutePayload>>,
+    period_estimates: BTreeMap<String, (f64, f64)>,
+    hourly: analytics_spend::Hours,
 }
 
 impl SpendResult {
     fn from_query(mut query: QueryResult) -> Option<Self> {
         let mut detail = Vec::new();
         let mut scopes = Vec::new();
+        let mut period_estimates = Vec::new();
+        let mut hourly = Vec::new();
         query.rows.retain(|row| {
             let payload = row.get(1).and_then(Value::as_str);
             match row.first().and_then(Value::as_str) {
@@ -1495,6 +2075,14 @@ impl SpendResult {
                 Some("scope") => scopes.push(
                     payload
                         .and_then(|s| serde_json::from_str::<analytics_spend::ScopeBatch>(s).ok()),
+                ),
+                Some("period_estimate") => period_estimates.push(payload.and_then(|s| {
+                    let (period, proxy, subscription) = serde_json::from_str(s).ok()?;
+                    Some((period, (proxy, subscription)))
+                })),
+                Some("hourly") => hourly.push(
+                    payload
+                        .and_then(|s| serde_json::from_str::<analytics_spend::HourRecord>(s).ok()),
                 ),
                 _ => return true,
             }
@@ -1515,6 +2103,12 @@ impl SpendResult {
                 .flat_map(analytics_spend::ScopeBatch::into_rows)
                 .collect(),
             routes: None,
+            period_estimates: period_estimates.into_iter().collect::<Option<_>>()?,
+            hourly: hourly
+                .into_iter()
+                .collect::<Option<Vec<_>>>()?
+                .into_iter()
+                .collect(),
         })
     }
 }
@@ -1526,16 +2120,46 @@ fn render_spend(
     quota: Option<Value>,
     magpie: &analytics_magpie::Billing,
 ) -> Option<Value> {
+    render_spend_at(
+        result,
+        window,
+        SpendClock {
+            evaluated_at: now,
+            as_of: now,
+        },
+        quota,
+        result.routes.as_deref(),
+        magpie,
+    )
+}
+
+fn render_spend_at(
+    result: &SpendResult,
+    window: &Window,
+    clock: SpendClock,
+    quota: Option<Value>,
+    route_steps: Option<&analytics_spend::RoutePayload>,
+    magpie: &analytics_magpie::Billing,
+) -> Option<Value> {
     let mut report = render_report(result.query.clone(), true, quota)?;
     analytics_spend::enrich(
         &mut report,
         window,
-        now,
+        clock.as_of,
         &result.detail,
         &result.scopes,
-        result.routes.as_deref(),
+        route_steps,
         magpie,
     )?;
+    analytics_spend::declare_totals(
+        &mut report,
+        clock.as_of,
+        clock.evaluated_at,
+        &result.period_estimates,
+    )?;
+    report["hourly_attribution"] = result.hourly.render(clock.as_of, clock.evaluated_at)?;
+    report["evaluated_at"] = json!(timestamp(clock.evaluated_at)?);
+    report["served_from"] = json!("live_query");
     Some(report)
 }
 
@@ -1552,7 +2176,6 @@ fn render_report(result: QueryResult, spend: bool, cached: Option<Value>) -> Opt
         let [section, payload]: [Value; 2] = row.try_into().ok()?;
         let mut value: Value = serde_json::from_str(payload.as_str()?).ok()?;
         match section.as_str()? {
-            "watermark" => (),
             "freshness" => freshness = value,
             "quota" => quota = quota_report(value, cached.clone())?,
             "pricing_24h" => pricing_24h = Some(value),
@@ -1611,7 +2234,6 @@ fn render_report(result: QueryResult, spend: bool, cached: Option<Value>) -> Opt
     let previous = periods.get("prev_7d")?;
     let pricing_coverage = json!({"today": coverage(today), "prev_7d": coverage(previous)});
     let eod = projection(&freshness["elapsed_day_fraction"], today, previous)?;
-    periods.remove("prev_7d");
     periods.insert("eod_projection".into(), eod);
     let mut buckets = |group: &str| {
         let mut entries = groups.remove(group).unwrap_or_default();
@@ -1721,7 +2343,8 @@ mod tests {
     fn spend_request_keeps_host_configuration_in_bounded_parameters() {
         let now = 1_796_212_800_000;
         let inputs = SpendInputs {
-            generation: 0,
+            price_fingerprint: 0,
+            spend_fingerprint: 0,
             hosts: json!({"origin": "fixture-host"}),
             quota: None,
         };
@@ -1730,7 +2353,7 @@ mod tests {
         assert!(request.query.len() <= query::MAX_SQL_BYTES);
         assert_eq!(request.max_bytes, query::MAX_RESPONSE_BYTES);
         assert_eq!(request.limit, 10_000);
-        assert_eq!(request.timeout_ms, 10_000);
+        assert_eq!(request.timeout_ms, SPEND_TIMEOUT_MS);
         assert!(!request.query.contains("fixture-host"));
         assert_eq!(request.params[1], json!(inputs.hosts.to_string()));
     }

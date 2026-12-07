@@ -12,10 +12,55 @@ semon analytics spend --format markdown
 With no arguments, the response uses today's UTC calendar date and hourly
 buckets. The response schema is `semon-analytics-spend/v2`.
 
-The receiver reuses the ASI result for the same inputs for up to 60 seconds
-after the query completes. A new snapshot, a UTC hour or requested calendar
-boundary, or the Antigravity quota becoming stale invalidates the result.
-Rolling totals use the query's evaluation time during that interval.
+Canonical UTC requests read snapshots written by the materializer. The
+receiver serves them before the DuckDB worker is ready.
+
+| Request | Snapshot |
+| --- | --- |
+| Bare request or `range=today` with hourly buckets | [today-utc.json](fixtures/spend-v2/today-utc.json) |
+| `range=7d` with daily buckets | [7d-utc.json](fixtures/spend-v2/7d-utc.json) |
+| `range=30d` with daily buckets | [30d-utc.json](fixtures/spend-v2/30d-utc.json) |
+
+Omit `tz` or set it to `UTC`. Omit `granularity` or set it to the default
+shown in the table. Canonical responses send `Cache-Control: max-age=300`,
+`served_from: "published_snapshot"`, and `refresh_interval_seconds: 300`.
+The receiver returns HTTP 503 with `snapshot_uninitialized` when a file has
+yet to be seeded. If a file becomes unreadable or invalid, the receiver serves
+its last good cached copy. Without a good copy it returns HTTP 500 with
+`code: "internal_error"` and `detail: "snapshot_corrupt"`.
+
+Explicit dates, date spans, other timezones, `range=90d`, and nondefault
+granularities use DuckDB and report `served_from: "live_query"`. The receiver
+runs one live spend request at a time and returns HTTP 503 with `store_busy`
+for a competing live spend request. The spend detail and route queries each
+have a 20-second deadline.
+
+`as_of` records the last complete materialization cutoff for the report's
+manifest generation and equals `generated_at_utc`. A live request uses its
+evaluation time when the generation has no matching watermark.
+`evaluated_at` anchors calendar windows and `generated_at` records render
+completion. A published response keeps these values and its windows and
+projections fixed. At serve time `snapshot_age_seconds` counts elapsed whole
+seconds since `as_of` and `stale` becomes true above `stale_after_seconds` (900).
+`overlay_as_of` and `overlay_reason` report external gateway freshness
+independently of materialization.
+
+A clean `semon analytics materialize` pass writes
+`analytics/materialize-watermark.json` alongside the ASI manifest. Quiet
+passes advance that record without replacing Parquet files. With an
+`asi-query` build, `semon analytics materialize --watch` writes the three files
+under `analytics/published/spend/` at startup once the watermark matches, then
+every 300 seconds and at UTC hour rollover. Seed the files before restarting
+the receiver by running one unbounded `semon analytics materialize
+--publish-spend` with the same cache and machine-selection arguments as the
+watch service. Use the receiver's local quota cache and lane-map environment
+for both commands.
+
+The linked golden envelopes use synthetic usage for a complete and a partial
+UTC hour. Their `payload` conforms to the
+[v2 additions JSON Schema](schemas/analytics-spend-v2-additions.schema.json).
+See the [publication design](../design/published-spend-snapshots.md) for file
+layout and rollout verification.
 
 | Query parameter | Accepted values |
 | --- | --- |
@@ -44,6 +89,45 @@ quota retain their UTC definitions. Top-level scope, model, route, coverage,
 billing, and digest rows use UTC today and the preceding seven completed UTC
 dates.
 
+Each spend total declares its `window` with `kind`, `tz`, `start`, `end`, and
+`as_of`. The three rolling windows (`24h`, `7d`, and `30d`) end at `as_of`.
+The calendar totals are `today`, `same_time_yesterday`, and `prev_7d`. The
+last covers the seven completed UTC dates and reports `days: 7` and a
+`daily_avg` calculated across all seven days, including days with no usage.
+The top-level calendar window resolves its start and end in the requested
+timezone and clips the end to `as_of`. Bounds are rendered as UTC timestamps.
+
+`verified_usd` sums exact metered spend. `estimate_usd` sums the metered proxy
+and subscription list-price parts of `estimate_components`. `combined_usd`
+adds the verified and estimated amounts. The cache-unknown range is separate.
+Some estimates come from digest rates when catalog pricing is absent. Counts
+for unpriced steps and tokens still use catalog and override pricing.
+`pricing_coverage.*.by_method.exact` also includes catalog-priced subscription
+turns. Use `verified_usd` for the verified metered amount.
+
+`hourly_attribution` lists every elapsed UTC hour of today, independent of the
+requested calendar window. Empty hours have zero costs and counts. The
+in-progress hour ends at `as_of` and has `partial: true`. Each hour includes
+up to five observed scope and model rows ordered by combined point spend, the
+upper cache-unknown bound, and token count, all descending. Scope keys,
+harness, and model break ties in ascending order.
+
+Spend totals and buckets expose three fields for usage with an unknown cache split.
+`cache_unknown_usd_range` is a two-value USD band from cached to uncached input
+pricing. Its endpoints are rounded to 12 decimal places. The range is null
+when no matching usage has rates for both endpoints. The endpoints cover only
+usage with those rates. `cache_unknown_tokens` and `cache_unknown_steps` count
+all cache-unknown usage, including rows without rates, and are zero when absent.
+These fields also appear on scope, scope/model, lane, harness/model, driver,
+and route rows.
+
+`metered_exact_plus_proxy_usd` includes exact metered spend and point proxies
+for usage with a known cache split. `exact_plus_proxy_usd` also includes
+`antigravity_list_usd`. Both omit the 50/50 cache-unknown midpoint. On
+breakdown and route rows, `usd_est` also retains point estimates for usage
+with a known cache split and is null for cache-unknown-only usage. The
+`usd_range` field on those rows is an alias of `cache_unknown_usd_range`.
+
 `by_scope` and `window.by_scope` group spend by observed facts. Each key is a
 string or null when the fact is unavailable.
 
@@ -65,23 +149,48 @@ totals sum to UTC today for `by_scope` and to the requested interval for
 `by_scope_model` groups UTC today's usage by the four scope keys plus `harness`
 and `model`. The root thread ID in all three breakdowns lets Ostrom's roster attribute delegated worker spend to its owning Manager thread. Each row includes `total_tokens`, `unpriced_tokens`, `usd_est`, and
 `usd_range`. Rows are ordered by descending estimate with nulls last, then by
-descending token count and ascending scope, harness, and model.
+descending band upper endpoint, descending token count, and ascending scope,
+harness, and model. Scope and harness/model breakdowns retain their key order.
+
+For task and communication analytics, set `SEMON_PEERS_FILE` to the absolute
+path of an operator-managed peer registry before starting `semon receive`.
+An explicitly configured lane map takes precedence. The pricing digest script
+also accepts `SEMON_PEERS_FILE`, with `--peers-file` taking precedence.
 
 `billing_headline` separates metered harness API costs, recorded monthly plans,
-and subscription usage valued at list rates. Kiro cache-unknown usage uses a
-range from cached to uncached input prices and stays outside the digest
-projection ratio. `digest.markdown_lines` contains the same report values in the
-CLI's Markdown format. Its top drivers are the three highest-ranked
-`by_scope_model` rows. The labels use the observed repository, workspace, or
-host when available, followed by the harness and model.
+and subscription usage valued at list rates. Cache-unknown usage stays outside
+the digest projection ratio. `digest.markdown_lines` shows its cost band in a
+separate line in the CLI's Markdown output. Its top drivers are the three
+highest-ranked `by_scope_model` rows, labelled with the observed repository,
+workspace, or host when available, followed by the harness and model.
 
-Magpie usage and quotas share a 60-second cache. The first lookup for a UTC day
-waits for a fetch. An expired same-day lookup serves the cached values while a
-background refresh runs. Set `SEMON_NO_MAGPIE=1` to
+Magpie usage and quotas share a 60-second cache. The receiver starts a
+background fetch on the first lookup for a snapshot's UTC day and serves
+the ASI report while the fetch runs. An expired same-day lookup uses the last
+gateway sample while refreshing. The spend CLI waits for its first fetch.
+Set `SEMON_NO_MAGPIE=1` to
 disable the lookup. `SEMON_MAGPIE_URL` and `SEMON_MAGPIE_QUOTAS_URL` override the
 HTTPS endpoints. The quota endpoint must share the usage endpoint's origin. The
 default read-header file is `~/.config/magpie/semon-read.hdr`. An alternate usage
 origin requires `SEMON_MAGPIE_HEADER_FILE`. ASI totals and subscription estimates
 remain available during a Magpie outage. Missing metered cash stays null and
-unavailable quota headroom is an empty array. Set `SEMON_ANTIGRAVITY_PLAN_USD` to
-override the recorded monthly Google AI Ultra price.
+unavailable quota headroom is an empty array. Set `SEMON_ANTIGRAVITY_PLAN_USD`
+on the materializer and receiver to override the recorded monthly Google AI
+Ultra price for both published and live reports.
+
+The root `overlay_as_of` reports when the applied gateway sample was fetched.
+`overlay_reason` is null for a complete sample and otherwise reports
+`refreshing`, `unavailable`, or `unconfigured` with a null timestamp.
+
+## v2 changelog
+
+- Spend periods and buckets use half-open `[start, end)` membership. An event
+  exactly at the start is included, and an event exactly at the end is
+  excluded. At an exact hour boundary, the next zero-length bucket is omitted.
+- Added declared windows, the seven-day baseline, verified and estimated
+  amounts, UTC-hour attribution, and freshness metadata. Priced gateway alias
+  rows are counted as proxies in pricing coverage.
+
+- Canonical UTC routes serve materialized snapshots with fixed report clocks.
+  Freshness age and gateway overlay state are evaluated when the receiver
+  serves the report.

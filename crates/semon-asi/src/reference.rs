@@ -291,6 +291,7 @@ pub const FUNCTIONS: &[&str] = &[
     "list_value",
     "list_sort",
     "struct_pack",
+    "report_activity",
     "task_usage_cost",
     "spend_usage_cost",
     "spend_projected_usage_cost",
@@ -492,6 +493,21 @@ const USAGE_DAILY_COST: &[ViewColumn] = &[
     },
     ViewColumn {
         name: "turn_usd",
+        data_type: Type::Float,
+        nullable: true,
+    },
+    ViewColumn {
+        name: "cache_unknown",
+        data_type: Type::Boolean,
+        nullable: false,
+    },
+    ViewColumn {
+        name: "cache_low",
+        data_type: Type::Float,
+        nullable: true,
+    },
+    ViewColumn {
+        name: "cache_high",
         data_type: Type::Float,
         nullable: true,
     },

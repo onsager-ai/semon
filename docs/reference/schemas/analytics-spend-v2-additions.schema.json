@@ -1,0 +1,159 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Semon analytics spend v2 additions",
+  "type": "object",
+  "required": [
+    "schema", "as_of", "evaluated_at", "generated_at", "generated_at_utc",
+    "served_from", "overlay_as_of", "overlay_reason", "window", "totals",
+    "hourly_attribution"
+  ],
+  "properties": {
+    "schema": { "const": "semon-analytics-spend/v2" },
+    "as_of": { "$ref": "#/$defs/utc" },
+    "evaluated_at": { "$ref": "#/$defs/utc" },
+    "generated_at": { "$ref": "#/$defs/utc" },
+    "generated_at_utc": { "$ref": "#/$defs/utc" },
+    "served_from": { "enum": ["live_query", "published_snapshot"] },
+    "overlay_as_of": { "anyOf": [{ "$ref": "#/$defs/utc" }, { "type": "null" }] },
+    "overlay_reason": { "enum": [null, "refreshing", "unavailable", "unconfigured"] },
+    "refresh_interval_seconds": { "type": "integer", "minimum": 1 },
+    "snapshot_age_seconds": { "$ref": "#/$defs/count" },
+    "stale": { "type": "boolean" },
+    "stale_after_seconds": { "$ref": "#/$defs/count" },
+    "window": { "$ref": "#/$defs/calendar" },
+    "totals": {
+      "type": "object",
+      "required": ["today", "prev_7d", "24h", "7d", "30d", "same_time_yesterday"],
+      "properties": {
+        "today": { "$ref": "#/$defs/calendar_total" },
+        "prev_7d": {
+          "$ref": "#/$defs/calendar_total",
+          "required": ["days", "daily_avg"],
+          "properties": {
+            "days": { "const": 7 },
+            "daily_avg": {
+              "type": "object",
+              "required": [
+                "verified_usd", "estimate_usd", "combined_usd",
+                "metered_exact_plus_proxy_usd", "exact_plus_proxy_usd"
+              ],
+              "properties": {
+                "verified_usd": { "$ref": "#/$defs/usd" },
+                "estimate_usd": { "$ref": "#/$defs/usd" },
+                "combined_usd": { "$ref": "#/$defs/usd" },
+                "metered_exact_plus_proxy_usd": { "$ref": "#/$defs/usd" },
+                "exact_plus_proxy_usd": { "$ref": "#/$defs/usd" }
+              }
+            }
+          }
+        },
+        "24h": { "$ref": "#/$defs/rolling_total" },
+        "7d": { "$ref": "#/$defs/rolling_total" },
+        "30d": { "$ref": "#/$defs/rolling_total" },
+        "same_time_yesterday": { "$ref": "#/$defs/calendar_total" }
+      }
+    },
+    "hourly_attribution": {
+      "type": "array",
+      "maxItems": 24,
+      "items": { "$ref": "#/$defs/hour" }
+    }
+  },
+  "$defs": {
+    "utc": { "type": "string", "format": "date-time", "pattern": "Z$" },
+    "usd": { "type": "number", "minimum": 0 },
+    "count": { "type": "integer", "minimum": 0 },
+    "nullable_string": { "type": ["string", "null"] },
+    "window": {
+      "type": "object",
+      "required": ["kind", "tz", "start", "end", "as_of"],
+      "properties": {
+        "kind": { "enum": ["calendar", "rolling"] },
+        "tz": { "type": "string" },
+        "start": { "$ref": "#/$defs/utc" },
+        "end": { "$ref": "#/$defs/utc" },
+        "as_of": { "$ref": "#/$defs/utc" }
+      }
+    },
+    "calendar": {
+      "$ref": "#/$defs/window",
+      "properties": { "kind": { "const": "calendar" } }
+    },
+    "calendar_total": {
+      "$ref": "#/$defs/cost",
+      "required": ["window"],
+      "properties": {
+        "window": {
+          "$ref": "#/$defs/calendar",
+          "properties": { "tz": { "const": "UTC" } }
+        }
+      }
+    },
+    "rolling_total": {
+      "$ref": "#/$defs/cost",
+      "required": ["window"],
+      "properties": {
+        "window": {
+          "$ref": "#/$defs/window",
+          "properties": { "kind": { "const": "rolling" }, "tz": { "const": "UTC" } }
+        }
+      }
+    },
+    "cost": {
+      "type": "object",
+      "required": [
+        "verified_usd", "estimate_usd", "estimate_components", "combined_usd",
+        "cache_unknown_usd_range", "total_tokens", "priced_steps", "unpriced_steps", "unpriced_tokens"
+      ],
+      "properties": {
+        "verified_usd": { "$ref": "#/$defs/usd" },
+        "estimate_usd": { "$ref": "#/$defs/usd" },
+        "estimate_components": {
+          "type": "object",
+          "required": ["metered_proxy_usd", "subscription_list_usd"],
+          "properties": {
+            "metered_proxy_usd": { "$ref": "#/$defs/usd" },
+            "subscription_list_usd": { "$ref": "#/$defs/usd" }
+          }
+        },
+        "combined_usd": { "$ref": "#/$defs/usd" },
+        "cache_unknown_usd_range": {
+          "type": ["array", "null"],
+          "minItems": 2,
+          "maxItems": 2,
+          "items": { "$ref": "#/$defs/usd" }
+        },
+        "total_tokens": { "$ref": "#/$defs/count" },
+        "priced_steps": { "$ref": "#/$defs/count" },
+        "unpriced_steps": { "$ref": "#/$defs/count" },
+        "unpriced_tokens": { "$ref": "#/$defs/count" }
+      }
+    },
+    "hour": {
+      "$ref": "#/$defs/cost",
+      "required": ["bucket", "start", "end", "partial", "top_scopes"],
+      "properties": {
+        "bucket": { "$ref": "#/$defs/utc" },
+        "start": { "$ref": "#/$defs/utc" },
+        "end": { "$ref": "#/$defs/utc" },
+        "partial": { "type": "boolean" },
+        "top_scopes": {
+          "type": "array",
+          "maxItems": 5,
+          "items": {
+            "$ref": "#/$defs/cost",
+            "required": ["host", "workspace", "repo", "thread_id", "harness", "model"],
+            "properties": {
+              "host": { "$ref": "#/$defs/nullable_string" },
+              "workspace": { "$ref": "#/$defs/nullable_string" },
+              "repo": { "$ref": "#/$defs/nullable_string" },
+              "thread_id": { "$ref": "#/$defs/nullable_string" },
+              "harness": { "type": "string" },
+              "model": { "type": "string" }
+            }
+          }
+        }
+      }
+    }
+  }
+}

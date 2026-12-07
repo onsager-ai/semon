@@ -44,6 +44,7 @@ fn dependencies(name: &str) -> &'static [&'static str] {
         "v_price_wide" => &["_asi_active_price"],
         "v_step_cost" => &["fact_step", "v_price_wide", "dim_price_override"],
         "v_turn_cost" => &["fact_turn", "v_price_wide"],
+        "report_activity" => &["agg_session_activity", "agg_activity_daily", "dim_machine"],
         "task_usage_cost" => &["agg_task_usage", "v_price_wide"],
         "spend_usage_cost" => &[
             "v_turn_cost",
@@ -384,6 +385,10 @@ fn register(
         db.execute_batch(&format!("CREATE VIEW {} AS {sql}", view.name))
             .map_err(classify)?;
     }
+    if required.contains("report_activity") {
+        db.execute_batch(super::REPORT_ACTIVITY_SQL)
+            .map_err(classify)?;
+    }
     if required.contains("task_usage_cost") {
         db.execute_batch(&crate::read_pricing::task_usage_cost_macro())
             .map_err(classify)?;
@@ -411,6 +416,7 @@ fn all_views() -> BTreeSet<String> {
             .chain(SEMANTIC_VIEWS.iter().map(|view| view.name.to_owned()))
             .chain(
                 [
+                    "report_activity",
                     "task_usage_cost",
                     "spend_usage_cost",
                     "spend_projected_usage_cost",
@@ -482,44 +488,64 @@ pub(super) fn execute(
 
 #[cfg(unix)]
 pub(super) struct WarmEngine {
-    root: std::path::PathBuf,
     db: Connection,
-    manifest: Option<Manifest>,
+    snapshot: Option<(std::path::PathBuf, Manifest)>,
     views: BTreeSet<String>,
 }
 
 #[cfg(unix)]
 impl WarmEngine {
-    pub(super) fn new(root: &Path, scratch: &Path) -> Result<Self, Failure> {
+    pub(super) fn new(scratch: &Path) -> Result<Self, Failure> {
         Ok(Self {
-            root: root.to_owned(),
             db: open(scratch, "1GiB")?,
-            manifest: None,
+            snapshot: None,
             views: BTreeSet::new(),
         })
     }
 
+    pub(super) fn prepare<'a>(
+        &mut self,
+        root: &Path,
+        scratch: &Path,
+        queries: impl IntoIterator<Item = &'a str>,
+    ) -> Result<(), Failure> {
+        let manifest = snapshot(root)?;
+        let mut views = BTreeSet::new();
+        for sql in queries {
+            views.extend(ast::check(&self.db, sql)?);
+        }
+        let required = required_views(views);
+        let same_snapshot = self
+            .snapshot
+            .as_ref()
+            .is_some_and(|(path, previous)| path.as_path() == root && previous == &manifest);
+        if !same_snapshot || !required.is_subset(&self.views) {
+            // The allowed path list is part of DuckDB's locked configuration.
+            // Replace the connection before granting access to a new file set.
+            if let Some((path, _)) = &self.snapshot {
+                self.db = open(scratch, "1GiB")?;
+                if path.as_path() != root {
+                    self.views.clear();
+                }
+            }
+            self.views.extend(required);
+            register(&self.db, root, &manifest, &self.views)?;
+            self.snapshot = Some((root.to_owned(), manifest));
+        }
+        Ok(())
+    }
+
     pub(super) fn execute(
         &mut self,
+        root: &Path,
         scratch: &Path,
         request: &Request,
         started: Instant,
     ) -> Result<QueryResult, Failure> {
-        let manifest = snapshot(&self.root)?;
-        let required = required_views(ast::check(&self.db, &request.query)?);
-        if self.manifest.as_ref() != Some(&manifest) || !required.is_subset(&self.views) {
-            // The allowed path list is part of DuckDB's locked configuration.
-            // Replace the connection before granting access to a new file set.
-            if self.manifest.is_some() {
-                self.db = open(scratch, "1GiB")?;
-            }
-            self.views.extend(required);
-            register(&self.db, &self.root, &manifest, &self.views)?;
-            self.manifest = Some(manifest);
-        }
+        self.prepare(root, scratch, [request.query.as_str()])?;
         execute_query(
             &self.db,
-            self.manifest.as_ref().unwrap(),
+            &self.snapshot.as_ref().unwrap().1,
             request,
             started,
             || Ok(()),
@@ -881,28 +907,26 @@ mod provenance_tests {
         store
             .publish(&update(&[("m1/claude/a", 2)], "first", 0))
             .unwrap();
-        let mut engine = WarmEngine::new(root.path(), scratch.path()).unwrap();
+        let mut engine = WarmEngine::new(scratch.path()).unwrap();
         let request = Request::new("SELECT COUNT(*) FROM fact_step");
-        let first = engine
-            .execute(scratch.path(), &request, Instant::now())
+        engine
+            .prepare(root.path(), scratch.path(), [request.query.as_str()])
             .unwrap();
-        assert_eq!(first.rows, vec![vec![json!(2)]]);
         engine
             .db
             .execute_batch("CREATE TEMP TABLE test_connection (id BIGINT)")
             .unwrap();
-        let reused = engine
-            .execute(scratch.path(), &request, Instant::now())
+        let first = engine
+            .execute(root.path(), scratch.path(), &request, Instant::now())
             .unwrap();
-        assert_eq!(first.snapshot, reused.snapshot);
-        assert_eq!(first.rows, reused.rows);
+        assert_eq!(first.rows, vec![vec![json!(2)]]);
         assert!(engine.db.prepare("SELECT * FROM test_connection").is_ok());
 
         store
             .publish(&update(&[("m1/claude/a", 3)], "second", 0))
             .unwrap();
         let refreshed = engine
-            .execute(scratch.path(), &request, Instant::now())
+            .execute(root.path(), scratch.path(), &request, Instant::now())
             .unwrap();
         assert_ne!(first.snapshot, refreshed.snapshot);
         assert_eq!(refreshed.rows, vec![vec![json!(3)]]);
@@ -1002,8 +1026,8 @@ mod provenance_tests {
         for spend in [true, false] {
             let db = open(scratch.path(), "1GiB").unwrap();
             let mut sql = String::from("SELECT 1 FROM task_usage_cost('1970-01-01', '1970-01-01', 0, 0, list_value('1970-01-01'))
-                 CROSS JOIN agg_session_activity CROSS JOIN agg_activity_daily
-                 CROSS JOIN dim_machine CROSS JOIN fact_t3_run CROSS JOIN dim_t3_source");
+                 CROSS JOIN report_activity(0, '{}', '1970-01-01')
+                 CROSS JOIN fact_t3_run CROSS JOIN dim_t3_source");
             if spend {
                 sql.push_str(" CROSS JOIN v_usage_daily_cost CROSS JOIN dim_t3_thread");
             }
@@ -1019,6 +1043,8 @@ mod provenance_tests {
             }
             assert!(required.contains("agg_task_usage"));
             assert!(required.contains("agg_session_activity"));
+            assert!(required.contains("agg_activity_daily"));
+            assert!(required.contains("dim_machine"));
             register(&db, root.path(), &Manifest::empty(), &required).unwrap();
             drop(db.prepare(&sql).unwrap());
         }

@@ -444,11 +444,105 @@ pub fn task_usage_query(template: &str) -> String {
     template.replace("/* task pricing */", TASK_USAGE_PRICE_CTES)
 }
 
+// The spend report uses the same digest model keys and context thresholds at
+// detail, timestamped-rollup and daily-rollup grain.
+macro_rules! digest_native_model {
+    () => {
+        "CASE WHEN starts_with(model_key, 'onsager/codex/') THEN substr(model_key, 15)
+              WHEN starts_with(model_key, 'onsager/auto/') THEN substr(model_key, 14)
+              WHEN starts_with(model_key, 'group/auto-') THEN substr(model_key, 12)
+              WHEN starts_with(model_key, 'codex/') THEN substr(model_key, 7)
+              ELSE model_key END"
+    };
+}
+
+macro_rules! digest_openai_family {
+    () => {
+        "(starts_with(native_model, 'gpt-') OR starts_with(native_model, 'o1')
+           OR starts_with(native_model, 'o3') OR starts_with(native_model, 'o4'))"
+    };
+}
+const SPEND_DIGEST_RATES_SQL: &str = include_str!("spend_digest_rates.sql");
+
+macro_rules! digest_rate_model {
+    ($model:literal, $prompt:literal) => {
+        concat!(
+            "CASE WHEN ",
+            $model,
+            " = 'gemini-4-argon' AND dt <= '2026-11-30' THEN 'gemini-4-argon-promo'
+                  WHEN ",
+            $model,
+            " = 'claude-haiku-5-5' AND ",
+            $prompt,
+            " > 100000 THEN 'claude-haiku-5-5>100000' ELSE ",
+            $model,
+            " END"
+        )
+    };
+}
+
+macro_rules! digest_long_gpt {
+    ($model:literal, $prompt:literal) => {
+        concat!(
+            "starts_with(",
+            $model,
+            ", 'gpt-') AND ",
+            $prompt,
+            " > 272000"
+        )
+    };
+}
+
+macro_rules! historical_cache_band_ctes {
+    () => {
+        concat!(
+            ", ",
+            include_str!("spend_digest_rates.sql"),
+            r#"
+, digest_models AS (
+    SELECT *, CASE WHEN cache_unknown AND tokens > 0 THEN "#,
+            digest_native_model!(),
+            r#" END AS native_model
+    FROM cache_band_usage
+), digest_eligible AS (
+    SELECT *, CASE WHEN NOT starts_with(model_key, 'onsager/codex/') OR "#,
+            digest_openai_family!(),
+            r#" THEN native_model END AS band_model
+    FROM digest_models
+), digest_bands AS (
+    -- Daily buckets can span a digest rate threshold. Use the lowest and
+    -- highest observed prompt sizes to bound that bucket's cost.
+    SELECT u.*,
+        (input_tokens * lo.read_rate * IF("#,
+            digest_long_gpt!("band_model", "min_prompt"),
+            r#", 2, 1)
+          + output_tokens * lo.output_rate * IF("#,
+            digest_long_gpt!("band_model", "min_prompt"),
+            r#", 1.5, 1)) / 1000000.0 AS cache_low,
+        (input_tokens * hi.input_rate * IF("#,
+            digest_long_gpt!("band_model", "max_prompt"),
+            r#", 2, 1)
+          + output_tokens * hi.output_rate * IF("#,
+            digest_long_gpt!("band_model", "max_prompt"),
+            r#", 1.5, 1)) / 1000000.0 AS cache_high
+    FROM digest_eligible u
+    LEFT JOIN digest_rates lo ON lo.model = "#,
+            digest_rate_model!("band_model", "min_prompt"),
+            r#"
+    LEFT JOIN digest_rates hi ON hi.model = "#,
+            digest_rate_model!("band_model", "max_prompt"),
+            r#"
+)
+"#
+        )
+    };
+}
+
 /// Range-scoped usage pricing for curated reports. The date arguments are
 /// applied inside the materialized input so only the selected Hive files bind
 /// to the catalog join.
 pub fn task_usage_cost_macro() -> String {
-    task_usage_query(
+    task_usage_query(concat!(
         r#"
 CREATE MACRO task_usage_cost(from_dt, to_dt, from_ms, to_ms, dates) AS TABLE (
     WITH matched_usage AS MATERIALIZED (
@@ -458,11 +552,35 @@ CREATE MACRO task_usage_cost(from_dt, to_dt, from_ms, to_ms, dates) AS TABLE (
           AND epoch_ms(u.attributed_at) BETWEEN CAST(from_ms AS BIGINT) AND CAST(to_ms AS BIGINT)
     )
     /* task pricing */
-    SELECT dt, attributed_at, machine_key, session_uid, harness_key, native_session_id, thread_id,
-           repo_key, is_turn, model_key, tokens, exact, usd FROM priced_usage
-)
-"#,
+    , cache_band_usage AS (
+        SELECT *, prompt_size_tokens AS min_prompt, prompt_size_tokens AS max_prompt
+        FROM priced_usage
     )
+"#,
+        historical_cache_band_ctes!(),
+        r#"
+    SELECT dt, attributed_at, machine_key, session_uid, harness_key, native_session_id, thread_id,
+           repo_key, is_turn, model_key, tokens, exact, usd, cache_unknown, cache_low, cache_high
+    FROM digest_bands
+)
+"#
+    ))
+}
+
+#[doc(hidden)]
+pub fn spend_usage_cost_template() -> String {
+    include_str!("spend_usage_cost.sql")
+        .replace("/* digest rates */", SPEND_DIGEST_RATES_SQL)
+        .replace("/* digest native model */", digest_native_model!())
+        .replace("/* digest OpenAI family */", digest_openai_family!())
+        .replace(
+            "/* digest long GPT */",
+            digest_long_gpt!("native_model", "prompt"),
+        )
+        .replace(
+            "/* digest rate model */",
+            digest_rate_model!("native_model", "prompt"),
+        )
 }
 
 /// Apply the spend window before the raw pricing view builds distinct selectors.
@@ -472,7 +590,7 @@ pub fn spend_usage_cost_macro() -> String {
         "FROM fact_step WHERE dt BETWEEN from_dt AND to_dt
          AND (dates IS NULL OR list_contains(dates, dt))\n",
     );
-    include_str!("spend_usage_cost.sql").replace(
+    spend_usage_cost_template().replace(
         "/* projected usage */",
         &format!("v_step_cost AS ({step_cost}),"),
     )
@@ -481,7 +599,7 @@ pub fn spend_usage_cost_macro() -> String {
 /// Spend uses the timestamped rollup for steps. The UTC-day route query
 /// supplies a date to read the native response IDs for billing reconciliation.
 pub fn spend_projected_usage_cost_macro() -> String {
-    let template = include_str!("spend_usage_cost.sql");
+    let template = spend_usage_cost_template();
     let (before, steps) = template.split_once("/* step usage begin */").unwrap();
     let (_, after) = steps.split_once("/* step usage end */").unwrap();
     let after = after.replace("FROM v_turn_cost t", "FROM _asi_spend_turn_cost t");
@@ -671,15 +789,22 @@ pub const V_USAGE_DAILY_COST_SQL: &str = step_cost_sql!(
     FROM agg_usage_daily WHERE NOT is_turn
 "#,
     r#"
+, cache_band_usage AS (
+    SELECT *, min_prompt_tokens AS min_prompt, max_prompt_tokens AS max_prompt FROM list_cost
+)
+"#,
+    historical_cache_band_ctes!(),
+    r#"
 SELECT dt, is_turn, tokens, row_count,
     CASE WHEN NOT cache_unknown AND NOT gateway THEN coalesce(list_usd, override_usd) END AS exact_usd,
     CASE WHEN cache_unknown OR gateway THEN coalesce(list_usd, override_usd) END AS proxy_usd,
-    NULL::DOUBLE AS turn_usd
-FROM list_cost
+    NULL::DOUBLE AS turn_usd, cache_unknown, cache_low, cache_high
+FROM digest_bands
 UNION ALL
 SELECT t.dt, t.is_turn, t.tokens, t.row_count, NULL, NULL,
     (t.input_tokens * p.std_input + t.cache_read_tokens * p.std_cache_read
-        + t.output_tokens * p.std_output) / 1000000.0 AS turn_usd
+        + t.output_tokens * p.std_output) / 1000000.0 AS turn_usd,
+    false, NULL, NULL
 FROM agg_usage_daily t
 LEFT JOIN v_price_wide p ON
 "#,

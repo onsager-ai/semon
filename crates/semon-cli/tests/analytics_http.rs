@@ -7,7 +7,7 @@ use std::{
     process::{Child, Command, Output, Stdio},
     sync::mpsc,
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use chrono::{DateTime, Days, Utc};
@@ -35,10 +35,28 @@ fn warm_worker_recovers_after_timeout_and_query_error() {
             .unwrap(),
     );
     let root = home.root.join("state/analytics-store");
+    let prepared = WorkerPool::with_capacity(1);
+    let mut count = Request::new("SELECT COUNT(*) >= 0 FROM fact_step");
+    count.timeout_ms = 20_000;
+    prepared
+        .prewarm(
+            Path::new(SEMON),
+            Some((root.as_path(), vec![count.query.clone()])),
+        )
+        .unwrap();
+    assert!(prepared.is_ready());
+    assert_eq!(
+        prepared.run(Path::new(SEMON), &root, &count).unwrap().rows,
+        vec![vec![json!(true)]]
+    );
+    drop(prepared);
+
     let workers = WorkerPool::default();
     let query = |request| workers.run(Path::new(SEMON), &root, &request);
     let good = || query(Request::new("SELECT 42")).unwrap().rows;
+    assert!(!workers.is_ready());
     assert_eq!(good(), vec![vec![json!(42)]]);
+    assert!(workers.is_ready());
 
     let mut slow = Request::new(
         "WITH n AS (SELECT * FROM (VALUES (1), (2), (3), (4), (5), (6), (7), (8), (9), (10)) t(i))
@@ -399,10 +417,20 @@ fn task_and_communication_reports_join_three_body_free_hosts() {
     assert!(!communication.rows.is_empty());
 
     home.write(
-        "semon-state/agent-workbench/lane-map.json",
-        br#"{"chief_pm":{"thread":"chief"},"threads":{"manager":"fixture-lane","chief":"coase"}}"#,
+        "private/peers.md",
+        format!(
+            "| Fixture lane | {local_host} | env | manager | active | /fixture/repo | |\n\
+             | Coase · Chief of Staff | remote-one | env | chief | active | /fixture/repo | |\n"
+        )
+        .as_bytes(),
     );
-    let receiver = Receiver::start(&home, &dir, &cache);
+    let receiver = Receiver::start_with(&home, &dir, &cache, |command| {
+        command
+            .env("SEMON_PEERS_FILE", home.root.join("private/peers.md"))
+            .env_remove("SEMON_LANE_MAP")
+            .env_remove("SEMON_CHIEF_PM_THREAD")
+            .env("SEMON_NO_MAGPIE", "1");
+    });
     let credentials = String::from_utf8(successful(
         home.command(SEMON)
             .args(["token", "--dir"])
@@ -469,7 +497,7 @@ fn task_and_communication_reports_join_three_body_free_hosts() {
             let task = &body["tasks"][0];
             assert_eq!(task["status"], "done");
             assert_eq!(task["goalId"], "weekly-1");
-            assert_eq!(task["lane"], "fixture-lane");
+            assert_eq!(task["lane"], "Fixture lane");
             assert_eq!(task["etaRevisionCount"], 1);
             assert_eq!(task["isPastEta"], true);
             assert_eq!(task["actualWallClockMinutes"], 30.0);
@@ -484,6 +512,7 @@ fn task_and_communication_reports_join_three_body_free_hosts() {
             assert!(hosts.contains(&json!(local_host)));
             assert!(hosts.contains(&json!("remote-one")));
             assert!(hosts.contains(&json!("remote-two")));
+            assert_eq!(body["sources"]["chiefThreadId"], "chief");
             assert_eq!(body["summary"]["current"]["routineStatusDirect"], 1);
             assert_eq!(body["summary"]["prior"]["routineStatusDirect"], 1);
             assert_eq!(body["summary"]["delta"]["routineStatusDirect"], 0);
@@ -497,6 +526,16 @@ fn task_and_communication_reports_join_three_body_free_hosts() {
             );
         }
     }
+    let spend = receiver.request(
+        "GET",
+        "/api/analytics/spend?date=2026-10-03",
+        host,
+        Some(token),
+    );
+    assert_eq!(spend.status, 200, "{}", spend.body);
+    assert!(spend.body["window"].get("by_lane").is_none());
+    assert!(spend.body["window"]["by_scope"].is_array());
+
     let (local, cookie) = Receiver::start_local(&home, &cache);
     for report in ["tasks", "communication"] {
         let path = format!("/api/analytics/{report}");
@@ -713,8 +752,45 @@ fn successful(output: Output) -> Vec<u8> {
 }
 
 fn stable_report(mut value: Value) -> Value {
-    value.as_object_mut().unwrap().remove("generated_at_utc");
+    let report = value.as_object_mut().unwrap();
+    for field in [
+        "as_of",
+        "evaluated_at",
+        "generated_at",
+        "generated_at_utc",
+        "served_from",
+        "refresh_interval_seconds",
+        "snapshot_age_seconds",
+        "stale",
+        "stale_after_seconds",
+        "overlay_as_of",
+        "overlay_reason",
+    ] {
+        report.remove(field);
+    }
     let completeness = if value["schema"] == "semon-analytics-spend/v2" {
+        let window = value["window"].as_object_mut().unwrap();
+        window.remove("end");
+        window.remove("as_of");
+        for (period, total) in value["totals"].as_object_mut().unwrap() {
+            if let Some(window) = total.get_mut("window").and_then(Value::as_object_mut) {
+                window.remove("as_of");
+                if period != "prev_7d" {
+                    window.remove("end");
+                }
+                if window.get("kind").and_then(Value::as_str) == Some("rolling") {
+                    window.remove("start");
+                }
+            }
+        }
+        if let Some(last) = value["hourly_attribution"]
+            .as_array_mut()
+            .unwrap()
+            .last_mut()
+            && last["partial"] == true
+        {
+            last.as_object_mut().unwrap().remove("end");
+        }
         let freshness = value["freshness"].as_object_mut().unwrap();
         freshness.remove("generated_at_utc");
         freshness.remove("elapsed_day_fraction");
@@ -789,7 +865,11 @@ fn spend_http_reuses_magpie_and_only_publishes_harness_billing_and_sanitized_quo
     let current_date = Utc::now().date_naive();
     let start = current_date - Days::new(7);
     let (calls_tx, calls_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
     let server = thread::spawn(move || {
+        if release_rx.recv().is_err() {
+            return;
+        }
         for _ in 0..3 {
             let (mut stream, _) = listener.accept().unwrap();
             let mut reader = BufReader::new(&stream);
@@ -850,7 +930,13 @@ fn spend_http_reuses_magpie_and_only_publishes_harness_billing_and_sanitized_quo
         .unwrap();
     successful(
         home.command(SEMON)
-            .args(["analytics", "materialize", "--all", "--proc-root"])
+            .args([
+                "analytics",
+                "materialize",
+                "--publish-spend",
+                "--all",
+                "--proc-root",
+            ])
             .arg(home.root.join("empty-proc"))
             .arg("--cache")
             .arg(&cache)
@@ -861,13 +947,42 @@ fn spend_http_reuses_magpie_and_only_publishes_harness_billing_and_sanitized_quo
             .unwrap(),
     );
     let path = "/api/analytics/spend";
-    let cold = receiver.request("GET", path, &receiver.address, Some(bearer));
+    let fetch = || receiver.request("GET", path, &receiver.address, Some(bearer));
+    let cold = fetch();
+    release_tx.send(()).unwrap();
     assert_eq!(cold.status, 200, "{}", cold.body);
+    assert_eq!(cold.body["overlay_reason"], "refreshing");
+    assert_eq!(cold.body["overlay_as_of"], Value::Null);
+    for _ in 0..3 {
+        calls_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    }
+    server.join().unwrap();
+    let applied = Instant::now();
+    let warm = loop {
+        let reply = fetch();
+        if reply.body["overlay_as_of"].is_string() {
+            break reply;
+        }
+        assert!(applied.elapsed() < Duration::from_secs(2), "{}", reply.body);
+        thread::sleep(Duration::from_millis(10));
+    };
+    assert_eq!(warm.body["overlay_reason"], Value::Null);
+    assert_eq!(warm.body["as_of"], cold.body["as_of"]);
+    assert_eq!(warm.body["generated_at"], cold.body["generated_at"]);
+    assert_ne!(cold.body["quota_headroom"], warm.body["quota_headroom"]);
+    assert_ne!(
+        cold.body["billing_headline"]["metered_cash"],
+        warm.body["billing_headline"]["metered_cash"]
+    );
+    assert_ne!(
+        cold.body["digest"]["markdown_lines"],
+        warm.body["digest"]["markdown_lines"]
+    );
     assert!(cold.body["by_scope"].is_array());
     assert!(cold.body["window"]["by_scope"].is_array());
     assert!(cold.body["by_scope_model"].is_array());
     assert!(cold.body["digest"]["markdown_lines"].is_array());
-    let cash = &cold.body["billing_headline"]["metered_cash"];
+    let cash = &warm.body["billing_headline"]["metered_cash"];
     assert_eq!(cash["today_usd"], 0.0);
     assert_eq!(cash["prev_7d_daily_avg_usd"], 1.0);
     assert_eq!(cash["routes"][0]["route"], "magpie:openrouter");
@@ -880,7 +995,7 @@ fn spend_http_reuses_magpie_and_only_publishes_harness_billing_and_sanitized_quo
             .iter()
             .all(|plan| plan["status"] == "price_not_recorded" && plan["monthly_usd"].is_null())
     );
-    let quotas = &cold.body["quota_headroom"];
+    let quotas = &warm.body["quota_headroom"];
     assert_eq!(
         quotas[0]["used_pct"].as_f64().unwrap().to_bits(),
         0.0f64.to_bits()
@@ -888,14 +1003,10 @@ fn spend_http_reuses_magpie_and_only_publishes_harness_billing_and_sanitized_quo
     assert_eq!(quotas[0]["remaining_pct"], 100.0);
     assert!(quotas[0].get("credits_used").is_none());
     assert_eq!(quotas[1]["credits_used"], 10.0);
-    let json = cold.body.to_string();
+    let json = warm.body.to_string();
     for private in ["example.invalid", "hidden-id", "fixture-read", "cash-burn"] {
         assert!(!json.contains(private));
     }
-    for _ in 0..3 {
-        calls_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-    }
-    server.join().unwrap();
     // The mock has closed. Both report keys still share the successful TTL lookup.
     for suffix in ["", "?range=7d"] {
         let warm = receiver.request(
@@ -912,6 +1023,8 @@ fn spend_http_reuses_magpie_and_only_publishes_harness_billing_and_sanitized_quo
 
 #[test]
 fn receiver_admits_only_read_bearers_and_picks_up_a_published_snapshot() {
+    use std::fs;
+
     let home = fixture::Fixture::new();
     let cache = home.root.join("analytics-state/index.json");
     let dir = home.root.join("receiver");
@@ -980,7 +1093,11 @@ fn receiver_admits_only_read_bearers_and_picks_up_a_published_snapshot() {
         }
         let missing = receiver.request("GET", &path, local, credential);
         assert_eq!(missing.status, 503);
-        assert_eq!(missing.body["error"]["code"], "capability_unavailable");
+        if report == "spend" {
+            assert_eq!(missing.body["error"]["detail"], "snapshot_uninitialized");
+        } else {
+            assert_eq!(missing.body["error"]["code"], "capability_unavailable");
+        }
         for key in ["t", "%74"] {
             let url = format!("{path}?{key}={read_token}");
             let refused = receiver.request("GET", &url, local, credential);
@@ -1002,7 +1119,13 @@ fn receiver_admits_only_read_bearers_and_picks_up_a_published_snapshot() {
 
     successful(
         home.command(SEMON)
-            .args(["analytics", "materialize", "--all", "--proc-root"])
+            .args([
+                "analytics",
+                "materialize",
+                "--publish-spend",
+                "--all",
+                "--proc-root",
+            ])
             .arg(home.root.join("empty-proc"))
             .arg("--cache")
             .arg(&cache)
@@ -1012,6 +1135,58 @@ fn receiver_admits_only_read_bearers_and_picks_up_a_published_snapshot() {
             .unwrap(),
     );
 
+    let canonical = [
+        ("", "today"),
+        ("?range=today", "today"),
+        ("?tz=UTC", "today"),
+        ("?range=today&tz=UTC", "today"),
+        ("?range=today&granularity=hour&tz=UTC", "today"),
+        ("?range=7d", "7d"),
+        ("?range=7d&granularity=day&tz=UTC", "7d"),
+        ("?range=30d", "30d"),
+        ("?range=30d&granularity=day&tz=UTC", "30d"),
+    ];
+    for (suffix, range) in canonical {
+        let reply = receiver.request(
+            "GET",
+            &format!("/api/analytics/spend{suffix}"),
+            local,
+            credential,
+        );
+        assert_eq!(reply.status, 200, "{}", reply.body);
+        assert_eq!(reply.body["served_from"], "published_snapshot");
+        assert_eq!(reply.body["window"]["range"], range);
+        assert_eq!(reply.body["as_of"], reply.body["generated_at_utc"]);
+        assert_eq!(reply.body["refresh_interval_seconds"], 300);
+        let headers = reply.headers.to_ascii_lowercase();
+        assert!(headers.contains("cache-control: max-age=300"), "{headers}");
+        assert!(!headers.contains("cache-control: no-store"), "{headers}");
+    }
+    let root = cache.parent().unwrap().join("analytics-store");
+    let today = root.join("analytics/published/spend/today-utc.json");
+    let good = fs::read(&today).unwrap();
+    fs::write(&today, b"{").unwrap();
+    let retained = receiver.request("GET", "/api/analytics/spend", local, credential);
+    assert_eq!(retained.status, 200, "{}", retained.body);
+    drop(receiver);
+    let cold = Receiver::start(&home, &dir, &cache);
+    let error = cold.request("GET", "/api/analytics/spend", &cold.address, credential);
+    assert_eq!(error.status, 500);
+    assert_eq!(error.body["error"]["code"], "internal_error");
+    assert_eq!(error.body["error"]["detail"], "snapshot_corrupt");
+    let temporary = today.with_extension("tmp");
+    fs::write(&temporary, good).unwrap();
+    fs::rename(temporary, today).unwrap();
+    // A fresh receiver can serve snapshots with the ASI manifest absent.
+    let manifest = root.join("analytics/manifest.json");
+    let hidden_manifest = manifest.with_extension("hidden");
+    fs::rename(&manifest, &hidden_manifest).unwrap();
+    drop(cold);
+    let receiver = Receiver::start(&home, &dir, &cache);
+    let local = &receiver.address;
+    let early = receiver.request("GET", "/api/analytics/spend", local, credential);
+    assert_eq!(early.status, 200, "{}", early.body);
+    fs::rename(hidden_manifest, manifest).unwrap();
     for query in [
         "range=7d&granularity=hour&tz=UTC",
         "range=30d&granularity=day&tz=Asia%2FShanghai",
@@ -1051,6 +1226,7 @@ fn receiver_admits_only_read_bearers_and_picks_up_a_published_snapshot() {
                 .sum();
             assert_eq!(Some(tokens), total["total_tokens"].as_u64());
         }
+        assert_eq!(reply.body["served_from"], "live_query");
         assert!(reply.body["window"]["buckets"].is_array());
         assert!(reply.body["window"]["prior_comparable"].is_object());
         assert_eq!(
@@ -1121,12 +1297,13 @@ fn receiver_admits_only_read_bearers_and_picks_up_a_published_snapshot() {
         for host in [local.as_str(), PUBLIC_HOST] {
             let reply = receiver.request("GET", &path, host, credential);
             assert_eq!(reply.status, 200, "{}", reply.body);
-            assert!(
-                reply
-                    .headers
-                    .lines()
-                    .any(|line| line.eq_ignore_ascii_case("cache-control: no-store"))
-            );
+            assert!(reply.headers.lines().any(|line| line.eq_ignore_ascii_case(
+                if report == "spend" {
+                    "cache-control: max-age=300"
+                } else {
+                    "cache-control: no-store"
+                }
+            )));
             assert_report_freshness(&reply.body);
             assert_eq!(stable_report(reply.body), stable_report(cli.clone()));
         }
@@ -1433,8 +1610,20 @@ fn checkpoints_serve_shared_and_local_metadata_with_read_auth() {
     for credential in [None, Some(snapshot.expose())] {
         assert_eq!(receiver.request("GET", ROUTE, host, credential).status, 403);
     }
-    let empty = receiver.request("GET", ROUTE, host, Some(token));
-    assert_eq!(empty.status, 200, "{}", empty.body);
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let empty = loop {
+        let reply = receiver.request("GET", ROUTE, host, Some(token));
+        assert_eq!(reply.status, 200, "{}", reply.body);
+        if reply.body["queryWorkerReady"] == true {
+            break reply;
+        }
+        assert_eq!(reply.body["queryWorkerReady"], false);
+        assert!(
+            std::time::Instant::now() < deadline,
+            "query worker never became ready"
+        );
+        thread::sleep(Duration::from_millis(25));
+    };
     assert_eq!(empty.body["asiSnapshot"], "0");
     assert_eq!(empty.body["sources"], json!([]));
     assert_eq!(empty.body["inventoryWalks"], json!([]));
@@ -1471,6 +1660,7 @@ fn checkpoints_serve_shared_and_local_metadata_with_read_auth() {
     let reply = local.request_with_headers("GET", ROUTE, local_host, [cookie.as_str()]);
     assert_eq!(reply.status, 200, "{}", reply.body);
     assert_eq!(reply.body["schema"], "semon-analytics-checkpoints/v1");
+    assert_eq!(reply.body["queryWorkerReady"], true);
     assert_eq!(
         local
             .request_with_headers("POST", ROUTE, local_host, [cookie.as_str()])
@@ -1599,7 +1789,8 @@ fn checkpoints_serve_shared_and_local_metadata_with_read_auth() {
         let reply = receiver.request_with_headers("GET", ROUTE, host, [headers]);
         assert_eq!(reply.status, 200, "{}", reply.body);
         let report = reply.body;
-        assert_eq!(report.as_object().unwrap().len(), 7);
+        assert_eq!(report.as_object().unwrap().len(), 8);
+        assert!(report["queryWorkerReady"].is_boolean());
         assert_eq!(report["schema"], "semon-analytics-checkpoints/v1");
         assert_eq!(report["asiSnapshot"], generation.to_string());
         for key in ["observedAt", "storeUpdatedAt"] {
@@ -1881,7 +2072,7 @@ fn price_publication_changes_live_spend_without_rewriting_facts() {
     let spend = || {
         let response = receiver.request(
             "GET",
-            "/api/analytics/spend",
+            "/api/analytics/spend?range=90d",
             &receiver.address,
             Some(token.expose()),
         );

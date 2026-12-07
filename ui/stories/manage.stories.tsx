@@ -85,8 +85,8 @@ export const AllSourcesUnready = {
     ...example,
     stalls: [],
     unready_stall_sources: [
-      { source_key: 'hp-code-2', machine: 'hp-code-2' },
-      { source_key: 'hp-code-1', machine: 'hp-code-1' },
+      { source_key: 'host-b', machine: 'host-b' },
+      { source_key: 'host-a', machine: 'host-a' },
     ],
   },
 };

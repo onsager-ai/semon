@@ -30,7 +30,11 @@ use serde_json::{Value, json};
 mod auth;
 use auth::Authenticator;
 
-use crate::receiver::{DEFAULT_MAX_BYTES, Endpoint, MAX_BODY_BYTES, Receiver, WakeWriter};
+use crate::{
+    owner_log_api,
+    owner_log_store::Store as OwnerLogStore,
+    receiver::{DEFAULT_MAX_BYTES, Endpoint, MAX_BODY_BYTES, Receiver, WakeWriter},
+};
 
 /// Where `semon receive` listens unless told otherwise.
 pub const DEFAULT_LISTEN: &str = "127.0.0.1:8735";
@@ -269,6 +273,12 @@ impl Server {
     /// Attach the existing Viewer handler to this listener.
     pub fn with_viewer(mut self, viewer: semon_sessions::Viewer) -> Result<Self, String> {
         self.viewer = Some(Arc::new(viewer));
+        Ok(self)
+    }
+
+    /// Enables private owner-log push and API routes on this listener.
+    pub fn with_owner_log(mut self, config: &std::path::Path) -> Result<Self, String> {
+        self.receiver.owner_log = Some(OwnerLogStore::open(config)?);
         Ok(self)
     }
 
@@ -569,6 +579,7 @@ fn reason(status: u16) -> &'static str {
         204 => "No Content",
         400 => "Bad Request",
         401 => "Unauthorized",
+        403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
         408 => "Request Timeout",
@@ -733,6 +744,7 @@ fn serve_connection(slot: &mut Slot, socket: TcpStream, accepted: Instant) {
             && head.target != "/v1/unpair"
             && !head.target.starts_with("/v1/push/")
             && !head.target.starts_with("/v1/manage/")
+            && !owner_log_api::matches(&head.target)
             && let Some(viewer) = &shared.viewer
         {
             if !slot.admit_viewer() {
@@ -812,7 +824,9 @@ fn log_refusal(head: &Head, status: u16) {
         "/v1/push/append" => "/v1/push/append",
         "/v1/push/facts" => "/v1/push/facts",
         "/v1/push/magpie-cache-receipts" => "/v1/push/magpie-cache-receipts",
+        "/v1/push/owner-log" => "/v1/push/owner-log",
         "/v1/push/status" => "/v1/push/status",
+        target if owner_log_api::matches(target) => "/api/owner-log",
         _ => "unknown",
     };
     let reason = match status {
@@ -973,6 +987,9 @@ fn answer_snapshot(
 }
 
 fn answer(shared: &Shared, slot: &mut Slot, connection: &mut Connection, head: &Head) -> Next {
+    if owner_log_api::matches(&head.target) {
+        return answer_owner_log(shared, slot, connection, head);
+    }
     if head.target == "/v1/pair" || head.target == "/v1/unpair" {
         return answer_pair(shared, slot, connection, head);
     }
@@ -982,6 +999,9 @@ fn answer(shared: &Shared, slot: &mut Slot, connection: &mut Connection, head: &
     let Some(endpoint) = Endpoint::from_path(&head.target) else {
         return Next::Refuse(404, "unknown endpoint", &[]);
     };
+    if endpoint == Endpoint::PushOwnerLog && shared.receiver.owner_log.is_none() {
+        return Next::Refuse(404, "unknown endpoint", &[]);
+    }
     if head.transfer_encoding {
         return Next::Refuse(
             411,
@@ -999,6 +1019,15 @@ fn answer(shared: &Shared, slot: &mut Slot, connection: &mut Connection, head: &
     else {
         return authority_refusal();
     };
+    if endpoint == Endpoint::PushOwnerLog
+        && shared
+            .receiver
+            .owner_log
+            .as_ref()
+            .is_some_and(|store| !store.permits_machine(&machine))
+    {
+        return Next::Refuse(403, "owner-log push refused", &[]);
+    }
     if head.method != "POST" {
         return Next::Refuse(405, "the push protocol is POST only", &[("Allow", "POST")]);
     }
@@ -1031,10 +1060,12 @@ fn answer(shared: &Shared, slot: &mut Slot, connection: &mut Connection, head: &
                 shared.wake.bump_sessions(shared.receiver.dir())
             }
             Endpoint::T3Telemetry => shared.wake.bump_t3(shared.receiver.dir()),
-            Endpoint::Status => {}
+            Endpoint::Status | Endpoint::PushOwnerLog => {}
         }
     }
-    if let Some(viewer) = &shared.viewer {
+    if endpoint != Endpoint::PushOwnerLog
+        && let Some(viewer) = &shared.viewer
+    {
         viewer.record_push_storage(
             &machine,
             reply.status,
@@ -1065,9 +1096,102 @@ fn answer(shared: &Shared, slot: &mut Slot, connection: &mut Connection, head: &
     }
 }
 
+fn answer_owner_log(
+    shared: &Shared,
+    slot: &mut Slot,
+    connection: &mut Connection,
+    head: &Head,
+) -> Next {
+    let Some(store) = &shared.receiver.owner_log else {
+        return Next::Refuse(404, "unknown endpoint", &[]);
+    };
+    let request = match owner_log_api::Request::authorize(
+        store,
+        &head.method,
+        &head.target,
+        head.authorization.as_deref(),
+    ) {
+        Ok(request) => request,
+        Err((401, _)) => return authority_refusal(),
+        Err((status, message)) => return Next::Refuse(status, message, &[]),
+    };
+    if head.transfer_encoding {
+        return Next::Refuse(
+            411,
+            "a Content-Length is required; chunked bodies are not accepted",
+            &[],
+        );
+    }
+    if head.expect_other {
+        return Next::Refuse(417, "only Expect: 100-continue is understood", &[]);
+    }
+    let body = if request.has_body() {
+        let Some(length) = head.content_length else {
+            return Next::Refuse(411, "a Content-Length is required", &[]);
+        };
+        if length > owner_log_api::PRIVACY_BODY_LIMIT {
+            return Next::Refuse(413, "owner-log privacy body exceeds 4 KiB", &[]);
+        }
+        slot.authenticated();
+        if head.expect_continue && connection.send(b"HTTP/1.1 100 Continue\r\n\r\n").is_err() {
+            return Next::Close;
+        }
+        match connection.read_body(length as usize) {
+            Ok(body) => body,
+            Err(error) if is_timeout(&error) => {
+                return Next::Refuse(408, "the request took too long", &[]);
+            }
+            Err(_) => return Next::Close,
+        }
+    } else {
+        if head.content_length.unwrap_or(0) != 0 || head.expect_continue {
+            return Next::Refuse(400, "owner-log GET does not accept a body", &[]);
+        }
+        slot.authenticated();
+        Vec::new()
+    };
+    match request.answer(store, &body) {
+        Ok(reply) => match connection.respond(reply.status, &reply.body, head.close, &[]) {
+            Ok(()) => Next::Continue,
+            Err(_) => Next::Close,
+        },
+        Err((status, message)) => Next::Refuse(status, message, &[]),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn owner_log_rejects_public_and_symlinked_configuration() {
+        use std::{
+            fs,
+            os::unix::fs::{PermissionsExt, symlink},
+            time::SystemTime,
+        };
+
+        let nonce = SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("semon-owner-config-{}-{nonce}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("owner-log.json");
+        let config =
+            json!({"store_path":dir.join("owner-log.sqlite3"),"allowed_machines":[],"tokens":[]});
+        fs::write(&path, config.to_string()).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(OwnerLogStore::open(&path).is_err());
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o400)).unwrap();
+        let link = dir.join("link.json");
+        symlink(&path, &link).unwrap();
+        assert!(OwnerLogStore::open(&link).is_err());
+        assert!(OwnerLogStore::open(&path).is_ok());
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn only_successful_pushes_advance_the_wake_file() {

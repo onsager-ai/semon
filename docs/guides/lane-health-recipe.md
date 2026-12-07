@@ -1,6 +1,6 @@
 # Lane health pilot
 
-Use this recipe on `hp-code-2` to report on one Manager root session and the
+Use this recipe on the origin host to report on one Manager root session and the
 Workers whose sessions you can identify. The SQL reads one origin's published
 analytics snapshot. It uses metadata and counters only. Message and tool body
 text stays out of analytics and the Hub. Keep PR, branch head, and CI state in
@@ -14,8 +14,8 @@ binary with `semon query --help` and look for `sql`, `schema`,
 `context_growth`, and `lane_health` in the usage output. The shell examples use `jq` to build
 JSON parameters and select fields from responses.
 
-On `hp-code-2`, every materialization must run under a systemd `CPUQuota` of
-25–30%, including watch mode if used. An uncapped run took the host from 33 to
+For the pilot, run every materialization under a systemd `CPUQuota` of
+25–30%, including watch mode. An uncapped run took the pilot host from 33 to
 85 °C in 41 seconds. Run as the account that owns the native logs and cache.
 The example uses the default cache. If you use `--cache PATH`, pass the same
 value to the materializer, coverage, and queries. Configure the same cache and

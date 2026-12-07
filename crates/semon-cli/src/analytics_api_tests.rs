@@ -1,3 +1,5 @@
+use std::{sync::Barrier, thread, time::Duration};
+
 use semon_asi::read_pricing::Connection;
 use semon_asi::store::{FileEntry, PartitionRef};
 
@@ -67,11 +69,17 @@ const FIXTURE: &str = "
                TIMESTAMP '2026-12-03 11:00:00' AS materialized_at;
 ";
 
+fn register_fixture_spend(db: &Connection) {
+    db.execute_batch(&semon_asi::read_pricing::spend_usage_cost_template())
+        .unwrap();
+}
+
 fn fixture_request(spend: bool, manifest: &Manifest) -> Request {
     let hosts = json!({"origin":"HOST"});
     if spend {
         let inputs = SpendInputs {
-            generation: manifest.generation,
+            price_fingerprint: price_fingerprint(manifest),
+            spend_fingerprint: spend_fingerprint(manifest),
             hosts,
             quota: None,
         };
@@ -102,24 +110,18 @@ fn bind_report(statement: &mut semon_asi::read_pricing::DuckdbStatement<'_>, par
 
 fn run_fixture_report(db: &Connection, spend: bool, request: Request) -> Value {
     let result = run_fixture_query(db, request);
-    if spend {
-        let window = Window::parse(&BTreeMap::new(), NOW_MS).unwrap();
-        render_spend(
-            &SpendResult::from_query(result).unwrap(),
-            &window,
-            NOW_MS,
-            None,
-            &analytics_magpie::Billing::default(),
-        )
-        .unwrap()
+    let report = if spend {
+        SpendResult::from_query(result).unwrap().query
     } else {
-        render_report(result, false, None).unwrap()
-    }
+        result
+    };
+    render_report(report, spend, None).unwrap()
 }
 
 fn run_fixture_query(db: &Connection, request: Request) -> QueryResult {
     assert!(request.query.len() <= query::MAX_SQL_BYTES);
     let mut statement = db.prepare(&request.query).unwrap();
+    assert_eq!(statement.parameter_count(), request.params.len());
     bind_report(&mut statement, &request.params);
     statement.raw_execute().unwrap();
     let mut cursor = statement.raw_query();
@@ -198,7 +200,7 @@ fn projected_report_fixture() -> (Connection, Manifest) {
          SELECT f.dt, false AS is_turn, f.provider, f.model_key, f.model_alias, f.speed, f.service_tier,
                 f.split_unknown, f.cache_unknown, true AS usage_known, CAST(f.dt AS TIMESTAMP) AS as_of,
                 NULL::VARCHAR AS eligible_google_id, bool_or(o.usd_est IS NOT NULL) AS has_override,
-                min(prompt_size_tokens) AS min_prompt_tokens, sum(o.usd_est) AS override_usd,
+                min(prompt_size_tokens) AS min_prompt_tokens, max(prompt_size_tokens) AS max_prompt_tokens, sum(o.usd_est) AS override_usd,
                 sum(f.input_tokens) AS input_tokens, sum(f.output_tokens) AS output_tokens,
                 sum(f.cache_read_tokens) AS cache_read_tokens, sum(f.cache_write_5m_tokens) AS cache_write_5m_tokens,
                 sum(f.cache_write_1h_tokens) AS cache_write_1h_tokens, sum(f.web_search_requests) AS web_search_requests,
@@ -288,8 +290,8 @@ fn projected_report_fixture() -> (Connection, Manifest) {
         db.execute_batch(&format!("CREATE VIEW {name} AS {sql}"))
             .unwrap();
     }
-    db.execute_batch(include_str!("../../semon-asi/src/spend_usage_cost.sql"))
-        .unwrap();
+    register_fixture_spend(&db);
+    db.execute_batch(query::REPORT_ACTIVITY_SQL).unwrap();
     db.execute_batch(&task_usage_cost_macro()).unwrap();
     db.execute_batch("CREATE VIEW _asi_spend_turn_cost AS SELECT * FROM v_turn_cost;")
         .unwrap();
@@ -366,16 +368,17 @@ fn daily_report_matches_raw_at_boundaries_and_after_price_publications() {
     let uses_exact = |manifest: &Manifest, dt: &str| {
         let request = fixture_request(true, manifest);
         assert!(request.query.contains("FROM v_usage_daily_cost"));
-        let dates = serde_json::from_str::<Value>(request.params[7].as_str().unwrap()).unwrap();
-        dates["outside_detail"]
+        let dates: Value = serde_json::from_str(request.params[6].as_str().unwrap()).unwrap();
+        dates["exact"]
             .as_array()
             .unwrap()
             .iter()
             .any(|date| date == dt)
     };
-    // Exercise the cache both in a quiet interval and at an inclusive edge.
+    // Exercise the cache in a quiet interval and at the next window boundary.
     let inputs = || SpendInputs {
-        generation: manifest.generation,
+        price_fingerprint: price_fingerprint(&manifest),
+        spend_fingerprint: spend_fingerprint(&manifest),
         hosts: json!({"origin": "HOST"}),
         quota: None,
     };
@@ -386,30 +389,28 @@ fn daily_report_matches_raw_at_boundaries_and_after_price_publications() {
     let params = inputs();
     let evaluated_ms = NOW_MS + 2;
     let result = run_at(evaluated_ms, &params);
-    let next_boundary_ms = spend_watermark(&result).unwrap();
+    let window = Window::parse(&BTreeMap::new(), evaluated_ms).unwrap();
+    let next_boundary_ms = spend_calendar_boundary(&window, evaluated_ms);
     assert!(next_boundary_ms > evaluated_ms + 100);
     let cache = CachedSpend {
         inputs: params,
+        started: Instant::now(),
         evaluated_ms,
         expiry_ms: next_boundary_ms,
+        boundary_ms: next_boundary_ms,
         result: SpendResult::from_query(result).unwrap(),
         rendered: Mutex::default(),
     };
     let now = evaluated_ms + 100;
-    let hit = render_report(cache.get(&inputs(), now).unwrap(), true, None).unwrap();
-    let result = SpendResult::from_query(run_at(now, &inputs())).unwrap();
-    let uncached = render_report(result.query, true, None).unwrap();
-    assert_eq!(hit, uncached);
-    assert!(cache.get(&inputs(), evaluated_ms - 1).is_none());
-    assert!(cache.get(&inputs(), next_boundary_ms).is_none());
+    assert!(cache.valid(&inputs(), now));
+    assert!(!cache.valid(&inputs(), evaluated_ms - 1));
+    assert!(!cache.valid(&inputs(), next_boundary_ms));
     let mut changed = inputs();
-    changed.generation += 1;
-    assert!(cache.get(&changed, now).is_none());
+    changed.spend_fingerprint += 1;
+    assert!(!cache.valid(&changed, now));
     let mut changed = inputs();
     changed.hosts = json!({"origin": "renamed"});
-    assert!(cache.get(&changed, now).is_none());
-    let edge = run_at(NOW_MS, &inputs());
-    assert_eq!(spend_watermark(&edge), Some(NOW_MS + 1));
+    assert!(!cache.valid(&changed, now));
 
     assert!(!uses_exact(&manifest, "2026-11-15"));
     compare(&manifest);
@@ -436,7 +437,7 @@ fn daily_report_matches_raw_at_boundaries_and_after_price_publications() {
              cache_unknown, true,
              CASE WHEN attributed_at < TIMESTAMP '2026-11-15 12:00:00'
                   THEN TIMESTAMP '2026-11-15' ELSE TIMESTAMP '2026-11-15 12:00:00' END,
-             eligible_google_id, override_usd IS NOT NULL, prompt_size_tokens, override_usd, input_tokens,
+             eligible_google_id, override_usd IS NOT NULL, prompt_size_tokens, prompt_size_tokens, override_usd, input_tokens,
              output_tokens, cache_read_tokens, cache_write_5m_tokens, cache_write_1h_tokens,
              web_search_requests, tokens, 1
          FROM agg_task_usage WHERE dt = '2026-11-15';"
@@ -484,8 +485,7 @@ fn daily_report_matches_raw_at_boundaries_and_after_price_publications() {
     compare(&manifest);
 
     let expected = [run_report(&db, true), run_report(&db, false)];
-    // The projected macro still binds the raw route branch, but the report
-    // must prune it. Give the plan the projected turn input directly.
+    // DuckDB binds the route-only branch before pruning it from detail queries.
     db.execute_batch(
         "CREATE TABLE projected_turn_cost AS SELECT * FROM v_turn_cost;
          CREATE OR REPLACE VIEW _asi_spend_turn_cost AS SELECT * FROM projected_turn_cost;
@@ -544,7 +544,7 @@ fn daily_report_matches_raw_at_boundaries_and_after_price_publications() {
     assert!(request.query.len() <= query::MAX_SQL_BYTES);
     manifest.price_prompt_thresholds = Some(vec![1_000_000]);
     let exact = fixture_request(true, &manifest);
-    let dates: Value = serde_json::from_str(exact.params[7].as_str().unwrap()).unwrap();
+    let dates: Value = serde_json::from_str(exact.params[6].as_str().unwrap()).unwrap();
     assert_eq!(dates["exact"].as_array().unwrap().len(), 90);
     assert!(exact.query.len() <= query::MAX_SQL_BYTES);
 }
@@ -596,16 +596,26 @@ fn report_rollups_keep_period_edges_prices_and_completeness() {
     let db = Connection::open_in_memory().unwrap();
     db.execute_batch(FIXTURE).unwrap();
 
-    db.execute_batch(include_str!("../../semon-asi/src/spend_usage_cost.sql"))
-        .unwrap();
-    let spend = run_report(&db, true);
-    let totals = &spend["totals"];
+    register_fixture_spend(&db);
+    let result = run_fixture_query(&db, fixture_request(true, &Manifest::empty()));
+    let result = SpendResult::from_query(result).unwrap();
+    let base = render_report(result.query.clone(), true, None).unwrap();
+    let window = Window::parse(&BTreeMap::new(), NOW_MS).unwrap();
+    let spend = render_spend(
+        &result,
+        &window,
+        NOW_MS,
+        None,
+        &analytics_magpie::Billing::default(),
+    )
+    .unwrap();
+    let totals = &base["totals"];
     for (period, exact, metered, list, tokens, unpriced, priced_steps, unpriced_steps) in [
         ("today", 64.0, 192.0, 2.0, 918, 520, 2, 1),
         ("24h", 112.0, 240.0, 2.0, 1_014, 520, 4, 1),
         ("7d", 124.0, 252.0, 2.0, 1_038, 520, 6, 1),
         ("30d", 127.0, 255.0, 2.0, 1_044, 520, 8, 1),
-        ("same_time_yesterday", 24.0, 24.0, 0.0, 48, 0, 2, 0),
+        ("same_time_yesterday", 8.0, 8.0, 0.0, 16, 0, 1, 0),
     ] {
         assert_eq!(
             totals[period],
@@ -614,11 +624,13 @@ fn report_rollups_keep_period_edges_prices_and_completeness() {
                 "antigravity_list_usd": list, "exact_plus_proxy_usd": metered + list,
                 "total_tokens": tokens, "unpriced_tokens": unpriced,
                 "priced_steps": priced_steps, "unpriced_steps": unpriced_steps,
+                "cache_unknown_usd_range": null, "cache_unknown_tokens": 512 * unpriced_steps,
+                "cache_unknown_steps": unpriced_steps,
             }),
             "{period}"
         );
     }
-    assert_eq!(spend["pricing_coverage"]["prev_7d"]["total_tokens"], 124);
+    assert_eq!(base["pricing_coverage"]["prev_7d"]["total_tokens"], 124);
     assert_eq!(spend["buckets"]["daily_90d"][0]["total_tokens"], 3);
     assert_eq!(spend["buckets"]["hourly_48h"].as_array().unwrap().len(), 6);
     assert_eq!(spend["by_harness_model"][0]["model"], "gemini");
@@ -635,8 +647,9 @@ fn report_rollups_keep_period_edges_prices_and_completeness() {
         spend["freshness"]["latest_activity_utc"],
         spend["freshness"]["latest_turn_utc"]
     );
-    assert_eq!(spend["antigravity_quota"]["burn_proxy_5h_turns"], 1);
-    assert_eq!(spend["antigravity_quota"]["burn_proxy_5h_tokens"], 14);
+    // The 06:45 turn is exactly five hours before the 11:45 turn.
+    assert_eq!(spend["antigravity_quota"]["burn_proxy_5h_turns"], 2);
+    assert_eq!(spend["antigravity_quota"]["burn_proxy_5h_tokens"], 22);
     assert_eq!(spend["antigravity_quota"]["burn_proxy_7d_tokens"], 22);
 
     let complete = run_report(&db, false);
@@ -817,25 +830,26 @@ fn v2_spend_uses_the_same_priced_rows_for_legacy_and_local_windows() {
          FROM fact_turn WHERE turn_uid = 'managed';",
     )
     .unwrap();
-    db.execute_batch(include_str!("../../semon-asi/src/spend_usage_cost.sql"))
-        .unwrap();
+    register_fixture_spend(&db);
     let manifest = Manifest::empty();
     let inputs = SpendInputs {
-        generation: 1,
+        price_fingerprint: 1,
+        spend_fingerprint: 1,
         hosts: json!({"origin":"HOST"}),
         quota: None,
     };
+    let now = NOW_MS + 1;
     let run = |params: &[(&str, &str)]| {
         let params = params
             .iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect();
-        let window = Window::parse(&params, NOW_MS).unwrap();
-        let result = run_fixture_query(&db, spend_request(NOW_MS, &inputs, &manifest, &window));
+        let window = Window::parse(&params, now).unwrap();
+        let result = run_fixture_query(&db, spend_request(now, &inputs, &manifest, &window));
         render_spend(
             &SpendResult::from_query(result).unwrap(),
             &window,
-            NOW_MS,
+            now,
             None,
             &analytics_magpie::Billing::default(),
         )
@@ -925,24 +939,23 @@ fn v2_spend_compacts_facts_without_crossing_subhour_or_utc_boundaries() {
          DELETE FROM fact_turn;",
     )
     .unwrap();
-    db.execute_batch(include_str!("../../semon-asi/src/spend_usage_cost.sql"))
-        .unwrap();
+    register_fixture_spend(&db);
     let window = Window::parse(&BTreeMap::from([("tz".into(), "+05:30".into())]), NOW_MS).unwrap();
     let inputs = SpendInputs {
-        generation: 1,
+        price_fingerprint: 1,
+        spend_fingerprint: 1,
         hosts: json!({"origin":"HOST"}),
         quota: None,
     };
     let request = spend_request(NOW_MS, &inputs, &Manifest::empty(), &window);
-    assert_eq!(request.timeout_ms, 10_000);
+    assert_eq!(request.timeout_ms, 20_000);
     let query = run_fixture_query(&db, request);
-    let routes = run_fixture_query(
-        &db,
-        spend_routes_request(NOW_MS, &inputs, &Manifest::empty()),
-    );
+    let request = spend_routes_request(NOW_MS, &inputs, &Manifest::empty());
+    assert_eq!(request.timeout_ms, 20_000);
+    let routes = run_fixture_query(&db, request);
     let route: Value = serde_json::from_str(routes.rows[0][1].as_str().unwrap()).unwrap();
-    assert_eq!(route["step_count"], 4);
-    let after = json!(["after", "proxy:gpt-6.2-sol", 0.5, 0.0, 8]);
+    assert_eq!(route["step_count"], 3);
+    let after = json!(["after", "proxy:gpt-6.2-sol", 0.5, 8, null]);
     let sessions = route["sessions"].as_array().unwrap();
     assert_eq!(sessions.len(), 1);
     assert_eq!(sessions[0][0], "native");
@@ -970,13 +983,174 @@ fn v2_spend_compacts_facts_without_crossing_subhour_or_utc_boundaries() {
         &analytics_magpie::Billing::default(),
     )
     .unwrap();
-    assert_eq!(report["totals"]["today"]["total_tokens"], 30);
-    assert_eq!(report["window"]["current"]["total_tokens"], 158);
+    let hours = report["hourly_attribution"].as_array().unwrap();
+    assert_eq!(hours.len(), 12);
+    assert_eq!(hours[11]["end"], "2026-12-03T12:00:00.000Z");
+    assert_eq!(hours[11]["partial"], false);
+    assert_eq!(report["totals"]["today"]["total_tokens"], 14);
+    assert_eq!(report["window"]["current"]["total_tokens"], 142);
     assert_eq!(report["window"]["prior_comparable"]["total_tokens"], 64);
-    assert_eq!(report["window"]["by_scope"][0]["exact_usd"], 9.875);
+    assert_eq!(report["window"]["by_scope"][0]["exact_usd"], 8.875);
     assert_eq!(report["window"]["buckets"][11]["total_tokens"], 2);
     assert_eq!(report["window"]["buckets"][12]["total_tokens"], 12);
-    assert_eq!(report["window"]["buckets"][17]["total_tokens"], 16);
+    assert_eq!(report["window"]["buckets"][17]["total_tokens"], 0);
+}
+
+#[test]
+fn v2_spend_declares_windows_and_ranks_elapsed_utc_hour_attribution() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(FIXTURE).unwrap();
+    db.execute_batch(
+        "UPDATE fact_turn SET executed_model = 'gemini' WHERE turn_uid = 'managed';
+         INSERT INTO fact_step
+         SELECT f.* REPLACE (s.id AS step_uid, s.repo AS repo_key, s.model AS model_key,
+             s.tokens AS input_tokens, s.exact AS exact_usd, s.proxy AS proxy_usd,
+             s.id = 'band' AS cache_unknown, s.stamp AS ts, s.stamp::DATE::VARCHAR AS dt)
+         FROM fact_step f CROSS JOIN (VALUES
+             ('exact', 'org/exact', 'metered-model', 5, 10.0, NULL, TIMESTAMP '2026-12-03 06:00:00'),
+             ('group', 'org/group', 'group/auto-gpt-6.1-sol', 7, NULL, 10.0, TIMESTAMP '2026-12-03 06:01:00'),
+             ('auto', 'org/auto', 'onsager/auto/gpt-6.1-sol', 6, NULL, 8.0, TIMESTAMP '2026-12-03 06:02:00'),
+             ('band', 'org/band', 'claude-opus-5-5', 1000000, NULL, NULL, TIMESTAMP '2026-12-03 06:03:00'),
+             ('unpriced-a', 'org/a', 'unknown-model', 10, NULL, NULL, TIMESTAMP '2026-12-03 06:04:00'),
+             ('unpriced-b', 'org/b', 'unknown-model', 10, NULL, NULL, TIMESTAMP '2026-12-03 06:05:00'),
+             ('fallback', 'org/fallback', 'gpt-6.1-sol', 1000000, NULL, NULL, TIMESTAMP '2026-11-10 06:00:00')
+         ) s(id, repo, model, tokens, exact, proxy, stamp) WHERE f.step_uid = 'midnight';",
+    )
+    .unwrap();
+    register_fixture_spend(&db);
+    let now = NOW_MS + HOUR_MS / 2;
+    let window = Window::parse(&BTreeMap::from([("range".into(), "7d".into())]), now).unwrap();
+    let inputs = SpendInputs {
+        price_fingerprint: 1,
+        spend_fingerprint: 1,
+        hosts: json!({"origin": "HOST"}),
+        quota: None,
+    };
+    let query = run_fixture_query(
+        &db,
+        spend_request(now, &inputs, &Manifest::empty(), &window),
+    );
+    let entry = CachedSpend {
+        inputs,
+        started: Instant::now(),
+        evaluated_ms: now,
+        expiry_ms: now + 100,
+        boundary_ms: now + 100,
+        result: SpendResult::from_query(query).unwrap(),
+        rendered: Mutex::default(),
+    };
+    let sample = chrono::DateTime::from_timestamp_millis(now - 1000).unwrap();
+    let billing = Arc::new(analytics_magpie::Billing::default());
+    let report = entry
+        .render(
+            &window,
+            Arc::clone(&billing),
+            analytics_magpie::Overlay::Applied(sample),
+        )
+        .unwrap();
+    let as_of = "2026-12-03T12:30:00.000Z";
+    assert_eq!(report["as_of"], as_of);
+    assert_eq!(report["evaluated_at"], as_of);
+    assert_eq!(report["generated_at_utc"], as_of);
+    assert!(report["generated_at"].as_str().unwrap().ends_with('Z'));
+    assert_eq!(report["served_from"], "live_query");
+    assert_eq!(report["overlay_as_of"], "2026-12-03T12:29:59.000Z");
+    assert!(report["overlay_reason"].is_null());
+    assert_eq!(report["window"]["kind"], "calendar");
+    assert_eq!(report["window"]["tz"], "UTC");
+    assert_eq!(report["window"]["start"], "2026-11-27T00:00:00.000Z");
+    assert_eq!(report["window"]["end"], as_of);
+    assert_eq!(report["window"]["as_of"], as_of);
+
+    let totals = &report["totals"];
+    for (key, kind, start, end) in [
+        ("today", "calendar", "2026-12-03T00:00:00.000Z", as_of),
+        (
+            "prev_7d",
+            "calendar",
+            "2026-11-26T00:00:00.000Z",
+            "2026-12-03T00:00:00.000Z",
+        ),
+        ("24h", "rolling", "2026-12-02T12:30:00.000Z", as_of),
+        ("7d", "rolling", "2026-11-26T12:30:00.000Z", as_of),
+        ("30d", "rolling", "2026-11-03T12:30:00.000Z", as_of),
+        (
+            "same_time_yesterday",
+            "calendar",
+            "2026-12-02T00:00:00.000Z",
+            "2026-12-02T12:30:00.000Z",
+        ),
+    ] {
+        assert_eq!(
+            totals[key]["window"],
+            json!({"kind": kind, "tz": "UTC", "start": start, "end": end, "as_of": as_of})
+        );
+    }
+    let today = &totals["today"];
+    assert_eq!(today["verified_usd"], 1098.0);
+    assert_eq!(
+        today["estimate_components"],
+        json!({"metered_proxy_usd": 146.0, "subscription_list_usd": 10.0})
+    );
+    assert_eq!(today["estimate_usd"], 156.0);
+    assert_eq!(today["combined_usd"], 1254.0);
+    let previous = &totals["prev_7d"];
+    assert_eq!(previous["days"], 7);
+    assert_eq!(previous["daily_avg"]["verified_usd"], 62.0 / 7.0);
+    assert_eq!(previous["daily_avg"]["estimate_usd"], 0.0);
+    assert_eq!(previous["daily_avg"]["combined_usd"], 62.0 / 7.0);
+    assert_eq!(
+        previous["daily_avg"]["metered_exact_plus_proxy_usd"],
+        62.0 / 7.0
+    );
+    assert_eq!(previous["daily_avg"]["exact_plus_proxy_usd"], 62.0 / 7.0);
+    assert_eq!(totals["7d"]["estimate_usd"], 156.0);
+    assert_eq!(totals["30d"]["estimate_usd"], 158.0);
+    let methods = &report["pricing_coverage"]["today"]["by_method"];
+    assert_eq!(methods["proxy:gpt-6.1-sol"]["usd_est"], 18.0);
+    assert_eq!(methods["exact"]["usd_est"], 1228.0);
+
+    let hours = report["hourly_attribution"].as_array().unwrap();
+    assert_eq!(hours.len(), 13);
+    for (hour, row) in hours.iter().enumerate() {
+        assert_eq!(row["bucket"], format!("2026-12-03T{hour:02}:00:00.000Z"));
+        assert_eq!(row["bucket"], row["start"]);
+        assert_eq!(row["partial"], hour == 12);
+    }
+    assert_eq!(hours[0]["verified_usd"], 64.0);
+    assert_eq!(hours[1]["total_tokens"], 0);
+    assert_eq!(hours[1]["top_scopes"], json!([]));
+    assert_eq!(hours[12]["end"], as_of);
+    assert_eq!(hours[6]["verified_usd"], 10.0);
+    assert_eq!(hours[6]["estimate_usd"], 18.0);
+    assert_eq!(hours[6]["unpriced_steps"], 3);
+    assert_eq!(hours[6]["unpriced_tokens"], 1_000_028);
+    let scopes = hours[6]["top_scopes"].as_array().unwrap();
+    assert_eq!(
+        scopes
+            .iter()
+            .map(|row| row["repo"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["org/group", "org/exact", "org/auto", "org/band", "org/a"]
+    );
+    assert_eq!(scopes[0]["model"], "group/auto-gpt-6.1-sol");
+    assert_eq!(scopes[0]["host"], "host");
+    assert_eq!(scopes[0]["thread_id"], "codex");
+    assert_eq!(scopes[0]["workspace"], "/work/repo");
+    assert_eq!(scopes[0]["harness"], "codex");
+    assert!(scopes[3]["cache_unknown_usd_range"].is_array());
+
+    let cached = entry
+        .render(
+            &window,
+            billing,
+            analytics_magpie::Overlay::Absent("refreshing"),
+        )
+        .unwrap();
+    assert_eq!(cached["totals"], report["totals"]);
+    assert_eq!(cached["generated_at"], report["generated_at"]);
+    assert!(cached["overlay_as_of"].is_null());
+    assert_eq!(cached["overlay_reason"], "refreshing");
 }
 
 #[test]
@@ -988,10 +1162,31 @@ fn v2_spend_uses_daily_rollups_for_pricing_safe_detail_dates() {
                            started_at - INTERVAL '4 days' AS started_at,
                            ended_at - INTERVAL '4 days' AS ended_at)
          FROM fact_turn WHERE turn_uid = 'managed';
+         INSERT INTO fact_step
+         SELECT f.* REPLACE (id AS step_uid, stamp AS ts, stamp::DATE::VARCHAR AS dt,
+                             'claude-opus-5-5' AS model_key, 1000000 AS input_tokens)
+         FROM fact_step f CROSS JOIN (VALUES
+             ('cache-daily', TIMESTAMP '2026-11-29 10:00:00'),
+             ('cache-exact', TIMESTAMP '2026-11-26 12:01:00'),
+             ('cache-older-exact', TIMESTAMP '2026-11-03 12:01:00')
+         ) d(id, stamp) WHERE f.step_uid = 'unpriced';
+         INSERT INTO agg_task_usage
+         SELECT a.* REPLACE (stamp::DATE::VARCHAR AS dt, stamp AS attributed_at,
+                             stamp AS as_of, 'claude-opus-5-5' AS model_key,
+                             1000000 AS input_tokens, 1000000 AS tokens)
+         FROM agg_task_usage a CROSS JOIN (VALUES
+             (TIMESTAMP '2026-11-29 10:00:00'), (TIMESTAMP '2026-11-26 12:01:00'),
+             (TIMESTAMP '2026-11-03 12:01:00')
+         ) d(stamp) WHERE cache_unknown AND NOT is_turn;
+         INSERT INTO agg_usage_daily
+         SELECT a.* REPLACE ('2026-11-29' AS dt, TIMESTAMP '2026-11-29' AS as_of,
+                             'claude-opus-5-5' AS model_key,
+                             1000000 AS input_tokens, 1000000 AS tokens)
+         FROM agg_usage_daily a WHERE cache_unknown AND NOT is_turn;
          INSERT INTO agg_usage_daily
          SELECT '2026-11-29', is_turn, provider, model_key, model_alias, speed, service_tier, split_unknown,
                 cache_unknown, true, as_of - INTERVAL '4 days', eligible_google_id, false,
-                prompt_size_tokens, NULL, input_tokens, output_tokens, cache_read_tokens,
+                prompt_size_tokens, prompt_size_tokens, NULL, input_tokens, output_tokens, cache_read_tokens,
                 cache_write_5m_tokens, cache_write_1h_tokens, web_search_requests, tokens, 1
          FROM agg_task_usage WHERE is_turn AND attributed_at = TIMESTAMP '2026-12-03 11:45:00';",
     )
@@ -1003,15 +1198,12 @@ fn v2_spend_uses_daily_rollups_for_pricing_safe_detail_dates() {
     assert!(has_usage_rollups(&manifest));
     assert!(!exact_spend_dates(NOW_MS, &manifest).is_empty());
     let inputs = SpendInputs {
-        generation: manifest.generation,
+        price_fingerprint: price_fingerprint(&manifest),
+        spend_fingerprint: spend_fingerprint(&manifest),
         hosts: json!({"origin":"HOST"}),
         quota: None,
     };
-    for ((key, value), needs_task_usage) in [
-        (("range", "today"), true),
-        (("range", "30d"), false),
-        (("date", "2026-11-19"), true),
-    ] {
+    for (key, value) in [("range", "today"), ("range", "30d"), ("date", "2026-11-19")] {
         let window = Window::parse(
             &BTreeMap::from([(key.into(), value.into()), ("tz".into(), "+05:30".into())]),
             NOW_MS,
@@ -1019,14 +1211,19 @@ fn v2_spend_uses_daily_rollups_for_pricing_safe_detail_dates() {
         .unwrap();
         let projected = spend_request(NOW_MS, &inputs, &manifest, &window);
         assert!(projected.query.contains("FROM v_usage_daily_cost"));
-        assert_eq!(
-            projected.query.contains("FROM task_usage_cost"),
-            needs_task_usage
+        assert!(!projected.query.contains("FROM task_usage_cost"));
+        assert!(
+            projected.query.len() <= query::MAX_SQL_BYTES,
+            "projected spend SQL is {} bytes",
+            projected.query.len()
         );
+        query::check_sql(&db, &projected.query).unwrap();
+        let pricing_dates: Value =
+            serde_json::from_str(projected.params[6].as_str().unwrap()).unwrap();
+        assert_eq!(pricing_dates["outside_detail"], json!([]));
         let raw = spend_request(NOW_MS, &inputs, &Manifest::empty(), &window);
         let projected = run_fixture_query(&db, projected);
         let raw = run_fixture_query(&db, raw);
-        assert_eq!(spend_watermark(&projected), spend_watermark(&raw));
         let render = |query, manifest| {
             let mut result = SpendResult::from_query(query).unwrap();
             result.routes = spend_routes(&run_fixture_query(
@@ -1045,6 +1242,21 @@ fn v2_spend_uses_daily_rollups_for_pricing_safe_detail_dates() {
         };
         let projected = render(projected, &manifest);
         let raw = render(raw, &Manifest::empty());
+        assert_eq!(
+            projected["totals"]["7d"]["cache_unknown_usd_range"],
+            json!([0.4, 8.0])
+        );
+        assert_eq!(projected["totals"]["7d"]["cache_unknown_steps"], 3);
+        assert_eq!(projected["totals"]["7d"]["cache_unknown_tokens"], 2_000_512);
+        assert_eq!(
+            projected["totals"]["30d"]["cache_unknown_usd_range"],
+            json!([0.6, 12.0])
+        );
+        assert_eq!(projected["totals"]["30d"]["cache_unknown_steps"], 4);
+        assert_eq!(
+            projected["totals"]["30d"]["cache_unknown_tokens"],
+            3_000_512
+        );
         assert_eq!(projected["antigravity_quota"]["burn_proxy_7d_tokens"], 36);
         for key in [
             "window",
@@ -1104,12 +1316,12 @@ fn v2_spend_breaks_out_scope_facts_and_comparisons() {
              FROM fact_t3_run WHERE run_id = 'c-run';",
     )
     .unwrap();
-    db.execute_batch(include_str!("../../semon-asi/src/spend_usage_cost.sql"))
-        .unwrap();
+    register_fixture_spend(&db);
     let manifest = Manifest::empty();
     let window = Window::parse(&BTreeMap::new(), NOW_MS).unwrap();
     let inputs = SpendInputs {
-        generation: 1,
+        price_fingerprint: 1,
+        spend_fingerprint: 1,
         hosts: json!({"origin": "HOST"}),
         quota: None,
     };
@@ -1136,6 +1348,7 @@ fn v2_spend_breaks_out_scope_facts_and_comparisons() {
             "exact_plus_proxy_usd": 192.0, "total_tokens": 384, "unpriced_tokens": 0,
             "priced_steps": 2, "unpriced_steps": 0, "usd_est": 192.0,
             "usd_range": null, "prev_7d_daily_avg_usd": 62.0 / 7.0,
+            "cache_unknown_usd_range": null, "cache_unknown_tokens": 0, "cache_unknown_steps": 0,
         }),
         codex,
         "codex",
@@ -1199,6 +1412,7 @@ fn v2_spend_breaks_out_scope_facts_and_comparisons() {
             "host": "host", "workspace": "/work/repo", "repo": "github.com/org/repo",
             "thread_id": "codex", "harness": "codex", "model": "codex-model", "total_tokens": 384,
             "unpriced_tokens": 0, "usd_est": 192.0, "usd_range": null,
+            "cache_unknown_usd_range": null, "cache_unknown_tokens": 0, "cache_unknown_steps": 0,
         }),
         &models[0],
         "codex model",
@@ -1237,7 +1451,8 @@ fn v2_spend_long_ranges_fit_query_limits_with_many_scopes() {
     )
     .unwrap();
     let inputs = SpendInputs {
-        generation: manifest.generation,
+        price_fingerprint: price_fingerprint(&manifest),
+        spend_fingerprint: spend_fingerprint(&manifest),
         hosts: json!({"origin":"host"}),
         quota: None,
     };
@@ -1297,37 +1512,61 @@ fn spend_sql_compaction_preserves_comment_boundaries_and_quoted_text() {
 
 #[test]
 fn v2_spend_resolves_native_workspaces_and_requires_unique_hosts_for_t3_links() {
+    assert_v2_spend_native_workspaces(false);
+}
+
+#[test]
+fn v2_spend_resolves_received_native_workspaces() {
+    assert_v2_spend_native_workspaces(true);
+}
+
+fn assert_v2_spend_native_workspaces(received: bool) {
     let dir = tempfile::tempdir().unwrap();
     let reports = Reports::new(
         AnalyticsSettings {
             cache: Some(dir.path().join("sessions-index.json")),
             ..Default::default()
         },
-        None,
+        received.then(|| dir.path().join("receiver")),
     )
     .unwrap();
-    drop(semon_sessions::analytics::initialize(&reports.index_path, None, || false).unwrap());
-    let origin = semon_sessions::read_analytics_namespace(reports.index_path.parent().unwrap())
+    let enrollment_id = received.then_some("machine-0000000000000001");
+    let index_path = if let Some(id) = enrollment_id {
+        let staged = reports.store_root.join("received-indexes").join(id);
+        std::fs::create_dir_all(&staged).unwrap();
+        semon_sessions::analytics_index_path(&staged.join("sessions-index.json"))
+    } else {
+        reports.index_path.clone()
+    };
+    drop(semon_sessions::analytics::initialize(&index_path, None, || false).unwrap());
+    let origin = semon_sessions::read_analytics_namespace(index_path.parent().unwrap())
         .unwrap()
         .unwrap();
     let identity = semon_asi::store::OriginIdentity {
-        enrollment_id: None,
+        enrollment_id: enrollment_id.map(str::to_owned),
         analytics_namespace: Some(origin.clone()),
         host_id: None,
     };
     let mut manifest = Manifest::empty();
     manifest.origin_identities.insert(origin.clone(), identity);
 
-    let index = rusqlite::Connection::open(&reports.index_path).unwrap();
+    let index = rusqlite::Connection::open(&index_path).unwrap();
     index.execute_batch(
         "WITH RECURSIVE sources(id) AS (SELECT 1 UNION ALL SELECT id + 1 FROM sources WHERE id < 1104)
          INSERT INTO files (file_id, path, dev, ino, size, mtime_ns, resume_at, head_sha256, tail_sha256,
                             failed, cwd, pending, tool_ids, yields, busy, links, codex_tokens, codex_tokens_by_model)
          SELECT id, printf('/fixture/%d.jsonl', id), 0, id, 0, X'', 0, X'', X'', 0,
-                CASE WHEN id = 3 THEN '/work/awb' ELSE '/work/coase' END,
+                CASE WHEN id = 3 THEN '/work/example-b' ELSE '/work/example-a' END,
                 '{}', '{}', '{}', '{}', '{}', '{}', '{}' FROM sources;
+         INSERT INTO warehouse_source (source, origin, harness, logical_source, incarnation, carrier, ledger)
+         SELECT file_id + 1104, 'fixture', CASE WHEN file_id = 4 THEN 'codex' ELSE 'claude' END,
+                path, 1, path, '{\"offset\":0}' FROM files;
+         INSERT INTO warehouse_current (path, source)
+         SELECT carrier, source FROM warehouse_source;
          INSERT INTO dim_session (source, harness, native_id, continued, lineage)
-         SELECT file_id, 'claude', printf('native-session-%024d', file_id), 0, file_id FROM files;",
+         SELECT s.source, s.harness,
+                CASE WHEN s.harness = 'codex' THEN 'native' ELSE printf('native-session-%024d', f.file_id) END,
+                0, s.source FROM warehouse_source s JOIN files f ON f.path = s.carrier;",
     ).unwrap();
     drop(index);
 
@@ -1344,17 +1583,21 @@ fn v2_spend_resolves_native_workspaces_and_requires_unique_hosts_for_t3_links() 
          INSERT INTO dim_session SELECT * REPLACE ('awb' AS session_uid,
              'native-session-000000000000000000000003' AS native_session_id) FROM dim_session WHERE session_uid = 's';
          INSERT INTO fact_step SELECT * REPLACE ('awb-step' AS step_uid, 'awb' AS session_uid, 7.0 AS exact_usd)
-         FROM fact_step WHERE step_uid = 'shared';",
+         FROM fact_step WHERE step_uid = 'shared';
+         INSERT INTO dim_t3_thread VALUES
+             ('host', 'child', 'codex', TIMESTAMP '2026-12-03', '/work/child', 'org/repo');
+         UPDATE fact_t3_run SET thread_id = 'child' WHERE run_id = 'c-run';
+         UPDATE fact_t3_run SET provider = 'claudeAgent' WHERE run_id = 's-run';",
     ).unwrap();
     for table in ["dim_machine", "dim_session"] {
         db.execute(&format!("UPDATE {table} SET machine_key = ?"), [&origin])
             .unwrap();
     }
-    db.execute_batch(include_str!("../../semon-asi/src/spend_usage_cost.sql"))
-        .unwrap();
+    register_fixture_spend(&db);
 
     let mut inputs = SpendInputs {
-        generation: 1,
+        price_fingerprint: 1,
+        spend_fingerprint: 1,
         hosts: json!({(&origin): "HOST"}),
         quota: None,
     };
@@ -1375,35 +1618,83 @@ fn v2_spend_resolves_native_workspaces_and_requires_unique_hosts_for_t3_links() 
         )
         .unwrap()
     };
-    let report = render(query(&inputs));
-    let by_workspace = |report: &Value, workspace: &str| {
-        report["by_scope"]
-            .as_array()
+    let attributed = render(query(&inputs));
+    for rows in [
+        &attributed["by_scope"],
+        &attributed["window"]["by_scope"],
+        &attributed["by_scope_model"],
+    ] {
+        let rows = rows.as_array().unwrap();
+        let standalone = rows
+            .iter()
+            .find(|row| row["workspace"] == "/work/example-a")
+            .unwrap();
+        assert_eq!(standalone["repo"], "github.com/onsager-ai/agent-workbench");
+        assert_eq!(standalone["usd_est"], 5.0);
+        assert!(standalone["thread_id"].is_null());
+        assert!(
+            rows.iter()
+                .any(|row| { row["workspace"] == "/work/repo" && row["thread_id"] == "codex" })
+        );
+        assert!(!rows.iter().any(|row| row["workspace"] == "/work/child"));
+    }
+    for (rows, totals) in [
+        (&attributed["by_scope"], &attributed["totals"]["today"]),
+        (
+            &attributed["by_scope_model"],
+            &attributed["totals"]["today"],
+        ),
+        (
+            &attributed["window"]["by_scope"],
+            &attributed["window"]["current"],
+        ),
+    ] {
+        assert_spend_sums(rows, totals, &["total_tokens", "unpriced_tokens"]);
+    }
+    for (rows, totals) in [
+        (&attributed["by_scope"], &attributed["totals"]["today"]),
+        (
+            &attributed["window"]["by_scope"],
+            &attributed["window"]["current"],
+        ),
+    ] {
+        assert_spend_sums(rows, totals, &["exact_usd", "exact_plus_proxy_usd"]);
+    }
+    let point_estimates = |rows: &Value| {
+        rows.as_array()
             .unwrap()
             .iter()
-            .find(|row| row["workspace"] == workspace)
-            .and_then(|row| row["exact_usd"].as_f64())
+            .filter_map(|row| row["usd_est"].as_f64())
+            .sum::<f64>()
     };
-    assert_eq!(by_workspace(&report, "/work/coase"), Some(5.0));
-    assert_eq!(by_workspace(&report, "/work/awb"), Some(7.0));
-    assert!(
-        report["by_scope_model"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|row| row["workspace"] == "/work/coase"
-                && row["thread_id"].is_null()
-                && row["usd_est"] == 5.0)
-    );
+    let headline = attributed["totals"]["today"]["exact_plus_proxy_usd"]
+        .as_f64()
+        .unwrap();
+    assert_eq!(headline, 206.0);
+    assert_eq!(point_estimates(&attributed["by_scope_model"]), headline);
+    assert_eq!(point_estimates(&attributed["by_scope"]), headline);
 
     db.execute_batch("INSERT INTO dim_machine VALUES ('duplicate-origin', 'fallback')")
         .unwrap();
     inputs.hosts["duplicate-origin"] = json!("host");
     let ambiguous = render(query(&inputs));
-    assert_eq!(by_workspace(&ambiguous, "/work/coase"), Some(5.0));
-    assert_eq!(by_workspace(&ambiguous, "/work/awb"), Some(7.0));
-    assert_eq!(by_workspace(&ambiguous, "/work/repo"), None);
-    assert_eq!(ambiguous["totals"], report["totals"]);
+    for (workspace, exact) in [("/work/example-a", 5.0), ("/work/example-b", 7.0)] {
+        assert!(
+            ambiguous["by_scope"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["workspace"] == workspace && row["exact_usd"] == exact)
+        );
+    }
+    assert!(
+        ambiguous["by_scope"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row["workspace"] != "/work/repo")
+    );
+    assert_eq!(ambiguous["totals"], attributed["totals"]);
 }
 
 #[test]
@@ -1431,19 +1722,152 @@ fn v2_spend_orders_berlin_fall_back_hours_chronologically() {
 }
 
 #[test]
-fn v2_billing_uses_asi_estimates_and_excludes_kiro_midpoint_from_the_digest_ratio() {
+fn v2_spend_keeps_cache_unknown_separate_in_mixed_scopes_and_buckets() {
     let db = Connection::open_in_memory().unwrap();
     db.execute_batch(FIXTURE).unwrap();
     db.execute_batch(
-        "UPDATE fact_step SET model_key = 'claude-haiku-5-5', input_tokens = 1000000, output_tokens = 10
-         WHERE step_uid = 'unpriced'",
-    ).unwrap();
-    db.execute_batch(include_str!("../../semon-asi/src/spend_usage_cost.sql"))
-        .unwrap();
+        "UPDATE fact_step SET model_key = 'claude-opus-5-5', repo_key = 'org/repo',
+             input_tokens = 1000000, output_tokens = 10, proxy_usd = 2.1002
+         WHERE step_uid = 'unpriced';
+         INSERT INTO fact_step SELECT * REPLACE ('earlier-cache' AS step_uid,
+             TIMESTAMP '2026-12-03 07:00:00' AS ts)
+         FROM fact_step WHERE step_uid = 'unpriced';
+         INSERT INTO fact_step SELECT * REPLACE ('unpriced-cache' AS step_uid,
+             'no-digest-rate' AS model_key, 37 AS input_tokens, 0 AS output_tokens, NULL AS proxy_usd)
+         FROM fact_step WHERE step_uid = 'unpriced';
+         INSERT INTO fact_step SELECT * REPLACE ('prior-cache' AS step_uid,
+             TIMESTAMP '2026-12-02 07:00:00' AS ts, '2026-12-02' AS dt)
+         FROM fact_step WHERE step_uid = 'unpriced';
+         DELETE FROM fact_step WHERE step_uid = 'proxy';
+         UPDATE dim_session SET repo_key = 'org/repo' WHERE session_uid = 'a';
+         UPDATE fact_turn SET thread_id = 'codex';
+         UPDATE fact_t3_run SET native_session_id = 'kiro' WHERE run_id = 's-run';",
+    )
+    .unwrap();
+    register_fixture_spend(&db);
     let window = Window::parse(&BTreeMap::new(), NOW_MS).unwrap();
     let manifest = Manifest::empty();
     let inputs = SpendInputs {
-        generation: 1,
+        price_fingerprint: 1,
+        spend_fingerprint: 1,
+        hosts: json!({"origin":"HOST"}),
+        quota: None,
+    };
+    let result = SpendResult::from_query(run_fixture_query(
+        &db,
+        spend_request(NOW_MS, &inputs, &manifest, &window),
+    ))
+    .unwrap();
+    let report = render_spend(
+        &result,
+        &window,
+        NOW_MS,
+        None,
+        &analytics_magpie::Billing::default(),
+    )
+    .unwrap();
+    let totals = &report["totals"]["today"];
+    let window_totals = &report["window"]["current"];
+    let band = json!([0.4004, 8.0004]);
+    for cost in [
+        totals,
+        window_totals,
+        &report["by_scope"][0],
+        &report["window"]["by_scope"][0],
+    ] {
+        assert_eq!(cost["exact_usd"], 64.0);
+        assert_eq!(cost["metered_exact_plus_proxy_usd"], 64.0);
+        assert_eq!(cost["antigravity_list_usd"], 2.0);
+        assert_eq!(cost["exact_plus_proxy_usd"], 66.0);
+        assert_eq!(cost["cache_unknown_usd_range"], band);
+        assert_eq!(cost["cache_unknown_tokens"], 2_000_057);
+        assert_eq!(cost["cache_unknown_steps"], 3);
+        assert!(cost["unpriced_tokens"].as_u64().unwrap() >= 37);
+        if let Some(estimate) = cost.get("usd_est") {
+            assert_eq!(estimate, &json!(66.0));
+            assert_eq!(cost["usd_range"], band);
+        }
+    }
+    assert_eq!(
+        report["window"]["prior_comparable"]["cache_unknown_usd_range"],
+        json!([0.2002, 4.0002])
+    );
+    assert_eq!(report["totals"]["7d"]["cache_unknown_steps"], 4);
+    assert_eq!(
+        report["pricing_coverage"]["today"]["unpriced_by_cause"]["cache_unknown"],
+        37
+    );
+    let hourly = json!(
+        report["buckets"]["hourly_48h"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| row["bucket"].as_str().unwrap().starts_with("2026-12-03"))
+            .collect::<Vec<_>>()
+    );
+    let daily = json!(
+        report["buckets"]["daily_90d"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| row["bucket"] == "2026-12-03")
+            .collect::<Vec<_>>()
+    );
+    for rows in [
+        &report["by_scope"],
+        &report["by_scope_model"],
+        &report["by_harness_model"],
+        &report["window"]["by_scope"],
+        &report["window"]["by_harness_model"],
+        &report["window"]["buckets"],
+        &hourly,
+        &daily,
+    ] {
+        assert_spend_sums(
+            rows,
+            totals,
+            &["cache_unknown_tokens", "cache_unknown_steps"],
+        );
+        for edge in [0, 1] {
+            let actual: f64 = rows
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|row| row["cache_unknown_usd_range"][edge].as_f64())
+                .sum();
+            assert!((actual - band[edge].as_f64().unwrap()).abs() < 1e-12);
+        }
+    }
+    let clean_bucket = &report["window"]["buckets"][0];
+    assert_eq!(clean_bucket["cache_unknown_steps"], 0);
+    assert_eq!(clean_bucket["cache_unknown_tokens"], 0);
+    assert!(clean_bucket["cache_unknown_usd_range"].is_null());
+    let cache_driver = report["by_scope_model"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .take(3)
+        .find(|row| row["model"] == "claude-opus-5-5")
+        .unwrap();
+    assert!(cache_driver["usd_est"].is_null());
+    assert_eq!(cache_driver["cache_unknown_usd_range"], band);
+}
+
+#[test]
+fn v2_billing_reports_a_pure_cache_unknown_route_as_a_band() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(FIXTURE).unwrap();
+    db.execute_batch(
+        "UPDATE fact_step SET model_key = 'claude-opus-5-5', input_tokens = 1000000,
+             output_tokens = 10, proxy_usd = 2.1002 WHERE step_uid = 'unpriced'",
+    )
+    .unwrap();
+    register_fixture_spend(&db);
+    let window = Window::parse(&BTreeMap::new(), NOW_MS).unwrap();
+    let manifest = Manifest::empty();
+    let inputs = SpendInputs {
+        price_fingerprint: 1,
+        spend_fingerprint: 1,
         hosts: json!({"origin":"HOST"}),
         quota: None,
     };
@@ -1473,7 +1897,39 @@ fn v2_billing_uses_asi_estimates_and_excludes_kiro_midpoint_from_the_digest_rati
         spend_routes_request(NOW_MS, &inputs, &manifest),
     ))
     .map(Arc::new);
+    let mut cold = render_spend(
+        &result,
+        &window,
+        NOW_MS,
+        None,
+        &analytics_magpie::Billing::default(),
+    )
+    .unwrap();
+    let routes = spend_routes(&run_fixture_query(
+        &db,
+        spend_routes_request(NOW_MS, &inputs, &manifest),
+    ))
+    .unwrap();
+    let mut routes = analytics_spend::RouteInputs::new(routes);
+    routes.summarize(&result.detail);
+    let routes: analytics_spend::RouteInputs =
+        serde_json::from_value(serde_json::to_value(routes).unwrap()).unwrap();
+    let before = cold.clone();
+    let mut billing = billing;
+    billing.quota = vec![json!({"label": "Fixture quota", "summary": "75% remaining"})];
+    routes.apply(&mut cold, &billing);
     let report = render_spend(&result, &window, NOW_MS, None, &billing).unwrap();
+    assert_eq!(cold, report);
+    for path in [
+        "/by_route",
+        "/billing_headline/metered_cash",
+        "/billing_headline/subscription_list_equivalent",
+        "/quota_headroom",
+        "/digest/markdown_lines",
+    ] {
+        assert_ne!(before.pointer(path), report.pointer(path), "{path}");
+    }
+
     assert_eq!(
         report["billing_headline"]["metered_cash"]["today_usd"],
         64.0
@@ -1483,24 +1939,62 @@ fn v2_billing_uses_asi_estimates_and_excludes_kiro_midpoint_from_the_digest_rati
         1_000_010
     );
     let kiro = &report["digest"]["kiro_range"];
-    assert_eq!(kiro["today_usd_range"], json!([0.010005, 0.100005]));
+    assert_eq!(kiro["today_usd_range"], json!([0.2002, 4.0002]));
     let kiro_model = report["by_scope_model"]
         .as_array()
         .unwrap()
         .iter()
-        .find(|row| row["model"] == "claude-haiku-5-5")
+        .find(|row| row["model"] == "claude-opus-5-5")
         .unwrap();
-    assert_eq!(kiro_model["usd_range"], json!([0.010005, 0.100005]));
-    assert_eq!(kiro_model["usd_est"], 0.055005);
-    assert_eq!(kiro["today_usd_midpoint"], 0.055005);
+    assert_eq!(kiro_model["usd_range"], json!([0.2002, 4.0002]));
+    assert!(kiro_model["usd_est"].is_null());
+    assert_eq!(kiro["today_usd_midpoint"], 2.1002);
     assert_eq!(kiro["excluded_from_ratio"], true);
     assert_eq!(
         report["billing_headline"]["subscription_list_equivalent"][3]["today_usd_min"],
-        0.010005
+        0.2002
     );
     assert_eq!(
         report["billing_headline"]["subscription_list_equivalent"][3]["today_usd_max"],
-        0.100005
+        4.0002
+    );
+    let band = json!([0.2002, 4.0002]);
+    for rows in [&report["by_scope"], &report["by_harness_model"]] {
+        let row = rows
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["cache_unknown_steps"] == 1)
+            .unwrap();
+        assert_eq!(row["exact_usd"], 0.0);
+        assert_eq!(row["metered_exact_plus_proxy_usd"], 0.0);
+        assert_eq!(row["exact_plus_proxy_usd"], 0.0);
+        assert!(row["usd_est"].is_null());
+        assert_eq!(row["usd_range"], band);
+        assert_eq!(row["cache_unknown_usd_range"], band);
+        assert_eq!(row["cache_unknown_tokens"], 1_000_010);
+    }
+    let route = report["by_route"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["route"] == "magpie:kiro")
+        .unwrap();
+    assert!(route["usd_est"].is_null());
+    assert_eq!(route["usd_range"], band);
+    assert_eq!(route["cache_unknown_usd_range"], band);
+    assert_eq!(route["cache_unknown_steps"], 1);
+    assert_eq!(route["cache_unknown_tokens"], 1_000_010);
+    let markdown = report["digest"]["markdown_lines"].as_array().unwrap();
+    assert!(markdown.iter().any(|line| {
+        line.as_str()
+            .unwrap()
+            .starts_with("cache_unknown cost band: today $0.20–$4.00")
+    }));
+    assert!(
+        !markdown
+            .iter()
+            .any(|line| line.as_str().unwrap().contains("$2.10"))
     );
     assert!(!report["by_route"].to_string().contains("typesafe"));
 
@@ -1518,13 +2012,484 @@ fn v2_billing_uses_asi_estimates_and_excludes_kiro_midpoint_from_the_digest_rati
     );
 }
 
+fn load_cached_spend(
+    cache: &Mutex<SpendCache>,
+    lookup: SpendLookup<'_>,
+    clock: impl FnOnce() -> Result<i64, Value>,
+    query: impl FnOnce() -> Result<SpendResult, ReportError>,
+) -> Result<Arc<CachedSpend>, ReportError> {
+    let mut cached = None;
+    SpendCache::load(
+        cache,
+        lookup,
+        SpendTiming::new(Instant::now(), 0),
+        clock,
+        |_| query(),
+        |entry, _| {
+            cached = Some(entry);
+            Ok(Value::Null)
+        },
+    )?;
+    Ok(cached.unwrap())
+}
+
+fn spend_cache_manifest() -> Manifest {
+    let mut manifest = Manifest::empty();
+    manifest.generation = 1;
+    manifest.global_files = [
+        "fact_t3_run",
+        "dim_machine",
+        "fact_t3_wait",
+        "fact_label",
+        "agg_task_usage",
+        "dim_price",
+        "dim_price_override",
+    ]
+    .into_iter()
+    .map(|table| FileEntry {
+        table: table.into(),
+        path: format!("{table}/g1.parquet"),
+        level: 0,
+        generation: 1,
+        min_row_gen: 1,
+        max_row_gen: 1,
+        rows: 1,
+        bytes: 1,
+        memory: 1,
+        dead: None,
+    })
+    .collect();
+    manifest
+}
+
+fn spend_cache_inputs(manifest: &Manifest) -> SpendInputs {
+    SpendInputs {
+        price_fingerprint: price_fingerprint(manifest),
+        spend_fingerprint: spend_fingerprint(manifest),
+        hosts: Value::Null,
+        quota: None,
+    }
+}
+
+fn load_spend_snapshot(
+    cache: &Mutex<SpendCache>,
+    lookup: SpendLookup<'_>,
+    query: impl FnOnce() -> u64,
+) -> SpendResponse {
+    SpendCache::load(
+        cache,
+        lookup,
+        SpendTiming::new(Instant::now(), 0),
+        || Ok(lookup.now),
+        |_| Ok(SpendResult::from_query(snapshot_result(query(), false)).unwrap()),
+        |entry, _| {
+            let report = json!(entry.result.query.snapshot);
+            *entry.rendered.lock().unwrap() = Some((Arc::default(), report.clone()));
+            Ok(report)
+        },
+    )
+}
+
+#[test]
+fn task_usage_publication_changes_spend_fingerprint() {
+    let mut manifest = spend_cache_manifest();
+    let initial = spend_fingerprint(&manifest);
+    let file = manifest
+        .global_files
+        .iter_mut()
+        .find(|file| file.table == "agg_task_usage")
+        .unwrap();
+    file.generation += 1;
+    assert_ne!(spend_fingerprint(&manifest), initial);
+}
+
+#[test]
+fn price_publications_refresh_spend_in_the_foreground() {
+    let manifest = spend_cache_manifest();
+    let inputs = spend_cache_inputs(&manifest);
+    let window = Window::parse(&BTreeMap::new(), NOW_MS).unwrap();
+    let initial = SpendLookup {
+        window: &window,
+        inputs: &inputs,
+        now: NOW_MS,
+        default: true,
+    };
+
+    for table in [None, Some("dim_price"), Some("dim_price_override")] {
+        let cache = Arc::new(Mutex::new(SpendCache::default()));
+        assert_eq!(load_spend_snapshot(&cache, initial, || 1), Ok(json!("1")));
+        let mut published = manifest.clone();
+        published.generation = 2;
+        if let Some(table) = table {
+            let file = published
+                .global_files
+                .iter_mut()
+                .find(|file| file.table == table)
+                .unwrap();
+            file.generation = 2;
+        } else {
+            published.active_price_version = Some("version-2".into());
+        }
+        let updated = spend_cache_inputs(&published);
+        assert_ne!(updated.price_fingerprint, inputs.price_fingerprint);
+        assert_eq!(updated.spend_fingerprint, inputs.spend_fingerprint);
+        let lookup = SpendLookup {
+            inputs: &updated,
+            now: NOW_MS + 1,
+            ..initial
+        };
+        assert!(SpendCache::lookup(&cache, lookup).unwrap().is_none());
+
+        published.global_files[0].generation = 2;
+        let both_changed = spend_cache_inputs(&published);
+        assert_ne!(both_changed.spend_fingerprint, inputs.spend_fingerprint);
+        assert!(
+            SpendCache::lookup(
+                &cache,
+                SpendLookup {
+                    inputs: &both_changed,
+                    ..lookup
+                }
+            )
+            .unwrap()
+            .is_none()
+        );
+
+        assert_eq!(
+            load_spend_snapshot(&cache, lookup, || published.generation),
+            Ok(json!("2"))
+        );
+        assert!(!cache.lock().unwrap().bg_refresh_in_flight);
+    }
+}
+
+#[test]
+fn non_spend_publications_reuse_spend_and_routes_without_queries() {
+    let mut manifest = spend_cache_manifest();
+    let inputs = spend_cache_inputs(&manifest);
+    let now = NOW_MS;
+    let window = Window::parse(&BTreeMap::new(), now).unwrap();
+    let lookup = SpendLookup {
+        window: &window,
+        inputs: &inputs,
+        now,
+        default: true,
+    };
+    let cache = Arc::new(Mutex::new(SpendCache::default()));
+    assert_eq!(
+        load_spend_snapshot(&cache, lookup, || manifest.generation),
+        Ok(json!("1"))
+    );
+    let routes = SpendCache::load_routes(
+        &cache,
+        &inputs,
+        now,
+        || Ok(now),
+        || Ok(serde_json::from_value(json!({"sessions": null, "step_count": 0})).unwrap()),
+    )
+    .unwrap();
+
+    for table in ["fact_t3_wait", "fact_label"] {
+        manifest.generation += 1;
+        let file = manifest
+            .global_files
+            .iter_mut()
+            .find(|file| file.table == table)
+            .unwrap();
+        file.generation = manifest.generation;
+        file.path = format!("{table}/g{}.parquet", manifest.generation);
+        manifest.global_files.reverse();
+        let updated = spend_cache_inputs(&manifest);
+        assert_eq!(updated.spend_fingerprint, inputs.spend_fingerprint);
+        assert_eq!(updated.price_fingerprint, inputs.price_fingerprint);
+        let lookup = SpendLookup {
+            inputs: &updated,
+            now: now + 1,
+            ..lookup
+        };
+        assert!(matches!(
+            SpendCache::lookup(&cache, lookup).unwrap(),
+            Some(SpendHit::Fresh(_))
+        ));
+        assert_eq!(
+            load_spend_snapshot(&cache, lookup, || panic!("queried spend on cache hit")),
+            Ok(json!("1"))
+        );
+        let hit = SpendCache::load_routes(
+            &cache,
+            &updated,
+            lookup.now,
+            || panic!("evaluated clock on route cache hit"),
+            || panic!("queried routes on cache hit"),
+        )
+        .unwrap();
+        assert!(Arc::ptr_eq(&routes, &hit));
+    }
+}
+
+#[test]
+fn spend_serves_recent_stale_windows_during_one_background_refresh() {
+    use std::sync::mpsc;
+
+    let mut manifest = spend_cache_manifest();
+    let inputs = spend_cache_inputs(&manifest);
+    let window = Window::parse(&BTreeMap::new(), NOW_MS).unwrap();
+    let week = Window::parse(&BTreeMap::from([("range".into(), "7d".into())]), NOW_MS).unwrap();
+    let cache = Arc::new(Mutex::new(SpendCache::default()));
+    let initial = SpendLookup {
+        window: &window,
+        inputs: &inputs,
+        now: NOW_MS,
+        default: true,
+    };
+    for lookup in [
+        initial,
+        SpendLookup {
+            window: &week,
+            default: false,
+            ..initial
+        },
+    ] {
+        assert_eq!(load_spend_snapshot(&cache, lookup, || 1), Ok(json!("1")));
+    }
+
+    manifest.generation = 2;
+    manifest.global_files[0].generation = 2;
+    let updated = spend_cache_inputs(&manifest);
+    assert_ne!(updated.spend_fingerprint, inputs.spend_fingerprint);
+    let lookup = SpendLookup {
+        inputs: &updated,
+        now: NOW_MS + SPEND_STALE_MAX_MS,
+        ..initial
+    };
+    let Some(SpendHit::Stale(stale, Some(refresh))) = SpendCache::lookup(&cache, lookup).unwrap()
+    else {
+        panic!("expected a stale hit with a refresh");
+    };
+    let (entered, waiting) = mpsc::channel();
+    let (resume, paused) = mpsc::channel();
+    let worker = {
+        let cache = Arc::clone(&cache);
+        let (window, updated) = (window.clone(), updated.clone());
+        refresh
+            .spawn(move || {
+                let lookup = SpendLookup {
+                    window: &window,
+                    inputs: &updated,
+                    now: NOW_MS + SPEND_STALE_MAX_MS,
+                    default: true,
+                };
+                assert_eq!(
+                    load_spend_snapshot(&cache, lookup, || {
+                        entered.send(()).unwrap();
+                        paused.recv_timeout(Duration::from_secs(5)).unwrap();
+                        2
+                    }),
+                    Ok(json!("2"))
+                );
+            })
+            .unwrap()
+    };
+    waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(stale.stale_response(), Ok(json!("1")));
+    for lookup in [
+        lookup,
+        SpendLookup {
+            window: &week,
+            default: false,
+            ..lookup
+        },
+    ] {
+        let Some(SpendHit::Stale(stale, None)) = SpendCache::lookup(&cache, lookup).unwrap() else {
+            panic!("expected a stale hit while the refresh was running");
+        };
+        assert_eq!(stale.stale_response(), Ok(json!("1")));
+    }
+    resume.send(()).unwrap();
+    worker.join().unwrap();
+    assert!(!cache.lock().unwrap().bg_refresh_in_flight);
+    let Some(SpendHit::Fresh(fresh)) = SpendCache::lookup(&cache, lookup).unwrap() else {
+        panic!("expected the refreshed response");
+    };
+    assert_eq!(fresh.stale_response(), Ok(json!("2")));
+}
+
+#[test]
+fn spend_loads_in_foreground_without_a_compatible_recent_entry() {
+    let mut manifest = spend_cache_manifest();
+    let date = date_key(NOW_MS);
+    manifest.partitions.insert(
+        date.clone(),
+        PartitionRef {
+            partition_version: 1,
+            live_map: String::new(),
+            manifest_path: String::new(),
+        },
+    );
+    let inputs = spend_cache_inputs(&manifest);
+    manifest
+        .partitions
+        .get_mut(&date)
+        .unwrap()
+        .partition_version = 2;
+    let updated = spend_cache_inputs(&manifest);
+    assert_ne!(updated.spend_fingerprint, inputs.spend_fingerprint);
+    let params = BTreeMap::new();
+    let window = Window::parse(&params, NOW_MS).unwrap();
+    let week = Window::parse(&BTreeMap::from([("range".into(), "7d".into())]), NOW_MS).unwrap();
+    let lookup = SpendLookup {
+        window: &window,
+        inputs: &updated,
+        now: NOW_MS + 1,
+        default: true,
+    };
+    let host = SpendInputs {
+        hosts: json!({"fixture-origin": "fixture-host"}),
+        ..updated.clone()
+    };
+    let quota = SpendInputs {
+        quota: Some(json!({})),
+        ..updated.clone()
+    };
+    let edge = lookup.boundary_ms();
+    let cases = [
+        (None, lookup),
+        (
+            Some(NOW_MS),
+            SpendLookup {
+                now: NOW_MS + SPEND_STALE_MAX_MS + 1,
+                ..lookup
+            },
+        ),
+        (
+            Some(edge - 1),
+            SpendLookup {
+                now: edge,
+                ..lookup
+            },
+        ),
+        (
+            Some(NOW_MS),
+            SpendLookup {
+                window: &week,
+                default: false,
+                ..lookup
+            },
+        ),
+        (
+            Some(NOW_MS),
+            SpendLookup {
+                inputs: &host,
+                ..lookup
+            },
+        ),
+        (
+            Some(NOW_MS),
+            SpendLookup {
+                inputs: &quota,
+                ..lookup
+            },
+        ),
+    ];
+    for (cached_at, lookup) in cases {
+        let cache = Arc::new(Mutex::new(SpendCache::default()));
+        if let Some(now) = cached_at {
+            let prior = SpendLookup {
+                window: &window,
+                inputs: &inputs,
+                now,
+                default: true,
+            };
+            assert_eq!(load_spend_snapshot(&cache, prior, || 1), Ok(json!("1")));
+        }
+        assert!(SpendCache::lookup(&cache, lookup).unwrap().is_none());
+        let requester = thread::current().id();
+        let response = load_spend_snapshot(&cache, lookup, || {
+            assert_eq!(thread::current().id(), requester);
+            2
+        });
+        assert_eq!(response, Ok(json!("2")));
+        assert!(!cache.lock().unwrap().bg_refresh_in_flight);
+    }
+}
+
+#[test]
+fn spend_does_not_cache_a_failed_render() {
+    let cache = Mutex::new(SpendCache::default());
+    let inputs = spend_cache_inputs(&spend_cache_manifest());
+    let window = Window::parse(&BTreeMap::new(), NOW_MS).unwrap();
+    let lookup = SpendLookup {
+        window: &window,
+        inputs: &inputs,
+        now: NOW_MS,
+        default: true,
+    };
+    let error = unavailable("report");
+    assert_eq!(
+        SpendCache::load(
+            &cache,
+            lookup,
+            SpendTiming::new(Instant::now(), 0),
+            || Ok(NOW_MS),
+            |_| Ok(SpendResult::from_query(snapshot_result(1, false)).unwrap()),
+            |_, _| Err(error.clone().into()),
+        ),
+        Err(error.into())
+    );
+    assert!(cache.lock().unwrap().default.is_none());
+    assert_eq!(load_spend_snapshot(&cache, lookup, || 2), Ok(json!("2")));
+}
+
+#[test]
+fn refreshing_an_explicit_spend_window_replaces_its_prior_snapshot() {
+    let mut inputs = spend_cache_inputs(&spend_cache_manifest());
+    let today = Window::parse(&BTreeMap::new(), NOW_MS).unwrap();
+    let week = Window::parse(&BTreeMap::from([("range".into(), "7d".into())]), NOW_MS).unwrap();
+    let cache = Mutex::new(SpendCache::default());
+    assert_eq!(
+        load_spend_snapshot(
+            &cache,
+            SpendLookup {
+                window: &today,
+                inputs: &inputs,
+                now: NOW_MS,
+                default: false,
+            },
+            || 1
+        ),
+        Ok(json!("1"))
+    );
+
+    for generation in 1..=17 {
+        assert_eq!(
+            load_spend_snapshot(
+                &cache,
+                SpendLookup {
+                    window: &week,
+                    inputs: &inputs,
+                    now: NOW_MS,
+                    default: false,
+                },
+                || generation,
+            ),
+            Ok(json!(generation.to_string()))
+        );
+        inputs.spend_fingerprint += 1;
+    }
+
+    let cache = cache.lock().unwrap();
+    assert_eq!(cache.windows.len(), 2);
+    assert_eq!(cache.windows.front().unwrap().0, today);
+}
+
 #[test]
 fn spend_routes_reuse_across_windows_and_refresh_on_snapshot_and_time_changes() {
     use std::cell::Cell;
 
     let cache = Mutex::new(SpendCache::default());
     let mut inputs = SpendInputs {
-        generation: 7,
+        price_fingerprint: 7,
+        spend_fingerprint: 7,
         hosts: json!({"origin": "host"}),
         quota: None,
     };
@@ -1532,12 +2497,14 @@ fn spend_routes_reuse_across_windows_and_refresh_on_snapshot_and_time_changes() 
     let load = |range: &str, now, inputs: &SpendInputs| {
         let params = BTreeMap::from([("range".to_owned(), range.to_owned())]);
         let window = Window::parse(&params, now).unwrap();
-        SpendCache::load(
+        load_cached_spend(
             &cache,
-            &window,
-            inputs,
-            now,
-            false,
+            SpendLookup {
+                window: &window,
+                inputs,
+                now,
+                default: false,
+            },
             || Ok(now),
             || {
                 let payload = SpendCache::load_routes(
@@ -1554,7 +2521,7 @@ fn spend_routes_reuse_across_windows_and_refresh_on_snapshot_and_time_changes() 
                     },
                 )?;
                 let mut result = SpendResult::from_query(QueryResult {
-                    snapshot: inputs.generation.to_string(),
+                    snapshot: "7".into(),
                     asi_schema_version: 10,
                     columns: vec![],
                     row_count: 0,
@@ -1571,7 +2538,7 @@ fn spend_routes_reuse_across_windows_and_refresh_on_snapshot_and_time_changes() 
         .unwrap()
     };
 
-    let now = NOW_MS + 12 * UTC_HOUR_MS - 1000;
+    let now = NOW_MS + 12 * HOUR_MS - 1000;
     let today = load("today", now, &inputs);
     let week = load("7d", now, &inputs);
     assert!(Arc::ptr_eq(
@@ -1583,13 +2550,16 @@ fn spend_routes_reuse_across_windows_and_refresh_on_snapshot_and_time_changes() 
     inputs.hosts = json!({"origin": "other-host"});
     load("30d", now, &inputs);
     assert_eq!(count.get(), 2);
-    inputs.generation += 1;
+    inputs.spend_fingerprint += 1;
     load("30d", now, &inputs);
     assert_eq!(count.get(), 3);
-    load("90d", now + 1_000, &inputs);
+    inputs.price_fingerprint += 1;
+    load("30d", now, &inputs);
     assert_eq!(count.get(), 4);
-    load("today", now + 1_000 + SPEND_REUSE_MS, &inputs);
+    load("90d", now + 1_000, &inputs);
     assert_eq!(count.get(), 5);
+    load("today", now + 1_000 + SPEND_REUSE_MS, &inputs);
+    assert_eq!(count.get(), 6);
 }
 
 #[test]
@@ -1598,7 +2568,8 @@ fn spend_routes_remove_flights_and_recover_after_panics_and_errors() {
 
     let cache = Mutex::new(SpendCache::default());
     let inputs = SpendInputs {
-        generation: 1,
+        price_fingerprint: 1,
+        spend_fingerprint: 1,
         hosts: Value::Null,
         quota: None,
     };
@@ -1634,46 +2605,41 @@ fn spend_routes_remove_flights_and_recover_after_panics_and_errors() {
     assert!(cache.lock().unwrap().route_flights.is_empty());
 }
 
-#[test]
-fn parameterized_spend_queries_coalesce_and_reuse_from_completion() {
-    use std::{
-        sync::{
-            Barrier,
-            atomic::{AtomicUsize, Ordering},
-        },
-        time::{Duration, Instant},
-    };
+fn wait_for_spend_waiters(cache: &Mutex<SpendCache>, count: usize) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !cache
+        .lock()
+        .unwrap()
+        .flights
+        .first()
+        .is_some_and(|flight| flight.waiters.load(Ordering::Relaxed) == count)
+    {
+        assert!(
+            Instant::now() < deadline,
+            "callers did not join the spend flight"
+        );
+        thread::sleep(Duration::from_millis(1));
+    }
+}
 
+#[test]
+fn parameterized_spend_responses_coalesce_and_reuse_from_completion() {
     let cache = Mutex::new(SpendCache::default());
     let inputs = SpendInputs {
-        generation: 7,
+        price_fingerprint: 7,
+        spend_fingerprint: 7,
         hosts: Value::Null,
         quota: None,
     };
     let params = BTreeMap::from([("range".to_owned(), "7d".to_owned())]);
     let window = Window::parse(&params, NOW_MS).unwrap();
     let count = AtomicUsize::new(0);
+    let renders = AtomicUsize::new(0);
     let callers_count = 8;
     let barrier = Barrier::new(callers_count);
     let completed = NOW_MS + 4_000;
     let query = || {
-        if count.fetch_add(1, Ordering::SeqCst) == 0 {
-            // Keep the query in flight until every caller has joined it.
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while !cache
-                .lock()
-                .unwrap()
-                .flights
-                .first()
-                .is_some_and(|flight| Arc::strong_count(flight) > callers_count)
-            {
-                assert!(
-                    Instant::now() < deadline,
-                    "callers did not join the spend flight"
-                );
-                std::thread::yield_now();
-            }
-        }
+        count.fetch_add(1, Ordering::SeqCst);
         Ok(SpendResult::from_query(QueryResult {
             snapshot: "7".to_owned(),
             asi_schema_version: 10,
@@ -1686,37 +2652,56 @@ fn parameterized_spend_queries_coalesce_and_reuse_from_completion() {
         })
         .unwrap())
     };
-    let entry = std::thread::scope(|scope| {
+    thread::scope(|scope| {
         let mut callers = Vec::new();
         for _ in 0..callers_count {
             callers.push(scope.spawn(|| {
                 barrier.wait();
                 SpendCache::load(
                     &cache,
-                    &window,
-                    &inputs,
-                    NOW_MS,
-                    false,
+                    SpendLookup {
+                        window: &window,
+                        inputs: &inputs,
+                        now: NOW_MS,
+                        default: false,
+                    },
+                    SpendTiming::new(Instant::now(), 0),
                     || Ok(completed),
-                    query,
+                    |_| query(),
+                    |entry, _| {
+                        renders.fetch_add(1, Ordering::SeqCst);
+                        wait_for_spend_waiters(&cache, callers_count - 1);
+                        Ok(json!({"snapshot": entry.result.query.snapshot}))
+                    },
                 )
                 .unwrap()
             }));
         }
-        let entry = callers.pop().unwrap().join().unwrap();
         for caller in callers {
-            assert!(Arc::ptr_eq(&entry, &caller.join().unwrap()));
+            assert_eq!(caller.join().unwrap(), json!({"snapshot": "7"}));
         }
-        entry
     });
     assert_eq!(count.load(Ordering::SeqCst), 1);
+    assert_eq!(renders.load(Ordering::SeqCst), 1);
+    let entry = Arc::clone(&cache.lock().unwrap().windows[0].1);
     let load = |inputs: &SpendInputs, now| {
-        SpendCache::load(&cache, &window, inputs, now, false, || Ok(now), query).unwrap()
+        load_cached_spend(
+            &cache,
+            SpendLookup {
+                window: &window,
+                inputs,
+                now,
+                default: false,
+            },
+            || Ok(now),
+            query,
+        )
+        .unwrap()
     };
     let expiry = completed + SPEND_REUSE_MS;
     assert!(Arc::ptr_eq(&entry, &load(&inputs, expiry - 1)));
     let changed = SpendInputs {
-        generation: 8,
+        spend_fingerprint: 8,
         ..inputs.clone()
     };
     assert!(!Arc::ptr_eq(&entry, &load(&changed, expiry - 1)));
@@ -1725,19 +2710,87 @@ fn parameterized_spend_queries_coalesce_and_reuse_from_completion() {
 }
 
 #[test]
+fn spend_flight_shares_errors_and_wakes_waiters_if_the_leader_panics() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    let cache = Mutex::new(SpendCache::default());
+    let inputs = SpendInputs {
+        price_fingerprint: 1,
+        spend_fingerprint: 1,
+        hosts: Value::Null,
+        quota: None,
+    };
+    let window = Window::parse(&BTreeMap::new(), NOW_MS).unwrap();
+    let callers_count = 4;
+    for panics in [false, true] {
+        let count = AtomicUsize::new(0);
+        let barrier = Barrier::new(callers_count);
+        let expected = unavailable(if panics { "report" } else { "store_busy" });
+        let call = || {
+            barrier.wait();
+            catch_unwind(AssertUnwindSafe(|| {
+                SpendCache::load(
+                    &cache,
+                    SpendLookup {
+                        window: &window,
+                        inputs: &inputs,
+                        now: NOW_MS,
+                        default: true,
+                    },
+                    SpendTiming::new(Instant::now(), 0),
+                    || panic!("clock after a failed query"),
+                    |_| {
+                        count.fetch_add(1, Ordering::SeqCst);
+                        wait_for_spend_waiters(&cache, callers_count - 1);
+                        assert!(!panics, "leader panicked");
+                        Err(expected.clone().into())
+                    },
+                    |_, _| panic!("render after a failed query"),
+                )
+            }))
+        };
+        let unwound = thread::scope(|scope| {
+            let callers: Vec<_> = (0..callers_count).map(|_| scope.spawn(call)).collect();
+            let mut unwound = 0;
+            for caller in callers {
+                match caller.join().unwrap() {
+                    Ok(response) => assert_eq!(response, Err(expected.clone().into())),
+                    Err(_) => unwound += 1,
+                }
+            }
+            unwound
+        });
+        assert_eq!(unwound, usize::from(panics));
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+        assert!(cache.lock().unwrap().flights.is_empty());
+    }
+}
+
+#[test]
 fn spend_cache_removes_a_flight_when_query_or_clock_panics() {
     use std::panic::{AssertUnwindSafe, catch_unwind};
 
     let cache = Mutex::new(SpendCache::default());
     let inputs = SpendInputs {
-        generation: 1,
+        price_fingerprint: 1,
+        spend_fingerprint: 1,
         hosts: Value::Null,
         quota: None,
     };
     let window = Window::parse(&BTreeMap::new(), NOW_MS).unwrap();
     let load = |clock: fn() -> Result<i64, Value>,
                 query: fn() -> Result<SpendResult, ReportError>| {
-        SpendCache::load(&cache, &window, &inputs, NOW_MS, true, clock, query)
+        load_cached_spend(
+            &cache,
+            SpendLookup {
+                window: &window,
+                inputs: &inputs,
+                now: NOW_MS,
+                default: true,
+            },
+            clock,
+            query,
+        )
     };
     let query = || {
         Ok(SpendResult::from_query(QueryResult {
@@ -1771,12 +2824,13 @@ fn spend_cache_removes_a_flight_when_query_or_clock_panics() {
 #[test]
 fn spend_cache_expires_at_calendar_and_quota_edges() {
     let inputs = SpendInputs {
-        generation: 1,
+        price_fingerprint: 1,
+        spend_fingerprint: 1,
         hosts: Value::Null,
         quota: None,
     };
     let quota_edge = NOW_MS + 15_000;
-    let observed = chrono::DateTime::from_timestamp_millis(quota_edge - UTC_HOUR_MS - 1).unwrap();
+    let observed = chrono::DateTime::from_timestamp_millis(quota_edge - HOUR_MS - 1).unwrap();
     let with_quota = SpendInputs {
         quota: Some(json!({"fetched_at_utc": observed.to_rfc3339()})),
         ..inputs.clone()
@@ -1797,18 +2851,20 @@ fn spend_cache_expires_at_calendar_and_quota_edges() {
     let empty = BTreeMap::new();
     let offset_hour = BTreeMap::from([("tz".into(), "+05:30".into())]);
     for (params, inputs, edge) in [
-        (&empty, &inputs, NOW_MS + UTC_HOUR_MS),
-        (&offset_hour, &inputs, NOW_MS + UTC_HOUR_MS / 2),
+        (&empty, &inputs, NOW_MS + HOUR_MS),
+        (&offset_hour, &inputs, NOW_MS + HOUR_MS / 2),
         (&empty, &with_quota, quota_edge),
     ] {
         let cache = Mutex::new(SpendCache::default());
         let load = |now, completed| {
-            SpendCache::load(
+            load_cached_spend(
                 &cache,
-                &Window::parse(params, now).unwrap(),
-                inputs,
-                now,
-                params.is_empty(),
+                SpendLookup {
+                    window: &Window::parse(params, now).unwrap(),
+                    inputs,
+                    now,
+                    default: params.is_empty(),
+                },
                 || Ok(completed),
                 query,
             )
@@ -1818,11 +2874,11 @@ fn spend_cache_expires_at_calendar_and_quota_edges() {
         assert_eq!(entry.expiry_ms, edge);
         assert!(Arc::ptr_eq(&entry, &load(edge - 1, edge - 1)));
         assert!(!Arc::ptr_eq(&entry, &load(edge, edge)));
-        let crossed = load(edge + UTC_HOUR_MS - 1, edge + UTC_HOUR_MS);
+        let crossed = load(edge + HOUR_MS - 1, edge + HOUR_MS);
         if inputs.quota.is_none() {
             assert!(!Arc::ptr_eq(
                 &crossed,
-                &load(edge + UTC_HOUR_MS, edge + UTC_HOUR_MS)
+                &load(edge + HOUR_MS, edge + HOUR_MS)
             ));
         }
     }
@@ -1832,14 +2888,17 @@ fn spend_cache_expires_at_calendar_and_quota_edges() {
 fn parameterized_spend_cache_keeps_recently_used_windows() {
     let mut cache = SpendCache::default();
     let inputs = SpendInputs {
-        generation: 1,
+        price_fingerprint: 1,
+        spend_fingerprint: 1,
         hosts: Value::Null,
         quota: None,
     };
     let entry = Arc::new(CachedSpend {
         inputs: inputs.clone(),
+        started: Instant::now(),
         evaluated_ms: NOW_MS,
         expiry_ms: NOW_MS + 10,
+        boundary_ms: NOW_MS + 10,
         result: SpendResult::from_query(QueryResult {
             asi_schema_version: semon_asi::schema::ASI_SCHEMA_VERSION,
             snapshot: "1".into(),
@@ -1924,4 +2983,274 @@ fn truncated_snapshot_does_not_refresh_even_if_generation_drifted() {
     .unwrap_err();
     assert_eq!(error, unavailable("snapshot"));
     assert_eq!(attempts, 1);
+}
+
+#[test]
+fn published_spend_uses_a_fixed_watermark_through_utc_rollover() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(FIXTURE).unwrap();
+    register_fixture_spend(&db);
+    let manifest = Manifest::empty();
+    let inputs = SpendInputs {
+        price_fingerprint: 0,
+        spend_fingerprint: 0,
+        hosts: Value::Null,
+        quota: None,
+    };
+    let midnight = NOW_MS + 12 * HOUR_MS;
+    let as_of = midnight - 15 * 60 * 1000;
+    let render = |evaluated_at, params: BTreeMap<String, String>| {
+        let clock = SpendClock {
+            evaluated_at,
+            as_of,
+        };
+        let window = Window::parse(&params, evaluated_at).unwrap();
+        let request = spend_request_at(clock, &inputs, &manifest, &window);
+        assert!(request.query.len() <= query::MAX_SQL_BYTES);
+        query::check_sql(&db, &request.query).unwrap();
+        let result = SpendResult::from_query(run_fixture_query(&db, request)).unwrap();
+        let billing = analytics_magpie::Billing::default();
+        let report = render_spend_at(&result, &window, clock, None, None, &billing).unwrap();
+        crate::analytics_spend_snapshots::freshness(report, evaluated_at, as_of)
+    };
+    let before = render(midnight - 1, BTreeMap::new());
+    let boundary = render(midnight, BTreeMap::new());
+    let after = render(midnight + 1000, BTreeMap::new());
+    assert!(before["totals"]["today"]["total_tokens"].as_u64().unwrap() > 0);
+    assert_eq!(after["totals"]["today"]["total_tokens"], 0);
+    assert_eq!(after["hourly_attribution"], json!([]));
+    assert_eq!(after["as_of"], before["as_of"]);
+    assert_ne!(after["evaluated_at"], before["evaluated_at"]);
+    assert_eq!(boundary["snapshot_age_seconds"], 900);
+    assert_eq!(boundary["stale"], false);
+    assert_eq!(after["snapshot_age_seconds"], 901);
+    assert_eq!(after["stale"], true);
+    assert_eq!(after["window"]["start"], json!(timestamp(midnight)));
+    assert_eq!(after["window"]["end"], json!(timestamp(as_of)));
+
+    let dated_params = BTreeMap::from([("date".into(), "2026-12-03".into())]);
+    let dated = render(midnight + 1000, dated_params.clone());
+    let window = Window::parse(&dated_params, midnight + 1000).unwrap();
+    assert!(Canonical::of(&window).is_none());
+    assert_eq!(dated["served_from"], "live_query");
+    assert_eq!(dated["window"]["end"], after["as_of"]);
+    assert_eq!(
+        dated["window"]["current"]["total_tokens"],
+        before["window"]["current"]["total_tokens"]
+    );
+}
+
+/// Check the vocabulary used by the additive spend schema without a runtime
+/// schema dependency. An added assertion keyword must be handled here.
+fn matches_spend_schema(value: &Value, schema: &Value, root: &Value) -> bool {
+    schema
+        .as_object()
+        .unwrap()
+        .iter()
+        .all(|(key, rule)| match key.as_str() {
+            "$schema" | "title" | "$defs" => true,
+            "$ref" => matches_spend_schema(
+                value,
+                root.pointer(rule.as_str().unwrap().strip_prefix('#').unwrap())
+                    .unwrap(),
+                root,
+            ),
+            "anyOf" => rule
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|schema| matches_spend_schema(value, schema, root)),
+            "const" => value == rule,
+            "enum" => rule.as_array().unwrap().contains(value),
+            "type" => {
+                let has_type = |kind: &Value| match kind.as_str().unwrap() {
+                    "object" => value.is_object(),
+                    "array" => value.is_array(),
+                    "string" => value.is_string(),
+                    "number" => value.is_number(),
+                    "integer" => value.as_i64().is_some() || value.as_u64().is_some(),
+                    "boolean" => value.is_boolean(),
+                    "null" => value.is_null(),
+                    kind => panic!("unsupported spend schema type {kind}"),
+                };
+                rule.as_array()
+                    .map_or_else(|| has_type(rule), |kinds| kinds.iter().any(has_type))
+            }
+            "required" => rule
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|key| value.get(key.as_str().unwrap()).is_some()),
+            "properties" => rule.as_object().unwrap().iter().all(|(key, schema)| {
+                value
+                    .get(key)
+                    .is_none_or(|item| matches_spend_schema(item, schema, root))
+            }),
+            "items" => value.as_array().is_none_or(|items| {
+                items
+                    .iter()
+                    .all(|item| matches_spend_schema(item, rule, root))
+            }),
+            "minimum" => value.as_f64().is_none_or(|v| v >= rule.as_f64().unwrap()),
+            "minItems" => value
+                .as_array()
+                .is_none_or(|v| v.len() as u64 >= rule.as_u64().unwrap()),
+            "maxItems" => value
+                .as_array()
+                .is_none_or(|v| v.len() as u64 <= rule.as_u64().unwrap()),
+            "pattern" if rule == "Z$" => value.as_str().unwrap().ends_with('Z'),
+            "format" if rule == "date-time" => {
+                chrono::DateTime::parse_from_rfc3339(value.as_str().unwrap()).is_ok()
+            }
+            _ => panic!("unsupported spend schema assertion {key}={rule}"),
+        })
+}
+
+#[test]
+fn published_spend_files_match_the_golden_envelopes_and_additive_schema() {
+    use crate::analytics_spend_snapshots::{Envelope, publish};
+
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(FIXTURE).unwrap();
+    db.execute_batch(
+        "DELETE FROM fact_step WHERE step_uid NOT IN ('midnight', 'proxy', 'unpriced');
+         UPDATE fact_step SET exact_usd = 7.0 WHERE step_uid = 'midnight';
+         UPDATE fact_step SET ts = TIMESTAMP '2026-12-03 01:10:00',
+             model_key = 'group/auto-gpt-6.1-sol', proxy_usd = 14.0
+         WHERE step_uid = 'proxy';
+         UPDATE fact_step SET ts = TIMESTAMP '2026-12-03 01:15:00',
+             model_key = 'claude-opus-5-5', input_tokens = 1000000, proxy_usd = 2.1
+         WHERE step_uid = 'unpriced';
+         INSERT INTO fact_step SELECT * REPLACE (
+             'missing-rate' AS step_uid, TIMESTAMP '2026-12-03 01:20:00' AS ts,
+             'unknown-model' AS model_key, 16 AS input_tokens, false AS cache_unknown,
+             NULL AS exact_usd
+         ) FROM fact_step WHERE step_uid = 'midnight';
+         INSERT INTO fact_step SELECT * REPLACE (
+             'prior-' || step_uid AS step_uid, ts - INTERVAL '1 day' AS ts, '2026-12-02' AS dt
+         ) FROM fact_step;
+         DELETE FROM fact_turn WHERE turn_uid <> 'managed';
+         UPDATE fact_turn SET started_at = TIMESTAMP '2026-12-03 00:30:00', usd_est = 7.0;
+         INSERT INTO fact_turn SELECT * REPLACE (
+             'prior-turn' AS turn_uid, 'prior-run' AS run_id,
+             started_at - INTERVAL '1 day' AS started_at, '2026-12-02' AS dt
+         ) FROM fact_turn;",
+    )
+    .unwrap();
+    register_fixture_spend(&db);
+    let root = tempfile::tempdir().unwrap();
+    let mut manifest = Manifest::empty();
+    manifest.generation = 1;
+    let analytics = root.path().join("analytics");
+    fs::create_dir(&analytics).unwrap();
+    fs::write(
+        analytics.join("manifest.json"),
+        serde_json::to_vec(&manifest).unwrap(),
+    )
+    .unwrap();
+    let lock = semon_asi::WriterLock::acquire(root.path()).unwrap();
+    let evaluated_at = "2026-12-03T01:30:00.000Z";
+    let generated_at = "2026-12-03T01:30:02.000Z";
+    let evaluated_ms = chrono::DateTime::parse_from_rfc3339(evaluated_at)
+        .unwrap()
+        .timestamp_millis();
+    lock.write_materialize_watermark(evaluated_ms).unwrap();
+    let watermark = MaterializeWatermark::matched(root.path(), &manifest)
+        .unwrap()
+        .unwrap();
+    let clock = SpendClock {
+        evaluated_at: evaluated_ms,
+        as_of: watermark.as_of_ms,
+    };
+    let inputs = SpendInputs {
+        price_fingerprint: 0,
+        spend_fingerprint: 0,
+        hosts: Value::Null,
+        quota: None,
+    };
+    let route_steps = spend_routes(&run_fixture_query(
+        &db,
+        spend_routes_request_at(clock, &inputs, &manifest),
+    ))
+    .unwrap();
+    let mut routes = analytics_spend::RouteInputs::new(route_steps);
+    let reports = Canonical::ALL.map(|key| {
+        let window = key.window(clock.evaluated_at).unwrap();
+        let result = SpendResult::from_query(run_fixture_query(
+            &db,
+            spend_request_at(clock, &inputs, &manifest, &window),
+        ))
+        .unwrap();
+        if matches!(key, Canonical::Today) {
+            routes.summarize(&result.detail);
+        }
+        let payload = render_spend_at(
+            &result,
+            &window,
+            clock,
+            None,
+            Some(routes.steps()),
+            &analytics_magpie::Billing::default(),
+        )
+        .unwrap();
+        (key, payload)
+    });
+    let envelopes = reports.map(|(key, payload)| {
+        (
+            key,
+            Envelope::new(&watermark, evaluated_at, generated_at, payload, &routes),
+        )
+    });
+    publish(root.path(), envelopes).unwrap();
+    let schema: Value = serde_json::from_str(include_str!(
+        "../../../docs/reference/schemas/analytics-spend-v2-additions.schema.json"
+    ))
+    .unwrap();
+    for (name, expected) in [
+        (
+            "today-utc.json",
+            include_str!("../../../docs/reference/fixtures/spend-v2/today-utc.json"),
+        ),
+        (
+            "7d-utc.json",
+            include_str!("../../../docs/reference/fixtures/spend-v2/7d-utc.json"),
+        ),
+        (
+            "30d-utc.json",
+            include_str!("../../../docs/reference/fixtures/spend-v2/30d-utc.json"),
+        ),
+    ] {
+        let path = analytics.join("published/spend").join(name);
+        let mut actual: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        let expected: Value = serde_json::from_str(expected).unwrap();
+        for envelope in [&actual, &expected] {
+            assert!(
+                matches_spend_schema(&envelope["payload"], &schema, &schema),
+                "{name}"
+            );
+        }
+
+        // DuckDB GROUP BY and list aggregates do not order the internal evidence.
+        let routes = &mut actual["route_inputs"];
+        let sessions = routes["route_steps"]["sessions"].as_array_mut().unwrap();
+        sessions.sort_by_cached_key(|session| session[1].as_str().unwrap().to_owned());
+        for session in sessions {
+            session[2]
+                .as_array_mut()
+                .unwrap()
+                .sort_by_cached_key(|step| step["response"].as_str().unwrap().to_owned());
+        }
+        for period in ["today", "prev_7d"] {
+            routes[period]
+                .as_array_mut()
+                .unwrap()
+                .sort_by_cached_key(|row| {
+                    (
+                        row["harness"].as_str().unwrap().to_owned(),
+                        row["model"].as_str().unwrap().to_owned(),
+                    )
+                });
+        }
+        assert_eq!(actual, expected, "{name}");
+    }
 }

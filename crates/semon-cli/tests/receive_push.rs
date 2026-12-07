@@ -1090,18 +1090,391 @@ fn pair_and_unpair_commands_store_replace_and_revoke_configuration() {
 }
 
 fn http(url: &str, path: &str, headers: &str, body: Option<&str>) -> String {
+    let method = if body.is_some() { "POST" } else { "GET" };
+    http_method(url, method, path, headers, body.unwrap_or(""))
+}
+
+fn http_method(url: &str, method: &str, path: &str, headers: &str, body: &str) -> String {
     use std::io::{Read, Write};
     let address = url.strip_prefix("http://").unwrap();
     let mut socket = std::net::TcpStream::connect(address).unwrap();
     socket
         .set_read_timeout(Some(Duration::from_secs(20)))
         .unwrap();
-    let method = if body.is_some() { "POST" } else { "GET" };
-    let body = body.unwrap_or("");
     write!(socket, "{method} {path} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\nContent-Length: {}\r\n{headers}\r\n{body}", body.len()).unwrap();
     let mut reply = String::new();
     socket.read_to_string(&mut reply).unwrap();
     reply
+}
+
+#[test]
+fn private_owner_log_push_api_and_privacy() {
+    use std::collections::BTreeSet;
+
+    use semon_push::{receiver::T3_TELEMETRY_FILE, wire::sha256_hex};
+    use semon_sessions::owner_log::{Kind, entry_id};
+    use serde_json::Value;
+
+    const LIST: &str = "/api/owner-log/entries";
+    const PUSH: &str = "/v1/push/owner-log";
+    const READ: &str = "fixture-owner-reader";
+    const PRIVATE_READ: &str = "fixture-owner-private-reader";
+    const MARK: &str = "fixture-owner-marker";
+    const BODY: &str = "  审阅 needle: \"asterisk*\"\n\n  exactly as typed  ";
+
+    fn bearer(secret: &str) -> String {
+        format!("Authorization: Bearer {secret}\r\n")
+    }
+
+    fn check(reply: &str, status: u16) -> Value {
+        assert!(reply.starts_with(&format!("HTTP/1.1 {status} ")), "{reply}");
+        assert!(reply.contains("\r\nCache-Control: no-store\r\n"));
+        serde_json::from_str(reply.split_once("\r\n\r\n").unwrap().1).unwrap()
+    }
+
+    fn stop_receiver(fixture: &mut Fixture) {
+        let mut receiver = fixture.receiver.take().unwrap();
+        receiver.kill().unwrap();
+        receiver.wait().unwrap();
+    }
+
+    let mut fixture = Fixture::new();
+    let token = pair_fixture(&fixture.dir());
+    fixture.write("token", token.as_bytes());
+    private(&fixture.path("token"));
+    let (viewer, _) =
+        semon_push::read_token::create(&fixture.dir(), semon_push::simple_pair::now().unwrap())
+            .unwrap();
+
+    let empty = json!({"version":1,"entries":[],"gaps":[]}).to_string();
+    let url = fixture.start_receiver();
+    check(&http(&url, LIST, &bearer(viewer.expose()), None), 404);
+    check(&http(&url, PUSH, &bearer(&token), Some(&empty)), 404);
+    stop_receiver(&mut fixture);
+
+    let db_path = fixture.path("t3.sqlite3");
+    let db = rusqlite::Connection::open(&db_path).unwrap();
+    db.execute_batch(include_str!(
+        "../../../tests/fixtures/compatibility/t3-telemetry.sql"
+    ))
+    .unwrap();
+    db.execute_batch(
+        r#"ALTER TABLE orchestration_v2_projection_messages ADD COLUMN streaming INTEGER NOT NULL DEFAULT 0;
+           ALTER TABLE orchestration_v2_projection_turn_items ADD COLUMN thread_id TEXT;
+           INSERT INTO orchestration_v2_projection_threads VALUES
+               ('thread-1', 'project-fixture', 'Fixture thread', '2000-01-01T00:00:00Z',
+                strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), '{}');
+           WITH RECURSIVE counts(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM counts WHERE n < 200)
+           INSERT INTO orchestration_v2_projection_messages
+           SELECT 'batch-' || n, 'thread-1', 'user', '2026-01-01T00:00:00Z',
+                  '{"createdBy":"user","creationSource":"mobile","text":"searchable batch fixture"}',
+                  NULL, 0 FROM counts;
+           INSERT INTO orchestration_v2_projection_messages VALUES
+               ('msg-2', 'thread-1', 'user', '2026-01-01T00:00:00Z',
+                '{"createdBy":"user","creationSource":"desktop","text":"searchable public needle"}', NULL, 0),
+               ('msg-3', 'thread-1', 'user', '2026-01-01T00:00:00Z',
+                '{"createdBy":"user","creationSource":"desktop","text":"","context":{"records":[
+                    {"kind":"preview-annotation","annotationId":"ann-1","comment":"preview fixture",
+                     "pageUrl":"https://example.test/","targetSummary":"main"}]}}', NULL, 0);
+           INSERT INTO orchestration_v2_projection_runtime_requests VALUES
+               ('req-1', 'thread-1', 'node-1', NULL, 'user_input', 'resolved',
+                '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', '{"answers":{"q":"card fixture"}}');"#,
+    ).unwrap();
+    db.execute(
+        "INSERT INTO orchestration_v2_projection_messages VALUES
+            ('msg-1', 'thread-1', 'user', '2026-01-01T00:00:00Z', ?1, NULL, 0)",
+        [json!({"createdBy":"user","creationSource":"web","text":BODY}).to_string()],
+    )
+    .unwrap();
+    db.execute_batch(
+        "UPDATE orchestration_v2_projection_messages
+            SET created_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE thread_id = 'thread-1';
+         UPDATE orchestration_v2_projection_runtime_requests
+            SET resolved_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE thread_id = 'thread-1';",
+    )
+    .unwrap();
+    drop(db);
+
+    let targets = fixture.path("targets.json");
+    semon_push::write_private(
+        &targets,
+        br#"{"threads":["thread-1"],"source_host":"host-a","source_env_id":"env-1"}"#,
+    )
+    .unwrap();
+    let config_path = fixture.path("owner-log.json");
+    let store_path = fixture.path("owner-log.sqlite3");
+    let mut config = json!({
+        "store_path":store_path,
+        "allowed_machines":["machine-aaaaaaaaaaaaaaaa"],
+        "tokens":[
+            {"id":"reader-1","sha256":sha256_hex(READ.as_bytes()),"scopes":["owner-log:read"]},
+            {"id":"reader-2","sha256":sha256_hex(PRIVATE_READ.as_bytes()),"scopes":["owner-log:read-private"]},
+            {"id":"mark-1","sha256":sha256_hex(MARK.as_bytes()),"scopes":["owner-log:mark-private"]}
+        ]
+    });
+    semon_push::write_private(&config_path, config.to_string().as_bytes()).unwrap();
+    let extra = ["--owner-log-config", config_path.to_str().unwrap()];
+    let push = |fixture: &Fixture, url: &str| {
+        fixture
+            .push_command(url)
+            .arg("--t3-db")
+            .arg(&db_path)
+            .arg("--owner-log-targets")
+            .arg(&targets)
+            .output()
+            .unwrap()
+    };
+    let url = fixture.start_receiver_with(&extra);
+    check(&http(&url, PUSH, &bearer(&token), Some(&empty)), 403);
+    let refused = push(&fixture, &url);
+    assert!(!refused.status.success());
+    assert!(stderr(&refused).contains("owner-log push refused (403)"));
+    let state_path = fixture.path("state/push.json");
+    let state: Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
+    assert!(state.get("owner_log_cursors").is_none());
+    stop_receiver(&mut fixture);
+
+    config["allowed_machines"] = json!(["machine-6754a9c1e83f27b4"]);
+    semon_push::write_private(&config_path, config.to_string().as_bytes()).unwrap();
+    let url = fixture.start_receiver_with(&extra);
+    assert_ok(
+        &push(&fixture, &url),
+        "owner log spanning two batch requests",
+    );
+    assert_ok(&push(&fixture, &url), "unchanged owner log");
+    let state_raw = fs::read_to_string(&state_path).unwrap();
+    let state: Value = serde_json::from_str(&state_raw).unwrap();
+    assert!(state["owner_log_cursors"]["env-1"]["thread-1"]["backfill_completed_at"].is_string());
+    assert!(!state_raw.contains("exactly as typed"));
+    let telemetry = String::from_utf8(fixture.copy(T3_TELEMETRY_FILE)).unwrap();
+    assert!(!telemetry.is_empty());
+    for sentinel in [
+        "exactly as typed",
+        "searchable batch fixture",
+        "preview fixture",
+        "card fixture",
+    ] {
+        assert!(!telemetry.contains(sentinel), "{sentinel}");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for path in [
+            &state_path,
+            &store_path,
+            &fixture.path("owner-log.sqlite3-wal"),
+            &fixture.path("owner-log.sqlite3-shm"),
+        ] {
+            assert_eq!(
+                fs::metadata(path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+    }
+
+    let read = bearer(READ);
+    let read_private = bearer(PRIVATE_READ);
+    let mark = bearer(MARK);
+    check(&http(&url, LIST, "", None), 401);
+    check(&http(&url, LIST, &bearer(viewer.expose()), None), 401);
+    check(&http(&url, LIST, &bearer(&token), None), 401);
+    check(&http(&url, LIST, &mark, None), 403);
+    let login = http(&url, &format!("/?t={}", viewer.expose()), "", None);
+    let cookie = login
+        .lines()
+        .find_map(|line| line.strip_prefix("Set-Cookie: "))
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap();
+    check(
+        &http(&url, LIST, &format!("Cookie: {cookie}\r\n"), None),
+        401,
+    );
+    check(
+        &http(&url, &format!("{LIST}?includePrivate=true"), &read, None),
+        403,
+    );
+    for query in [
+        "since=bad",
+        "until=bad",
+        "kind=other",
+        "limit=0",
+        "limit=201",
+        "limit=bad",
+        "cursor=broken",
+        "includePrivate=1",
+    ] {
+        check(&http(&url, &format!("{LIST}?{query}"), &read, None), 400);
+    }
+    let too_many = ["missing"; 201].join(",");
+    check(
+        &http(&url, &format!("{LIST}?ids={too_many}"), &read, None),
+        400,
+    );
+
+    let id = entry_id("env-1", "thread-1", Kind::Message, "msg-1");
+    let other = entry_id("env-1", "thread-1", Kind::Message, "msg-2");
+    let missing = entry_id("env-1", "thread-1", Kind::Message, "missing");
+    let show = format!("{LIST}/{id}");
+    let privacy = format!("{show}/privacy");
+    let read_path = |path: &str, credential: &str| check(&http(&url, path, credential, None), 200);
+    let original = read_path(&show, &read)["entry"].clone();
+    assert_eq!(original["text"], BODY);
+    assert_eq!(original["sha256"], sha256_hex(BODY.as_bytes()));
+    assert_eq!(original["private"], false);
+    assert!(original.get("cardAnswer").is_none());
+    assert!(original.get("previewAnnotation").is_none());
+    check(
+        &http_method(&url, "PUT", &privacy, &read, r#"{"private":true}"#),
+        403,
+    );
+    check(
+        &http_method(
+            &url,
+            "PUT",
+            &privacy,
+            &mark,
+            r#"{"private":true,"extra":false}"#,
+        ),
+        400,
+    );
+    check(
+        &http_method(&url, "PUT", &privacy, &mark, &" ".repeat(4097)),
+        413,
+    );
+    check(
+        &http_method(
+            &url,
+            "PUT",
+            &format!("{LIST}/{missing}/privacy"),
+            &mark,
+            r#"{"private":true}"#,
+        ),
+        404,
+    );
+    let marked = check(
+        &http_method(&url, "PUT", &privacy, &mark, r#"{"private":true}"#),
+        200,
+    );
+    assert_eq!(marked["private"], true);
+    assert!(marked["updatedAt"].is_string());
+    let hidden = check(&http(&url, &show, &read, None), 404);
+    assert_eq!(
+        hidden,
+        check(&http(&url, &format!("{LIST}/{missing}"), &read, None), 404)
+    );
+    assert_eq!(read_path(&show, &read_private)["entry"]["private"], true);
+    let ids = format!("{LIST}?ids={id},{other},{missing}");
+    let batch = read_path(&ids, &read);
+    assert_eq!(batch["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(batch["entries"][0]["entryId"], other);
+    assert_eq!(
+        read_path(&ids, &read_private)["entries"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    let ids_without_private = format!("{ids}&includePrivate=false");
+    assert_eq!(
+        read_path(&ids_without_private, &read_private)["entries"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    let needle = format!("{LIST}?q=%22needle%22");
+    assert_eq!(
+        read_path(&needle, &read)["entries"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        read_path(&needle, &read_private)["entries"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    let unicode = format!("{LIST}?q=%E5%AE%A1%E9%98%85");
+    assert!(
+        read_path(&unicode, &read)["entries"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        read_path(&unicode, &read_private)["entries"][0]["entryId"],
+        id
+    );
+    for q in ["%22", "AND+OR", "x%3Ay", "x-y", "%2A", "+%20+"] {
+        read_path(&format!("{LIST}?q={q}"), &read);
+    }
+    let cards = read_path(&format!("{LIST}?kind=card_answer&q=card"), &read);
+    assert_eq!(
+        cards["entries"][0]["cardAnswer"]["freeText"],
+        "card fixture"
+    );
+    let previews = read_path(&format!("{LIST}?kind=preview_annotation&q=preview"), &read);
+    assert_eq!(
+        previews["entries"][0]["previewAnnotation"]["selector"],
+        "main"
+    );
+
+    let mut after = String::new();
+    let mut seen = BTreeSet::new();
+    for _ in 0..6 {
+        let page = read_path(&format!("{LIST}?limit=50{after}"), &read);
+        assert_eq!(page["schema"], "semon-owner-log/v1");
+        assert_eq!(page["gapCount"], 1);
+        assert!(page["latestCapturedAt"].is_string());
+        for entry in page["entries"].as_array().unwrap() {
+            let entry = entry["entryId"].as_str().unwrap();
+            assert_ne!(entry, id);
+            assert!(seen.insert(entry.to_owned()));
+        }
+        let Some(cursor) = page["nextCursor"].as_str() else {
+            break;
+        };
+        after = format!("&cursor={cursor}");
+    }
+    assert_eq!(seen.len(), 203);
+    let gaps = read_path("/api/owner-log/gaps?limit=1", &read);
+    let gap = &gaps["gaps"][0];
+    assert_eq!(gap["reason"], "history_unavailable_or_compacted");
+    assert!(gap["recordedAt"].is_string());
+    let after_gap = read_path("/api/owner-log/gaps?since=9999-01-01T00%3A00%3A00Z", &read);
+    assert!(after_gap["gaps"].as_array().unwrap().is_empty());
+
+    let mut replay = original.clone();
+    let object = replay.as_object_mut().unwrap();
+    object.remove("private");
+    object.remove("capturedAt");
+    object.insert("text".into(), json!("replacement fixture"));
+    object.insert("sha256".into(), json!(sha256_hex(b"replacement fixture")));
+    let mut gap_replay = gap.clone();
+    gap_replay.as_object_mut().unwrap().remove("recordedAt");
+    let from = gap["fromAt"].as_str().unwrap().strip_suffix('Z').unwrap();
+    gap_replay["fromAt"] = json!(format!("{from}+00:00"));
+    let replay = json!({"version":1,"entries":[replay],"gaps":[gap_replay]}).to_string();
+    let ack = check(&http(&url, PUSH, &bearer(&token), Some(&replay)), 200);
+    assert_eq!(ack["accepted_entries"], 0);
+    assert_eq!(ack["duplicate_entries"], 1);
+    assert_eq!(ack["duplicate_gaps"], 1);
+    let unchanged = read_path(&show, &read_private);
+    assert_eq!(unchanged["entry"]["text"], original["text"]);
+    assert_eq!(unchanged["entry"]["sha256"], original["sha256"]);
+    assert_eq!(unchanged["entry"]["capturedAt"], original["capturedAt"]);
+    assert_eq!(unchanged["entry"]["private"], true);
+    check(
+        &http_method(&url, "PUT", &privacy, &mark, r#"{"private":false}"#),
+        200,
+    );
+    assert_eq!(read_path(&show, &read)["entry"], original);
 }
 
 #[test]

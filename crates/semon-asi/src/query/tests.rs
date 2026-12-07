@@ -1057,16 +1057,28 @@ fn curated_report_request(
             include_str!("../../../semon-cli/src/analytics_report_pricing_raw.sql"),
         )
     };
-    let projected_spend_pricing;
-    let pricing = if spend && projected {
-        // The projected fixture publishes usage on these two dates.
-        projected_spend_pricing = pricing.replace(
-            "list_value(CAST($3 AS VARCHAR), CAST($4 AS VARCHAR))",
-            "list_value('1970-01-01', '1970-01-02')",
-        ) + ", priced AS (SELECT * FROM priced_raw)";
-        &projected_spend_pricing
-    } else {
-        pricing
+    let spend_pricing;
+    let pricing: &str = match (spend, projected) {
+        (true, true) => {
+            // The projected fixture publishes usage on these two dates.
+            spend_pricing = pricing
+                .replace(
+                    "list_value(CAST($3 AS VARCHAR), CAST($4 AS VARCHAR))",
+                    "list_value('1970-01-01', '1970-01-02')",
+                )
+                .replace("$1,", "($1::BIGINT - 1),")
+                + ", priced AS (SELECT *, NULL::DOUBLE AS cache_low,
+                       NULL::DOUBLE AS cache_high FROM priced_raw)";
+            &spend_pricing
+        }
+        (true, false) => {
+            spend_pricing = pricing.replace(
+                "SELECT * FROM priced_raw",
+                "SELECT *, NULL::DOUBLE AS cache_low, NULL::DOUBLE AS cache_high FROM priced_raw",
+            );
+            &spend_pricing
+        }
+        _ => pricing,
     };
     let sql = if spend { SPEND } else { COMPLETENESS }
         .replace("/* report activity */", activity)
@@ -1182,9 +1194,9 @@ fn curated_analytics_prices_and_compares_published_usage_grains() {
     };
     let today = find("cost", "label", "today");
     assert_eq!(today["exact_usd"], 2.0);
-    assert_eq!(today["metered_exact_plus_proxy_usd"], 12.0);
+    assert_eq!(today["metered_exact_plus_proxy_usd"], 9.0);
     assert_eq!(today["antigravity_list_usd"], 11.0);
-    assert_eq!(today["exact_plus_proxy_usd"], 23.0);
+    assert_eq!(today["exact_plus_proxy_usd"], 20.0);
     assert_eq!(today["priced_steps"], 4);
     assert_eq!(
         find("cost", "label", "same_time_yesterday")["exact_usd"],

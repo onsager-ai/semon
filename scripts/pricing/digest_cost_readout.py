@@ -54,7 +54,6 @@ MILLION = 1_000_000
 DEFAULT_PLAN_USD = 250.0
 STEP_PAGE_SIZE = 500
 AGGREGATE_PAGE_SIZE = 500
-DEFAULT_PEERS_FILE = Path("~/.agents/skills/workbench-personal/peers.md")
 
 # Coase works from an AWB checkout while its Repository entry lists its
 # review queue. The Git origin alone cannot distinguish Coase from AWB.
@@ -2490,8 +2489,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--semon", "--semon-bin", default="semon")
     parser.add_argument("--cache", help="origin-local ASI cache passed to semon query sql")
-    parser.add_argument("--peers-file", type=Path, default=DEFAULT_PEERS_FILE,
-                        help="Manager peer registry for lane attribution")
+    parser.add_argument("--peers-file", type=Path, default=os.environ.get("SEMON_PEERS_FILE") or None,
+                        help="Manager peer registry for lane attribution (default: SEMON_PEERS_FILE)")
     parser.add_argument("--received-indexes-dir", type=Path, help="override the received native indexes directory")
     parser.add_argument("--local-index-db", type=Path, help="override the local native SQLite index")
     parser.add_argument("--analytics-manifest", type=Path,
@@ -2524,7 +2523,7 @@ def main():
     try:
         default_manifest = analytics_manifest_path(args.cache)
         store_dir = default_manifest.parent.parent
-        peer_lanes = read_peer_lanes(args.peers_file)
+        peer_lanes = read_peer_lanes(args.peers_file) if args.peers_file is not None else ({}, {})
         origins = workspace_origins(
             args.received_indexes_dir or store_dir / "received-indexes",
             args.local_index_db or native_index_path(store_dir.parent, args.cache),

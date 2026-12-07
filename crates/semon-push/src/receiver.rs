@@ -152,6 +152,8 @@ pub enum Endpoint {
     Facts,
     /// `POST <url>/v1/push/t3-telemetry`
     T3Telemetry,
+    /// `POST <url>/v1/push/owner-log`
+    PushOwnerLog,
     /// `POST <url>/v1/push/magpie-cache-receipts`
     MagpieCacheReceipts,
     /// Optional partial observation; never commits full facts.
@@ -165,6 +167,7 @@ impl Endpoint {
             "/v1/push/append" => Some(Self::Append),
             "/v1/push/facts" => Some(Self::Facts),
             "/v1/push/t3-telemetry" => Some(Self::T3Telemetry),
+            "/v1/push/owner-log" => Some(Self::PushOwnerLog),
             "/v1/push/magpie-cache-receipts" => Some(Self::MagpieCacheReceipts),
             "/v1/push/status" => Some(Self::Status),
             _ => None,
@@ -180,11 +183,11 @@ pub struct Reply {
 }
 
 impl Reply {
-    fn new(status: u16, body: Value) -> Self {
+    pub(crate) fn new(status: u16, body: Value) -> Self {
         Self { status, body }
     }
 
-    fn error(status: u16, message: impl Into<String>) -> Self {
+    pub(crate) fn error(status: u16, message: impl Into<String>) -> Self {
         Self::new(status, json!({"error": message.into()}))
     }
 }
@@ -271,6 +274,7 @@ pub struct Receiver {
     custody: Arc<ReceivedCustody>,
     max_bytes: u64,
     usage: Mutex<HashMap<String, u64>>,
+    pub(crate) owner_log: Option<crate::owner_log_store::Store>,
     // The open directory holds the exclusive OS lock for this receiver's lifetime.
     _store_lock: fs::File,
 }
@@ -297,6 +301,7 @@ impl Receiver {
             custody: Arc::default(),
             max_bytes: DEFAULT_MAX_BYTES,
             usage: Mutex::new(usage),
+            owner_log: None,
             _store_lock: store_lock,
         })
     }
@@ -402,6 +407,10 @@ impl Receiver {
                     .try_t3_telemetry(machine, &payload)
                     .unwrap_or_else(Refusal::reply),
                 Err(error) => Reply::error(400, format!("the body is not T3 telemetry: {error}")),
+            },
+            Endpoint::PushOwnerLog => match &self.owner_log {
+                Some(store) => store.push(machine, body),
+                None => Reply::error(404, "unknown endpoint"),
             },
             Endpoint::MagpieCacheReceipts => self
                 .try_magpie_cache_receipts(machine, body)

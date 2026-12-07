@@ -15,6 +15,10 @@ remain delivery work. Direction: [ASI direction](asi-direction.md#architecture).
 Governance, read channel, cache and authority: [ASI federation](asi-federation.md).
 Method: [ASI methodology §1.1](asi-methodology.md#11-storage-schema). The
 query surface is specified in [ASI query](asi-query.md) (#545).
+The [published spend snapshots design](published-spend-snapshots.md) proposes
+precomputed UTC spend responses over the published ASI store.
+The [context alert API design](context-alert-api.md) proposes precomputed UTC
+context and compaction reports over the same store.
 
 ## Shape
 

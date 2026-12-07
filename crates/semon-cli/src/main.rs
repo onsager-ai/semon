@@ -20,6 +20,8 @@ mod analytics_owner_interactions;
 #[cfg(feature = "asi-query")]
 mod analytics_spend;
 #[cfg(feature = "asi-query")]
+mod analytics_spend_snapshots;
+#[cfg(feature = "asi-query")]
 mod analytics_spend_window;
 #[cfg(feature = "asi-query")]
 mod analytics_t3_snapshots;
@@ -237,6 +239,8 @@ enum AsiFormat {
 struct MaterializeArgs {
     home: HomeArgs,
     watch: Option<Box<materialize::WatchOptions>>,
+    #[cfg(feature = "asi-query")]
+    publish_spend: bool,
     input_budget: semon_sessions::InputBudget,
     max_batches: Option<NonZeroUsize>,
     max_wall_time: Option<Duration>,
@@ -298,9 +302,11 @@ struct PushArgs {
 enum ReceiveArgs {
     Serve {
         options: semon_push::serve::ServeOptions,
+        owner_log_config: Option<PathBuf>,
         public_urls: Vec<String>,
         include_local: bool,
         analytics: AnalyticsSettings,
+        query_workers: usize,
     },
     Machines {
         dir: PathBuf,
@@ -602,6 +608,7 @@ fn parse_materialize_args(
 ) -> Result<MaterializeArgs, String> {
     let mut home = HomeArgs::default();
     let mut watch = false;
+    let mut publish_spend = false;
     let mut watch_options = materialize::WatchOptions::default();
     let mut watch_flag = None;
     let mut thermal_threshold = false;
@@ -627,6 +634,7 @@ fn parse_materialize_args(
         }
         match argument.as_str() {
             "--watch" => watch = true,
+            "--publish-spend" => publish_spend = true,
             "--debounce-secs"
             | "--poll-secs"
             | "--local-scan-secs"
@@ -744,6 +752,14 @@ fn parse_materialize_args(
         }
     }
     home.check()?;
+    if publish_spend {
+        if !cfg!(feature = "asi-query") {
+            return Err("--publish-spend requires a build with asi-query".into());
+        }
+        if watch || max_batches.is_some() || max_wall_time.is_some() || t3_db.is_some() {
+            return Err("--publish-spend requires an unbounded native materialize one-shot".into());
+        }
+    }
     if !watch && let Some(flag) = watch_flag {
         return Err(format!("{flag} requires --watch"));
     }
@@ -811,6 +827,8 @@ fn parse_materialize_args(
     Ok(MaterializeArgs {
         home,
         watch: watch.then(|| Box::new(watch_options)),
+        #[cfg(feature = "asi-query")]
+        publish_spend,
         input_budget,
         max_batches,
         max_wall_time,
@@ -924,7 +942,7 @@ fn run_analytics_report(args: AnalyticsReportArgs) -> Result<(), String> {
         let backend = analytics_api::Reports::new(settings, machines)?;
         #[cfg(unix)]
         let backend = if report == AnalyticsReport::Spend {
-            backend.with_warm_workers()
+            backend.with_warm_workers(semon_asi::query::DEFAULT_WORKERS)
         } else {
             backend
         };
@@ -1571,6 +1589,7 @@ fn parse_push_args(mut arguments: impl Iterator<Item = String>) -> Result<PushAr
     let mut t3_db = std::env::var_os("SEMON_T3_DB")
         .filter(|value| !value.is_empty())
         .map(PathBuf::from);
+    let mut owner_log_targets = None;
     let mut since = None;
     let mut max_rate = None;
     while let Some(argument) = arguments.next() {
@@ -1591,6 +1610,7 @@ fn parse_push_args(mut arguments: impl Iterator<Item = String>) -> Result<PushAr
             "--watch" => watch = true,
             "--stream-cards" => stream_cards = true,
             "--t3-db" => t3_db = Some(value()?.into()),
+            "--owner-log-targets" => owner_log_targets = Some(value()?.into()),
             "--since" => since = Some(value()?.parse()?),
             "--max-rate" => {
                 max_rate =
@@ -1601,6 +1621,9 @@ fn parse_push_args(mut arguments: impl Iterator<Item = String>) -> Result<PushAr
             "-h" | "--help" => return Err(usage()),
             _ => return Err(format!("unknown argument: {argument}")),
         }
+    }
+    if owner_log_targets.is_some() && t3_db.is_none() {
+        return Err("--owner-log-targets requires --t3-db".into());
     }
     let config = semon_push::simple_pair::Config::load()?;
     let url = receiver.unwrap_or(config.url);
@@ -1613,6 +1636,7 @@ fn parse_push_args(mut arguments: impl Iterator<Item = String>) -> Result<PushAr
             sessions,
             stream_cards,
             t3_db,
+            owner_log_targets,
             since,
             max_rate,
             state,
@@ -1663,6 +1687,8 @@ fn parse_receive_args(arguments: impl Iterator<Item = String>) -> Result<Receive
     let mut dir = None;
     let mut listen = semon_push::serve::DEFAULT_LISTEN.to_owned();
     let mut max_bytes = semon_push::receiver::DEFAULT_MAX_BYTES;
+    let mut owner_log_config = None;
+    let mut query_workers = 2;
     while let Some(argument) = arguments.next() {
         let mut value = || {
             arguments
@@ -1673,6 +1699,7 @@ fn parse_receive_args(arguments: impl Iterator<Item = String>) -> Result<Receive
             "--dir" => dir = Some(PathBuf::from(value()?)),
             "--listen" => listen = value()?,
             "--max-bytes" => max_bytes = parse_size(&value()?)?,
+            "--owner-log-config" => owner_log_config = Some(value()?.into()),
             "--public-url" => {
                 let origin = semon_push::read_token::public_origin(&value()?)?;
                 if !public_urls.contains(&origin) {
@@ -1683,6 +1710,13 @@ fn parse_receive_args(arguments: impl Iterator<Item = String>) -> Result<Receive
             "--cache" => analytics.cache = Some(value()?.into()),
             "--lane-map" => analytics.lane_map = Some(value()?.into()),
             "--triage-dir" => analytics.triage_dir = Some(value()?.into()),
+            "--query-workers" => {
+                query_workers = value()?
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|count| (1..=4).contains(count))
+                    .ok_or("--query-workers must be an integer from 1 to 4")?;
+            }
             "-h" | "--help" => return Err(usage()),
             _ => return Err(format!("unknown receive argument: {argument}")),
         }
@@ -1698,9 +1732,11 @@ fn parse_receive_args(arguments: impl Iterator<Item = String>) -> Result<Receive
     };
     Ok(ReceiveArgs::Serve {
         options,
+        owner_log_config,
         public_urls,
         include_local,
         analytics,
+        query_workers,
     })
 }
 
@@ -1739,13 +1775,22 @@ fn run_receive(args: ReceiveArgs) -> Result<(), String> {
         ReceiveArgs::Name { dir, id, name } => receive_owner::name(&dir, &id, name.as_deref()),
         ReceiveArgs::Serve {
             options,
+            owner_log_config,
             public_urls,
             include_local,
             analytics,
+            query_workers,
         } => {
             #[cfg(not(feature = "asi-query"))]
             let _ = (&analytics.lane_map, &analytics.triage_dir);
+            #[cfg(not(all(unix, feature = "asi-query")))]
+            let _ = query_workers;
             let server = semon_push::serve::Server::bind(&options)?;
+            let server = if let Some(path) = owner_log_config {
+                server.with_owner_log(&path)?
+            } else {
+                server
+            };
             semon_push::read_token::configure(
                 &options.dir,
                 public_urls.first().map(String::as_str),
@@ -1786,9 +1831,14 @@ fn run_receive(args: ReceiveArgs) -> Result<(), String> {
             );
             #[cfg(feature = "asi-query")]
             let viewer = {
-                let reports = analytics_api::Reports::new(analytics, Some(options.dir.clone()))?;
+                let reports = analytics_api::Reports::new(analytics, Some(options.dir.clone()))?
+                    .with_published_spend();
                 #[cfg(unix)]
-                let reports = reports.with_warm_workers();
+                let reports = {
+                    let reports = reports.with_warm_workers(query_workers);
+                    reports.prewarm_query_worker();
+                    reports
+                };
                 viewer.with_analytics(std::sync::Arc::new(reports))
             };
             let server = server.with_viewer(viewer)?;
@@ -2373,6 +2423,7 @@ fn run_materialize(mut args: MaterializeArgs) -> Result<(), String> {
     config.interval = Duration::ZERO;
     config.retirement = semon_sessions::analytics_writer::RetirementSchedule::BeforeCompaction;
     let started = Instant::now();
+    let as_of_ms = semon_asi::Clock::now_ms(&semon_asi::SystemClock);
     let stop = semon_push::Stop::new();
     let control = semon_sessions::ProgressControl {
         stop: Some(stop.flag()),
@@ -2402,6 +2453,29 @@ fn run_materialize(mut args: MaterializeArgs) -> Result<(), String> {
         writer.stop_and_join();
     }
     report(batches);
+    let complete_at = (batches.is_none()
+        && !stop.is_stopped()
+        && args
+            .max_wall_time
+            .is_none_or(|limit| started.elapsed() < limit))
+    .then_some(as_of_ms);
+    materialize::record_watermark(
+        &store_root,
+        args.lock_wait,
+        || stop.is_stopped(),
+        complete_at,
+    )
+    .map_err(|error| format!("recording materialization watermark: {error}"))?;
+    #[cfg(feature = "asi-query")]
+    if args.publish_spend {
+        if complete_at.is_none() {
+            return Err("spend publication needs a complete materialization".into());
+        }
+        let publisher = materialize::spend_publisher(options.cache, None)?;
+        if !materialize::publish_spend(&publisher, &store_root, args.lock_wait, &stop, || true)? {
+            return Err("spend publication needs a matched materialization watermark".into());
+        }
+    }
     Ok(())
 }
 
@@ -2483,13 +2557,26 @@ fn run_pair(args: &[String]) -> Result<(), String> {
             );
             Ok(())
         }
-        [url, code] if !url.starts_with('-') => {
-            println!("{}", semon_push::simple_pair::pair_machine(url, code)?);
-            push_service::start();
-            Ok(())
+        [url, code] if !url.starts_with('-') => pair_and_start(url, code, None),
+        [url, code, flag, targets] if !url.starts_with('-') && flag == "--owner-log-targets" => {
+            let path = std::path::absolute(targets).map_err(|error| error.to_string())?;
+            semon_sessions::owner_log::Targets::load(&path)
+                .map_err(|error| format!("owner-log targets: {error}"))?;
+            if std::env::var_os("SEMON_T3_DB").is_none_or(|value| value.is_empty()) {
+                return Err("pair --owner-log-targets requires SEMON_T3_DB".into());
+            }
+            pair_and_start(url, code, Some(path))
         }
-        _ => Err("Usage: semon pair --dir DIR | semon pair URL CODE".into()),
+        _ => Err(
+            "Usage: semon pair --dir DIR | semon pair URL CODE [--owner-log-targets PATH]".into(),
+        ),
     }
+}
+
+fn pair_and_start(url: &str, code: &str, owner_log_targets: Option<PathBuf>) -> Result<(), String> {
+    println!("{}", semon_push::simple_pair::pair_machine(url, code)?);
+    push_service::start(owner_log_targets);
+    Ok(())
 }
 fn run_unpair(args: &[String]) -> Result<(), String> {
     match args {
@@ -2980,6 +3067,13 @@ impl AsiMcp {
                     "request",
                 )
             })?;
+            if !(1..=10_000).contains(&request.timeout_ms) {
+                return Err(asi_error(
+                    "invalid_argument",
+                    "Invalid query or limits",
+                    "request",
+                ));
+            }
         }
         Ok(request)
     }
@@ -3450,7 +3544,7 @@ fn native_home_options() -> String {
 fn analytics_usage() -> String {
     let home_options = native_home_options();
     format!(
-        "Usage: semon analytics materialize [--watch | [--max-batches N] [--max-wall-secs SECS]] [--lock-wait-secs SECS] [--batch-sessions N] [--batch-steps N] [--machines DIR [--no-local] [--exclude-machine ID_OR_NAME]...] [--since DURATION | --all] {home_options} [--claude-json PATH] [--proc-root PATH] [--cache PATH] [--facts FILE]\n\
+        "Usage: semon analytics materialize [--watch | --publish-spend | [--max-batches N] [--max-wall-secs SECS]] [--lock-wait-secs SECS] [--batch-sessions N] [--batch-steps N] [--machines DIR [--no-local] [--exclude-machine ID_OR_NAME]...] [--since DURATION | --all] {home_options} [--claude-json PATH] [--proc-root PATH] [--cache PATH] [--facts FILE]\n\
      Admits native logs to each selected Event Index, then materializes the committed warehouses.\n\
      --machines DIR adds enrolled machines from DIR/machines/ to the same Analytics Store. It skips received copies of this host by owner name or hostname.\n\
      --no-local leaves the local Event Index alone. Repeat --exclude-machine to skip received machines by ID, owner name or hostname. Both flags require --machines.\n\
@@ -3510,9 +3604,10 @@ fn usage() -> String {
         .chain(["proc"])
         .collect::<Vec<_>>()
         .join(",");
-    format!("Usage: semon receive --dir DIR [--listen ADDR] [--public-url https://HOST]... [--max-bytes SIZE] [--include-local] [--cache PATH] [--lane-map PATH] [--triage-dir PATH]\n\
+    format!("Usage: semon receive --dir DIR [--listen ADDR] [--public-url https://HOST]... [--max-bytes SIZE] [--owner-log-config PATH] [--include-local] [--cache PATH] [--lane-map PATH] [--triage-dir PATH] [--query-workers N]\n\
+         --query-workers sets the warm analytics query limit on Unix with asi-query (1 to 4, default 2).\n\
          Usage: semon pair --dir DIR\n\
-         Usage: semon pair URL CODE\n\
+         Usage: semon pair URL CODE [--owner-log-targets PATH]\n\
          Usage: semon unpair [MACHINE_ID --dir DIR]\n\
          Usage: semon token --dir DIR [--snapshot | --list | --revoke ID]\n\
          Pair with one receiver and start background sync as a user service.\n\
@@ -3528,7 +3623,7 @@ fn usage() -> String {
          Usage: semon query TOOL [ARGUMENTS] [--json] [--since DURATION | --all] [home options as for sessions, and --machine DIR]\n\
          The agent read surface over native session evidence. `semon query` alone lists each tool's arguments.\n\
          \n\
-         Usage: semon analytics materialize [--watch | [--max-batches N] [--max-wall-secs SECS]] [--lock-wait-secs SECS] [--batch-sessions N] [--batch-steps N] [--machines DIR [--no-local] [--exclude-machine ID_OR_NAME]...] [--since DURATION | --all] [home options as for sessions]\n\
+         Usage: semon analytics materialize [--watch | --publish-spend | [--max-batches N] [--max-wall-secs SECS]] [--lock-wait-secs SECS] [--batch-sessions N] [--batch-steps N] [--machines DIR [--no-local] [--exclude-machine ID_OR_NAME]...] [--since DURATION | --all] [home options as for sessions]\n\
          Explicitly admits native logs and materializes analytics from the selected Event Index warehouses. Nothing starts this writer by default.\n\
          Batch limits default to 64 sessions and 8192 steps; an oversize session stays whole. Limits are positive and at most min(usize::MAX, i64::MAX).\n\
          \n\
@@ -3556,11 +3651,12 @@ fn usage() -> String {
          run over Model Context Protocol on stdin and stdout; no listener. Native queries read\n\
          the log files modified within the window, --since (30d by default), or all of them with --all.\n\
          \n\
-         Advanced: semon push [--receiver URL] [--watch] [--since DATE|DURATION] [--max-rate KiB/s] [--stream-cards] [--t3-db PATH] [--state PATH] {home_options} [--claude-json PATH] [--proc-root PATH] [--cache PATH]\n\
+         Advanced: semon push [--receiver URL] [--watch] [--since DATE|DURATION] [--max-rate KiB/s] [--stream-cards] [--t3-db PATH] [--owner-log-targets PATH] [--state PATH] {home_options} [--claude-json PATH] [--proc-root PATH] [--cache PATH]\n\
          Sends the session logs' input files, redacted, and this machine's facts to a push-protocol receiver\n\
          (docs/push-protocol.md), appending as they grow. Run semon pair URL CODE first. --watch keeps going:\n\
          new lines every 2 s, facts every 10 s. --stream-cards includes typed cards in full facts.\n\
          --t3-db PATH (or SEMON_T3_DB) sends T3 metadata once or every five minutes with --watch.\n\
+         --owner-log-targets PATH opts in to verbatim owner-log push for the threads in a private JSON file.\n\
          --since sends inputs modified since YYYY-MM-DD (UTC) or a rolling duration such as 7d.\n\
          --max-rate caps average append body upload speed in KiB/s, unlimited by default.\n\
          \n\
@@ -3602,7 +3698,7 @@ mod usage_tests {
             "Usage: semon receive name ID NAME --dir DIR",
             "Usage: semon receive name ID --clear --dir DIR",
             "Usage: semon pair --dir DIR",
-            "Usage: semon pair URL CODE",
+            "Usage: semon pair URL CODE [--owner-log-targets PATH]",
         ] {
             assert!(output.contains(expected), "missing {expected}");
         }
@@ -3641,6 +3737,8 @@ mod tests {
             Command::Materialize(MaterializeArgs {
                 home: HomeArgs::default(),
                 watch: watch.then(Box::default),
+                #[cfg(feature = "asi-query")]
+                publish_spend: false,
                 input_budget: semon_sessions::InputBudget {
                     max_sessions: 1,
                     max_steps: 1,
@@ -3656,9 +3754,11 @@ mod tests {
 
         let receive = Command::Receive(ReceiveArgs::Serve {
             options: semon_push::serve::ServeOptions::new(PathBuf::new()),
+            owner_log_config: None,
             public_urls: Vec::new(),
             include_local: false,
             analytics: AnalyticsSettings::default(),
+            query_workers: 2,
         });
         let machines = Command::Receive(ReceiveArgs::Machines {
             dir: PathBuf::new(),
@@ -3815,6 +3915,8 @@ mod tests {
                 ..Default::default()
             },
             watch: None,
+            #[cfg(feature = "asi-query")]
+            publish_spend: false,
             input_budget: semon_sessions::InputBudget {
                 max_sessions: 16,
                 max_steps: 4096,
@@ -4018,6 +4120,7 @@ mod tests {
             default,
             Ok(ReceiveArgs::Serve {
                 include_local: false,
+                query_workers: 2,
                 ..
             })
         ));
@@ -4036,6 +4139,8 @@ mod tests {
             "https://viewer.example",
             "--max-bytes",
             "5G",
+            "--owner-log-config",
+            "/state/owner-log.json",
             "--cache",
             "/state/index.json",
             "--lane-map",
@@ -4043,14 +4148,20 @@ mod tests {
         ];
         let ReceiveArgs::Serve {
             options,
+            owner_log_config,
             public_urls,
             include_local,
             analytics,
+            ..
         } = parse_receive_args(args.map(str::to_owned).into_iter()).unwrap()
         else {
             panic!("expected receiver service options");
         };
         assert!(include_local);
+        assert_eq!(
+            owner_log_config.as_deref(),
+            Some(Path::new("/state/owner-log.json"))
+        );
         assert_eq!(options.dir, Path::new("/unused"));
         assert_eq!(options.listen.to_string(), "127.0.0.1:8736");
         assert_eq!(
@@ -4066,6 +4177,32 @@ mod tests {
             analytics.lane_map.as_deref(),
             Some(Path::new("/state/lanes.json"))
         );
+    }
+
+    #[test]
+    fn receive_query_workers_accepts_only_supported_counts() {
+        for (arg, expected) in [("1", 1), ("4", 4)] {
+            let result = parse_receive_args(
+                ["--dir", "/unused", "--query-workers", arg]
+                    .map(str::to_owned)
+                    .into_iter(),
+            );
+            assert!(matches!(
+                result,
+                Ok(ReceiveArgs::Serve { query_workers, .. }) if query_workers == expected
+            ));
+        }
+        for arg in ["0", "5", "invalid"] {
+            let result = parse_receive_args(
+                ["--dir", "/unused", "--query-workers", arg]
+                    .map(str::to_owned)
+                    .into_iter(),
+            );
+            assert_eq!(
+                result.err().as_deref(),
+                Some("--query-workers must be an integer from 1 to 4")
+            );
+        }
     }
 
     #[test]
