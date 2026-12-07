@@ -14,6 +14,7 @@ BASE = "https://host.ts.net"
 TOKEN = "example-bearer"
 CANDIDATE_SHA = "a" * 64
 ROLLBACK_SHA = "b" * 64
+INVOCATION_ID = "c" * 32
 RECEIVE = "semon-receive.service"
 DAEMON = "semon-materialize-daemon.service"
 PUSH = "semon-push.service"
@@ -57,7 +58,8 @@ class Clock:
 
 class ProbeTests(unittest.TestCase):
     def test_proxy_bypass(self):
-        for host in ("localhost", "127.0.0.1", "[::1]", "node.example.ts.net", "example.org"):
+        for host in ("localhost", "127.0.0.1", "[::1]", "node.example.ts.net",
+                     "node.example.TS.NET.", "example.org"):
             for override in (False, True):
                 with (
                     self.subTest(host=host, no_proxy=override),
@@ -102,7 +104,7 @@ class ProbeTests(unittest.TestCase):
             self.assertEqual(clock.sleeps, [3, 3])
 
     def test_other_http_errors_fail_immediately_and_bound_redacted_snippet(self):
-        for status in (302, 400, 403, 500, 503):
+        for status in (302, 400, 403, 500, 502, 503, 504):
             with self.subTest(status=status), patch.object(deploy, "build_opener"):
                 probe = deploy.HttpProbe(BASE, TOKEN)
                 body = json.dumps({"error": {"detail": TOKEN + "z" * 600}}).encode()
@@ -128,20 +130,62 @@ class ProbeTests(unittest.TestCase):
             probe = deploy.HttpProbe(BASE, TOKEN)
             probe.opener.open.side_effect = [
                 URLError(ConnectionRefusedError("refused")),
+                URLError(ConnectionResetError("reset")),
+                http_error(502, b"Bad Gateway"),
+                http_error(503, b"Service Unavailable"),
                 http_error(503, b'{"error":{"detail":"store"}}'),
+                http_error(504, b"Gateway Timeout"),
                 response({}),
             ]
             with contextlib.redirect_stdout(io.StringIO()):
-                deploy.wait_ready(probe, ready_timeout=3, probe_timeout=30)
-            self.assertEqual(clock.sleeps, [1, 1])
+                deploy.wait_ready(probe, ready_timeout=7, probe_timeout=30)
+            self.assertEqual(clock.sleeps, [1] * 6)
             self.assertEqual(
-                [entry.kwargs["timeout"] for entry in probe.opener.open.call_args_list], [3, 2, 1]
+                [entry.kwargs["timeout"] for entry in probe.opener.open.call_args_list],
+                [7, 6, 5, 4, 3, 2, 1],
             )
+
+    def test_readiness_fails_immediately_on_forbidden(self):
+        clock = Clock()
+        with patch.object(deploy, "build_opener"), patch.object(deploy, "time", clock):
+            probe = deploy.HttpProbe(BASE, TOKEN)
+            probe.opener.open.side_effect = http_error(403, b"Forbidden")
+            with self.assertRaisesRegex(deploy.ProbeError, "HTTP 403"):
+                deploy.wait_ready(probe, ready_timeout=10, probe_timeout=30)
+            self.assertEqual(clock.sleeps, [])
+            probe.opener.open.assert_called_once()
+
+
+class RunningBinaryTests(unittest.TestCase):
+    def test_rejects_invalid_executable_path_or_checksum(self):
+        binary = Path("/srv/bin/semon")
+        properties = {
+            "ActiveState": "active", "SubState": "running", "NRestarts": "0", "MainPID": "101",
+        }
+        for target, error in (
+            ("/srv/bin/semon (deleted)", "executable is"),
+            ("/srv/bin/other", "executable is"),
+            (str(binary), "SHA-256 mismatch"),
+        ):
+            with (
+                self.subTest(target=target),
+                patch.object(deploy, "unit_properties", return_value=properties),
+                patch.object(deploy.os.path, "realpath", return_value=str(binary)),
+                patch.object(deploy.os, "readlink", return_value=target),
+                patch.object(deploy, "digest", return_value=ROLLBACK_SHA) as digest,
+            ):
+                with self.assertRaisesRegex(deploy.DeployError, error):
+                    deploy.verify_running_binary(RECEIVE, binary, CANDIDATE_SHA)
+                if target == str(binary):
+                    digest.assert_called_once_with(Path("/proc/101/exe"))
+                else:
+                    digest.assert_not_called()
 
 
 class CutoverTests(unittest.TestCase):
     def run_cutover(self, *, fail_phase=None, fail_path=None, journal_counts=(1, 1, 1, 1),
-                    dated_lane="example-lane"):
+                    dated_lane="example-lane", invocation_id=INVOCATION_ID, bad_stage=False,
+                    bad_rollback_sha=False, final_substate="running"):
         events = []
         phase = "baseline"
         injected = False
@@ -160,10 +204,16 @@ class CutoverTests(unittest.TestCase):
         ]
 
         def verify_sha(path, expected, label):
+            if bad_stage and label == "staged binary":
+                raise deploy.DeployError("staged binary SHA-256 mismatch")
             events.append(("sha", str(path), expected))
+            if bad_rollback_sha and phase == "rollback" and path == Path("/proc/101/exe"):
+                raise deploy.DeployError("rollback executable SHA-256 mismatch")
 
-        def swap(source, binary, expected):
+        def swap(source, binary, expected, *, before_replace=None):
             nonlocal phase
+            if before_replace is not None:
+                before_replace()
             phase = "receive" if source.name == "candidate" else "rollback"
             events.append(("swap", source.name, expected))
 
@@ -201,7 +251,7 @@ class CutoverTests(unittest.TestCase):
         def command(argv, **kwargs):
             nonlocal phase
             if argv[0] == "journalctl":
-                events.append(("journal", argv[3], argv[5]))
+                events.append(("journal", argv[3], *argv[4:-1]))
                 data = "T3 telemetry materialized\n" * next(journal_counts, 0)
             elif argv[2] == "restart":
                 unit = argv[-1]
@@ -217,11 +267,18 @@ class CutoverTests(unittest.TestCase):
                     data = 'Environment=OTHER=value "SEMON_EXAMPLE=enabled value"\n'
                 elif props == "ActiveState":
                     data = "ActiveState=inactive\n"
-                elif props == "NRestarts":
-                    data = "NRestarts=0\n"
+                elif props == "InvocationID":
+                    data = f"InvocationID={invocation_id}\n"
+                elif props == "ActiveState,SubState,NRestarts":
+                    data = f"ActiveState=active\nSubState={final_substate}\nNRestarts=0\n"
                 else:
-                    pid = 101 if unit == RECEIVE else 102
-                    data = f"ActiveState=active\nSubState=running\nNRestarts=0\nMainPID={pid}\n"
+                    untouched = unit == DAEMON and ("restart", DAEMON) not in events
+                    properties = {
+                        "ActiveState": "active", "SubState": "running",
+                        "NRestarts": "4" if untouched else "0",
+                        "MainPID": "101" if unit == RECEIVE else "102",
+                    }
+                    data = "".join(f"{key}={properties[key]}\n" for key in props.split(","))
             return subprocess.CompletedProcess(argv, 0, stdout=data, stderr="")
 
         with contextlib.ExitStack() as stack:
@@ -240,11 +297,22 @@ class CutoverTests(unittest.TestCase):
             replace(deploy.os, "close")
             replace(deploy.fcntl, "flock")
             replace(deploy, "verify_sha", side_effect=verify_sha)
-            replace(deploy, "swap", side_effect=swap)
+            if bad_stage:
+                replace(Path, "open", side_effect=[io.BytesIO(), io.BytesIO()])
+                replace(Path, "chmod")
+                unlink = replace(Path, "unlink")
+                replace_binary = replace(deploy.os, "replace")
+                rollback = replace(deploy, "rollback")
+            else:
+                replace(deploy, "swap", side_effect=swap)
             replace(deploy.subprocess, "run", side_effect=command)
             output = stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
             errors = stack.enter_context(contextlib.redirect_stderr(io.StringIO()))
             status = deploy.main(args)
+            if bad_stage:
+                unlink.assert_called_once_with(missing_ok=True)
+                replace_binary.assert_not_called()
+                rollback.assert_not_called()
         self.assertNotIn(TOKEN, output.getvalue() + errors.getvalue())
         return status, events, output.getvalue(), errors.getvalue(), clock.sleeps
 
@@ -267,6 +335,12 @@ class CutoverTests(unittest.TestCase):
         self.assertIn("Pre-swap checks failed", errors)
         self.assertIn("HTTP 500", errors)
 
+    def test_staged_checksum_failure_exits_without_rollback_or_restart(self):
+        status, events, _, errors, _ = self.run_cutover(bad_stage=True)
+        self.assertEqual(status, 1)
+        self.assertEqual(events, self.baseline_events())
+        self.assertIn("staged binary SHA-256 mismatch", errors)
+
     def test_exact_split_restart_and_verification_order(self):
         status, events, output, errors, sleeps = self.run_cutover()
         state_props = "ActiveState,SubState,NRestarts,MainPID"
@@ -278,16 +352,17 @@ class CutoverTests(unittest.TestCase):
             ("restart", RECEIVE),
             *(("probe", path) for path in RECEIVE_SUITE),
             ("restart", DAEMON),
+            ("show", DAEMON, "InvocationID"),
             ("show", RECEIVE, state_props),
             ("sha", "/proc/101/exe", CANDIDATE_SHA),
             ("show", DAEMON, state_props),
             ("sha", "/proc/102/exe", CANDIDATE_SHA),
             ("show", PUSH, "ActiveState"),
-            *([("journal", DAEMON, "@123456")] * 4),
+            *([("journal", DAEMON, f"_SYSTEMD_INVOCATION_ID={INVOCATION_ID}")] * 4),
             ("probe", deploy.SPEND),
             ("probe", deploy.SPEND),
-            ("show", RECEIVE, "NRestarts"),
-            ("show", DAEMON, "NRestarts"),
+            ("show", RECEIVE, "ActiveState,SubState,NRestarts"),
+            ("show", DAEMON, "ActiveState,SubState,NRestarts"),
         ])
         self.assertEqual(sleeps, [3, 2, 2, 2])
         self.assertIn('"cache_unknown_band": true', output)
@@ -299,21 +374,29 @@ class CutoverTests(unittest.TestCase):
 
     def assert_verified_rollback(self, status, events, errors, *, daemon=False):
         self.assertEqual(status, 1)
+        state_props = "ActiveState,SubState,NRestarts,MainPID"
         expected = [("swap", "rollback", ROLLBACK_SHA), ("restart", RECEIVE)]
         if daemon:
             expected.append(("restart", DAEMON))
         expected.extend([
             ("probe", deploy.CHECKPOINTS),
             ("probe", deploy.SPEND),
-            ("show", RECEIVE, "NRestarts"),
-            ("show", DAEMON, "NRestarts"),
+            ("show", RECEIVE, state_props),
+            ("sha", "/proc/101/exe", ROLLBACK_SHA),
         ])
+        if daemon:
+            expected.extend([
+                ("show", DAEMON, state_props),
+                ("sha", "/proc/102/exe", ROLLBACK_SHA),
+            ])
+        else:
+            expected.append(("show", DAEMON, "ActiveState,SubState"))
         self.assertEqual(events[-len(expected):], expected)
         report = json.loads(errors.splitlines()[-1])
         self.assertEqual(report["rollback"], "verified")
         return report["failure"]
 
-    def test_receive_failure_rolls_back_without_restarting_daemon(self):
+    def test_receive_failure_rolls_back_with_existing_daemon_restarts(self):
         status, events, _, errors, _ = self.run_cutover(
             fail_phase="receive", fail_path=deploy.SPEND,
         )
@@ -328,13 +411,33 @@ class CutoverTests(unittest.TestCase):
         self.assertNotIn(("restart", DAEMON), events)
 
     def test_final_spend_failure_rolls_back_both_units(self):
-        status, events, _, errors, _ = self.run_cutover(
+        status, events, _, errors, sleeps = self.run_cutover(
             fail_phase="daemon", fail_path=deploy.SPEND,
         )
         failure = self.assert_verified_rollback(status, events, errors, daemon=True)
         self.assertIn("HTTP 500", failure)
         self.assertEqual(events.count(("restart", DAEMON)), 2)
-        self.assertIn(("journal", DAEMON, "@123456"), events)
+        self.assertIn(("journal", DAEMON, f"_SYSTEMD_INVOCATION_ID={INVOCATION_ID}"), events)
+        self.assertEqual(sleeps, [3, 2, 2, 2, 3])
+
+    def test_rollback_reports_failed_when_restarted_binary_has_wrong_checksum(self):
+        status, _, _, errors, _ = self.run_cutover(
+            fail_phase="receive", fail_path=deploy.SPEND, bad_rollback_sha=True,
+        )
+        self.assertEqual(status, 1)
+        report = json.loads(errors.splitlines()[-1])
+        self.assertEqual(report["rollback"], "failed")
+        self.assertIn("rollback executable SHA-256 mismatch", report["rollback_failure"])
+
+    def test_final_state_check_rolls_back_when_service_stops_without_restarting(self):
+        status, events, _, errors, _ = self.run_cutover(final_substate="dead")
+        failure = self.assert_verified_rollback(status, events, errors, daemon=True)
+        self.assertIn("expected active/running, got 'active'/'dead'", failure)
+
+    def test_sweep_without_invocation_id_uses_restart_epoch(self):
+        status, events, _, _, _ = self.run_cutover(invocation_id="")
+        self.assertEqual(status, 0)
+        self.assertIn(("journal", DAEMON, "--since", "@123456"), events)
 
     def test_sweep_timeout_allows_final_spend(self):
         status, events, output, _, _ = self.run_cutover(journal_counts=())
@@ -360,7 +463,7 @@ class SwapTests(unittest.TestCase):
             target = io.BytesIO()
             original = io.BytesIO(b"candidate")
             monitor.open.side_effect = [target, original]
-            deploy.swap(candidate, binary, CANDIDATE_SHA)
+            deploy.swap(candidate, binary, CANDIDATE_SHA, before_replace=monitor.mark_replaced)
 
         self.assertEqual(monitor.mock_calls, [
             call.open("xb"),
@@ -368,6 +471,7 @@ class SwapTests(unittest.TestCase):
             call.copy(original, target),
             call.chmod(0o755),
             call.sha(stage, CANDIDATE_SHA, "staged binary"),
+            call.mark_replaced(),
             call.replace(stage, binary),
             call.sha(binary, CANDIDATE_SHA, "installed binary"),
         ])

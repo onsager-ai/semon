@@ -32,6 +32,7 @@ COST_FIELDS = (
     "exact_plus_proxy_usd", "usd_est", "usd_range", "cache_unknown_usd_range",
     "cache_unknown_tokens", "cache_unknown_steps", "total_tokens",
 )
+READY_RETRY_STATUSES = (502, 503, 504)
 
 
 class DeployError(Exception):
@@ -117,7 +118,7 @@ class HttpProbe:
                 prefix = f"HTTP {status}" if status is not None else "request failed"
                 raise ProbeError(
                     f"{label} {prefix} in {elapsed:.0f} ms ({type(reason).__name__}): {detail}",
-                    retry_ready=status in (None, expected_status),
+                    retry_ready=status in (None, expected_status, *READY_RETRY_STATUSES),
                 ) from None
 
             elapsed = (time.monotonic() - started) * 1000
@@ -128,6 +129,7 @@ class HttpProbe:
 
             error = json_object(body).get("error") if status == 503 else None
             transient = isinstance(error, dict) and error.get("detail") in ("snapshot", "store")
+            retry_ready = transient or status in READY_RETRY_STATUSES
             body_text = body.decode("utf-8", errors="replace")
             if "authorization" in body_text.lower():
                 body_text = "[redacted]"
@@ -135,7 +137,7 @@ class HttpProbe:
             message += f"; expected HTTP {expected_status}; body {snippet}"
             can_wait = deadline is None or time.monotonic() + transient_retry_delay_secs < deadline
             if not transient or attempt == max_transient_retries or not can_wait:
-                raise ProbeError(message, retry_ready=transient)
+                raise ProbeError(message, retry_ready=retry_ready)
             print(f"{message}; retrying in {transient_retry_delay_secs:g} s", flush=True)
             time.sleep(transient_retry_delay_secs)
 
@@ -158,7 +160,7 @@ def staging_path(binary):
     return binary.with_name(binary.name + ".next")
 
 
-def swap(source, binary, expected):
+def swap(source, binary, expected, *, before_replace=None):
     staging = staging_path(binary)
     target = staging.open("xb")
     try:
@@ -167,6 +169,8 @@ def swap(source, binary, expected):
                 shutil.copyfileobj(original, target)
         staging.chmod(0o755)
         verify_sha(staging, expected, "staged binary")
+        if before_replace is not None:
+            before_replace()
         os.replace(staging, binary)
     except BaseException:
         staging.unlink(missing_ok=True)
@@ -208,11 +212,15 @@ def verify_restarts(unit, properties):
         raise DeployError(f"{unit} expected NRestarts=0, got {restarts!r}")
 
 
-def verify_running_binary(unit, binary, expected_sha):
-    properties = unit_properties(unit, "ActiveState", "SubState", "NRestarts", "MainPID")
+def verify_active(unit, properties):
     active, sub = properties.get("ActiveState"), properties.get("SubState")
     if (active, sub) != ("active", "running"):
         raise DeployError(f"{unit} expected active/running, got {active!r}/{sub!r}")
+
+
+def verify_running_binary(unit, binary, expected_sha):
+    properties = unit_properties(unit, "ActiveState", "SubState", "NRestarts", "MainPID")
+    verify_active(unit, properties)
     verify_restarts(unit, properties)
     pid = properties.get("MainPID", "")
     if not re.fullmatch(r"[1-9][0-9]*", pid):
@@ -242,14 +250,18 @@ def wait_ready(probe, ready_timeout, probe_timeout):
             time.sleep(1)
 
 
-def wait_sweep(unit, restart_epoch, timeout, quiet):
+def wait_sweep(unit, invocation_id, restart_epoch, timeout, quiet):
+    journal_filter = (
+        (f"_SYSTEMD_INVOCATION_ID={invocation_id}",) if invocation_id
+        else ("--since", f"@{restart_epoch}")
+    )
     deadline = time.monotonic() + timeout
     last_count = 0
     last_change = time.monotonic()
     while (remaining := deadline - time.monotonic()) > 0:
         try:
             journal = run_command(
-                "journalctl", "--user", "-u", unit, "--since", f"@{restart_epoch}",
+                "journalctl", "--user", "-u", unit, *journal_filter,
                 "--no-pager", timeout=remaining,
             )
         except subprocess.TimeoutExpired:
@@ -390,16 +402,24 @@ def rollback(args, probe, daemon_restart_attempted):
             restart(unit)
         except Exception as error:
             errors.append(f"{unit} restart: {error}")
+    if daemon_restart_attempted:
+        time.sleep(3)
     try:
         wait_ready(probe, args.ready_timeout, args.probe_timeout)
         probe(SPEND, timeout_secs=args.probe_timeout)
     except Exception as error:
         errors.append(f"rollback probes: {error}")
-    for unit in (args.receive_unit, args.daemon_unit):
+    for unit in units:
         try:
-            verify_restarts(unit, unit_properties(unit, "NRestarts"))
+            verify_running_binary(unit, args.binary, args.expected_rollback_sha256)
         except Exception as error:
             errors.append(f"{unit}: {error}")
+    if not daemon_restart_attempted:
+        try:
+            properties = unit_properties(args.daemon_unit, "ActiveState", "SubState")
+            verify_active(args.daemon_unit, properties)
+        except Exception as error:
+            errors.append(f"{args.daemon_unit}: {error}")
     if errors:
         raise DeployError("; ".join(errors))
 
@@ -407,9 +427,16 @@ def rollback(args, probe, daemon_restart_attempted):
 def cutover(args, probe):
     range_path = f"{SPEND}?{urlencode({'range': '7d', 'tz': args.range_tz})}"
     preflight(args, probe, range_path)
+    binary_replaced = False
     daemon_restart_attempted = False
+
+    def mark_binary_replaced():
+        nonlocal binary_replaced
+        binary_replaced = True
+
     try:
-        swap(args.candidate, args.binary, args.expected_candidate_sha256)
+        swap(args.candidate, args.binary, args.expected_candidate_sha256,
+             before_replace=mark_binary_replaced)
         restart(args.receive_unit)
         verify_receive(args, probe, range_path)
 
@@ -418,16 +445,22 @@ def cutover(args, probe):
         # A failing systemctl restart can have already stopped or started the unit.
         daemon_restart_attempted = True
         restart(args.daemon_unit)
+        invocation_id = unit_properties(args.daemon_unit, "InvocationID").get("InvocationID", "")
         time.sleep(3)
         for unit in (args.receive_unit, args.daemon_unit):
             verify_running_binary(unit, args.binary, args.expected_candidate_sha256)
         verify_push_inactive(args.push_unit)
-        wait_sweep(args.daemon_unit, restart_epoch, args.sweep_timeout, args.sweep_quiet_secs)
+        wait_sweep(args.daemon_unit, invocation_id, restart_epoch,
+                   args.sweep_timeout, args.sweep_quiet_secs)
         for _ in range(2):
             probe(SPEND, timeout_secs=args.probe_timeout, transient_retry_delay_secs=5)
         for unit in (args.receive_unit, args.daemon_unit):
-            verify_restarts(unit, unit_properties(unit, "NRestarts"))
+            properties = unit_properties(unit, "ActiveState", "SubState", "NRestarts")
+            verify_active(unit, properties)
+            verify_restarts(unit, properties)
     except (Exception, KeyboardInterrupt) as error:
+        if not binary_replaced:
+            raise
         failure = str(error) or type(error).__name__
         print(redact(f"Cutover failed: {failure}; restoring rollback binary", probe.token),
               file=sys.stderr, flush=True)
