@@ -6,13 +6,15 @@
            CASE WHEN legacy IS NOT NULL THEN p.method END AS method,
            CASE WHEN legacy IS NOT NULL AND p.method = 'unpriced' THEN p.cause ELSE '' END AS cause,
            struct_pack(
-               exact := sum(exact), metered := sum(usd) FILTER (WHERE NOT is_turn),
-               listed := sum(usd) FILTER (WHERE is_turn), combined := sum(usd),
+               exact := sum(exact), listed := sum(usd) FILTER (WHERE is_turn),
                tokens := coalesce(sum(tokens), 0), unpriced := coalesce(sum(tokens) FILTER (WHERE usd IS NULL), 0),
                priced := count(*) FILTER (WHERE NOT is_turn AND usd IS NOT NULL),
                missing := count(*) FILTER (WHERE NOT is_turn AND usd IS NULL),
-               estimate := sum(estimate), spread := sum(spread), calls := count(*),
-               ranges := count(*) FILTER (WHERE p.method = 'range'), latest_ms := max(p.ms)
+               estimate := sum(estimate),
+               low := sum(cache_low), high := sum(cache_high),
+               cache_tokens := coalesce(sum(tokens) FILTER (WHERE p.cache_unknown), 0),
+               cache_steps := count(*) FILTER (WHERE p.cache_unknown),
+               calls := count(*), latest_ms := max(p.ms)
            ) AS cost
     FROM spend_facts p CROSS JOIN bounds
     WHERE p.ts <= now_utc
@@ -34,10 +36,10 @@
         FROM detail_periods WHERE period = legacy AND cache_unknown
 ), detail_costs AS (
     SELECT * EXCLUDE (cost), json_array(
-        sum(cost.exact), sum(cost.metered), sum(cost.listed), sum(cost.combined),
+        sum(cost.exact), sum(cost.listed),
         sum(cost.tokens), sum(cost.unpriced),
-        sum(cost.priced), sum(cost.missing), sum(cost.estimate), sum(cost.spread),
-        sum(cost.ranges), sum(cost.calls), max(cost.latest_ms)
+        sum(cost.priced), sum(cost.missing), sum(cost.estimate), sum(cost.low), sum(cost.high),
+        sum(cost.cache_tokens), sum(cost.cache_steps), sum(cost.calls), max(cost.latest_ms)
     ) AS amounts
     FROM detail_groups GROUP BY ALL
 ), detail_payloads AS (
@@ -51,22 +53,21 @@ scope_sums AS (
            CASE WHEN period = 'today' THEN harness_key END AS harness,
            CASE WHEN period = 'today' THEN model END AS m,
            round(sum(cost.exact), 12) AS exact,
-           round(sum(cost.metered), 12) AS metered,
            round(sum(cost.listed), 12) AS listed,
-           round(sum(cost.combined), 12) AS combined,
            sum(cost.tokens) AS tokens, sum(cost.unpriced) AS unpriced,
            sum(cost.priced) AS priced, sum(cost.missing) AS missing,
            round(sum(cost.estimate), 12) AS estimate,
-           round(sum(cost.spread), 12) AS spread, sum(cost.ranges) AS ranges
+           round(sum(cost.low), 12) AS low, round(sum(cost.high), 12) AS high,
+           sum(cost.cache_tokens) AS cache_tokens, sum(cost.cache_steps) AS cache_steps
     FROM detail_periods GROUP BY 1, 2, 3, 4, 5, 6
 ), scope_costs AS (
     SELECT scope, lane, native_lane, period, harness, m,
            CASE WHEN period IN ('today', 'w_current') THEN
-               CASE WHEN exact = metered AND exact = combined AND exact = estimate
-                         AND listed IS NULL AND unpriced = 0 AND missing = 0 AND ranges = 0
+               CASE WHEN exact = estimate
+                         AND listed IS NULL AND unpriced = 0 AND missing = 0 AND cache_steps = 0
                     THEN json_array(exact, tokens, priced)
-                    ELSE json_array(exact, metered, listed, combined, tokens, unpriced,
-                                    priced, missing, estimate, spread, ranges) END
+                    ELSE json_array(exact, listed, tokens, unpriced, priced, missing, estimate,
+                                    low, high, cache_tokens, cache_steps) END
                 WHEN period = 'w_prior' THEN to_json(coalesce(exact, 0))
                 ELSE to_json(estimate) END AS a
     FROM scope_sums

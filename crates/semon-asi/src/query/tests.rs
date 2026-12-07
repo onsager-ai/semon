@@ -1209,9 +1209,9 @@ fn curated_analytics_prices_and_compares_published_usage_grains() {
     };
     let today = find("cost", "label", "today");
     assert_eq!(today["exact_usd"], 2.0);
-    assert_eq!(today["metered_exact_plus_proxy_usd"], 12.0);
+    assert_eq!(today["metered_exact_plus_proxy_usd"], 2.0);
     assert_eq!(today["antigravity_list_usd"], 11.0);
-    assert_eq!(today["exact_plus_proxy_usd"], 23.0);
+    assert_eq!(today["exact_plus_proxy_usd"], 13.0);
     assert_eq!(today["priced_steps"], 4);
     assert_eq!(
         find("cost", "label", "same_time_yesterday")["exact_usd"],
@@ -1222,9 +1222,9 @@ fn curated_analytics_prices_and_compares_published_usage_grains() {
     assert_eq!(yesterday["unpriced_steps"], 1);
     assert_eq!(yesterday["unpriced_tokens"], 101);
     for (lane, usd) in [
-        ("project lane", 5.0),
-        ("repo lane", 3.0),
-        ("slug lane", 4.0),
+        ("project lane", 2.0),
+        ("repo lane", 0.0),
+        ("slug lane", 0.0),
         ("unattributed", 11.0),
     ] {
         assert_eq!(find("cost", "label", lane)["exact_plus_proxy_usd"], usd);

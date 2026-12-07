@@ -459,11 +459,14 @@ CREATE MACRO task_usage_cost(from_dt, to_dt, from_ms, to_ms, dates) AS TABLE (
     )
     /* task pricing */
     SELECT dt, attributed_at, machine_key, session_uid, harness_key, native_session_id, thread_id,
-           repo_key, is_turn, model_key, tokens, exact, usd FROM priced_usage
+           repo_key, is_turn, model_key, tokens, exact, usd, cache_unknown,
+           prompt_size_tokens, input_tokens, output_tokens FROM priced_usage
 )
 "#,
     )
 }
+
+pub const SPEND_DIGEST_RATES_SQL: &str = include_str!("spend_digest_rates.sql");
 
 /// Apply the spend window before the raw pricing view builds distinct selectors.
 pub fn spend_usage_cost_macro() -> String {
@@ -472,16 +475,19 @@ pub fn spend_usage_cost_macro() -> String {
         "FROM fact_step WHERE dt BETWEEN from_dt AND to_dt
          AND (dates IS NULL OR list_contains(dates, dt))\n",
     );
-    include_str!("spend_usage_cost.sql").replace(
-        "/* projected usage */",
-        &format!("v_step_cost AS ({step_cost}),"),
-    )
+    include_str!("spend_usage_cost.sql")
+        .replace("/* digest rates */", SPEND_DIGEST_RATES_SQL)
+        .replace(
+            "/* projected usage */",
+            &format!("v_step_cost AS ({step_cost}),"),
+        )
 }
 
 /// Spend uses the timestamped rollup for steps. The UTC-day route query
 /// supplies a date to read the native response IDs for billing reconciliation.
 pub fn spend_projected_usage_cost_macro() -> String {
-    let template = include_str!("spend_usage_cost.sql");
+    let template =
+        include_str!("spend_usage_cost.sql").replace("/* digest rates */", SPEND_DIGEST_RATES_SQL);
     let (before, steps) = template.split_once("/* step usage begin */").unwrap();
     let (_, after) = steps.split_once("/* step usage end */").unwrap();
     let after = after.replace("FROM v_turn_cost t", "FROM _asi_spend_turn_cost t");
@@ -674,12 +680,14 @@ pub const V_USAGE_DAILY_COST_SQL: &str = step_cost_sql!(
 SELECT dt, is_turn, tokens, row_count,
     CASE WHEN NOT cache_unknown AND NOT gateway THEN coalesce(list_usd, override_usd) END AS exact_usd,
     CASE WHEN cache_unknown OR gateway THEN coalesce(list_usd, override_usd) END AS proxy_usd,
-    NULL::DOUBLE AS turn_usd
+    NULL::DOUBLE AS turn_usd, cache_unknown, model_key, min_prompt_tokens, max_prompt_tokens,
+    input_tokens, output_tokens
 FROM list_cost
 UNION ALL
 SELECT t.dt, t.is_turn, t.tokens, t.row_count, NULL, NULL,
     (t.input_tokens * p.std_input + t.cache_read_tokens * p.std_cache_read
-        + t.output_tokens * p.std_output) / 1000000.0 AS turn_usd
+        + t.output_tokens * p.std_output) / 1000000.0 AS turn_usd,
+    false, NULL, NULL, NULL, NULL, NULL
 FROM agg_usage_daily t
 LEFT JOIN v_price_wide p ON
 "#,

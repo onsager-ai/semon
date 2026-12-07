@@ -1885,7 +1885,7 @@ fn price_publication_changes_live_spend_without_rewriting_facts() {
     };
     let spending_a = spend();
     assert_eq!(spending_a["exact_usd"], 5.0);
-    assert_eq!(spending_a["metered_exact_plus_proxy_usd"], 10.0);
+    assert_eq!(spending_a["metered_exact_plus_proxy_usd"], 5.0);
     assert_eq!(spending_a["antigravity_list_usd"], 18.0);
 
     let version_b = publish_cache(2);

@@ -67,6 +67,14 @@ const FIXTURE: &str = "
                TIMESTAMP '2026-12-03 11:00:00' AS materialized_at;
 ";
 
+fn register_fixture_spend(db: &Connection) {
+    let sql = include_str!("../../semon-asi/src/spend_usage_cost.sql").replace(
+        "/* digest rates */",
+        semon_asi::read_pricing::SPEND_DIGEST_RATES_SQL,
+    );
+    db.execute_batch(&sql).unwrap();
+}
+
 fn fixture_request(spend: bool, manifest: &Manifest) -> Request {
     report_request(
         NOW_MS,
@@ -181,7 +189,7 @@ fn projected_report_fixture() -> (Connection, Manifest) {
          SELECT f.dt, false AS is_turn, f.provider, f.model_key, f.model_alias, f.speed, f.service_tier,
                 f.split_unknown, f.cache_unknown, true AS usage_known, CAST(f.dt AS TIMESTAMP) AS as_of,
                 NULL::VARCHAR AS eligible_google_id, bool_or(o.usd_est IS NOT NULL) AS has_override,
-                min(prompt_size_tokens) AS min_prompt_tokens, sum(o.usd_est) AS override_usd,
+                min(prompt_size_tokens) AS min_prompt_tokens, max(prompt_size_tokens) AS max_prompt_tokens, sum(o.usd_est) AS override_usd,
                 sum(f.input_tokens) AS input_tokens, sum(f.output_tokens) AS output_tokens,
                 sum(f.cache_read_tokens) AS cache_read_tokens, sum(f.cache_write_5m_tokens) AS cache_write_5m_tokens,
                 sum(f.cache_write_1h_tokens) AS cache_write_1h_tokens, sum(f.web_search_requests) AS web_search_requests,
@@ -416,7 +424,7 @@ fn daily_report_matches_raw_at_boundaries_and_after_price_publications() {
              cache_unknown, true,
              CASE WHEN attributed_at < TIMESTAMP '2026-11-15 12:00:00'
                   THEN TIMESTAMP '2026-11-15' ELSE TIMESTAMP '2026-11-15 12:00:00' END,
-             eligible_google_id, override_usd IS NOT NULL, prompt_size_tokens, override_usd, input_tokens,
+             eligible_google_id, override_usd IS NOT NULL, prompt_size_tokens, prompt_size_tokens, override_usd, input_tokens,
              output_tokens, cache_read_tokens, cache_write_5m_tokens, cache_write_1h_tokens,
              web_search_requests, tokens, 1
          FROM agg_task_usage WHERE dt = '2026-11-15';"
@@ -572,20 +580,21 @@ fn report_rollups_keep_period_edges_lane_prices_and_completeness() {
 
     let spend = run_report(&db, true);
     let totals = &spend["totals"];
-    for (period, exact, metered, list, tokens, unpriced, priced_steps, unpriced_steps) in [
-        ("today", 64.0, 192.0, 2.0, 918, 520, 2, 1),
-        ("24h", 112.0, 240.0, 2.0, 1_014, 520, 4, 1),
-        ("7d", 124.0, 252.0, 2.0, 1_038, 520, 6, 1),
-        ("30d", 127.0, 255.0, 2.0, 1_044, 520, 8, 1),
-        ("same_time_yesterday", 24.0, 24.0, 0.0, 48, 0, 2, 0),
+    for (period, exact, list, tokens, unpriced, priced_steps, unpriced_steps) in [
+        ("today", 64.0, 2.0, 918, 520, 2, 1),
+        ("24h", 112.0, 2.0, 1_014, 520, 4, 1),
+        ("7d", 124.0, 2.0, 1_038, 520, 6, 1),
+        ("30d", 127.0, 2.0, 1_044, 520, 8, 1),
+        ("same_time_yesterday", 24.0, 0.0, 48, 0, 2, 0),
     ] {
         assert_eq!(
             totals[period],
             json!({
-                "exact_usd": exact, "metered_exact_usd": exact, "metered_exact_plus_proxy_usd": metered,
-                "antigravity_list_usd": list, "exact_plus_proxy_usd": metered + list,
+                "exact_usd": exact, "metered_exact_usd": exact, "metered_exact_plus_proxy_usd": exact,
+                "antigravity_list_usd": list, "exact_plus_proxy_usd": exact + list,
                 "total_tokens": tokens, "unpriced_tokens": unpriced,
                 "priced_steps": priced_steps, "unpriced_steps": unpriced_steps,
+                "cache_unknown_usd_range": null, "cache_unknown_tokens": 0, "cache_unknown_steps": 0,
             }),
             "{period}"
         );
@@ -594,7 +603,7 @@ fn report_rollups_keep_period_edges_lane_prices_and_completeness() {
     assert_eq!(spend["buckets"]["daily_90d"][0]["total_tokens"], 3);
     assert_eq!(spend["buckets"]["hourly_48h"].as_array().unwrap().len(), 6);
     assert_eq!(spend["by_lane"][0]["lane"], "project");
-    assert_eq!(spend["by_lane"][0]["metered_exact_plus_proxy_usd"], 192.0);
+    assert_eq!(spend["by_lane"][0]["metered_exact_plus_proxy_usd"], 64.0);
     assert_eq!(spend["by_lane"][1]["lane"], "repo");
     assert_eq!(spend["by_lane"][1]["antigravity_list_usd"], 2.0);
     assert_eq!(spend["by_lane"][2]["lane"], "unattributed");
@@ -795,8 +804,7 @@ fn v2_spend_uses_the_same_priced_rows_for_legacy_and_local_windows() {
          FROM fact_turn WHERE turn_uid = 'managed';",
     )
     .unwrap();
-    db.execute_batch(include_str!("../../semon-asi/src/spend_usage_cost.sql"))
-        .unwrap();
+    register_fixture_spend(&db);
     let manifest = Manifest::empty();
     let inputs = SpendInputs {
         generation: 1,
@@ -890,8 +898,7 @@ fn v2_spend_compacts_facts_without_crossing_subhour_or_utc_boundaries() {
          DELETE FROM fact_turn;",
     )
     .unwrap();
-    db.execute_batch(include_str!("../../semon-asi/src/spend_usage_cost.sql"))
-        .unwrap();
+    register_fixture_spend(&db);
     let window = Window::parse(&BTreeMap::from([("tz".into(), "+05:30".into())]), NOW_MS).unwrap();
     let inputs = SpendInputs {
         generation: 1,
@@ -908,7 +915,7 @@ fn v2_spend_compacts_facts_without_crossing_subhour_or_utc_boundaries() {
     );
     let route: Value = serde_json::from_str(routes.rows[0][1].as_str().unwrap()).unwrap();
     assert_eq!(route["step_count"], 4);
-    let after = json!(["after", "proxy:gpt-6.2-sol", 0.5, 0.0, 8]);
+    let after = json!(["after", "proxy:gpt-6.2-sol", 0.5, 8, null]);
     let sessions = route["sessions"].as_array().unwrap();
     assert_eq!(sessions.len(), 1);
     assert_eq!(sessions[0][0], "native");
@@ -955,10 +962,29 @@ fn v2_spend_uses_daily_rollups_for_pricing_safe_detail_dates() {
                            started_at - INTERVAL '4 days' AS started_at,
                            ended_at - INTERVAL '4 days' AS ended_at)
          FROM fact_turn WHERE turn_uid = 'managed';
+         INSERT INTO fact_step
+         SELECT f.* REPLACE (id AS step_uid, stamp AS ts, stamp::DATE::VARCHAR AS dt,
+                             'claude-opus-5-5' AS model_key, 1000000 AS input_tokens)
+         FROM fact_step f CROSS JOIN (VALUES
+             ('cache-daily', TIMESTAMP '2026-11-29 10:00:00'),
+             ('cache-exact', TIMESTAMP '2026-11-26 12:01:00')
+         ) d(id, stamp) WHERE f.step_uid = 'unpriced';
+         INSERT INTO agg_task_usage
+         SELECT a.* REPLACE (stamp::DATE::VARCHAR AS dt, stamp AS attributed_at,
+                             stamp AS as_of, 'claude-opus-5-5' AS model_key,
+                             1000000 AS input_tokens, 1000000 AS tokens)
+         FROM agg_task_usage a CROSS JOIN (VALUES
+             (TIMESTAMP '2026-11-29 10:00:00'), (TIMESTAMP '2026-11-26 12:01:00')
+         ) d(stamp) WHERE cache_unknown AND NOT is_turn;
+         INSERT INTO agg_usage_daily
+         SELECT a.* REPLACE ('2026-11-29' AS dt, TIMESTAMP '2026-11-29' AS as_of,
+                             'claude-opus-5-5' AS model_key,
+                             1000000 AS input_tokens, 1000000 AS tokens)
+         FROM agg_usage_daily a WHERE cache_unknown AND NOT is_turn;
          INSERT INTO agg_usage_daily
          SELECT '2026-11-29', is_turn, provider, model_key, model_alias, speed, service_tier, split_unknown,
                 cache_unknown, true, as_of - INTERVAL '4 days', eligible_google_id, false,
-                prompt_size_tokens, NULL, input_tokens, output_tokens, cache_read_tokens,
+                prompt_size_tokens, prompt_size_tokens, NULL, input_tokens, output_tokens, cache_read_tokens,
                 cache_write_5m_tokens, cache_write_1h_tokens, web_search_requests, tokens, 1
          FROM agg_task_usage WHERE is_turn AND attributed_at = TIMESTAMP '2026-12-03 11:45:00';",
     )
@@ -967,8 +993,7 @@ fn v2_spend_uses_daily_rollups_for_pricing_safe_detail_dates() {
         "2026-11-29".into(),
         manifest.rollup_days["2026-11-19"].clone(),
     );
-    db.execute_batch(include_str!("../../semon-asi/src/spend_usage_cost.sql"))
-        .unwrap();
+    register_fixture_spend(&db);
     assert!(has_usage_rollups(&manifest));
     assert!(!exact_spend_dates(NOW_MS, &manifest).is_empty());
     let inputs = SpendInputs {
@@ -1015,6 +1040,12 @@ fn v2_spend_uses_daily_rollups_for_pricing_safe_detail_dates() {
         };
         let projected = render(projected, &manifest);
         let raw = render(raw, &Manifest::empty());
+        assert_eq!(
+            projected["totals"]["7d"]["cache_unknown_usd_range"],
+            json!([0.4, 8.0])
+        );
+        assert_eq!(projected["totals"]["7d"]["cache_unknown_steps"], 3);
+        assert_eq!(projected["totals"]["7d"]["cache_unknown_tokens"], 2_000_512);
         assert_eq!(projected["antigravity_quota"]["burn_proxy_7d_tokens"], 36);
         for key in [
             "window",
@@ -1074,8 +1105,7 @@ fn v2_spend_breaks_out_scope_facts_and_comparisons() {
              FROM fact_t3_run WHERE run_id = 'c-run';",
     )
     .unwrap();
-    db.execute_batch(include_str!("../../semon-asi/src/spend_usage_cost.sql"))
-        .unwrap();
+    register_fixture_spend(&db);
     let manifest = Manifest::empty();
     let window = Window::parse(&BTreeMap::new(), NOW_MS).unwrap();
     let inputs = SpendInputs {
@@ -1103,10 +1133,11 @@ fn v2_spend_breaks_out_scope_facts_and_comparisons() {
         &json!({
             "host": "host", "workspace": "/work/repo", "repo": "github.com/org/repo",
             "thread_id": "codex", "exact_usd": 64.0, "metered_exact_usd": 64.0,
-            "metered_exact_plus_proxy_usd": 192.0, "antigravity_list_usd": 0.0,
-            "exact_plus_proxy_usd": 192.0, "total_tokens": 384, "unpriced_tokens": 0,
+            "metered_exact_plus_proxy_usd": 64.0, "antigravity_list_usd": 0.0,
+            "exact_plus_proxy_usd": 64.0, "total_tokens": 384, "unpriced_tokens": 0,
             "priced_steps": 2, "unpriced_steps": 0, "usd_est": 192.0,
             "usd_range": null, "prev_7d_daily_avg_usd": 62.0 / 7.0,
+            "cache_unknown_usd_range": null, "cache_unknown_tokens": 0, "cache_unknown_steps": 0,
         }),
         codex,
         "codex",
@@ -1179,6 +1210,7 @@ fn v2_spend_breaks_out_scope_facts_and_comparisons() {
             "host": "host", "workspace": "/work/repo", "repo": "github.com/org/repo",
             "thread_id": "codex", "harness": "codex", "model": "codex-model", "total_tokens": 384,
             "unpriced_tokens": 0, "usd_est": 192.0, "usd_range": null,
+            "cache_unknown_usd_range": null, "cache_unknown_tokens": 0, "cache_unknown_steps": 0,
         }),
         &models[0],
         "codex model",
@@ -1359,8 +1391,7 @@ fn assert_v2_spend_native_workspaces(received: bool) {
         db.execute(&format!("UPDATE {table} SET machine_key = ?"), [&origin])
             .unwrap();
     }
-    db.execute_batch(include_str!("../../semon-asi/src/spend_usage_cost.sql"))
-        .unwrap();
+    register_fixture_spend(&db);
 
     let mut inputs = SpendInputs {
         generation: 1,
@@ -1512,15 +1543,137 @@ fn v2_spend_orders_berlin_fall_back_hours_chronologically() {
 }
 
 #[test]
-fn v2_billing_uses_asi_estimates_and_excludes_kiro_midpoint_from_the_digest_ratio() {
+fn v2_spend_keeps_cache_unknown_separate_in_mixed_scopes_and_buckets() {
     let db = Connection::open_in_memory().unwrap();
     db.execute_batch(FIXTURE).unwrap();
     db.execute_batch(
-        "UPDATE fact_step SET model_key = 'claude-haiku-5-5', input_tokens = 1000000, output_tokens = 10
-         WHERE step_uid = 'unpriced'",
-    ).unwrap();
-    db.execute_batch(include_str!("../../semon-asi/src/spend_usage_cost.sql"))
-        .unwrap();
+        "UPDATE fact_step SET model_key = 'claude-opus-5-5', repo_key = 'org/repo',
+             input_tokens = 1000000, output_tokens = 10, proxy_usd = 2.1002
+         WHERE step_uid = 'unpriced';
+         INSERT INTO fact_step SELECT * REPLACE ('earlier-cache' AS step_uid,
+             TIMESTAMP '2026-12-03 07:00:00' AS ts)
+         FROM fact_step WHERE step_uid = 'unpriced';
+         INSERT INTO fact_step SELECT * REPLACE ('prior-cache' AS step_uid,
+             TIMESTAMP '2026-12-02 07:00:00' AS ts, '2026-12-02' AS dt)
+         FROM fact_step WHERE step_uid = 'unpriced';
+         DELETE FROM fact_step WHERE step_uid = 'proxy';
+         UPDATE dim_session SET repo_key = 'org/repo' WHERE session_uid = 'a';
+         UPDATE fact_turn SET thread_id = 'codex';
+         UPDATE fact_t3_run SET native_session_id = 'kiro' WHERE run_id = 's-run';",
+    )
+    .unwrap();
+    register_fixture_spend(&db);
+    let window = Window::parse(&BTreeMap::new(), NOW_MS).unwrap();
+    let manifest = Manifest::empty();
+    let inputs = SpendInputs {
+        generation: 1,
+        hosts: json!({"origin":"HOST"}),
+        lanes: json!({"projects":{"host:/work/repo":"mixed"}, "repos":{"repo":"mixed"}}),
+        quota: None,
+    };
+    let result = SpendResult::from_query(run_fixture_query(
+        &db,
+        spend_request(NOW_MS, &inputs, &manifest, &window),
+    ))
+    .unwrap();
+    let report = render_spend(
+        &result,
+        &window,
+        NOW_MS,
+        None,
+        &analytics_magpie::Billing::default(),
+    )
+    .unwrap();
+    let totals = &report["totals"]["today"];
+    let window_totals = &report["window"]["current"];
+    let band = json!([0.4004, 8.0004]);
+    for cost in [
+        totals,
+        window_totals,
+        &report["by_scope"][0],
+        &report["by_lane"][0],
+        &report["window"]["by_scope"][0],
+        &report["window"]["by_lane"][0],
+    ] {
+        assert_eq!(cost["exact_usd"], 64.0);
+        assert_eq!(cost["metered_exact_plus_proxy_usd"], 64.0);
+        assert_eq!(cost["antigravity_list_usd"], 2.0);
+        assert_eq!(cost["exact_plus_proxy_usd"], 66.0);
+        assert_eq!(cost["cache_unknown_usd_range"], band);
+        assert_eq!(cost["cache_unknown_tokens"], 2_000_020);
+        assert_eq!(cost["cache_unknown_steps"], 2);
+        if let Some(estimate) = cost.get("usd_est") {
+            assert_eq!(estimate, &json!(66.0));
+            assert_eq!(cost["usd_range"], band);
+        }
+    }
+    assert_eq!(
+        report["window"]["prior_comparable"]["cache_unknown_usd_range"],
+        json!([0.2002, 4.0002])
+    );
+    assert_eq!(report["totals"]["7d"]["cache_unknown_steps"], 3);
+    let hourly = json!(
+        report["buckets"]["hourly_48h"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| row["bucket"].as_str().unwrap().starts_with("2026-12-03"))
+            .collect::<Vec<_>>()
+    );
+    let daily = json!(
+        report["buckets"]["daily_90d"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| row["bucket"] == "2026-12-03")
+            .collect::<Vec<_>>()
+    );
+    for rows in [
+        &report["by_scope"],
+        &report["by_scope_model"],
+        &report["by_harness_model"],
+        &report["window"]["by_scope"],
+        &report["window"]["by_harness_model"],
+        &report["window"]["buckets"],
+        &hourly,
+        &daily,
+    ] {
+        assert_spend_sums(
+            rows,
+            totals,
+            &["cache_unknown_tokens", "cache_unknown_steps"],
+        );
+        for edge in [0, 1] {
+            let actual: f64 = rows
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|row| row["cache_unknown_usd_range"][edge].as_f64())
+                .sum();
+            assert!((actual - band[edge].as_f64().unwrap()).abs() < 1e-12);
+        }
+    }
+    let clean_bucket = &report["window"]["buckets"][0];
+    assert_eq!(clean_bucket["cache_unknown_steps"], 0);
+    assert_eq!(clean_bucket["cache_unknown_tokens"], 0);
+    assert!(clean_bucket["cache_unknown_usd_range"].is_null());
+    let drivers = report["top_drivers_today"].as_array().unwrap();
+    let cache_driver = drivers.last().unwrap();
+    assert_eq!(cache_driver["model"], "claude-opus-5-5");
+    assert!(cache_driver["usd_est"].is_null());
+    assert_eq!(cache_driver["cache_unknown_usd_range"], band);
+}
+
+#[test]
+fn v2_billing_reports_a_pure_cache_unknown_route_as_a_band() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(FIXTURE).unwrap();
+    db.execute_batch(
+        "UPDATE fact_step SET model_key = 'claude-opus-5-5', input_tokens = 1000000,
+             output_tokens = 10, proxy_usd = 2.1002 WHERE step_uid = 'unpriced'",
+    )
+    .unwrap();
+    register_fixture_spend(&db);
     let window = Window::parse(&BTreeMap::new(), NOW_MS).unwrap();
     let manifest = Manifest::empty();
     let inputs = SpendInputs {
@@ -1565,24 +1718,66 @@ fn v2_billing_uses_asi_estimates_and_excludes_kiro_midpoint_from_the_digest_rati
         1_000_010
     );
     let kiro = &report["digest"]["kiro_range"];
-    assert_eq!(kiro["today_usd_range"], json!([0.010005, 0.100005]));
+    assert_eq!(kiro["today_usd_range"], json!([0.2002, 4.0002]));
     let kiro_model = report["by_scope_model"]
         .as_array()
         .unwrap()
         .iter()
-        .find(|row| row["model"] == "claude-haiku-5-5")
+        .find(|row| row["model"] == "claude-opus-5-5")
         .unwrap();
-    assert_eq!(kiro_model["usd_range"], json!([0.010005, 0.100005]));
-    assert_eq!(kiro_model["usd_est"], 0.055005);
-    assert_eq!(kiro["today_usd_midpoint"], 0.055005);
+    assert_eq!(kiro_model["usd_range"], json!([0.2002, 4.0002]));
+    assert!(kiro_model["usd_est"].is_null());
+    assert_eq!(kiro["today_usd_midpoint"], 2.1002);
     assert_eq!(kiro["excluded_from_ratio"], true);
     assert_eq!(
         report["billing_headline"]["subscription_list_equivalent"][3]["today_usd_min"],
-        0.010005
+        0.2002
     );
     assert_eq!(
         report["billing_headline"]["subscription_list_equivalent"][3]["today_usd_max"],
-        0.100005
+        4.0002
+    );
+    let band = json!([0.2002, 4.0002]);
+    for rows in [
+        &report["by_lane"],
+        &report["by_scope"],
+        &report["by_harness_model"],
+    ] {
+        let row = rows
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["cache_unknown_steps"] == 1)
+            .unwrap();
+        assert_eq!(row["exact_usd"], 0.0);
+        assert_eq!(row["metered_exact_plus_proxy_usd"], 0.0);
+        assert_eq!(row["exact_plus_proxy_usd"], 0.0);
+        assert!(row["usd_est"].is_null());
+        assert_eq!(row["usd_range"], band);
+        assert_eq!(row["cache_unknown_usd_range"], band);
+        assert_eq!(row["cache_unknown_tokens"], 1_000_010);
+    }
+    let route = report["by_route"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["route"] == "magpie:kiro")
+        .unwrap();
+    assert!(route["usd_est"].is_null());
+    assert_eq!(route["usd_range"], band);
+    assert_eq!(route["cache_unknown_usd_range"], band);
+    assert_eq!(route["cache_unknown_steps"], 1);
+    assert_eq!(route["cache_unknown_tokens"], 1_000_010);
+    let markdown = report["digest"]["markdown_lines"].as_array().unwrap();
+    assert!(markdown.iter().any(|line| {
+        line.as_str()
+            .unwrap()
+            .starts_with("cache_unknown cost band: today $0.20–$4.00")
+    }));
+    assert!(
+        !markdown
+            .iter()
+            .any(|line| line.as_str().unwrap().contains("$2.10"))
     );
     assert!(!report["by_route"].to_string().contains("typesafe"));
 

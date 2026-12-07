@@ -132,16 +132,7 @@ WITH /* projected usage */ reported_hosts AS (
     LEFT JOIN scope_threads sn ON sn.host = l.unique_hostname AND sn.provider = l.harness_key
         AND sn.native_session_id = CASE WHEN l.thread_id IS NULL THEN l.native_session_id END
     LEFT JOIN project_hosts ph ON ph.hostname = l.unique_hostname
-), digest_rates(model, input_rate, read_rate, write5_rate, write1_rate, output_rate) AS (
-    VALUES ('claude-haiku-5-5', .10, .01, .125, .20, .50),
-           ('claude-haiku-5-5>100000', .50, .05, .625, 1, 2.50),
-           ('claude-opus-5-5', 4, .20, 5, 8, 20), ('claude-sonnet-5-5', 2, .10, 2.50, 4, 10),
-           ('gpt-5.6-terra', 2, .20, 0, 0, 12), ('gpt-6-luna', .10, .01, 0, 0, .50),
-           ('gpt-6.1-sol', 2, .10, 0, 0, 10), ('gpt-6.1-terra', 1, .05, 0, 0, 5),
-           ('gpt-6.2-sol', 2, .10, 0, 0, 10), ('gpt-6.2-astra', 8, .40, 0, 0, 40),
-           ('gemini-4-neon', 3, .15, 0, 0, 15), ('gemini-4-hydrogen', 1.50, .075, 0, 0, 7.50),
-           ('gemini-4-argon-promo', 2, .10, 0, 0, 10), ('gemini-4-argon', 4, .20, 0, 0, 20)
-), model_names AS (
+), /* digest rates */, model_names AS (
     SELECT model_key,
            regexp_replace(model_key, '^(onsager/codex/|onsager/auto/|group/auto-|codex/)', '') AS stripped,
            regexp_full_match(stripped, '[A-Za-z0-9_][A-Za-z0-9_.:-]*') OR model_key = '<synthetic>' AS valid,
@@ -173,11 +164,12 @@ WITH /* projected usage */ reported_hosts AS (
         CASE WHEN NOT cache_unknown THEN usd END AS ascribed,
         CASE WHEN NOT cache_unknown THEN high + (reads * read_rate * input_factor
                 + writes_5m * write5_rate + writes_1h * write1_rate) / 1000000.0
-             ELSE (high + low) / 2 END AS fallback,
+        END AS fallback,
         CASE WHEN tokens > 0 AND (NOT gateway OR is_openai_family)
              THEN coalesce(ascribed, fallback) ELSE ascribed END AS estimate,
-        CASE WHEN estimate IS NULL THEN 'unpriced'
-             WHEN cache_unknown THEN 'range'
+        CASE WHEN cache_unknown AND tokens > 0 AND (NOT gateway OR is_openai_family)
+                  AND low IS NOT NULL AND high IS NOT NULL THEN 'range'
+             WHEN estimate IS NULL THEN 'unpriced'
              WHEN ascribed IS NULL OR gateway OR (is_turn AND NOT executed) THEN 'proxy:' || native_model
              ELSE 'exact' END AS method,
         CASE WHEN is_turn THEN 'antigravity_unpriced'
@@ -185,8 +177,7 @@ WITH /* projected usage */ reported_hosts AS (
              WHEN native_model = 'claude-haiku-5-5' AND prompt > 100000 THEN 'haiku_long_context'
              WHEN is_alias THEN 'alias'
              WHEN is_onsager OR (harness_key = 'claude' AND is_bare_gpt)
-                  THEN 'unmatched_gateway_id' ELSE 'missing_rate' END AS cause,
-        CASE WHEN method = 'range' THEN (high - low) / 2 ELSE 0.0 END AS spread
+                  THEN 'unmatched_gateway_id' ELSE 'missing_rate' END AS cause
     FROM spend_labels p LEFT JOIN digest_rates r ON r.model =
         CASE WHEN native_model = 'gemini-4-argon' AND dt <= '2026-11-30' THEN 'gemini-4-argon-promo'
              WHEN native_model = 'claude-haiku-5-5' AND prompt > 100000 THEN native_model || '>100000'
@@ -196,6 +187,6 @@ SELECT dt, ts, is_turn, harness_key, model_key, exact, usd, tokens, row_count, r
        host, machine_key, repo_key, unique_hostname, thread_id, cache_unknown, executed, prompt,
        inputs, outputs, reads, writes_5m, writes_1h, lane, native_workspace, ms,
        model, native_model, gateway, input_factor,
-       output_factor, output_cost, high, low, ascribed, fallback, estimate, method, cause, spread, scope
+       output_factor, output_cost, high, low, ascribed, fallback, estimate, method, cause, scope
 FROM estimates
 )

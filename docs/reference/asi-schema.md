@@ -674,6 +674,12 @@ Grain: One live exclusive step or managed Google turn for task attribution. Kind
 | `exact_usd` | `float` | true |
 | `proxy_usd` | `float` | true |
 | `turn_usd` | `float` | true |
+| `cache_unknown` | `boolean` | false |
+| `model_key` | `text` | true |
+| `min_prompt_tokens` | `integer` | true |
+| `max_prompt_tokens` | `integer` | true |
+| `input_tokens` | `integer` | true |
+| `output_tokens` | `integer` | true |
 
 ### `v_transcript_step_cost`
 

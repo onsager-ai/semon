@@ -495,6 +495,36 @@ const USAGE_DAILY_COST: &[ViewColumn] = &[
         data_type: Type::Float,
         nullable: true,
     },
+    ViewColumn {
+        name: "cache_unknown",
+        data_type: Type::Boolean,
+        nullable: false,
+    },
+    ViewColumn {
+        name: "model_key",
+        data_type: Type::Text,
+        nullable: true,
+    },
+    ViewColumn {
+        name: "min_prompt_tokens",
+        data_type: Type::Integer,
+        nullable: true,
+    },
+    ViewColumn {
+        name: "max_prompt_tokens",
+        data_type: Type::Integer,
+        nullable: true,
+    },
+    ViewColumn {
+        name: "input_tokens",
+        data_type: Type::Integer,
+        nullable: true,
+    },
+    ViewColumn {
+        name: "output_tokens",
+        data_type: Type::Integer,
+        nullable: true,
+    },
 ];
 const STEP_FAILURE_GENERATED: &[ViewColumn] = &[ViewColumn {
     name: "tool_calls",
