@@ -12,6 +12,9 @@ semon analytics spend --format markdown
 With no arguments, the response uses today's UTC calendar date and hourly
 buckets. The response schema is `semon-analytics-spend/v2`.
 
+See the [published spend snapshots design](../design/published-spend-snapshots.md)
+for proposed snapshot serving, declared windows, and hourly attribution.
+
 The receiver reuses the ASI result for the same inputs for up to 60 seconds
 after the query completes. Changes to spend data, a UTC hour or requested
 calendar boundary, and the Antigravity quota becoming stale end that reuse.
