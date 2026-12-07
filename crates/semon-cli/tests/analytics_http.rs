@@ -1168,6 +1168,7 @@ fn receiver_admits_only_read_bearers_and_picks_up_a_published_snapshot() {
     fs::write(&today, b"{").unwrap();
     let retained = receiver.request("GET", "/api/analytics/spend", local, credential);
     assert_eq!(retained.status, 200, "{}", retained.body);
+    drop(receiver);
     let cold = Receiver::start(&home, &dir, &cache);
     let error = cold.request("GET", "/api/analytics/spend", &cold.address, credential);
     assert_eq!(error.status, 500);
@@ -1181,8 +1182,9 @@ fn receiver_admits_only_read_bearers_and_picks_up_a_published_snapshot() {
     let hidden_manifest = manifest.with_extension("hidden");
     fs::rename(&manifest, &hidden_manifest).unwrap();
     drop(cold);
-    let cold = Receiver::start(&home, &dir, &cache);
-    let early = cold.request("GET", "/api/analytics/spend", &cold.address, credential);
+    let receiver = Receiver::start(&home, &dir, &cache);
+    let local = &receiver.address;
+    let early = receiver.request("GET", "/api/analytics/spend", local, credential);
     assert_eq!(early.status, 200, "{}", early.body);
     fs::rename(hidden_manifest, manifest).unwrap();
     for query in [

@@ -3041,6 +3041,7 @@ fn published_spend_uses_a_fixed_watermark_through_utc_rollover() {
         };
         let window = Window::parse(&params, evaluated_at).unwrap();
         let request = spend_request_at(clock, &inputs, &manifest, &window);
+        assert!(request.query.len() <= query::MAX_SQL_BYTES);
         query::check_sql(&db, &request.query).unwrap();
         let result = SpendResult::from_query(run_fixture_query(&db, request)).unwrap();
         let billing = analytics_magpie::Billing::default();
