@@ -66,7 +66,7 @@ WITH /* projected usage */ reported_hosts AS (
     WHERE unique_hostname IS NOT NULL AND harness_key IN ('codex', 'claude')
 ), native_runs AS MATERIALIZED (
     -- Share the run scan before ranking lane and provider-specific scope matches.
-    SELECT k.host, r.native_session_id, r.provider,
+    SELECT k.host, r.native_session_id, IF(r.provider = 'claudeAgent', 'claude', r.provider) AS provider,
            th.scope_thread_id, th.root_workspace, th.workspace_root, th.repo_key,
            r.completed_at, r.requested_at, r.machine_key, r.run_id
     FROM fact_t3_run r JOIN threads th ON th.machine_key = r.machine_key AND th.thread_id = r.thread_id

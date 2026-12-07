@@ -26,13 +26,13 @@ WITH bounds AS (
            strftime(epoch_ms(epoch_ms(materialized_at)), '%Y-%m-%dT%H:%M:%S.%gZ') AS materialized_at_utc
     FROM dim_t3_source
 ), t3_activity AS (
-    SELECT lower(r.machine_key) AS host, lower(r.provider) AS provider,
+    SELECT lower(r.machine_key) AS host, lower(IF(r.provider = 'claudeAgent', 'claude', r.provider)) AS provider,
            count(*) FILTER (WHERE epoch_ms(epoch_ms(r.requested_at)) >= now_utc - INTERVAL '24 hours') AS runs_24h,
            count(*) FILTER (WHERE epoch_ms(epoch_ms(r.requested_at)) >= now_utc - INTERVAL '7 days') AS runs_7d,
            max(epoch_ms(epoch_ms(r.requested_at))) AS last_run
     FROM fact_t3_run r CROSS JOIN bounds
     WHERE epoch_ms(epoch_ms(r.requested_at)) <= now_utc
-    GROUP BY lower(r.machine_key), lower(r.provider)
+    GROUP BY 1, 2
 ), semon_activity AS (
     SELECT *, greatest(last_step, last_turn) AS last_seen
     FROM activity

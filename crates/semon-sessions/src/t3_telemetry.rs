@@ -115,12 +115,12 @@ const RUNS: &str = "
     )
     SELECT r.run_id, r.thread_id, r.ordinal,
            coalesce(p.driver, CASE WHEN r.provider IN (
-               'antigravity', 'claude', 'codex', 'cursor', 'fx', 'kiro', 'muse',
+               'antigravity', 'claude', 'claudeAgent', 'codex', 'cursor', 'fx', 'kiro', 'muse',
                'opencode', 'opencode2', 'pi', 'acp') THEN r.provider ELSE 'unknown' END),
            r.provider_instance_id,
            CASE WHEN json_valid(p.payload_json) THEN
-               CASE WHEN p.driver = 'codex'
-                      AND json_extract(p.payload_json, '$.nativeThreadRef.driver') = 'codex'
+               CASE WHEN p.driver IN ('codex', 'claude', 'claudeAgent')
+                      AND json_extract(p.payload_json, '$.nativeThreadRef.driver') = p.driver
                       AND json_extract(p.payload_json, '$.nativeThreadRef.strength') = 'strong'
                       AND json_type(p.payload_json, '$.nativeThreadRef.nativeId') = 'text'
                       AND length(trim(json_extract(p.payload_json, '$.nativeThreadRef.nativeId'), ' ' || char(9, 10, 13))) > 0
@@ -183,6 +183,7 @@ const OVERLAP: i64 = 2_000;
 const MIN_INCREMENTAL_ROWS: i64 = 5_000;
 const HOUR_MS: i64 = 3_600_000;
 pub(crate) const CURSOR_FILE: &str = "local-t3-cursor.json.zst";
+const CURSOR_VERSION: u32 = 2;
 
 #[derive(Clone, Copy, Default, Deserialize, Serialize)]
 struct Watermark {
@@ -285,6 +286,8 @@ struct SecretItem {
 
 #[derive(Deserialize, Serialize)]
 pub(crate) struct Cursor {
+    #[serde(default)]
+    version: u32,
     source: Option<SourceState>,
     sealed_message_rowid: i64,
     sealed_hours: BTreeMap<i64, InteractionHour>,
@@ -298,6 +301,7 @@ pub(crate) struct Cursor {
 impl Default for Cursor {
     fn default() -> Self {
         Self {
+            version: CURSOR_VERSION,
             source: None,
             sealed_message_rowid: i64::MIN,
             sealed_hours: BTreeMap::new(),
@@ -356,6 +360,7 @@ pub(crate) fn read_with_cursor_and_control(
         SourceState::read(&db, identity).map_err(|error| source_error("T3 telemetry", error))?;
     let cursor: Option<Cursor> = crate::t3_sidecar::read_compressed(&root.join(CURSOR_FILE))?;
     let cursor = cursor
+        .filter(|cursor| cursor.version == CURSOR_VERSION)
         .filter(|cursor| {
             cursor.source.is_some_and(|source| {
                 state.follows(source)
@@ -1021,6 +1026,55 @@ mod tests {
         assert_eq!(read().0, cold());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn stale_cursor_rereads_completed_claude_runs() {
+        let scratch = Scratch::new();
+        let path = scratch.0.join("source.sqlite");
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch(include_str!(
+            "../../../tests/fixtures/compatibility/t3-telemetry.sql"
+        ))
+        .unwrap();
+        db.execute(
+            "UPDATE orchestration_v2_projection_messages SET rowid = 6000 WHERE rowid = 1",
+            [],
+        )
+        .unwrap();
+        let control = ProgressControl::default();
+        let read =
+            || read_with_cursor_and_control(&path, None, false, &scratch.0, &control).unwrap();
+        let cursor_file = scratch.0.join(CURSOR_FILE);
+        let (expected, mut cursor) = read();
+        let source = cursor.source.unwrap();
+        assert!(source.follows(source));
+
+        // Simulate a cached completed run from before Claude IDs were extracted.
+        let run = cursor
+            .runs
+            .values_mut()
+            .find(|run| run.run_id == "run-claude-agent")
+            .unwrap();
+        assert!(run.native_session_id.take().is_some());
+        let mut encoded = serde_json::to_value(cursor).unwrap();
+
+        // A current cursor reuses the cached run, proving the version gates the re-read.
+        crate::t3_sidecar::write_compressed(&cursor_file, &encoded).unwrap();
+        assert_ne!(read().0.runs, expected.runs);
+
+        assert!(encoded.as_object_mut().unwrap().remove("version").is_some());
+        crate::t3_sidecar::write_compressed(&cursor_file, &encoded).unwrap();
+        let (snapshot, cursor) = read();
+        assert_eq!(snapshot.runs, expected.runs);
+
+        crate::t3_sidecar::write_compressed(&cursor_file, &cursor).unwrap();
+        let saved: serde_json::Value = crate::t3_sidecar::read_compressed(&cursor_file)
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved["version"], 2);
+        assert_eq!(read().0.runs, expected.runs);
+    }
+
     #[test]
     fn sqlite_interrupt_is_a_stopped_read() {
         use std::sync::{Arc, atomic::AtomicBool};
@@ -1142,14 +1196,14 @@ mod tests {
             )
             .unwrap()
         };
-        assert_eq!(count(&source), 13);
+        assert_eq!(count(&source), 15);
         let delete = "DELETE FROM orchestration_v2_projection_runs WHERE run_id = 'run-queued'";
         assert!(source.execute(delete, []).is_err());
         writer.execute(delete, []).unwrap();
-        assert_eq!(count(&source), 13);
+        assert_eq!(count(&source), 15);
 
         let snapshot = read(&path, None, false).unwrap();
-        assert_eq!(snapshot.runs.len(), 12);
+        assert_eq!(snapshot.runs.len(), 14);
         assert_eq!(snapshot.waits.len(), 8);
         assert_eq!(snapshot.interactions.len(), 4);
         assert!(!format!("{snapshot:?}").contains("PRIVATE_FIXTURE_BODY"));
@@ -1180,26 +1234,32 @@ mod tests {
         );
         assert_eq!(snapshot.waits[0].run_id.as_deref(), Some("run-claude"));
         assert_eq!(snapshot.waits[0].kind, "approval");
-        assert_eq!(
-            snapshot.runs[2].executed_model.as_deref(),
-            Some("fixture-codex-executed")
-        );
-        let native_session_id = |run_id: &str| {
+        let run = |run_id: &str| {
             snapshot
                 .runs
                 .iter()
                 .find(|run| run.run_id == run_id)
                 .unwrap()
-                .native_session_id
-                .as_deref()
         };
+        let native_session_id = |run_id: &str| run(run_id).native_session_id.as_deref();
+        assert_eq!(
+            run("run-codex").executed_model.as_deref(),
+            Some("fixture-codex-executed")
+        );
         assert_eq!(
             native_session_id("run-codex"),
             Some("00000000-0000-4000-8000-000000000002")
         );
+        assert_eq!(native_session_id("run-claude"), Some("claude-id"));
+        assert_eq!(
+            native_session_id("run-claude-agent"),
+            Some("00000000-0000-4000-8000-000000000003")
+        );
+        assert_eq!(run("run-claude-agent").provider, "claudeAgent");
+        assert_eq!(run("run-claude-queued").provider, "claudeAgent");
         for run_id in [
             "run-ag",
-            "run-claude",
+            "run-claude-queued",
             "run-custom",
             "run-empty",
             "run-invalid",
@@ -1212,8 +1272,8 @@ mod tests {
         ] {
             assert_eq!(native_session_id(run_id), None, "{run_id}");
         }
-        assert!(snapshot.runs[1].executed_model.is_none());
-        assert!(snapshot.runs[0].executed_model.is_none());
+        assert!(run("run-claude").executed_model.is_none());
+        assert!(run("run-ag").executed_model.is_none());
     }
 
     #[test]

@@ -59,7 +59,7 @@ const FIXTURE: &str = "
         SELECT 'host' AS machine_key, 'codex' AS thread_id, *,
                TIMESTAMP '2026-12-03 10:00:00' AS requested_at,
                TIMESTAMP '2026-12-03 10:00:00' AS completed_at
-        FROM (VALUES ('c-run', 'codex', 'native'), ('s-run', 'claude', NULL))
+        FROM (VALUES ('c-run', 'codex', 'native'), ('s-run', 'claudeAgent', NULL))
         r(run_id, provider, native_session_id);
     CREATE TABLE dim_t3_source AS
         SELECT 'host' AS machine_key,

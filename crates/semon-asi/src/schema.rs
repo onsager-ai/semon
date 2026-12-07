@@ -1252,7 +1252,8 @@ pub static FACT_T3_RUN: Table = Table {
         ),
         key_opt(
             "native_session_id",
-            "Origin-local native session identifier from a strong Codex provider-thread reference.",
+            "Origin-local native session identifier from a strong Codex or Claude Code \
+             provider-thread reference.",
         ),
         en("status", T3_RUN_STATUS, "Recorded T3 run state."),
         label_opt("selected_model", "Model selected on this T3 run."),
