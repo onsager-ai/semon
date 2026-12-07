@@ -1625,7 +1625,8 @@ fn checkpoints_serve_shared_and_local_metadata_with_read_auth() {
         let reply = receiver.request_with_headers("GET", ROUTE, host, [headers]);
         assert_eq!(reply.status, 200, "{}", reply.body);
         let report = reply.body;
-        assert_eq!(report.as_object().unwrap().len(), 7);
+        assert_eq!(report.as_object().unwrap().len(), 8);
+        assert!(report["queryWorkerReady"].is_boolean());
         assert_eq!(report["schema"], "semon-analytics-checkpoints/v1");
         assert_eq!(report["asiSnapshot"], generation.to_string());
         for key in ["observedAt", "storeUpdatedAt"] {
