@@ -139,7 +139,8 @@ impl Cache {
         };
         let billing = Arc::clone(&entry.billing);
         let expired = entry.completed.elapsed() >= TTL;
-        let overlay = if expired || state.refreshing {
+        let unconfigured = entry.overlay == Overlay::Absent("unconfigured");
+        let overlay = if (expired || state.refreshing) && !unconfigured {
             Overlay::Absent("refreshing")
         } else {
             entry.overlay
@@ -1020,7 +1021,7 @@ mod tests {
                     ))
                 });
                 assert_eq!(source, "cache");
-                assert_eq!(overlay, Overlay::Absent("refreshing"));
+                assert_eq!(overlay, Overlay::Absent("unconfigured"));
                 stale_tx.send(stale).unwrap();
             });
             let deadline = Duration::from_secs(2);

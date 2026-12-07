@@ -1536,14 +1536,14 @@ fn spend_request(now: i64, inputs: &SpendInputs, manifest: &Manifest, window: &W
                 "UNION ALL SELECT dt, epoch_ms(epoch_ms(attributed_at)), is_turn,
                 exact, usd, tokens, 1, cache_unknown, cache_low, cache_high
                 FROM task_usage_cost(epoch_ms($5::BIGINT)::DATE::VARCHAR, $4::VARCHAR,
-                $5, $1, json_extract_string($9::VARCHAR, '$.outside_detail[*]'))",
+                $5, $1, json_extract_string($8::VARCHAR, '$.outside_detail[*]'))",
             )
         };
         pricing = pricing
             .replace("FROM spend_usage_cost(", "FROM spend_projected_usage_cost(")
             .replace(
                 "/* detail date list */",
-                "json_extract_string($10::VARCHAR, '$.valuation[*]')",
+                "json_extract_string($9::VARCHAR, '$.valuation[*]')",
             )
             .replace(
                 "/* exact detail usage */",
@@ -1616,7 +1616,6 @@ fn spend_request(now: i64, inputs: &SpendInputs, manifest: &Manifest, window: &W
                 .quota
                 .as_ref()
                 .map_or(Value::Null, |cache| cache["fetched_at_utc"].clone()),
-            json!(date_key(today)),
             pricing_dates,
             json!(
                 json!({

@@ -110,6 +110,7 @@ fn run_fixture_report(db: &Connection, spend: bool, request: Request) -> Value {
 fn run_fixture_query(db: &Connection, request: Request) -> QueryResult {
     assert!(request.query.len() <= query::MAX_SQL_BYTES);
     let mut statement = db.prepare(&request.query).unwrap();
+    assert_eq!(statement.parameter_count(), request.params.len());
     bind_report(&mut statement, &request.params);
     statement.raw_execute().unwrap();
     let mut cursor = statement.raw_query();
@@ -1187,7 +1188,7 @@ fn v2_spend_uses_daily_rollups_for_pricing_safe_detail_dates() {
         );
         query::check_sql(&db, &projected.query).unwrap();
         let pricing_dates: Value =
-            serde_json::from_str(projected.params[8].as_str().unwrap()).unwrap();
+            serde_json::from_str(projected.params[7].as_str().unwrap()).unwrap();
         assert_eq!(pricing_dates["outside_detail"], json!([]));
         let raw = spend_request(NOW_MS, &inputs, &Manifest::empty(), &window);
         let projected = run_fixture_query(&db, projected);

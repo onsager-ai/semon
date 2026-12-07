@@ -1,6 +1,6 @@
 , spend_settings AS (
-    SELECT $10::VARCHAR AS settings,
-           json_extract_string($9::VARCHAR, '$.exact[*]') AS exact_dates,
+    SELECT $9::VARCHAR AS settings,
+           json_extract_string($8::VARCHAR, '$.exact[*]') AS exact_dates,
            json_extract_string(settings, '$.dates[*]') AS detail_dates
 ), calendar AS (
     SELECT json_extract_string(b, '$.period') AS period, json_extract_string(b, '$.label') AS label,
