@@ -1,3 +1,5 @@
+use std::{sync::Barrier, thread, time::Duration};
+
 use semon_asi::read_pricing::Connection;
 use semon_asi::store::{FileEntry, PartitionRef};
 
@@ -1829,6 +1831,27 @@ fn v2_billing_reports_a_pure_cache_unknown_route_as_a_band() {
     );
 }
 
+fn load_cached_spend(
+    cache: &Mutex<SpendCache>,
+    lookup: SpendLookup<'_>,
+    clock: impl FnOnce() -> Result<i64, Value>,
+    query: impl FnOnce() -> Result<SpendResult, ReportError>,
+) -> Result<Arc<CachedSpend>, ReportError> {
+    let mut cached = None;
+    SpendCache::load(
+        cache,
+        lookup,
+        SpendTiming::new(Instant::now(), 0),
+        clock,
+        |_| query(),
+        |entry, _| {
+            cached = Some(entry);
+            Ok(Value::Null)
+        },
+    )?;
+    Ok(cached.unwrap())
+}
+
 #[test]
 fn spend_routes_reuse_across_windows_and_refresh_on_snapshot_and_time_changes() {
     use std::cell::Cell;
@@ -1844,12 +1867,14 @@ fn spend_routes_reuse_across_windows_and_refresh_on_snapshot_and_time_changes() 
     let load = |range: &str, now, inputs: &SpendInputs| {
         let params = BTreeMap::from([("range".to_owned(), range.to_owned())]);
         let window = Window::parse(&params, now).unwrap();
-        SpendCache::load(
+        load_cached_spend(
             &cache,
-            &window,
-            inputs,
-            now,
-            false,
+            SpendLookup {
+                window: &window,
+                inputs,
+                now,
+                default: false,
+            },
             || Ok(now),
             || {
                 let payload = SpendCache::load_routes(
@@ -1950,16 +1975,25 @@ fn spend_routes_remove_flights_and_recover_after_panics_and_errors() {
     assert!(cache.lock().unwrap().route_flights.is_empty());
 }
 
-#[test]
-fn parameterized_spend_queries_coalesce_and_reuse_from_completion() {
-    use std::{
-        sync::{
-            Barrier,
-            atomic::{AtomicUsize, Ordering},
-        },
-        time::{Duration, Instant},
-    };
+fn wait_for_spend_waiters(cache: &Mutex<SpendCache>, count: usize) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !cache
+        .lock()
+        .unwrap()
+        .flights
+        .first()
+        .is_some_and(|flight| flight.waiters.load(Ordering::Relaxed) == count)
+    {
+        assert!(
+            Instant::now() < deadline,
+            "callers did not join the spend flight"
+        );
+        thread::sleep(Duration::from_millis(1));
+    }
+}
 
+#[test]
+fn parameterized_spend_responses_coalesce_and_reuse_from_completion() {
     let cache = Mutex::new(SpendCache::default());
     let inputs = SpendInputs {
         generation: 7,
@@ -1970,27 +2004,12 @@ fn parameterized_spend_queries_coalesce_and_reuse_from_completion() {
     let params = BTreeMap::from([("range".to_owned(), "7d".to_owned())]);
     let window = Window::parse(&params, NOW_MS).unwrap();
     let count = AtomicUsize::new(0);
+    let renders = AtomicUsize::new(0);
     let callers_count = 8;
     let barrier = Barrier::new(callers_count);
     let completed = NOW_MS + 4_000;
     let query = || {
-        if count.fetch_add(1, Ordering::SeqCst) == 0 {
-            // Keep the query in flight until every caller has joined it.
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while !cache
-                .lock()
-                .unwrap()
-                .flights
-                .first()
-                .is_some_and(|flight| Arc::strong_count(flight) > callers_count)
-            {
-                assert!(
-                    Instant::now() < deadline,
-                    "callers did not join the spend flight"
-                );
-                std::thread::yield_now();
-            }
-        }
+        count.fetch_add(1, Ordering::SeqCst);
         Ok(SpendResult::from_query(QueryResult {
             snapshot: "7".to_owned(),
             asi_schema_version: 10,
@@ -2003,32 +2022,51 @@ fn parameterized_spend_queries_coalesce_and_reuse_from_completion() {
         })
         .unwrap())
     };
-    let entry = std::thread::scope(|scope| {
+    thread::scope(|scope| {
         let mut callers = Vec::new();
         for _ in 0..callers_count {
             callers.push(scope.spawn(|| {
                 barrier.wait();
                 SpendCache::load(
                     &cache,
-                    &window,
-                    &inputs,
-                    NOW_MS,
-                    false,
+                    SpendLookup {
+                        window: &window,
+                        inputs: &inputs,
+                        now: NOW_MS,
+                        default: false,
+                    },
+                    SpendTiming::new(Instant::now(), 0),
                     || Ok(completed),
-                    query,
+                    |_| query(),
+                    |entry, _| {
+                        renders.fetch_add(1, Ordering::SeqCst);
+                        wait_for_spend_waiters(&cache, callers_count - 1);
+                        Ok(json!({"snapshot": entry.result.query.snapshot}))
+                    },
                 )
                 .unwrap()
             }));
         }
-        let entry = callers.pop().unwrap().join().unwrap();
         for caller in callers {
-            assert!(Arc::ptr_eq(&entry, &caller.join().unwrap()));
+            assert_eq!(caller.join().unwrap(), json!({"snapshot": "7"}));
         }
-        entry
     });
     assert_eq!(count.load(Ordering::SeqCst), 1);
+    assert_eq!(renders.load(Ordering::SeqCst), 1);
+    let entry = Arc::clone(&cache.lock().unwrap().windows[0].1);
     let load = |inputs: &SpendInputs, now| {
-        SpendCache::load(&cache, &window, inputs, now, false, || Ok(now), query).unwrap()
+        load_cached_spend(
+            &cache,
+            SpendLookup {
+                window: &window,
+                inputs,
+                now,
+                default: false,
+            },
+            || Ok(now),
+            query,
+        )
+        .unwrap()
     };
     let expiry = completed + SPEND_REUSE_MS;
     assert!(Arc::ptr_eq(&entry, &load(&inputs, expiry - 1)));
@@ -2039,6 +2077,63 @@ fn parameterized_spend_queries_coalesce_and_reuse_from_completion() {
     assert!(!Arc::ptr_eq(&entry, &load(&changed, expiry - 1)));
     assert!(!Arc::ptr_eq(&entry, &load(&inputs, expiry)));
     assert_eq!(count.load(Ordering::SeqCst), 3);
+}
+
+#[test]
+fn spend_flight_shares_errors_and_wakes_waiters_if_the_leader_panics() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    let cache = Mutex::new(SpendCache::default());
+    let inputs = SpendInputs {
+        generation: 1,
+        hosts: Value::Null,
+        lanes: Value::Null,
+        quota: None,
+    };
+    let window = Window::parse(&BTreeMap::new(), NOW_MS).unwrap();
+    let callers_count = 4;
+    for panics in [false, true] {
+        let count = AtomicUsize::new(0);
+        let barrier = Barrier::new(callers_count);
+        let expected = unavailable(if panics { "report" } else { "store_busy" });
+        let call = || {
+            barrier.wait();
+            catch_unwind(AssertUnwindSafe(|| {
+                SpendCache::load(
+                    &cache,
+                    SpendLookup {
+                        window: &window,
+                        inputs: &inputs,
+                        now: NOW_MS,
+                        default: true,
+                    },
+                    SpendTiming::new(Instant::now(), 0),
+                    || panic!("clock after a failed query"),
+                    |_| {
+                        count.fetch_add(1, Ordering::SeqCst);
+                        wait_for_spend_waiters(&cache, callers_count - 1);
+                        assert!(!panics, "leader panicked");
+                        Err(expected.clone().into())
+                    },
+                    |_, _| panic!("render after a failed query"),
+                )
+            }))
+        };
+        let unwound = thread::scope(|scope| {
+            let callers: Vec<_> = (0..callers_count).map(|_| scope.spawn(call)).collect();
+            let mut unwound = 0;
+            for caller in callers {
+                match caller.join().unwrap() {
+                    Ok(response) => assert_eq!(response, Err(expected.clone().into())),
+                    Err(_) => unwound += 1,
+                }
+            }
+            unwound
+        });
+        assert_eq!(unwound, usize::from(panics));
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+        assert!(cache.lock().unwrap().flights.is_empty());
+    }
 }
 
 #[test]
@@ -2055,7 +2150,17 @@ fn spend_cache_removes_a_flight_when_query_or_clock_panics() {
     let window = Window::parse(&BTreeMap::new(), NOW_MS).unwrap();
     let load = |clock: fn() -> Result<i64, Value>,
                 query: fn() -> Result<SpendResult, ReportError>| {
-        SpendCache::load(&cache, &window, &inputs, NOW_MS, true, clock, query)
+        load_cached_spend(
+            &cache,
+            SpendLookup {
+                window: &window,
+                inputs: &inputs,
+                now: NOW_MS,
+                default: true,
+            },
+            clock,
+            query,
+        )
     };
     let query = || {
         Ok(SpendResult::from_query(QueryResult {
@@ -2122,12 +2227,14 @@ fn spend_cache_expires_at_calendar_and_quota_edges() {
     ] {
         let cache = Mutex::new(SpendCache::default());
         let load = |now, completed| {
-            SpendCache::load(
+            load_cached_spend(
                 &cache,
-                &Window::parse(params, now).unwrap(),
-                inputs,
-                now,
-                params.is_empty(),
+                SpendLookup {
+                    window: &Window::parse(params, now).unwrap(),
+                    inputs,
+                    now,
+                    default: params.is_empty(),
+                },
                 || Ok(completed),
                 query,
             )

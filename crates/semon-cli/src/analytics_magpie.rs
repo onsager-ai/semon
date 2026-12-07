@@ -76,25 +76,30 @@ impl Drop for Refresh {
 }
 
 impl Cache {
-    pub(crate) fn get(&self, date: NaiveDate) -> Arc<Billing> {
+    pub(crate) fn get(&self, date: NaiveDate) -> (Arc<Billing>, &'static str) {
         self.get_with(date, move |previous| {
-            ClientConfig::from_env()
-                .map_or_else(Billing::default, |client| client.fetch(date, previous))
+            ClientConfig::from_env().map(|client| client.fetch(date, previous))
         })
     }
 
     fn get_with(
         &self,
         date: NaiveDate,
-        fetch: impl FnOnce(Option<&Billing>) -> Billing + Send + 'static,
-    ) -> Arc<Billing> {
+        fetch: impl FnOnce(Option<&Billing>) -> Option<Billing> + Send + 'static,
+    ) -> (Arc<Billing>, &'static str) {
         let Ok(mut state) = self.0.lock() else {
-            return Arc::default();
+            return (Arc::default(), "unavailable");
         };
         let Some(entry) = state.entry.as_ref().filter(|entry| entry.date == date) else {
-            let billing = Arc::new(fetch(None));
+            let fetched = fetch(None);
+            let source = if fetched.is_some() {
+                "live"
+            } else {
+                "unconfigured"
+            };
+            let billing = Arc::new(fetched.unwrap_or_default());
             state.entry = Some(CacheEntry::new(date, Arc::clone(&billing)));
-            return billing;
+            return (billing, source);
         };
         let billing = Arc::clone(&entry.billing);
         if entry.completed.elapsed() >= TTL && !state.refreshing {
@@ -108,7 +113,7 @@ impl Cache {
             // The guard also renews the old entry if the fetch panics or
             // the thread cannot start.
             let _ = thread::Builder::new().spawn(move || {
-                let updated = fetch(Some(&refresh.previous));
+                let updated = fetch(Some(&refresh.previous)).unwrap_or_default();
                 if updated != *refresh.previous
                     && let Ok(mut state) = refresh.state.lock()
                     && state.entry.as_ref().is_some_and(|entry| {
@@ -120,7 +125,7 @@ impl Cache {
                 drop(refresh);
             });
         }
-        billing
+        (billing, "cache")
     }
 }
 
@@ -886,26 +891,28 @@ mod tests {
                 scope.spawn(|| {
                     barrier.wait();
                     let count = Arc::clone(&count);
-                    let report = cache.get_with(day, move |previous| {
+                    let (report, source) = cache.get_with(day, move |previous| {
                         assert!(previous.is_none());
                         count.fetch_add(1, Ordering::SeqCst);
-                        Billing::default()
+                        Some(Billing::default())
                     });
                     assert!(report.today.is_none());
+                    assert!(matches!(source, "live" | "cache"));
                 });
             }
         });
         assert_eq!(count.load(Ordering::SeqCst), 1);
 
         let next_day = day.succ_opt().unwrap();
-        let next = cache.get_with(next_day, |previous| {
+        let (next, source) = cache.get_with(next_day, |previous| {
             assert!(previous.is_none());
-            Billing {
+            Some(Billing {
                 today: Some(Vec::new()),
                 ..Billing::default()
-            }
+            })
         });
         assert_eq!(next.today.as_deref(), Some(&[][..]));
+        assert_eq!(source, "live");
     }
 
     #[test]
@@ -914,7 +921,8 @@ mod tests {
 
         let cache = Cache::default();
         let day = NaiveDate::from_ymd_opt(2026, 12, 3).unwrap();
-        let old = cache.get_with(day, |_| Billing::default());
+        let (old, source) = cache.get_with(day, |_| None);
+        assert_eq!(source, "unconfigured");
         cache.0.lock().unwrap().entry.as_mut().unwrap().completed = Instant::now() - TTL;
 
         let (started_tx, started_rx) = mpsc::channel();
@@ -922,15 +930,16 @@ mod tests {
         let (stale_tx, stale_rx) = mpsc::channel();
         thread::scope(|scope| {
             scope.spawn(|| {
-                let stale = cache.get_with(day, move |previous| {
+                let (stale, source) = cache.get_with(day, move |previous| {
                     assert!(previous.is_some());
                     started_tx.send(()).unwrap();
                     finish_rx.recv().unwrap();
-                    Billing {
+                    Some(Billing {
                         today: Some(calls(1, 0)),
                         ..Billing::default()
-                    }
+                    })
                 });
+                assert_eq!(source, "cache");
                 stale_tx.send(stale).unwrap();
             });
             let deadline = Duration::from_secs(2);
@@ -945,7 +954,9 @@ mod tests {
                 Vec::new()
             };
             for check in checks {
-                assert!(Arc::ptr_eq(&old, &check.join().unwrap()));
+                let (cached, source) = check.join().unwrap();
+                assert!(Arc::ptr_eq(&old, &cached));
+                assert_eq!(source, "cache");
             }
             finish_tx.send(()).unwrap();
             started.unwrap();
@@ -990,20 +1001,22 @@ mod tests {
         });
         let cache = Cache::default();
         let day = NaiveDate::from_ymd_opt(2026, 12, 3).unwrap();
-        let old = cache.get_with(day, |_| Billing {
-            today: Some(calls(1, 0)),
-            openrouter_week: Some(OpenRouterWeek {
-                daily: 2.0,
-                observed: true,
-            }),
-            quota: vec![json!({"provider": "codex", "remaining_pct": 50.0})],
+        let (old, _) = cache.get_with(day, |_| {
+            Some(Billing {
+                today: Some(calls(1, 0)),
+                openrouter_week: Some(OpenRouterWeek {
+                    daily: 2.0,
+                    observed: true,
+                }),
+                quota: vec![json!({"provider": "codex", "remaining_pct": 50.0})],
+            })
         });
 
         for empty_quota in [false, true] {
             cache.0.lock().unwrap().entry.as_mut().unwrap().completed = Instant::now() - TTL;
             let url = endpoint(&format!("http://{address}/usage")).unwrap();
             let client = ClientConfig::new(url, None, "Authorization: fixture-only").unwrap();
-            let stale = cache.get_with(day, move |previous| client.fetch(day, previous));
+            let (stale, _) = cache.get_with(day, move |previous| Some(client.fetch(day, previous)));
             assert!(Arc::ptr_eq(&old, &stale));
 
             let refreshed = wait_for_refresh(&cache);
@@ -1017,7 +1030,7 @@ mod tests {
             }
             assert!(Arc::ptr_eq(
                 &refreshed,
-                &cache.get_with(day, |_| panic!("refresh before TTL"))
+                &cache.get_with(day, |_| panic!("refresh before TTL")).0
             ));
             assert!(!cache.0.lock().unwrap().refreshing);
         }
@@ -1028,7 +1041,7 @@ mod tests {
     fn panicking_warm_refresh_renews_the_previous_entry() {
         let cache = Cache::default();
         let day = NaiveDate::from_ymd_opt(2026, 12, 3).unwrap();
-        let old = cache.get_with(day, |_| Billing::default());
+        let (old, _) = cache.get_with(day, |_| None);
         cache.0.lock().unwrap().entry.as_mut().unwrap().completed = Instant::now() - TTL;
         cache.get_with(day, |_| panic!("background refresh"));
         assert!(Arc::ptr_eq(&old, &wait_for_refresh(&cache)));

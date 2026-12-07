@@ -155,6 +155,16 @@ class ProbeTests(unittest.TestCase):
             self.assertEqual(clock.sleeps, [])
             probe.opener.open.assert_called_once()
 
+    def test_readiness_fails_immediately_on_store_busy(self):
+        clock = Clock()
+        with patch.object(deploy, "build_opener"), patch.object(deploy, "time", clock):
+            probe = deploy.HttpProbe(BASE, TOKEN)
+            probe.opener.open.side_effect = http_error(503, b'{"error":{"detail":"store_busy"}}')
+            with self.assertRaisesRegex(deploy.ProbeError, "store_busy"):
+                deploy.wait_ready(probe, ready_timeout=10, probe_timeout=30)
+            self.assertEqual(clock.sleeps, [])
+            probe.opener.open.assert_called_once()
+
 
 class RunningBinaryTests(unittest.TestCase):
     def test_rejects_invalid_executable_path_or_checksum(self):
@@ -185,10 +195,11 @@ class RunningBinaryTests(unittest.TestCase):
 class CutoverTests(unittest.TestCase):
     def run_cutover(self, *, fail_phase=None, fail_path=None, journal_counts=(1, 1, 1, 1),
                     dated_lane="example-lane", invocation_id=INVOCATION_ID, bad_stage=False,
-                    bad_rollback_sha=False, final_substate="running"):
+                    bad_rollback_sha=False, final_substate="running",
+                    failures=((500, b'{"error":{"detail":"example failure"}}'),)):
         events = []
         phase = "baseline"
-        injected = False
+        failures = iter(failures)
         clock = Clock()
         journal_counts = iter(journal_counts)
         args = [
@@ -218,13 +229,13 @@ class CutoverTests(unittest.TestCase):
             events.append(("swap", source.name, expected))
 
         def request(req, *, timeout):
-            nonlocal injected
             path = req.full_url.removeprefix(BASE)
             events.append(("probe", path))
             self.assertEqual(req.get_header("Authorization"), f"Bearer {TOKEN}")
-            if phase == fail_phase and path == fail_path and not injected:
-                injected = True
-                raise http_error(500, b'{"error":{"detail":"example failure"}}')
+            if phase == fail_phase and path == fail_path:
+                failure = next(failures, None)
+                if failure is not None:
+                    raise http_error(*failure)
             if path == deploy.PILOT_ATTEMPTS:
                 raise http_error(404, b"")
             if path == deploy.TASKS:
@@ -335,6 +346,48 @@ class CutoverTests(unittest.TestCase):
         self.assertIn("Pre-swap checks failed", errors)
         self.assertIn("HTTP 500", errors)
 
+    def test_baseline_retries_store_busy_then_continues(self):
+        status, events, _, errors, sleeps = self.run_cutover(
+            fail_phase="baseline", fail_path=deploy.SPEND,
+            failures=((503, b'{"error":{"detail":"store_busy"}}'),) * 3,
+        )
+        self.assertEqual(status, 0)
+        self.assertEqual(errors, "")
+        baseline = self.baseline_events()
+        spend = baseline.index(("probe", deploy.SPEND))
+        expected = baseline[:spend] + [("probe", deploy.SPEND)] * 3 + baseline[spend:]
+        self.assertEqual(events[:len(expected)], expected)
+        self.assertEqual(events[len(expected)], ("swap", "candidate", CANDIDATE_SHA))
+        self.assertEqual(sleeps, [1, 2, 3, 3, 2, 2, 2])
+
+    def test_baseline_fails_after_three_store_busy_retries(self):
+        status, events, _, errors, sleeps = self.run_cutover(
+            fail_phase="baseline", fail_path=deploy.SPEND,
+            failures=((503, b'{"error":{"detail":"store_busy"}}'),) * 4,
+        )
+        self.assertEqual(status, 1)
+        baseline = self.baseline_events()
+        spend = baseline.index(("probe", deploy.SPEND))
+        self.assertEqual(events, baseline[:spend] + [("probe", deploy.SPEND)] * 4)
+        self.assertEqual(sleeps, [1, 2, 3])
+        self.assertIn("store_busy", errors)
+
+    def test_baseline_does_not_retry_other_errors(self):
+        for code, body in ((503, b'{"error":{"detail":"query_timeout"}}'),
+                           (503, b'{"error":{"detail":"store"}}'),
+                           (503, b'not JSON'),
+                           (500, b'{"error":{"detail":"store_busy"}}')):
+            with self.subTest(code=code, body=body):
+                status, events, _, errors, sleeps = self.run_cutover(
+                    fail_phase="baseline", fail_path=deploy.SPEND, failures=((code, body),),
+                )
+                self.assertEqual(status, 1)
+                baseline = self.baseline_events()
+                spend = baseline.index(("probe", deploy.SPEND))
+                self.assertEqual(events, baseline[:spend + 1])
+                self.assertEqual(sleeps, [])
+                self.assertIn(f"HTTP {code}", errors)
+
     def test_staged_checksum_failure_exits_without_rollback_or_restart(self):
         status, events, _, errors, _ = self.run_cutover(bad_stage=True)
         self.assertEqual(status, 1)
@@ -403,6 +456,17 @@ class CutoverTests(unittest.TestCase):
         failure = self.assert_verified_rollback(status, events, errors)
         self.assertIn("HTTP 500", failure)
         self.assertNotIn(("restart", DAEMON), events)
+
+    def test_post_swap_store_busy_rolls_back_without_retrying(self):
+        status, events, _, errors, sleeps = self.run_cutover(
+            fail_phase="receive", fail_path=deploy.SPEND,
+            failures=((503, b'{"error":{"detail":"store_busy"}}'),),
+        )
+        failure = self.assert_verified_rollback(status, events, errors)
+        next_event = events.index(("probe", deploy.SPEND), len(self.baseline_events())) + 1
+        self.assertEqual(events[next_event], ("swap", "rollback", ROLLBACK_SHA))
+        self.assertEqual(sleeps, [])
+        self.assertIn("store_busy", failure)
 
     def test_missing_dated_lane_triggers_rollback(self):
         status, events, _, errors, _ = self.run_cutover(dated_lane="another-example")

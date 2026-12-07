@@ -4,7 +4,7 @@
 use std::io::{self, Read, Write};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
-use std::sync::{Mutex, TryLockError, mpsc};
+use std::sync::{Condvar, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -17,10 +17,61 @@ const MAX_FRAME_REQUEST: usize = MAX_REQUEST_BYTES + 4096;
 
 #[derive(Default)]
 pub struct WorkerPool {
-    workers: [Mutex<Option<Worker>>; 2],
+    state: Mutex<PoolState>,
+    available: Condvar,
+}
+
+#[derive(Default)]
+struct PoolState {
+    slots: [Option<Worker>; 2],
+    in_use: [bool; 2],
+}
+
+struct Checkout<'a> {
+    pool: &'a WorkerPool,
+    index: usize,
+    worker: Option<Worker>,
+}
+
+impl Drop for Checkout<'_> {
+    fn drop(&mut self) {
+        let mut state = self
+            .pool
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.slots[self.index] = self.worker.take();
+        state.in_use[self.index] = false;
+        self.pool.available.notify_one();
+    }
 }
 
 impl WorkerPool {
+    fn checkout(&self, deadline: Instant) -> Result<Checkout<'_>, Failure> {
+        let state = self.state.lock().map_err(|_| Failure::unavailable())?;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let (mut state, _) = self
+            .available
+            .wait_timeout_while(state, remaining, |state| {
+                state.in_use.iter().all(|&used| used)
+            })
+            .map_err(|_| Failure::unavailable())?;
+        let index = state.in_use.iter().position(|&used| !used).ok_or_else(|| {
+            Failure::new(
+                "store_busy",
+                "Two report queries already running",
+                "concurrency",
+            )
+        })?;
+        let worker = state.slots[index].take();
+        state.in_use[index] = true;
+        Ok(Checkout {
+            pool: self,
+            index,
+            worker,
+        })
+    }
+
     pub fn run(
         &self,
         executable: &Path,
@@ -38,42 +89,27 @@ impl WorkerPool {
         if input.len() > MAX_FRAME_REQUEST {
             return Err(Failure::resource());
         }
-        let mut lease = None;
-        for worker in &self.workers {
-            match worker.try_lock() {
-                Ok(worker) => {
-                    lease = Some(worker);
-                    break;
-                }
-                Err(TryLockError::WouldBlock) => {}
-                Err(TryLockError::Poisoned(_)) => return Err(Failure::unavailable()),
+        let mut lease = self.checkout(deadline)?;
+        if Instant::now() >= deadline {
+            return Err(Failure::timeout());
+        }
+        // Keep the worker outside the lease until a successful response so an
+        // error or unwind drops it before the slot becomes available again.
+        let worker = match lease.worker.take() {
+            Some(worker) => worker,
+            None => Worker::spawn(executable)?,
+        };
+        let response = worker.query(input, deadline).and_then(|bytes| {
+            if let Ok(failure) = serde_json::from_slice::<Failure>(&bytes) {
+                return Err(failure);
             }
-        }
-        let mut lease = lease.ok_or_else(|| {
-            Failure::new(
-                "store_busy",
-                "Two report queries already running",
-                "concurrency",
-            )
-        })?;
-        if lease.is_none() {
-            *lease = Some(Worker::spawn(executable)?);
-        }
-        let response = lease
-            .as_ref()
-            .unwrap()
-            .query(input, deadline)
-            .and_then(|bytes| {
-                if let Ok(failure) = serde_json::from_slice::<Failure>(&bytes) {
-                    return Err(failure);
-                }
-                if bytes.len() > request.max_bytes {
-                    return Err(Failure::resource());
-                }
-                serde_json::from_slice(&bytes).map_err(|_| Failure::unavailable())
-            });
-        if response.is_err() {
-            *lease = None;
+            if bytes.len() > request.max_bytes {
+                return Err(Failure::resource());
+            }
+            serde_json::from_slice(&bytes).map_err(|_| Failure::unavailable())
+        });
+        if response.is_ok() {
+            lease.worker = Some(worker);
         }
         response
     }
@@ -241,5 +277,79 @@ pub fn warm_worker_stdio() -> i32 {
         if status != 0 {
             return status;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    use super::*;
+
+    #[test]
+    fn third_checkout_waits_for_a_slot() {
+        let pool = WorkerPool::default();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let _first = pool.checkout(deadline).unwrap();
+        let second = pool.checkout(deadline).unwrap();
+        let (send, receive) = mpsc::channel();
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                send.send(pool.checkout(deadline).map(|lease| lease.index))
+                    .unwrap();
+            });
+            assert!(matches!(
+                receive.recv_timeout(Duration::from_millis(25)),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            ));
+            let index = second.index;
+            drop(second);
+            assert_eq!(
+                receive
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap()
+                    .unwrap(),
+                index
+            );
+        });
+    }
+
+    #[test]
+    fn third_checkout_returns_store_busy_at_the_deadline() {
+        let pool = WorkerPool::default();
+        let deadline = Instant::now() + Duration::from_millis(25);
+        let _first = pool.checkout(deadline).unwrap();
+        let _second = pool.checkout(deadline).unwrap();
+        let failure = pool.checkout(deadline).err().unwrap();
+        assert!(Instant::now() >= deadline);
+        assert_eq!(failure.error.code, "store_busy");
+        assert_eq!(failure.error.detail, "concurrency");
+    }
+
+    #[test]
+    fn unwinding_checkout_releases_a_slot_and_wakes_a_waiter() {
+        let pool = WorkerPool::default();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let _first = pool.checkout(deadline).unwrap();
+        let second = pool.checkout(deadline).unwrap();
+        let (send, receive) = mpsc::channel();
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                let lease = pool.checkout(deadline).unwrap();
+                assert!(lease.worker.is_none());
+                send.send(lease.index).unwrap();
+            });
+            assert!(matches!(
+                receive.recv_timeout(Duration::from_millis(25)),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            ));
+            let index = second.index;
+            let failure = catch_unwind(AssertUnwindSafe(move || {
+                let _lease = second;
+                panic!("worker failed");
+            }));
+            assert!(failure.is_err());
+            assert_eq!(receive.recv_timeout(Duration::from_secs(5)).unwrap(), index);
+        });
     }
 }
