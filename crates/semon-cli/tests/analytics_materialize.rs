@@ -7,7 +7,7 @@ use std::{
     collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
-    process::{Output, Stdio},
+    process::{Command, Output, Stdio},
 };
 
 fn materialize(home: &fixture::Fixture) -> Output {
@@ -19,15 +19,19 @@ fn materialize_with(home: &fixture::Fixture, arguments: &[&str]) -> Output {
 }
 
 fn materialize_at(home: &fixture::Fixture, cache: &str, arguments: &[&str]) -> Output {
-    home.command(env!("CARGO_BIN_EXE_semon"))
+    let mut command = materialize_command(home, cache);
+    command.args(arguments).output().unwrap()
+}
+
+fn materialize_command(home: &fixture::Fixture, cache: &str) -> Command {
+    let mut command = home.command(env!("CARGO_BIN_EXE_semon"));
+    command
         .env("SEMON_HOST_ID_PATH", home.root.join("machine-id"))
         .args(["analytics", "materialize", "--all", "--proc-root"])
         .arg(home.root.join("empty-proc"))
         .arg("--cache")
-        .arg(home.root.join(cache))
-        .args(arguments)
-        .output()
-        .unwrap()
+        .arg(home.root.join(cache));
+    command
 }
 
 const OWNER_MACHINE: &str = "machine-aaaaaaaaaaaaaaaa";
@@ -3442,4 +3446,134 @@ fn migration_command_refuses_overlapping_store_roots() {
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("source and destination overlap"));
     assert!(!store.join("nested").exists());
+}
+
+#[test]
+fn only_complete_materialization_advances_the_watermark() {
+    use semon_asi::store::MaterializeWatermark;
+
+    let home = fixture::Fixture::new();
+    let root = home.root.join("state/analytics-store");
+    let path = root.join("analytics/materialize-watermark.json");
+    let manifest = || semon_asi::read_manifest(&root).unwrap().unwrap();
+    let watermark = || {
+        MaterializeWatermark::matched(&root, &manifest())
+            .unwrap()
+            .unwrap()
+    };
+
+    assert_success(materialize(&home));
+    let first = watermark();
+    std::thread::sleep(std::time::Duration::from_millis(2));
+    assert_success(materialize(&home));
+    let quiet = watermark();
+    assert_eq!(first.manifest_generation, quiet.manifest_generation);
+    assert!(first.as_of_ms < quiet.as_of_ms);
+    let complete = fs::read(&path).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+
+    let lock = semon_asi::WriterLock::acquire(&root).unwrap();
+    assert!(!materialize(&home).status.success());
+    assert_eq!(fs::read(&path).unwrap(), complete);
+    drop(lock);
+    for native_id in [
+        "00000000-0000-4000-8000-000000000008",
+        "00000000-0000-4000-8000-000000000009",
+        "00000000-0000-4000-8000-000000000010",
+    ] {
+        add_claude_session(&home, "configured-claude", native_id);
+    }
+    let partial = assert_success(materialize_with(
+        &home,
+        &["--batch-sessions", "1", "--max-batches", "1"],
+    ));
+    assert!(partial.contains("more_work=true"), "{partial}");
+    assert_eq!(fs::read(path).unwrap(), complete);
+    assert!(
+        MaterializeWatermark::matched(&root, &manifest())
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[cfg(feature = "asi-query")]
+#[test]
+fn standalone_t3_commit_requalifies_spend_before_the_next_session_poll() {
+    use std::time::{Duration, Instant};
+
+    use semon_asi::store::MaterializeWatermark;
+
+    let home = fixture::Fixture::new();
+    home.write("machine-id", b"11111111111111111111111111111111\n");
+    let root = home.root.join("state/analytics-store");
+    let snapshot_path = root.join("analytics/published/spend/today-utc.json");
+    let db = rusqlite::Connection::open(home.root.join("t3.sqlite3")).unwrap();
+    db.execute_batch(include_str!(
+        "../../../tests/fixtures/compatibility/t3-telemetry.sql"
+    ))
+    .unwrap();
+
+    let mut watcher = materialize_command(&home, "state/index.json")
+        .env("SEMON_PRICING_REFRESH", "off")
+        .args([
+            "--watch",
+            "--t3-db",
+            "t3.sqlite3",
+            "--t3-interval-secs",
+            "2",
+            "--local-scan-secs",
+            "300",
+            "--poll-secs",
+            "300",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .unwrap();
+    let changed = (|| -> Option<u64> {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !snapshot_path.exists() {
+            if Instant::now() >= deadline {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let before = semon_asi::read_manifest(&root).ok()??;
+        db.execute(
+            "UPDATE orchestration_v2_projection_threads SET updated_at = '2026-12-02T03:00:00Z'
+             WHERE thread_id = 'thread-codex'",
+            [],
+        )
+        .ok()?;
+
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while Instant::now() < deadline {
+            let manifest = semon_asi::read_manifest(&root).ok()??;
+            if manifest.generation > before.generation
+                && MaterializeWatermark::matched(&root, &manifest)
+                    .ok()
+                    .flatten()
+                    .is_some()
+            {
+                return Some(manifest.generation);
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        None
+    })();
+    let _ = watcher.kill();
+    watcher.wait().unwrap();
+    let generation = changed.expect("T3 commit did not requalify before the session poll");
+
+    assert_success(materialize_with(&home, &["--publish-spend"]));
+    let published: serde_json::Value =
+        serde_json::from_slice(&fs::read(snapshot_path).unwrap()).unwrap();
+    assert!(published["manifest_generation"].as_u64().unwrap() >= generation);
 }

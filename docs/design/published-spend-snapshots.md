@@ -1,7 +1,7 @@
 # Published spend snapshots
 
-Status proposed. The [spend reference](../reference/analytics-spend.md) describes
-the current API.
+Option A is implemented. The [spend reference](../reference/analytics-spend.md)
+describes canonical routes and one-shot seeding.
 
 ## Problem and goal
 
@@ -150,10 +150,10 @@ spend directory and `0600` on each file. Each JSON envelope carries
 and `route_inputs`.
 During publication, use
 [the route query](../../crates/semon-cli/src/analytics_spend_routes.sql) to
-produce the UTC-today `RoutePayload` and extend it to include the compact
-today and week (`prev_7d`) method summaries used by the billing overlay.
-Retain the harness, model, method, cache status, and cost aggregates in those
-summaries for route attribution and subscription valuation.
+produce the UTC-today `RoutePayload`. Reuse the spend breakdown query's
+compact today and week (`prev_7d`) method summaries for the billing overlay.
+Those summaries retain the harness, model, method, cache status, and cost
+and token aggregates used for route attribution and subscription valuation.
 Store the route payload and both summaries in `route_inputs` alongside
 `payload` in the same file. Prepare all three sibling `.tmp` files and call
 `sync_all()` on each before replacing the published files with `fs::rename()`.

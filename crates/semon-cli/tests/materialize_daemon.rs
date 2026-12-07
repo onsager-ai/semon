@@ -234,6 +234,11 @@ fn local_watcher_wakes_on_jsonl_and_zst_without_wake_file_and_stays_idle() {
     daemon.wait_until(SESSIONS, until);
     daemon.wait_until(SESSIONS_FINISHED, until);
     let manifest = semon_asi::read_manifest(&store).unwrap().unwrap();
+    assert!(
+        semon_asi::store::MaterializeWatermark::matched(&store, &manifest)
+            .unwrap()
+            .is_some()
+    );
     assert!(manifest.generation > initial);
     assert!(
         semon_asi::read_live_map(&store, &manifest)
@@ -426,9 +431,9 @@ fn one_daemon_runs_all_three_legs_and_t3_pushes_use_the_received_only_path() {
         .args(["--t3-provider-instance", "local-ag-instance"]);
     let daemon = Daemon::start(command, &home.root);
     daemon.wait_for("READY=1\nSTATUS=ready");
-    daemon.wait_for(SESSIONS_FINISHED);
     daemon.wait_for("WATCHDOG=1\nSTATUS=T3 telemetry finished machine=local");
     daemon.wait_for("WATCHDOG=1\nSTATUS=managed Antigravity finished");
+    daemon.wait_for(SESSIONS_FINISHED);
     let root = home.root.join("state/analytics-store");
     let manifest = semon_asi::read_manifest(&root).unwrap().unwrap();
     assert_eq!(manifest.schema_version, 10);

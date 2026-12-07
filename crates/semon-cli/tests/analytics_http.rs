@@ -7,7 +7,7 @@ use std::{
     process::{Child, Command, Output, Stdio},
     sync::mpsc,
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use chrono::{DateTime, Days, Utc};
@@ -753,11 +753,20 @@ fn successful(output: Output) -> Vec<u8> {
 
 fn stable_report(mut value: Value) -> Value {
     let report = value.as_object_mut().unwrap();
-    for field in ["as_of", "evaluated_at", "generated_at", "generated_at_utc"] {
+    for field in [
+        "as_of",
+        "evaluated_at",
+        "generated_at",
+        "generated_at_utc",
+        "served_from",
+        "refresh_interval_seconds",
+        "snapshot_age_seconds",
+        "stale",
+        "stale_after_seconds",
+        "overlay_as_of",
+        "overlay_reason",
+    ] {
         report.remove(field);
-    }
-    if report.get("overlay_as_of").is_some_and(Value::is_string) {
-        report.remove("overlay_as_of");
     }
     let completeness = if value["schema"] == "semon-analytics-spend/v2" {
         let window = value["window"].as_object_mut().unwrap();
@@ -856,7 +865,11 @@ fn spend_http_reuses_magpie_and_only_publishes_harness_billing_and_sanitized_quo
     let current_date = Utc::now().date_naive();
     let start = current_date - Days::new(7);
     let (calls_tx, calls_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
     let server = thread::spawn(move || {
+        if release_rx.recv().is_err() {
+            return;
+        }
         for _ in 0..3 {
             let (mut stream, _) = listener.accept().unwrap();
             let mut reader = BufReader::new(&stream);
@@ -917,7 +930,13 @@ fn spend_http_reuses_magpie_and_only_publishes_harness_billing_and_sanitized_quo
         .unwrap();
     successful(
         home.command(SEMON)
-            .args(["analytics", "materialize", "--all", "--proc-root"])
+            .args([
+                "analytics",
+                "materialize",
+                "--publish-spend",
+                "--all",
+                "--proc-root",
+            ])
             .arg(home.root.join("empty-proc"))
             .arg("--cache")
             .arg(&cache)
@@ -928,13 +947,42 @@ fn spend_http_reuses_magpie_and_only_publishes_harness_billing_and_sanitized_quo
             .unwrap(),
     );
     let path = "/api/analytics/spend";
-    let cold = receiver.request("GET", path, &receiver.address, Some(bearer));
+    let fetch = || receiver.request("GET", path, &receiver.address, Some(bearer));
+    let cold = fetch();
+    release_tx.send(()).unwrap();
     assert_eq!(cold.status, 200, "{}", cold.body);
+    assert_eq!(cold.body["overlay_reason"], "refreshing");
+    assert_eq!(cold.body["overlay_as_of"], Value::Null);
+    for _ in 0..3 {
+        calls_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    }
+    server.join().unwrap();
+    let applied = Instant::now();
+    let warm = loop {
+        let reply = fetch();
+        if reply.body["overlay_as_of"].is_string() {
+            break reply;
+        }
+        assert!(applied.elapsed() < Duration::from_secs(2), "{}", reply.body);
+        thread::sleep(Duration::from_millis(10));
+    };
+    assert_eq!(warm.body["overlay_reason"], Value::Null);
+    assert_eq!(warm.body["as_of"], cold.body["as_of"]);
+    assert_eq!(warm.body["generated_at"], cold.body["generated_at"]);
+    assert_ne!(cold.body["quota_headroom"], warm.body["quota_headroom"]);
+    assert_ne!(
+        cold.body["billing_headline"]["metered_cash"],
+        warm.body["billing_headline"]["metered_cash"]
+    );
+    assert_ne!(
+        cold.body["digest"]["markdown_lines"],
+        warm.body["digest"]["markdown_lines"]
+    );
     assert!(cold.body["by_scope"].is_array());
     assert!(cold.body["window"]["by_scope"].is_array());
     assert!(cold.body["by_scope_model"].is_array());
     assert!(cold.body["digest"]["markdown_lines"].is_array());
-    let cash = &cold.body["billing_headline"]["metered_cash"];
+    let cash = &warm.body["billing_headline"]["metered_cash"];
     assert_eq!(cash["today_usd"], 0.0);
     assert_eq!(cash["prev_7d_daily_avg_usd"], 1.0);
     assert_eq!(cash["routes"][0]["route"], "magpie:openrouter");
@@ -947,7 +995,7 @@ fn spend_http_reuses_magpie_and_only_publishes_harness_billing_and_sanitized_quo
             .iter()
             .all(|plan| plan["status"] == "price_not_recorded" && plan["monthly_usd"].is_null())
     );
-    let quotas = &cold.body["quota_headroom"];
+    let quotas = &warm.body["quota_headroom"];
     assert_eq!(
         quotas[0]["used_pct"].as_f64().unwrap().to_bits(),
         0.0f64.to_bits()
@@ -955,14 +1003,10 @@ fn spend_http_reuses_magpie_and_only_publishes_harness_billing_and_sanitized_quo
     assert_eq!(quotas[0]["remaining_pct"], 100.0);
     assert!(quotas[0].get("credits_used").is_none());
     assert_eq!(quotas[1]["credits_used"], 10.0);
-    let json = cold.body.to_string();
+    let json = warm.body.to_string();
     for private in ["example.invalid", "hidden-id", "fixture-read", "cash-burn"] {
         assert!(!json.contains(private));
     }
-    for _ in 0..3 {
-        calls_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-    }
-    server.join().unwrap();
     // The mock has closed. Both report keys still share the successful TTL lookup.
     for suffix in ["", "?range=7d"] {
         let warm = receiver.request(
@@ -979,6 +1023,8 @@ fn spend_http_reuses_magpie_and_only_publishes_harness_billing_and_sanitized_quo
 
 #[test]
 fn receiver_admits_only_read_bearers_and_picks_up_a_published_snapshot() {
+    use std::fs;
+
     let home = fixture::Fixture::new();
     let cache = home.root.join("analytics-state/index.json");
     let dir = home.root.join("receiver");
@@ -1047,7 +1093,11 @@ fn receiver_admits_only_read_bearers_and_picks_up_a_published_snapshot() {
         }
         let missing = receiver.request("GET", &path, local, credential);
         assert_eq!(missing.status, 503);
-        assert_eq!(missing.body["error"]["code"], "capability_unavailable");
+        if report == "spend" {
+            assert_eq!(missing.body["error"]["detail"], "snapshot_uninitialized");
+        } else {
+            assert_eq!(missing.body["error"]["code"], "capability_unavailable");
+        }
         for key in ["t", "%74"] {
             let url = format!("{path}?{key}={read_token}");
             let refused = receiver.request("GET", &url, local, credential);
@@ -1069,7 +1119,13 @@ fn receiver_admits_only_read_bearers_and_picks_up_a_published_snapshot() {
 
     successful(
         home.command(SEMON)
-            .args(["analytics", "materialize", "--all", "--proc-root"])
+            .args([
+                "analytics",
+                "materialize",
+                "--publish-spend",
+                "--all",
+                "--proc-root",
+            ])
             .arg(home.root.join("empty-proc"))
             .arg("--cache")
             .arg(&cache)
@@ -1079,6 +1135,58 @@ fn receiver_admits_only_read_bearers_and_picks_up_a_published_snapshot() {
             .unwrap(),
     );
 
+    let canonical = [
+        ("", "today"),
+        ("?range=today", "today"),
+        ("?tz=UTC", "today"),
+        ("?range=today&tz=UTC", "today"),
+        ("?range=today&granularity=hour&tz=UTC", "today"),
+        ("?range=7d", "7d"),
+        ("?range=7d&granularity=day&tz=UTC", "7d"),
+        ("?range=30d", "30d"),
+        ("?range=30d&granularity=day&tz=UTC", "30d"),
+    ];
+    for (suffix, range) in canonical {
+        let reply = receiver.request(
+            "GET",
+            &format!("/api/analytics/spend{suffix}"),
+            local,
+            credential,
+        );
+        assert_eq!(reply.status, 200, "{}", reply.body);
+        assert_eq!(reply.body["served_from"], "published_snapshot");
+        assert_eq!(reply.body["window"]["range"], range);
+        assert_eq!(reply.body["as_of"], reply.body["generated_at_utc"]);
+        assert_eq!(reply.body["refresh_interval_seconds"], 300);
+        let headers = reply.headers.to_ascii_lowercase();
+        assert!(headers.contains("cache-control: max-age=300"), "{headers}");
+        assert!(!headers.contains("cache-control: no-store"), "{headers}");
+    }
+    let root = cache.parent().unwrap().join("analytics-store");
+    let today = root.join("analytics/published/spend/today-utc.json");
+    let good = fs::read(&today).unwrap();
+    fs::write(&today, b"{").unwrap();
+    let retained = receiver.request("GET", "/api/analytics/spend", local, credential);
+    assert_eq!(retained.status, 200, "{}", retained.body);
+    drop(receiver);
+    let cold = Receiver::start(&home, &dir, &cache);
+    let error = cold.request("GET", "/api/analytics/spend", &cold.address, credential);
+    assert_eq!(error.status, 500);
+    assert_eq!(error.body["error"]["code"], "internal_error");
+    assert_eq!(error.body["error"]["detail"], "snapshot_corrupt");
+    let temporary = today.with_extension("tmp");
+    fs::write(&temporary, good).unwrap();
+    fs::rename(temporary, today).unwrap();
+    // A fresh receiver can serve snapshots with the ASI manifest absent.
+    let manifest = root.join("analytics/manifest.json");
+    let hidden_manifest = manifest.with_extension("hidden");
+    fs::rename(&manifest, &hidden_manifest).unwrap();
+    drop(cold);
+    let receiver = Receiver::start(&home, &dir, &cache);
+    let local = &receiver.address;
+    let early = receiver.request("GET", "/api/analytics/spend", local, credential);
+    assert_eq!(early.status, 200, "{}", early.body);
+    fs::rename(hidden_manifest, manifest).unwrap();
     for query in [
         "range=7d&granularity=hour&tz=UTC",
         "range=30d&granularity=day&tz=Asia%2FShanghai",
@@ -1093,6 +1201,7 @@ fn receiver_admits_only_read_bearers_and_picks_up_a_published_snapshot() {
         );
         assert_eq!(reply.status, 200, "{query}: {}", reply.body);
         assert_eq!(reply.body["schema"], "semon-analytics-spend/v2");
+        assert_eq!(reply.body["served_from"], "live_query");
         assert!(reply.body["window"]["buckets"].is_array());
         assert!(reply.body["window"]["prior_comparable"].is_object());
         assert_eq!(
@@ -1162,12 +1271,13 @@ fn receiver_admits_only_read_bearers_and_picks_up_a_published_snapshot() {
         for host in [local.as_str(), PUBLIC_HOST] {
             let reply = receiver.request("GET", &path, host, credential);
             assert_eq!(reply.status, 200, "{}", reply.body);
-            assert!(
-                reply
-                    .headers
-                    .lines()
-                    .any(|line| line.eq_ignore_ascii_case("cache-control: no-store"))
-            );
+            assert!(reply.headers.lines().any(|line| line.eq_ignore_ascii_case(
+                if report == "spend" {
+                    "cache-control: max-age=300"
+                } else {
+                    "cache-control: no-store"
+                }
+            )));
             assert_report_freshness(&reply.body);
             assert_eq!(stable_report(reply.body), stable_report(cli.clone()));
         }
@@ -1936,7 +2046,7 @@ fn price_publication_changes_live_spend_without_rewriting_facts() {
     let spend = || {
         let response = receiver.request(
             "GET",
-            "/api/analytics/spend",
+            "/api/analytics/spend?range=90d",
             &receiver.address,
             Some(token.expose()),
         );
