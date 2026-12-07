@@ -992,7 +992,10 @@ fn v2_spend_declares_windows_and_ranks_elapsed_utc_hour_attribution() {
         lanes: Value::Null,
         quota: None,
     };
-    let query = run_fixture_query(&db, spend_request(now, &inputs, &Manifest::empty(), &window));
+    let query = run_fixture_query(
+        &db,
+        spend_request(now, &inputs, &Manifest::empty(), &window),
+    );
     let entry = CachedSpend {
         inputs,
         started: Instant::now(),

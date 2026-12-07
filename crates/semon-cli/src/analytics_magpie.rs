@@ -118,7 +118,11 @@ impl Cache {
         fetch: impl FnOnce(Option<&Billing>) -> Option<(Billing, bool)> + Send + 'static,
     ) -> (Arc<Billing>, &'static str, Overlay) {
         let Ok(mut state) = self.0.lock() else {
-            return (Arc::default(), "unavailable", Overlay::Absent("unavailable"));
+            return (
+                Arc::default(),
+                "unavailable",
+                Overlay::Absent("unavailable"),
+            );
         };
         let Some(entry) = state.entry.as_ref().filter(|entry| entry.date == date) else {
             let (billing, source, overlay) = match fetch(None) {

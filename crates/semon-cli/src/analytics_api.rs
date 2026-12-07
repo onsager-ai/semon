@@ -1297,7 +1297,8 @@ impl Reports {
         let date = chrono::DateTime::from_timestamp_millis(lookup.now)
             .ok_or_else(|| unavailable("clock"))?
             .date_naive();
-        let (billing, source, overlay) = timing.measure("magpie_ms", || self.magpie_cache.get(date));
+        let (billing, source, overlay) =
+            timing.measure("magpie_ms", || self.magpie_cache.get(date));
         timing.magpie_source = Some(source);
         timing
             .measure("render_ms", || {
@@ -1617,10 +1618,12 @@ fn spend_request(now: i64, inputs: &SpendInputs, manifest: &Manifest, window: &W
                 .map_or(Value::Null, |cache| cache["fetched_at_utc"].clone()),
             json!(date_key(today)),
             pricing_dates,
-            json!(json!({
-                "dates": detail, "valuation": valuation, "buckets": window.buckets,
-            })
-            .to_string()),
+            json!(
+                json!({
+                    "dates": detail, "valuation": valuation, "buckets": window.buckets,
+                })
+                .to_string()
+            ),
             json!(phase),
             json!(grain),
         ],
@@ -1977,7 +1980,8 @@ impl SpendResult {
                     Some((period, (proxy, subscription)))
                 })),
                 Some("hourly") => hourly.push(
-                    payload.and_then(|s| serde_json::from_str::<analytics_spend::HourRecord>(s).ok()),
+                    payload
+                        .and_then(|s| serde_json::from_str::<analytics_spend::HourRecord>(s).ok()),
                 ),
                 _ => return true,
             }
