@@ -5,7 +5,7 @@ Status proposed. The matched watermark and watch publisher from
 
 ## Problem and goal
 
-Automated alert consumers and operators need a body-free view of large observed
+Reporting tools and operators need a body-free view of large observed
 contexts, compaction storms, and early automatic compactions. Routine polls must
 be cheap on a CPU-throttled receiver with `--query-workers 1`. Publish canonical
 JSON ahead of requests and reserve live queries for bounded operator filters.
@@ -65,6 +65,10 @@ thread exists and attach thread metadata when needed. Both lists return the
 direct `dim_t3_thread.thread_id` so alerts identify the exact thread,
 including subagents with a separate `root_thread_id`. Missing attribution
 retains the session or compaction with `thread_id` null.
+Return only `thread_id` for orchestration attribution. The route never returns
+a roster name or slug. External consumers must map `thread_id` through their
+own authoritative roster or orchestration registry and must not infer the
+mapping from `host` or a thread title.
 The [T3 reader](../../crates/semon-sessions/src/t3_telemetry.rs#L116) extracts
 only strong Codex native references into `fact_t3_run.native_session_id`.
 Claude alerts use `thread_id: null` until the reader qualifies strong Claude
@@ -85,6 +89,14 @@ Both bounds are inclusive. Emit only the critical reason when that bound is
 met. `peak_context_tokens` is the maximum in-window call context.
 [`dim_model`](../../crates/semon-asi/src/schema.rs#L1039) contains no context
 window capacity. Thresholds use absolute tokens.
+
+The token thresholds (100,000 and 272,000) and storm thresholds (3 events in
+900 seconds) returned in `thresholds` are advisory display defaults.
+`alert_reasons` is advisory only. External policy remains authoritative, and
+the route's display defaults follow changes to those policy thresholds. The
+route does not evaluate policy or define a second source of truth. Consumers
+must not use this route to send `/compact` or trigger any runtime control
+action.
 
 Share the definitions in [compaction context SQL](../../crates/semon-cli/src/compaction_context.sql#L1),
 already used by [context growth](../../crates/semon-cli/src/context_growth.sql#L4)
@@ -156,8 +168,11 @@ Compute `snapshot_age_seconds = max(0, floor((serve_now - as_of) / 1000))`
 from millisecond timestamps. Set `stale` when age exceeds 900 seconds.
 
 Validate the envelope version, requested window, and payload before replacing
-the cached copy. Serve the last good copy with 200 if a later file is missing,
-unreadable, or invalid. With no usable copy, return 503 with
+the cached copy. If a later file is missing, unreadable, or invalid, serve the
+last-known-good copy with HTTP 200 and `stale: true` for diagnostic display
+only, regardless of its age. Automated consumers must treat any response with
+`stale: true` as no data. They must not emit alerts or act on that response.
+With no usable copy, return 503 with
 `code: "not_materialized"` and `detail: "snapshot_uninitialized"` for a
 missing file. Return 500 with `code: "internal_error"` and
 `detail: "snapshot_corrupt"` for an unreadable or invalid file. Extend
@@ -204,11 +219,11 @@ attribution, and empty arrays for empty lists.
 | --- | --- |
 | `schema`, `asi_schema_version` | String API identifier and integer ASI schema version (10 at launch). |
 | `as_of`, `evaluated_at`, `generated_at` | UTC timestamp strings for the report cutoff (the watermark when available), evaluation start, and render completion. |
-| `snapshot_age_seconds`, `stale` | Integer age and boolean staleness computed at serve time, including for live results. |
+| `snapshot_age_seconds`, `stale` | Integer age and boolean staleness computed at serve time, including for live results. A last-known-good fallback always sets `stale` to true. |
 | `stale_after_seconds`, `refresh_interval_seconds` | Integers 900 and 300. Refresh interval describes the publisher. |
 | `served_from` | `published_snapshot` or `live_query`. |
 | `window` | Object with `kind: "rolling"`, `tz: "UTC"`, requested `range`, and UTC `start` and `end`. |
-| `thresholds` | Integer `high_context_tokens` (100000), `critical_context_tokens` (272000), `storm_count` (3), and `storm_window_seconds` (900). |
+| `thresholds` | Advisory display defaults as integers. `high_context_tokens` (100000), `critical_context_tokens` (272000), `storm_count` (3), and `storm_window_seconds` (900). |
 | `summary` | Integer counts after filters and before caps. `alerting_sessions` counts distinct sessions with any reason. `high_context_sessions` and `critical_context_sessions` count their distinct reasons. `storm_sessions` counts sessions with a storm. `early_compactions` and `compactions` count events. |
 | `coverage` | Object keyed by the four harness keys. Each value has `context_measurement` (`response`, `receipt_qualified_response`, `turn_totals_only`, or `unavailable`), `compaction_detection` (`recorded` or `unavailable`), and integer `observed_sessions` counting distinct sessions with eligible facts after filters. Include entries with zero observations. |
 | `sessions[]` | String `session_uid`, `host`, and `harness`, nullable string `thread_id`, nullable integer `latest_context_tokens` and `peak_context_tokens`, nullable UTC `latest_context_at`, integer `compaction_count`, string array `alert_reasons`, and nullable `last_compaction` with the same fields as `compactions[]`. |
@@ -302,17 +317,23 @@ bounds, freshness, cache header, and first read before query worker warmup.
 Check Bearer authorization and query-token rejection. Under CPU throttling,
 verify zero canonical query admissions, read latency, and the live admission
 cap. Exercise idle watermark advance, a stalled watermark, first-read absence,
-corrupt-file refusal, and last-good recovery. Exercise live queries with a
+corrupt-file refusal, and last-good recovery with HTTP 200 and `stale: true`,
+including before the age threshold. Exercise live queries with a
 missing manifest and with an absent or mismatched watermark. Compare live and
 canonical results on the same generation and watermark with equivalent
 inputs. If verification fails, redeploy the previous receiver and materializer
 builds and preserve the ASI store and derived files.
 
-## Open design decisions
+## Settled design decisions
 
-1. Ship Claude strong-reference extraction with v1 or as a follow-up. Prefer
-   a follow-up because alerts work with null attribution.
-2. Confirm 100,000 and 272,000 token thresholds and the 100/100 list caps
-   against observed examples and the first-read latency target.
-3. Keep Bearer-only access or extend the receiver's `semon_session` cookie
-   policy if a browser consumer needs direct access.
+1. Track Claude strong-reference extraction in a separate follow-up issue
+   outside v1. In v1, `thread_id: null` makes Claude alerts report-only.
+   `alert_reasons` is advisory and no automated action depends on this route.
+2. Use `high_context_tokens: 100000`, `critical_context_tokens: 272000`,
+   `storm_count: 3`, and `storm_window_seconds: 900` as advisory display defaults.
+   Cap `sessions` and `compactions` independently at 100 by default. Live
+   requests may set `limit` up to 200. `summary` counts before either cap so
+   truncation remains visible.
+3. Require `Authorization: Bearer <secret>` for all requests. Keep session
+   cookies out of the route to minimize CSRF and token exposure. Revisit this
+   decision only if a browser consumer is introduced.
