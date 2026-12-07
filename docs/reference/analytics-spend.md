@@ -13,9 +13,13 @@ With no arguments, the response uses today's UTC calendar date and hourly
 buckets. The response schema is `semon-analytics-spend/v2`.
 
 The receiver reuses the ASI result for the same inputs for up to 60 seconds
-after the query completes. A new snapshot, a UTC hour or requested calendar
-boundary, or the Antigravity quota becoming stale invalidates the result.
-Rolling totals use the query's evaluation time during that interval.
+after the query completes. Changes to spend data, a UTC hour or requested
+calendar boundary, and the Antigravity quota becoming stale end that reuse.
+When spend data changes, the receiver can serve a report evaluated within the
+last 120 seconds while one background refresh runs. This requires the same
+window, hosts, lanes, quota, and calendar and quota boundaries. After a price
+publication or any other cache miss, the request waits for a fresh result.
+Rolling totals use the query's evaluation time.
 
 | Query parameter | Accepted values |
 | --- | --- |

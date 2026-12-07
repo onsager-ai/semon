@@ -6,6 +6,7 @@ use std::{
     ffi::OsString,
     fmt::Write as _,
     fs::{self, OpenOptions},
+    hash::{DefaultHasher, Hash, Hasher},
     io::{self, Read, Write as _},
     path::{Path, PathBuf},
     sync::{
@@ -263,20 +264,86 @@ impl ManifestCache {
     }
 }
 
+fn hash_global_files(
+    manifest: &Manifest,
+    hash: &mut DefaultHasher,
+    include: impl Fn(&str) -> bool,
+) {
+    let mut files: Vec<_> = manifest
+        .global_files
+        .iter()
+        .filter(|file| include(&file.table))
+        .map(|file| (&file.table, &file.path, file.generation))
+        .collect();
+    files.sort_unstable();
+    files.hash(hash);
+}
+
+fn price_fingerprint(manifest: &Manifest) -> u64 {
+    let mut hash = DefaultHasher::new();
+    manifest.active_price_version.hash(&mut hash);
+    hash_global_files(manifest, &mut hash, |table| {
+        matches!(table, "dim_price" | "dim_price_override")
+    });
+    hash.finish()
+}
+
+fn spend_fingerprint(manifest: &Manifest) -> u64 {
+    let mut hash = DefaultHasher::new();
+    hash_global_files(manifest, &mut hash, |table| {
+        matches!(
+            table,
+            "dim_t3_source"
+                | "dim_t3_thread"
+                | "fact_t3_run"
+                | "dim_machine"
+                | "agg_task_usage"
+                | "agg_usage_daily"
+                | "agg_activity_daily"
+                | "agg_session_activity"
+        )
+    });
+    manifest.partitions.len().hash(&mut hash);
+    for (date, partition) in &manifest.partitions {
+        (date, partition.partition_version).hash(&mut hash);
+    }
+    has_usage_rollups(manifest).hash(&mut hash);
+    manifest.rollup_days.len().hash(&mut hash);
+    for (date, day) in &manifest.rollup_days {
+        (
+            date,
+            day.latest_turn_ms,
+            manifest.rollup_pricing_safe(date, day),
+        )
+            .hash(&mut hash);
+    }
+    hash.finish()
+}
+
 #[derive(Clone, PartialEq)]
 struct SpendInputs {
-    // A change to any active T3 slice advances the generation so lanes_today
-    // is recomputed against the same snapshot as the priced usage.
-    generation: u64,
+    price_fingerprint: u64,
+    spend_fingerprint: u64,
     hosts: Value,
     lanes: Value,
     quota: Option<Value>,
 }
 
+impl SpendInputs {
+    fn same_config(&self, other: &Self) -> bool {
+        self.price_fingerprint == other.price_fingerprint
+            && self.hosts == other.hosts
+            && self.lanes == other.lanes
+            && self.quota == other.quota
+    }
+}
+
 struct CachedSpend {
     inputs: SpendInputs,
+    started: Instant,
     evaluated_ms: i64,
     expiry_ms: i64,
+    boundary_ms: i64,
     result: SpendResult,
     rendered: Mutex<Option<(Arc<analytics_magpie::Billing>, Value)>>,
 }
@@ -284,6 +351,12 @@ struct CachedSpend {
 impl CachedSpend {
     fn valid(&self, inputs: &SpendInputs, now: i64) -> bool {
         &self.inputs == inputs && (self.evaluated_ms..self.expiry_ms).contains(&now)
+    }
+
+    fn stale_response(&self) -> SpendResponse {
+        let rendered = self.rendered.lock().map_err(|_| unavailable("report"))?;
+        let (_, report) = rendered.as_ref().ok_or_else(|| unavailable("report"))?;
+        Ok(report.clone())
     }
 
     fn render(
@@ -324,6 +397,7 @@ impl CachedSpend {
 }
 
 const SPEND_REUSE_MS: i64 = 60_000;
+const SPEND_STALE_MAX_MS: i64 = 120_000;
 const UTC_HOUR_MS: i64 = 3_600_000;
 
 fn next_utc_hour(now: i64) -> i64 {
@@ -355,6 +429,7 @@ struct SpendFlight {
     waiters: AtomicUsize,
 }
 
+#[derive(Clone, Copy)]
 struct SpendLookup<'a> {
     window: &'a Window,
     inputs: &'a SpendInputs,
@@ -362,11 +437,25 @@ struct SpendLookup<'a> {
     default: bool,
 }
 
+impl SpendLookup<'_> {
+    fn boundary_ms(&self) -> i64 {
+        spend_calendar_boundary(self.window, self.now)
+            .min(spend_quota_boundary(self.inputs, self.now).unwrap_or(i64::MAX))
+    }
+
+    fn matches_flight(&self, flight: &SpendFlight, boundary_ms: i64) -> bool {
+        self.window == &flight.window
+            && self.inputs == &flight.inputs
+            && boundary_ms == flight.boundary_ms
+    }
+}
+
 struct SpendTiming {
     started: Instant,
     admit_ms: u128,
     phases: Vec<(&'static str, u128)>,
     magpie_source: Option<&'static str>,
+    mode: &'static str,
 }
 
 impl SpendTiming {
@@ -376,6 +465,7 @@ impl SpendTiming {
             admit_ms,
             phases: Vec::new(),
             magpie_source: None,
+            mode: "fg",
         }
     }
 
@@ -407,8 +497,9 @@ impl SpendTiming {
         let total_ms = self.started.elapsed().as_millis();
         let _ = writeln!(
             io::stderr().lock(),
-            "semon receive: spend_timing admit_ms={}{phases} total_ms={total_ms} coalesced_waiters={coalesced_waiters} outcome={outcome} detail={detail}",
-            self.admit_ms
+            "semon receive: spend_timing admit_ms={}{phases} total_ms={total_ms} coalesced_waiters={coalesced_waiters} outcome={outcome} detail={detail} mode={}",
+            self.admit_ms,
+            self.mode
         );
     }
 }
@@ -416,7 +507,8 @@ impl SpendTiming {
 #[derive(Clone)]
 struct RouteKey {
     date: String,
-    generation: u64,
+    price_fingerprint: u64,
+    spend_fingerprint: u64,
     hosts: Value,
     lanes: Value,
 }
@@ -424,7 +516,8 @@ struct RouteKey {
 impl RouteKey {
     fn matches(&self, date: &str, inputs: &SpendInputs) -> bool {
         self.date == date
-            && self.generation == inputs.generation
+            && self.price_fingerprint == inputs.price_fingerprint
+            && self.spend_fingerprint == inputs.spend_fingerprint
             && self.hosts == inputs.hosts
             && self.lanes == inputs.lanes
     }
@@ -445,11 +538,43 @@ struct CachedRoutes {
 
 #[derive(Default)]
 struct SpendCache {
-    default: Option<Arc<CachedSpend>>,
+    default: Option<(Window, Arc<CachedSpend>)>,
     windows: VecDeque<(Window, Arc<CachedSpend>)>,
     flights: Vec<Arc<SpendFlight>>,
     routes: Option<CachedRoutes>,
     route_flights: Vec<Arc<RouteFlight>>,
+    bg_refresh_in_flight: bool,
+}
+
+enum SpendHit {
+    Fresh(Arc<CachedSpend>),
+    Stale(Arc<CachedSpend>, Option<SpendRefresh>),
+}
+
+struct SpendRefresh(Arc<Mutex<SpendCache>>);
+
+impl SpendRefresh {
+    fn spawn(
+        self,
+        refresh: impl FnOnce() + Send + 'static,
+    ) -> io::Result<std::thread::JoinHandle<()>> {
+        // The closure owns the reservation even when spawning fails.
+        std::thread::Builder::new()
+            .name("semon-spend-swr".into())
+            .spawn(move || {
+                let _refresh = self;
+                refresh();
+            })
+    }
+}
+
+impl Drop for SpendRefresh {
+    fn drop(&mut self) {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .bg_refresh_in_flight = false;
+    }
 }
 
 struct SpendLeader<'a> {
@@ -526,7 +651,8 @@ impl SpendCache {
                 let flight = Arc::new(RouteFlight {
                     key: RouteKey {
                         date,
-                        generation: inputs.generation,
+                        price_fingerprint: inputs.price_fingerprint,
+                        spend_fingerprint: inputs.spend_fingerprint,
                         hosts: inputs.hosts.clone(),
                         lanes: inputs.lanes.clone(),
                     },
@@ -577,8 +703,8 @@ impl SpendCache {
             return self
                 .default
                 .as_ref()
-                .filter(|entry| entry.valid(inputs, now))
-                .cloned();
+                .filter(|(key, entry)| key == window && entry.valid(inputs, now))
+                .map(|(_, entry)| Arc::clone(entry));
         }
         let position = self
             .windows
@@ -590,12 +716,66 @@ impl SpendCache {
         Some(hit)
     }
 
+    fn lookup(
+        shared: &Arc<Mutex<Self>>,
+        lookup: SpendLookup<'_>,
+    ) -> Result<Option<SpendHit>, ReportError> {
+        let mut cache = shared.lock().map_err(|_| unavailable("report_cache"))?;
+        if let Some(hit) = cache.hit(lookup.window, lookup.inputs, lookup.now, lookup.default) {
+            return Ok(Some(SpendHit::Fresh(hit)));
+        }
+        let boundary_ms = lookup.boundary_ms();
+        let stale = cache
+            .default
+            .iter()
+            .chain(&cache.windows)
+            .filter(|(window, entry)| {
+                window == lookup.window
+                    && entry.boundary_ms == boundary_ms
+                    && entry.inputs.spend_fingerprint != lookup.inputs.spend_fingerprint
+                    && entry.inputs.same_config(lookup.inputs)
+                    && (0..=SPEND_STALE_MAX_MS).contains(&(lookup.now - entry.evaluated_ms))
+            })
+            .max_by_key(|(_, entry)| entry.started)
+            .map(|(_, entry)| Arc::clone(entry));
+        let Some(stale) = stale else {
+            return Ok(None);
+        };
+        let refresh = if cache.bg_refresh_in_flight
+            || cache
+                .flights
+                .iter()
+                .any(|flight| lookup.matches_flight(flight, boundary_ms))
+        {
+            None
+        } else {
+            cache.bg_refresh_in_flight = true;
+            Some(SpendRefresh(Arc::clone(shared)))
+        };
+        Ok(Some(SpendHit::Stale(stale, refresh)))
+    }
+
     fn save(&mut self, window: Window, entry: Arc<CachedSpend>, default: bool) {
         if default {
-            self.default = Some(entry);
+            // A foreground request can publish while an older refresh runs.
+            if self
+                .default
+                .as_ref()
+                .is_none_or(|(_, cached)| cached.started <= entry.started)
+            {
+                self.default = Some((window, entry));
+            }
         } else {
-            self.windows
-                .retain(|(old, cached)| old != &window || cached.inputs != entry.inputs);
+            if self.windows.iter().any(|(old, cached)| {
+                old == &window
+                    && cached.inputs.same_config(&entry.inputs)
+                    && cached.started > entry.started
+            }) {
+                return;
+            }
+            self.windows.retain(|(old, cached)| {
+                old != &window || !cached.inputs.same_config(&entry.inputs)
+            });
             self.windows.push_back((window, entry));
             if self.windows.len() > 16 {
                 self.windows.pop_front();
@@ -618,17 +798,18 @@ impl SpendCache {
             default,
         } = lookup;
         let lock_error = || unavailable("report_cache");
-        let boundary_ms = spend_calendar_boundary(window, now)
-            .min(spend_quota_boundary(inputs, now).unwrap_or(i64::MAX));
+        let boundary_ms = lookup.boundary_ms();
         let flight = {
             let mut cache = cache.lock().map_err(|_| lock_error())?;
-            // Admission supplies the generation in inputs. The resolved window
-            // and its expiry boundary keep callers on the same snapshot and clock edge.
-            if let Some(flight) = cache.flights.iter().find(|flight| {
-                &flight.window == window
-                    && &flight.inputs == inputs
-                    && flight.boundary_ms == boundary_ms
-            }) {
+            if let Some(hit) = cache.hit(window, inputs, now, default) {
+                drop(cache);
+                return render(hit, &mut timing);
+            }
+            if let Some(flight) = cache
+                .flights
+                .iter()
+                .find(|flight| lookup.matches_flight(flight, boundary_ms))
+            {
                 let flight = Arc::clone(flight);
                 flight.waiters.fetch_add(1, Ordering::Relaxed);
                 drop(cache);
@@ -640,10 +821,6 @@ impl SpendCache {
                 let response = Arc::clone(ready.as_ref().expect("finished spend flight"));
                 drop(ready);
                 return Arc::unwrap_or_clone(response);
-            }
-            if let Some(hit) = cache.hit(window, inputs, now, default) {
-                drop(cache);
-                return render(hit, &mut timing);
             }
             let flight = Arc::new(SpendFlight {
                 window: window.clone(),
@@ -672,13 +849,15 @@ impl SpendCache {
                 .min(boundary_ms);
             let entry = Arc::new(CachedSpend {
                 inputs: inputs.clone(),
+                started: leader.timing.started,
                 evaluated_ms: now,
                 expiry_ms,
+                boundary_ms,
                 result,
                 rendered: Mutex::default(),
             });
             let response = render(Arc::clone(&entry), &mut leader.timing);
-            if entry.valid(inputs, completed_ms) {
+            if response.is_ok() && entry.valid(inputs, completed_ms) {
                 cache
                     .lock()
                     .map_err(|_| lock_error())?
@@ -715,13 +894,11 @@ impl From<ReportError> for Value {
 
 fn with_snapshot_retry<T>(
     mut load: impl FnMut(Option<&Arc<Manifest>>) -> Result<Arc<Manifest>, Value>,
-    mut report: impl FnMut(&Manifest) -> Result<T, ReportError>,
+    mut report: impl FnMut(&Arc<Manifest>) -> Result<T, ReportError>,
 ) -> Result<T, Value> {
     let manifest = load(None)?;
     match report(&manifest) {
-        Err(ReportError::SnapshotDrift) => {
-            report(load(Some(&manifest))?.as_ref()).map_err(Value::from)
-        }
+        Err(ReportError::SnapshotDrift) => report(&load(Some(&manifest))?).map_err(Value::from),
         result => result.map_err(Value::from),
     }
 }
@@ -736,21 +913,22 @@ fn validate_snapshot(manifest: &Manifest, result: QueryResult) -> Result<QueryRe
     Ok(result)
 }
 
+#[derive(Clone)]
 pub(crate) struct Reports {
     executable: PathBuf,
     #[cfg(unix)]
-    workers: Option<query::WorkerPool>,
+    workers: Option<Arc<query::WorkerPool>>,
     index_path: PathBuf,
     store_root: PathBuf,
     machines: Option<PathBuf>,
     lane_map: Option<PathBuf>,
     peers_file: Option<PathBuf>,
     triage_dir: Option<PathBuf>,
-    manifest_cache: ManifestCache,
-    spend_cache: Mutex<SpendCache>,
-    magpie_cache: analytics_magpie::Cache,
-    snapshots_cache: SnapshotCache,
-    pub(crate) task_cache: crate::analytics_tasks::TaskCache,
+    manifest_cache: Arc<ManifestCache>,
+    spend_cache: Arc<Mutex<SpendCache>>,
+    magpie_cache: Arc<analytics_magpie::Cache>,
+    snapshots_cache: Arc<SnapshotCache>,
+    pub(crate) task_cache: Arc<crate::analytics_tasks::TaskCache>,
 }
 
 impl Reports {
@@ -776,17 +954,17 @@ impl Reports {
             triage_dir: settings
                 .triage_dir
                 .or_else(|| env_path("SEMON_PROMPT_TRIAGE_DIR")),
-            manifest_cache: ManifestCache::default(),
-            spend_cache: Mutex::default(),
-            magpie_cache: analytics_magpie::Cache::default(),
-            snapshots_cache: SnapshotCache::default(),
-            task_cache: crate::analytics_tasks::TaskCache::default(),
+            manifest_cache: Arc::default(),
+            spend_cache: Arc::default(),
+            magpie_cache: Arc::default(),
+            snapshots_cache: Arc::default(),
+            task_cache: Arc::default(),
         })
     }
 
     #[cfg(unix)]
-    pub(crate) fn with_warm_workers(mut self) -> Self {
-        self.workers = Some(query::WorkerPool::default());
+    pub(crate) fn with_warm_workers(mut self, workers: usize) -> Self {
+        self.workers = Some(Arc::new(query::WorkerPool::with_capacity(workers)));
         self
     }
 
@@ -813,14 +991,14 @@ impl Reports {
 
     pub(crate) fn with_snapshot<T>(
         &self,
-        report: impl FnMut(&Manifest) -> Result<T, ReportError>,
+        mut report: impl FnMut(&Manifest) -> Result<T, ReportError>,
     ) -> Result<T, Value> {
         with_snapshot_retry(
             |stale| {
                 self.manifest_cache
                     .load(&self.index_path, &self.store_root, stale)
             },
-            report,
+            |manifest| report(manifest),
         )
     }
 
@@ -926,6 +1104,15 @@ impl Reports {
     fn spending(&self, params: &BTreeMap<String, String>) -> Result<Value, Value> {
         let now = Self::clock()?;
         let window = Window::parse(params, now)?;
+        self.with_spend_snapshot(|manifest, timing| {
+            self.spending_at(params.is_empty(), now, &window, manifest, timing)
+        })
+    }
+
+    fn with_spend_snapshot(
+        &self,
+        mut report: impl FnMut(&Manifest, SpendTiming) -> SpendResponse,
+    ) -> Result<Value, Value> {
         let admission = Cell::new((Instant::now(), 0));
         with_snapshot_retry(
             |stale| {
@@ -938,15 +1125,21 @@ impl Reports {
             },
             |manifest| {
                 let (started, admit_ms) = admission.get();
-                self.spending_at(
-                    params.is_empty(),
-                    now,
-                    &window,
-                    manifest,
-                    SpendTiming::new(started, admit_ms),
-                )
+                report(manifest, SpendTiming::new(started, admit_ms))
             },
         )
+    }
+
+    fn spend_inputs(&self, manifest: &Manifest) -> Result<SpendInputs, ReportError> {
+        Ok(SpendInputs {
+            price_fingerprint: price_fingerprint(manifest),
+            spend_fingerprint: spend_fingerprint(manifest),
+            hosts: json!(self.hostnames(manifest)),
+            lanes: self.lanes()?.into_value(),
+            quota: quota_cache_path()
+                .and_then(|path| read_json(&path, CONFIG_LIMIT).ok())
+                .and_then(parse_quota),
+        })
     }
 
     fn spending_at(
@@ -955,41 +1148,73 @@ impl Reports {
         now: i64,
         window: &Window,
         manifest: &Manifest,
+        mut timing: SpendTiming,
+    ) -> SpendResponse {
+        let inputs = self.spend_inputs(manifest)?;
+        let lookup = SpendLookup {
+            window,
+            inputs: &inputs,
+            now,
+            default,
+        };
+        match SpendCache::lookup(&self.spend_cache, lookup)? {
+            Some(SpendHit::Fresh(entry)) => self.render_spending(&entry, lookup, &mut timing),
+            Some(SpendHit::Stale(entry, refresh)) => {
+                if let Some(refresh) = refresh {
+                    let reports = self.clone();
+                    let window = window.clone();
+                    let _ = refresh.spawn(move || {
+                        let _ = reports.with_spend_snapshot(|manifest, mut timing| {
+                            timing.mode = "bg";
+                            let inputs = reports.spend_inputs(manifest)?;
+                            let lookup = SpendLookup {
+                                window: &window,
+                                inputs: &inputs,
+                                now,
+                                default,
+                            };
+                            reports.load_spending(lookup, manifest, timing)
+                        });
+                    });
+                }
+                entry.stale_response()
+            }
+            None => self.load_spending(lookup, manifest, timing),
+        }
+    }
+
+    fn load_spending(
+        &self,
+        lookup: SpendLookup<'_>,
+        manifest: &Manifest,
         timing: SpendTiming,
     ) -> SpendResponse {
-        let inputs = SpendInputs {
-            generation: manifest.generation,
-            hosts: json!(self.hostnames(manifest)),
-            lanes: self.lanes()?.into_value(),
-            quota: quota_cache_path()
-                .and_then(|path| read_json(&path, CONFIG_LIMIT).ok())
-                .and_then(parse_quota),
-        };
+        let SpendLookup {
+            window,
+            inputs,
+            now,
+            ..
+        } = lookup;
         SpendCache::load(
             &self.spend_cache,
-            SpendLookup {
-                window,
-                inputs: &inputs,
-                now,
-                default,
-            },
+            lookup,
             timing,
             Self::clock,
             |timing| {
                 let query = timing.measure("detail_ms", || {
-                    self.query(manifest, &spend_request(now, &inputs, manifest, window))
+                    self.query(manifest, &spend_request(now, inputs, manifest, window))
                 })?;
                 let mut result =
                     SpendResult::from_query(query).ok_or_else(|| unavailable("report"))?;
                 // Route evidence can fill its own response budget on busy UTC days.
                 result.routes = Some(SpendCache::load_routes(
                     &self.spend_cache,
-                    &inputs,
+                    inputs,
                     now,
                     Self::clock,
                     || {
                         let routes = timing.measure("routes_ms", || {
-                            self.query(manifest, &spend_routes_request(now, &inputs, manifest))
+                            self.query(manifest, &spend_routes_request(now, inputs, manifest))
                         })?;
                         Ok(spend_routes(&routes).ok_or_else(|| unavailable("report"))?)
                     },
@@ -999,17 +1224,26 @@ impl Reports {
                 });
                 Ok(result)
             },
-            |entry, timing| {
-                let date = chrono::DateTime::from_timestamp_millis(now)
-                    .ok_or_else(|| unavailable("clock"))?
-                    .date_naive();
-                let (billing, source) = timing.measure("magpie_ms", || self.magpie_cache.get(date));
-                timing.magpie_source = Some(source);
-                timing
-                    .measure("render_ms", || entry.render(window, now, billing))
-                    .map_err(ReportError::from)
-            },
+            |entry, timing| self.render_spending(&entry, lookup, timing),
         )
+    }
+
+    fn render_spending(
+        &self,
+        entry: &CachedSpend,
+        lookup: SpendLookup<'_>,
+        timing: &mut SpendTiming,
+    ) -> SpendResponse {
+        let date = chrono::DateTime::from_timestamp_millis(lookup.now)
+            .ok_or_else(|| unavailable("clock"))?
+            .date_naive();
+        let (billing, source) = timing.measure("magpie_ms", || self.magpie_cache.get(date));
+        timing.magpie_source = Some(source);
+        timing
+            .measure("render_ms", || {
+                entry.render(lookup.window, lookup.now, billing)
+            })
+            .map_err(ReportError::from)
     }
 }
 

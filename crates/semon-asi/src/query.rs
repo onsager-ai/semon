@@ -16,7 +16,7 @@ mod process;
 #[cfg(unix)]
 mod warm;
 #[cfg(unix)]
-pub use warm::{WorkerPool, warm_worker_stdio};
+pub use warm::{DEFAULT_WORKERS, WorkerPool, warm_worker_stdio};
 
 pub use crate::reference::{FUNCTIONS, SEMANTIC_VIEWS, SemanticView};
 

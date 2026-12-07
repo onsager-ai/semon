@@ -32,7 +32,6 @@ COST_FIELDS = (
     "exact_plus_proxy_usd", "usd_est", "usd_range", "cache_unknown_usd_range",
     "cache_unknown_tokens", "cache_unknown_steps", "total_tokens",
 )
-READY_RETRY_STATUSES = (502, 503, 504)
 
 
 class DeployError(Exception):
@@ -40,10 +39,9 @@ class DeployError(Exception):
 
 
 class ProbeError(DeployError):
-    def __init__(self, message, *, retry_ready=False, store_busy=False):
+    def __init__(self, message, *, status=None):
         super().__init__(message)
-        self.retry_ready = retry_ready
-        self.store_busy = store_busy
+        self.status = status
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -93,7 +91,7 @@ class HttpProbe:
 
     def __call__(
         self, path, *, timeout_secs=30, expected_status=200,
-        max_transient_retries=2, transient_retry_delay_secs=3, deadline=None,
+        max_transient_retries=0, transient_retry_delay_secs=3, deadline=None,
     ):
         request = Request(self.base_url + path, headers={"Accept": "application/json"})
         request.add_unredirected_header("Authorization", f"Bearer {self.token}")
@@ -102,7 +100,7 @@ class HttpProbe:
             started = time.monotonic()
             timeout = timeout_secs if deadline is None else min(timeout_secs, deadline - started)
             if timeout <= 0:
-                raise ProbeError(f"{label} exceeded readiness deadline", retry_ready=True)
+                raise ProbeError(f"{label} exceeded readiness deadline")
             status = None
             try:
                 try:
@@ -119,7 +117,7 @@ class HttpProbe:
                 prefix = f"HTTP {status}" if status is not None else "request failed"
                 raise ProbeError(
                     f"{label} {prefix} in {elapsed:.0f} ms ({type(reason).__name__}): {detail}",
-                    retry_ready=status in (None, expected_status, *READY_RETRY_STATUSES),
+                    status=status,
                 ) from None
 
             elapsed = (time.monotonic() - started) * 1000
@@ -131,8 +129,6 @@ class HttpProbe:
             error = json_object(body).get("error") if status == 503 else None
             detail = error.get("detail") if isinstance(error, dict) else None
             transient = detail in ("snapshot", "store")
-            store_busy = detail == "store_busy"
-            retry_ready = not store_busy and status in READY_RETRY_STATUSES
             body_text = body.decode("utf-8", errors="replace")
             if "authorization" in body_text.lower():
                 body_text = "[redacted]"
@@ -140,7 +136,7 @@ class HttpProbe:
             message += f"; expected HTTP {expected_status}; body {snippet}"
             can_wait = deadline is None or time.monotonic() + transient_retry_delay_secs < deadline
             if not transient or attempt == max_transient_retries or not can_wait:
-                raise ProbeError(message, retry_ready=retry_ready, store_busy=store_busy)
+                raise ProbeError(message, status=status)
             print(f"{message}; retrying in {transient_retry_delay_secs:g} s", flush=True)
             time.sleep(transient_retry_delay_secs)
 
@@ -235,22 +231,19 @@ def verify_running_binary(unit, binary, expected_sha):
     verify_sha(exe, expected_sha, f"{unit} MainPID {pid} executable")
 
 
-def wait_ready(probe, ready_timeout, probe_timeout):
+def wait_ready(probe, ready_timeout, probe_timeout, *, sleep_fn=None):
+    if sleep_fn is None:
+        sleep_fn = time.sleep
     deadline = time.monotonic() + ready_timeout
     while True:
         try:
-            # Poll at one-second intervals. The shared probe controls retries in suites.
-            probe(CHECKPOINTS, timeout_secs=probe_timeout, deadline=deadline,
-                  max_transient_retries=0)
+            probe(CHECKPOINTS, timeout_secs=probe_timeout, max_transient_retries=0,
+                  deadline=deadline)
             return
         except ProbeError as error:
-            remaining = deadline - time.monotonic()
-            if not error.retry_ready:
+            if error.status not in (None, 502, 504) or time.monotonic() + 1 >= deadline:
                 raise
-            if remaining < 1:
-                raise DeployError(f"receive readiness did not pass: {error}") from None
-            print(error, flush=True)
-            time.sleep(1)
+            sleep_fn(1)
 
 
 def wait_sweep(unit, invocation_id, restart_epoch, timeout, quiet):
@@ -353,23 +346,15 @@ def summarize_spend(body, args):
     print(f"Dated spend {json.dumps(summary, sort_keys=True)}", flush=True)
 
 
-def run_baseline(probe, range_path, timeout_secs, *, sleep_fn):
+def run_baseline(probe, range_path, timeout_secs):
     print("Running live baseline", flush=True)
-    for path in (CHECKPOINTS, SPEND, range_path, TASKS, COMMUNICATION, PILOT_ATTEMPTS):
-        expected_status = 404 if path == PILOT_ATTEMPTS else 200
-        for attempt in range(4):
-            try:
-                probe(path, timeout_secs=timeout_secs, expected_status=expected_status,
-                      max_transient_retries=0)
-                break
-            except ProbeError as error:
-                # Older receivers can return 503 store_busy when concurrent scrapes
-                # fill both slots in their non-blocking warm query pool.
-                if not error.store_busy or attempt == 3:
-                    raise
-                delay = attempt + 1
-                print(f"{error}; retrying in {delay} s", flush=True)
-                sleep_fn(delay)
+    probe(CHECKPOINTS, timeout_secs=timeout_secs, max_transient_retries=0)
+    # The baseline proves the old build is alive and captures /spend timings/status for comparison, without requiring the old build to pass /spend checks it is known to fail.
+    for path in (SPEND, range_path):
+        try:
+            probe(path, timeout_secs=timeout_secs, max_transient_retries=0)
+        except ProbeError as error:
+            print(f"Informational baseline: {error}", flush=True)
 
 
 def preflight(args, probe, range_path):
@@ -388,12 +373,11 @@ def preflight(args, probe, range_path):
                 raise DeployError(f"{args.receive_unit} does not have the required value for {key}")
     verify_push_inactive(args.push_unit)
 
-    run_baseline(probe, range_path, args.probe_timeout, sleep_fn=time.sleep)
+    run_baseline(probe, range_path, args.probe_timeout)
 
 
 def verify_receive(args, probe, range_path):
     print("Verifying receive service", flush=True)
-    wait_ready(probe, args.ready_timeout, args.probe_timeout)
     for path in (SPEND, SPEND, range_path, range_path):
         probe(path, timeout_secs=args.probe_timeout)
     if args.spend_date:
@@ -424,7 +408,7 @@ def rollback(args, probe, daemon_restart_attempted):
     if daemon_restart_attempted:
         time.sleep(3)
     try:
-        wait_ready(probe, args.ready_timeout, args.probe_timeout)
+        probe(CHECKPOINTS, timeout_secs=min(args.probe_timeout, args.ready_timeout))
         probe(SPEND, timeout_secs=args.probe_timeout)
     except Exception as error:
         errors.append(f"rollback probes: {error}")
@@ -457,6 +441,7 @@ def cutover(args, probe):
         swap(args.candidate, args.binary, args.expected_candidate_sha256,
              before_replace=mark_binary_replaced)
         restart(args.receive_unit)
+        wait_ready(probe, args.ready_timeout, args.probe_timeout)
         verify_receive(args, probe, range_path)
 
         print("Restarting materialization daemon", flush=True)
@@ -472,7 +457,7 @@ def cutover(args, probe):
         wait_sweep(args.daemon_unit, invocation_id, restart_epoch,
                    args.sweep_timeout, args.sweep_quiet_secs)
         for _ in range(2):
-            probe(SPEND, timeout_secs=args.probe_timeout, transient_retry_delay_secs=5)
+            probe(SPEND, timeout_secs=args.probe_timeout)
         for unit in (args.receive_unit, args.daemon_unit):
             properties = unit_properties(unit, "ActiveState", "SubState", "NRestarts")
             verify_active(unit, properties)

@@ -21,8 +21,7 @@ PUSH = "semon-push.service"
 RANGE = "/api/analytics/spend?range=7d&tz=Asia%2FShanghai"
 DATED = "/api/analytics/spend?date=2026-01-02&tz=UTC"
 BASELINE = [
-    deploy.CHECKPOINTS, deploy.SPEND, RANGE, deploy.TASKS, deploy.COMMUNICATION,
-    deploy.PILOT_ATTEMPTS,
+    deploy.CHECKPOINTS, deploy.SPEND, RANGE,
 ]
 RECEIVE_SUITE = [
     deploy.CHECKPOINTS, deploy.SPEND, deploy.SPEND, RANGE, RANGE, DATED,
@@ -80,7 +79,8 @@ class ProbeTests(unittest.TestCase):
             probe.opener.open.side_effect = [*errors, response({"ok": True})]
             output = io.StringIO()
             with contextlib.redirect_stdout(output):
-                body = probe(deploy.SPEND, timeout_secs=9, transient_retry_delay_secs=5)
+                body = probe(deploy.SPEND, timeout_secs=9, transient_retry_delay_secs=5,
+                             max_transient_retries=2)
             self.assertEqual(json.loads(body), {"ok": True})
             self.assertEqual(clock.sleeps, [5, 5])
             self.assertEqual([entry.kwargs for entry in probe.opener.open.call_args_list],
@@ -90,7 +90,7 @@ class ProbeTests(unittest.TestCase):
             self.assertEqual(request.get_header("Authorization"), f"Bearer {TOKEN}")
             self.assertNotIn(TOKEN, output.getvalue())
 
-    def test_transient_503_exhausts_default_retry_budget(self):
+    def test_transient_503_exhausts_explicit_two_retry_budget(self):
         clock = Clock()
         with patch.object(deploy, "build_opener"), patch.object(deploy, "time", clock):
             probe = deploy.HttpProbe(BASE, TOKEN)
@@ -99,7 +99,7 @@ class ProbeTests(unittest.TestCase):
             ]
             with contextlib.redirect_stdout(io.StringIO()):
                 with self.assertRaisesRegex(deploy.ProbeError, "HTTP 503"):
-                    probe(deploy.SPEND)
+                    probe(deploy.SPEND, max_transient_retries=2)
             self.assertEqual(probe.opener.open.call_count, 3)
             self.assertEqual(clock.sleeps, [3, 3])
 
@@ -124,46 +124,64 @@ class ProbeTests(unittest.TestCase):
                     probe(deploy.SPEND)
                 self.assertEqual(probe.opener.open.call_count, 1)
 
-    def test_readiness_polls_once_per_second_and_bounds_socket_timeout(self):
+    def test_readiness_retries_startup_errors_until_checkpoints_succeeds(self):
         clock = Clock()
+        sleeper = Mock(side_effect=clock.sleep)
         with patch.object(deploy, "build_opener"), patch.object(deploy, "time", clock):
             probe = deploy.HttpProbe(BASE, TOKEN)
             probe.opener.open.side_effect = [
                 URLError(ConnectionRefusedError("refused")),
-                URLError(ConnectionResetError("reset")),
+                ConnectionResetError("reset"),
                 http_error(502, b"Bad Gateway"),
-                http_error(503, b"Service Unavailable"),
-                http_error(503, b'{"error":{"detail":"store"}}'),
                 http_error(504, b"Gateway Timeout"),
                 response({}),
             ]
             with contextlib.redirect_stdout(io.StringIO()):
-                deploy.wait_ready(probe, ready_timeout=7, probe_timeout=30)
-            self.assertEqual(clock.sleeps, [1] * 6)
-            self.assertEqual(
-                [entry.kwargs["timeout"] for entry in probe.opener.open.call_args_list],
-                [7, 6, 5, 4, 3, 2, 1],
-            )
+                deploy.wait_ready(probe, ready_timeout=5, probe_timeout=3, sleep_fn=sleeper)
+            self.assertEqual(sleeper.call_args_list, [call(1)] * 4)
+            requests = probe.opener.open.call_args_list
+            self.assertEqual([entry.args[0].full_url for entry in requests],
+                             [BASE + deploy.CHECKPOINTS] * 5)
+            self.assertEqual([entry.kwargs["timeout"] for entry in requests], [3, 3, 3, 2, 1])
 
-    def test_readiness_fails_immediately_on_forbidden(self):
-        clock = Clock()
-        with patch.object(deploy, "build_opener"), patch.object(deploy, "time", clock):
-            probe = deploy.HttpProbe(BASE, TOKEN)
-            probe.opener.open.side_effect = http_error(403, b"Forbidden")
-            with self.assertRaisesRegex(deploy.ProbeError, "HTTP 403"):
-                deploy.wait_ready(probe, ready_timeout=10, probe_timeout=30)
-            self.assertEqual(clock.sleeps, [])
-            probe.opener.open.assert_called_once()
+    def test_readiness_stops_at_deadline_on_startup_errors(self):
+        for status in (None, 502, 504):
+            clock = Clock()
+            with (
+                self.subTest(status=status),
+                patch.object(deploy, "build_opener"),
+                patch.object(deploy, "time", clock),
+            ):
+                probe = deploy.HttpProbe(BASE, TOKEN)
+                probe.opener.open.side_effect = [
+                    http_error(status, b"Gateway failure") if status is not None
+                    else ConnectionRefusedError("refused")
+                    for _ in range(3)
+                ]
+                with self.assertRaises(deploy.ProbeError) as failure:
+                    deploy.wait_ready(probe, ready_timeout=3, probe_timeout=30)
+                self.assertEqual(failure.exception.status, status)
+                self.assertEqual(clock.sleeps, [1, 1])
+                self.assertEqual([entry.kwargs["timeout"]
+                                  for entry in probe.opener.open.call_args_list], [3, 2, 1])
 
-    def test_readiness_fails_immediately_on_store_busy(self):
-        clock = Clock()
-        with patch.object(deploy, "build_opener"), patch.object(deploy, "time", clock):
-            probe = deploy.HttpProbe(BASE, TOKEN)
-            probe.opener.open.side_effect = http_error(503, b'{"error":{"detail":"store_busy"}}')
-            with self.assertRaisesRegex(deploy.ProbeError, "store_busy"):
-                deploy.wait_ready(probe, ready_timeout=10, probe_timeout=30)
-            self.assertEqual(clock.sleeps, [])
-            probe.opener.open.assert_called_once()
+    def test_readiness_fails_immediately_on_other_http_errors(self):
+        for status, detail in ((401, "Unauthorized"), (403, "Forbidden"),
+                               (500, "Internal Server Error"),
+                               (503, "store_busy"), (503, "query_timeout")):
+            clock = Clock()
+            with (
+                self.subTest(status=status, detail=detail),
+                patch.object(deploy, "build_opener"),
+                patch.object(deploy, "time", clock),
+            ):
+                probe = deploy.HttpProbe(BASE, TOKEN)
+                body = json.dumps({"error": {"detail": detail}}).encode()
+                probe.opener.open.side_effect = http_error(status, body)
+                with self.assertRaisesRegex(deploy.ProbeError, rf"HTTP {status}.*{detail}"):
+                    deploy.wait_ready(probe, ready_timeout=10, probe_timeout=30)
+                self.assertEqual(clock.sleeps, [])
+                probe.opener.open.assert_called_once()
 
 
 class RunningBinaryTests(unittest.TestCase):
@@ -235,6 +253,8 @@ class CutoverTests(unittest.TestCase):
             if phase == fail_phase and path == fail_path:
                 failure = next(failures, None)
                 if failure is not None:
+                    if isinstance(failure, BaseException):
+                        raise failure
                     raise http_error(*failure)
             if path == deploy.PILOT_ATTEMPTS:
                 raise http_error(404, b"")
@@ -339,54 +359,54 @@ class CutoverTests(unittest.TestCase):
 
     def test_baseline_failure_aborts_before_swap_or_restart(self):
         status, events, _, errors, _ = self.run_cutover(
-            fail_phase="baseline", fail_path=deploy.COMMUNICATION,
+            fail_phase="baseline", fail_path=deploy.CHECKPOINTS,
         )
         self.assertEqual(status, 1)
-        self.assertEqual(events, self.baseline_events()[:-1])
+        self.assertEqual(events, self.baseline_events()[:6])
         self.assertIn("Pre-swap checks failed", errors)
         self.assertIn("HTTP 500", errors)
 
-    def test_baseline_retries_store_busy_then_continues(self):
-        status, events, _, errors, sleeps = self.run_cutover(
-            fail_phase="baseline", fail_path=deploy.SPEND,
-            failures=((503, b'{"error":{"detail":"store_busy"}}'),) * 3,
-        )
-        self.assertEqual(status, 0)
-        self.assertEqual(errors, "")
-        baseline = self.baseline_events()
-        spend = baseline.index(("probe", deploy.SPEND))
-        expected = baseline[:spend] + [("probe", deploy.SPEND)] * 3 + baseline[spend:]
-        self.assertEqual(events[:len(expected)], expected)
-        self.assertEqual(events[len(expected)], ("swap", "candidate", CANDIDATE_SHA))
-        self.assertEqual(sleeps, [1, 2, 3, 3, 2, 2, 2])
-
-    def test_baseline_fails_after_three_store_busy_retries(self):
-        status, events, _, errors, sleeps = self.run_cutover(
-            fail_phase="baseline", fail_path=deploy.SPEND,
-            failures=((503, b'{"error":{"detail":"store_busy"}}'),) * 4,
-        )
-        self.assertEqual(status, 1)
-        baseline = self.baseline_events()
-        spend = baseline.index(("probe", deploy.SPEND))
-        self.assertEqual(events, baseline[:spend] + [("probe", deploy.SPEND)] * 4)
-        self.assertEqual(sleeps, [1, 2, 3])
-        self.assertIn("store_busy", errors)
-
-    def test_baseline_does_not_retry_other_errors(self):
-        for code, body in ((503, b'{"error":{"detail":"query_timeout"}}'),
-                           (503, b'{"error":{"detail":"store"}}'),
-                           (503, b'not JSON'),
-                           (500, b'{"error":{"detail":"store_busy"}}')):
-            with self.subTest(code=code, body=body):
+    def test_baseline_checkpoint_non_200_fails_before_swap(self):
+        for failure in ((503, b'{"error":{"detail":"store_busy"}}'),
+                        (500, b'{"error":{"detail":"unavailable"}}')):
+            with self.subTest(failure=failure):
                 status, events, _, errors, sleeps = self.run_cutover(
-                    fail_phase="baseline", fail_path=deploy.SPEND, failures=((code, body),),
+                    fail_phase="baseline", fail_path=deploy.CHECKPOINTS,
+                    failures=(failure,),
                 )
                 self.assertEqual(status, 1)
-                baseline = self.baseline_events()
-                spend = baseline.index(("probe", deploy.SPEND))
-                self.assertEqual(events, baseline[:spend + 1])
+                self.assertEqual(events, self.baseline_events()[:6])
+                self.assertIn("Pre-swap checks failed", errors)
                 self.assertEqual(sleeps, [])
-                self.assertIn(f"HTTP {code}", errors)
+
+    def test_baseline_checkpoint_transport_error_fails_before_swap(self):
+        status, events, _, errors, sleeps = self.run_cutover(
+            fail_phase="baseline", fail_path=deploy.CHECKPOINTS,
+            failures=(URLError(ConnectionRefusedError("refused")),),
+        )
+        self.assertEqual(status, 1)
+        self.assertEqual(events, self.baseline_events()[:6])
+        self.assertIn("request failed", errors)
+        self.assertEqual(sleeps, [])
+
+    def test_baseline_spend_failures_are_informational_and_swap_proceeds(self):
+        for fail_path, failure in (
+            (deploy.SPEND, (503, b'{"error":{"detail":"store_busy"}}')),
+            (RANGE, (503, b'{"error":{"detail":"query_timeout"}}')),
+            (deploy.SPEND, URLError(ConnectionRefusedError("refused"))),
+            (RANGE, URLError(ConnectionResetError("reset"))),
+        ):
+            with self.subTest(path=fail_path, failure=failure):
+                status, events, output, errors, sleeps = self.run_cutover(
+                    fail_phase="baseline", fail_path=fail_path, failures=(failure,),
+                )
+                self.assertEqual(status, 0)
+                self.assertEqual(errors, "")
+                self.assertIn("Informational baseline:", output)
+                self.assertIn(f"GET {fail_path}", output)
+                self.assertRegex(output, r"(?:HTTP 503|request failed) in [0-9]+ ms")
+                self.assertIn(("swap", "candidate", CANDIDATE_SHA), events)
+                self.assertEqual(sleeps, [3, 2, 2, 2])
 
     def test_staged_checksum_failure_exits_without_rollback_or_restart(self):
         status, events, _, errors, _ = self.run_cutover(bad_stage=True)
@@ -424,6 +444,20 @@ class CutoverTests(unittest.TestCase):
         self.assertIn('Communication {"lane_count": 1, "chiefThreadId_present": true}', output)
         self.assertNotIn("example detail", output)
         self.assertNotIn("example-thread", output)
+
+    def test_receive_startup_retries_before_verification(self):
+        status, events, _, errors, sleeps = self.run_cutover(
+            fail_phase="receive", fail_path=deploy.CHECKPOINTS,
+            failures=(ConnectionRefusedError("refused"), (502, b"Bad Gateway")),
+        )
+        self.assertEqual(status, 0)
+        self.assertEqual(errors, "")
+        restart = events.index(("restart", RECEIVE))
+        self.assertEqual(events[restart + 1:restart + 5], [
+            *(("probe", deploy.CHECKPOINTS) for _ in range(3)),
+            ("probe", deploy.SPEND),
+        ])
+        self.assertEqual(sleeps, [1, 1, 3, 2, 2, 2])
 
     def assert_verified_rollback(self, status, events, errors, *, daemon=False):
         self.assertEqual(status, 1)
@@ -468,6 +502,17 @@ class CutoverTests(unittest.TestCase):
         self.assertEqual(sleeps, [])
         self.assertIn("store_busy", failure)
 
+    def test_post_swap_query_timeout_on_tasks_rolls_back_without_retrying(self):
+        status, events, _, errors, sleeps = self.run_cutover(
+            fail_phase="receive", fail_path=deploy.TASKS,
+            failures=((503, b'{"error":{"detail":"query_timeout"}}'),),
+        )
+        failure = self.assert_verified_rollback(status, events, errors)
+        self.assertEqual(sleeps, [])
+        self.assertIn("query_timeout", failure)
+        task_probe = events.index(("probe", deploy.TASKS), len(self.baseline_events()))
+        self.assertEqual(events[task_probe + 1], ("swap", "rollback", ROLLBACK_SHA))
+
     def test_missing_dated_lane_triggers_rollback(self):
         status, events, _, errors, _ = self.run_cutover(dated_lane="another-example")
         failure = self.assert_verified_rollback(status, events, errors)
@@ -477,12 +522,27 @@ class CutoverTests(unittest.TestCase):
     def test_final_spend_failure_rolls_back_both_units(self):
         status, events, _, errors, sleeps = self.run_cutover(
             fail_phase="daemon", fail_path=deploy.SPEND,
+            failures=((503, b'{"error":{"detail":"store"}}'),),
         )
         failure = self.assert_verified_rollback(status, events, errors, daemon=True)
-        self.assertIn("HTTP 500", failure)
+        self.assertIn("HTTP 503", failure)
         self.assertEqual(events.count(("restart", DAEMON)), 2)
         self.assertIn(("journal", DAEMON, f"_SYSTEMD_INVOCATION_ID={INVOCATION_ID}"), events)
         self.assertEqual(sleeps, [3, 2, 2, 2, 3])
+
+    def test_rollback_checkpoint_gateway_error_fails_without_retrying(self):
+        status, events, _, errors, sleeps = self.run_cutover(
+            dated_lane="another-example", fail_phase="rollback", fail_path=deploy.CHECKPOINTS,
+            failures=((502, b"Bad Gateway"),),
+        )
+        self.assertEqual(status, 1)
+        report = json.loads(errors.splitlines()[-1])
+        self.assertEqual(report["rollback"], "failed")
+        self.assertIn("HTTP 502", report["rollback_failure"])
+        rollback = events.index(("swap", "rollback", ROLLBACK_SHA))
+        self.assertEqual([event for event in events[rollback:] if event[0] == "probe"],
+                         [("probe", deploy.CHECKPOINTS)])
+        self.assertEqual(sleeps, [])
 
     def test_rollback_reports_failed_when_restarted_binary_has_wrong_checksum(self):
         status, _, _, errors, _ = self.run_cutover(
