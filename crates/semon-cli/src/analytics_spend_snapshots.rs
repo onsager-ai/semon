@@ -15,11 +15,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::{
-    analytics_api::FileStamp,
-    analytics_magpie,
-    analytics_spend::RouteInputs,
-    analytics_spend_window::Window,
-    asi_error,
+    analytics_api::FileStamp, analytics_magpie, analytics_spend::RouteInputs,
+    analytics_spend_window::Window, asi_error,
 };
 
 const SCHEMA: &str = "semon-analytics-spend/v2";
@@ -155,7 +152,14 @@ impl Envelope {
         {
             return None;
         }
-        for period in ["today", "prev_7d", "same_time_yesterday", "24h", "7d", "30d"] {
+        for period in [
+            "today",
+            "prev_7d",
+            "same_time_yesterday",
+            "24h",
+            "7d",
+            "30d",
+        ] {
             let window = &body["totals"][period]["window"];
             if window["as_of"] != self.as_of
                 || millis(window["start"].as_str()?).is_none()
@@ -283,7 +287,11 @@ pub(crate) struct PublishedSpend {
 impl PublishedSpend {
     pub(crate) fn live(&self) -> Result<MutexGuard<'_, ()>, Value> {
         self.live_query.try_lock().map_err(|_| {
-            asi_error("store_busy", "A live spend query is already running", "live_query")
+            asi_error(
+                "store_busy",
+                "A live spend query is already running",
+                "live_query",
+            )
         })
     }
 
@@ -302,8 +310,13 @@ impl PublishedSpend {
     }
 
     fn load(&self, root: &Path, key: Canonical) -> Result<Arc<CachedSnapshot>, Value> {
-        let corrupt =
-            || asi_error("internal_error", "Spend snapshot unreadable", "snapshot_corrupt");
+        let corrupt = || {
+            asi_error(
+                "internal_error",
+                "Spend snapshot unreadable",
+                "snapshot_corrupt",
+            )
+        };
         let mut slot = self.snapshots[key as usize].lock().map_err(|_| corrupt())?;
         let dir = directory(root);
         let path = dir.join(key.file());
@@ -417,7 +430,10 @@ mod tests {
         assert_eq!(reply["snapshot_age_seconds"], 901);
         assert_eq!(reply["generated_at"], "2026-12-03T01:30:03.000Z");
         assert_eq!(
-            PublishedSpend::default().load(root.path(), key).err().unwrap()["error"]["detail"],
+            PublishedSpend::default()
+                .load(root.path(), key)
+                .err()
+                .unwrap()["error"]["detail"],
             "snapshot_corrupt"
         );
         std::thread::scope(|scope| {

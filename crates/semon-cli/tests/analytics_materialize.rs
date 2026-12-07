@@ -3452,7 +3452,11 @@ fn only_complete_materialization_advances_the_watermark() {
     let root = home.root.join("state/analytics-store");
     let path = root.join("analytics/materialize-watermark.json");
     let manifest = || semon_asi::read_manifest(&root).unwrap().unwrap();
-    let watermark = || MaterializeWatermark::matched(&root, &manifest()).unwrap().unwrap();
+    let watermark = || {
+        MaterializeWatermark::matched(&root, &manifest())
+            .unwrap()
+            .unwrap()
+    };
 
     assert_success(materialize(&home));
     let first = watermark();
@@ -3465,7 +3469,10 @@ fn only_complete_materialization_advances_the_watermark() {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
     }
 
     let lock = semon_asi::WriterLock::acquire(&root).unwrap();
@@ -3485,7 +3492,11 @@ fn only_complete_materialization_advances_the_watermark() {
     ));
     assert!(partial.contains("more_work=true"), "{partial}");
     assert_eq!(fs::read(path).unwrap(), complete);
-    assert!(MaterializeWatermark::matched(&root, &manifest()).unwrap().is_none());
+    assert!(
+        MaterializeWatermark::matched(&root, &manifest())
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[cfg(feature = "asi-query")]
@@ -3507,7 +3518,13 @@ fn standalone_t3_commit_requalifies_spend_before_the_next_session_poll() {
     let mut watcher = home
         .command(env!("CARGO_BIN_EXE_semon"))
         .env("SEMON_PRICING_REFRESH", "off")
-        .args(["analytics", "materialize", "--watch", "--all", "--proc-root"])
+        .args([
+            "analytics",
+            "materialize",
+            "--watch",
+            "--all",
+            "--proc-root",
+        ])
         .arg(home.root.join("empty-proc"))
         .args([
             "--cache",

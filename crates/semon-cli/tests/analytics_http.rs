@@ -930,7 +930,13 @@ fn spend_http_reuses_magpie_and_only_publishes_harness_billing_and_sanitized_quo
         .unwrap();
     successful(
         home.command(SEMON)
-            .args(["analytics", "materialize", "--publish-spend", "--all", "--proc-root"])
+            .args([
+                "analytics",
+                "materialize",
+                "--publish-spend",
+                "--all",
+                "--proc-root",
+            ])
             .arg(home.root.join("empty-proc"))
             .arg("--cache")
             .arg(&cache)
@@ -968,7 +974,10 @@ fn spend_http_reuses_magpie_and_only_publishes_harness_billing_and_sanitized_quo
         cold.body["billing_headline"]["metered_cash"],
         warm.body["billing_headline"]["metered_cash"]
     );
-    assert_ne!(cold.body["digest"]["markdown_lines"], warm.body["digest"]["markdown_lines"]);
+    assert_ne!(
+        cold.body["digest"]["markdown_lines"],
+        warm.body["digest"]["markdown_lines"]
+    );
     assert!(cold.body["by_scope"].is_array());
     assert!(cold.body["window"]["by_scope"].is_array());
     assert!(cold.body["by_scope_model"].is_array());
@@ -1110,7 +1119,13 @@ fn receiver_admits_only_read_bearers_and_picks_up_a_published_snapshot() {
 
     successful(
         home.command(SEMON)
-            .args(["analytics", "materialize", "--publish-spend", "--all", "--proc-root"])
+            .args([
+                "analytics",
+                "materialize",
+                "--publish-spend",
+                "--all",
+                "--proc-root",
+            ])
             .arg(home.root.join("empty-proc"))
             .arg("--cache")
             .arg(&cache)
@@ -1254,16 +1269,13 @@ fn receiver_admits_only_read_bearers_and_picks_up_a_published_snapshot() {
         for host in [local.as_str(), PUBLIC_HOST] {
             let reply = receiver.request("GET", &path, host, credential);
             assert_eq!(reply.status, 200, "{}", reply.body);
-            assert!(
-                reply
-                    .headers
-                    .lines()
-                    .any(|line| line.eq_ignore_ascii_case(if report == "spend" {
-                        "cache-control: max-age=300"
-                    } else {
-                        "cache-control: no-store"
-                    }))
-            );
+            assert!(reply.headers.lines().any(|line| line.eq_ignore_ascii_case(
+                if report == "spend" {
+                    "cache-control: max-age=300"
+                } else {
+                    "cache-control: no-store"
+                }
+            )));
             assert_report_freshness(&reply.body);
             assert_eq!(stable_report(reply.body), stable_report(cli.clone()));
         }

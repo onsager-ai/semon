@@ -1256,13 +1256,10 @@ impl Reports {
         &self,
         mut before_query: impl FnMut() -> bool,
     ) -> Result<bool, Value> {
-        let Some(watermark) = MaterializeWatermark::read(&self.store_root)
-            .map_err(|error| {
-                eprintln!(
-                    "semon analytics materialize: reading materialization watermark: {error}"
-                );
-                unavailable("watermark")
-            })?
+        let Some(watermark) = MaterializeWatermark::read(&self.store_root).map_err(|error| {
+            eprintln!("semon analytics materialize: reading materialization watermark: {error}");
+            unavailable("watermark")
+        })?
         else {
             return Ok(false);
         };
@@ -1325,9 +1322,15 @@ impl Reports {
                 ),
             )
         });
-        crate::analytics_spend_snapshots::publish(&self.store_root, envelopes).map_err(|error| {
-            crate::asi_error("internal_error", "Spend publication failed", &error.to_string())
-        })?;
+        crate::analytics_spend_snapshots::publish(&self.store_root, envelopes).map_err(
+            |error| {
+                crate::asi_error(
+                    "internal_error",
+                    "Spend publication failed",
+                    &error.to_string(),
+                )
+            },
+        )?;
         eprintln!(
             "spend_snapshot_published as_of={} evaluated_at={} generated_at={} manifest_generation={} duration_ms={}",
             watermark.as_of,

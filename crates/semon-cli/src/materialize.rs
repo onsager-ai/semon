@@ -253,7 +253,9 @@ struct SpendSchedule {
 impl SpendSchedule {
     fn due(&self, elapsed: Duration, now_ms: i64, materialized: bool) -> bool {
         elapsed >= self.next
-            || self.last_hour.is_some_and(|hour| hour != Self::hour(now_ms))
+            || self
+                .last_hour
+                .is_some_and(|hour| hour != Self::hour(now_ms))
             || (self.last_hour.is_none() && materialized)
     }
 

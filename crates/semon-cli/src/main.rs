@@ -2457,7 +2457,9 @@ fn run_materialize(mut args: MaterializeArgs) -> Result<(), String> {
     report(batches);
     let complete_at = (batches.is_none()
         && !stop.is_stopped()
-        && args.max_wall_time.is_none_or(|limit| started.elapsed() < limit))
+        && args
+            .max_wall_time
+            .is_none_or(|limit| started.elapsed() < limit))
     .then_some(as_of_ms);
     materialize::record_watermark(&store_root, args.lock_wait, &stop, complete_at)?;
     #[cfg(feature = "asi-query")]

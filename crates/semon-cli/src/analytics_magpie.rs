@@ -116,7 +116,11 @@ impl Cache {
     /// credential reads and gateway requests happen on the refresh thread.
     pub(crate) fn get_nonblocking(&self, date: NaiveDate) -> (Arc<Billing>, &'static str, Overlay) {
         if env::var("SEMON_NO_MAGPIE").as_deref() == Ok("1") {
-            return (Arc::default(), "unconfigured", Overlay::Absent("unconfigured"));
+            return (
+                Arc::default(),
+                "unconfigured",
+                Overlay::Absent("unconfigured"),
+            );
         }
         self.get_nonblocking_with(date, move |previous| {
             ClientConfig::from_env().map(|client| client.fetch(date, previous))

@@ -1333,8 +1333,7 @@ pub(crate) fn enrich(
     let (routes, api_routes) = routes(today, route_steps, magpie);
     let kiro = kiro_report(today, week);
     let date = NaiveDate::parse_from_str(report["date_utc"].as_str()?, "%Y-%m-%d").ok()?;
-    report["billing_headline"] =
-        billing_headline(today, week, &routes, api_routes, magpie, &kiro);
+    report["billing_headline"] = billing_headline(today, week, &routes, api_routes, magpie, &kiro);
     report["billing_headline"]["subscription_plans"] = subscription_plans(date);
     report["by_route"] = json!(routes);
     report["quota_headroom"] = json!(magpie.quota);
