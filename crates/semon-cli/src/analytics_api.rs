@@ -19,6 +19,7 @@ use std::{
 use semon_asi::{
     Manifest,
     query::{self, QueryResult, Request},
+    store::MaterializeWatermark,
 };
 use semon_sessions::{SqliteAnalyticsInput, ViewerAnalytics};
 use serde_json::{Value, json};
@@ -26,6 +27,7 @@ use serde_json::{Value, json};
 use crate::{
     ANALYTICS_NAMESPACE_FILE, AnalyticsSettings, ReportAdmission, admit_report_store,
     analytics_magpie, analytics_spend,
+    analytics_spend_snapshots::{Canonical, Envelope, PublishedSpend},
     analytics_spend_window::{DAY_MS, HOUR_MS, Window, timestamp},
     analytics_t3_snapshots::{SnapshotCache, Snapshots},
 };
@@ -922,6 +924,7 @@ pub(crate) struct Reports {
     spend_cache: Arc<Mutex<SpendCache>>,
     magpie_cache: Arc<analytics_magpie::Cache>,
     snapshots_cache: Arc<SnapshotCache>,
+    published_spend: Option<Arc<PublishedSpend>>,
     pub(crate) task_cache: Arc<crate::analytics_tasks::TaskCache>,
 }
 
@@ -952,8 +955,14 @@ impl Reports {
             spend_cache: Arc::default(),
             magpie_cache: Arc::default(),
             snapshots_cache: Arc::default(),
+            published_spend: None,
             task_cache: Arc::default(),
         })
+    }
+
+    pub(crate) fn with_published_spend(mut self) -> Self {
+        self.published_spend = Some(Arc::default());
+        self
     }
 
     #[cfg(unix)]
@@ -1169,6 +1178,167 @@ impl Reports {
         })
     }
 
+    fn receiver_spending(
+        &self,
+        published: &PublishedSpend,
+        params: &BTreeMap<String, String>,
+    ) -> Result<Value, Value> {
+        let now = Self::clock()?;
+        let window = Window::parse(params, now)?;
+        if let Some(key) = Canonical::of(&window) {
+            return published.serve(&self.store_root, key, now, &self.magpie_cache);
+        }
+
+        let _live_query = published.live()?;
+        let evaluated_at = Self::clock()?;
+        let window = Window::parse(params, evaluated_at)?;
+        self.with_spend_snapshot(|manifest, _| {
+            let watermark = match MaterializeWatermark::matched(&self.store_root, manifest) {
+                Ok(watermark) => watermark,
+                Err(error) => {
+                    eprintln!("semon receive: reading materialization watermark: {error}");
+                    None
+                }
+            };
+            let clock = SpendClock {
+                evaluated_at,
+                as_of: watermark.map_or(evaluated_at, |stamp| stamp.as_of_ms),
+            };
+            let inputs = self.spend_inputs(manifest)?;
+            let result = self.query_spend(manifest, &inputs, &window, clock)?;
+            let route_steps = self.query_route_steps(manifest, &inputs, clock)?;
+            let (billing, _, overlay) = self.magpie_cache.get_nonblocking(clock.date()?);
+            let mut report = render_spend_at(
+                &result,
+                &window,
+                clock,
+                inputs.quota,
+                Some(&route_steps),
+                &billing,
+            )
+            .ok_or_else(|| unavailable("report"))?;
+            let served_at = Self::clock()?;
+            let generated_at = timestamp(served_at).ok_or_else(|| unavailable("clock"))?;
+            report["generated_at"] = json!(generated_at);
+            let mut report =
+                crate::analytics_spend_snapshots::freshness(report, served_at, clock.as_of);
+            overlay.apply(&mut report);
+            Ok(report)
+        })
+    }
+
+    fn query_spend(
+        &self,
+        manifest: &Manifest,
+        inputs: &SpendInputs,
+        window: &Window,
+        clock: SpendClock,
+    ) -> Result<SpendResult, ReportError> {
+        let query = self.query(manifest, &spend_request_at(clock, inputs, manifest, window))?;
+        let mut result = SpendResult::from_query(query).ok_or_else(|| unavailable("report"))?;
+        self.resolve_spend_workspaces(manifest, &inputs.lanes, &mut result);
+        Ok(result)
+    }
+
+    fn query_route_steps(
+        &self,
+        manifest: &Manifest,
+        inputs: &SpendInputs,
+        clock: SpendClock,
+    ) -> Result<analytics_spend::RoutePayload, ReportError> {
+        let request = spend_routes_request_at(clock, inputs, manifest);
+        let routes = self.query(manifest, &request)?;
+        spend_routes(&routes).ok_or_else(|| unavailable("report").into())
+    }
+
+    /// Render all files while the materializer holds the store's writer lock.
+    pub(crate) fn publish_spend(
+        &self,
+        mut before_query: impl FnMut() -> bool,
+    ) -> Result<bool, Value> {
+        let Some(watermark) = MaterializeWatermark::read(&self.store_root)
+            .map_err(|error| {
+                eprintln!(
+                    "semon analytics materialize: reading materialization watermark: {error}"
+                );
+                unavailable("watermark")
+            })?
+        else {
+            return Ok(false);
+        };
+        let manifest = self
+            .manifest_cache
+            .load(&self.index_path, &self.store_root, None)?;
+        if watermark.manifest_generation != manifest.generation {
+            return Ok(false);
+        }
+        let started = Instant::now();
+        let clock = SpendClock {
+            evaluated_at: Self::clock()?,
+            as_of: watermark.as_of_ms,
+        };
+        let inputs = self.spend_inputs(&manifest).map_err(Value::from)?;
+        if !before_query() {
+            return Ok(false);
+        }
+        let route_steps = self
+            .query_route_steps(&manifest, &inputs, clock)
+            .map_err(Value::from)?;
+        let mut reports = Vec::new();
+        let mut route_inputs = analytics_spend::RouteInputs::new(route_steps);
+        for key in Canonical::ALL {
+            if !before_query() {
+                return Ok(false);
+            }
+            let window = key.window(clock.evaluated_at)?;
+            let result = self
+                .query_spend(&manifest, &inputs, &window, clock)
+                .map_err(Value::from)?;
+            if matches!(key, Canonical::Today) {
+                route_inputs.summarize(&result.detail);
+            }
+            let report = render_spend_at(
+                &result,
+                &window,
+                clock,
+                inputs.quota.clone(),
+                Some(route_inputs.steps()),
+                &analytics_magpie::Billing::default(),
+            )
+            .ok_or_else(|| unavailable("report"))?;
+            reports.push((key, report));
+        }
+        if !before_query() {
+            return Ok(false);
+        }
+        let evaluated_at = timestamp(clock.evaluated_at).ok_or_else(|| unavailable("clock"))?;
+        let generated_at = timestamp(Self::clock()?).ok_or_else(|| unavailable("clock"))?;
+        let envelopes = reports.into_iter().map(|(key, report)| {
+            (
+                key,
+                Envelope::new(
+                    &watermark,
+                    &evaluated_at,
+                    &generated_at,
+                    report,
+                    &route_inputs,
+                ),
+            )
+        });
+        crate::analytics_spend_snapshots::publish(&self.store_root, envelopes).map_err(|error| {
+            crate::asi_error("internal_error", "Spend publication failed", &error.to_string())
+        })?;
+        eprintln!(
+            "spend_snapshot_published as_of={} evaluated_at={} generated_at={} manifest_generation={} duration_ms={}",
+            watermark.as_of,
+            evaluated_at,
+            generated_at,
+            watermark.manifest_generation,
+            started.elapsed().as_millis()
+        );
+        Ok(true)
+    }
+
     fn with_spend_snapshot(
         &self,
         mut report: impl FnMut(&Manifest, SpendTiming) -> SpendResponse,
@@ -1310,7 +1480,10 @@ impl Reports {
 
 impl ViewerAnalytics for Reports {
     fn spend(&self, params: &BTreeMap<String, String>) -> Result<Value, Value> {
-        self.spending(params)
+        match &self.published_spend {
+            Some(published) => self.receiver_spending(published, params),
+            None => self.spending(params),
+        }
     }
 
     fn completeness(&self) -> Result<Value, Value> {
@@ -1497,10 +1670,46 @@ fn replace_legacy_region(sql: &mut String, label: &str, replacement: &str) {
     sql.replace_range(begin..end, replacement);
 }
 
+#[derive(Clone, Copy)]
+struct SpendClock {
+    evaluated_at: i64,
+    as_of: i64,
+}
+
+impl SpendClock {
+    fn today(self) -> i64 {
+        self.evaluated_at.div_euclid(DAY_MS) * DAY_MS
+    }
+
+    fn date(self) -> Result<chrono::NaiveDate, Value> {
+        Ok(chrono::DateTime::from_timestamp_millis(self.evaluated_at)
+            .ok_or_else(|| unavailable("clock"))?
+            .date_naive())
+    }
+}
+
 fn spend_request(now: i64, inputs: &SpendInputs, manifest: &Manifest, window: &Window) -> Request {
+    spend_request_at(
+        SpendClock {
+            evaluated_at: now,
+            as_of: now,
+        },
+        inputs,
+        manifest,
+        window,
+    )
+}
+
+fn spend_request_at(
+    clock: SpendClock,
+    inputs: &SpendInputs,
+    manifest: &Manifest,
+    window: &Window,
+) -> Request {
+    let now = clock.as_of;
     let projected = has_usage_rollups(manifest);
-    let today = now - now.rem_euclid(DAY_MS);
-    let legacy_start = today - 89 * DAY_MS;
+    let today = clock.today();
+    let legacy_start = now.div_euclid(DAY_MS) * DAY_MS - 89 * DAY_MS;
     let detail: BTreeSet<_> = window
         .scan_dates(now)
         .chain((0..=7).map(|n| date_key(today - n * DAY_MS)))
@@ -1603,40 +1812,57 @@ fn spend_request(now: i64, inputs: &SpendInputs, manifest: &Manifest, window: &W
     );
     replace_legacy_region(&mut sql, "cache bands", "p.cache_low, p.cache_high");
     let (phase, grain) = window.compaction_grid();
-    let mut request = curated_request(
-        &sql,
-        vec![
-            json!(now),
-            json!(inputs.hosts.to_string()),
-            json!(from),
-            json!(date_key(now)),
-            json!(legacy_start),
-            json!(inputs.lanes.to_string()),
-            inputs
-                .quota
-                .as_ref()
-                .map_or(Value::Null, |cache| cache["fetched_at_utc"].clone()),
-            pricing_dates,
-            json!(
-                json!({
-                    "dates": detail, "valuation": valuation, "buckets": window.buckets,
-                })
-                .to_string()
-            ),
-            json!(phase),
-            json!(grain),
-        ],
-    );
+    let mut params = vec![
+        json!(now),
+        json!(inputs.hosts.to_string()),
+        json!(from),
+        json!(date_key(now)),
+        json!(legacy_start),
+        json!(inputs.lanes.to_string()),
+        inputs
+            .quota
+            .as_ref()
+            .map_or(Value::Null, |cache| cache["fetched_at_utc"].clone()),
+        pricing_dates,
+        json!(
+            json!({
+                "dates": detail, "valuation": valuation, "buckets": window.buckets,
+            })
+            .to_string()
+        ),
+        json!(phase),
+        json!(grain),
+    ];
+    if today != now.div_euclid(DAY_MS) * DAY_MS {
+        sql = sql.replace("date_trunc('day', now_utc)", "epoch_ms($12::BIGINT)");
+        params.push(json!(today));
+    }
+    let mut request = curated_request(&sql, params);
     request.query = compact_spend_sql(&request.query);
     request.timeout_ms = SPEND_TIMEOUT_MS;
     request
 }
 
 fn spend_routes_request(now: i64, inputs: &SpendInputs, manifest: &Manifest) -> Request {
+    spend_routes_request_at(
+        SpendClock {
+            evaluated_at: now,
+            as_of: now,
+        },
+        inputs,
+        manifest,
+    )
+}
+
+fn spend_routes_request_at(
+    clock: SpendClock,
+    inputs: &SpendInputs,
+    manifest: &Manifest,
+) -> Request {
     let sql = include_str!("analytics_spend_routes.sql");
     let params = vec![
-        json!(now),
-        json!(date_key(now)),
+        json!(clock.as_of),
+        json!(date_key(clock.today())),
         json!(inputs.hosts.to_string()),
         json!(inputs.lanes.to_string()),
     ];
@@ -2018,20 +2244,46 @@ fn render_spend(
     quota: Option<Value>,
     magpie: &analytics_magpie::Billing,
 ) -> Option<Value> {
+    render_spend_at(
+        result,
+        window,
+        SpendClock {
+            evaluated_at: now,
+            as_of: now,
+        },
+        quota,
+        result.routes.as_deref(),
+        magpie,
+    )
+}
+
+fn render_spend_at(
+    result: &SpendResult,
+    window: &Window,
+    clock: SpendClock,
+    quota: Option<Value>,
+    route_steps: Option<&analytics_spend::RoutePayload>,
+    magpie: &analytics_magpie::Billing,
+) -> Option<Value> {
     let mut report = render_report(result.query.clone(), true, quota)?;
     analytics_spend::enrich(
         &mut report,
         window,
-        now,
+        clock.as_of,
         &result.detail,
         &result.scopes,
-        result.routes.as_deref(),
+        route_steps,
         magpie,
     )?;
     analytics_spend::render_scopes(&mut report, &result.scopes);
-    analytics_spend::declare_totals(&mut report, now, now, &result.period_estimates)?;
-    report["hourly_attribution"] = result.hourly.render(now, now)?;
-    report["evaluated_at"] = json!(timestamp(now)?);
+    analytics_spend::declare_totals(
+        &mut report,
+        clock.as_of,
+        clock.evaluated_at,
+        &result.period_estimates,
+    )?;
+    report["hourly_attribution"] = result.hourly.render(clock.as_of, clock.evaluated_at)?;
+    report["evaluated_at"] = json!(timestamp(clock.evaluated_at)?);
     report["served_from"] = json!("live_query");
     Some(report)
 }

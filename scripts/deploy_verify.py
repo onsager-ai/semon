@@ -24,6 +24,17 @@ from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_ope
 ANALYTICS = "/api/analytics"
 CHECKPOINTS = f"{ANALYTICS}/checkpoints"
 SPEND = f"{ANALYTICS}/spend"
+CANONICAL_SPEND = (
+    ("", "today"),
+    ("?range=today", "today"),
+    ("?tz=UTC", "today"),
+    ("?range=today&tz=UTC", "today"),
+    ("?range=today&granularity=hour&tz=UTC", "today"),
+    ("?range=7d", "7d"),
+    ("?range=7d&granularity=day&tz=UTC", "7d"),
+    ("?range=30d", "30d"),
+    ("?range=30d&granularity=day&tz=UTC", "30d"),
+)
 TASKS = f"{ANALYTICS}/tasks?days=30"
 COMMUNICATION = f"{ANALYTICS}/communication?days=30"
 PILOT_ATTEMPTS = f"{ANALYTICS}/pilot-attempts"
@@ -92,6 +103,7 @@ class HttpProbe:
     def __call__(
         self, path, *, timeout_secs=30, expected_status=200,
         max_transient_retries=0, transient_retry_delay_secs=3, deadline=None,
+        cache_control=None,
     ):
         request = Request(self.base_url + path, headers={"Accept": "application/json"})
         request.add_unredirected_header("Authorization", f"Bearer {self.token}")
@@ -110,6 +122,11 @@ class HttpProbe:
                 with response:
                     status = response.code
                     body = response.read()
+                    if cache_control is not None and status == expected_status:
+                        if response.headers.get_all("Cache-Control") != [cache_control]:
+                            raise ProbeError(
+                                f"{label} expected Cache-Control: {cache_control}", status=status,
+                            )
             except (OSError, HTTPException) as error:
                 elapsed = (time.monotonic() - started) * 1000
                 reason = error.reason if isinstance(error, URLError) else error
@@ -123,6 +140,8 @@ class HttpProbe:
             elapsed = (time.monotonic() - started) * 1000
             message = f"{label} HTTP {status} in {elapsed:.0f} ms"
             if status == expected_status:
+                if elapsed > timeout * 1000:
+                    raise ProbeError(f"{message}; exceeded {timeout:g} s deadline", status=status)
                 print(message, flush=True)
                 return body
 
@@ -231,13 +250,17 @@ def verify_running_binary(unit, binary, expected_sha):
     verify_sha(exe, expected_sha, f"{unit} MainPID {pid} executable")
 
 
-def wait_ready(probe, ready_timeout, probe_timeout, *, worker_ready_timeout=60, sleep_fn=None):
+def wait_ready(probe, ready_timeout, probe_timeout, *, worker_ready_timeout=60,
+               cold_spend_timeout=None, sleep_fn=None):
     if sleep_fn is None:
         sleep_fn = time.sleep
     startup_deadline = time.monotonic() + ready_timeout
     worker_deadline = None
     while True:
         try:
+            if cold_spend_timeout is not None:
+                verify_spend(probe, SPEND, cold_spend_timeout, "today", deadline=startup_deadline)
+                cold_spend_timeout = None
             body = probe(CHECKPOINTS, timeout_secs=probe_timeout, max_transient_retries=0,
                          deadline=(worker_deadline if worker_deadline is not None
                                    else startup_deadline))
@@ -401,13 +424,83 @@ def preflight(args, probe, range_path):
     run_baseline(probe, range_path, args.probe_timeout)
 
 
+def utc_stamp(report, path):
+    value = report_path(report, path)
+    try:
+        if isinstance(value, str) and value.endswith("Z"):
+            return datetime.datetime.fromisoformat(value[:-1] + "+00:00")
+    except ValueError:
+        pass
+    raise DeployError(f"spend {path} must be an ISO 8601 UTC timestamp")
+
+
+def verify_spend(probe, path, timeout, canonical=None, *, deadline=None):
+    kwargs = {"timeout_secs": timeout}
+    if deadline is not None:
+        kwargs["deadline"] = deadline
+    if canonical:
+        kwargs["cache_control"] = "max-age=300"
+    body = probe(path, **kwargs)
+    report = json_object(body)
+    source = "published_snapshot" if canonical else "live_query"
+    if report.get("schema") != "semon-analytics-spend/v2" or report.get("served_from") != source:
+        raise DeployError(f"GET {path} expected v2 spend served_from={source}")
+    as_of = utc_stamp(report, "as_of")
+    evaluated_at = utc_stamp(report, "evaluated_at")
+    utc_stamp(report, "generated_at")
+    if utc_stamp(report, "generated_at_utc") != as_of:
+        raise DeployError("spend generated_at_utc must match as_of")
+    age = report.get("snapshot_age_seconds")
+    if (type(age) is not int or age < 0 or report.get("stale_after_seconds") != 900
+            or report.get("stale") is not (age > 900)):
+        raise DeployError("spend snapshot age and stale fields are inconsistent")
+    overlay_at = report_path(report, "overlay_as_of")
+    reason = report_path(report, "overlay_reason")
+    if reason not in (None, "refreshing", "unavailable", "unconfigured"):
+        raise DeployError("spend overlay_reason is invalid")
+    if overlay_at is not None:
+        utc_stamp(report, "overlay_as_of")
+    if (overlay_at is None) != (reason is not None):
+        raise DeployError("spend overlay_as_of and overlay_reason are inconsistent")
+
+    today = evaluated_at.replace(hour=0, minute=0, second=0, microsecond=0)
+    day = datetime.timedelta(days=1)
+    def check_window(path, kind, start, end):
+        if (report_path(report, f"{path}.kind"), report_path(report, f"{path}.tz"),
+                utc_stamp(report, f"{path}.start"), utc_stamp(report, f"{path}.end"),
+                utc_stamp(report, f"{path}.as_of")) != (kind, "UTC", start, end, as_of):
+            raise DeployError(f"spend {path} has incorrect declared bounds")
+
+    for name, kind, start, end in (
+        ("today", "calendar", today, as_of),
+        ("prev_7d", "calendar", today - 7 * day, today),
+        ("same_time_yesterday", "calendar", today - day, as_of - day),
+        ("24h", "rolling", as_of - day, as_of),
+        ("7d", "rolling", as_of - 7 * day, as_of),
+        ("30d", "rolling", as_of - 30 * day, as_of),
+    ):
+        check_window(f"totals.{name}.window", kind, start, end)
+    if canonical:
+        if report.get("refresh_interval_seconds") != 300:
+            raise DeployError("canonical spend refresh_interval_seconds must be 300")
+        granularity = "hour" if canonical == "today" else "day"
+        days = {"today": 1, "7d": 7, "30d": 30}[canonical]
+        check_window("window", "calendar", today - (days - 1) * day, min(today + day, as_of))
+        if (report_path(report, "window.range"), report_path(report, "window.granularity")) != (
+            canonical, granularity,
+        ):
+            raise DeployError("canonical spend window has unexpected range or granularity")
+    return body
+
+
 def verify_receive(args, probe, range_path):
     print("Verifying receive service", flush=True)
-    for path in (SPEND, SPEND, range_path, range_path):
-        probe(path, timeout_secs=args.probe_timeout)
+    for suffix, canonical in CANONICAL_SPEND:
+        verify_spend(probe, SPEND + suffix, args.probe_timeout, canonical)
+    verify_spend(probe, range_path, args.probe_timeout)
     if args.spend_date:
         date_path = f"{SPEND}?{urlencode({'date': args.spend_date, 'tz': 'UTC'})}"
-        summarize_spend(probe(date_path, timeout_secs=args.probe_timeout), args)
+        summarize_spend(verify_spend(probe, date_path, args.probe_timeout), args)
     tasks = json_object(probe(TASKS, timeout_secs=args.probe_timeout))
     print(f"Tasks {json.dumps({'lane_count': len(report_list(tasks, 'byLane'))})}", flush=True)
     communication = json_object(probe(COMMUNICATION, timeout_secs=args.probe_timeout))
@@ -453,7 +546,10 @@ def rollback(args, probe, daemon_restart_attempted):
 
 
 def cutover(args, probe):
-    range_path = f"{SPEND}?{urlencode({'range': '7d', 'tz': args.range_tz})}"
+    parameters = {"range": "7d", "tz": args.range_tz}
+    if args.range_tz == "UTC":
+        parameters["granularity"] = "hour"
+    range_path = f"{SPEND}?{urlencode(parameters)}"
     preflight(args, probe, range_path)
     binary_replaced = False
     daemon_restart_attempted = False
@@ -467,7 +563,8 @@ def cutover(args, probe):
              before_replace=mark_binary_replaced)
         restart(args.receive_unit)
         wait_ready(probe, args.ready_timeout, args.probe_timeout,
-                   worker_ready_timeout=args.worker_ready_timeout)
+                   worker_ready_timeout=args.worker_ready_timeout,
+                   cold_spend_timeout=args.cold_spend_timeout)
         verify_receive(args, probe, range_path)
 
         print("Restarting materialization daemon", flush=True)
@@ -483,7 +580,7 @@ def cutover(args, probe):
         wait_sweep(args.daemon_unit, invocation_id, restart_epoch,
                    args.sweep_timeout, args.sweep_quiet_secs)
         for _ in range(2):
-            probe(SPEND, timeout_secs=args.probe_timeout)
+            verify_spend(probe, SPEND, args.probe_timeout, "today")
         for unit in (args.receive_unit, args.daemon_unit):
             properties = unit_properties(unit, "ActiveState", "SubState", "NRestarts")
             verify_active(unit, properties)
@@ -560,6 +657,8 @@ def parse_args(argv):
     parser.add_argument("--ready-timeout", default=20, type=seconds_arg)
     parser.add_argument("--worker-ready-timeout", default=60, type=seconds_arg)
     parser.add_argument("--probe-timeout", default=30, type=seconds_arg)
+    parser.add_argument("--cold-spend-timeout", default=1, type=seconds_arg,
+                        help="End-to-end timeout for the first spend request after restart")
     parser.add_argument("--sweep-timeout", default=90, type=seconds_arg)
     parser.add_argument("--sweep-quiet-secs", default=6, type=seconds_arg)
     parser.add_argument("--no-proxy", action="store_true")
