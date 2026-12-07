@@ -3173,10 +3173,8 @@ fn published_spend_files_match_the_golden_envelopes_and_additive_schema() {
     .unwrap();
     register_fixture_spend(&db);
     let root = tempfile::tempdir().unwrap();
-    let manifest = Manifest {
-        generation: 1,
-        ..Manifest::empty()
-    };
+    let mut manifest = Manifest::empty();
+    manifest.generation = 1;
     let analytics = root.path().join("analytics");
     fs::create_dir(&analytics).unwrap();
     fs::write(
