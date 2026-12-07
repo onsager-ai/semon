@@ -298,6 +298,7 @@ struct PushArgs {
 enum ReceiveArgs {
     Serve {
         options: semon_push::serve::ServeOptions,
+        owner_log_config: Option<PathBuf>,
         public_urls: Vec<String>,
         include_local: bool,
         analytics: AnalyticsSettings,
@@ -1573,6 +1574,7 @@ fn parse_push_args(mut arguments: impl Iterator<Item = String>) -> Result<PushAr
     let mut t3_db = std::env::var_os("SEMON_T3_DB")
         .filter(|value| !value.is_empty())
         .map(PathBuf::from);
+    let mut owner_log_targets = None;
     let mut since = None;
     let mut max_rate = None;
     while let Some(argument) = arguments.next() {
@@ -1593,6 +1595,7 @@ fn parse_push_args(mut arguments: impl Iterator<Item = String>) -> Result<PushAr
             "--watch" => watch = true,
             "--stream-cards" => stream_cards = true,
             "--t3-db" => t3_db = Some(value()?.into()),
+            "--owner-log-targets" => owner_log_targets = Some(value()?.into()),
             "--since" => since = Some(value()?.parse()?),
             "--max-rate" => {
                 max_rate =
@@ -1603,6 +1606,9 @@ fn parse_push_args(mut arguments: impl Iterator<Item = String>) -> Result<PushAr
             "-h" | "--help" => return Err(usage()),
             _ => return Err(format!("unknown argument: {argument}")),
         }
+    }
+    if owner_log_targets.is_some() && t3_db.is_none() {
+        return Err("--owner-log-targets requires --t3-db".into());
     }
     let config = semon_push::simple_pair::Config::load()?;
     let url = receiver.unwrap_or(config.url);
@@ -1615,6 +1621,7 @@ fn parse_push_args(mut arguments: impl Iterator<Item = String>) -> Result<PushAr
             sessions,
             stream_cards,
             t3_db,
+            owner_log_targets,
             since,
             max_rate,
             state,
@@ -1665,6 +1672,7 @@ fn parse_receive_args(arguments: impl Iterator<Item = String>) -> Result<Receive
     let mut dir = None;
     let mut listen = semon_push::serve::DEFAULT_LISTEN.to_owned();
     let mut max_bytes = semon_push::receiver::DEFAULT_MAX_BYTES;
+    let mut owner_log_config = None;
     while let Some(argument) = arguments.next() {
         let mut value = || {
             arguments
@@ -1675,6 +1683,7 @@ fn parse_receive_args(arguments: impl Iterator<Item = String>) -> Result<Receive
             "--dir" => dir = Some(PathBuf::from(value()?)),
             "--listen" => listen = value()?,
             "--max-bytes" => max_bytes = parse_size(&value()?)?,
+            "--owner-log-config" => owner_log_config = Some(value()?.into()),
             "--public-url" => {
                 let origin = semon_push::read_token::public_origin(&value()?)?;
                 if !public_urls.contains(&origin) {
@@ -1700,6 +1709,7 @@ fn parse_receive_args(arguments: impl Iterator<Item = String>) -> Result<Receive
     };
     Ok(ReceiveArgs::Serve {
         options,
+        owner_log_config,
         public_urls,
         include_local,
         analytics,
@@ -1741,6 +1751,7 @@ fn run_receive(args: ReceiveArgs) -> Result<(), String> {
         ReceiveArgs::Name { dir, id, name } => receive_owner::name(&dir, &id, name.as_deref()),
         ReceiveArgs::Serve {
             options,
+            owner_log_config,
             public_urls,
             include_local,
             analytics,
@@ -1748,6 +1759,11 @@ fn run_receive(args: ReceiveArgs) -> Result<(), String> {
             #[cfg(not(feature = "asi-query"))]
             let _ = (&analytics.lane_map, &analytics.triage_dir);
             let server = semon_push::serve::Server::bind(&options)?;
+            let server = if let Some(path) = owner_log_config {
+                server.with_owner_log(&path)?
+            } else {
+                server
+            };
             semon_push::read_token::configure(
                 &options.dir,
                 public_urls.first().map(String::as_str),
@@ -2485,13 +2501,26 @@ fn run_pair(args: &[String]) -> Result<(), String> {
             );
             Ok(())
         }
-        [url, code] if !url.starts_with('-') => {
-            println!("{}", semon_push::simple_pair::pair_machine(url, code)?);
-            push_service::start();
-            Ok(())
+        [url, code] if !url.starts_with('-') => pair_and_start(url, code, None),
+        [url, code, flag, targets] if !url.starts_with('-') && flag == "--owner-log-targets" => {
+            let path = std::path::absolute(targets).map_err(|error| error.to_string())?;
+            semon_sessions::owner_log::Targets::load(&path)
+                .map_err(|error| format!("owner-log targets: {error}"))?;
+            if std::env::var_os("SEMON_T3_DB").is_none_or(|value| value.is_empty()) {
+                return Err("pair --owner-log-targets requires SEMON_T3_DB".into());
+            }
+            pair_and_start(url, code, Some(path))
         }
-        _ => Err("Usage: semon pair --dir DIR | semon pair URL CODE".into()),
+        _ => Err(
+            "Usage: semon pair --dir DIR | semon pair URL CODE [--owner-log-targets PATH]".into(),
+        ),
     }
+}
+
+fn pair_and_start(url: &str, code: &str, owner_log_targets: Option<PathBuf>) -> Result<(), String> {
+    println!("{}", semon_push::simple_pair::pair_machine(url, code)?);
+    push_service::start(owner_log_targets);
+    Ok(())
 }
 fn run_unpair(args: &[String]) -> Result<(), String> {
     match args {
@@ -3512,9 +3541,9 @@ fn usage() -> String {
         .chain(["proc"])
         .collect::<Vec<_>>()
         .join(",");
-    format!("Usage: semon receive --dir DIR [--listen ADDR] [--public-url https://HOST]... [--max-bytes SIZE] [--include-local] [--cache PATH] [--lane-map PATH] [--triage-dir PATH]\n\
+    format!("Usage: semon receive --dir DIR [--listen ADDR] [--public-url https://HOST]... [--max-bytes SIZE] [--owner-log-config PATH] [--include-local] [--cache PATH] [--lane-map PATH] [--triage-dir PATH]\n\
          Usage: semon pair --dir DIR\n\
-         Usage: semon pair URL CODE\n\
+         Usage: semon pair URL CODE [--owner-log-targets PATH]\n\
          Usage: semon unpair [MACHINE_ID --dir DIR]\n\
          Usage: semon token --dir DIR [--snapshot | --list | --revoke ID]\n\
          Pair with one receiver and start background sync as a user service.\n\
@@ -3558,11 +3587,12 @@ fn usage() -> String {
          run over Model Context Protocol on stdin and stdout; no listener. Native queries read\n\
          the log files modified within the window, --since (30d by default), or all of them with --all.\n\
          \n\
-         Advanced: semon push [--receiver URL] [--watch] [--since DATE|DURATION] [--max-rate KiB/s] [--stream-cards] [--t3-db PATH] [--state PATH] {home_options} [--claude-json PATH] [--proc-root PATH] [--cache PATH]\n\
+         Advanced: semon push [--receiver URL] [--watch] [--since DATE|DURATION] [--max-rate KiB/s] [--stream-cards] [--t3-db PATH] [--owner-log-targets PATH] [--state PATH] {home_options} [--claude-json PATH] [--proc-root PATH] [--cache PATH]\n\
          Sends the session logs' input files, redacted, and this machine's facts to a push-protocol receiver\n\
          (docs/push-protocol.md), appending as they grow. Run semon pair URL CODE first. --watch keeps going:\n\
          new lines every 2 s, facts every 10 s. --stream-cards includes typed cards in full facts.\n\
          --t3-db PATH (or SEMON_T3_DB) sends T3 metadata once or every five minutes with --watch.\n\
+         --owner-log-targets PATH opts in to verbatim owner-log push for the threads in a private JSON file.\n\
          --since sends inputs modified since YYYY-MM-DD (UTC) or a rolling duration such as 7d.\n\
          --max-rate caps average append body upload speed in KiB/s, unlimited by default.\n\
          \n\
@@ -3604,7 +3634,7 @@ mod usage_tests {
             "Usage: semon receive name ID NAME --dir DIR",
             "Usage: semon receive name ID --clear --dir DIR",
             "Usage: semon pair --dir DIR",
-            "Usage: semon pair URL CODE",
+            "Usage: semon pair URL CODE [--owner-log-targets PATH]",
         ] {
             assert!(output.contains(expected), "missing {expected}");
         }
@@ -3658,6 +3688,7 @@ mod tests {
 
         let receive = Command::Receive(ReceiveArgs::Serve {
             options: semon_push::serve::ServeOptions::new(PathBuf::new()),
+            owner_log_config: None,
             public_urls: Vec::new(),
             include_local: false,
             analytics: AnalyticsSettings::default(),
@@ -4038,6 +4069,8 @@ mod tests {
             "https://viewer.example",
             "--max-bytes",
             "5G",
+            "--owner-log-config",
+            "/state/owner-log.json",
             "--cache",
             "/state/index.json",
             "--lane-map",
@@ -4045,6 +4078,7 @@ mod tests {
         ];
         let ReceiveArgs::Serve {
             options,
+            owner_log_config,
             public_urls,
             include_local,
             analytics,
@@ -4053,6 +4087,10 @@ mod tests {
             panic!("expected receiver service options");
         };
         assert!(include_local);
+        assert_eq!(
+            owner_log_config.as_deref(),
+            Some(Path::new("/state/owner-log.json"))
+        );
         assert_eq!(options.dir, Path::new("/unused"));
         assert_eq!(options.listen.to_string(), "127.0.0.1:8736");
         assert_eq!(

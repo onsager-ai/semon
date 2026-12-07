@@ -4,7 +4,8 @@
 //!
 //! - Only native input sources are read (`semon_sessions::inputs`), including
 //!   compressed history prepared by the bounded private archive reader.
-//! - Every byte sent is redacted first ([`redact`]).
+//! - Native log bytes are redacted first ([`redact`]). An opt-in owner log
+//!   sends verbatim text to a dedicated, private receiver endpoint.
 //! - A JSONL log is sent in complete lines only; its last, incomplete line
 //!   waits until it is complete.
 //! - Where each file stands is kept in a private state file, so an
@@ -34,6 +35,7 @@ use std::{
 };
 
 use semon_asi::{Clock, SystemClock};
+use semon_sessions::owner_log;
 use semon_sessions::{Facts, FactsSource, Input, MagpieRoutingFiles, Options};
 use serde::{Deserialize, Serialize};
 
@@ -44,6 +46,8 @@ pub mod credentials;
 pub mod enrollment;
 mod lock;
 mod manage;
+mod owner_log_api;
+mod owner_log_store;
 #[cfg(unix)]
 pub mod pairing;
 pub mod read_token;
@@ -98,6 +102,8 @@ pub struct PushOptions {
     pub stream_cards: bool,
     /// Native T3 projection database to publish separately from facts.
     pub t3_db: Option<PathBuf>,
+    /// Private JSON file selecting the T3 threads for verbatim owner-log push.
+    pub owner_log_targets: Option<PathBuf>,
     /// Restrict discovery to inputs modified at or after this cutoff.
     pub since: Option<Since>,
     /// Average serialized append body rate in KiB/s.
@@ -393,6 +399,8 @@ struct State {
     last_t3_sha256: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     last_magpie_cache_receipts_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    owner_log_cursors: owner_log::Cursors,
 }
 
 /// What one pass sent.
@@ -505,6 +513,7 @@ impl Client {
                 files: BTreeMap::new(),
                 last_t3_sha256: None,
                 last_magpie_cache_receipts_sha256: None,
+                owner_log_cursors: BTreeMap::new(),
             });
         Ok(Self {
             url,
@@ -634,11 +643,16 @@ impl Client {
                 }
             }
             // Appends are offset/head checked, status is sequenced, and facts
-            // and sidecars are snapshots. These requests can be repeated.
+            // and sidecars are snapshots. Owner-log records are deduplicated.
             let transient = |answer: &std::result::Result<(u16, String, u64), String>| {
                 matches!(
                     route,
-                    "append" | "facts" | "status" | "t3-telemetry" | "magpie-cache-receipts"
+                    "append"
+                        | "facts"
+                        | "status"
+                        | "t3-telemetry"
+                        | "magpie-cache-receipts"
+                        | "owner-log"
                 ) && match answer {
                     Ok((status, text, _)) => {
                         matches!(status, 502..=504) && !receiver_rebuilding(*status, text)
@@ -682,6 +696,7 @@ impl Client {
                 continue;
             }
             return match status {
+                403 if route == "owner-log" => Ok((status, text)),
                 401 | 403 => Err(Failure::Refused(format!(
                     "{route}: the receiver refused the token ({status})"
                 ))),
@@ -791,6 +806,95 @@ impl Client {
                 text.trim()
             ))),
         }
+    }
+
+    fn push_owner_log(
+        &mut self,
+        path: &Path,
+        targets: &Arc<owner_log::Targets>,
+        hold: &Hold,
+    ) -> std::result::Result<(), Failure> {
+        let path = path.to_owned();
+        let targets = Arc::clone(targets);
+        let lock = hold.share();
+        let mut next = self.state.owner_log_cursors.clone();
+        let (batch, next) = self
+            .stop
+            .run("T3 owner log", move || {
+                let _lock = lock;
+                owner_log::extract(&path, &targets, &mut next, SystemClock.now_ms())
+                    .map(|batch| (batch, next))
+            })
+            .map_err(Failure::Local)?
+            .ok_or(Failure::Stopped)?
+            .map_err(local)?;
+        if next == self.state.owner_log_cursors {
+            return Ok(());
+        }
+
+        let mut entries = batch.entries.as_slice();
+        let mut gaps = batch.gaps.as_slice();
+        loop {
+            let (sent_entries, sent_gaps) = self.post_owner_log_batch(entries, gaps)?;
+            entries = &entries[sent_entries..];
+            gaps = &gaps[sent_gaps..];
+            if entries.is_empty() && gaps.is_empty() {
+                break;
+            }
+        }
+        let previous = std::mem::replace(&mut self.state.owner_log_cursors, next);
+        if let Err(error) = self.save() {
+            self.state.owner_log_cursors = previous;
+            return Err(Failure::Local(error));
+        }
+        Ok(())
+    }
+
+    fn post_owner_log_batch(
+        &self,
+        entries: &[wire::OwnerLogIngestEntry],
+        gaps: &[wire::OwnerLogGap],
+    ) -> std::result::Result<(usize, usize), Failure> {
+        let mut entry_count = entries.len().min(wire::OWNER_LOG_BATCH_LIMIT);
+        let mut gap_count = gaps.len().min(wire::OWNER_LOG_BATCH_LIMIT);
+        let body = loop {
+            let body = serde_json::to_string(&wire::OwnerLogPush {
+                version: wire::OWNER_LOG_VERSION,
+                entries: &entries[..entry_count],
+                gaps: &gaps[..gap_count],
+            })
+            .map_err(|_| Failure::Local("could not encode owner log".into()))?;
+            if body.len() <= receiver::MAX_BODY_BYTES {
+                break body;
+            }
+            match (entry_count, gap_count) {
+                (2.., _) => entry_count /= 2,
+                (_, 2..) => gap_count /= 2,
+                (1, 1) => gap_count = 0,
+                _ => {
+                    return Err(Failure::Local(
+                        "an owner-log record exceeds the 6 MiB push limit".into(),
+                    ));
+                }
+            }
+        };
+
+        let (status, response) = self.post("owner-log", body)?;
+        if status != 200 {
+            return Err(Failure::Remote(format!(
+                "owner-log push refused ({status})"
+            )));
+        }
+        let ack: wire::OwnerLogPushResponse = serde_json::from_str(&response)
+            .map_err(|_| Failure::Remote("invalid owner-log acknowledgement".into()))?;
+        if ack.accepted_entries.checked_add(ack.duplicate_entries) != Some(entry_count)
+            || ack.accepted_gaps.checked_add(ack.duplicate_gaps) != Some(gap_count)
+        {
+            return Err(Failure::Remote(
+                "incomplete owner-log acknowledgement".into(),
+            ));
+        }
+        Ok((entry_count, gap_count))
     }
 
     fn push_magpie_cache_receipts(&mut self, hold: &Hold) -> std::result::Result<bool, Failure> {
@@ -1928,12 +2032,25 @@ fn push_locked(options: &PushOptions, watch: bool, stop: &Stop, lock: StateLock)
     // Declared first, so it can mark the lock as finishing if a worker
     // still holds a share after the foreground work returns.
     let hold = Hold::new(lock);
+    let owner_log = options
+        .owner_log_targets
+        .as_ref()
+        .map(|path| {
+            let db = options
+                .t3_db
+                .as_deref()
+                .ok_or("--owner-log-targets requires --t3-db")?;
+            let targets =
+                owner_log::Targets::load(path).map_err(|e| format!("owner-log targets: {e}"))?;
+            Ok::<_, String>((db, Arc::new(targets)))
+        })
+        .transpose()?;
     let mut client = Client::new(options)?
         .with_stop(stop.clone())
         .with_lock(hold.share());
     let heartbeat =
         status::Heartbeat::start(options, stop, hold.share(), Arc::clone(&client.progress))?;
-    let result = push_running(options, watch, stop, &hold, &mut client);
+    let result = push_running(options, watch, stop, &hold, &mut client, owner_log);
     if let Some(error) = heartbeat.fatal() {
         return Err(error);
     }
@@ -1946,6 +2063,7 @@ fn push_running(
     stop: &Stop,
     hold: &Hold,
     client: &mut Client,
+    owner_log: Option<(&Path, Arc<owner_log::Targets>)>,
 ) -> Result<()> {
     let initial_pass = client.push_pass(&options.sessions, watch, hold);
     if let Err(error) = &initial_pass
@@ -1998,8 +2116,15 @@ fn push_running(
                 Err(error) => return Err(error.message()),
             }
         }
-        if let Some(path) = &options.t3_db {
-            match client.push_t3_telemetry(path, hold) {
+        let owner_result = owner_log
+            .as_ref()
+            .map(|(db, targets)| client.push_owner_log(db, targets, hold));
+        let telemetry_result = options
+            .t3_db
+            .as_ref()
+            .map(|db| client.push_t3_telemetry(db, hold));
+        for result in [owner_result, telemetry_result].into_iter().flatten() {
+            match result {
                 Ok(()) | Err(Failure::Stopped) => {}
                 Err(error) => return Err(error.message()),
             }
@@ -2012,6 +2137,7 @@ fn push_running(
     let mut pass = initial_pass;
     let mut last_facts = Instant::now() - FACTS_EVERY;
     let mut last_t3 = None;
+    let mut last_owner_log_error = None;
     loop {
         if let Err(error) = &pass
             && error.contains("refused the token")
@@ -2107,6 +2233,24 @@ fn push_running(
                         return Err(error);
                     }
                     eprintln!("semon push: {error}");
+                }
+            }
+        }
+        if backoff.state.is_none()
+            && let Some((db, targets)) = &owner_log
+        {
+            match client.push_owner_log(db, targets, hold) {
+                Ok(()) => last_owner_log_error = None,
+                Err(Failure::Stopped) => return Ok(()),
+                Err(failure) => {
+                    let error = failure.message();
+                    if error.contains("refused the token") {
+                        return Err(error);
+                    }
+                    if last_owner_log_error.as_ref() != Some(&error) {
+                        eprintln!("semon push: {error}");
+                        last_owner_log_error = Some(error);
+                    }
                 }
             }
         }
@@ -2378,6 +2522,7 @@ mod tests {
                 sessions: self.options.clone(),
                 stream_cards: false,
                 t3_db: None,
+                owner_log_targets: None,
                 since: None,
                 max_rate: None,
                 state: self.root.join("state/push.json"),
@@ -3103,12 +3248,12 @@ mod tests {
             }
         });
         for _ in 0..3 {
-            push_running(&options, false, &stop, &hold, &mut client).unwrap();
+            push_running(&options, false, &stop, &hold, &mut client, None).unwrap();
             assert!(client.warned_missing_magpie_endpoint);
             assert!(client.state.last_magpie_cache_receipts_sha256.is_none());
         }
         assert!(client.state.last_t3_sha256.is_some());
-        push_running(&options, false, &stop, &hold, &mut client).unwrap();
+        push_running(&options, false, &stop, &hold, &mut client, None).unwrap();
         assert!(client.state.last_magpie_cache_receipts_sha256.is_some());
         worker.join().unwrap();
     }
@@ -3747,6 +3892,7 @@ mod sync_status_tests {
             },
             stream_cards: false,
             t3_db: None,
+            owner_log_targets: None,
             since: None,
             max_rate: None,
             state: root.join("push.json"),
@@ -3838,6 +3984,7 @@ mod sync_status_tests {
             },
             stream_cards: false,
             t3_db: None,
+            owner_log_targets: None,
             since: None,
             max_rate: None,
             state: root.join("push.json"),
@@ -3908,6 +4055,7 @@ mod sync_status_tests {
             },
             stream_cards: false,
             t3_db: None,
+            owner_log_targets: None,
             since: None,
             max_rate: None,
             state: root.join("push.json"),
@@ -3942,6 +4090,7 @@ mod sync_status_tests {
             sessions: Options::default(),
             stream_cards: false,
             t3_db: None,
+            owner_log_targets: None,
             since: None,
             max_rate: None,
             state: std::env::temp_dir().join("semon-phase-unwritten.json"),

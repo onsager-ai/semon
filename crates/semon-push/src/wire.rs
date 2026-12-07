@@ -1,9 +1,29 @@
 //! The push protocol's wire forms (docs/push-protocol.md): request and
 //! response bodies, standard base64 for the bytes, and the head hash.
 
+pub use semon_sessions::owner_log::{OwnerLogGap, OwnerLogIngestEntry};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+pub const OWNER_LOG_VERSION: u32 = 1;
+pub const OWNER_LOG_BATCH_LIMIT: usize = 200;
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct OwnerLogPush<E = Vec<OwnerLogIngestEntry>, G = Vec<OwnerLogGap>> {
+    pub version: u32,
+    pub entries: E,
+    pub gaps: G,
+}
+
+#[derive(Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct OwnerLogPushResponse {
+    pub accepted_entries: usize,
+    pub duplicate_entries: usize,
+    pub accepted_gaps: usize,
+    pub duplicate_gaps: usize,
+}
 /// How many bytes of a file its head hash covers.
 pub const HEAD_BYTES: usize = 4096;
 /// The most file bytes one append carries.

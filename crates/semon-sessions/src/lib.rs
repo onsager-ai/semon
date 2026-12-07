@@ -28,6 +28,7 @@ pub mod analytics_writer;
 pub mod annotations;
 pub mod body_query;
 mod managed_antigravity;
+pub mod owner_log;
 mod t3_extractors;
 pub mod t3_sidecar;
 mod t3_telemetry;
