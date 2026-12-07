@@ -18,8 +18,8 @@ use std::{
 
 use semon_asi::{
     Manifest,
-    store::MaterializeWatermark,
     query::{self, QueryResult, Request},
+    store::MaterializeWatermark,
 };
 use semon_sessions::{SqliteAnalyticsInput, ViewerAnalytics};
 use serde_json::{Value, json};
@@ -1193,8 +1193,13 @@ impl Reports {
         let evaluated_at = Self::clock()?;
         let window = Window::parse(params, evaluated_at)?;
         self.with_spend_snapshot(|manifest, _| {
-            let watermark = MaterializeWatermark::matched(&self.store_root, manifest)
-                .map_err(|_| unavailable("watermark"))?;
+            let watermark = match MaterializeWatermark::matched(&self.store_root, manifest) {
+                Ok(watermark) => watermark,
+                Err(error) => {
+                    eprintln!("semon receive: reading materialization watermark: {error}");
+                    None
+                }
+            };
             let clock = SpendClock {
                 evaluated_at,
                 as_of: watermark.map_or(evaluated_at, |stamp| stamp.as_of_ms),
@@ -1214,11 +1219,8 @@ impl Reports {
             .ok_or_else(|| unavailable("report"))?;
             let served_at = Self::clock()?;
             report["generated_at"] = json!(timestamp(served_at));
-            let mut report = crate::analytics_spend_snapshots::freshness(
-                report,
-                served_at,
-                clock.as_of,
-            );
+            let mut report =
+                crate::analytics_spend_snapshots::freshness(report, served_at, clock.as_of);
             overlay.apply(&mut report);
             Ok(report)
         })
@@ -1249,16 +1251,23 @@ impl Reports {
     }
 
     /// Render all files while the materializer holds the store's writer lock.
-    pub(crate) fn publish_spend(
-        &self,
-        mut before_query: impl FnMut() -> bool,
-    ) -> Result<bool, Value> {
-        let manifest = self.manifest_cache.load(&self.index_path, &self.store_root, None)?;
-        let Some(watermark) = MaterializeWatermark::matched(&self.store_root, &manifest)
-            .map_err(|_| unavailable("watermark"))?
+    pub(crate) fn publish_spend(&self, mut before_query: impl FnMut() -> bool) -> Result<bool, Value> {
+        let Some(watermark) = MaterializeWatermark::read(&self.store_root)
+            .map_err(|error| {
+                eprintln!(
+                    "semon analytics materialize: reading materialization watermark: {error}"
+                );
+                unavailable("watermark")
+            })?
         else {
             return Ok(false);
         };
+        let manifest = self
+            .manifest_cache
+            .load(&self.index_path, &self.store_root, None)?;
+        if watermark.manifest_generation != manifest.generation {
+            return Ok(false);
+        }
         let started = Instant::now();
         let clock = SpendClock {
             evaluated_at: Self::clock()?,
@@ -1268,7 +1277,9 @@ impl Reports {
         if !before_query() {
             return Ok(false);
         }
-        let route_steps = self.query_route_steps(&manifest, &inputs, clock).map_err(Value::from)?;
+        let route_steps = self
+            .query_route_steps(&manifest, &inputs, clock)
+            .map_err(Value::from)?;
         let mut reports = Vec::new();
         let mut route_inputs = analytics_spend::RouteInputs::new(route_steps);
         for key in Canonical::ALL {
@@ -1276,7 +1287,9 @@ impl Reports {
                 return Ok(false);
             }
             let window = key.window(clock.evaluated_at)?;
-            let result = self.query_spend(&manifest, &inputs, &window, clock).map_err(Value::from)?;
+            let result = self
+                .query_spend(&manifest, &inputs, &window, clock)
+                .map_err(Value::from)?;
             if matches!(key, Canonical::Today) {
                 route_inputs.summarize(&result.detail);
             }
@@ -1299,7 +1312,13 @@ impl Reports {
         let envelopes = reports.into_iter().map(|(key, report)| {
             (
                 key,
-                Envelope::new(&watermark, &evaluated_at, &generated_at, report, &route_inputs),
+                Envelope::new(
+                    &watermark,
+                    &evaluated_at,
+                    &generated_at,
+                    report,
+                    &route_inputs,
+                ),
             )
         });
         crate::analytics_spend_snapshots::publish(&self.store_root, envelopes).map_err(|error| {
@@ -1666,7 +1685,15 @@ impl SpendClock {
 }
 
 fn spend_request(now: i64, inputs: &SpendInputs, manifest: &Manifest, window: &Window) -> Request {
-    spend_request_at(SpendClock { evaluated_at: now, as_of: now }, inputs, manifest, window)
+    spend_request_at(
+        SpendClock {
+            evaluated_at: now,
+            as_of: now,
+        },
+        inputs,
+        manifest,
+        window,
+    )
 }
 
 fn spend_request_at(
@@ -1782,25 +1809,25 @@ fn spend_request_at(
     replace_legacy_region(&mut sql, "cache bands", "p.cache_low, p.cache_high");
     let (phase, grain) = window.compaction_grid();
     let mut params = vec![
-            json!(now),
-            json!(inputs.hosts.to_string()),
-            json!(from),
-            json!(date_key(now)),
-            json!(legacy_start),
-            json!(inputs.lanes.to_string()),
-            inputs
-                .quota
-                .as_ref()
-                .map_or(Value::Null, |cache| cache["fetched_at_utc"].clone()),
-            pricing_dates,
-            json!(
-                json!({
-                    "dates": detail, "valuation": valuation, "buckets": window.buckets,
-                })
-                .to_string()
-            ),
-            json!(phase),
-            json!(grain),
+        json!(now),
+        json!(inputs.hosts.to_string()),
+        json!(from),
+        json!(date_key(now)),
+        json!(legacy_start),
+        json!(inputs.lanes.to_string()),
+        inputs
+            .quota
+            .as_ref()
+            .map_or(Value::Null, |cache| cache["fetched_at_utc"].clone()),
+        pricing_dates,
+        json!(
+            json!({
+                "dates": detail, "valuation": valuation, "buckets": window.buckets,
+            })
+            .to_string()
+        ),
+        json!(phase),
+        json!(grain),
     ];
     if today != now.div_euclid(DAY_MS) * DAY_MS {
         sql = sql.replace("date_trunc('day', now_utc)", "epoch_ms($12::BIGINT)");
@@ -1813,10 +1840,21 @@ fn spend_request_at(
 }
 
 fn spend_routes_request(now: i64, inputs: &SpendInputs, manifest: &Manifest) -> Request {
-    spend_routes_request_at(SpendClock { evaluated_at: now, as_of: now }, inputs, manifest)
+    spend_routes_request_at(
+        SpendClock {
+            evaluated_at: now,
+            as_of: now,
+        },
+        inputs,
+        manifest,
+    )
 }
 
-fn spend_routes_request_at(clock: SpendClock, inputs: &SpendInputs, manifest: &Manifest) -> Request {
+fn spend_routes_request_at(
+    clock: SpendClock,
+    inputs: &SpendInputs,
+    manifest: &Manifest,
+) -> Request {
     let sql = include_str!("analytics_spend_routes.sql");
     let params = vec![
         json!(clock.as_of),
@@ -2205,7 +2243,10 @@ fn render_spend(
     render_spend_at(
         result,
         window,
-        SpendClock { evaluated_at: now, as_of: now },
+        SpendClock {
+            evaluated_at: now,
+            as_of: now,
+        },
         quota,
         result.routes.as_deref(),
         magpie,

@@ -239,6 +239,7 @@ enum AsiFormat {
 struct MaterializeArgs {
     home: HomeArgs,
     watch: Option<Box<materialize::WatchOptions>>,
+    #[cfg(feature = "asi-query")]
     publish_spend: bool,
     input_budget: semon_sessions::InputBudget,
     max_batches: Option<NonZeroUsize>,
@@ -826,6 +827,7 @@ fn parse_materialize_args(
     Ok(MaterializeArgs {
         home,
         watch: watch.then(|| Box::new(watch_options)),
+        #[cfg(feature = "asi-query")]
         publish_spend,
         input_budget,
         max_batches,
@@ -2458,16 +2460,14 @@ fn run_materialize(mut args: MaterializeArgs) -> Result<(), String> {
         && args.max_wall_time.is_none_or(|limit| started.elapsed() < limit))
     .then_some(as_of_ms);
     materialize::record_watermark(&store_root, args.lock_wait, &stop, complete_at)?;
+    #[cfg(feature = "asi-query")]
     if args.publish_spend {
-        #[cfg(feature = "asi-query")]
-        {
-            if complete_at.is_none() {
-                return Err("spend publication needs a complete materialization".into());
-            }
-            let publisher = materialize::spend_publisher(options.cache, None)?;
-            if !materialize::publish_spend(&publisher, &store_root, args.lock_wait, &stop, || true)? {
-                return Err("spend publication needs a matched materialization watermark".into());
-            }
+        if complete_at.is_none() {
+            return Err("spend publication needs a complete materialization".into());
+        }
+        let publisher = materialize::spend_publisher(options.cache, None)?;
+        if !materialize::publish_spend(&publisher, &store_root, args.lock_wait, &stop, || true)? {
+            return Err("spend publication needs a matched materialization watermark".into());
         }
     }
     Ok(())
@@ -3907,6 +3907,7 @@ mod tests {
                 ..Default::default()
             },
             watch: None,
+            #[cfg(feature = "asi-query")]
             publish_spend: false,
             input_budget: semon_sessions::InputBudget {
                 max_sessions: 16,

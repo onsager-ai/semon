@@ -410,9 +410,10 @@ pub trait ViewerAnalytics: Send + Sync {
 
 /// Headers the viewer sends on every response, whatever its status. A server
 /// embedding [`ViewerCore`] sends them too: the page relies on this CSP (no
-/// inline script or style), nothing it serves may be cached or framed, and
-/// every body is exactly the type it is sent as. An attachment's image is
-/// the one exception, as [`ViewerReply::headers`] says.
+/// inline script or style), nothing it serves may be framed, and every body
+/// is exactly the type it is sent as. Responses use `no-store` by default.
+/// Attachment images and authenticated spend snapshots specify their own
+/// cache policy.
 pub const SECURITY_HEADERS: [(&str, &str); 5] = [
     ("Cache-Control", "no-store"),
     (
@@ -632,7 +633,11 @@ fn respond(request: Request, reply: ViewerReply, cookie: Option<&str>) {
     }
     response.add_header(header("Content-Type", reply.content_type));
     for (name, value) in headers {
-        if !reply.extra_headers.iter().any(|(extra, _)| extra == name) {
+        if !reply
+            .extra_headers
+            .iter()
+            .any(|(extra, _)| extra.eq_ignore_ascii_case(name))
+        {
             response.add_header(header(name, value));
         }
     }

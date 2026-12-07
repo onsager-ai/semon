@@ -94,23 +94,43 @@ impl MaterializeWatermark {
         )
     }
 
-    /// Read a valid watermark only when it belongs to the supplied manifest.
-    pub fn matched(root: &Path, manifest: &Manifest) -> Result<Option<Self>> {
+    /// Read the current complete-pass record if one has been published.
+    pub fn read(root: &Path) -> Result<Option<Self>> {
         let path = root.join(ANALYTICS_DIR).join(WATERMARK_FILE);
-        let metadata = match fs::symlink_metadata(&path) {
+        let mut options = OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        let file = match options.open(path) {
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
             result => result?,
         };
-        if !metadata.is_file() || metadata.len() > 4096 {
+        let metadata = file.metadata()?;
+        const LIMIT: u64 = 4096;
+        if !metadata.is_file() || metadata.len() > LIMIT {
             return Err(Error::invalid("invalid materialization watermark file"));
         }
-        let watermark: Self = serde_json::from_slice(&fs::read(path)?)?;
+        let mut bytes = Vec::with_capacity(metadata.len() as usize);
+        file.take(LIMIT + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > LIMIT {
+            return Err(Error::invalid("materialization watermark too large"));
+        }
+        let watermark: Self = serde_json::from_slice(&bytes)?;
         if watermark.schema_version != 1
-            || Self::timestamp(watermark.as_of_ms).as_deref() != Some(&watermark.as_of)
+            || Self::timestamp(watermark.as_of_ms).as_deref() != Some(watermark.as_of.as_str())
         {
             return Err(Error::invalid("invalid materialization watermark record"));
         }
-        Ok((watermark.manifest_generation == manifest.generation).then_some(watermark))
+        Ok(Some(watermark))
+    }
+
+    /// Read a valid watermark only when it belongs to the supplied manifest.
+    pub fn matched(root: &Path, manifest: &Manifest) -> Result<Option<Self>> {
+        Ok(Self::read(root)?
+            .filter(|watermark| watermark.manifest_generation == manifest.generation))
     }
 }
 

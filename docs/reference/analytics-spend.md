@@ -171,16 +171,19 @@ and subscription usage valued at list rates. Cache-unknown usage stays outside
 the digest projection ratio. `digest.markdown_lines` shows its cost band in a
 separate line in the CLI's Markdown output.
 
-Magpie usage and quotas share a 60-second cache. The first lookup for a UTC day
-waits for a fetch. An expired same-day lookup serves the cached values while a
-background refresh runs. Set `SEMON_NO_MAGPIE=1` to
+Magpie usage and quotas share a 60-second cache. The receiver starts a
+background fetch on the first lookup for a snapshot's UTC day and serves
+the ASI report while the fetch runs. An expired same-day lookup uses the last
+gateway sample while refreshing. The spend CLI waits for its first fetch.
+Set `SEMON_NO_MAGPIE=1` to
 disable the lookup. `SEMON_MAGPIE_URL` and `SEMON_MAGPIE_QUOTAS_URL` override the
 HTTPS endpoints. The quota endpoint must share the usage endpoint's origin. The
 default read-header file is `~/.config/magpie/semon-read.hdr`. An alternate usage
 origin requires `SEMON_MAGPIE_HEADER_FILE`. ASI totals and subscription estimates
 remain available during a Magpie outage. Missing metered cash stays null and
-unavailable quota headroom is an empty array. Set `SEMON_ANTIGRAVITY_PLAN_USD` to
-override the recorded monthly Google AI Ultra price.
+unavailable quota headroom is an empty array. Set `SEMON_ANTIGRAVITY_PLAN_USD`
+on the materializer and receiver to override the recorded monthly Google AI
+Ultra price for both published and live reports.
 
 The root `overlay_as_of` reports when the applied gateway sample was fetched.
 `overlay_reason` is null for a complete sample and otherwise reports
@@ -194,3 +197,7 @@ The root `overlay_as_of` reports when the applied gateway sample was fetched.
 - Added declared windows, the seven-day baseline, verified and estimated
   amounts, UTC-hour attribution, and freshness metadata. Priced gateway alias
   rows are counted as proxies in pricing coverage.
+
+- Canonical UTC routes serve materialized snapshots with fixed report clocks.
+  Freshness age and gateway overlay state are evaluated when the receiver
+  serves the report.

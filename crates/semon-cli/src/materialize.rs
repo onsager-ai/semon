@@ -110,7 +110,9 @@ pub(crate) fn publish_spend(
     }
     let _lock = WriterLock::acquire_with_wait_until(root, lock_wait, || stop.is_stopped())
         .map_err(|error| error.to_string())?;
-    publisher.publish_spend(before_query).map_err(|error| error.to_string())
+    publisher
+        .publish_spend(before_query)
+        .map_err(|error| error.to_string())
 }
 
 pub(crate) fn run_received(
@@ -131,8 +133,6 @@ pub(crate) fn run_received(
         .as_ref()
         .map(|received| open_machines(received, &options, &root, &args))
         .transpose()?;
-    #[cfg(feature = "asi-query")]
-    let received_dir = received.as_ref().map(|received| received.dir.clone());
     let run = Materialization {
         args: &args,
         selection: received.unwrap_or_default(),
@@ -160,7 +160,8 @@ pub(crate) fn run_received(
         }
         result
     } else if let Some(path) = &args.t3_db {
-        run.materialize_received_t3(path, false, &stop, None).map(drop)
+        run.materialize_received_t3(path, false, &stop, None)
+            .map(drop)
     } else {
         let as_of_ms = SystemClock.now_ms();
         let mut status = None;
@@ -174,7 +175,11 @@ pub(crate) fn run_received(
             if complete_at.is_none() {
                 return Err("spend publication needs a complete materialization".into());
             }
-            let publisher = spend_publisher(run.local.cache.clone(), received_dir)?;
+            let machines = run
+                .machines
+                .as_ref()
+                .map(|machines| machines.dir().to_owned());
+            let publisher = spend_publisher(run.local.cache.clone(), machines)?;
             if !publish_spend(&publisher, &run.root, args.lock_wait, &stop, || true)? {
                 return Err("spend publication needs a matched materialization watermark".into());
             }
@@ -588,7 +593,9 @@ impl Materialization<'_> {
         #[cfg(feature = "asi-query")]
         let publisher = spend_publisher(
             self.local.cache.clone(),
-            self.machines.as_ref().map(|machines| machines.dir().to_owned()),
+            self.machines
+                .as_ref()
+                .map(|machines| machines.dir().to_owned()),
         )?;
         #[cfg(feature = "asi-query")]
         let mut spend_schedule = SpendSchedule::default();
@@ -610,7 +617,12 @@ impl Materialization<'_> {
                             }
                         });
                     match published {
-                        Ok(()) => price_stamp = Some(stamp),
+                        Ok(()) => {
+                            price_stamp = Some(stamp);
+                            // The catalog can advance the manifest independently
+                            // of ingest. Qualify the new generation with a fresh sweep.
+                            next_sessions = Duration::ZERO;
+                        }
                         Err(semon_asi::Error::WriterBusy) => {}
                         Err(error) => {
                             eprintln!("semon analytics materialize: price update failed: {error}");
@@ -664,7 +676,9 @@ impl Materialization<'_> {
                     &mut warned,
                     &mut last_status,
                 )?;
-                sweep_clean &= last_status.as_ref().is_some_and(|(_, _, skipped)| skipped.is_empty());
+                sweep_clean &= last_status
+                    .as_ref()
+                    .is_some_and(|(_, _, skipped)| skipped.is_empty());
                 if !more_work && sweep_clean {
                     complete_at = Some(sweep_started);
                 }
@@ -737,14 +751,17 @@ impl Materialization<'_> {
                 let now_ms = SystemClock.now_ms();
                 let elapsed = started.elapsed();
                 if spend_schedule.due(elapsed, now_ms, complete_at.is_some()) {
-                    let result = publish_spend(&publisher, &self.root, self.args.lock_wait, stop, || {
-                        progress.before_work(stop, "publishing spend snapshots");
-                        !stop.is_stopped()
-                    });
+                    let result =
+                        publish_spend(&publisher, &self.root, self.args.lock_wait, stop, || {
+                            progress.before_work(stop, "publishing spend snapshots");
+                            !stop.is_stopped()
+                        });
                     let published = match result {
                         Ok(published) => published,
                         Err(error) => {
-                            eprintln!("semon analytics materialize: spend publication failed: {error}");
+                            eprintln!(
+                                "semon analytics materialize: spend publication failed: {error}"
+                            );
                             false
                         }
                     };

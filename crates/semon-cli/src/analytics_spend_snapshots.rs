@@ -3,7 +3,7 @@
 use std::{
     collections::BTreeMap,
     fs::{self, File, OpenOptions},
-    io::{self, BufWriter, Read, Write},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard},
     time::Duration,
@@ -96,7 +96,8 @@ impl<'a> Envelope<&'a RouteInputs> {
         payload["served_from"] = json!("published_snapshot");
         payload["refresh_interval_seconds"] = json!(REFRESH_INTERVAL.as_secs());
         analytics_magpie::Overlay::Absent("unconfigured").apply(&mut payload);
-        let payload = freshness(payload, millis(generated_at).unwrap_or_default(), watermark.as_of_ms);
+        let generated_at_ms = millis(generated_at).expect("render completion is a UTC timestamp");
+        let payload = freshness(payload, generated_at_ms, watermark.as_of_ms);
         Self {
             schema_version: 1,
             manifest_generation: watermark.manifest_generation,
@@ -125,6 +126,9 @@ pub(crate) fn freshness(mut payload: Value, now: i64, as_of: i64) -> Value {
 impl Envelope {
     fn as_of_ms(&self, key: Canonical) -> Option<i64> {
         let as_of = millis(&self.as_of)?;
+        let evaluated_at = millis(&self.evaluated_at)?;
+        let window = key.window(evaluated_at).ok()?;
+        let (start, end) = window.bounds(as_of)?;
         let (range, granularity) = key.request();
         let body = &self.payload;
         if self.schema_version != 1
@@ -139,15 +143,28 @@ impl Envelope {
             || body["window"]["granularity"] != granularity
             || body["window"]["tz"] != "UTC"
             || body["window"]["as_of"] != self.as_of
-            || !body["billing_headline"].is_object()
-            || !body["digest"].is_object()
-            || !body["totals"].is_object()
+            || body["window"]["kind"] != "calendar"
+            || body["window"]["start"] != start
+            || body["window"]["end"] != end
+            || !body["billing_headline"]["metered_cash"].is_object()
+            || !body["billing_headline"]["subscription_list_equivalent"].is_array()
+            || !body["digest"]["markdown_lines"].is_array()
+            || !body["quota_headroom"].is_array()
+            || !body["by_route"].is_array()
             || !body["hourly_attribution"].is_array()
         {
             return None;
         }
+        for period in ["today", "prev_7d", "same_time_yesterday", "24h", "7d", "30d"] {
+            let window = &body["totals"][period]["window"];
+            if window["as_of"] != self.as_of
+                || millis(window["start"].as_str()?).is_none()
+                || millis(window["end"].as_str()?).is_none()
+            {
+                return None;
+            }
+        }
         millis(&self.generated_at)?;
-        millis(&self.evaluated_at)?;
         Some(as_of)
     }
 }
@@ -209,10 +226,16 @@ pub(crate) fn publish<'a>(
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600);
         }
-        let mut writer = BufWriter::new(options.open(&temporary)?);
-        serde_json::to_writer(&mut writer, &envelope)?;
-        writer.flush()?;
-        writer.get_ref().sync_all()?;
+        let bytes = serde_json::to_vec(&envelope)?;
+        if bytes.len() as u64 > MAX_SNAPSHOT_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "spend snapshot too large",
+            ));
+        }
+        let mut file = options.open(&temporary)?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
         staged.push((temporary, path));
     }
     for (temporary, path) in staged {
@@ -279,12 +302,17 @@ impl PublishedSpend {
     }
 
     fn load(&self, root: &Path, key: Canonical) -> Result<Arc<CachedSnapshot>, Value> {
-        let corrupt = || asi_error("internal_error", "Spend snapshot unreadable", "snapshot_corrupt");
+        let corrupt =
+            || asi_error("internal_error", "Spend snapshot unreadable", "snapshot_corrupt");
         let mut slot = self.snapshots[key as usize].lock().map_err(|_| corrupt())?;
         let dir = directory(root);
         let path = dir.join(key.file());
         let read = || -> io::Result<Arc<CachedSnapshot>> {
-            for dir in [&root.join("analytics"), &root.join("analytics/published"), &dir] {
+            for dir in [
+                &root.join("analytics"),
+                &root.join("analytics/published"),
+                &dir,
+            ] {
                 if !fs::symlink_metadata(dir)?.is_dir() {
                     return Err(io::ErrorKind::InvalidData.into());
                 }
@@ -332,7 +360,11 @@ impl PublishedSpend {
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 slot.as_ref().cloned().ok_or_else(|| {
-                    asi_error("not_materialized", "Spend snapshot unavailable", "snapshot_uninitialized")
+                    asi_error(
+                        "not_materialized",
+                        "Spend snapshot unavailable",
+                        "snapshot_uninitialized",
+                    )
                 })
             }
             Err(error) => {
@@ -380,7 +412,9 @@ mod tests {
         assert!(Arc::ptr_eq(&retained, &reloaded));
         let magpie = analytics_magpie::Cache::default();
         let held = cache.live().unwrap();
-        let reply = cache.serve(root.path(), key, retained.as_of_ms + 901_001, &magpie).unwrap();
+        let reply = cache
+            .serve(root.path(), key, retained.as_of_ms + 901_001, &magpie)
+            .unwrap();
         assert_eq!(reply["stale"], true);
         assert_eq!(reply["snapshot_age_seconds"], 901);
         assert_eq!(reply["generated_at"], "2027-01-03T00:01:03.000Z");
