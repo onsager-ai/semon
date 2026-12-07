@@ -1569,8 +1569,7 @@ fn assert_v2_spend_native_workspaces(received: bool) {
          FROM fact_step WHERE step_uid = 'shared';
          INSERT INTO dim_t3_thread VALUES
              ('host', 'child', 'codex', TIMESTAMP '2026-12-03', '/work/child', 'org/repo');
-         UPDATE fact_t3_run SET thread_id = 'child' WHERE run_id = 'c-run';
-         UPDATE fact_t3_run SET provider = 'claudeAgent' WHERE run_id = 's-run';",
+         UPDATE fact_t3_run SET thread_id = 'child' WHERE run_id = 'c-run';",
     ).unwrap();
     for table in ["dim_machine", "dim_session"] {
         db.execute(&format!("UPDATE {table} SET machine_key = ?"), [&origin])

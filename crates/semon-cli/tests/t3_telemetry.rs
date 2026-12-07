@@ -126,7 +126,10 @@ fn standalone_t3_materialization_publishes_and_replaces_only_its_machine() {
     let claude_transcript = include_str!(
         "../../../tests/fixtures/compatibility/claude-2.1.288/initial-transcript.jsonl"
     )
-    .replace("native-claude-compat", "00000000-0000-4000-8000-000000000003");
+    .replace(
+        "native-claude-compat",
+        "00000000-0000-4000-8000-000000000003",
+    );
     home.write(
         "configured-claude/projects/fixture/00000000-0000-4000-8000-000000000003.jsonl",
         claude_transcript.as_bytes(),
@@ -441,7 +444,11 @@ fn standalone_t3_materialization_publishes_and_replaces_only_its_machine() {
         json!([
             ["run-ag", "antigravity", null],
             ["run-claude", "claude", "claude-id"],
-            ["run-claude-agent", "claudeAgent", "00000000-0000-4000-8000-000000000003"],
+            [
+                "run-claude-agent",
+                "claudeAgent",
+                "00000000-0000-4000-8000-000000000003"
+            ],
             ["run-claude-queued", "claudeAgent", null],
             ["run-codex", "codex", "00000000-0000-4000-8000-000000000002"],
             ["run-custom", "unknown", null],

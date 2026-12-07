@@ -74,6 +74,7 @@ WITH /* projected usage */ reported_hosts AS (
 ), step_threads AS (
     SELECT host, native_session_id, workspace_root, repo_key
     FROM native_runs
+    WHERE provider = 'codex'
     QUALIFY row_number() OVER (
         PARTITION BY host, native_session_id
         ORDER BY completed_at DESC NULLS LAST, requested_at DESC, machine_key, run_id
