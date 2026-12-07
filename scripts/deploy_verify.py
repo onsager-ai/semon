@@ -40,9 +40,10 @@ class DeployError(Exception):
 
 
 class ProbeError(DeployError):
-    def __init__(self, message, *, retry_ready=False):
+    def __init__(self, message, *, retry_ready=False, store_busy=False):
         super().__init__(message)
         self.retry_ready = retry_ready
+        self.store_busy = store_busy
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -128,8 +129,10 @@ class HttpProbe:
                 return body
 
             error = json_object(body).get("error") if status == 503 else None
-            transient = isinstance(error, dict) and error.get("detail") in ("snapshot", "store")
-            retry_ready = transient or status in READY_RETRY_STATUSES
+            detail = error.get("detail") if isinstance(error, dict) else None
+            transient = detail in ("snapshot", "store")
+            store_busy = detail == "store_busy"
+            retry_ready = not store_busy and status in READY_RETRY_STATUSES
             body_text = body.decode("utf-8", errors="replace")
             if "authorization" in body_text.lower():
                 body_text = "[redacted]"
@@ -137,7 +140,7 @@ class HttpProbe:
             message += f"; expected HTTP {expected_status}; body {snippet}"
             can_wait = deadline is None or time.monotonic() + transient_retry_delay_secs < deadline
             if not transient or attempt == max_transient_retries or not can_wait:
-                raise ProbeError(message, retry_ready=retry_ready)
+                raise ProbeError(message, retry_ready=retry_ready, store_busy=store_busy)
             print(f"{message}; retrying in {transient_retry_delay_secs:g} s", flush=True)
             time.sleep(transient_retry_delay_secs)
 
@@ -350,6 +353,25 @@ def summarize_spend(body, args):
     print(f"Dated spend {json.dumps(summary, sort_keys=True)}", flush=True)
 
 
+def run_baseline(probe, range_path, timeout_secs, *, sleep_fn):
+    print("Running live baseline", flush=True)
+    for path in (CHECKPOINTS, SPEND, range_path, TASKS, COMMUNICATION, PILOT_ATTEMPTS):
+        expected_status = 404 if path == PILOT_ATTEMPTS else 200
+        for attempt in range(4):
+            try:
+                probe(path, timeout_secs=timeout_secs, expected_status=expected_status,
+                      max_transient_retries=0)
+                break
+            except ProbeError as error:
+                # Older receivers can return 503 store_busy when concurrent scrapes
+                # fill both slots in their non-blocking warm query pool.
+                if not error.store_busy or attempt == 3:
+                    raise
+                delay = attempt + 1
+                print(f"{error}; retrying in {delay} s", flush=True)
+                sleep_fn(delay)
+
+
 def preflight(args, probe, range_path):
     verify_sha(args.candidate, args.expected_candidate_sha256, "candidate")
     verify_sha(args.rollback, args.expected_rollback_sha256, "rollback")
@@ -366,10 +388,7 @@ def preflight(args, probe, range_path):
                 raise DeployError(f"{args.receive_unit} does not have the required value for {key}")
     verify_push_inactive(args.push_unit)
 
-    print("Running live baseline", flush=True)
-    for path in (CHECKPOINTS, SPEND, range_path, TASKS, COMMUNICATION):
-        probe(path, timeout_secs=args.probe_timeout)
-    probe(PILOT_ATTEMPTS, timeout_secs=args.probe_timeout, expected_status=404)
+    run_baseline(probe, range_path, args.probe_timeout, sleep_fn=time.sleep)
 
 
 def verify_receive(args, probe, range_path):

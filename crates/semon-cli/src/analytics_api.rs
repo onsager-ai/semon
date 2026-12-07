@@ -1,13 +1,18 @@
 //! Curated, body-free reports shared by the CLI and receiver.
 use std::{
+    cell::Cell,
     collections::{BTreeMap, BTreeSet, VecDeque},
     env,
     ffi::OsString,
+    fmt::Write as _,
     fs::{self, OpenOptions},
-    io::{self, Read},
+    io::{self, Read, Write as _},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, OnceLock},
-    time::{SystemTime, UNIX_EPOCH},
+    sync::{
+        Arc, Condvar, Mutex, OnceLock, PoisonError,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
 use semon_asi::{
@@ -339,11 +344,73 @@ fn spend_quota_boundary(inputs: &SpendInputs, now: i64) -> Option<i64> {
     (stale_at > now).then_some(stale_at)
 }
 
+type SpendResponse = Result<Value, ReportError>;
+
 struct SpendFlight {
     window: Window,
     inputs: SpendInputs,
     boundary_ms: i64,
-    entry: OnceLock<Result<Arc<CachedSpend>, ReportError>>,
+    response: Mutex<Option<Arc<SpendResponse>>>,
+    ready: Condvar,
+    waiters: AtomicUsize,
+}
+
+struct SpendLookup<'a> {
+    window: &'a Window,
+    inputs: &'a SpendInputs,
+    now: i64,
+    default: bool,
+}
+
+struct SpendTiming {
+    started: Instant,
+    admit_ms: u128,
+    phases: Vec<(&'static str, u128)>,
+    magpie_source: Option<&'static str>,
+}
+
+impl SpendTiming {
+    fn new(started: Instant, admit_ms: u128) -> Self {
+        Self {
+            started,
+            admit_ms,
+            phases: Vec::new(),
+            magpie_source: None,
+        }
+    }
+
+    fn measure<T>(&mut self, phase: &'static str, run: impl FnOnce() -> T) -> T {
+        let started = Instant::now();
+        let result = run();
+        self.phases.push((phase, started.elapsed().as_millis()));
+        result
+    }
+
+    fn log(&self, response: &SpendResponse, coalesced_waiters: usize) {
+        let mut phases = String::new();
+        for (phase, ms) in &self.phases {
+            let _ = write!(phases, " {phase}={ms}");
+        }
+        if let Some(source) = self.magpie_source {
+            let _ = write!(phases, " magpie_source={source}");
+        }
+        // Spend errors expose fixed codes and details. Messages may include
+        // query diagnostics, so leave them out of the timing line.
+        let (outcome, detail) = match response {
+            Ok(_) => ("ok", "-"),
+            Err(ReportError::SnapshotDrift) => ("capability_unavailable", "snapshot"),
+            Err(ReportError::Unavailable(value)) => (
+                value["error"]["code"].as_str().unwrap_or("error"),
+                value["error"]["detail"].as_str().unwrap_or("-"),
+            ),
+        };
+        let total_ms = self.started.elapsed().as_millis();
+        let _ = writeln!(
+            io::stderr().lock(),
+            "semon receive: spend_timing admit_ms={}{phases} total_ms={total_ms} coalesced_waiters={coalesced_waiters} outcome={outcome} detail={detail}",
+            self.admit_ms
+        );
+    }
 }
 
 #[derive(Clone)]
@@ -385,18 +452,35 @@ struct SpendCache {
     route_flights: Vec<Arc<RouteFlight>>,
 }
 
-struct RemoveSpendFlight<'a> {
+struct SpendLeader<'a> {
     cache: &'a Mutex<SpendCache>,
-    flight: &'a Arc<SpendFlight>,
+    flight: Arc<SpendFlight>,
+    timing: SpendTiming,
+    response: Option<Arc<SpendResponse>>,
 }
 
-impl Drop for RemoveSpendFlight<'_> {
+impl Drop for SpendLeader<'_> {
     fn drop(&mut self) {
-        if let Ok(mut cache) = self.cache.lock() {
+        let response = self
+            .response
+            .take()
+            .unwrap_or_else(|| Arc::new(Err(unavailable("report").into())));
+        let waiters = {
+            let mut cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut ready = self
+                .flight
+                .response
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            *ready = Some(Arc::clone(&response));
             cache
                 .flights
-                .retain(|running| !Arc::ptr_eq(running, self.flight));
-        }
+                .retain(|running| !Arc::ptr_eq(running, &self.flight));
+            // A caller can only register as a waiter while the cache lock is held.
+            self.flight.waiters.load(Ordering::Relaxed)
+        };
+        self.flight.ready.notify_all();
+        self.timing.log(&response, waiters);
     }
 }
 
@@ -521,44 +605,65 @@ impl SpendCache {
 
     fn load(
         cache: &Mutex<Self>,
-        window: &Window,
-        inputs: &SpendInputs,
-        now: i64,
-        default: bool,
+        lookup: SpendLookup<'_>,
+        mut timing: SpendTiming,
         clock: impl FnOnce() -> Result<i64, Value>,
-        query: impl FnOnce() -> Result<SpendResult, ReportError>,
-    ) -> Result<Arc<CachedSpend>, ReportError> {
+        query: impl FnOnce(&mut SpendTiming) -> Result<SpendResult, ReportError>,
+        render: impl FnOnce(Arc<CachedSpend>, &mut SpendTiming) -> SpendResponse,
+    ) -> SpendResponse {
+        let SpendLookup {
+            window,
+            inputs,
+            now,
+            default,
+        } = lookup;
         let lock_error = || unavailable("report_cache");
         let boundary_ms = spend_calendar_boundary(window, now)
             .min(spend_quota_boundary(inputs, now).unwrap_or(i64::MAX));
         let flight = {
             let mut cache = cache.lock().map_err(|_| lock_error())?;
-            if let Some(hit) = cache.hit(window, inputs, now, default) {
-                return Ok(hit);
-            }
+            // Admission supplies the generation in inputs. The resolved window
+            // and its expiry boundary keep callers on the same snapshot and clock edge.
             if let Some(flight) = cache.flights.iter().find(|flight| {
                 &flight.window == window
                     && &flight.inputs == inputs
                     && flight.boundary_ms == boundary_ms
             }) {
-                Arc::clone(flight)
-            } else {
-                let flight = Arc::new(SpendFlight {
-                    window: window.clone(),
-                    inputs: inputs.clone(),
-                    boundary_ms,
-                    entry: OnceLock::new(),
-                });
-                cache.flights.push(Arc::clone(&flight));
-                flight
+                let flight = Arc::clone(flight);
+                flight.waiters.fetch_add(1, Ordering::Relaxed);
+                drop(cache);
+                let ready = flight.response.lock().map_err(|_| lock_error())?;
+                let ready = flight
+                    .ready
+                    .wait_while(ready, |response| response.is_none())
+                    .map_err(|_| lock_error())?;
+                let response = Arc::clone(ready.as_ref().expect("finished spend flight"));
+                drop(ready);
+                return Arc::unwrap_or_clone(response);
             }
+            if let Some(hit) = cache.hit(window, inputs, now, default) {
+                drop(cache);
+                return render(hit, &mut timing);
+            }
+            let flight = Arc::new(SpendFlight {
+                window: window.clone(),
+                inputs: inputs.clone(),
+                boundary_ms,
+                response: Mutex::default(),
+                ready: Condvar::new(),
+                waiters: AtomicUsize::new(0),
+            });
+            cache.flights.push(Arc::clone(&flight));
+            flight
         };
-        let entry = flight.entry.get_or_init(|| {
-            let _remove = RemoveSpendFlight {
-                cache,
-                flight: &flight,
-            };
-            let result = query()?;
+        let mut leader = SpendLeader {
+            cache,
+            flight,
+            timing,
+            response: None,
+        };
+        let response = Arc::new((|| {
+            let result = query(&mut leader.timing)?;
             let completed_ms = clock()?;
             // SQL describes the evaluation time. If the query crossed a
             // calendar or quota edge, its result is already past that edge.
@@ -572,21 +677,18 @@ impl SpendCache {
                 result,
                 rendered: Mutex::default(),
             });
+            let response = render(Arc::clone(&entry), &mut leader.timing);
             if entry.valid(inputs, completed_ms) {
-                let mut cache = cache.lock().map_err(|_| lock_error())?;
-                // A waiter can retry this OnceLock after the initial query
-                // panics. Only a registered flight can publish to the cache.
-                if cache
-                    .flights
-                    .iter()
-                    .any(|running| Arc::ptr_eq(running, &flight))
-                {
-                    cache.save(window.clone(), Arc::clone(&entry), default);
-                }
+                cache
+                    .lock()
+                    .map_err(|_| lock_error())?
+                    .save(window.clone(), entry, default);
             }
-            Ok(entry)
-        });
-        entry.clone()
+            response
+        })());
+        leader.response = Some(Arc::clone(&response));
+        drop(leader);
+        Arc::unwrap_or_clone(response)
     }
 }
 
@@ -824,16 +926,37 @@ impl Reports {
     fn spending(&self, params: &BTreeMap<String, String>) -> Result<Value, Value> {
         let now = Self::clock()?;
         let window = Window::parse(params, now)?;
-        self.with_snapshot(|manifest| self.spending_at(params, now, &window, manifest))
+        let admission = Cell::new((Instant::now(), 0));
+        with_snapshot_retry(
+            |stale| {
+                let started = Instant::now();
+                let result = self
+                    .manifest_cache
+                    .load(&self.index_path, &self.store_root, stale);
+                admission.set((started, started.elapsed().as_millis()));
+                result
+            },
+            |manifest| {
+                let (started, admit_ms) = admission.get();
+                self.spending_at(
+                    params.is_empty(),
+                    now,
+                    &window,
+                    manifest,
+                    SpendTiming::new(started, admit_ms),
+                )
+            },
+        )
     }
 
     fn spending_at(
         &self,
-        params: &BTreeMap<String, String>,
+        default: bool,
         now: i64,
         window: &Window,
         manifest: &Manifest,
-    ) -> Result<Value, ReportError> {
+        timing: SpendTiming,
+    ) -> SpendResponse {
         let inputs = SpendInputs {
             generation: manifest.generation,
             hosts: json!(self.hostnames(manifest)),
@@ -842,15 +965,20 @@ impl Reports {
                 .and_then(|path| read_json(&path, CONFIG_LIMIT).ok())
                 .and_then(parse_quota),
         };
-        let entry = SpendCache::load(
+        SpendCache::load(
             &self.spend_cache,
-            window,
-            &inputs,
-            now,
-            params.is_empty(),
+            SpendLookup {
+                window,
+                inputs: &inputs,
+                now,
+                default,
+            },
+            timing,
             Self::clock,
-            || {
-                let query = self.query(manifest, &spend_request(now, &inputs, manifest, window))?;
+            |timing| {
+                let query = timing.measure("detail_ms", || {
+                    self.query(manifest, &spend_request(now, &inputs, manifest, window))
+                })?;
                 let mut result =
                     SpendResult::from_query(query).ok_or_else(|| unavailable("report"))?;
                 // Route evidence can fill its own response budget on busy UTC days.
@@ -860,21 +988,28 @@ impl Reports {
                     now,
                     Self::clock,
                     || {
-                        let routes =
-                            self.query(manifest, &spend_routes_request(now, &inputs, manifest))?;
+                        let routes = timing.measure("routes_ms", || {
+                            self.query(manifest, &spend_routes_request(now, &inputs, manifest))
+                        })?;
                         Ok(spend_routes(&routes).ok_or_else(|| unavailable("report"))?)
                     },
                 )?);
-                self.resolve_spend_workspaces(manifest, &inputs.lanes, &mut result);
+                timing.measure("workspaces_ms", || {
+                    self.resolve_spend_workspaces(manifest, &inputs.lanes, &mut result);
+                });
                 Ok(result)
             },
-        )?;
-        let date = chrono::DateTime::from_timestamp_millis(now)
-            .ok_or_else(|| unavailable("clock"))?
-            .date_naive();
-        // The query worker and the spend cache lock are released before the
-        // independent Magpie lookup.
-        Ok(entry.render(window, now, self.magpie_cache.get(date))?)
+            |entry, timing| {
+                let date = chrono::DateTime::from_timestamp_millis(now)
+                    .ok_or_else(|| unavailable("clock"))?
+                    .date_naive();
+                let (billing, source) = timing.measure("magpie_ms", || self.magpie_cache.get(date));
+                timing.magpie_source = Some(source);
+                timing
+                    .measure("render_ms", || entry.render(window, now, billing))
+                    .map_err(ReportError::from)
+            },
+        )
     }
 }
 
