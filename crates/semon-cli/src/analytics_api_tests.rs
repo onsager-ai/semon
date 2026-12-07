@@ -2527,7 +2527,7 @@ fn spend_routes_reuse_across_windows_and_refresh_on_snapshot_and_time_changes() 
         .unwrap()
     };
 
-    let now = NOW_MS + 12 * UTC_HOUR_MS - 1000;
+    let now = NOW_MS + 12 * HOUR_MS - 1000;
     let today = load("today", now, &inputs);
     let week = load("7d", now, &inputs);
     assert!(Arc::ptr_eq(
@@ -2827,7 +2827,7 @@ fn spend_cache_expires_at_calendar_and_quota_edges() {
         quota: None,
     };
     let quota_edge = NOW_MS + 15_000;
-    let observed = chrono::DateTime::from_timestamp_millis(quota_edge - UTC_HOUR_MS - 1).unwrap();
+    let observed = chrono::DateTime::from_timestamp_millis(quota_edge - HOUR_MS - 1).unwrap();
     let with_quota = SpendInputs {
         quota: Some(json!({"fetched_at_utc": observed.to_rfc3339()})),
         ..inputs.clone()
@@ -2848,8 +2848,8 @@ fn spend_cache_expires_at_calendar_and_quota_edges() {
     let empty = BTreeMap::new();
     let offset_hour = BTreeMap::from([("tz".into(), "+05:30".into())]);
     for (params, inputs, edge) in [
-        (&empty, &inputs, NOW_MS + UTC_HOUR_MS),
-        (&offset_hour, &inputs, NOW_MS + UTC_HOUR_MS / 2),
+        (&empty, &inputs, NOW_MS + HOUR_MS),
+        (&offset_hour, &inputs, NOW_MS + HOUR_MS / 2),
         (&empty, &with_quota, quota_edge),
     ] {
         let cache = Mutex::new(SpendCache::default());
@@ -2871,11 +2871,11 @@ fn spend_cache_expires_at_calendar_and_quota_edges() {
         assert_eq!(entry.expiry_ms, edge);
         assert!(Arc::ptr_eq(&entry, &load(edge - 1, edge - 1)));
         assert!(!Arc::ptr_eq(&entry, &load(edge, edge)));
-        let crossed = load(edge + UTC_HOUR_MS - 1, edge + UTC_HOUR_MS);
+        let crossed = load(edge + HOUR_MS - 1, edge + HOUR_MS);
         if inputs.quota.is_none() {
             assert!(!Arc::ptr_eq(
                 &crossed,
-                &load(edge + UTC_HOUR_MS, edge + UTC_HOUR_MS)
+                &load(edge + HOUR_MS, edge + HOUR_MS)
             ));
         }
     }
