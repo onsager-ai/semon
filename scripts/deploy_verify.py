@@ -39,8 +39,9 @@ class DeployError(Exception):
 
 
 class ProbeError(DeployError):
-    def __init__(self, message):
+    def __init__(self, message, *, status=None):
         super().__init__(message)
+        self.status = status
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -115,7 +116,8 @@ class HttpProbe:
                 detail = redact(str(reason), self.token)
                 prefix = f"HTTP {status}" if status is not None else "request failed"
                 raise ProbeError(
-                    f"{label} {prefix} in {elapsed:.0f} ms ({type(reason).__name__}): {detail}"
+                    f"{label} {prefix} in {elapsed:.0f} ms ({type(reason).__name__}): {detail}",
+                    status=status,
                 ) from None
 
             elapsed = (time.monotonic() - started) * 1000
@@ -134,7 +136,7 @@ class HttpProbe:
             message += f"; expected HTTP {expected_status}; body {snippet}"
             can_wait = deadline is None or time.monotonic() + transient_retry_delay_secs < deadline
             if not transient or attempt == max_transient_retries or not can_wait:
-                raise ProbeError(message)
+                raise ProbeError(message, status=status)
             print(f"{message}; retrying in {transient_retry_delay_secs:g} s", flush=True)
             time.sleep(transient_retry_delay_secs)
 
@@ -229,8 +231,19 @@ def verify_running_binary(unit, binary, expected_sha):
     verify_sha(exe, expected_sha, f"{unit} MainPID {pid} executable")
 
 
-def wait_ready(probe, ready_timeout, probe_timeout):
-    probe(CHECKPOINTS, timeout_secs=min(probe_timeout, ready_timeout), max_transient_retries=0)
+def wait_ready(probe, ready_timeout, probe_timeout, *, sleep_fn=None):
+    if sleep_fn is None:
+        sleep_fn = time.sleep
+    deadline = time.monotonic() + ready_timeout
+    while True:
+        try:
+            probe(CHECKPOINTS, timeout_secs=probe_timeout, max_transient_retries=0,
+                  deadline=deadline)
+            return
+        except ProbeError as error:
+            if error.status not in (None, 502, 504) or time.monotonic() + 1 >= deadline:
+                raise
+            sleep_fn(1)
 
 
 def wait_sweep(unit, invocation_id, restart_epoch, timeout, quiet):
@@ -365,7 +378,6 @@ def preflight(args, probe, range_path):
 
 def verify_receive(args, probe, range_path):
     print("Verifying receive service", flush=True)
-    wait_ready(probe, args.ready_timeout, args.probe_timeout)
     for path in (SPEND, SPEND, range_path, range_path):
         probe(path, timeout_secs=args.probe_timeout)
     if args.spend_date:
@@ -396,7 +408,7 @@ def rollback(args, probe, daemon_restart_attempted):
     if daemon_restart_attempted:
         time.sleep(3)
     try:
-        wait_ready(probe, args.ready_timeout, args.probe_timeout)
+        probe(CHECKPOINTS, timeout_secs=min(args.probe_timeout, args.ready_timeout))
         probe(SPEND, timeout_secs=args.probe_timeout)
     except Exception as error:
         errors.append(f"rollback probes: {error}")
@@ -429,6 +441,7 @@ def cutover(args, probe):
         swap(args.candidate, args.binary, args.expected_candidate_sha256,
              before_replace=mark_binary_replaced)
         restart(args.receive_unit)
+        wait_ready(probe, args.ready_timeout, args.probe_timeout)
         verify_receive(args, probe, range_path)
 
         print("Restarting materialization daemon", flush=True)
@@ -444,7 +457,7 @@ def cutover(args, probe):
         wait_sweep(args.daemon_unit, invocation_id, restart_epoch,
                    args.sweep_timeout, args.sweep_quiet_secs)
         for _ in range(2):
-            probe(SPEND, timeout_secs=args.probe_timeout, transient_retry_delay_secs=5)
+            probe(SPEND, timeout_secs=args.probe_timeout)
         for unit in (args.receive_unit, args.daemon_unit):
             properties = unit_properties(unit, "ActiveState", "SubState", "NRestarts")
             verify_active(unit, properties)

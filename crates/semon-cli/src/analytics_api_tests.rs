@@ -361,6 +361,7 @@ fn daily_report_matches_raw_at_boundaries_and_after_price_publications() {
     };
     // Exercise the cache both in a quiet interval and at an inclusive edge.
     let inputs = || SpendInputs {
+        price_fingerprint: price_fingerprint(&manifest),
         spend_fingerprint: spend_fingerprint(&manifest),
         hosts: json!({"origin": "HOST"}),
         lanes: json!({"projects": {"host:/work/repo": "project"}, "repos": {"managed": "repo"}}),
@@ -810,6 +811,7 @@ fn v2_spend_uses_the_same_priced_rows_for_legacy_and_local_windows() {
     register_fixture_spend(&db);
     let manifest = Manifest::empty();
     let inputs = SpendInputs {
+        price_fingerprint: 1,
         spend_fingerprint: 1,
         hosts: json!({"origin":"HOST"}),
         lanes: json!({"projects":{"host:/work/repo":"project"}, "repos":{"managed":"repo"}}),
@@ -904,6 +906,7 @@ fn v2_spend_compacts_facts_without_crossing_subhour_or_utc_boundaries() {
     register_fixture_spend(&db);
     let window = Window::parse(&BTreeMap::from([("tz".into(), "+05:30".into())]), NOW_MS).unwrap();
     let inputs = SpendInputs {
+        price_fingerprint: 1,
         spend_fingerprint: 1,
         hosts: json!({"origin":"HOST"}),
         lanes: json!({"projects":{"host:/work/repo":"project"}}),
@@ -1002,6 +1005,7 @@ fn v2_spend_uses_daily_rollups_for_pricing_safe_detail_dates() {
     assert!(has_usage_rollups(&manifest));
     assert!(!exact_spend_dates(NOW_MS, &manifest).is_empty());
     let inputs = SpendInputs {
+        price_fingerprint: price_fingerprint(&manifest),
         spend_fingerprint: spend_fingerprint(&manifest),
         hosts: json!({"origin":"HOST"}),
         lanes: Value::Null,
@@ -1138,6 +1142,7 @@ fn v2_spend_breaks_out_scope_facts_and_comparisons() {
     let manifest = Manifest::empty();
     let window = Window::parse(&BTreeMap::new(), NOW_MS).unwrap();
     let inputs = SpendInputs {
+        price_fingerprint: 1,
         spend_fingerprint: 1,
         hosts: json!({"origin": "HOST"}),
         lanes: json!({"projects": {"host:/work/repo": "project", "host:/work/collision": "legacy"}}),
@@ -1278,6 +1283,7 @@ fn v2_spend_long_ranges_fit_query_limits_with_many_scopes() {
     )
     .unwrap();
     let inputs = SpendInputs {
+        price_fingerprint: price_fingerprint(&manifest),
         spend_fingerprint: spend_fingerprint(&manifest),
         hosts: json!({"origin":"host"}),
         lanes: json!({"source":"peers", "projects":{"host:/work/repo":"project"}}),
@@ -1423,6 +1429,7 @@ fn assert_v2_spend_native_workspaces(received: bool) {
     register_fixture_spend(&db);
 
     let mut inputs = SpendInputs {
+        price_fingerprint: 1,
         spend_fingerprint: 1,
         hosts: json!({(&origin): "HOST"}),
         lanes: json!({"source":"peers", "projects":{
@@ -1599,6 +1606,7 @@ fn v2_spend_keeps_cache_unknown_separate_in_mixed_scopes_and_buckets() {
     let window = Window::parse(&BTreeMap::new(), NOW_MS).unwrap();
     let manifest = Manifest::empty();
     let inputs = SpendInputs {
+        price_fingerprint: 1,
         spend_fingerprint: 1,
         hosts: json!({"origin":"HOST"}),
         lanes: json!({"projects":{"host:/work/repo":"mixed"}, "repos":{"repo":"mixed"}}),
@@ -1715,6 +1723,7 @@ fn v2_billing_reports_a_pure_cache_unknown_route_as_a_band() {
     let window = Window::parse(&BTreeMap::new(), NOW_MS).unwrap();
     let manifest = Manifest::empty();
     let inputs = SpendInputs {
+        price_fingerprint: 1,
         spend_fingerprint: 1,
         hosts: json!({"origin":"HOST"}),
         lanes: json!({"projects":{"host:/work/repo":"project"}, "repos":{"managed":"repo"}}),
@@ -1857,26 +1866,35 @@ fn load_cached_spend(
 fn spend_cache_manifest() -> Manifest {
     let mut manifest = Manifest::empty();
     manifest.generation = 1;
-    manifest.global_files = ["fact_t3_run", "dim_machine", "fact_t3_wait", "fact_label"]
-        .into_iter()
-        .map(|table| FileEntry {
-            table: table.into(),
-            path: format!("{table}/g1.parquet"),
-            level: 0,
-            generation: 1,
-            min_row_gen: 1,
-            max_row_gen: 1,
-            rows: 1,
-            bytes: 1,
-            memory: 1,
-            dead: None,
-        })
-        .collect();
+    manifest.global_files = [
+        "fact_t3_run",
+        "dim_machine",
+        "fact_t3_wait",
+        "fact_label",
+        "agg_task_usage",
+        "dim_price",
+        "dim_price_override",
+    ]
+    .into_iter()
+    .map(|table| FileEntry {
+        table: table.into(),
+        path: format!("{table}/g1.parquet"),
+        level: 0,
+        generation: 1,
+        min_row_gen: 1,
+        max_row_gen: 1,
+        rows: 1,
+        bytes: 1,
+        memory: 1,
+        dead: None,
+    })
+    .collect();
     manifest
 }
 
 fn spend_cache_inputs(manifest: &Manifest) -> SpendInputs {
     SpendInputs {
+        price_fingerprint: price_fingerprint(manifest),
         spend_fingerprint: spend_fingerprint(manifest),
         hosts: Value::Null,
         lanes: Value::Null,
@@ -1901,6 +1919,79 @@ fn load_spend_snapshot(
             Ok(report)
         },
     )
+}
+
+#[test]
+fn task_usage_publication_changes_spend_fingerprint() {
+    let mut manifest = spend_cache_manifest();
+    let initial = spend_fingerprint(&manifest);
+    let file = manifest
+        .global_files
+        .iter_mut()
+        .find(|file| file.table == "agg_task_usage")
+        .unwrap();
+    file.generation += 1;
+    assert_ne!(spend_fingerprint(&manifest), initial);
+}
+
+#[test]
+fn price_publications_refresh_spend_in_the_foreground() {
+    let manifest = spend_cache_manifest();
+    let inputs = spend_cache_inputs(&manifest);
+    let window = Window::parse(&BTreeMap::new(), NOW_MS).unwrap();
+    let initial = SpendLookup {
+        window: &window,
+        inputs: &inputs,
+        now: NOW_MS,
+        default: true,
+    };
+
+    for table in [None, Some("dim_price"), Some("dim_price_override")] {
+        let cache = Arc::new(Mutex::new(SpendCache::default()));
+        assert_eq!(load_spend_snapshot(&cache, initial, || 1), Ok(json!("1")));
+        let mut published = manifest.clone();
+        published.generation = 2;
+        if let Some(table) = table {
+            let file = published
+                .global_files
+                .iter_mut()
+                .find(|file| file.table == table)
+                .unwrap();
+            file.generation = 2;
+        } else {
+            published.active_price_version = Some("version-2".into());
+        }
+        let updated = spend_cache_inputs(&published);
+        assert_ne!(updated.price_fingerprint, inputs.price_fingerprint);
+        assert_eq!(updated.spend_fingerprint, inputs.spend_fingerprint);
+        let lookup = SpendLookup {
+            inputs: &updated,
+            now: NOW_MS + 1,
+            ..initial
+        };
+        assert!(SpendCache::lookup(&cache, lookup).unwrap().is_none());
+
+        published.global_files[0].generation = 2;
+        let both_changed = spend_cache_inputs(&published);
+        assert_ne!(both_changed.spend_fingerprint, inputs.spend_fingerprint);
+        assert!(
+            SpendCache::lookup(
+                &cache,
+                SpendLookup {
+                    inputs: &both_changed,
+                    ..lookup
+                }
+            )
+            .unwrap()
+            .is_none()
+        );
+
+        assert_eq!(
+            load_spend_snapshot(&cache, lookup, || published.generation),
+            Ok(json!("2"))
+        );
+        assert!(!cache.lock().unwrap().bg_refresh_in_flight);
+    }
 }
 
 #[test]
@@ -1941,6 +2032,7 @@ fn non_spend_publications_reuse_spend_and_routes_without_queries() {
         manifest.global_files.reverse();
         let updated = spend_cache_inputs(&manifest);
         assert_eq!(updated.spend_fingerprint, inputs.spend_fingerprint);
+        assert_eq!(updated.price_fingerprint, inputs.price_fingerprint);
         let lookup = SpendLookup {
             inputs: &updated,
             now: now + 1,
@@ -2191,11 +2283,54 @@ fn spend_does_not_cache_a_failed_render() {
 }
 
 #[test]
+fn refreshing_an_explicit_spend_window_replaces_its_prior_snapshot() {
+    let mut inputs = spend_cache_inputs(&spend_cache_manifest());
+    let today = Window::parse(&BTreeMap::new(), NOW_MS).unwrap();
+    let week = Window::parse(&BTreeMap::from([("range".into(), "7d".into())]), NOW_MS).unwrap();
+    let cache = Mutex::new(SpendCache::default());
+    assert_eq!(
+        load_spend_snapshot(
+            &cache,
+            SpendLookup {
+                window: &today,
+                inputs: &inputs,
+                now: NOW_MS,
+                default: false,
+            },
+            || 1
+        ),
+        Ok(json!("1"))
+    );
+
+    for generation in 1..=17 {
+        assert_eq!(
+            load_spend_snapshot(
+                &cache,
+                SpendLookup {
+                    window: &week,
+                    inputs: &inputs,
+                    now: NOW_MS,
+                    default: false,
+                },
+                || generation,
+            ),
+            Ok(json!(generation.to_string()))
+        );
+        inputs.spend_fingerprint += 1;
+    }
+
+    let cache = cache.lock().unwrap();
+    assert_eq!(cache.windows.len(), 2);
+    assert_eq!(cache.windows.front().unwrap().0, today);
+}
+
+#[test]
 fn spend_routes_reuse_across_windows_and_refresh_on_snapshot_and_time_changes() {
     use std::cell::Cell;
 
     let cache = Mutex::new(SpendCache::default());
     let mut inputs = SpendInputs {
+        price_fingerprint: 7,
         spend_fingerprint: 7,
         hosts: json!({"origin": "host"}),
         lanes: Value::Null,
@@ -2264,10 +2399,13 @@ fn spend_routes_reuse_across_windows_and_refresh_on_snapshot_and_time_changes() 
     inputs.spend_fingerprint += 1;
     load("30d", now, &inputs);
     assert_eq!(count.get(), 4);
-    load("90d", now + 1_000, &inputs);
+    inputs.price_fingerprint += 1;
+    load("30d", now, &inputs);
     assert_eq!(count.get(), 5);
-    load("today", now + 1_000 + SPEND_REUSE_MS, &inputs);
+    load("90d", now + 1_000, &inputs);
     assert_eq!(count.get(), 6);
+    load("today", now + 1_000 + SPEND_REUSE_MS, &inputs);
+    assert_eq!(count.get(), 7);
 }
 
 #[test]
@@ -2276,6 +2414,7 @@ fn spend_routes_remove_flights_and_recover_after_panics_and_errors() {
 
     let cache = Mutex::new(SpendCache::default());
     let inputs = SpendInputs {
+        price_fingerprint: 1,
         spend_fingerprint: 1,
         hosts: Value::Null,
         lanes: Value::Null,
@@ -2334,6 +2473,7 @@ fn wait_for_spend_waiters(cache: &Mutex<SpendCache>, count: usize) {
 fn parameterized_spend_responses_coalesce_and_reuse_from_completion() {
     let cache = Mutex::new(SpendCache::default());
     let inputs = SpendInputs {
+        price_fingerprint: 7,
         spend_fingerprint: 7,
         hosts: Value::Null,
         lanes: Value::Null,
@@ -2423,6 +2563,7 @@ fn spend_flight_shares_errors_and_wakes_waiters_if_the_leader_panics() {
 
     let cache = Mutex::new(SpendCache::default());
     let inputs = SpendInputs {
+        price_fingerprint: 1,
         spend_fingerprint: 1,
         hosts: Value::Null,
         lanes: Value::Null,
@@ -2480,6 +2621,7 @@ fn spend_cache_removes_a_flight_when_query_or_clock_panics() {
 
     let cache = Mutex::new(SpendCache::default());
     let inputs = SpendInputs {
+        price_fingerprint: 1,
         spend_fingerprint: 1,
         hosts: Value::Null,
         lanes: Value::Null,
@@ -2532,6 +2674,7 @@ fn spend_cache_removes_a_flight_when_query_or_clock_panics() {
 #[test]
 fn spend_cache_expires_at_calendar_and_quota_edges() {
     let inputs = SpendInputs {
+        price_fingerprint: 1,
         spend_fingerprint: 1,
         hosts: Value::Null,
         lanes: Value::Null,
@@ -2596,6 +2739,7 @@ fn spend_cache_expires_at_calendar_and_quota_edges() {
 fn parameterized_spend_cache_keeps_recently_used_windows() {
     let mut cache = SpendCache::default();
     let inputs = SpendInputs {
+        price_fingerprint: 1,
         spend_fingerprint: 1,
         hosts: Value::Null,
         lanes: Value::Null,

@@ -264,35 +264,49 @@ impl ManifestCache {
     }
 }
 
-fn spend_fingerprint(manifest: &Manifest) -> u64 {
+fn hash_global_files(
+    manifest: &Manifest,
+    hash: &mut DefaultHasher,
+    include: impl Fn(&str) -> bool,
+) {
     let mut files: Vec<_> = manifest
         .global_files
         .iter()
-        .filter(|file| {
-            matches!(
-                file.table.as_str(),
-                "dim_t3_source"
-                    | "dim_t3_thread"
-                    | "fact_t3_run"
-                    | "dim_machine"
-                    | "dim_price"
-                    | "dim_price_override"
-                    | "agg_usage_daily"
-                    | "agg_activity_daily"
-                    | "agg_session_activity"
-            )
-        })
+        .filter(|file| include(&file.table))
         .map(|file| (&file.table, &file.path, file.generation))
         .collect();
     files.sort_unstable();
+    files.hash(hash);
+}
 
+fn price_fingerprint(manifest: &Manifest) -> u64 {
     let mut hash = DefaultHasher::new();
-    files.hash(&mut hash);
+    manifest.active_price_version.hash(&mut hash);
+    hash_global_files(manifest, &mut hash, |table| {
+        matches!(table, "dim_price" | "dim_price_override")
+    });
+    hash.finish()
+}
+
+fn spend_fingerprint(manifest: &Manifest) -> u64 {
+    let mut hash = DefaultHasher::new();
+    hash_global_files(manifest, &mut hash, |table| {
+        matches!(
+            table,
+            "dim_t3_source"
+                | "dim_t3_thread"
+                | "fact_t3_run"
+                | "dim_machine"
+                | "agg_task_usage"
+                | "agg_usage_daily"
+                | "agg_activity_daily"
+                | "agg_session_activity"
+        )
+    });
     manifest.partitions.len().hash(&mut hash);
     for (date, partition) in &manifest.partitions {
         (date, partition.partition_version).hash(&mut hash);
     }
-    manifest.active_price_version.hash(&mut hash);
     has_usage_rollups(manifest).hash(&mut hash);
     manifest.rollup_days.len().hash(&mut hash);
     for (date, day) in &manifest.rollup_days {
@@ -308,6 +322,7 @@ fn spend_fingerprint(manifest: &Manifest) -> u64 {
 
 #[derive(Clone, PartialEq)]
 struct SpendInputs {
+    price_fingerprint: u64,
     spend_fingerprint: u64,
     hosts: Value,
     lanes: Value,
@@ -316,7 +331,10 @@ struct SpendInputs {
 
 impl SpendInputs {
     fn same_config(&self, other: &Self) -> bool {
-        self.hosts == other.hosts && self.lanes == other.lanes && self.quota == other.quota
+        self.price_fingerprint == other.price_fingerprint
+            && self.hosts == other.hosts
+            && self.lanes == other.lanes
+            && self.quota == other.quota
     }
 }
 
@@ -489,6 +507,7 @@ impl SpendTiming {
 #[derive(Clone)]
 struct RouteKey {
     date: String,
+    price_fingerprint: u64,
     spend_fingerprint: u64,
     hosts: Value,
     lanes: Value,
@@ -497,6 +516,7 @@ struct RouteKey {
 impl RouteKey {
     fn matches(&self, date: &str, inputs: &SpendInputs) -> bool {
         self.date == date
+            && self.price_fingerprint == inputs.price_fingerprint
             && self.spend_fingerprint == inputs.spend_fingerprint
             && self.hosts == inputs.hosts
             && self.lanes == inputs.lanes
@@ -631,6 +651,7 @@ impl SpendCache {
                 let flight = Arc::new(RouteFlight {
                     key: RouteKey {
                         date,
+                        price_fingerprint: inputs.price_fingerprint,
                         spend_fingerprint: inputs.spend_fingerprint,
                         hosts: inputs.hosts.clone(),
                         lanes: inputs.lanes.clone(),
@@ -745,8 +766,16 @@ impl SpendCache {
                 self.default = Some((window, entry));
             }
         } else {
-            self.windows
-                .retain(|(old, cached)| old != &window || cached.inputs != entry.inputs);
+            if self.windows.iter().any(|(old, cached)| {
+                old == &window
+                    && cached.inputs.same_config(&entry.inputs)
+                    && cached.started > entry.started
+            }) {
+                return;
+            }
+            self.windows.retain(|(old, cached)| {
+                old != &window || !cached.inputs.same_config(&entry.inputs)
+            });
             self.windows.push_back((window, entry));
             if self.windows.len() > 16 {
                 self.windows.pop_front();
@@ -1075,6 +1104,15 @@ impl Reports {
     fn spending(&self, params: &BTreeMap<String, String>) -> Result<Value, Value> {
         let now = Self::clock()?;
         let window = Window::parse(params, now)?;
+        self.with_spend_snapshot(|manifest, timing| {
+            self.spending_at(params.is_empty(), now, &window, manifest, timing)
+        })
+    }
+
+    fn with_spend_snapshot(
+        &self,
+        mut report: impl FnMut(&Manifest, SpendTiming) -> SpendResponse,
+    ) -> Result<Value, Value> {
         let admission = Cell::new((Instant::now(), 0));
         with_snapshot_retry(
             |stale| {
@@ -1087,15 +1125,21 @@ impl Reports {
             },
             |manifest| {
                 let (started, admit_ms) = admission.get();
-                self.spending_at(
-                    params.is_empty(),
-                    now,
-                    &window,
-                    manifest,
-                    SpendTiming::new(started, admit_ms),
-                )
+                report(manifest, SpendTiming::new(started, admit_ms))
             },
         )
+    }
+
+    fn spend_inputs(&self, manifest: &Manifest) -> Result<SpendInputs, ReportError> {
+        Ok(SpendInputs {
+            price_fingerprint: price_fingerprint(manifest),
+            spend_fingerprint: spend_fingerprint(manifest),
+            hosts: json!(self.hostnames(manifest)),
+            lanes: self.lanes()?.into_value(),
+            quota: quota_cache_path()
+                .and_then(|path| read_json(&path, CONFIG_LIMIT).ok())
+                .and_then(parse_quota),
+        })
     }
 
     fn spending_at(
@@ -1103,17 +1147,10 @@ impl Reports {
         default: bool,
         now: i64,
         window: &Window,
-        manifest: &Arc<Manifest>,
+        manifest: &Manifest,
         mut timing: SpendTiming,
     ) -> SpendResponse {
-        let inputs = SpendInputs {
-            spend_fingerprint: spend_fingerprint(manifest),
-            hosts: json!(self.hostnames(manifest)),
-            lanes: self.lanes()?.into_value(),
-            quota: quota_cache_path()
-                .and_then(|path| read_json(&path, CONFIG_LIMIT).ok())
-                .and_then(parse_quota),
-        };
+        let inputs = self.spend_inputs(manifest)?;
         let lookup = SpendLookup {
             window,
             inputs: &inputs,
@@ -1126,16 +1163,18 @@ impl Reports {
                 if let Some(refresh) = refresh {
                     let reports = self.clone();
                     let window = window.clone();
-                    let manifest = Arc::clone(manifest);
                     let _ = refresh.spawn(move || {
-                        timing.mode = "bg";
-                        let lookup = SpendLookup {
-                            window: &window,
-                            inputs: &inputs,
-                            now,
-                            default,
-                        };
-                        let _ = reports.load_spending(lookup, &manifest, timing);
+                        let _ = reports.with_spend_snapshot(|manifest, mut timing| {
+                            timing.mode = "bg";
+                            let inputs = reports.spend_inputs(manifest)?;
+                            let lookup = SpendLookup {
+                                window: &window,
+                                inputs: &inputs,
+                                now,
+                                default,
+                            };
+                            reports.load_spending(lookup, manifest, timing)
+                        });
                     });
                 }
                 entry.stale_response()
