@@ -30,22 +30,41 @@ the existing ASI Parquet schema without a version bump.
 | Managed Antigravity (`antigravity`) | Zero `fact_step` rows. `fact_turn.input_tokens` is a cumulative multi-call turn sum. Comparing it with a single-call threshold produces false positives. | Zero `fact_compaction` rows. Report `turn_totals_only` and `compaction_detection: "unavailable"`. |
 | Copilot (`copilot`) | No `fact_step` rows. | Recorded events have `trigger = 'manual'` and null `pre_tokens`. |
 
-See the [call context calculation](../../crates/semon-sessions/src/events/session_activity.rs#L585),
+See the [call context calculation](../../crates/semon-sessions/src/events/session_activity.rs#L598-L601),
 [Claude boundary parser](../../crates/semon-sessions/src/events.rs#L6667),
 [Codex receipt projection](../../crates/semon-sessions/src/events/store/native_usage.rs#L93),
 [session coverage projection](../../crates/semon-sessions/src/origin_projection.rs#L881),
-[Codex compaction parser](../../crates/semon-sessions/src/events.rs#L7091),
-[managed Antigravity projection](../../crates/semon-sessions/src/managed_antigravity.rs#L411),
+[Codex compaction event](../../crates/semon-sessions/src/events.rs#L7101-L7103)
+and [completed item](../../crates/semon-sessions/src/events.rs#L7111-L7113),
+[managed Antigravity projection](../../crates/semon-sessions/src/managed_antigravity.rs#L433-L436),
 and [Copilot compaction parser](../../crates/semon-sessions/src/events.rs#L7753).
 The opt-in [Antigravity transcript step table](../../crates/semon-asi/src/schema.rs#L638)
 is a potential source for a separate coverage enhancement outside v1.
 
+`dim_session.machine_key` holds the origin namespace (`origin-*`).
+`fact_t3_run.machine_key` and `dim_t3_thread.machine_key` hold the hostname
+or received display label. Resolve the session's origin key at machine grain.
+Use the receiver's [`hostnames(manifest)`](../../crates/semon-cli/src/analytics_api.rs#L1031-L1050)
+mapping first, then [`dim_machine.display_name`](../../crates/semon-asi/src/schema.rs#L860-L862)
+for the same key. Trim and lowercase the resolved label to produce `host`,
+following the label precedence in
+[task attribution](../../crates/semon-cli/src/analytics_tasks.sql#L35-L45)
+and [spend attribution](../../crates/semon-asi/src/spend_usage_cost.sql#L3-L14).
+
 For Codex attribution, match [`fact_t3_run`](../../crates/semon-asi/src/schema.rs#L1234)
-by normalized machine, provider, and native session ID. Choose the latest run
-requested before the window end, breaking ties as in
-[task attribution](../../crates/semon-cli/src/analytics_tasks.sql#L20). Resolve
-its machine and thread against [`dim_t3_thread`](../../crates/semon-asi/src/schema.rs#L1125).
-Use a left join so missing attribution retains the alert with `thread_id` null.
+on `host = lower(ltrim(rtrim(fact_t3_run.machine_key)))`, provider, and native
+session ID. Choose the latest run requested before the window end, breaking
+ties by `machine_key`, then `run_id`, as in
+[task attribution](../../crates/semon-cli/src/analytics_tasks.sql#L20-L29).
+Before joining [`dim_t3_thread`](../../crates/semon-asi/src/schema.rs#L1125),
+keep one row per normalized `machine_key` (trimmed and lowercased) and
+`thread_id`, ordered by `updated_at DESC, machine_key`, as in
+[task attribution](../../crates/semon-cli/src/analytics_tasks.sql#L17-L19).
+Left join on the normalized host and the run's `thread_id` to verify the
+thread exists and attach thread metadata when needed. Both lists return the
+direct `dim_t3_thread.thread_id` so alerts identify the exact thread,
+including subagents with a separate `root_thread_id`. Missing attribution
+retains the session or compaction with `thread_id` null.
 The [T3 reader](../../crates/semon-sessions/src/t3_telemetry.rs#L116) extracts
 only strong Codex native references into `fact_t3_run.native_session_id`.
 Claude alerts use `thread_id: null` until the reader qualifies strong Claude
@@ -53,7 +72,7 @@ references in that same column.
 
 ## Alert evaluation
 
-Let `A` be the materialization watermark. Use the half-open rolling UTC window
+Let `A` be the report's `as_of`. Use the half-open rolling UTC window
 `[A - window, A)` for step, compaction, and turn membership. Render timestamps
 as ISO 8601 UTC with a `Z` suffix. Exclude undated facts. Keep copied context
 readings on each session's timeline, as in context growth. There is no usage
@@ -90,9 +109,10 @@ supplies in-window facts to the shared calculation.
 
 Use [Option A](published-spend-snapshots.md#files-and-refresh) in
 `semon analytics materialize --watch`, under `analytics.lock` and its thermal
-pause and resume behavior. Read `materialize-watermark.json` alongside
-`manifest.json` and use the same matched `(manifest_generation, as_of)` for
-both renders. The watermark advances after `status = complete`,
+pause and resume behavior. Read the sibling `materialize-watermark.json`
+record alongside `manifest.json`. Published spend snapshots share this
+record. Use the same matched `(manifest_generation, as_of)` for both context
+alert renders. The watermark advances after `status = complete`,
 `more_work = false`, and zero errors. A healthy idle pass can advance `as_of` at the same
 generation. An unmatched pair or failed render leaves the last files available.
 
@@ -124,11 +144,14 @@ requests and `?t=` credentials with 403, even when a valid Bearer credential
 accompanies `?t=`. Authorize before parsing parameters or loading report data.
 
 Canonical requests use a per-file
-[`FileStamp`](../../crates/semon-cli/src/analytics_api.rs#L47)-keyed `Arc` cache
+[`FileStamp`](../../crates/semon-cli/src/analytics_api.rs#L48)-keyed `Arc` cache
 in `semon receive`. Target under 10 ms of receiver handling time, including the
 first disk read after restart. Canonical requests perform zero DuckDB calls
-and use no live query slots. Return 200 with `Cache-Control: max-age=300` and
-`served_from: "published_snapshot"`. Keep report bounds and publish times fixed.
+and use no live query slots. Return 200 with `served_from: "published_snapshot"`.
+The viewer's [`SECURITY_HEADERS`](../../crates/semon-sessions/src/viewer.rs#L416-L422)
+sets `Cache-Control: no-store` by default. Reuse the published spend snapshot
+header override to emit a single `Cache-Control: max-age=300` header.
+Keep report bounds and publish times fixed.
 Compute `snapshot_age_seconds = max(0, floor((serve_now - as_of) / 1000))`
 from millisecond timestamps. Set `stale` when age exceeds 900 seconds.
 
@@ -144,21 +167,30 @@ Canonical requests never fall back to a live query.
 | Parameter | Validation and effect |
 | --- | --- |
 | `window` | `24h` (default) or `7d`. Either value alone is canonical. |
-| `host` | One nonempty receiver machine key. Trim and lowercase for exact match. |
+| `host` | One nonempty resolved host label, in the same namespace as `sessions[].host` and `compactions[].host`. Trim and lowercase for exact match. |
 | `harness` | Exact match on one of the four harness keys above. |
 | `min_context_tokens` | Nonnegative integer. Keep sessions whose latest context meets this floor and events from those sessions. Missing measurements fail the filter. |
 | `limit` | Integer from 1 through 200. Sets the independent cap of each list. Defaults to 100 for each list. |
 
 Reject unknown, duplicate, or invalid parameters with 400. Only explicit
 filters or overrides use `served_from: "live_query"`, even if their values
-equal the defaults. Live results use the same evaluation and a matched
-watermark. Share the receiver's concurrency-one admission under
-`--query-workers 1` via the [query pool](../../crates/semon-cli/src/analytics_api.rs#L959).
+equal the defaults. Live results use the same evaluation and the matched
+watermark's `as_of`. If an admitted manifest has no matching watermark
+(absent, unreadable, or a different generation), use `as_of = evaluated_at`
+for the rolling window and freshness fields, as in live spend queries.
+If `manifest.json` is absent, return 503 with `error.code: "not_materialized"`
+and `error.detail: "manifest_uninitialized"`.
+Share the receiver's concurrency-one admission under
+`--query-workers 1` via the [query pool](../../crates/semon-cli/src/analytics_api.rs#L960-L962).
 Limit this route to one live query in flight on larger pools too. Use the
-existing bounded wait and deadline. Return 503 `store_busy` on admission
-timeout. Bind parameters and prune `fact_step` and `fact_compaction` by `dt`
-in their first scans before joins and window functions, then apply exact
-timestamp bounds. Keep SQL within
+existing bounded wait and deadline. On admission timeout, reuse the
+[analytics error mapping](../../crates/semon-cli/src/analytics_api.rs#L1065-L1077)
+and [error envelope](../../crates/semon-cli/src/analytics_api.rs#L1362-L1368).
+Return HTTP 503 with
+`{"error":{"code":"capability_unavailable","message":"Analytics report unavailable","detail":"store_busy"}}`.
+Bind parameters and prune `fact_step`, `fact_compaction`, and `fact_turn` by
+`dt` in their first scans before joins and window functions, then apply
+exact timestamp bounds. Keep SQL within
 [`MAX_SQL_BYTES = 16,384`](../../crates/semon-asi/src/query.rs#L33). Send
 `Cache-Control: no-store` on live responses.
 
@@ -171,7 +203,7 @@ attribution, and empty arrays for empty lists.
 | Field | Type and meaning |
 | --- | --- |
 | `schema`, `asi_schema_version` | String API identifier and integer ASI schema version (10 at launch). |
-| `as_of`, `evaluated_at`, `generated_at` | UTC timestamp strings for the watermark, evaluation start, and render completion. |
+| `as_of`, `evaluated_at`, `generated_at` | UTC timestamp strings for the report cutoff (the watermark when available), evaluation start, and render completion. |
 | `snapshot_age_seconds`, `stale` | Integer age and boolean staleness computed at serve time, including for live results. |
 | `stale_after_seconds`, `refresh_interval_seconds` | Integers 900 and 300. Refresh interval describes the publisher. |
 | `served_from` | `published_snapshot` or `live_query`. |
@@ -180,7 +212,7 @@ attribution, and empty arrays for empty lists.
 | `summary` | Integer counts after filters and before caps. `alerting_sessions` counts distinct sessions with any reason. `high_context_sessions` and `critical_context_sessions` count their distinct reasons. `storm_sessions` counts sessions with a storm. `early_compactions` and `compactions` count events. |
 | `coverage` | Object keyed by the four harness keys. Each value has `context_measurement` (`response`, `receipt_qualified_response`, `turn_totals_only`, or `unavailable`), `compaction_detection` (`recorded` or `unavailable`), and integer `observed_sessions` counting distinct sessions with eligible facts after filters. Include entries with zero observations. |
 | `sessions[]` | String `session_uid`, `host`, and `harness`, nullable string `thread_id`, nullable integer `latest_context_tokens` and `peak_context_tokens`, nullable UTC `latest_context_at`, integer `compaction_count`, string array `alert_reasons`, and nullable `last_compaction` with the same fields as `compactions[]`. |
-| `compactions[]` | String `compaction_uid` and `session_uid`, UTC `occurred_at`, nullable `trigger` (`auto` or `manual`), nullable integers `pre_tokens` and `post_refill_tokens`, string `pre_tokens_source`, and booleans `early` and `storm`. |
+| `compactions[]` | String `compaction_uid`, `session_uid`, and `host`, nullable string `thread_id`, UTC `occurred_at`, nullable `trigger` (`auto` or `manual`), nullable integers `pre_tokens` and `post_refill_tokens`, string `pre_tokens_source`, and booleans `early` and `storm`. |
 
 Return sessions with at least one reason. Sort critical sessions first, then
 high-context sessions, then other alerting sessions. Within each group, sort
@@ -230,21 +262,23 @@ ascending. Pick each session's `last_compaction` before applying the cap.
     }
   },
   "sessions": [{
-    "session_uid": "example-host/claude/example-session",
+    "session_uid": "origin-0000000000000000000000000000000000000000000000000000000000000000/claude/example-session",
     "host": "example-host", "harness": "claude", "thread_id": null,
     "latest_context_tokens": 120000, "latest_context_at": "2026-01-02T11:58:00Z",
     "peak_context_tokens": 240000, "compaction_count": 1,
     "alert_reasons": ["high_context", "early_compaction"],
     "last_compaction": {
-      "compaction_uid": "example-host/claude/example-session/c/example-event",
-      "session_uid": "example-host/claude/example-session", "occurred_at": "2026-01-02T11:55:00Z",
+      "compaction_uid": "origin-0000000000000000000000000000000000000000000000000000000000000000/claude/example-session/c/example-event",
+      "session_uid": "origin-0000000000000000000000000000000000000000000000000000000000000000/claude/example-session",
+      "host": "example-host", "thread_id": null, "occurred_at": "2026-01-02T11:55:00Z",
       "trigger": "auto", "pre_tokens": 90000, "pre_tokens_source": "recorded",
       "post_refill_tokens": 120000, "early": true, "storm": false
     }
   }],
   "compactions": [{
-    "compaction_uid": "example-host/claude/example-session/c/example-event",
-    "session_uid": "example-host/claude/example-session", "occurred_at": "2026-01-02T11:55:00Z",
+    "compaction_uid": "origin-0000000000000000000000000000000000000000000000000000000000000000/claude/example-session/c/example-event",
+    "session_uid": "origin-0000000000000000000000000000000000000000000000000000000000000000/claude/example-session",
+    "host": "example-host", "thread_id": null, "occurred_at": "2026-01-02T11:55:00Z",
     "trigger": "auto", "pre_tokens": 90000, "pre_tokens_source": "recorded",
     "post_refill_tokens": 120000, "early": true, "storm": false
   }]
@@ -259,17 +293,20 @@ Ship golden `24h-utc.json` and `7d-utc.json` fixtures, a JSON Schema at
 [deploy verification probes](../../scripts/deploy_verify.py). Use synthetic
 identities. Cover window and storm boundaries, equal-time ordering, nullable
 attribution, all three pre-token sources, and managed turn totals above the
-critical threshold that produce no context alert.
+critical threshold that produce no context alert. Verify that a normalized
+host filter finds the session and its compactions, and that mixed-case T3
+thread rows yield one alert for the directly attributed subagent.
 
 Seed both files before enabling serving. Probe the canonical aliases, schema,
 bounds, freshness, cache header, and first read before query worker warmup.
 Check Bearer authorization and query-token rejection. Under CPU throttling,
 verify zero canonical query admissions, read latency, and the live admission
 cap. Exercise idle watermark advance, a stalled watermark, first-read absence,
-corrupt-file refusal, and last-good recovery. Compare live and canonical
-results on the same generation and watermark with equivalent inputs. If
-verification fails, redeploy the previous receiver and materializer builds
-and preserve the ASI store and derived files.
+corrupt-file refusal, and last-good recovery. Exercise live queries with a
+missing manifest and with an absent or mismatched watermark. Compare live and
+canonical results on the same generation and watermark with equivalent
+inputs. If verification fails, redeploy the previous receiver and materializer
+builds and preserve the ASI store and derived files.
 
 ## Open design decisions
 
