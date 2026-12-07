@@ -68,15 +68,13 @@ fn matches_name(source: &ReceivedAnalyticsSource, name: &str) -> bool {
 pub(crate) fn record_watermark(
     root: &Path,
     lock_wait: Duration,
-    stop: &Stop,
+    cancelled: impl Fn() -> bool,
     complete_at: Option<i64>,
-) -> Result<(), String> {
-    if let Some(as_of_ms) = complete_at.filter(|_| !stop.is_stopped()) {
-        let lock = WriterLock::acquire_with_wait_until(root, lock_wait, || stop.is_stopped())
-            .map_err(|error| error.to_string())?;
-        if !stop.is_stopped() {
-            lock.write_materialize_watermark(as_of_ms)
-                .map_err(|error| format!("writing materialization watermark: {error}"))?;
+) -> semon_asi::Result<()> {
+    if let Some(as_of_ms) = complete_at.filter(|_| !cancelled()) {
+        let lock = WriterLock::acquire_with_wait_until(root, lock_wait, &cancelled)?;
+        if !cancelled() {
+            lock.write_materialize_watermark(as_of_ms)?;
         }
     }
     Ok(())
@@ -169,7 +167,8 @@ pub(crate) fn run_received(
         let complete_at = status
             .filter(|(_, more, skipped)| !more && skipped.is_empty())
             .map(|_| as_of_ms);
-        record_watermark(&run.root, args.lock_wait, &stop, complete_at)?;
+        record_watermark(&run.root, args.lock_wait, || stop.is_stopped(), complete_at)
+            .map_err(|error| format!("recording materialization watermark: {error}"))?;
         #[cfg(feature = "asi-query")]
         if args.publish_spend {
             if complete_at.is_none() {
@@ -667,7 +666,8 @@ impl Materialization<'_> {
             let now = started.elapsed();
             let sessions_due = sessions.poll_due(now, next_sessions);
             let mut complete_at = None;
-            if sessions_due || more_work {
+            let ran_sessions = sessions_due || more_work;
+            if ran_sessions {
                 if sessions_due {
                     sessions.due = None;
                 }
@@ -708,7 +708,6 @@ impl Materialization<'_> {
                     );
                     next_local_scan = started.elapsed().saturating_add(options.local_scan);
                 }
-                progress.notifier.watchdog_force("sessions finished");
                 // Poll all origins even without a wake, including receipt-only
                 // changes that leave the native Index revision unchanged.
                 next_sessions = started.elapsed().saturating_add(options.poll);
@@ -762,16 +761,36 @@ impl Materialization<'_> {
                 observe_wake(&mut sessions, &mut t3);
             }
 
-            record_watermark(&self.root, self.args.lock_wait, stop, complete_at)?;
+            let watermark = record_watermark(
+                &self.root,
+                self.args.lock_wait,
+                || {
+                    progress.notifier.watchdog("recording watermark");
+                    stop.is_stopped()
+                },
+                complete_at,
+            );
+            let watermark_deferred = match watermark {
+                Ok(()) => false,
+                Err(semon_asi::Error::WriterBusy) => {
+                    // Qualify the current generation with a fresh sweep on retry.
+                    let retry = started.elapsed().saturating_add(Duration::from_secs(5));
+                    next_sessions = next_sessions.min(retry);
+                    true
+                }
+                Err(error) => return Err(format!("recording materialization watermark: {error}")),
+            };
             #[cfg(feature = "asi-query")]
             {
                 let now_ms = SystemClock.now_ms();
                 let elapsed = started.elapsed();
-                if next_sessions != Duration::ZERO
+                if !watermark_deferred
+                    && next_sessions != Duration::ZERO
                     && spend_schedule.due(elapsed, now_ms, complete_at.is_some())
                 {
+                    // Let the spend schedule retry contention without blocking input checks.
                     let result =
-                        publish_spend(&publisher, &self.root, self.args.lock_wait, stop, || {
+                        publish_spend(&publisher, &self.root, Duration::ZERO, stop, || {
                             progress.before_work(stop, "publishing spend snapshots");
                             !stop.is_stopped()
                         });
@@ -787,6 +806,9 @@ impl Materialization<'_> {
                     };
                     spend_schedule.record(after_publish, now_ms, published);
                 }
+            }
+            if ran_sessions && !watermark_deferred && !stop.is_stopped() {
+                progress.notifier.watchdog_force("sessions finished");
             }
 
             let now = started.elapsed();
