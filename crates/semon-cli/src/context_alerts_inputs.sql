@@ -23,14 +23,20 @@ WITH step_scan AS (
           UNION SELECT session_uid FROM compaction_scan
           UNION SELECT session_uid FROM turn_scan
       )
-), known_hosts AS (
-    SELECT k.machine_key, lower(ltrim(rtrim(coalesce(
-        nullif(ltrim(rtrim(json_extract_string(CAST($5 AS VARCHAR),
-            concat('/', replace(replace(k.machine_key, '~', '~0'), '/', '~1'))))), ''),
-        nullif(ltrim(rtrim(m.display_name)), ''), k.machine_key
-    )))) AS host
+), host_labels AS (
+    SELECT k.machine_key,
+           ltrim(rtrim(json_extract_string(CAST($5 AS VARCHAR),
+               concat('/', replace(replace(k.machine_key, '~', '~0'), '/', '~1'))))) AS override_label,
+           ltrim(rtrim(m.display_name)) AS catalog_label
     FROM (SELECT DISTINCT machine_key FROM window_sessions) k
     LEFT JOIN dim_machine m USING (machine_key)
+), known_hosts AS (
+    SELECT machine_key, lower(CASE
+        WHEN override_label <> '' THEN override_label
+        WHEN catalog_label <> '' THEN catalog_label
+        ELSE ltrim(rtrim(machine_key))
+    END) AS host
+    FROM host_labels
 ), eligible AS (
     SELECT s.session_uid, s.harness, s.native_session_id, s.step_coverage, h.host
     FROM window_sessions s JOIN known_hosts h USING (machine_key)
