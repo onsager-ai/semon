@@ -122,7 +122,7 @@ WITH /* projected usage */ reported_hosts AS (
                                   THEN nullif(nullif(lower(trim(tt.repo_key)), 'unknown'), '') END,
                              nullif(nullif(lower(trim(sn.repo_key)), 'unknown'), '')),
             thread_id := coalesce(CASE WHEN l.unique_hostname IS NOT NULL THEN tt.scope_thread_id END, sn.scope_thread_id),
-            native := CASE WHEN (scope_workspace IS NULL OR native_workspace IS NOT NULL)
+            native := CASE WHEN scope_workspace IS NULL
                                AND nullif(l.native_session_id, '') IS NOT NULL
                            THEN [l.machine_key, l.harness_key, l.native_session_id] END
         ) AS scope
