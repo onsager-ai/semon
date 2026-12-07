@@ -44,6 +44,8 @@ pub(crate) const ANALYTICS_DIR: &str = "analytics";
 const LOCK_FILE: &str = "analytics.lock";
 const MANIFEST_FILE: &str = "manifest.json";
 const MANIFEST_TMP: &str = "manifest.json.tmp";
+const WATERMARK_FILE: &str = "materialize-watermark.json";
+const WATERMARK_TMP: &str = "materialize-watermark.json.tmp";
 const RECEIVED_STATUS_FILE: &str = "received-status.json";
 const RECEIVED_STATUS_TMP: &str = "received-status.json.tmp";
 const RECEIVED_ROTATION_FILE: &str = "received-rotation";
@@ -72,6 +74,43 @@ impl Clock for SystemClock {
 impl<T: Clock + ?Sized> Clock for Arc<T> {
     fn now_ms(&self) -> i64 {
         (**self).now_ms()
+    }
+}
+
+/// Time through which a complete materialization checked the current store.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct MaterializeWatermark {
+    schema_version: u32,
+    pub manifest_generation: u64,
+    pub as_of_ms: i64,
+    pub as_of: String,
+}
+
+impl MaterializeWatermark {
+    fn timestamp(ms: i64) -> Option<String> {
+        Some(
+            chrono::DateTime::from_timestamp_millis(ms)?
+                .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        )
+    }
+
+    /// Read a valid watermark only when it belongs to the supplied manifest.
+    pub fn matched(root: &Path, manifest: &Manifest) -> Result<Option<Self>> {
+        let path = root.join(ANALYTICS_DIR).join(WATERMARK_FILE);
+        let metadata = match fs::symlink_metadata(&path) {
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+            result => result?,
+        };
+        if !metadata.is_file() || metadata.len() > 4096 {
+            return Err(Error::invalid("invalid materialization watermark file"));
+        }
+        let watermark: Self = serde_json::from_slice(&fs::read(path)?)?;
+        if watermark.schema_version != 1
+            || Self::timestamp(watermark.as_of_ms).as_deref() != Some(&watermark.as_of)
+        {
+            return Err(Error::invalid("invalid materialization watermark record"));
+        }
+        Ok((watermark.manifest_generation == manifest.generation).then_some(watermark))
     }
 }
 
@@ -641,6 +680,25 @@ impl WriterLock {
         })
     }
 
+    /// Advance the watermark after a complete materialization while holding the writer lock.
+    pub fn write_materialize_watermark(&self, as_of_ms: i64) -> Result<()> {
+        let Some(manifest) = read_manifest(&self.root)? else {
+            return Ok(());
+        };
+        let watermark = MaterializeWatermark {
+            schema_version: 1,
+            manifest_generation: manifest.generation,
+            as_of_ms,
+            as_of: MaterializeWatermark::timestamp(as_of_ms)
+                .ok_or_else(|| Error::invalid("materialization clock out of bounds"))?,
+        };
+        self.write_receiver_metadata(
+            WATERMARK_FILE,
+            WATERMARK_TMP,
+            &serde_json::to_vec(&watermark)?,
+        )
+    }
+
     /// Publish receiver coverage independently of the current analytics generation.
     /// Each skipped pair contains an enrollment ID and its display label.
     pub fn write_received_status(&self, skipped: &[(String, String)]) -> Result<()> {
@@ -696,7 +754,16 @@ impl WriterLock {
             Err(error) if error.kind() == ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
         }
-        let mut file = File::create_new(&temporary)?;
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            if name == WATERMARK_FILE {
+                options.mode(0o600);
+            }
+        }
+        let mut file = options.open(&temporary)?;
         file.write_all(bytes)?;
         file.sync_all()?;
         fs::rename(&temporary, analytics.join(name))?;

@@ -6,7 +6,7 @@ use std::{
 };
 
 use chrono::{DateTime, Datelike, Days, NaiveDate};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::{
@@ -23,7 +23,7 @@ const CAUSES: [&str; 6] = [
     "antigravity_unpriced",
 ];
 
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub(crate) struct Cost {
     pub(crate) exact_usd: Option<f64>,
     metered: Option<f64>,
@@ -141,10 +141,11 @@ impl Cost {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub(crate) struct Detail {
     period: String,
     pub(crate) kind: String,
+    #[serde(rename = "harness")]
     pub(crate) label: String,
     model: String,
     cache_unknown: bool,
@@ -565,7 +566,7 @@ fn methods_json(methods: BTreeMap<&str, Cost>) -> Value {
     )
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 struct RouteStep {
     response: String,
     method: String,
@@ -574,10 +575,10 @@ struct RouteStep {
     cache_band: Option<[Option<f64>; 2]>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 struct RouteSession(Option<String>, String, Vec<RouteStep>);
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 pub(crate) struct RoutePayload {
     sessions: Option<Vec<RouteSession>>,
     step_count: usize,
@@ -822,7 +823,6 @@ fn subscription(period: &Period<'_>, provider: &str, divisor: f64) -> Option<f64
 }
 
 fn billing_headline(
-    day: NaiveDate,
     today: &Period<'_>,
     week: &Period<'_>,
     routes: &[Value],
@@ -860,22 +860,6 @@ fn billing_headline(
         "route": route, "today_usd": amount(today),
         "prev_7d_daily_avg_usd": if route == "magpie:openrouter" { week_cash } else { None },
     })).collect();
-    let monthly = std::env::var("SEMON_ANTIGRAVITY_PLAN_USD")
-        .ok()
-        .and_then(|value| amount(value.parse().ok()))
-        .unwrap_or(250.0);
-    let next_month = day
-        .with_day(1)
-        .and_then(|day| (day + Days::new(32)).with_day(1))
-        .expect("next month");
-    let month_days = (next_month - day.with_day(1).expect("month start")).num_days();
-    let plans = [
-        json!({"provider": "google_ai_ultra", "label": "Google AI Ultra", "monthly_usd": monthly,
-               "daily_amortized_usd": monthly / month_days as f64, "status": "recorded"}),
-        missing_plan("copilot", "Copilot"),
-        missing_plan("kiro", "Kiro"),
-        missing_plan("codex", "Codex"),
-    ];
     let point = |route, label, today, previous| {
         json!({
             "route": route, "label": label, "kind": "point", "today_usd": amount(today),
@@ -912,8 +896,28 @@ fn billing_headline(
     json!({
         "metered_cash": {"today_usd": amount(today_cash.map(round)),
                          "prev_7d_daily_avg_usd": week_cash, "routes": cash_routes},
-        "subscription_plans": plans, "subscription_list_equivalent": listed,
+        "subscription_list_equivalent": listed,
     })
+}
+
+fn subscription_plans(day: NaiveDate) -> Value {
+    let monthly = std::env::var("SEMON_ANTIGRAVITY_PLAN_USD")
+        .ok()
+        .and_then(|value| amount(value.parse().ok()))
+        .unwrap_or(250.0);
+    let next_month = day
+        .with_day(1)
+        .and_then(|day| (day + Days::new(32)).with_day(1))
+        .expect("next month");
+    let month_days = (next_month - day.with_day(1).expect("month start")).num_days();
+    let plans = [
+        json!({"provider": "google_ai_ultra", "label": "Google AI Ultra", "monthly_usd": monthly,
+               "daily_amortized_usd": monthly / month_days as f64, "status": "recorded"}),
+        missing_plan("copilot", "Copilot"),
+        missing_plan("kiro", "Kiro"),
+        missing_plan("codex", "Codex"),
+    ];
+    json!(plans)
 }
 
 fn missing_plan(provider: &str, label: &str) -> Value {
@@ -1330,7 +1334,8 @@ pub(crate) fn enrich(
     let kiro = kiro_report(today, week);
     let date = NaiveDate::parse_from_str(report["date_utc"].as_str()?, "%Y-%m-%d").ok()?;
     report["billing_headline"] =
-        billing_headline(date, today, week, &routes, api_routes, magpie, &kiro);
+        billing_headline(today, week, &routes, api_routes, magpie, &kiro);
+    report["billing_headline"]["subscription_plans"] = subscription_plans(date);
     report["by_route"] = json!(routes);
     report["quota_headroom"] = json!(magpie.quota);
     let mut drivers: Vec<_> = today.drivers.iter().collect();
@@ -1353,6 +1358,60 @@ pub(crate) fn enrich(
     let note = projection_note(today, week);
     report["digest"] = json!({"kiro_range": kiro, "eod_note": note, "markdown_lines": markdown(report, &kiro, &note)});
     Some(())
+}
+
+/// The compact today and completed-week evidence needed to apply external billing.
+#[derive(Deserialize, Serialize)]
+pub(crate) struct RouteInputs {
+    route_steps: RoutePayload,
+    today: Vec<Detail>,
+    prev_7d: Vec<Detail>,
+}
+
+impl RouteInputs {
+    pub(crate) fn new(route_steps: RoutePayload) -> Self {
+        Self {
+            route_steps,
+            today: Vec::new(),
+            prev_7d: Vec::new(),
+        }
+    }
+
+    pub(crate) fn summarize(&mut self, rows: &[Detail]) {
+        let methods = |period| {
+            rows.iter()
+                .filter(|row| row.period == period && row.kind == "method")
+                .cloned()
+                .collect()
+        };
+        self.today = methods("today");
+        self.prev_7d = methods("week");
+    }
+
+    pub(crate) fn steps(&self) -> &RoutePayload {
+        &self.route_steps
+    }
+
+    pub(crate) fn apply(&self, report: &mut Value, magpie: &Billing) {
+        let today = Period {
+            methods: self.today.iter().collect(),
+            ..Period::default()
+        };
+        let week = Period {
+            methods: self.prev_7d.iter().collect(),
+            ..Period::default()
+        };
+        let (routes, api_routes) = routes(&today, Some(&self.route_steps), magpie);
+        let kiro = report["digest"]["kiro_range"].clone();
+        let headline = billing_headline(&today, &week, &routes, api_routes, magpie, &kiro);
+        for key in ["metered_cash", "subscription_list_equivalent"] {
+            report["billing_headline"][key] = headline[key].clone();
+        }
+        report["by_route"] = json!(routes);
+        report["quota_headroom"] = json!(magpie.quota);
+        let note = report["digest"]["eod_note"].as_str().unwrap_or_default();
+        report["digest"]["markdown_lines"] = json!(markdown(report, &kiro, note));
+    }
 }
 
 pub(crate) fn peer_lanes(path: Option<&Path>) -> io::Result<Value> {

@@ -12,26 +12,54 @@ semon analytics spend --format markdown
 With no arguments, the response uses today's UTC calendar date and hourly
 buckets. The response schema is `semon-analytics-spend/v2`.
 
-See the [v2 additions JSON Schema](schemas/analytics-spend-v2-additions.schema.json)
-for the new fields and the [published spend snapshots design](../design/published-spend-snapshots.md)
-for the proposed snapshot serving path.
+Canonical UTC requests read snapshots written by the materializer. The
+receiver serves them before the DuckDB worker is ready.
 
-The receiver reuses the ASI result for the same inputs for up to 60 seconds
-after the query completes. Changes to spend data, a UTC hour or requested
-calendar boundary, and the Antigravity quota becoming stale end that reuse.
-When spend data changes, the receiver can serve a report evaluated within the
-last 120 seconds while one background refresh runs. This requires the same
-window, hosts, lanes, quota, and calendar and quota boundaries. After a price
-publication or any other cache miss, the request waits for a fresh result.
-Live responses report `served_from: "live_query"`. The root `as_of` records
-the live query cutoff and equals `generated_at_utc`. The live query currently
-uses `evaluated_at` as its cutoff. `generated_at` records when the response
-was rendered. Cached responses retain the cutoff and bounds of the evaluated
-result.
+| Request | Snapshot |
+| --- | --- |
+| Bare request or `range=today` with hourly buckets | [today-utc.json](fixtures/spend-v2/today-utc.json) |
+| `range=7d` with daily buckets | [7d-utc.json](fixtures/spend-v2/7d-utc.json) |
+| `range=30d` with daily buckets | [30d-utc.json](fixtures/spend-v2/30d-utc.json) |
 
-The spend detail and route queries each have a 20-second deadline. This gives
-cold queries headroom on CPU-throttled receivers until published analytics
-snapshots land.
+Omit `tz` or set it to `UTC`. Omit `granularity` or set it to the default
+shown in the table. Canonical responses send `Cache-Control: max-age=300`,
+`served_from: "published_snapshot"`, and `refresh_interval_seconds: 300`.
+The receiver returns HTTP 503 with `snapshot_uninitialized` when a file has
+yet to be seeded. If a file becomes unreadable or invalid, the receiver serves
+its last good cached copy. Without a good copy it returns HTTP 500 with
+`code: "internal_error"` and `detail: "snapshot_corrupt"`.
+
+Explicit dates, date spans, other timezones, `range=90d`, and nondefault
+granularities use DuckDB and report `served_from: "live_query"`. The receiver
+runs one live spend request at a time and returns HTTP 503 with `store_busy`
+for a competing live spend request. The spend detail and route queries each
+have a 20-second deadline.
+
+`as_of` records the last complete materialization cutoff for the report's
+manifest generation and equals `generated_at_utc`. A live request uses its
+evaluation time when the generation has no matching watermark.
+`evaluated_at` anchors calendar windows and `generated_at` records render
+completion. A published response keeps these values and its windows and
+projections fixed. At serve time `snapshot_age_seconds` counts elapsed whole
+seconds since `as_of` and `stale` becomes true above `stale_after_seconds` (900).
+`overlay_as_of` and `overlay_reason` report external gateway freshness
+independently of materialization.
+
+A clean `semon analytics materialize` pass writes
+`analytics/materialize-watermark.json` alongside the ASI manifest. Quiet
+passes advance that record without replacing Parquet files. With an
+`asi-query` build, `semon analytics materialize --watch` writes the three files
+under `analytics/published/spend/` at startup once the watermark matches, then
+every 300 seconds and at UTC hour rollover. Seed the files before restarting
+the receiver by running one unbounded `semon analytics materialize
+--publish-spend` with the same cache and machine-selection arguments as the
+watch service. Use the receiver's local quota cache and lane-map environment
+for both commands.
+
+The linked files are golden envelopes. Their `payload` conforms to the
+[v2 additions JSON Schema](schemas/analytics-spend-v2-additions.schema.json).
+See the [publication design](../design/published-spend-snapshots.md) for file
+layout and rollout verification.
 
 | Query parameter | Accepted values |
 | --- | --- |

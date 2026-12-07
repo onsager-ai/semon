@@ -632,7 +632,9 @@ fn respond(request: Request, reply: ViewerReply, cookie: Option<&str>) {
     }
     response.add_header(header("Content-Type", reply.content_type));
     for (name, value) in headers {
-        response.add_header(header(name, value));
+        if !reply.extra_headers.iter().any(|(extra, _)| extra == name) {
+            response.add_header(header(name, value));
+        }
     }
     for (name, value) in &reply.extra_headers {
         response.add_header(header(name, value));
@@ -839,7 +841,14 @@ fn asi_error(code: &str, message: &str, detail: &str) -> Value {
 
 fn asi_reply(result: Result<Value, Value>) -> ViewerReply {
     match result {
-        Ok(value) => json_reply(200, value),
+        Ok(value) => {
+            let published = value["served_from"] == "published_snapshot";
+            let mut reply = json_reply(200, value);
+            if published {
+                reply.extra_headers.push(("Cache-Control", "max-age=300".into()));
+            }
+            reply
+        }
         Err(value) => {
             let status = match value["error"]["code"].as_str().unwrap_or("") {
                 "capability_unavailable"
@@ -848,6 +857,7 @@ fn asi_reply(result: Result<Value, Value>) -> ViewerReply {
                 | "not_materialized"
                 | "schema_mismatch"
                 | "body_unavailable" => 503,
+                "internal_error" => 500,
                 "not_found" => 404,
                 _ => 400,
             };

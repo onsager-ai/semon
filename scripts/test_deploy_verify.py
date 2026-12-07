@@ -1,4 +1,5 @@
 import contextlib
+import datetime
 import io
 import json
 import subprocess
@@ -24,7 +25,9 @@ BASELINE = [
     deploy.CHECKPOINTS, deploy.SPEND, RANGE,
 ]
 RECEIVE_SUITE = [
-    deploy.CHECKPOINTS, deploy.SPEND, deploy.SPEND, RANGE, RANGE, DATED,
+    deploy.SPEND, deploy.CHECKPOINTS,
+    *(deploy.SPEND + suffix for suffix, _ in deploy.CANONICAL_SPEND),
+    RANGE, DATED,
     deploy.TASKS, deploy.COMMUNICATION, deploy.CHECKPOINTS, deploy.PILOT_ATTEMPTS,
 ]
 
@@ -33,10 +36,48 @@ def http_error(status, body):
     return HTTPError(BASE, status, "Example failure", {}, io.BytesIO(body))
 
 
-def response(value):
+def response(value, *, headers=None):
     result = io.BytesIO(json.dumps(value).encode())
     result.code = 200
+    result.headers = headers or {}
     return result
+
+
+def spend_response(canonical=None):
+    today = datetime.datetime(2026, 1, 3, tzinfo=datetime.timezone.utc)
+    day = datetime.timedelta(days=1)
+    as_of = today + datetime.timedelta(hours=1)
+
+    def utc(value):
+        return value.isoformat().replace("+00:00", "Z")
+
+    def window(kind, start, end):
+        return {"kind": kind, "tz": "UTC", "start": utc(start), "end": utc(end),
+                "as_of": utc(as_of)}
+
+    days = {"today": 1, "7d": 7, "30d": 30, None: 1}[canonical]
+    report = {
+        "schema": "semon-analytics-spend/v2",
+        "served_from": "published_snapshot" if canonical else "live_query",
+        "as_of": utc(as_of), "generated_at_utc": utc(as_of),
+        "evaluated_at": utc(as_of), "generated_at": utc(as_of),
+        "snapshot_age_seconds": 5, "stale_after_seconds": 900, "stale": False,
+        "overlay_as_of": None, "overlay_reason": "refreshing",
+        "totals": {
+            "today": {"window": window("calendar", today, as_of)},
+            "prev_7d": {"window": window("calendar", today - 7 * day, today)},
+            "same_time_yesterday": {"window": window("calendar", today - day, as_of - day)},
+            **{key: {"window": window("rolling", as_of - days * day, as_of)}
+               for key, days in (("24h", 1), ("7d", 7), ("30d", 30))},
+        },
+        "window": {
+            **window("calendar", today - (days - 1) * day, as_of),
+            "range": canonical, "granularity": "hour" if days == 1 else "day",
+        },
+    }
+    if canonical:
+        report["refresh_interval_seconds"] = 300
+    return report
 
 
 class Clock:
@@ -218,6 +259,34 @@ class ProbeTests(unittest.TestCase):
                 probe.opener.open.assert_called_once()
 
 
+class SpendTests(unittest.TestCase):
+    def test_published_headers_and_bounds_are_required(self):
+        with patch.object(deploy, "build_opener"):
+            probe = deploy.HttpProbe(BASE, TOKEN)
+            body = spend_response("today")
+            probe.opener.open.return_value = response(body)
+            with self.assertRaisesRegex(deploy.ProbeError, "expected Cache-Control"):
+                deploy.verify_spend(probe, deploy.SPEND, 1, "today")
+
+            body["window"]["end"] = "2026-01-04T00:00:00Z"
+            probe.opener.open.return_value = response(
+                body, headers={"Cache-Control": "max-age=300"},
+            )
+            with self.assertRaisesRegex(deploy.DeployError, "incorrect declared bounds"):
+                deploy.verify_spend(probe, deploy.SPEND, 1, "today")
+
+    def test_live_path_and_freshness_are_validated(self):
+        body = spend_response("7d")
+        probe = Mock(return_value=json.dumps(body).encode())
+        with self.assertRaisesRegex(deploy.DeployError, "served_from=live_query"):
+            deploy.verify_spend(probe, RANGE, 5)
+        body["served_from"] = "live_query"
+        body["snapshot_age_seconds"] = 901
+        probe.return_value = json.dumps(body).encode()
+        with self.assertRaisesRegex(deploy.DeployError, "stale fields"):
+            deploy.verify_spend(probe, RANGE, 5)
+
+
 class RunningBinaryTests(unittest.TestCase):
     def test_rejects_invalid_executable_path_or_checksum(self):
         binary = Path("/srv/bin/semon")
@@ -303,6 +372,7 @@ class CutoverTests(unittest.TestCase):
                 })
             if path == DATED:
                 return response({
+                    **spend_response(),
                     "window": {
                         "current": {"exact_usd": 42, "cache_unknown_usd_range": None},
                         "by_lane": [{"lane": dated_lane, "exact_usd": 12}],
@@ -313,6 +383,11 @@ class CutoverTests(unittest.TestCase):
                     },
                     "digest": {"markdown_lines": ["cache_unknown cost band: example detail"]},
                 })
+            if path == RANGE:
+                return response(spend_response())
+            canonical = dict(deploy.CANONICAL_SPEND).get(path.removeprefix(deploy.SPEND))
+            if path.startswith(deploy.SPEND) and canonical:
+                return response(spend_response(canonical), headers={"Cache-Control": "max-age=300"})
             return response({})
 
         def command(argv, **kwargs):
@@ -489,7 +564,8 @@ class CutoverTests(unittest.TestCase):
         self.assertEqual(status, 0)
         self.assertEqual(errors, "")
         restart = events.index(("restart", RECEIVE))
-        self.assertEqual(events[restart + 1:restart + 5], [
+        self.assertEqual(events[restart + 1:restart + 6], [
+            ("probe", deploy.SPEND),
             *(("probe", deploy.CHECKPOINTS) for _ in range(3)),
             ("probe", deploy.SPEND),
         ])

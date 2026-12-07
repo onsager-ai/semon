@@ -3443,3 +3443,47 @@ fn migration_command_refuses_overlapping_store_roots() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("source and destination overlap"));
     assert!(!store.join("nested").exists());
 }
+
+#[test]
+fn only_complete_materialization_advances_the_watermark() {
+    use semon_asi::store::MaterializeWatermark;
+
+    let home = fixture::Fixture::new();
+    let root = home.root.join("state/analytics-store");
+    let path = root.join("analytics/materialize-watermark.json");
+    let manifest = || semon_asi::read_manifest(&root).unwrap().unwrap();
+    let watermark = || MaterializeWatermark::matched(&root, &manifest()).unwrap().unwrap();
+
+    assert_success(materialize(&home));
+    let first = watermark();
+    std::thread::sleep(std::time::Duration::from_millis(2));
+    assert_success(materialize(&home));
+    let quiet = watermark();
+    assert_eq!(first.manifest_generation, quiet.manifest_generation);
+    assert!(first.as_of_ms < quiet.as_of_ms);
+    let complete = fs::read(&path).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+
+    let lock = semon_asi::WriterLock::acquire(&root).unwrap();
+    assert!(!materialize(&home).status.success());
+    assert_eq!(fs::read(&path).unwrap(), complete);
+    drop(lock);
+    for native_id in [
+        "00000000-0000-4000-8000-000000000008",
+        "00000000-0000-4000-8000-000000000009",
+        "00000000-0000-4000-8000-000000000010",
+    ] {
+        add_claude_session(&home, "configured-claude", native_id);
+    }
+    let partial = assert_success(materialize_with(
+        &home,
+        &["--batch-sessions", "1", "--max-batches", "1"],
+    ));
+    assert!(partial.contains("more_work=true"), "{partial}");
+    assert_eq!(fs::read(path).unwrap(), complete);
+    assert!(MaterializeWatermark::matched(&root, &manifest()).unwrap().is_none());
+}

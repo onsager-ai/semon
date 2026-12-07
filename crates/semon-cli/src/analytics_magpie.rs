@@ -112,6 +112,46 @@ impl Cache {
         })
     }
 
+    /// Receiver reads may initiate a refresh even on a cold cache. All
+    /// credential reads and gateway requests happen on the refresh thread.
+    pub(crate) fn get_nonblocking(&self, date: NaiveDate) -> (Arc<Billing>, &'static str, Overlay) {
+        if env::var("SEMON_NO_MAGPIE").as_deref() == Ok("1") {
+            return (Arc::default(), "unconfigured", Overlay::Absent("unconfigured"));
+        }
+        self.get_nonblocking_with(date, move |previous| {
+            ClientConfig::from_env().map(|client| client.fetch(date, previous))
+        })
+    }
+
+    fn get_nonblocking_with(
+        &self,
+        date: NaiveDate,
+        fetch: impl FnOnce(Option<&Billing>) -> Option<(Billing, bool)> + Send + 'static,
+    ) -> (Arc<Billing>, &'static str, Overlay) {
+        let Ok(mut state) = self.0.try_lock() else {
+            return (Arc::default(), "refreshing", Overlay::Absent("refreshing"));
+        };
+        let current = state.entry.as_ref().filter(|entry| entry.date == date);
+        if let Some(entry) = current
+            && !state.refreshing
+            && entry.completed.elapsed() < TTL
+        {
+            return (Arc::clone(&entry.billing), "cache", entry.overlay);
+        }
+        let incremental = current.is_some();
+        let billing = current.map_or_else(Arc::default, |entry| Arc::clone(&entry.billing));
+        let overlay = Overlay::Absent("refreshing");
+        if !state.refreshing {
+            if !incremental {
+                state.entry = Some(CacheEntry::new(date, Arc::clone(&billing), overlay));
+            }
+            state.refreshing = true;
+            drop(state);
+            self.spawn_refresh(date, &billing, incremental, fetch);
+        }
+        (billing, "refreshing", overlay)
+    }
+
     fn get_with(
         &self,
         date: NaiveDate,
@@ -148,34 +188,44 @@ impl Cache {
         if expired && !state.refreshing {
             state.refreshing = true;
             drop(state);
-            let refresh = Refresh {
-                state: Arc::clone(&self.0),
-                date,
-                previous: Arc::clone(&billing),
-            };
-            // The guard also renews the old entry if the fetch panics or
-            // the thread cannot start.
-            let _ = thread::Builder::new().spawn(move || {
-                let (updated, overlay) = match fetch(Some(&refresh.previous)) {
-                    Some((billing, complete)) => (billing, Overlay::fetched(complete)),
-                    None => (Billing::default(), Overlay::Absent("unconfigured")),
-                };
-                if let Ok(mut state) = refresh.state.lock()
-                    && let Some(entry) = state.entry.as_mut().filter(|entry| {
-                        entry.date == refresh.date && Arc::ptr_eq(&entry.billing, &refresh.previous)
-                    })
-                {
-                    entry.overlay = overlay;
-                    if updated != *refresh.previous {
-                        entry.billing = Arc::new(updated);
-                        entry.completed = Instant::now();
-                    }
-                }
-                drop(refresh);
-            });
+            self.spawn_refresh(date, &billing, true, fetch);
         }
         (billing, "cache", overlay)
     }
+
+    fn spawn_refresh(
+        &self,
+        date: NaiveDate,
+        billing: &Arc<Billing>,
+        incremental: bool,
+        fetch: impl FnOnce(Option<&Billing>) -> Option<(Billing, bool)> + Send + 'static,
+    ) {
+        let refresh = Refresh {
+            state: Arc::clone(&self.0),
+            date,
+            previous: Arc::clone(billing),
+        };
+        let _ = thread::Builder::new().spawn(move || {
+            let previous = incremental.then_some(refresh.previous.as_ref());
+            let (updated, overlay) = match fetch(previous) {
+                Some((billing, complete)) => (billing, Overlay::fetched(complete)),
+                None => (Billing::default(), Overlay::Absent("unconfigured")),
+            };
+            if let Ok(mut state) = refresh.state.lock()
+                && let Some(entry) = state.entry.as_mut().filter(|entry| {
+                    entry.date == refresh.date && Arc::ptr_eq(&entry.billing, &refresh.previous)
+                })
+            {
+                entry.overlay = overlay;
+                if updated != *refresh.previous {
+                    entry.billing = Arc::new(updated);
+                    entry.completed = Instant::now();
+                }
+            }
+            drop(refresh);
+        });
+    }
+
 }
 
 #[derive(Default, PartialEq)]

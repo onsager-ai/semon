@@ -1,0 +1,480 @@
+{
+  "as_of": "2026-12-03T12:00:00.000Z",
+  "evaluated_at": "2027-01-03T00:01:00.000Z",
+  "generated_at": "2027-01-03T00:01:02.000Z",
+  "manifest_generation": 1,
+  "payload": {
+    "antigravity_quota": {
+      "burn_proxy_5h_tokens": 0,
+      "burn_proxy_5h_turns": 0,
+      "burn_proxy_7d_tokens": 0,
+      "burn_proxy_as_of_utc": null,
+      "fetched_at_utc": null,
+      "groups": [],
+      "source": "unavailable",
+      "stale": false
+    },
+    "as_of": "2026-12-03T12:00:00.000Z",
+    "asi_schema_version": 10,
+    "billing_headline": {
+      "metered_cash": {
+        "prev_7d_daily_avg_usd": null,
+        "routes": [],
+        "today_usd": null
+      },
+      "subscription_list_equivalent": [
+        {
+          "kind": "point",
+          "label": "Antigravity",
+          "prev_7d_daily_avg_usd": 0.0,
+          "route": "antigravity",
+          "today_usd": 0.0
+        },
+        {
+          "kind": "point",
+          "label": "Codex",
+          "prev_7d_daily_avg_usd": 0.0,
+          "route": "codex",
+          "today_usd": 0.0
+        },
+        {
+          "kind": "point",
+          "label": "Copilot",
+          "prev_7d_daily_avg_usd": 0.0,
+          "route": "copilot",
+          "today_usd": 0.0
+        },
+        {
+          "kind": "range",
+          "label": "Kiro",
+          "prev_7d_daily_avg_usd_max": 0.0,
+          "prev_7d_daily_avg_usd_min": 0.0,
+          "route": "kiro",
+          "today_usd_max": 0.0,
+          "today_usd_min": 0.0
+        }
+      ],
+      "subscription_plans": [
+        {
+          "daily_amortized_usd": 8.064516129032258,
+          "label": "Google AI Ultra",
+          "monthly_usd": 250.0,
+          "provider": "google_ai_ultra",
+          "status": "recorded"
+        },
+        {
+          "daily_amortized_usd": null,
+          "label": "Copilot",
+          "monthly_usd": null,
+          "provider": "copilot",
+          "status": "price_not_recorded"
+        },
+        {
+          "daily_amortized_usd": null,
+          "label": "Kiro",
+          "monthly_usd": null,
+          "provider": "kiro",
+          "status": "price_not_recorded"
+        },
+        {
+          "daily_amortized_usd": null,
+          "label": "Codex",
+          "monthly_usd": null,
+          "provider": "codex",
+          "status": "price_not_recorded"
+        }
+      ]
+    },
+    "buckets": {
+      "daily_90d": [],
+      "hourly_48h": []
+    },
+    "by_harness_model": [],
+    "by_lane": [],
+    "by_route": [],
+    "by_scope": [],
+    "by_scope_model": [],
+    "completeness": {
+      "alerts": {
+        "claude_silent_over_24h_with_t3_runs": false,
+        "kiro_silent_over_24h_with_t3_runs": false,
+        "unpriced_exceeds_5pct": false
+      },
+      "asi_schema_version": 10,
+      "by_host_provider": [],
+      "generated_at_utc": "2026-12-03T12:00:00.000Z",
+      "pricing_24h": {
+        "priced_steps": 0,
+        "priced_tokens": 0,
+        "total_tokens": 0,
+        "unpriced_pct": 0.0,
+        "unpriced_steps": 0,
+        "unpriced_tokens": 0
+      },
+      "schema": "semon-analytics-completeness/v1",
+      "snapshot": "1",
+      "sources": {
+        "antigravity": {
+          "lag_minutes": null,
+          "last_ingest_utc": null
+        },
+        "claude": {
+          "lag_minutes": null,
+          "last_ingest_utc": null
+        },
+        "codex": {
+          "lag_minutes": null,
+          "last_ingest_utc": null
+        },
+        "kiro": {
+          "lag_minutes": null,
+          "last_ingest_utc": null
+        },
+        "t3": {
+          "lag_minutes": null,
+          "last_ingest_utc": null
+        }
+      },
+      "t3_sources": []
+    },
+    "date_utc": "2027-01-03",
+    "digest": {
+      "eod_note": "End-of-day projection needs activity (step or Antigravity turn) at or after 00:10 UTC on the target date.",
+      "kiro_range": {
+        "by_day": {},
+        "excluded_from_ratio": true,
+        "prev_7d_daily_tokens": 0.0,
+        "prev_7d_daily_usd_midpoint": 0.0,
+        "prev_7d_daily_usd_range": [
+          0.0,
+          0.0
+        ],
+        "today_tokens": 0,
+        "today_usd_midpoint": 0.0,
+        "today_usd_range": [
+          0.0,
+          0.0
+        ]
+      },
+      "markdown_lines": [
+        "Today · 0 tokens · 0.00% priced (0.00% exact, 0.00% proxy, 0.00% range)",
+        "Previous 7 days · 0 tokens · 0.00% priced (0.00% exact, 0.00% proxy, 0.00% range)",
+        "Metered cash (access=api): today unavailable · prev 7d unavailable",
+        "Subscription plan cost: Google AI Ultra $8.06/day ($250.00/mo) · Copilot, Kiro, Codex: price not recorded",
+        "Subscription usage (list-equivalent): Antigravity $0.00 · Codex $0.00 · Copilot $0.00 · Kiro $0.00–$0.00",
+        "Quota headroom: unavailable",
+        "End-of-day projection needs activity (step or Antigravity turn) at or after 00:10 UTC on the target date.",
+        "cache_unknown cost band: today $0.00–$0.00 · prev 7d $0.00–$0.00/day.",
+        "Top drivers: none"
+      ]
+    },
+    "evaluated_at": "2027-01-03T00:01:00.000Z",
+    "freshness": {
+      "date_utc": "2027-01-03",
+      "elapsed_day_fraction": null,
+      "generated_at_utc": "2026-12-03T12:00:00.000Z",
+      "latest_activity_utc": null,
+      "latest_step_utc": null,
+      "latest_turn_utc": null
+    },
+    "generated_at": "2027-01-03T00:01:02.000Z",
+    "generated_at_utc": "2026-12-03T12:00:00.000Z",
+    "hourly_attribution": [],
+    "overlay_as_of": null,
+    "overlay_reason": "unconfigured",
+    "pricing_coverage": {
+      "prev_7d": {
+        "by_method": {},
+        "exact_pct": 0.0,
+        "exact_tokens": 0,
+        "priced_pct": 0.0,
+        "priced_tokens": 0,
+        "proxy_pct": 0.0,
+        "proxy_tokens": 0,
+        "range_pct": 0.0,
+        "range_tokens": 0,
+        "total_tokens": 0,
+        "unpriced_by_cause": {
+          "alias": 0,
+          "antigravity_unpriced": 0,
+          "cache_unknown": 0,
+          "haiku_long_context": 0,
+          "missing_rate": 0,
+          "unmatched_gateway_id": 0
+        },
+        "unpriced_pct": 0.0,
+        "unpriced_tokens": 0
+      },
+      "today": {
+        "by_method": {},
+        "exact_pct": 0.0,
+        "exact_tokens": 0,
+        "priced_pct": 0.0,
+        "priced_tokens": 0,
+        "proxy_pct": 0.0,
+        "proxy_tokens": 0,
+        "range_pct": 0.0,
+        "range_tokens": 0,
+        "total_tokens": 0,
+        "unpriced_by_cause": {
+          "alias": 0,
+          "antigravity_unpriced": 0,
+          "cache_unknown": 0,
+          "haiku_long_context": 0,
+          "missing_rate": 0,
+          "unmatched_gateway_id": 0
+        },
+        "unpriced_pct": 0.0,
+        "unpriced_tokens": 0
+      }
+    },
+    "quota_headroom": [],
+    "refresh_interval_seconds": 300,
+    "schema": "semon-analytics-spend/v2",
+    "served_from": "published_snapshot",
+    "snapshot": "1",
+    "snapshot_age_seconds": 2635262,
+    "stale": true,
+    "stale_after_seconds": 900,
+    "top_drivers_today": [],
+    "totals": {
+      "24h": {
+        "antigravity_list_usd": 0.0,
+        "cache_unknown_steps": 0,
+        "cache_unknown_tokens": 0,
+        "cache_unknown_usd_range": null,
+        "combined_usd": 0.0,
+        "estimate_components": {
+          "metered_proxy_usd": 0.0,
+          "subscription_list_usd": 0.0
+        },
+        "estimate_usd": 0.0,
+        "exact_plus_proxy_usd": 0.0,
+        "exact_usd": 0.0,
+        "metered_exact_plus_proxy_usd": 0.0,
+        "metered_exact_usd": 0.0,
+        "priced_steps": 0,
+        "total_tokens": 0,
+        "unpriced_steps": 0,
+        "unpriced_tokens": 0,
+        "verified_usd": 0.0,
+        "window": {
+          "as_of": "2026-12-03T12:00:00.000Z",
+          "end": "2026-12-03T12:00:00.000Z",
+          "kind": "rolling",
+          "start": "2026-12-02T12:00:00.000Z",
+          "tz": "UTC"
+        }
+      },
+      "30d": {
+        "antigravity_list_usd": 0.0,
+        "cache_unknown_steps": 0,
+        "cache_unknown_tokens": 0,
+        "cache_unknown_usd_range": null,
+        "combined_usd": 0.0,
+        "estimate_components": {
+          "metered_proxy_usd": 0.0,
+          "subscription_list_usd": 0.0
+        },
+        "estimate_usd": 0.0,
+        "exact_plus_proxy_usd": 0.0,
+        "exact_usd": 0.0,
+        "metered_exact_plus_proxy_usd": 0.0,
+        "metered_exact_usd": 0.0,
+        "priced_steps": 0,
+        "total_tokens": 0,
+        "unpriced_steps": 0,
+        "unpriced_tokens": 0,
+        "verified_usd": 0.0,
+        "window": {
+          "as_of": "2026-12-03T12:00:00.000Z",
+          "end": "2026-12-03T12:00:00.000Z",
+          "kind": "rolling",
+          "start": "2026-11-03T12:00:00.000Z",
+          "tz": "UTC"
+        }
+      },
+      "7d": {
+        "antigravity_list_usd": 0.0,
+        "cache_unknown_steps": 0,
+        "cache_unknown_tokens": 0,
+        "cache_unknown_usd_range": null,
+        "combined_usd": 0.0,
+        "estimate_components": {
+          "metered_proxy_usd": 0.0,
+          "subscription_list_usd": 0.0
+        },
+        "estimate_usd": 0.0,
+        "exact_plus_proxy_usd": 0.0,
+        "exact_usd": 0.0,
+        "metered_exact_plus_proxy_usd": 0.0,
+        "metered_exact_usd": 0.0,
+        "priced_steps": 0,
+        "total_tokens": 0,
+        "unpriced_steps": 0,
+        "unpriced_tokens": 0,
+        "verified_usd": 0.0,
+        "window": {
+          "as_of": "2026-12-03T12:00:00.000Z",
+          "end": "2026-12-03T12:00:00.000Z",
+          "kind": "rolling",
+          "start": "2026-11-26T12:00:00.000Z",
+          "tz": "UTC"
+        }
+      },
+      "eod_projection": {
+        "elapsed_day_fraction": null,
+        "exact_plus_proxy_prev_7d_daily_usd": 0.0,
+        "exact_plus_proxy_projected_eod_usd": null,
+        "exact_plus_proxy_projected_vs_7d_ratio": null,
+        "exact_prev_7d_daily_usd": 0.0,
+        "exact_projected_eod_usd": null,
+        "exact_projected_vs_7d_ratio": null
+      },
+      "prev_7d": {
+        "antigravity_list_usd": 0.0,
+        "cache_unknown_steps": 0,
+        "cache_unknown_tokens": 0,
+        "cache_unknown_usd_range": null,
+        "combined_usd": 0.0,
+        "daily_avg": {
+          "combined_usd": 0.0,
+          "estimate_usd": 0.0,
+          "exact_plus_proxy_usd": 0.0,
+          "metered_exact_plus_proxy_usd": 0.0,
+          "verified_usd": 0.0
+        },
+        "days": 7,
+        "estimate_components": {
+          "metered_proxy_usd": 0.0,
+          "subscription_list_usd": 0.0
+        },
+        "estimate_usd": 0.0,
+        "exact_plus_proxy_usd": 0.0,
+        "exact_usd": 0.0,
+        "metered_exact_plus_proxy_usd": 0.0,
+        "metered_exact_usd": 0.0,
+        "priced_steps": 0,
+        "total_tokens": 0,
+        "unpriced_steps": 0,
+        "unpriced_tokens": 0,
+        "verified_usd": 0.0,
+        "window": {
+          "as_of": "2026-12-03T12:00:00.000Z",
+          "end": "2027-01-03T00:00:00.000Z",
+          "kind": "calendar",
+          "start": "2026-12-27T00:00:00.000Z",
+          "tz": "UTC"
+        }
+      },
+      "same_time_yesterday": {
+        "antigravity_list_usd": 0.0,
+        "cache_unknown_steps": 0,
+        "cache_unknown_tokens": 0,
+        "cache_unknown_usd_range": null,
+        "combined_usd": 0.0,
+        "estimate_components": {
+          "metered_proxy_usd": 0.0,
+          "subscription_list_usd": 0.0
+        },
+        "estimate_usd": 0.0,
+        "exact_plus_proxy_usd": 0.0,
+        "exact_usd": 0.0,
+        "metered_exact_plus_proxy_usd": 0.0,
+        "metered_exact_usd": 0.0,
+        "priced_steps": 0,
+        "total_tokens": 0,
+        "unpriced_steps": 0,
+        "unpriced_tokens": 0,
+        "verified_usd": 0.0,
+        "window": {
+          "as_of": "2026-12-03T12:00:00.000Z",
+          "end": "2026-12-02T12:00:00.000Z",
+          "kind": "calendar",
+          "start": "2027-01-02T00:00:00.000Z",
+          "tz": "UTC"
+        }
+      },
+      "today": {
+        "antigravity_list_usd": 0.0,
+        "cache_unknown_steps": 0,
+        "cache_unknown_tokens": 0,
+        "cache_unknown_usd_range": null,
+        "combined_usd": 0.0,
+        "estimate_components": {
+          "metered_proxy_usd": 0.0,
+          "subscription_list_usd": 0.0
+        },
+        "estimate_usd": 0.0,
+        "exact_plus_proxy_usd": 0.0,
+        "exact_usd": 0.0,
+        "metered_exact_plus_proxy_usd": 0.0,
+        "metered_exact_usd": 0.0,
+        "priced_steps": 0,
+        "total_tokens": 0,
+        "unpriced_steps": 0,
+        "unpriced_tokens": 0,
+        "verified_usd": 0.0,
+        "window": {
+          "as_of": "2026-12-03T12:00:00.000Z",
+          "end": "2026-12-03T12:00:00.000Z",
+          "kind": "calendar",
+          "start": "2027-01-03T00:00:00.000Z",
+          "tz": "UTC"
+        }
+      }
+    },
+    "window": {
+      "as_of": "2026-12-03T12:00:00.000Z",
+      "buckets": [],
+      "by_harness_model": [],
+      "by_lane": [],
+      "by_scope": [],
+      "current": {
+        "antigravity_list_usd": 0.0,
+        "cache_unknown_steps": 0,
+        "cache_unknown_tokens": 0,
+        "cache_unknown_usd_range": null,
+        "exact_plus_proxy_usd": 0.0,
+        "exact_usd": 0.0,
+        "metered_exact_plus_proxy_usd": 0.0,
+        "metered_exact_usd": 0.0,
+        "priced_steps": 0,
+        "total_tokens": 0,
+        "unpriced_steps": 0,
+        "unpriced_tokens": 0
+      },
+      "end": "2026-12-03T12:00:00.000Z",
+      "from_date": "2026-12-28",
+      "granularity": "day",
+      "kind": "calendar",
+      "prior_comparable": {
+        "antigravity_list_usd": 0.0,
+        "cache_unknown_steps": 0,
+        "cache_unknown_tokens": 0,
+        "cache_unknown_usd_range": null,
+        "exact_plus_proxy_usd": 0.0,
+        "exact_usd": 0.0,
+        "metered_exact_plus_proxy_usd": 0.0,
+        "metered_exact_usd": 0.0,
+        "priced_steps": 0,
+        "total_tokens": 0,
+        "unpriced_steps": 0,
+        "unpriced_tokens": 0
+      },
+      "range": "7d",
+      "start": "2026-12-28T00:00:00.000Z",
+      "to_date": "2027-01-03",
+      "tz": "UTC"
+    }
+  },
+  "route_inputs": {
+    "prev_7d": [],
+    "route_steps": {
+      "sessions": null,
+      "step_count": 0
+    },
+    "today": []
+  },
+  "schema_version": 1
+}
