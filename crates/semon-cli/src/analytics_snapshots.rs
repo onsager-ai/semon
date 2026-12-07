@@ -34,7 +34,10 @@ pub(crate) fn freshness(mut payload: Value, now: i64, as_of: i64) -> Value {
     payload
 }
 
-pub(crate) fn try_live(lock: &Mutex<()>, busy: impl FnOnce() -> Value) -> Result<MutexGuard<'_, ()>, Value> {
+pub(crate) fn try_live(
+    lock: &Mutex<()>,
+    busy: impl FnOnce() -> Value,
+) -> Result<MutexGuard<'_, ()>, Value> {
     lock.try_lock().map_err(|_| busy())
 }
 
@@ -112,7 +115,11 @@ pub(crate) fn publish<T: Serialize>(
 }
 
 pub(crate) fn stamp(root: &Path, dir: &Path, path: &Path) -> io::Result<FileStamp> {
-    for dir in [&root.join("analytics"), &root.join("analytics/published"), dir] {
+    for dir in [
+        &root.join("analytics"),
+        &root.join("analytics/published"),
+        dir,
+    ] {
         if !fs::symlink_metadata(dir)?.is_dir() {
             return Err(io::ErrorKind::InvalidData.into());
         }

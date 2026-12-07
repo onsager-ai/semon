@@ -2136,7 +2136,8 @@ fn context_alerts_serve_canonical_files_and_use_the_matched_watermark_for_live_f
             .lines()
             .filter_map(|line| {
                 let (name, value) = line.split_once(':')?;
-                name.eq_ignore_ascii_case("cache-control").then(|| value.trim())
+                name.eq_ignore_ascii_case("cache-control")
+                    .then(|| value.trim())
             })
             .collect();
         assert_eq!(headers, [cache]);
@@ -2145,11 +2146,20 @@ fn context_alerts_serve_canonical_files_and_use_the_matched_watermark_for_live_f
     assert_eq!(receiver.request("GET", ROUTE, local, None).status, 403);
     let cookie = format!("Cookie: semon_session={id}.{}", secret.expose());
     assert_eq!(
-        receiver.request_with_headers("GET", ROUTE, local, [cookie.as_str()]).status,
+        receiver
+            .request_with_headers("GET", ROUTE, local, [cookie.as_str()])
+            .status,
         403
     );
     assert_eq!(
-        receiver.request("GET", &format!("{ROUTE}?%74={}", secret.expose()), local, token).status,
+        receiver
+            .request(
+                "GET",
+                &format!("{ROUTE}?%74={}", secret.expose()),
+                local,
+                token
+            )
+            .status,
         403
     );
     for suffix in ["?limit=201", "?window=7d&window=24h", "?unknown=value"] {
@@ -2187,7 +2197,13 @@ fn context_alerts_serve_canonical_files_and_use_the_matched_watermark_for_live_f
 
     successful(
         home.command(SEMON)
-            .args(["analytics", "materialize", "--all", "--publish-context-alerts", "--cache"])
+            .args([
+                "analytics",
+                "materialize",
+                "--all",
+                "--publish-context-alerts",
+                "--cache",
+            ])
             .arg(&cache)
             .env("SEMON_PRICING_REFRESH", "off")
             .output()
@@ -2197,12 +2213,21 @@ fn context_alerts_serve_canonical_files_and_use_the_matched_watermark_for_live_f
     assert_eq!(published["stale"], false);
     let same_window = check(&filtered, 200, "no-store");
     assert_eq!(same_window["served_from"], "live_query");
-    for key in ["as_of", "window", "thresholds", "summary", "coverage", "sessions", "compactions"] {
+    for key in [
+        "as_of",
+        "window",
+        "thresholds",
+        "summary",
+        "coverage",
+        "sessions",
+        "compactions",
+    ] {
         assert_eq!(same_window[key], published[key], "{key}");
     }
     let stamp = analytics.join("materialize-watermark.json");
     let mut mismatched: Value = serde_json::from_slice(&fs::read(&stamp).unwrap()).unwrap();
-    mismatched["manifest_generation"] = json!(mismatched["manifest_generation"].as_u64().unwrap() + 1);
+    mismatched["manifest_generation"] =
+        json!(mismatched["manifest_generation"].as_u64().unwrap() + 1);
     fs::write(&stamp, serde_json::to_vec(&mismatched).unwrap()).unwrap();
     let fallback_clock = check(&filtered, 200, "no-store");
     assert_eq!(fallback_clock["as_of"], fallback_clock["evaluated_at"]);

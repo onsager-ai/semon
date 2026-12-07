@@ -10,7 +10,8 @@ const AS_OF: &str = "2026-01-02T12:00:00.000Z";
 
 fn fixture() -> Connection {
     let db = Connection::open_in_memory().unwrap();
-    db.execute_batch(include_str!("context_alerts_fixture.sql")).unwrap();
+    db.execute_batch(include_str!("context_alerts_fixture.sql"))
+        .unwrap();
     db
 }
 
@@ -105,7 +106,10 @@ fn filters_resolved_hosts_and_latest_context_before_counting_and_capping() {
     assert_eq!(capped["compactions"].as_array().unwrap().len(), 1);
     assert_eq!(capped["summary"]["alerting_sessions"], 2);
     assert_eq!(capped["summary"]["compactions"], 5);
-    assert_eq!(capped["sessions"][0]["last_compaction"]["compaction_uid"], "c-codex");
+    assert_eq!(
+        capped["sessions"][0]["last_compaction"]["compaction_uid"],
+        "c-codex"
+    );
     assert_eq!(capped["compactions"][0]["compaction_uid"], "c-c");
 
     let managed = query_rows(&db, &args(&[("harness", "antigravity")]).unwrap());
@@ -122,7 +126,8 @@ fn filters_resolved_hosts_and_latest_context_before_counting_and_capping() {
 fn storm_stops_at_the_closed_boundary_and_early_math_accepts_bigints() {
     let db = fixture();
     db.execute_batch(
-        "UPDATE fact_compaction SET ts = ts + INTERVAL '1 millisecond' WHERE compaction_uid = 'c-c';
+        "UPDATE fact_compaction SET ts = TIMESTAMPTZ '2026-01-02T11:55:00.001Z'
+         WHERE compaction_uid = 'c-c';
          UPDATE fact_compaction SET pre_tokens = 9223372036854775807 WHERE compaction_uid = 'c-b';",
     )
     .unwrap();
@@ -140,11 +145,17 @@ fn renders_both_goldens_and_validates_the_wire_schema() {
     manifest.generation = 1;
     let analytics = root.path().join("analytics");
     fs::create_dir(&analytics).unwrap();
-    fs::write(analytics.join("manifest.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
+    fs::write(
+        analytics.join("manifest.json"),
+        serde_json::to_vec(&manifest).unwrap(),
+    )
+    .unwrap();
     let lock = WriterLock::acquire(root.path()).unwrap();
     let as_of = millis(AS_OF).unwrap();
     lock.write_materialize_watermark(as_of).unwrap();
-    let watermark = MaterializeWatermark::matched(root.path(), &manifest).unwrap().unwrap();
+    let watermark = MaterializeWatermark::matched(root.path(), &manifest)
+        .unwrap()
+        .unwrap();
     let reports = Range::ALL
         .into_iter()
         .map(|range| (range, query_rows(&db, &Params::canonical(range))))
@@ -156,20 +167,34 @@ fn renders_both_goldens_and_validates_the_wire_schema() {
     ))
     .unwrap();
     for (range, expected) in Range::ALL.into_iter().zip([DAY, WEEK]) {
-        let actual: Value = serde_json::from_slice(&fs::read(dir.join(range.file())).unwrap()).unwrap();
+        let actual: Value =
+            serde_json::from_slice(&fs::read(dir.join(range.file())).unwrap()).unwrap();
         let expected: Value = serde_json::from_str(expected).unwrap();
         assert_eq!(actual, expected, "{}", range.label());
         let envelope: Envelope = serde_json::from_value(actual.clone()).unwrap();
         assert_eq!(envelope.validate(range), Some(as_of));
-        assert!(crate::test_json_schema::matches_schema(&actual["payload"], &schema, &schema));
-        let stored = Published::default().serve(root.path(), range, as_of + 6000).unwrap();
+        assert!(crate::test_json_schema::matches_schema(
+            &actual["payload"],
+            &schema,
+            &schema
+        ));
+        let stored = Published::default()
+            .serve(root.path(), range, as_of + 6000)
+            .unwrap();
         assert_eq!(stored, actual["payload"]);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            assert_eq!(fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
             assert_eq!(
-                fs::metadata(dir.join(range.file())).unwrap().permissions().mode() & 0o777,
+                fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+            assert_eq!(
+                fs::metadata(dir.join(range.file()))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
                 0o600
             );
         }
@@ -215,12 +240,19 @@ fn limits_live_admission_to_one_and_keeps_canonical_reads_independent() {
     let cache = Published::default();
     let held = cache.live().unwrap();
     std::thread::scope(|scope| {
-        scope.spawn(|| {
-            let error = cache.live().err().unwrap();
-            assert_eq!(error["error"]["code"], "capability_unavailable");
-            assert_eq!(error["error"]["detail"], "store_busy");
-            assert!(cache.serve(root.path(), Range::Day, millis(AS_OF).unwrap()).is_ok());
-        }).join().unwrap();
+        scope
+            .spawn(|| {
+                let error = cache.live().err().unwrap();
+                assert_eq!(error["error"]["code"], "capability_unavailable");
+                assert_eq!(error["error"]["detail"], "store_busy");
+                assert!(
+                    cache
+                        .serve(root.path(), Range::Day, millis(AS_OF).unwrap())
+                        .is_ok()
+                );
+            })
+            .join()
+            .unwrap();
     });
     drop(held);
     assert!(cache.live().is_ok());

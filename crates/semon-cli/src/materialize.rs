@@ -163,7 +163,9 @@ pub(crate) fn publish_requested(
         }
         let label = report.label();
         if complete_at.is_none() {
-            return Err(format!("{label} publication needs a complete materialization"));
+            return Err(format!(
+                "{label} publication needs a complete materialization"
+            ));
         }
         if !report.publish(&publisher, root, lock_wait, stop, || true)? {
             return Err(format!(
@@ -234,7 +236,9 @@ pub(crate) fn run_received(
             [args.publish_spend, args.publish_context_alerts],
             &run.root,
             run.local.cache.clone(),
-            run.machines.as_ref().map(|machines| machines.dir().to_owned()),
+            run.machines
+                .as_ref()
+                .map(|machines| machines.dir().to_owned()),
             args.lock_wait,
             &stop,
             complete_at,

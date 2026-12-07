@@ -13,9 +13,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::{
-    analytics_api::FileStamp, analytics_magpie, analytics_spend::RouteInputs,
+    analytics_api::FileStamp,
+    analytics_magpie,
     analytics_snapshots::{self as snapshots, REFRESH_INTERVAL, freshness, millis},
-    analytics_spend_window::Window, asi_error,
+    analytics_spend::RouteInputs,
+    analytics_spend_window::Window,
+    asi_error,
 };
 
 const SCHEMA: &str = "semon-analytics-spend/v2";
@@ -168,7 +171,9 @@ pub(crate) fn publish<'a>(
     snapshots::publish(
         root,
         "spend",
-        envelopes.into_iter().map(|(key, value)| (key.file(), value)),
+        envelopes
+            .into_iter()
+            .map(|(key, value)| (key.file(), value)),
         MAX_SNAPSHOT_BYTES,
     )
 }

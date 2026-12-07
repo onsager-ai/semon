@@ -67,10 +67,11 @@ impl Range {
     }
 
     fn start(self, as_of: i64) -> i64 {
-        as_of - match self {
-            Self::Day => DAY_MS,
-            Self::Week => 7 * DAY_MS,
-        }
+        as_of
+            - match self {
+                Self::Day => DAY_MS,
+                Self::Week => 7 * DAY_MS,
+            }
     }
 
     fn window(self, as_of: i64) -> Option<Value> {
@@ -106,7 +107,13 @@ impl Params {
     pub(crate) fn parse(params: &BTreeMap<String, String>) -> Result<Self, Value> {
         let mut args = Self::canonical(Range::Day);
         for (key, value) in params {
-            let invalid = || asi_error("invalid_argument", "Invalid context alert parameter", "request");
+            let invalid = || {
+                asi_error(
+                    "invalid_argument",
+                    "Invalid context alert parameter",
+                    "request",
+                )
+            };
             match key.as_str() {
                 "window" => {
                     args.range = match value.as_str() {
@@ -120,9 +127,8 @@ impl Params {
                     args.harness = Some(value.clone());
                 }
                 "min_context_tokens" => {
-                    args.min_context_tokens = Some(
-                        value.parse().ok().filter(|&n| n >= 0).ok_or_else(invalid)?,
-                    );
+                    args.min_context_tokens =
+                        Some(value.parse().ok().filter(|&n| n >= 0).ok_or_else(invalid)?);
                 }
                 "limit" => {
                     args.limit = Some(
@@ -148,11 +154,6 @@ impl Params {
 
     pub(crate) fn request(&self, as_of: i64, hosts: BTreeMap<&str, String>) -> Request {
         let start = self.range.start(as_of);
-        let hosts: Vec<_> = hosts
-            .into_iter()
-            .filter(|(_, host)| !host.trim().is_empty())
-            .map(|(machine_key, host)| json!({"machine_key": machine_key, "host": host}))
-            .collect();
         let mut request = Request::new(SQL);
         request.params = vec![
             json!(dt_from_ms(Some(start))),
@@ -250,16 +251,18 @@ fn coverage(counts: [u64; 4]) -> Value {
         HARNESSES
             .into_iter()
             .zip(counts)
-            .map(|((key, context_measurement, compaction_detection), observed_sessions)| {
-                (
-                    key.into(),
-                    json!({
-                        "context_measurement": context_measurement,
-                        "compaction_detection": compaction_detection,
-                        "observed_sessions": observed_sessions,
-                    }),
-                )
-            })
+            .map(
+                |((key, context_measurement, compaction_detection), observed_sessions)| {
+                    (
+                        key.into(),
+                        json!({
+                            "context_measurement": context_measurement,
+                            "compaction_detection": compaction_detection,
+                            "observed_sessions": observed_sessions,
+                        }),
+                    )
+                },
+            )
             .collect(),
     )
 }
@@ -285,7 +288,8 @@ fn assemble(result: QueryResult) -> Option<Value> {
         copilot,
         session_rows,
         compaction_rows,
-    ] = row.as_slice() else {
+    ] = row.as_slice()
+    else {
         return None;
     };
     let summary = SUMMARY_FIELDS
@@ -348,7 +352,8 @@ impl Envelope {
         let generated = millis(&self.generated_at)?;
         let body = &self.payload;
         let summary = body["summary"].as_object()?;
-        let observations = HARNESSES.map(|(key, _, _)| body["coverage"][key]["observed_sessions"].as_u64());
+        let observations =
+            HARNESSES.map(|(key, _, _)| body["coverage"][key]["observed_sessions"].as_u64());
         if self.schema_version != 1
             || body.as_object()?.len() != 16
             || body["schema"] != SCHEMA
@@ -365,7 +370,9 @@ impl Envelope {
             || body["window"] != range.window(as_of)?
             || body["thresholds"] != thresholds()
             || summary.len() != SUMMARY_FIELDS.len()
-            || !SUMMARY_FIELDS.iter().all(|&key| summary.get(key).and_then(Value::as_u64).is_some())
+            || !SUMMARY_FIELDS
+                .iter()
+                .all(|&key| summary.get(key).and_then(Value::as_u64).is_some())
             || body["coverage"] != coverage(observations.map(|count| count.unwrap_or_default()))
         {
             return None;
@@ -378,8 +385,14 @@ impl Envelope {
         if sessions.iter().any(|session| {
             session.alert_reasons.is_empty()
                 || !HARNESSES.iter().any(|(key, _, _)| *key == session.harness)
-                || session.latest_context_at.as_deref().is_some_and(|time| !in_window(time))
-                || session.last_compaction.as_ref().is_some_and(|event| !in_window(&event.occurred_at))
+                || session
+                    .latest_context_at
+                    .as_deref()
+                    .is_some_and(|time| !in_window(time))
+                || session
+                    .last_compaction
+                    .as_ref()
+                    .is_some_and(|event| !in_window(&event.occurred_at))
         }) || events.iter().any(|event| !in_window(&event.occurred_at))
         {
             return None;
@@ -430,8 +443,13 @@ pub(crate) fn publish(
             ))
         })
         .collect::<Result<Vec<_>, Value>>()?;
-    snapshots::publish(root, REPORT, envelopes, MAX_SNAPSHOT_BYTES)
-        .map_err(|_| asi_error("internal_error", "Context alert publication failed", "snapshot_write"))
+    snapshots::publish(root, REPORT, envelopes, MAX_SNAPSHOT_BYTES).map_err(|_| {
+        asi_error(
+            "internal_error",
+            "Context alert publication failed",
+            "snapshot_write",
+        )
+    })
 }
 
 struct CachedSnapshot {
@@ -452,7 +470,13 @@ impl Published {
     }
 
     pub(crate) fn serve(&self, root: &Path, range: Range, now: i64) -> Result<Value, Value> {
-        let corrupt = || asi_error("internal_error", "Context alert snapshot unreadable", "snapshot_corrupt");
+        let corrupt = || {
+            asi_error(
+                "internal_error",
+                "Context alert snapshot unreadable",
+                "snapshot_corrupt",
+            )
+        };
         let mut slot = self.slots[range as usize].lock().map_err(|_| corrupt())?;
         let dir = snapshots::directory(root, REPORT);
         let path = dir.join(range.file());

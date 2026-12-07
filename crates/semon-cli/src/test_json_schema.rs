@@ -46,13 +46,13 @@ pub(crate) fn matches_schema(value: &Value, schema: &Value, root: &Value) -> boo
                     .is_none_or(|item| matches_schema(item, schema, root))
             }),
             "additionalProperties" if rule == false => value.as_object().is_none_or(|object| {
-                object.keys().all(|key| schema["properties"].get(key).is_some())
+                object
+                    .keys()
+                    .all(|key| schema["properties"].get(key).is_some())
             }),
-            "items" => value.as_array().is_none_or(|items| {
-                items
-                    .iter()
-                    .all(|item| matches_schema(item, rule, root))
-            }),
+            "items" => value
+                .as_array()
+                .is_none_or(|items| items.iter().all(|item| matches_schema(item, rule, root))),
             "minimum" => value.as_f64().is_none_or(|v| v >= rule.as_f64().unwrap()),
             "minItems" => value
                 .as_array()

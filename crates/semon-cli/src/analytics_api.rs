@@ -1223,8 +1223,7 @@ impl Reports {
             let served_at = Self::clock()?;
             let generated_at = timestamp(served_at).ok_or_else(|| unavailable("clock"))?;
             report["generated_at"] = json!(generated_at);
-            let mut report =
-                crate::analytics_snapshots::freshness(report, served_at, clock.as_of);
+            let mut report = crate::analytics_snapshots::freshness(report, served_at, clock.as_of);
             overlay.apply(&mut report);
             Ok(report)
         })
@@ -1243,7 +1242,10 @@ impl Reports {
         let _live = self.published_context_alerts.live()?;
         let evaluated_at = Self::clock()?;
         let path = self.store_root.join("analytics/manifest.json");
-        if named_file(&path).map_err(|_| unavailable("store"))?.is_none() {
+        if named_file(&path)
+            .map_err(|_| unavailable("store"))?
+            .is_none()
+        {
             return Err(crate::asi_error(
                 "not_materialized",
                 "Analytics report unavailable",
@@ -1298,7 +1300,11 @@ impl Reports {
                 return Ok(false);
             }
             let rows = self
-                .query_context_alerts(&manifest, &ContextParams::canonical(range), watermark.as_of_ms)
+                .query_context_alerts(
+                    &manifest,
+                    &ContextParams::canonical(range),
+                    watermark.as_of_ms,
+                )
                 .map_err(Value::from)?;
             reports.push((range, rows));
         }
@@ -1306,7 +1312,13 @@ impl Reports {
             return Ok(false);
         }
         let generated_at = Self::clock()?;
-        context_alerts::publish(&self.store_root, &watermark, evaluated_at, generated_at, reports)?;
+        context_alerts::publish(
+            &self.store_root,
+            &watermark,
+            evaluated_at,
+            generated_at,
+            reports,
+        )?;
         eprintln!(
             "context_alerts_snapshot_published as_of={} evaluated_at={} generated_at={} manifest_generation={} duration_ms={}",
             watermark.as_of,

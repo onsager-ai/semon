@@ -776,7 +776,9 @@ fn parse_materialize_args(
                 || t3_db.is_some()
                 || (flag == "--publish-context-alerts" && conversations.is_some())
             {
-                return Err(format!("{flag} requires an unbounded native materialize one-shot"));
+                return Err(format!(
+                    "{flag} requires an unbounded native materialize one-shot"
+                ));
             }
         }
     }
