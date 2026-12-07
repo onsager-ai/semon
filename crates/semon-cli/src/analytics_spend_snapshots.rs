@@ -2,11 +2,9 @@
 
 use std::{
     collections::BTreeMap,
-    fs::{self, File, OpenOptions},
-    io::{self, Read, Write},
+    io,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard},
-    time::Duration,
 };
 
 use chrono::DateTime;
@@ -15,15 +13,17 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::{
-    analytics_api::FileStamp, analytics_magpie, analytics_spend::RouteInputs,
-    analytics_spend_window::Window, asi_error,
+    analytics_api::FileStamp,
+    analytics_magpie,
+    analytics_snapshots::{self as snapshots, REFRESH_INTERVAL, freshness, millis},
+    analytics_spend::RouteInputs,
+    analytics_spend_window::Window,
+    asi_error,
 };
 
 const SCHEMA: &str = "semon-analytics-spend/v2";
-const STALE_AFTER_SECONDS: i64 = 900;
 // The envelope carries a rendered report and up to 2 MB of route evidence.
 const MAX_SNAPSHOT_BYTES: u64 = 16 * 1024 * 1024;
-pub(crate) const REFRESH_INTERVAL: Duration = Duration::from_secs(300);
 
 #[derive(Clone, Copy)]
 pub(crate) enum Canonical {
@@ -107,19 +107,6 @@ impl<'a> Envelope<&'a RouteInputs> {
     }
 }
 
-fn millis(stamp: &str) -> Option<i64> {
-    stamp.ends_with('Z').then_some(())?;
-    Some(DateTime::parse_from_rfc3339(stamp).ok()?.timestamp_millis())
-}
-
-pub(crate) fn freshness(mut payload: Value, now: i64, as_of: i64) -> Value {
-    let age = now.saturating_sub(as_of).max(0) / 1000;
-    payload["snapshot_age_seconds"] = json!(age);
-    payload["stale"] = json!(age > STALE_AFTER_SECONDS);
-    payload["stale_after_seconds"] = json!(STALE_AFTER_SECONDS);
-    payload
-}
-
 impl Envelope {
     fn as_of_ms(&self, key: Canonical) -> Option<i64> {
         let as_of = millis(&self.as_of)?;
@@ -174,78 +161,21 @@ impl Envelope {
 }
 
 fn directory(root: &Path) -> PathBuf {
-    root.join("analytics/published/spend")
+    snapshots::directory(root, "spend")
 }
 
-fn sync_dir(path: &Path) -> io::Result<()> {
-    File::open(path)?.sync_all()
-}
-
-fn private_dir(path: &Path) -> io::Result<()> {
-    let mut builder = fs::DirBuilder::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
-    match builder.create(path) {
-        Ok(()) => sync_dir(path.parent().expect("snapshot directory has a parent")),
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-            if !fs::symlink_metadata(path)?.is_dir() {
-                return Err(io::ErrorKind::InvalidData.into());
-            }
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
-            }
-            Ok(())
-        }
-        Err(error) => Err(error),
-    }
-}
-
-/// The caller holds the analytics writer lock. Stage every file before the
-/// first rename so a failed render or temporary write leaves old files intact.
 pub(crate) fn publish<'a>(
     root: &Path,
     envelopes: impl IntoIterator<Item = (Canonical, Envelope<&'a RouteInputs>)>,
 ) -> io::Result<()> {
-    let dir = directory(root);
-    private_dir(&root.join("analytics/published"))?;
-    private_dir(&dir)?;
-    let mut staged = Vec::new();
-    for (key, envelope) in envelopes {
-        let path = dir.join(key.file());
-        let temporary = path.with_extension("json.tmp");
-        match fs::remove_file(&temporary) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
-        }
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let bytes = serde_json::to_vec(&envelope)?;
-        if bytes.len() as u64 > MAX_SNAPSHOT_BYTES {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "spend snapshot too large",
-            ));
-        }
-        let mut file = options.open(&temporary)?;
-        file.write_all(&bytes)?;
-        file.sync_all()?;
-        staged.push((temporary, path));
-    }
-    for (temporary, path) in staged {
-        fs::rename(temporary, path)?;
-    }
-    sync_dir(&dir)
+    snapshots::publish(
+        root,
+        "spend",
+        envelopes
+            .into_iter()
+            .map(|(key, value)| (key.file(), value)),
+        MAX_SNAPSHOT_BYTES,
+    )
 }
 
 struct CachedSnapshot {
@@ -286,7 +216,7 @@ pub(crate) struct PublishedSpend {
 
 impl PublishedSpend {
     pub(crate) fn live(&self) -> Result<MutexGuard<'_, ()>, Value> {
-        self.live_query.try_lock().map_err(|_| {
+        snapshots::try_live(&self.live_query, || {
             asi_error(
                 "store_busy",
                 "A live spend query is already running",
@@ -321,37 +251,11 @@ impl PublishedSpend {
         let dir = directory(root);
         let path = dir.join(key.file());
         let read = || -> io::Result<Arc<CachedSnapshot>> {
-            for dir in [
-                &root.join("analytics"),
-                &root.join("analytics/published"),
-                &dir,
-            ] {
-                if !fs::symlink_metadata(dir)?.is_dir() {
-                    return Err(io::ErrorKind::InvalidData.into());
-                }
-            }
-            let stamp = FileStamp::regular(&fs::symlink_metadata(&path)?)?;
+            let stamp = snapshots::stamp(root, &dir, &path)?;
             if let Some(snapshot) = slot.as_ref().filter(|snapshot| snapshot.stamp == stamp) {
                 return Ok(Arc::clone(snapshot));
             }
-            let mut options = OpenOptions::new();
-            options.read(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-            }
-            let file = options.open(&path)?;
-            let stamp = FileStamp::regular(&file.metadata()?)?;
-            if stamp.len > MAX_SNAPSHOT_BYTES {
-                return Err(io::ErrorKind::InvalidData.into());
-            }
-            let mut bytes = Vec::with_capacity(stamp.len as usize);
-            file.take(MAX_SNAPSHOT_BYTES + 1).read_to_end(&mut bytes)?;
-            if bytes.len() as u64 > MAX_SNAPSHOT_BYTES {
-                return Err(io::ErrorKind::InvalidData.into());
-            }
-            let envelope: Envelope = serde_json::from_slice(&bytes)?;
+            let (stamp, envelope): (_, Envelope) = snapshots::read(&path, MAX_SNAPSHOT_BYTES)?;
             let as_of_ms = envelope.as_of_ms(key).ok_or(io::ErrorKind::InvalidData)?;
             let evaluated_at = millis(&envelope.evaluated_at)
                 .and_then(DateTime::from_timestamp_millis)
@@ -391,6 +295,7 @@ impl PublishedSpend {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     const TODAY: &str = include_str!("../../../docs/reference/fixtures/spend-v2/today-utc.json");
 

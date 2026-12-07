@@ -296,6 +296,59 @@ class SpendTests(unittest.TestCase):
             deploy.verify_spend(probe, RANGE, 5)
 
 
+class ContextAlertsTests(unittest.TestCase):
+    def fixture(self, window="24h"):
+        directory = Path(__file__).resolve().parents[1] / "docs/reference/fixtures/context-alerts-v1"
+        return json.loads((directory / f"{window}-utc.json").read_text())["payload"]
+
+    def test_optional_probes_cover_cold_read_and_canonical_and_live_forms(self):
+        calls = []
+
+        def probe(path, **options):
+            calls.append((path, options))
+            if path == deploy.CHECKPOINTS:
+                return b'{"queryWorkerReady":true}'
+            if options.get("expected_status") == 403:
+                return b""
+            payload = self.fixture("7d" if path.endswith("7d") else "24h")
+            if path.endswith("limit=100"):
+                payload["served_from"] = "live_query"
+            return json.dumps(payload).encode()
+
+        deploy.wait_ready(probe, 5, 5, cold_context_alerts_timeout=1)
+        self.assertEqual([path for path, _ in calls], [deploy.CONTEXT_ALERTS, deploy.CHECKPOINTS])
+        self.assertEqual(calls[0][1]["timeout_secs"], 1)
+        calls.clear()
+        deploy.verify_context_alert_routes(probe, 5)
+        self.assertEqual(calls, [
+            (deploy.CONTEXT_ALERTS, {"timeout_secs": 5, "cache_control": "max-age=300"}),
+            (deploy.CONTEXT_ALERTS + "?window=24h", {"timeout_secs": 5, "cache_control": "max-age=300"}),
+            (deploy.CONTEXT_ALERTS + "?window=7d", {"timeout_secs": 5, "cache_control": "max-age=300"}),
+            (deploy.CONTEXT_ALERTS, {"timeout_secs": 5, "expected_status": 403, "bearer": False}),
+            (deploy.CONTEXT_ALERTS + "?t=invalid", {"timeout_secs": 5, "expected_status": 403}),
+            (deploy.CONTEXT_ALERTS + "?limit=100", {"timeout_secs": 5, "cache_control": "no-store"}),
+        ])
+
+    def test_rejects_stale_fallback_and_wrong_window(self):
+        report = self.fixture()
+        report["stale"] = True
+        probe = Mock(return_value=json.dumps(report).encode())
+        with self.assertRaisesRegex(deploy.DeployError, "stale or has invalid freshness"):
+            deploy.verify_context_alerts(probe, deploy.CONTEXT_ALERTS, 1, "24h")
+        report["stale"] = False
+        report["window"]["end"] = report["evaluated_at"]
+        probe.return_value = json.dumps(report).encode()
+        with self.assertRaisesRegex(deploy.DeployError, "incorrect declared bounds"):
+            deploy.verify_context_alerts(probe, deploy.CONTEXT_ALERTS, 1, "24h")
+
+    def test_anonymous_probe_omits_authorization(self):
+        with patch.object(deploy, "build_opener"):
+            probe = deploy.HttpProbe(BASE, TOKEN)
+            probe.opener.open.side_effect = http_error(403, b"{}")
+            probe(deploy.CONTEXT_ALERTS, expected_status=403, bearer=False)
+            self.assertIsNone(probe.opener.open.call_args.args[0].get_header("Authorization"))
+
+
 class RunningBinaryTests(unittest.TestCase):
     def test_rejects_invalid_executable_path_or_checksum(self):
         binary = Path("/srv/bin/semon")
