@@ -169,7 +169,7 @@ WITH /* projected usage */ reported_hosts AS (
         CASE WHEN cache_unknown AND tokens > 0 AND (NOT gateway OR is_openai_family)
                   AND low IS NOT NULL AND high IS NOT NULL THEN 'range'
              WHEN estimate IS NULL THEN 'unpriced'
-             WHEN ascribed IS NULL OR gateway OR (is_turn AND NOT executed) THEN 'proxy:' || native_model
+             WHEN ascribed IS NULL OR gateway OR is_alias OR (is_turn AND NOT executed) THEN 'proxy:' || native_model
              ELSE 'exact' END AS method,
         CASE WHEN is_turn THEN 'antigravity_unpriced'
              WHEN cache_unknown THEN 'cache_unknown'

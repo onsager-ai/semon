@@ -5,20 +5,20 @@
     )) AS host
     FROM dim_session s LEFT JOIN dim_machine m ON m.machine_key = s.machine_key CROSS JOIN bounds
 ), observations AS (
-    SELECT s.host, s.session_uid,
+    SELECT host, session_uid,
            CASE WHEN s.harness_key = 'claude' AND f.cache_unknown THEN 'kiro' ELSE s.harness_key END AS provider,
            epoch_ms(epoch_ms(f.ts)) AS ts, false AS is_turn,
            f.usage_owner = 'exclusive' AND s.harness_key <> 'antigravity' AS counts_as_activity,
            s.harness_key IN ('codex', 'kiro') OR (s.harness_key = 'claude' AND f.cache_unknown IS NOT NULL)
                AS counts_as_ingest
-    FROM fact_step f JOIN sessions s ON s.session_uid = f.session_uid
-    WHERE f.dt <= CAST($4 AS VARCHAR)
+    FROM fact_step f JOIN sessions s USING (session_uid)
+    WHERE f.dt <= $4::VARCHAR
     UNION ALL
-    SELECT s.host, s.session_uid, 'antigravity', epoch_ms(epoch_ms(t.started_at)), true, true, true
-    FROM fact_turn t JOIN sessions s ON s.session_uid = t.session_uid
+    SELECT host, session_uid, 'antigravity', epoch_ms(epoch_ms(t.started_at)), true, true, true
+    FROM fact_turn t JOIN sessions s USING (session_uid)
     WHERE s.harness_key = 'antigravity' AND t.run_id IS NOT NULL
-      AND t.dt <= CAST($4 AS VARCHAR)
-), recent_activity AS (
+      AND t.dt <= $4::VARCHAR
+), activity AS (
     -- Keep the distinct-session windows exact across daily partitions.
     -- Ingest also includes nonexclusive and future-dated observations.
     SELECT host, provider,
@@ -37,15 +37,5 @@
                active AND ts >= now_utc - INTERVAL '7 days' AS active_7d
         FROM observations o CROSS JOIN bounds
     ) windows
-    GROUP BY host, provider
-), activity AS (
-    SELECT host, provider,
-           sum(sessions_24h) AS sessions_24h, sum(sessions_7d) AS sessions_7d,
-           sum(steps_24h) AS steps_24h, sum(steps_7d) AS steps_7d,
-           sum(turns_24h) AS turns_24h, sum(turns_7d) AS turns_7d,
-           max(last_step) AS last_step, max(last_turn) AS last_turn, max(last_ingest) AS last_ingest
-    FROM (
-        SELECT * FROM recent_activity
-    ) combined
-    GROUP BY host, provider
+    GROUP BY ALL
 )

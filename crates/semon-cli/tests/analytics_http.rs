@@ -752,8 +752,36 @@ fn successful(output: Output) -> Vec<u8> {
 }
 
 fn stable_report(mut value: Value) -> Value {
-    value.as_object_mut().unwrap().remove("generated_at_utc");
+    let report = value.as_object_mut().unwrap();
+    for field in ["as_of", "evaluated_at", "generated_at", "generated_at_utc"] {
+        report.remove(field);
+    }
+    if report.get("overlay_as_of").is_some_and(Value::is_string) {
+        report.remove("overlay_as_of");
+    }
     let completeness = if value["schema"] == "semon-analytics-spend/v2" {
+        let window = value["window"].as_object_mut().unwrap();
+        window.remove("end");
+        window.remove("as_of");
+        for (period, total) in value["totals"].as_object_mut().unwrap() {
+            if let Some(window) = total.get_mut("window").and_then(Value::as_object_mut) {
+                window.remove("as_of");
+                if period != "prev_7d" {
+                    window.remove("end");
+                }
+                if window.get("kind").and_then(Value::as_str) == Some("rolling") {
+                    window.remove("start");
+                }
+            }
+        }
+        if let Some(last) = value["hourly_attribution"]
+            .as_array_mut()
+            .unwrap()
+            .last_mut()
+            && last["partial"] == true
+        {
+            last.as_object_mut().unwrap().remove("end");
+        }
         let freshness = value["freshness"].as_object_mut().unwrap();
         freshness.remove("generated_at_utc");
         freshness.remove("elapsed_day_fraction");

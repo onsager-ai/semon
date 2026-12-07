@@ -11,8 +11,8 @@
     SELECT epoch_ms(requested_at), 't3' FROM fact_t3_run
 ), spend_watermark AS (
     SELECT least(epoch_ms(date_trunc('hour', now_utc) + INTERVAL '1 hour'),
-        min(stamp) FILTER (WHERE stamp > epoch_ms(now_utc)),
-        min(stamp) FILTER (WHERE kind = 'usage' AND stamp > epoch_ms(yesterday_end)) + 86400000,
+        min(stamp) FILTER (WHERE stamp >= epoch_ms(now_utc)) + 1,
+        min(stamp) FILTER (WHERE kind = 'usage' AND stamp >= epoch_ms(yesterday_end)) + 86400001,
         min(stamp) FILTER (WHERE stamp >= epoch_ms(start_24h)) + 86400001,
         min(stamp) FILTER (WHERE stamp >= epoch_ms(start_7d)) + 604800001,
         min(stamp) FILTER (WHERE kind = 'usage' AND stamp >= epoch_ms(start_30d)) + 2592000001,

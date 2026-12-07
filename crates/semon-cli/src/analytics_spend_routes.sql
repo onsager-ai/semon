@@ -4,7 +4,7 @@ WITH route_steps AS (
                       CASE WHEN method = 'range' THEN json_array(low, high)
                            WHEN cache_unknown THEN json_array(NULL, NULL) END) AS row
     FROM spend_usage_cost($2::VARCHAR, $2::VARCHAR, [$2::VARCHAR], $3::VARCHAR, $4::VARCHAR, $2::VARCHAR)
-    WHERE ts BETWEEN CAST($2::VARCHAR AS TIMESTAMP) AND epoch_ms($1::BIGINT)
+    WHERE ts >= CAST($2::VARCHAR AS TIMESTAMP) AND ts < epoch_ms($1::BIGINT)
       AND NOT is_turn AND harness_key IN ('codex', 'claude')
     LIMIT 16001
 ), route_sessions AS (
