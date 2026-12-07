@@ -32,6 +32,7 @@ pub(crate) fn report(
     index_path: &Path,
     store_root: &Path,
     receiver: Option<&Path>,
+    query_worker_ready: bool,
 ) -> Result<Value, Value> {
     let (manifest, updated) = admit_report_store(index_path, store_root, ReportAdmission::Metadata)
         .map_err(|_| unavailable("store"))?
@@ -165,6 +166,7 @@ pub(crate) fn report(
         "observedAt": timestamp(Some(now)),
         "asiSnapshot": manifest.generation.to_string(),
         "storeUpdatedAt": timestamp(updated.and_then(epoch_ms)),
+        "queryWorkerReady": query_worker_ready,
         "sources": rows,
         "inventoryWalks": inventory_walks,
         "alerts": {

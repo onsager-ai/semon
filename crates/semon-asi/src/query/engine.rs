@@ -488,44 +488,64 @@ pub(super) fn execute(
 
 #[cfg(unix)]
 pub(super) struct WarmEngine {
-    root: std::path::PathBuf,
     db: Connection,
-    manifest: Option<Manifest>,
+    snapshot: Option<(std::path::PathBuf, Manifest)>,
     views: BTreeSet<String>,
 }
 
 #[cfg(unix)]
 impl WarmEngine {
-    pub(super) fn new(root: &Path, scratch: &Path) -> Result<Self, Failure> {
+    pub(super) fn new(scratch: &Path) -> Result<Self, Failure> {
         Ok(Self {
-            root: root.to_owned(),
             db: open(scratch, "1GiB")?,
-            manifest: None,
+            snapshot: None,
             views: BTreeSet::new(),
         })
     }
 
+    pub(super) fn prepare<'a>(
+        &mut self,
+        root: &Path,
+        scratch: &Path,
+        queries: impl IntoIterator<Item = &'a str>,
+    ) -> Result<(), Failure> {
+        let manifest = snapshot(root)?;
+        let mut views = BTreeSet::new();
+        for sql in queries {
+            views.extend(ast::check(&self.db, sql)?);
+        }
+        let required = required_views(views);
+        let same_snapshot = self
+            .snapshot
+            .as_ref()
+            .is_some_and(|(path, previous)| path.as_path() == root && previous == &manifest);
+        if !same_snapshot || !required.is_subset(&self.views) {
+            // The allowed path list is part of DuckDB's locked configuration.
+            // Replace the connection before granting access to a new file set.
+            if let Some((path, _)) = &self.snapshot {
+                self.db = open(scratch, "1GiB")?;
+                if path.as_path() != root {
+                    self.views.clear();
+                }
+            }
+            self.views.extend(required);
+            register(&self.db, root, &manifest, &self.views)?;
+            self.snapshot = Some((root.to_owned(), manifest));
+        }
+        Ok(())
+    }
+
     pub(super) fn execute(
         &mut self,
+        root: &Path,
         scratch: &Path,
         request: &Request,
         started: Instant,
     ) -> Result<QueryResult, Failure> {
-        let manifest = snapshot(&self.root)?;
-        let required = required_views(ast::check(&self.db, &request.query)?);
-        if self.manifest.as_ref() != Some(&manifest) || !required.is_subset(&self.views) {
-            // The allowed path list is part of DuckDB's locked configuration.
-            // Replace the connection before granting access to a new file set.
-            if self.manifest.is_some() {
-                self.db = open(scratch, "1GiB")?;
-            }
-            self.views.extend(required);
-            register(&self.db, &self.root, &manifest, &self.views)?;
-            self.manifest = Some(manifest);
-        }
+        self.prepare(root, scratch, [request.query.as_str()])?;
         execute_query(
             &self.db,
-            self.manifest.as_ref().unwrap(),
+            &self.snapshot.as_ref().unwrap().1,
             request,
             started,
             || Ok(()),
@@ -887,28 +907,26 @@ mod provenance_tests {
         store
             .publish(&update(&[("m1/claude/a", 2)], "first", 0))
             .unwrap();
-        let mut engine = WarmEngine::new(root.path(), scratch.path()).unwrap();
+        let mut engine = WarmEngine::new(scratch.path()).unwrap();
         let request = Request::new("SELECT COUNT(*) FROM fact_step");
-        let first = engine
-            .execute(scratch.path(), &request, Instant::now())
+        engine
+            .prepare(root.path(), scratch.path(), [request.query.as_str()])
             .unwrap();
-        assert_eq!(first.rows, vec![vec![json!(2)]]);
         engine
             .db
             .execute_batch("CREATE TEMP TABLE test_connection (id BIGINT)")
             .unwrap();
-        let reused = engine
-            .execute(scratch.path(), &request, Instant::now())
+        let first = engine
+            .execute(root.path(), scratch.path(), &request, Instant::now())
             .unwrap();
-        assert_eq!(first.snapshot, reused.snapshot);
-        assert_eq!(first.rows, reused.rows);
+        assert_eq!(first.rows, vec![vec![json!(2)]]);
         assert!(engine.db.prepare("SELECT * FROM test_connection").is_ok());
 
         store
             .publish(&update(&[("m1/claude/a", 3)], "second", 0))
             .unwrap();
         let refreshed = engine
-            .execute(scratch.path(), &request, Instant::now())
+            .execute(root.path(), scratch.path(), &request, Instant::now())
             .unwrap();
         assert_ne!(first.snapshot, refreshed.snapshot);
         assert_eq!(refreshed.rows, vec![vec![json!(3)]]);

@@ -21,6 +21,10 @@ window, hosts, lanes, quota, and calendar and quota boundaries. After a price
 publication or any other cache miss, the request waits for a fresh result.
 Rolling totals use the query's evaluation time.
 
+The spend detail and route queries each have a 20-second deadline. This gives
+cold queries headroom on CPU-throttled receivers until published analytics
+snapshots land.
+
 | Query parameter | Accepted values |
 | --- | --- |
 | `range` | `today`, `7d`, `30d`, or `90d`. The final date is today in the requested timezone. |

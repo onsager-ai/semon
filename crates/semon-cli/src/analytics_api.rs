@@ -38,6 +38,9 @@ const COMPLETENESS_SQL: &str = concat!(
     include_str!("analytics_report_common.sql"),
     include_str!("analytics_completeness.sql"),
 );
+// Stopgap until published analytics snapshots land. Cold spend queries need
+// headroom on CPU-throttled receivers within the existing CPU quota.
+const SPEND_TIMEOUT_MS: u64 = 20_000;
 pub(crate) const CONFIG_LIMIT: u64 = 128 * 1024;
 pub(crate) const FACTS_LIMIT: u64 = 16 * 1024 * 1024;
 
@@ -968,6 +971,72 @@ impl Reports {
         self
     }
 
+    #[cfg(unix)]
+    pub(crate) fn prewarm_query_worker(&self) {
+        let reports = self.clone();
+        let result = std::thread::Builder::new()
+            .name("semon-worker-prewarm".into())
+            .spawn(move || {
+                if let Err(reason) = reports.prepare_query_worker() {
+                    eprintln!("semon receive: query worker pre-warm failed ({reason})");
+                }
+            });
+        if result.is_err() {
+            eprintln!("semon receive: could not start query worker pre-warm thread");
+        }
+    }
+
+    #[cfg(unix)]
+    fn prepare_query_worker(&self) -> Result<(), String> {
+        let Some(workers) = &self.workers else {
+            return Ok(());
+        };
+        let published = admit_report_store(
+            &self.index_path,
+            &self.store_root,
+            ReportAdmission::Metadata,
+        )
+        .map_err(|_| "store_unavailable")?
+        .is_some();
+        let store = if published {
+            let manifest = self
+                .manifest_cache
+                .load(&self.index_path, &self.store_root, None)
+                .map_err(|_| "store_unavailable")?;
+            let now = Self::clock().map_err(|_| "clock_unavailable")?;
+            let window =
+                Window::parse(&BTreeMap::new(), now).map_err(|_| "invalid_spend_window")?;
+            // Prepare the same views as spend without reading report inputs or executing its SQL.
+            let inputs = SpendInputs {
+                price_fingerprint: 0,
+                spend_fingerprint: 0,
+                hosts: Value::Null,
+                lanes: Value::Null,
+                quota: None,
+            };
+            Some((
+                self.store_root.as_path(),
+                vec![
+                    spend_request(now, &inputs, &manifest, &window).query,
+                    spend_routes_request(now, &inputs, &manifest).query,
+                ],
+            ))
+        } else {
+            None
+        };
+        workers
+            .prewarm(&self.executable, store)
+            .map_err(|failure| failure.error.code)
+    }
+
+    fn query_worker_ready(&self) -> bool {
+        #[cfg(unix)]
+        if let Some(workers) = &self.workers {
+            return workers.is_ready();
+        }
+        true
+    }
+
     pub(crate) fn hostnames<'a>(
         &self,
         manifest: &'a semon_asi::Manifest,
@@ -1267,6 +1336,7 @@ impl ViewerAnalytics for Reports {
             &self.index_path,
             &self.store_root,
             self.machines.as_deref(),
+            self.query_worker_ready(),
         )
     }
 
@@ -1568,7 +1638,7 @@ UNION ALL SELECT epoch_ms(ts), 'activity' FROM observations
         ],
     );
     request.query = compact_spend_sql(&request.query);
-    request.timeout_ms = 10_000;
+    request.timeout_ms = SPEND_TIMEOUT_MS;
     request
 }
 
@@ -1580,14 +1650,16 @@ fn spend_routes_request(now: i64, inputs: &SpendInputs, manifest: &Manifest) -> 
         json!(inputs.hosts.to_string()),
         json!(inputs.lanes.to_string()),
     ];
-    if has_usage_rollups(manifest) {
+    let mut request = if has_usage_rollups(manifest) {
         curated_request(
             &sql.replace("FROM spend_usage_cost(", "FROM spend_projected_usage_cost("),
             params,
         )
     } else {
         curated_request(sql, params)
-    }
+    };
+    request.timeout_ms = SPEND_TIMEOUT_MS;
+    request
 }
 
 fn spend_routes(query: &QueryResult) -> Option<analytics_spend::RoutePayload> {
