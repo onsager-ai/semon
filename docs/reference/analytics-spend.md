@@ -69,8 +69,12 @@ descending token count and ascending scope, harness, and model.
 
 `by_lane`, `window.by_lane`, and `top_drivers_today` are deprecated and scheduled
 for removal after Ostrom Phase 2b switches to roster mapping. Lane attribution
-uses the configured lane map, or the active rows of
-Workbench's `peers.md` when no map is configured. Project matches use T3
+uses the configured lane map first. Set `SEMON_PEERS_FILE` to the absolute
+path of an operator-managed peer registry before starting `semon receive` or
+running `semon analytics spend` to use the registry's active rows when no map
+is configured. The receiver also uses those rows for task and communication
+analytics. The pricing digest script accepts `SEMON_PEERS_FILE`, with
+`--peers-file` taking precedence. Project matches use T3
 workspace evidence. With no T3 workspace, an unknown repository or an
 unassigned peers repository can use a Claude or Codex session's working
 directory from the native index if the origin has a unique observed hostname.

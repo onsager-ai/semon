@@ -2181,7 +2181,7 @@ mod tests {
         assert_eq!(owner_interaction_params("days=1"), Some((1, None)));
         assert_eq!(
             owner_interaction_params("host=hp%2Dcode%2D1&days=90"),
-            Some((90, Some("hp-code-1".to_owned())))
+            Some((90, Some("host-a".to_owned())))
         );
         for query in [
             "days=0",

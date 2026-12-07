@@ -12,7 +12,7 @@ The report leaves the published facts and rate history untouched.
 python3 scripts/pricing/requested_route_pilot.py
 ```
 
-Run on hp-code-2 for the hp-code-2 pilot. The command defaults to the local
+The command defaults to the local
 `semon` on `PATH`, its default ASI cache, and
 `$XDG_STATE_HOME/semon/models-dev-rate-history.json` (or the standard
 `~/.local/state` location). For another origin-local cache, pass `--cache` and
@@ -55,7 +55,7 @@ if it has published no monetary rates.
 The plain Codex estimate covers exact OpenAI catalog IDs in the GPT‑6 Sol,
 Astra and Luna families, including `gpt-6-luna`. Published ASI rows lack the
 gateway provider. The pilot applies the same requested-model estimate to the
-matching Codex labels on hp-code-2, regardless of routing. Its label is
+matching Codex labels on the pilot origin, regardless of routing. Its label is
 `estimate: requested-model list rate, served model unverified`.
 
 This estimate uses standard-global list rates at execution and prices the

@@ -2,8 +2,8 @@
 
 Chief PM approved the design on 2026-11-24. The owner approved D11 for P4.1.
 P4.2 uses the staged adapter for one-shot and watch publication. ASI SQL and
-metadata export continue to read the published store. Infra owns the hp-code-2
-measurement and deployment.
+metadata export continue to read the published store. Infra owns measurement and deployment on
+the rollout host.
 
 ## Problem
 
@@ -140,7 +140,7 @@ changes behind the previous cursor and beyond its ceiling. The adapter uses the
 existing manifest checkpoint envelope throughout.
 
 The scan revisits the namespace on every drain. Measure that cost against the
-roughly 3,000 sessions on the six-hour hp-code-2 timer. A long read snapshot can
+roughly 3,000 sessions on the rollout host's six-hour timer. A long read snapshot can
 also delay SQLite WAL reclamation until the drain closes. The existing Index
 producer can qualify and commit a withdrawal. A fresh warehouse inventory then
 marks the absent published identity source-missing. The runtime-free admission
@@ -155,7 +155,7 @@ existing version-5 Parquet. It preserves the namespace and durable label
 assertions. The export receipt and bundle format are unchanged. No reset is
 needed.
 
-## hp-code-2 rollout measurement
+## Rollout measurement
 
 Infra runs this procedure with a CI-built candidate that exposes the P4.2
 materialize path and ASI SQL. Use a private, freshly created scratch directory

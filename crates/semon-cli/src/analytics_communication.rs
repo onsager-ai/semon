@@ -505,7 +505,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let map = dir.path().join("lanes.json");
         std::fs::write(&map, r#"{"chief_pm":{"thread":"chief"},"repos":{"main":"manager","worker":"workers","office":"coase"}}"#).unwrap();
-        let lanes = LaneMap::load(Some(&map)).unwrap();
+        let lanes = LaneMap::load(Some(&map), None).unwrap();
         let now = 20 * DAY_MS;
         let window = Window::new(7, now);
         let snapshots = BTreeMap::from([("one".into(), Snapshot::default().into())]);
@@ -665,7 +665,7 @@ mod tests {
             window: &window,
             chief: None,
             filters: &filters,
-            lanes: &LaneMap::load(None).unwrap(),
+            lanes: &LaneMap::load(None, None).unwrap(),
             threads: &Threads::default(),
         };
         let mut rows = ReportRows::default();

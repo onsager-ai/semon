@@ -16,7 +16,10 @@ use semon_asi::{
 use semon_sessions::t3_sidecar;
 use serde_json::{Value, json};
 
-use crate::analytics_api::{FileStamp, read_lanes, unavailable};
+use crate::{
+    analytics_api::{FileStamp, read_lanes, unavailable},
+    analytics_spend,
+};
 
 pub(crate) const DAY_MS: i64 = 86_400_000;
 
@@ -261,13 +264,16 @@ pub(crate) fn local_host() -> String {
 pub(crate) struct LaneMap(Value);
 
 impl LaneMap {
-    pub(crate) fn load(path: Option<&Path>) -> Result<Self, Value> {
-        Ok(Self(
-            path.map(read_lanes)
-                .transpose()
-                .map_err(|_| unavailable("lane_map"))?
-                .unwrap_or_default(),
-        ))
+    pub(crate) fn load(path: Option<&Path>, peers_file: Option<&Path>) -> Result<Self, Value> {
+        let lanes = match path {
+            Some(path) => read_lanes(path),
+            None => analytics_spend::peer_lanes(peers_file),
+        };
+        lanes.map(Self).map_err(|_| unavailable("lane_map"))
+    }
+
+    pub(crate) fn into_value(self) -> Value {
+        self.0
     }
 
     pub(crate) fn lane(&self, host: &str, thread: &str, metadata: &Threads) -> &str {
@@ -297,11 +303,13 @@ impl LaneMap {
     }
 
     pub(crate) fn explicit_chief(&self) -> Option<String> {
-        valid_id(&self.0["chief_pm"]["thread"]).or_else(|| {
-            std::env::var("SEMON_CHIEF_PM_THREAD")
-                .ok()
-                .filter(|id| valid_token(id))
-        })
+        valid_id(&self.0["chief_pm"]["thread"])
+            .or_else(|| {
+                std::env::var("SEMON_CHIEF_PM_THREAD")
+                    .ok()
+                    .filter(|id| valid_token(id))
+            })
+            .or_else(|| valid_id(&self.0["peer_chief_thread"]))
     }
 
     pub(crate) fn chief(&self, threads: &Threads) -> Option<String> {

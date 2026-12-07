@@ -237,7 +237,7 @@ to `analytics/live/*.parquet` on `(session_uid, _gen)` to select live rows.
 Left join all priced v5 rows to the v6 rows on `(session_uid, step_uid)`. Check
 that there are no missing or duplicate matches and that every USD estimate and
 each of the four component columns match, using null-safe equality. For the
-hp-code-2 recovery this must retain 50,490 priced rows totaling $7,593.67 rounded
+measured recovery this must retain 50,490 priced rows totaling $7,593.67 rounded
 to cents. Compare unmatched v6 steps with an isolated run without the bundle
 to verify that their prices and nulls are identical. Materialize again with
 the same staged inputs to verify that the estimates survive replay.
