@@ -2117,20 +2117,23 @@ fn context_alerts_serve_canonical_files_and_use_the_matched_watermark_for_live_f
         include_bytes!("../../../docs/reference/fixtures/context-alerts-v1/7d-utc.json");
 
     let home = fixture::Fixture::new();
-    let cache = home.root.join("state/index.json");
     let source = home.root.join("receiver");
-    let analytics = home.root.join("state/analytics-store/analytics");
+    let snapshot_cache = home.root.join("snapshot-state/index.json");
+    let analytics = home.root.join("snapshot-state/analytics-store/analytics");
     let dir = analytics.join("published/context-alerts");
-    let receiver = Receiver::start_with(&home, &source, &cache, |command| {
-        command.args(["--query-workers", "1"]);
-    });
+    let start = |cache: &Path| {
+        Receiver::start_with(&home, &source, cache, |command| {
+            command.args(["--query-workers", "1"]);
+        })
+    };
+    let receiver = start(&snapshot_cache);
     let (secret, _) =
         semon_push::read_token::create(&source, semon_push::simple_pair::now().unwrap()).unwrap();
     let id = semon_push::read_token::list(&source).unwrap().remove(0).0;
     let token = Some(secret.expose());
     let local = &receiver.address;
-    let check = |path: &str, expected: u16, cache: &str| {
-        let reply = receiver.request("GET", path, local, token);
+    let check = |receiver: &Receiver, path: &str, expected: u16, cache: &str| {
+        let reply = receiver.request("GET", path, &receiver.address, token);
         assert_eq!(reply.status, expected, "{}", reply.body);
         let headers: Vec<_> = reply
             .headers
@@ -2164,23 +2167,23 @@ fn context_alerts_serve_canonical_files_and_use_the_matched_watermark_for_live_f
         403
     );
     for suffix in ["?limit=201", "?window=7d&window=24h", "?unknown=value"] {
-        check(&format!("{ROUTE}{suffix}"), 400, "no-store");
+        check(&receiver, &format!("{ROUTE}{suffix}"), 400, "no-store");
     }
-    let missing = check(ROUTE, 503, "no-store");
+    let missing = check(&receiver, ROUTE, 503, "no-store");
     assert_eq!(missing["error"]["code"], "not_materialized");
     assert_eq!(missing["error"]["detail"], "snapshot_uninitialized");
 
     fs::create_dir_all(&dir).unwrap();
     let day = dir.join("24h-utc.json");
     fs::write(&day, b"{").unwrap();
-    let broken = check(ROUTE, 500, "no-store");
+    let broken = check(&receiver, ROUTE, 500, "no-store");
     assert_eq!(broken["error"]["code"], "internal_error");
     assert_eq!(broken["error"]["detail"], "snapshot_corrupt");
 
     fs::write(&day, DAY).unwrap();
     fs::write(dir.join("7d-utc.json"), WEEK).unwrap();
     for (suffix, range) in [("", "24h"), ("?window=24h", "24h"), ("?window=7d", "7d")] {
-        let report = check(&format!("{ROUTE}{suffix}"), 200, "max-age=300");
+        let report = check(&receiver, &format!("{ROUTE}{suffix}"), 200, "max-age=300");
         assert_eq!(report["served_from"], "published_snapshot");
         assert_eq!(report["window"]["range"], range);
         assert_eq!(report["refresh_interval_seconds"], 300);
@@ -2188,14 +2191,19 @@ fn context_alerts_serve_canonical_files_and_use_the_matched_watermark_for_live_f
     let replacement = day.with_extension("json.tmp");
     fs::write(&replacement, b"{").unwrap();
     fs::rename(replacement, &day).unwrap();
-    let fallback = check(ROUTE, 200, "max-age=300");
+    let fallback = check(&receiver, ROUTE, 200, "max-age=300");
     assert_eq!(fallback["stale"], true);
     assert_eq!(fallback["summary"]["compactions"], 5);
     let filtered = format!("{ROUTE}?limit=100");
-    let live = check(&filtered, 503, "no-store");
+    let live = check(&receiver, &filtered, 503, "no-store");
     assert_eq!(live["error"]["detail"], "manifest_uninitialized");
     assert!(!analytics.join("manifest.json").exists());
+    drop(receiver);
 
+    // Keep the hand-written snapshots out of the store materialize initializes.
+    let cache = home.root.join("state/index.json");
+    let analytics = home.root.join("state/analytics-store/analytics");
+    let receiver = start(&cache);
     successful(
         home.command(SEMON)
             .args([
@@ -2210,9 +2218,9 @@ fn context_alerts_serve_canonical_files_and_use_the_matched_watermark_for_live_f
             .output()
             .unwrap(),
     );
-    let published = check(ROUTE, 200, "max-age=300");
+    let published = check(&receiver, ROUTE, 200, "max-age=300");
     assert_eq!(published["stale"], false);
-    let same_window = check(&filtered, 200, "no-store");
+    let same_window = check(&receiver, &filtered, 200, "no-store");
     assert_eq!(same_window["served_from"], "live_query");
     for key in [
         "as_of",
@@ -2230,9 +2238,9 @@ fn context_alerts_serve_canonical_files_and_use_the_matched_watermark_for_live_f
     mismatched["manifest_generation"] =
         json!(mismatched["manifest_generation"].as_u64().unwrap() + 1);
     fs::write(&stamp, serde_json::to_vec(&mismatched).unwrap()).unwrap();
-    let fallback_clock = check(&filtered, 200, "no-store");
+    let fallback_clock = check(&receiver, &filtered, 200, "no-store");
     assert_eq!(fallback_clock["as_of"], fallback_clock["evaluated_at"]);
     fs::remove_file(&stamp).unwrap();
-    let fallback_clock = check(&filtered, 200, "no-store");
+    let fallback_clock = check(&receiver, &filtered, 200, "no-store");
     assert_eq!(fallback_clock["as_of"], fallback_clock["evaluated_at"]);
 }
