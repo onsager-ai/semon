@@ -26,6 +26,7 @@ use serde_json::{Value, json};
 
 use crate::{
     ANALYTICS_NAMESPACE_FILE, AnalyticsSettings, ReportAdmission, admit_report_store,
+    analytics_context_alerts::{self as context_alerts, Params as ContextParams},
     analytics_magpie, analytics_spend,
     analytics_spend_snapshots::{Canonical, Envelope, PublishedSpend},
     analytics_spend_window::{DAY_MS, HOUR_MS, Window, timestamp},
@@ -925,6 +926,7 @@ pub(crate) struct Reports {
     magpie_cache: Arc<analytics_magpie::Cache>,
     snapshots_cache: Arc<SnapshotCache>,
     published_spend: Option<Arc<PublishedSpend>>,
+    published_context_alerts: Arc<context_alerts::Published>,
     pub(crate) task_cache: Arc<crate::analytics_tasks::TaskCache>,
 }
 
@@ -956,6 +958,7 @@ impl Reports {
             magpie_cache: Arc::default(),
             snapshots_cache: Arc::default(),
             published_spend: None,
+            published_context_alerts: Arc::default(),
             task_cache: Arc::default(),
         })
     }
@@ -1220,11 +1223,114 @@ impl Reports {
             let served_at = Self::clock()?;
             let generated_at = timestamp(served_at).ok_or_else(|| unavailable("clock"))?;
             report["generated_at"] = json!(generated_at);
-            let mut report =
-                crate::analytics_spend_snapshots::freshness(report, served_at, clock.as_of);
+            let mut report = crate::analytics_snapshots::freshness(report, served_at, clock.as_of);
             overlay.apply(&mut report);
             Ok(report)
         })
+    }
+
+    fn receiver_context_alerts(&self, params: &BTreeMap<String, String>) -> Result<Value, Value> {
+        let params = ContextParams::parse(params)?;
+        if params.is_canonical() {
+            return self.published_context_alerts.serve(
+                &self.store_root,
+                params.range,
+                Self::clock()?,
+            );
+        }
+
+        let _live = self.published_context_alerts.live()?;
+        let evaluated_at = Self::clock()?;
+        let path = self.store_root.join("analytics/manifest.json");
+        if named_file(&path)
+            .map_err(|_| unavailable("store"))?
+            .is_none()
+        {
+            return Err(crate::asi_error(
+                "not_materialized",
+                "Analytics report unavailable",
+                "manifest_uninitialized",
+            ));
+        }
+        self.with_snapshot(|manifest| {
+            let as_of = MaterializeWatermark::matched(&self.store_root, manifest)
+                .ok()
+                .flatten()
+                .map_or(evaluated_at, |watermark| watermark.as_of_ms);
+            let rows = self.query_context_alerts(manifest, &params, as_of)?;
+            context_alerts::response(
+                rows,
+                params.range,
+                as_of,
+                evaluated_at,
+                Self::clock()?,
+                "live_query",
+            )
+            .map_err(ReportError::from)
+        })
+    }
+
+    fn query_context_alerts(
+        &self,
+        manifest: &Manifest,
+        params: &ContextParams,
+        as_of: i64,
+    ) -> Result<Value, ReportError> {
+        let request = params.request(as_of, self.hostnames(manifest));
+        context_alerts::rows(self.query(manifest, &request)?)
+    }
+
+    pub(crate) fn publish_context_alerts(
+        &self,
+        mut before_query: impl FnMut() -> bool,
+    ) -> Result<bool, Value> {
+        let Some(watermark) =
+            MaterializeWatermark::read(&self.store_root).map_err(|_| unavailable("watermark"))?
+        else {
+            return Ok(false);
+        };
+        let manifest = self
+            .manifest_cache
+            .load(&self.index_path, &self.store_root, None)?;
+        if watermark.manifest_generation != manifest.generation {
+            return Ok(false);
+        }
+        let started = Instant::now();
+        let evaluated_at = Self::clock()?;
+        let mut reports = Vec::new();
+        for range in context_alerts::Range::ALL {
+            if !before_query() {
+                return Ok(false);
+            }
+            let rows = self
+                .query_context_alerts(
+                    &manifest,
+                    &ContextParams::canonical(range),
+                    watermark.as_of_ms,
+                )
+                .map_err(Value::from)?;
+            reports.push((range, rows));
+        }
+        if !before_query() {
+            return Ok(false);
+        }
+        let generated_at = Self::clock()?;
+        context_alerts::publish(
+            &self.store_root,
+            &watermark,
+            evaluated_at,
+            generated_at,
+            reports,
+        )?;
+        eprintln!(
+            "context_alerts_snapshot_published as_of={} evaluated_at={} generated_at={} manifest_generation={} duration_ms={}",
+            watermark.as_of,
+            timestamp(evaluated_at).ok_or_else(|| unavailable("clock"))?,
+            timestamp(generated_at).ok_or_else(|| unavailable("clock"))?,
+            watermark.manifest_generation,
+            started.elapsed().as_millis()
+        );
+        Ok(true)
     }
 
     fn query_spend(
@@ -1487,6 +1593,10 @@ impl ViewerAnalytics for Reports {
             Some(published) => self.receiver_spending(published, params),
             None => self.spending(params),
         }
+    }
+
+    fn context_alerts(&self, params: &BTreeMap<String, String>) -> Result<Value, Value> {
+        self.receiver_context_alerts(params)
     }
 
     fn completeness(&self) -> Result<Value, Value> {
