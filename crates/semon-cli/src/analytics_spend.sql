@@ -123,7 +123,8 @@ SELECT 'cost' AS section, to_json(c)::VARCHAR AS payload FROM (
     SELECT section, label, model, exact AS exact_usd, exact AS metered_exact_plus_proxy_usd,
            listed AS antigravity_list_usd, exact + listed AS exact_plus_proxy_usd, tokens AS total_tokens,
            unpriced AS unpriced_tokens, priced_steps, unpriced_steps,
-           CASE WHEN low IS NOT NULL AND high IS NOT NULL THEN [round(low, 12), round(high, 12)] END AS cache_unknown_usd_range,
+           CASE WHEN isfinite(low) AND isfinite(high) AND low >= 0 AND high >= low
+                THEN [round(low, 12), round(high, 12)] END AS cache_unknown_usd_range,
            cache_tokens AS cache_unknown_tokens, cache_steps AS cache_unknown_steps
     FROM costs
 ) c

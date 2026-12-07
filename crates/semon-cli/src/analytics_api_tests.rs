@@ -68,11 +68,8 @@ const FIXTURE: &str = "
 ";
 
 fn register_fixture_spend(db: &Connection) {
-    let sql = include_str!("../../semon-asi/src/spend_usage_cost.sql").replace(
-        "/* digest rates */",
-        semon_asi::read_pricing::SPEND_DIGEST_RATES_SQL,
-    );
-    db.execute_batch(&sql).unwrap();
+    db.execute_batch(&semon_asi::read_pricing::spend_usage_cost_template())
+        .unwrap();
 }
 
 fn fixture_request(spend: bool, manifest: &Manifest) -> Request {
@@ -279,6 +276,7 @@ fn projected_report_fixture() -> (Connection, Manifest) {
         db.execute_batch(&format!("CREATE VIEW {name} AS {sql}"))
             .unwrap();
     }
+    db.execute_batch(query::REPORT_ACTIVITY_SQL).unwrap();
     db.execute_batch(&task_usage_cost_macro()).unwrap();
     db.execute_batch("CREATE VIEW _asi_spend_turn_cost AS SELECT * FROM v_turn_cost;")
         .unwrap();
@@ -967,14 +965,16 @@ fn v2_spend_uses_daily_rollups_for_pricing_safe_detail_dates() {
                              'claude-opus-5-5' AS model_key, 1000000 AS input_tokens)
          FROM fact_step f CROSS JOIN (VALUES
              ('cache-daily', TIMESTAMP '2026-11-29 10:00:00'),
-             ('cache-exact', TIMESTAMP '2026-11-26 12:01:00')
+             ('cache-exact', TIMESTAMP '2026-11-26 12:01:00'),
+             ('cache-older-exact', TIMESTAMP '2026-11-03 12:01:00')
          ) d(id, stamp) WHERE f.step_uid = 'unpriced';
          INSERT INTO agg_task_usage
          SELECT a.* REPLACE (stamp::DATE::VARCHAR AS dt, stamp AS attributed_at,
                              stamp AS as_of, 'claude-opus-5-5' AS model_key,
                              1000000 AS input_tokens, 1000000 AS tokens)
          FROM agg_task_usage a CROSS JOIN (VALUES
-             (TIMESTAMP '2026-11-29 10:00:00'), (TIMESTAMP '2026-11-26 12:01:00')
+             (TIMESTAMP '2026-11-29 10:00:00'), (TIMESTAMP '2026-11-26 12:01:00'),
+             (TIMESTAMP '2026-11-03 12:01:00')
          ) d(stamp) WHERE cache_unknown AND NOT is_turn;
          INSERT INTO agg_usage_daily
          SELECT a.* REPLACE ('2026-11-29' AS dt, TIMESTAMP '2026-11-29' AS as_of,
@@ -1018,6 +1018,16 @@ fn v2_spend_uses_daily_rollups_for_pricing_safe_detail_dates() {
             projected.query.contains("FROM task_usage_cost"),
             needs_task_usage
         );
+        query::check_sql(&db, &projected.query).unwrap();
+        let pricing_dates: Value =
+            serde_json::from_str(projected.params[8].as_str().unwrap()).unwrap();
+        assert_eq!(
+            pricing_dates["outside_detail"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("2026-11-03")),
+            needs_task_usage
+        );
         let raw = spend_request(NOW_MS, &inputs, &Manifest::empty(), &window);
         let projected = run_fixture_query(&db, projected);
         let raw = run_fixture_query(&db, raw);
@@ -1046,6 +1056,15 @@ fn v2_spend_uses_daily_rollups_for_pricing_safe_detail_dates() {
         );
         assert_eq!(projected["totals"]["7d"]["cache_unknown_steps"], 3);
         assert_eq!(projected["totals"]["7d"]["cache_unknown_tokens"], 2_000_512);
+        assert_eq!(
+            projected["totals"]["30d"]["cache_unknown_usd_range"],
+            json!([0.6, 12.0])
+        );
+        assert_eq!(projected["totals"]["30d"]["cache_unknown_steps"], 4);
+        assert_eq!(
+            projected["totals"]["30d"]["cache_unknown_tokens"],
+            3_000_512
+        );
         assert_eq!(projected["antigravity_quota"]["burn_proxy_7d_tokens"], 36);
         for key in [
             "window",
@@ -1482,18 +1501,24 @@ fn assert_v2_spend_native_workspaces(received: bool) {
     ] {
         assert_spend_sums(rows, totals, &["exact_usd", "exact_plus_proxy_usd"]);
     }
-    let model_usd: f64 = attributed["by_scope_model"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|row| row["usd_est"].as_f64())
-        .sum();
-    assert_eq!(
-        model_usd,
-        attributed["totals"]["today"]["exact_plus_proxy_usd"]
-            .as_f64()
+    let point_estimates = |rows: &Value| {
+        rows.as_array()
             .unwrap()
+            .iter()
+            .filter_map(|row| row["usd_est"].as_f64())
+            .sum::<f64>()
+    };
+    let headline = attributed["totals"]["today"]["exact_plus_proxy_usd"]
+        .as_f64()
+        .unwrap();
+    // The fixture's known-cache proxy contributes to estimates while the
+    // headline sums exact step spend and Antigravity list spend.
+    assert_eq!(headline, 78.0);
+    assert_eq!(
+        point_estimates(&attributed["by_scope_model"]),
+        headline + 128.0
     );
+    assert_eq!(point_estimates(&attributed["by_scope"]), headline + 128.0);
     let no_map = query(&SpendInputs {
         lanes: Value::Null,
         ..inputs.clone()
@@ -1553,6 +1578,9 @@ fn v2_spend_keeps_cache_unknown_separate_in_mixed_scopes_and_buckets() {
          INSERT INTO fact_step SELECT * REPLACE ('earlier-cache' AS step_uid,
              TIMESTAMP '2026-12-03 07:00:00' AS ts)
          FROM fact_step WHERE step_uid = 'unpriced';
+         INSERT INTO fact_step SELECT * REPLACE ('unpriced-cache' AS step_uid,
+             'no-digest-rate' AS model_key, 37 AS input_tokens, 0 AS output_tokens, NULL AS proxy_usd)
+         FROM fact_step WHERE step_uid = 'unpriced';
          INSERT INTO fact_step SELECT * REPLACE ('prior-cache' AS step_uid,
              TIMESTAMP '2026-12-02 07:00:00' AS ts, '2026-12-02' AS dt)
          FROM fact_step WHERE step_uid = 'unpriced';
@@ -1600,8 +1628,9 @@ fn v2_spend_keeps_cache_unknown_separate_in_mixed_scopes_and_buckets() {
         assert_eq!(cost["antigravity_list_usd"], 2.0);
         assert_eq!(cost["exact_plus_proxy_usd"], 66.0);
         assert_eq!(cost["cache_unknown_usd_range"], band);
-        assert_eq!(cost["cache_unknown_tokens"], 2_000_020);
-        assert_eq!(cost["cache_unknown_steps"], 2);
+        assert_eq!(cost["cache_unknown_tokens"], 2_000_057);
+        assert_eq!(cost["cache_unknown_steps"], 3);
+        assert!(cost["unpriced_tokens"].as_u64().unwrap() >= 37);
         if let Some(estimate) = cost.get("usd_est") {
             assert_eq!(estimate, &json!(66.0));
             assert_eq!(cost["usd_range"], band);
@@ -1611,7 +1640,11 @@ fn v2_spend_keeps_cache_unknown_separate_in_mixed_scopes_and_buckets() {
         report["window"]["prior_comparable"]["cache_unknown_usd_range"],
         json!([0.2002, 4.0002])
     );
-    assert_eq!(report["totals"]["7d"]["cache_unknown_steps"], 3);
+    assert_eq!(report["totals"]["7d"]["cache_unknown_steps"], 4);
+    assert_eq!(
+        report["pricing_coverage"]["today"]["unpriced_by_cause"]["cache_unknown"],
+        37
+    );
     let hourly = json!(
         report["buckets"]["hourly_48h"]
             .as_array()

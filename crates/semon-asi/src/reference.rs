@@ -291,6 +291,7 @@ pub const FUNCTIONS: &[&str] = &[
     "list_value",
     "list_sort",
     "struct_pack",
+    "report_activity",
     "task_usage_cost",
     "spend_usage_cost",
     "spend_projected_usage_cost",
@@ -501,28 +502,13 @@ const USAGE_DAILY_COST: &[ViewColumn] = &[
         nullable: false,
     },
     ViewColumn {
-        name: "model_key",
-        data_type: Type::Text,
+        name: "cache_low",
+        data_type: Type::Float,
         nullable: true,
     },
     ViewColumn {
-        name: "min_prompt_tokens",
-        data_type: Type::Integer,
-        nullable: true,
-    },
-    ViewColumn {
-        name: "max_prompt_tokens",
-        data_type: Type::Integer,
-        nullable: true,
-    },
-    ViewColumn {
-        name: "input_tokens",
-        data_type: Type::Integer,
-        nullable: true,
-    },
-    ViewColumn {
-        name: "output_tokens",
-        data_type: Type::Integer,
+        name: "cache_high",
+        data_type: Type::Float,
         nullable: true,
     },
 ];

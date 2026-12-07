@@ -1093,18 +1093,14 @@ fn spend_request(now: i64, inputs: &SpendInputs, manifest: &Manifest, window: &W
         // The detail scan already supplies exact dates within its range. Use
         // timestamped task usage for the remaining exact dates, and daily
         // buckets for dates that do not need original timestamps.
-        let historical = include_str!("analytics_spend_history.sql").replace(
-            "/* digest rates */",
-            semon_asi::read_pricing::SPEND_DIGEST_RATES_SQL,
-        );
+        let historical = include_str!("analytics_spend_history.sql");
         let historical = if outside_detail.is_empty() {
-            historical
+            historical.to_owned()
         } else {
             historical.replace(
                 "/* older exact usage */",
                 "UNION ALL SELECT dt, epoch_ms(epoch_ms(attributed_at)), is_turn,
-                exact, usd, tokens, 1, true, cache_unknown, model_key, prompt_size_tokens,
-                prompt_size_tokens, input_tokens, output_tokens
+                exact, usd, tokens, 1, true, cache_unknown, cache_low, cache_high
                 FROM task_usage_cost(epoch_ms($5::BIGINT)::DATE::VARCHAR, $4::VARCHAR,
                 $5, $1, json_extract_string($9::VARCHAR, '$.outside_detail[*]'))",
             )
@@ -1122,7 +1118,7 @@ fn spend_request(now: i64, inputs: &SpendInputs, manifest: &Manifest, window: &W
             .replace("/* historical pricing */", &historical)
             .replace(
                 "/* historical usage */",
-                "UNION ALL SELECT * FROM historical_bands",
+                "UNION ALL SELECT * FROM historical_usage",
             );
         pricing_dates =
             json!(json!({"exact": exact, "outside_detail": outside_detail}).to_string());

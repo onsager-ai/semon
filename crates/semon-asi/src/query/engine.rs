@@ -44,6 +44,7 @@ fn dependencies(name: &str) -> &'static [&'static str] {
         "v_price_wide" => &["_asi_active_price"],
         "v_step_cost" => &["fact_step", "v_price_wide", "dim_price_override"],
         "v_turn_cost" => &["fact_turn", "v_price_wide"],
+        "report_activity" => &["agg_session_activity", "agg_activity_daily", "dim_machine"],
         "task_usage_cost" => &["agg_task_usage", "v_price_wide"],
         "spend_usage_cost" => &[
             "v_turn_cost",
@@ -384,6 +385,10 @@ fn register(
         db.execute_batch(&format!("CREATE VIEW {} AS {sql}", view.name))
             .map_err(classify)?;
     }
+    if required.contains("report_activity") {
+        db.execute_batch(super::REPORT_ACTIVITY_SQL)
+            .map_err(classify)?;
+    }
     if required.contains("task_usage_cost") {
         db.execute_batch(&crate::read_pricing::task_usage_cost_macro())
             .map_err(classify)?;
@@ -411,6 +416,7 @@ fn all_views() -> BTreeSet<String> {
             .chain(SEMANTIC_VIEWS.iter().map(|view| view.name.to_owned()))
             .chain(
                 [
+                    "report_activity",
                     "task_usage_cost",
                     "spend_usage_cost",
                     "spend_projected_usage_cost",
@@ -1002,8 +1008,8 @@ mod provenance_tests {
         for spend in [true, false] {
             let db = open(scratch.path(), "1GiB").unwrap();
             let mut sql = String::from("SELECT 1 FROM task_usage_cost('1970-01-01', '1970-01-01', 0, 0, list_value('1970-01-01'))
-                 CROSS JOIN agg_session_activity CROSS JOIN agg_activity_daily
-                 CROSS JOIN dim_machine CROSS JOIN fact_t3_run CROSS JOIN dim_t3_source");
+                 CROSS JOIN report_activity(0, '{}', '1970-01-01')
+                 CROSS JOIN fact_t3_run CROSS JOIN dim_t3_source");
             if spend {
                 sql.push_str(" CROSS JOIN v_usage_daily_cost CROSS JOIN dim_t3_thread");
             }
@@ -1019,6 +1025,8 @@ mod provenance_tests {
             }
             assert!(required.contains("agg_task_usage"));
             assert!(required.contains("agg_session_activity"));
+            assert!(required.contains("agg_activity_daily"));
+            assert!(required.contains("dim_machine"));
             register(&db, root.path(), &Manifest::empty(), &required).unwrap();
             drop(db.prepare(&sql).unwrap());
         }

@@ -115,9 +115,13 @@ impl Cost {
     }
 
     fn bounds(&self, divisor: f64) -> Option<[f64; 2]> {
+        let (low, high) = (self.cache_low?, self.cache_high?);
+        if high < low {
+            return None;
+        }
         Some([
-            amount(Some(round(self.cache_low?) / divisor))?,
-            amount(Some(round(self.cache_high?) / divisor))?,
+            amount(Some(round(low) / divisor))?,
+            amount(Some(round(high) / divisor))?,
         ])
     }
 
