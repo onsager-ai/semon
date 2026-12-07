@@ -3733,6 +3733,8 @@ mod tests {
             Command::Materialize(MaterializeArgs {
                 home: HomeArgs::default(),
                 watch: watch.then(Box::default),
+                #[cfg(feature = "asi-query")]
+                publish_spend: false,
                 input_budget: semon_sessions::InputBudget {
                     max_sessions: 1,
                     max_steps: 1,
