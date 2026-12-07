@@ -2461,8 +2461,13 @@ fn run_materialize(mut args: MaterializeArgs) -> Result<(), String> {
             .max_wall_time
             .is_none_or(|limit| started.elapsed() < limit))
     .then_some(as_of_ms);
-    materialize::record_watermark(&store_root, args.lock_wait, || stop.is_stopped(), complete_at)
-        .map_err(|error| format!("recording materialization watermark: {error}"))?;
+    materialize::record_watermark(
+        &store_root,
+        args.lock_wait,
+        || stop.is_stopped(),
+        complete_at,
+    )
+    .map_err(|error| format!("recording materialization watermark: {error}"))?;
     #[cfg(feature = "asi-query")]
     if args.publish_spend {
         if complete_at.is_none() {
