@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 
 use crate::{
     analytics_magpie::Billing,
-    analytics_spend_window::{DAY_MS, Window},
+    analytics_spend_window::{DAY_MS, HOUR_MS, Window, timestamp},
 };
 
 const CAUSES: [&str; 6] = [
@@ -1108,6 +1108,175 @@ fn markdown(report: &Value, kiro: &Value, note: &str) -> Vec<String> {
     lines
 }
 
+pub(crate) fn declare_totals(
+    report: &mut Value,
+    as_of: i64,
+    evaluated_at: i64,
+    estimates: &BTreeMap<String, (f64, f64)>,
+) -> Option<()> {
+    let today = evaluated_at.div_euclid(DAY_MS) * DAY_MS;
+    let stamp = timestamp(as_of)?;
+    report["as_of"] = json!(stamp);
+    report["generated_at_utc"] = json!(stamp);
+    let totals = &mut report["totals"];
+    for (key, kind, start, end) in [
+        ("today", "calendar", today, as_of),
+        ("prev_7d", "calendar", today - 7 * DAY_MS, today),
+        ("24h", "rolling", as_of - DAY_MS, as_of),
+        ("7d", "rolling", as_of - 7 * DAY_MS, as_of),
+        ("30d", "rolling", as_of - 30 * DAY_MS, as_of),
+        (
+            "same_time_yesterday",
+            "calendar",
+            today - DAY_MS,
+            as_of - DAY_MS,
+        ),
+    ] {
+        let total = &mut totals[key];
+        let verified = total["metered_exact_usd"].as_f64()?;
+        let &(proxy, subscription) = estimates.get(key)?;
+        let estimate = proxy + subscription;
+        total["window"] = json!({
+            "kind": kind, "tz": "UTC", "start": timestamp(start)?, "end": timestamp(end)?,
+            "as_of": stamp,
+        });
+        total["verified_usd"] = json!(verified);
+        total["estimate_components"] = json!({
+            "metered_proxy_usd": proxy, "subscription_list_usd": subscription,
+        });
+        total["estimate_usd"] = json!(estimate);
+        total["combined_usd"] = json!(verified + estimate);
+    }
+    let previous = &mut totals["prev_7d"];
+    previous["days"] = json!(7);
+    let mut average = serde_json::Map::new();
+    for key in [
+        "verified_usd",
+        "estimate_usd",
+        "combined_usd",
+        "metered_exact_plus_proxy_usd",
+        "exact_plus_proxy_usd",
+    ] {
+        average.insert(key.to_owned(), json!(previous[key].as_f64()? / 7.0));
+    }
+    previous["daily_avg"] = Value::Object(average);
+    Some(())
+}
+
+#[derive(Default)]
+pub(crate) struct Hours(BTreeMap<i64, Hour>);
+
+#[derive(Default)]
+struct Hour {
+    total: AttributionCost,
+    scopes: Vec<(u8, ScopeAttribution)>,
+}
+
+#[derive(Default, Deserialize)]
+struct AttributionCost {
+    verified: f64,
+    proxy: f64,
+    subscription: f64,
+    low: Option<f64>,
+    high: Option<f64>,
+    tokens: u64,
+    unpriced: u64,
+    priced: u64,
+    missing: u64,
+}
+
+impl AttributionCost {
+    fn render(&self) -> Value {
+        let estimate = self.proxy + self.subscription;
+        let range = self.low.zip(self.high).and_then(|(low, high)| {
+            if !low.is_finite() || !high.is_finite() || low < 0.0 || high < low {
+                return None;
+            }
+            Some([round(low), round(high)])
+        });
+        json!({
+            "verified_usd": self.verified, "estimate_usd": estimate,
+            "combined_usd": self.verified + estimate,
+            "estimate_components": {
+                "metered_proxy_usd": self.proxy, "subscription_list_usd": self.subscription,
+            },
+            "cache_unknown_usd_range": range,
+            "total_tokens": self.tokens, "unpriced_tokens": self.unpriced,
+            "priced_steps": self.priced, "unpriced_steps": self.missing,
+        })
+    }
+}
+
+#[derive(Deserialize)]
+struct AttributionScope {
+    host: Option<String>,
+    workspace: Option<String>,
+    repo: Option<String>,
+    thread_id: Option<String>,
+    harness: String,
+    model: String,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct HourRecord(i64, u8, Option<AttributionScope>, AttributionCost);
+
+struct ScopeAttribution {
+    scope: AttributionScope,
+    cost: AttributionCost,
+}
+
+impl FromIterator<HourRecord> for Hours {
+    fn from_iter<T: IntoIterator<Item = HourRecord>>(records: T) -> Self {
+        let mut hours = Self::default();
+        for HourRecord(hour, rank, scope, cost) in records {
+            let hour = hours.0.entry(hour).or_default();
+            if let Some(scope) = scope {
+                hour.scopes.push((rank, ScopeAttribution { scope, cost }));
+            } else {
+                hour.total = cost;
+            }
+        }
+        for hour in hours.0.values_mut() {
+            hour.scopes.sort_by_key(|(rank, _)| *rank);
+        }
+        hours
+    }
+}
+
+impl Hours {
+    pub(crate) fn render(&self, as_of: i64, evaluated_at: i64) -> Option<Value> {
+        let today = evaluated_at.div_euclid(DAY_MS) * DAY_MS;
+        let empty = Hour::default();
+        let mut rows = Vec::new();
+        for start in (today..as_of).step_by(HOUR_MS as usize) {
+            let end = (start + HOUR_MS).min(as_of);
+            let hour = self.0.get(&start).unwrap_or(&empty);
+            let mut row = hour.total.render();
+            let scopes: Vec<_> = hour
+                .scopes
+                .iter()
+                .map(|(_, row)| {
+                    let mut value = row.cost.render();
+                    value["host"] = json!(row.scope.host);
+                    value["workspace"] = json!(row.scope.workspace);
+                    value["repo"] = json!(row.scope.repo);
+                    value["thread_id"] = json!(row.scope.thread_id);
+                    value["harness"] = json!(row.scope.harness);
+                    value["model"] = json!(row.scope.model);
+                    value
+                })
+                .collect();
+            row["bucket"] = json!(timestamp(start)?);
+            row["start"] = row["bucket"].clone();
+            row["end"] = json!(timestamp(end)?);
+            row["partial"] = json!(end - start < HOUR_MS);
+            row["top_scopes"] = json!(scopes);
+            rows.push(row);
+        }
+        Some(json!(rows))
+    }
+}
+
 pub(crate) fn enrich(
     report: &mut Value,
     window: &Window,
@@ -1128,7 +1297,7 @@ pub(crate) fn enrich(
     for bucket in window
         .buckets
         .iter()
-        .filter(|bucket| bucket.period == "current" && bucket.start <= now)
+        .filter(|bucket| bucket.period == "current" && bucket.start < now)
     {
         let position = *positions.entry(&bucket.label).or_insert_with(|| {
             let cost = current.buckets.get(bucket.label.as_str()).unwrap_or(&zero);
@@ -1145,7 +1314,9 @@ pub(crate) fn enrich(
             buckets[position]["partial"] = json!(true);
         }
     }
+    let (start, end) = window.bounds(now)?;
     report["window"] = json!({
+        "kind": "calendar", "start": start, "end": end, "as_of": timestamp(now)?,
         "range": window.range, "from_date": window.from.to_string(), "to_date": window.to.to_string(),
         "granularity": window.granularity(), "tz": window.tz,
         "current": current.total.totals(), "prior_comparable": prior.total.totals(),

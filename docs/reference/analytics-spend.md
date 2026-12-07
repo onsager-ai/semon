@@ -12,8 +12,9 @@ semon analytics spend --format markdown
 With no arguments, the response uses today's UTC calendar date and hourly
 buckets. The response schema is `semon-analytics-spend/v2`.
 
-See the [published spend snapshots design](../design/published-spend-snapshots.md)
-for proposed snapshot serving, declared windows, and hourly attribution.
+See the [v2 additions JSON Schema](schemas/analytics-spend-v2-additions.schema.json)
+for the new fields and the [published spend snapshots design](../design/published-spend-snapshots.md)
+for the proposed snapshot serving path.
 
 The receiver reuses the ASI result for the same inputs for up to 60 seconds
 after the query completes. Changes to spend data, a UTC hour or requested
@@ -22,7 +23,11 @@ When spend data changes, the receiver can serve a report evaluated within the
 last 120 seconds while one background refresh runs. This requires the same
 window, hosts, lanes, quota, and calendar and quota boundaries. After a price
 publication or any other cache miss, the request waits for a fresh result.
-Rolling totals use the query's evaluation time.
+Live responses report `served_from: "live_query"`. The root `as_of` records
+the live query cutoff and equals `generated_at_utc`. The live query currently
+uses `evaluated_at` as its cutoff. `generated_at` records when the response
+was rendered. Cached responses retain the cutoff and bounds of the evaluated
+result.
 
 The spend detail and route queries each have a 20-second deadline. This gives
 cold queries headroom on CPU-throttled receivers until published analytics
@@ -54,6 +59,29 @@ The top-level totals, hourly and daily history, completeness, and Antigravity
 quota retain their UTC definitions. Top-level lane, model, route, coverage,
 billing, and digest rows use UTC today and the preceding seven completed UTC
 dates.
+
+Each spend total declares its `window` with `kind`, `tz`, `start`, `end`, and
+`as_of`. The three rolling windows (`24h`, `7d`, and `30d`) end at `as_of`.
+The calendar totals are `today`, `same_time_yesterday`, and `prev_7d`. The
+last covers the seven completed UTC dates and reports `days: 7` and a
+`daily_avg` calculated across all seven days, including days with no usage.
+The top-level calendar window resolves its start and end in the requested
+timezone and clips the end to `as_of`. Bounds are rendered as UTC timestamps.
+
+`verified_usd` sums exact metered spend. `estimate_usd` sums the metered proxy
+and subscription list-price parts of `estimate_components`. `combined_usd`
+adds the verified and estimated amounts. The cache-unknown range is separate.
+Some estimates come from digest rates when catalog pricing is absent. Counts
+for unpriced steps and tokens still use catalog and override pricing.
+`pricing_coverage.*.by_method.exact` also includes catalog-priced subscription
+turns. Use `verified_usd` for the verified metered amount.
+
+`hourly_attribution` lists every elapsed UTC hour of today, independent of the
+requested calendar window. Empty hours have zero costs and counts. The
+in-progress hour ends at `as_of` and has `partial: true`. Each hour includes
+up to five observed scope and model rows ordered by combined point spend, the
+upper cache-unknown bound, and token count, all descending. Scope keys,
+harness, and model break ties in ascending order.
 
 Spend totals and buckets expose three fields for usage with an unknown cache split.
 `cache_unknown_usd_range` is a two-value USD band from cached to uncached input
@@ -125,3 +153,16 @@ origin requires `SEMON_MAGPIE_HEADER_FILE`. ASI totals and subscription estimate
 remain available during a Magpie outage. Missing metered cash stays null and
 unavailable quota headroom is an empty array. Set `SEMON_ANTIGRAVITY_PLAN_USD` to
 override the recorded monthly Google AI Ultra price.
+
+The root `overlay_as_of` reports when the applied gateway sample was fetched.
+`overlay_reason` is null for a complete sample and otherwise reports
+`refreshing`, `unavailable`, or `unconfigured` with a null timestamp.
+
+## v2 changelog
+
+- Spend periods and buckets use half-open `[start, end)` membership. An event
+  exactly at the start is included, and an event exactly at the end is
+  excluded. At an exact hour boundary, the next zero-length bucket is omitted.
+- Added declared windows, the seven-day baseline, verified and estimated
+  amounts, UTC-hour attribution, and freshness metadata. Priced gateway alias
+  rows are counted as proxies in pricing coverage.

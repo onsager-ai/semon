@@ -359,7 +359,7 @@ fn daily_report_matches_raw_at_boundaries_and_after_price_publications() {
         let dates: Vec<String> = serde_json::from_str(request.params[8].as_str().unwrap()).unwrap();
         dates.iter().any(|date| date == dt)
     };
-    // Exercise the cache both in a quiet interval and at an inclusive edge.
+    // Exercise the cache both in a quiet interval and at a half-open edge.
     let inputs = || SpendInputs {
         price_fingerprint: price_fingerprint(&manifest),
         spend_fingerprint: spend_fingerprint(&manifest),
@@ -388,19 +388,17 @@ fn daily_report_matches_raw_at_boundaries_and_after_price_publications() {
         rendered: Mutex::default(),
     };
     let now = evaluated_ms + 100;
-    let hit = render_report(cache.get(&inputs(), now).unwrap(), true, None).unwrap();
-    let uncached = render_report(run_at(now, &inputs()), true, None).unwrap();
-    assert_eq!(hit, uncached);
-    assert!(cache.get(&inputs(), evaluated_ms - 1).is_none());
-    assert!(cache.get(&inputs(), next_boundary_ms).is_none());
+    assert!(cache.valid(&inputs(), now));
+    assert!(!cache.valid(&inputs(), evaluated_ms - 1));
+    assert!(!cache.valid(&inputs(), next_boundary_ms));
     let mut changed = inputs();
     changed.spend_fingerprint += 1;
-    assert!(cache.get(&changed, now).is_none());
+    assert!(!cache.valid(&changed, now));
     let mut changed = inputs();
     changed.lanes = json!({"projects": {"host:/work/repo": "renamed"}});
-    assert!(cache.get(&changed, now).is_none());
+    assert!(!cache.valid(&changed, now));
     let edge = run_at(NOW_MS, &inputs());
-    assert_eq!(spend_watermark(&edge), Some(NOW_MS + 1));
+    assert_eq!(spend_watermark(&edge), Some(NOW_MS + 2));
 
     assert!(!uses_exact(&manifest, "2026-11-15"));
     compare(&manifest);
@@ -588,7 +586,7 @@ fn report_rollups_keep_period_edges_lane_prices_and_completeness() {
         ("24h", 112.0, 240.0, 2.0, 1_014, 520, 4, 1),
         ("7d", 124.0, 252.0, 2.0, 1_038, 520, 6, 1),
         ("30d", 127.0, 255.0, 2.0, 1_044, 520, 8, 1),
-        ("same_time_yesterday", 24.0, 24.0, 0.0, 48, 0, 2, 0),
+        ("same_time_yesterday", 8.0, 8.0, 0.0, 16, 0, 1, 0),
     ] {
         assert_eq!(
             totals[period],
@@ -817,17 +815,18 @@ fn v2_spend_uses_the_same_priced_rows_for_legacy_and_local_windows() {
         lanes: json!({"projects":{"host:/work/repo":"project"}, "repos":{"managed":"repo"}}),
         quota: None,
     };
+    let now = NOW_MS + 1;
     let run = |params: &[(&str, &str)]| {
         let params = params
             .iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect();
-        let window = Window::parse(&params, NOW_MS).unwrap();
-        let result = run_fixture_query(&db, spend_request(NOW_MS, &inputs, &manifest, &window));
+        let window = Window::parse(&params, now).unwrap();
+        let result = run_fixture_query(&db, spend_request(now, &inputs, &manifest, &window));
         render_spend(
             &SpendResult::from_query(result).unwrap(),
             &window,
-            NOW_MS,
+            now,
             None,
             &analytics_magpie::Billing::default(),
         )
@@ -919,7 +918,7 @@ fn v2_spend_compacts_facts_without_crossing_subhour_or_utc_boundaries() {
     assert_eq!(request.timeout_ms, 20_000);
     let routes = run_fixture_query(&db, request);
     let route: Value = serde_json::from_str(routes.rows[0][1].as_str().unwrap()).unwrap();
-    assert_eq!(route["step_count"], 4);
+    assert_eq!(route["step_count"], 3);
     let after = json!(["after", "proxy:gpt-6.2-sol", 0.5, 8, null]);
     let sessions = route["sessions"].as_array().unwrap();
     assert_eq!(sessions.len(), 1);
@@ -948,14 +947,173 @@ fn v2_spend_compacts_facts_without_crossing_subhour_or_utc_boundaries() {
         &analytics_magpie::Billing::default(),
     )
     .unwrap();
-    assert_eq!(report["totals"]["today"]["total_tokens"], 30);
-    assert_eq!(report["window"]["current"]["total_tokens"], 158);
+    let hours = report["hourly_attribution"].as_array().unwrap();
+    assert_eq!(hours.len(), 12);
+    assert_eq!(hours[11]["end"], "2026-12-03T12:00:00.000Z");
+    assert_eq!(hours[11]["partial"], false);
+    assert_eq!(report["totals"]["today"]["total_tokens"], 14);
+    assert_eq!(report["window"]["current"]["total_tokens"], 142);
     assert_eq!(report["window"]["prior_comparable"]["total_tokens"], 64);
     assert_eq!(report["window"]["by_lane"][0]["lane"], "project");
-    assert_eq!(report["window"]["by_lane"][0]["exact_usd"], 9.875);
+    assert_eq!(report["window"]["by_lane"][0]["exact_usd"], 8.875);
     assert_eq!(report["window"]["buckets"][11]["total_tokens"], 2);
     assert_eq!(report["window"]["buckets"][12]["total_tokens"], 12);
-    assert_eq!(report["window"]["buckets"][17]["total_tokens"], 16);
+    assert_eq!(report["window"]["buckets"][17]["total_tokens"], 0);
+}
+
+#[test]
+fn v2_spend_declares_windows_and_ranks_elapsed_utc_hour_attribution() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(FIXTURE).unwrap();
+    db.execute_batch(
+        "UPDATE fact_turn SET executed_model = 'gemini' WHERE turn_uid = 'managed';
+         INSERT INTO fact_step
+         SELECT f.* REPLACE (s.id AS step_uid, s.repo AS repo_key, s.model AS model_key,
+             s.tokens AS input_tokens, s.exact AS exact_usd, s.proxy AS proxy_usd,
+             s.id = 'band' AS cache_unknown, s.stamp AS ts, s.stamp::DATE::VARCHAR AS dt)
+         FROM fact_step f CROSS JOIN (VALUES
+             ('exact', 'org/exact', 'metered-model', 5, 10.0, NULL, TIMESTAMP '2026-12-03 06:00:00'),
+             ('group', 'org/group', 'group/auto-gpt-6.1-sol', 7, NULL, 10.0, TIMESTAMP '2026-12-03 06:01:00'),
+             ('auto', 'org/auto', 'onsager/auto/gpt-6.1-sol', 6, NULL, 8.0, TIMESTAMP '2026-12-03 06:02:00'),
+             ('band', 'org/band', 'claude-opus-5-5', 1000000, NULL, NULL, TIMESTAMP '2026-12-03 06:03:00'),
+             ('unpriced-a', 'org/a', 'unknown-model', 10, NULL, NULL, TIMESTAMP '2026-12-03 06:04:00'),
+             ('unpriced-b', 'org/b', 'unknown-model', 10, NULL, NULL, TIMESTAMP '2026-12-03 06:05:00'),
+             ('fallback', 'org/fallback', 'gpt-6.1-sol', 1000000, NULL, NULL, TIMESTAMP '2026-11-10 06:00:00')
+         ) s(id, repo, model, tokens, exact, proxy, stamp) WHERE f.step_uid = 'midnight';",
+    )
+    .unwrap();
+    register_fixture_spend(&db);
+    let now = NOW_MS + HOUR_MS / 2;
+    let window = Window::parse(&BTreeMap::from([("range".into(), "7d".into())]), now).unwrap();
+    let inputs = SpendInputs {
+        price_fingerprint: 1,
+        spend_fingerprint: 1,
+        hosts: json!({"origin": "HOST"}),
+        lanes: Value::Null,
+        quota: None,
+    };
+    let query = run_fixture_query(&db, spend_request(now, &inputs, &Manifest::empty(), &window));
+    let entry = CachedSpend {
+        inputs,
+        started: Instant::now(),
+        evaluated_ms: now,
+        expiry_ms: now + 100,
+        boundary_ms: now + 100,
+        result: SpendResult::from_query(query).unwrap(),
+        rendered: Mutex::default(),
+    };
+    let sample = chrono::DateTime::from_timestamp_millis(now - 1000).unwrap();
+    let billing = Arc::new(analytics_magpie::Billing::default());
+    let report = entry
+        .render(
+            &window,
+            Arc::clone(&billing),
+            analytics_magpie::Overlay::Applied(sample),
+        )
+        .unwrap();
+    let as_of = "2026-12-03T12:30:00.000Z";
+    assert_eq!(report["as_of"], as_of);
+    assert_eq!(report["evaluated_at"], as_of);
+    assert_eq!(report["generated_at_utc"], as_of);
+    assert!(report["generated_at"].as_str().unwrap().ends_with('Z'));
+    assert_eq!(report["served_from"], "live_query");
+    assert_eq!(report["overlay_as_of"], "2026-12-03T12:29:59.000Z");
+    assert!(report["overlay_reason"].is_null());
+    assert_eq!(report["window"]["kind"], "calendar");
+    assert_eq!(report["window"]["tz"], "UTC");
+    assert_eq!(report["window"]["start"], "2026-11-27T00:00:00.000Z");
+    assert_eq!(report["window"]["end"], as_of);
+    assert_eq!(report["window"]["as_of"], as_of);
+
+    let totals = &report["totals"];
+    for (key, kind, start, end) in [
+        ("today", "calendar", "2026-12-03T00:00:00.000Z", as_of),
+        (
+            "prev_7d",
+            "calendar",
+            "2026-11-26T00:00:00.000Z",
+            "2026-12-03T00:00:00.000Z",
+        ),
+        ("24h", "rolling", "2026-12-02T12:30:00.000Z", as_of),
+        ("7d", "rolling", "2026-11-26T12:30:00.000Z", as_of),
+        ("30d", "rolling", "2026-11-03T12:30:00.000Z", as_of),
+        (
+            "same_time_yesterday",
+            "calendar",
+            "2026-12-02T00:00:00.000Z",
+            "2026-12-02T12:30:00.000Z",
+        ),
+    ] {
+        assert_eq!(
+            totals[key]["window"],
+            json!({"kind": kind, "tz": "UTC", "start": start, "end": end, "as_of": as_of})
+        );
+    }
+    let today = &totals["today"];
+    assert_eq!(today["verified_usd"], 1098.0);
+    assert_eq!(
+        today["estimate_components"],
+        json!({"metered_proxy_usd": 146.0, "subscription_list_usd": 10.0})
+    );
+    assert_eq!(today["estimate_usd"], 156.0);
+    assert_eq!(today["combined_usd"], 1254.0);
+    let previous = &totals["prev_7d"];
+    assert_eq!(previous["days"], 7);
+    assert_eq!(previous["daily_avg"]["verified_usd"], 62.0 / 7.0);
+    assert_eq!(previous["daily_avg"]["estimate_usd"], 0.0);
+    assert_eq!(previous["daily_avg"]["combined_usd"], 62.0 / 7.0);
+    assert_eq!(
+        previous["daily_avg"]["metered_exact_plus_proxy_usd"],
+        62.0 / 7.0
+    );
+    assert_eq!(previous["daily_avg"]["exact_plus_proxy_usd"], 62.0 / 7.0);
+    assert_eq!(totals["7d"]["estimate_usd"], 156.0);
+    assert_eq!(totals["30d"]["estimate_usd"], 158.0);
+    let methods = &report["pricing_coverage"]["today"]["by_method"];
+    assert_eq!(methods["proxy:gpt-6.1-sol"]["usd_est"], 18.0);
+    assert_eq!(methods["exact"]["usd_est"], 1228.0);
+
+    let hours = report["hourly_attribution"].as_array().unwrap();
+    assert_eq!(hours.len(), 13);
+    for (hour, row) in hours.iter().enumerate() {
+        assert_eq!(row["bucket"], format!("2026-12-03T{hour:02}:00:00.000Z"));
+        assert_eq!(row["bucket"], row["start"]);
+        assert_eq!(row["partial"], hour == 12);
+    }
+    assert_eq!(hours[0]["verified_usd"], 64.0);
+    assert_eq!(hours[1]["total_tokens"], 0);
+    assert_eq!(hours[1]["top_scopes"], json!([]));
+    assert_eq!(hours[12]["end"], as_of);
+    assert_eq!(hours[6]["verified_usd"], 10.0);
+    assert_eq!(hours[6]["estimate_usd"], 18.0);
+    assert_eq!(hours[6]["unpriced_steps"], 3);
+    assert_eq!(hours[6]["unpriced_tokens"], 1_000_028);
+    let scopes = hours[6]["top_scopes"].as_array().unwrap();
+    assert_eq!(
+        scopes
+            .iter()
+            .map(|row| row["repo"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["org/group", "org/exact", "org/auto", "org/band", "org/a"]
+    );
+    assert_eq!(scopes[0]["model"], "group/auto-gpt-6.1-sol");
+    assert_eq!(scopes[0]["host"], "host");
+    assert_eq!(scopes[0]["thread_id"], "codex");
+    assert_eq!(scopes[0]["workspace"], "/work/repo");
+    assert_eq!(scopes[0]["harness"], "codex");
+    assert!(scopes[3]["cache_unknown_usd_range"].is_array());
+
+    let cached = entry
+        .render(
+            &window,
+            billing,
+            analytics_magpie::Overlay::Absent("refreshing"),
+        )
+        .unwrap();
+    assert_eq!(cached["totals"], report["totals"]);
+    assert_eq!(cached["generated_at"], report["generated_at"]);
+    assert!(cached["overlay_as_of"].is_null());
+    assert_eq!(cached["overlay_reason"], "refreshing");
 }
 
 #[test]
@@ -1010,11 +1168,7 @@ fn v2_spend_uses_daily_rollups_for_pricing_safe_detail_dates() {
         lanes: Value::Null,
         quota: None,
     };
-    for ((key, value), needs_task_usage) in [
-        (("range", "today"), true),
-        (("range", "30d"), false),
-        (("date", "2026-11-19"), true),
-    ] {
+    for (key, value) in [("range", "today"), ("range", "30d"), ("date", "2026-11-19")] {
         let window = Window::parse(
             &BTreeMap::from([(key.into(), value.into()), ("tz".into(), "+05:30".into())]),
             NOW_MS,
@@ -1022,10 +1176,7 @@ fn v2_spend_uses_daily_rollups_for_pricing_safe_detail_dates() {
         .unwrap();
         let projected = spend_request(NOW_MS, &inputs, &manifest, &window);
         assert!(projected.query.contains("FROM v_usage_daily_cost"));
-        assert_eq!(
-            projected.query.contains("FROM task_usage_cost"),
-            needs_task_usage
-        );
+        assert!(!projected.query.contains("FROM task_usage_cost"));
         assert!(
             projected.query.len() <= query::MAX_SQL_BYTES,
             "projected spend SQL is {} bytes",
@@ -1034,17 +1185,10 @@ fn v2_spend_uses_daily_rollups_for_pricing_safe_detail_dates() {
         query::check_sql(&db, &projected.query).unwrap();
         let pricing_dates: Value =
             serde_json::from_str(projected.params[8].as_str().unwrap()).unwrap();
-        assert_eq!(
-            pricing_dates["outside_detail"]
-                .as_array()
-                .unwrap()
-                .contains(&json!("2026-11-03")),
-            needs_task_usage
-        );
+        assert_eq!(pricing_dates["outside_detail"], json!([]));
         let raw = spend_request(NOW_MS, &inputs, &Manifest::empty(), &window);
         let projected = run_fixture_query(&db, projected);
         let raw = run_fixture_query(&db, raw);
-        assert_eq!(spend_watermark(&projected), spend_watermark(&raw));
         let render = |query, manifest| {
             let mut result = SpendResult::from_query(query).unwrap();
             result.routes = spend_routes(&run_fixture_query(

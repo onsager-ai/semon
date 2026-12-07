@@ -1,12 +1,12 @@
 //! Calendar windows and their UTC intervals. DuckDB timestamps in ASI are UTC.
 use std::{collections::BTreeMap, path::Path, process::Command};
 
-use chrono::{DateTime, Datelike, Days, FixedOffset, NaiveDate, NaiveDateTime, Utc};
+use chrono::{DateTime, Datelike, Days, FixedOffset, NaiveDate, NaiveDateTime, SecondsFormat, Utc};
 use serde::Serialize;
 use serde_json::Value;
 
 pub(crate) const DAY_MS: i64 = 86_400_000;
-const HOUR_MS: i64 = 3_600_000;
+pub(crate) const HOUR_MS: i64 = 3_600_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Granularity {
@@ -86,6 +86,10 @@ fn midnight(date: NaiveDate) -> i64 {
         .expect("midnight")
         .and_utc()
         .timestamp_millis()
+}
+
+pub(crate) fn timestamp(ms: i64) -> Option<String> {
+    Some(utc(ms)?.to_rfc3339_opts(SecondsFormat::Millis, true))
 }
 
 fn utc(ms: i64) -> Option<DateTime<Utc>> {
@@ -281,13 +285,31 @@ impl Window {
         self.granularity.label()
     }
 
+    pub(crate) fn bounds(&self, as_of: i64) -> Option<(String, String)> {
+        let mut current = self.buckets.iter().filter(|b| b.period == "current");
+        // A timezone change can skip a whole civil date.
+        let start = current.next().or_else(|| {
+            self.buckets
+                .iter()
+                .filter(|b| b.period != "current")
+                .max_by_key(|b| b.end)
+        })?;
+        let end = current.next_back().unwrap_or(start).end.min(as_of);
+        let start = if start.period == "current" {
+            start.start
+        } else {
+            start.end
+        };
+        Some((timestamp(start)?, timestamp(end)?))
+    }
+
     pub(crate) fn scan_dates(&self, now: i64) -> impl Iterator<Item = String> + '_ {
         self.buckets
             .iter()
-            .filter(move |bucket| bucket.start <= now)
+            .filter(move |bucket| bucket.start < now)
             .flat_map(move |bucket| {
                 let from = bucket.start.div_euclid(DAY_MS);
-                let to = (bucket.end - 1).min(now).div_euclid(DAY_MS);
+                let to = (bucket.end.min(now) - 1).div_euclid(DAY_MS);
                 (from..=to)
                     .filter_map(|day| utc(day * DAY_MS).map(|dt| dt.date_naive().to_string()))
             })

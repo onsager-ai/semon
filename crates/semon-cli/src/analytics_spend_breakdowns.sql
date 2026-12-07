@@ -1,26 +1,33 @@
-, compact_facts AS (
+, period_estimates AS (
+    SELECT period, coalesce(sum(metered_proxy), 0.0) AS proxy,
+           coalesce(sum(subscription_list), 0.0) AS subscription
+    FROM periods w LEFT JOIN point_estimates p ON p.ts >= w.from_ts AND p.ts < w.to_ts
+    GROUP BY period
+), compact_facts AS MATERIALIZED (
     SELECT epoch_ms(p.ms - (((p.ms - $11) % $12 + $12) % $12)) AS ts,
            CASE WHEN p.ts >= today THEN 'today' WHEN p.ts >= today - INTERVAL '7 days' THEN 'week' END AS legacy,
            if(legacy IS NOT NULL AND p.cache_unknown, p.dt, NULL) AS kiro_dt,
+           CASE WHEN legacy = 'today' THEN date_trunc('hour', p.ts) END AS utc_hour,
            p.lane, p.native_lane, p.scope, p.harness_key, p.model, p.cache_unknown,
            if(legacy IS NOT NULL, p.method, NULL) AS method,
            if(legacy IS NOT NULL AND p.method = 'unpriced', p.cause, '') AS cause,
            struct_pack(
-               exact := sum(exact),
+               exact := sum(exact) FILTER (WHERE NOT is_turn),
+               proxy := sum(metered_proxy), subscription := sum(subscription_list),
                metered := sum(usd) FILTER (WHERE NOT is_turn AND NOT p.cache_unknown),
                listed := sum(usd) FILTER (WHERE is_turn),
                combined := sum(usd) FILTER (WHERE NOT p.cache_unknown),
                tokens := coalesce(sum(tokens), 0), unpriced := coalesce(sum(tokens) FILTER (WHERE usd IS NULL), 0),
-               priced := count(*) FILTER (WHERE NOT is_turn AND usd IS NOT NULL),
-               missing := count(*) FILTER (WHERE NOT is_turn AND usd IS NULL),
+               priced := coalesce(sum(row_count) FILTER (WHERE NOT is_turn AND usd IS NOT NULL), 0),
+               missing := coalesce(sum(row_count) FILTER (WHERE NOT is_turn AND usd IS NULL), 0),
                estimate := sum(estimate),
                low := sum(cache_low), high := sum(cache_high),
                cache_tokens := coalesce(sum(tokens) FILTER (WHERE p.cache_unknown), 0),
                cache_steps := count(*) FILTER (WHERE p.cache_unknown),
                calls := count(*), latest_ms := max(p.ms)
            ) AS cost
-    FROM spend_facts p CROSS JOIN bounds
-    WHERE p.ts <= now_utc
+    FROM spend_facts p CROSS JOIN bounds CROSS JOIN spend_settings
+    WHERE p.ts < now_utc AND list_contains(detail_dates, p.dt)
     GROUP BY ALL
 ), detail_periods AS MATERIALIZED (
     SELECT p.*, concat('w_', c.period) AS period, c.label AS bucket
@@ -94,4 +101,25 @@ scope_sums AS (
                      if(models IS NOT NULL, 3, NULL), if(s IS NOT NULL, 2, NULL), 1)])
     )::VARCHAR AS payload FROM scope_records
     GROUP BY h, w, r, lane, native_lane, n, k
+)
+, hourly_costs AS (
+    SELECT utc_hour, scope_key,
+           coalesce(sum(cost.exact), 0.0) AS verified,
+           coalesce(sum(cost.proxy), 0.0) AS proxy,
+           coalesce(sum(cost.subscription), 0.0) AS subscription,
+           sum(cost.low) AS low, sum(cost.high) AS high,
+           sum(cost.tokens) AS tokens, sum(cost.unpriced) AS unpriced,
+           sum(cost.priced) AS priced, sum(cost.missing) AS missing
+    FROM (
+        SELECT utc_hour, cost, struct_pack(host := scope.host, workspace := scope.workspace,
+            repo := scope.repo, thread_id := scope.thread_id, harness := harness_key, model := model) AS scope_key
+        FROM compact_facts WHERE utc_hour IS NOT NULL
+    )
+    GROUP BY GROUPING SETS ((utc_hour), (utc_hour, scope_key))
+), hourly_ranked AS (
+    SELECT *, row_number() OVER (PARTITION BY utc_hour, scope_key IS NULL
+        ORDER BY verified + proxy + subscription DESC, high DESC NULLS LAST, tokens DESC,
+                 scope_key ASC NULLS LAST) AS rank
+    FROM hourly_costs
+    QUALIFY rank <= 5
 )

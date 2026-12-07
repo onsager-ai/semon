@@ -26,7 +26,7 @@ use serde_json::{Value, json};
 use crate::{
     ANALYTICS_NAMESPACE_FILE, AnalyticsSettings, ReportAdmission, admit_report_store,
     analytics_magpie, analytics_spend,
-    analytics_spend_window::{DAY_MS, Window},
+    analytics_spend_window::{DAY_MS, HOUR_MS, Window, timestamp},
     analytics_t3_snapshots::{SnapshotCache, Snapshots},
 };
 
@@ -365,15 +365,15 @@ impl CachedSpend {
     fn render(
         &self,
         window: &Window,
-        now: i64,
         billing: Arc<analytics_magpie::Billing>,
+        overlay: analytics_magpie::Overlay,
     ) -> Result<Value, Value> {
         let mut rendered = self.rendered.lock().map_err(|_| unavailable("report"))?;
         if rendered
             .as_ref()
             .is_none_or(|(cached, _)| !Arc::ptr_eq(cached, &billing))
         {
-            let report = render_spend(
+            let mut report = render_spend(
                 &self.result,
                 window,
                 self.evaluated_ms,
@@ -381,30 +381,21 @@ impl CachedSpend {
                 &billing,
             )
             .ok_or_else(|| unavailable("report"))?;
+            let generated_at = timestamp(Reports::clock()?).ok_or_else(|| unavailable("clock"))?;
+            report["generated_at"] = json!(generated_at);
             *rendered = Some((billing, report));
         }
-        let mut report = rendered.as_ref().expect("rendered spend").1.clone();
-        refresh_report_clock(&mut report, now).ok_or_else(|| unavailable("report"))?;
-        Ok(report)
-    }
-
-    #[cfg(test)]
-    fn get(&self, inputs: &SpendInputs, now: i64) -> Option<QueryResult> {
-        if !self.valid(inputs, now) {
-            return None;
-        }
-        let mut result = self.result.query.clone();
-        refresh_spend_clock(&mut result, now)?;
-        Some(result)
+        let (_, report) = rendered.as_mut().expect("rendered spend");
+        overlay.apply(report);
+        Ok(report.clone())
     }
 }
 
 const SPEND_REUSE_MS: i64 = 60_000;
 const SPEND_STALE_MAX_MS: i64 = 120_000;
-const UTC_HOUR_MS: i64 = 3_600_000;
 
 fn next_utc_hour(now: i64) -> i64 {
-    (now.div_euclid(UTC_HOUR_MS) + 1) * UTC_HOUR_MS
+    (now.div_euclid(HOUR_MS) + 1) * HOUR_MS
 }
 
 fn spend_calendar_boundary(window: &Window, now: i64) -> i64 {
@@ -416,7 +407,7 @@ fn spend_quota_boundary(inputs: &SpendInputs, now: i64) -> Option<i64> {
     let stale_at = chrono::DateTime::parse_from_rfc3339(observed)
         .ok()?
         .timestamp_millis()
-        + UTC_HOUR_MS
+        + HOUR_MS
         + 1;
     (stale_at > now).then_some(stale_at)
 }
@@ -1306,11 +1297,11 @@ impl Reports {
         let date = chrono::DateTime::from_timestamp_millis(lookup.now)
             .ok_or_else(|| unavailable("clock"))?
             .date_naive();
-        let (billing, source) = timing.measure("magpie_ms", || self.magpie_cache.get(date));
+        let (billing, source, overlay) = timing.measure("magpie_ms", || self.magpie_cache.get(date));
         timing.magpie_source = Some(source);
         timing
             .measure("render_ms", || {
-                entry.render(lookup.window, lookup.now, billing)
+                entry.render(lookup.window, billing, overlay)
             })
             .map_err(ReportError::from)
     }
@@ -1445,7 +1436,7 @@ fn compact_spend_sql(sql: &str) -> String {
     let punctuation = |character| {
         matches!(
             character,
-            ',' | '(' | ')' | '[' | ']' | '=' | '.' | ':' | '%'
+            ',' | '(' | ')' | '[' | ']' | '=' | '.' | ':' | '%' | '+' | '*' | '<' | '>'
         )
     };
     let mut compact = String::with_capacity(sql.len());
@@ -1514,21 +1505,24 @@ fn spend_request(now: i64, inputs: &SpendInputs, manifest: &Manifest, window: &W
         .chain((0..=7).map(|n| date_key(today - n * DAY_MS)))
         .collect();
     let mut from = date_key(legacy_start);
-    if let Some(first) = detail.first()
+    // Point estimates need original model and prompt detail for rolling
+    // periods. The legacy daily history still uses pricing-safe rollups.
+    let rolling_start = now - 30 * DAY_MS;
+    let valuation: BTreeSet<_> = detail
+        .iter()
+        .cloned()
+        .chain((0..=30).map(|n| date_key(rolling_start + n * DAY_MS)))
+        .collect();
+    if let Some(first) = valuation.first()
         && (projected || first < &from)
     {
         from = first.clone();
     }
     let mut pricing_dates = Value::Null;
     let mut pricing = include_str!("analytics_spend_detail.sql").to_owned();
-    let mut watermark = include_str!("analytics_spend_watermark.sql")
-        .replace("FROM priced_raw", "FROM priced WHERE has_event_time");
     let activity = if projected {
-        watermark = watermark
-            .replace("/* activity watermark begin */", "")
-            .replace("/* activity watermark end */", "");
         let exact = exact_spend_dates(now, manifest);
-        let outside_detail: Vec<_> = exact.difference(&detail).collect();
+        let outside_detail: Vec<_> = exact.difference(&valuation).collect();
         // The detail scan already supplies exact dates within its range. Use
         // timestamped task usage for the remaining exact dates, and daily
         // buckets for dates that do not need original timestamps.
@@ -1539,7 +1533,7 @@ fn spend_request(now: i64, inputs: &SpendInputs, manifest: &Manifest, window: &W
             historical.replace(
                 "/* older exact usage */",
                 "UNION ALL SELECT dt, epoch_ms(epoch_ms(attributed_at)), is_turn,
-                exact, usd, tokens, 1, true, cache_unknown, cache_low, cache_high
+                exact, usd, tokens, 1, cache_unknown, cache_low, cache_high
                 FROM task_usage_cost(epoch_ms($5::BIGINT)::DATE::VARCHAR, $4::VARCHAR,
                 $5, $1, json_extract_string($9::VARCHAR, '$.outside_detail[*]'))",
             )
@@ -1548,7 +1542,7 @@ fn spend_request(now: i64, inputs: &SpendInputs, manifest: &Manifest, window: &W
             .replace("FROM spend_usage_cost(", "FROM spend_projected_usage_cost(")
             .replace(
                 "/* detail date list */",
-                "json_extract_string($10::VARCHAR, '$.dates[*]')",
+                "json_extract_string($10::VARCHAR, '$.valuation[*]')",
             )
             .replace(
                 "/* exact detail usage */",
@@ -1566,26 +1560,11 @@ fn spend_request(now: i64, inputs: &SpendInputs, manifest: &Manifest, window: &W
         // The unprojected snapshot prices the same facts for both the requested
         // dates and the rolling totals.
         pricing = pricing.replace("/* detail date list */", "NULL");
-        watermark = watermark
-            .replace("/* activity watermark begin */", "/* raw activity begin")
-            .replace(
-                "/* activity watermark end */",
-                "raw activity end */
-UNION ALL SELECT epoch_ms(ts), 'activity' FROM observations
-
-                         WHERE ts >= CAST(CAST($8 AS VARCHAR) AS TIMESTAMP) - INTERVAL '7 days'
-",
-            );
         include_str!("analytics_report_activity_raw.sql")
     };
     let mut sql = SPEND_SQL
         .replace("/* report activity */", activity)
         .replace("/* report pricing */", &pricing)
-        .replace("/* report watermark */", &watermark)
-        .replace(
-            "/* watermark result */",
-            "UNION ALL SELECT 'watermark', next_boundary_ms::VARCHAR FROM spend_watermark",
-        )
         .replace(
             "/* spend breakdowns */",
             include_str!("analytics_spend_breakdowns.sql"),
@@ -1593,7 +1572,13 @@ UNION ALL SELECT epoch_ms(ts), 'activity' FROM observations
         .replace(
             "/* spend breakdowns result */",
             "UNION ALL SELECT 'detail', payload FROM detail_payloads
-             UNION ALL SELECT 'scope', payload FROM scope_payloads",
+             UNION ALL SELECT 'scope', payload FROM scope_payloads
+             UNION ALL SELECT 'period_estimate', json_array(period, proxy, subscription)::VARCHAR FROM period_estimates
+             UNION ALL SELECT 'hourly',
+                json_array(epoch_ms(utc_hour), rank,
+                    scope_key,
+                    json_array(verified, proxy, subscription, low, high, tokens, unpriced, priced, missing)
+                )::VARCHAR FROM hourly_ranked",
         );
     for region in [
         "lane attribution",
@@ -1613,7 +1598,7 @@ UNION ALL SELECT epoch_ms(ts), 'activity' FROM observations
     replace_legacy_region(
         &mut sql,
         "lane join",
-        "FROM priced p CROSS JOIN spend_bounds WHERE p.ts BETWEEN window_start AND now_utc",
+        "FROM priced p CROSS JOIN spend_bounds",
     );
     replace_legacy_region(&mut sql, "cache bands", "p.cache_low, p.cache_high");
     let (phase, grain) = window.compaction_grid();
@@ -1632,7 +1617,10 @@ UNION ALL SELECT epoch_ms(ts), 'activity' FROM observations
                 .map_or(Value::Null, |cache| cache["fetched_at_utc"].clone()),
             json!(date_key(today)),
             pricing_dates,
-            json!(json!({"dates": detail, "buckets": window.buckets}).to_string()),
+            json!(json!({
+                "dates": detail, "valuation": valuation, "buckets": window.buckets,
+            })
+            .to_string()),
             json!(phase),
             json!(grain),
         ],
@@ -1740,7 +1728,7 @@ fn report_request(
         );
         sql = sql.replace(
             "/* exact rows */",
-            "WHERE ts <= epoch_ms(CAST($1 AS BIGINT))",
+            "WHERE ts < epoch_ms(CAST($1 AS BIGINT))",
         );
         sql = sql.replace(
             "/* pricing lane key */",
@@ -1961,92 +1949,21 @@ fn spend_watermark(result: &QueryResult) -> Option<i64> {
     })
 }
 
-fn refresh_report_clock(report: &mut Value, now: i64) -> Option<()> {
-    let generated = chrono::DateTime::from_timestamp_millis(now)?
-        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-    let elapsed = now.rem_euclid(DAY_MS);
-    let fraction = (elapsed >= 600_000).then_some(elapsed as f64 / DAY_MS as f64);
-    report["generated_at_utc"] = json!(generated);
-    report["freshness"]["generated_at_utc"] = json!(generated);
-    report["freshness"]["elapsed_day_fraction"] = json!(fraction);
-    report["completeness"]["generated_at_utc"] = json!(generated);
-    for source in report["completeness"]["sources"]
-        .as_object_mut()?
-        .values_mut()
-    {
-        if let Some(last_ingest) = source["last_ingest_utc"].as_str() {
-            let last_ingest = chrono::DateTime::parse_from_rfc3339(last_ingest)
-                .ok()?
-                .timestamp_millis();
-            let minutes = ((now - last_ingest) as f64 / 60_000.0).max(0.0);
-            source["lag_minutes"] = json!((minutes * 100.0).round() / 100.0);
-        }
-    }
-    let today = report["totals"]["today"].clone();
-    let eod = &mut report["totals"]["eod_projection"];
-    eod["elapsed_day_fraction"] = json!(fraction);
-    for (name, field) in [
-        ("exact", "exact_usd"),
-        ("exact_plus_proxy", "exact_plus_proxy_usd"),
-    ] {
-        let projected = fraction.zip(today[field].as_f64()).map(|(f, usd)| usd / f);
-        let baseline = eod[format!("{name}_prev_7d_daily_usd")].as_f64()?;
-        eod[format!("{name}_projected_eod_usd")] = json!(projected);
-        eod[format!("{name}_projected_vs_7d_ratio")] = json!(
-            projected
-                .filter(|_| baseline > 0.0)
-                .map(|cost| cost / baseline)
-        );
-    }
-    Some(())
-}
-
-#[cfg(test)]
-fn refresh_spend_clock(result: &mut QueryResult, now: i64) -> Option<()> {
-    const DAY_MS: i64 = 86_400_000;
-    let generated = chrono::DateTime::from_timestamp_millis(now)?
-        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-    for row in &mut result.rows {
-        let [section, payload] = row.as_mut_slice() else {
-            return None;
-        };
-        match section.as_str()? {
-            "freshness" => {
-                let mut freshness: Value = serde_json::from_str(payload.as_str()?).ok()?;
-                let elapsed = now.rem_euclid(DAY_MS);
-                freshness["generated_at_utc"] = json!(generated);
-                freshness["elapsed_day_fraction"] =
-                    json!((elapsed >= 600_000).then_some(elapsed as f64 / DAY_MS as f64));
-                *payload = json!(freshness.to_string());
-            }
-            "source_freshness" => {
-                let mut source: Value = serde_json::from_str(payload.as_str()?).ok()?;
-                if let Some(last_ingest) = source["last_ingest_utc"].as_str() {
-                    let last_ingest = chrono::DateTime::parse_from_rfc3339(last_ingest)
-                        .ok()?
-                        .timestamp_millis();
-                    let minutes = ((now - last_ingest) as f64 / 60_000.0).max(0.0);
-                    source["lag_minutes"] = json!((minutes * 100.0).round() / 100.0);
-                    *payload = json!(source.to_string());
-                }
-            }
-            _ => {}
-        }
-    }
-    Some(())
-}
-
 struct SpendResult {
     query: QueryResult,
     detail: Vec<analytics_spend::Detail>,
     scopes: Vec<analytics_spend::ScopeDetail>,
     routes: Option<Arc<analytics_spend::RoutePayload>>,
+    period_estimates: BTreeMap<String, (f64, f64)>,
+    hourly: analytics_spend::Hours,
 }
 
 impl SpendResult {
     fn from_query(mut query: QueryResult) -> Option<Self> {
         let mut detail = Vec::new();
         let mut scopes = Vec::new();
+        let mut period_estimates = Vec::new();
+        let mut hourly = Vec::new();
         query.rows.retain(|row| {
             let payload = row.get(1).and_then(Value::as_str);
             match row.first().and_then(Value::as_str) {
@@ -2054,6 +1971,13 @@ impl SpendResult {
                 Some("scope") => scopes.push(
                     payload
                         .and_then(|s| serde_json::from_str::<analytics_spend::ScopeBatch>(s).ok()),
+                ),
+                Some("period_estimate") => period_estimates.push(payload.and_then(|s| {
+                    let (period, proxy, subscription) = serde_json::from_str(s).ok()?;
+                    Some((period, (proxy, subscription)))
+                })),
+                Some("hourly") => hourly.push(
+                    payload.and_then(|s| serde_json::from_str::<analytics_spend::HourRecord>(s).ok()),
                 ),
                 _ => return true,
             }
@@ -2074,6 +1998,12 @@ impl SpendResult {
                 .flat_map(analytics_spend::ScopeBatch::into_rows)
                 .collect(),
             routes: None,
+            period_estimates: period_estimates.into_iter().collect::<Option<_>>()?,
+            hourly: hourly
+                .into_iter()
+                .collect::<Option<Vec<_>>>()?
+                .into_iter()
+                .collect(),
         })
     }
 }
@@ -2096,6 +2026,10 @@ fn render_spend(
         magpie,
     )?;
     analytics_spend::render_scopes(&mut report, &result.scopes);
+    analytics_spend::declare_totals(&mut report, now, now, &result.period_estimates)?;
+    report["hourly_attribution"] = result.hourly.render(now, now)?;
+    report["evaluated_at"] = json!(timestamp(now)?);
+    report["served_from"] = json!("live_query");
     Some(report)
 }
 
@@ -2177,7 +2111,6 @@ fn render_report(result: QueryResult, spend: bool, cached: Option<Value>) -> Opt
     let previous = periods.get("prev_7d")?;
     let pricing_coverage = json!({"today": coverage(today), "prev_7d": coverage(previous)});
     let eod = projection(&freshness["elapsed_day_fraction"], today, previous)?;
-    periods.remove("prev_7d");
     periods.insert("eod_projection".into(), eod);
     let mut rows = |group: &str, key: &str| {
         let mut entries = groups.remove(group).unwrap_or_default();
