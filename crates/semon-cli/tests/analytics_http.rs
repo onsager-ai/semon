@@ -399,10 +399,20 @@ fn task_and_communication_reports_join_three_body_free_hosts() {
     assert!(!communication.rows.is_empty());
 
     home.write(
-        "semon-state/agent-workbench/lane-map.json",
-        br#"{"chief_pm":{"thread":"chief"},"threads":{"manager":"fixture-lane","chief":"coase"}}"#,
+        "private/peers.md",
+        format!(
+            "| Fixture lane | {local_host} | env | manager | active | /fixture/repo | |\n\
+             | Coase · Chief of Staff | remote-one | env | chief | active | /fixture/repo | |\n"
+        )
+        .as_bytes(),
     );
-    let receiver = Receiver::start(&home, &dir, &cache);
+    let receiver = Receiver::start_with(&home, &dir, &cache, |command| {
+        command
+            .env("SEMON_PEERS_FILE", home.root.join("private/peers.md"))
+            .env_remove("SEMON_LANE_MAP")
+            .env_remove("SEMON_CHIEF_PM_THREAD")
+            .env("SEMON_NO_MAGPIE", "1");
+    });
     let credentials = String::from_utf8(successful(
         home.command(SEMON)
             .args(["token", "--dir"])
@@ -469,7 +479,7 @@ fn task_and_communication_reports_join_three_body_free_hosts() {
             let task = &body["tasks"][0];
             assert_eq!(task["status"], "done");
             assert_eq!(task["goalId"], "weekly-1");
-            assert_eq!(task["lane"], "fixture-lane");
+            assert_eq!(task["lane"], "Fixture lane");
             assert_eq!(task["etaRevisionCount"], 1);
             assert_eq!(task["isPastEta"], true);
             assert_eq!(task["actualWallClockMinutes"], 30.0);
@@ -484,6 +494,7 @@ fn task_and_communication_reports_join_three_body_free_hosts() {
             assert!(hosts.contains(&json!(local_host)));
             assert!(hosts.contains(&json!("remote-one")));
             assert!(hosts.contains(&json!("remote-two")));
+            assert_eq!(body["sources"]["chiefThreadId"], "chief");
             assert_eq!(body["summary"]["current"]["routineStatusDirect"], 1);
             assert_eq!(body["summary"]["prior"]["routineStatusDirect"], 1);
             assert_eq!(body["summary"]["delta"]["routineStatusDirect"], 0);
@@ -497,6 +508,16 @@ fn task_and_communication_reports_join_three_body_free_hosts() {
             );
         }
     }
+    let spend = receiver.request(
+        "GET",
+        "/api/analytics/spend?date=2026-10-03",
+        host,
+        Some(token),
+    );
+    assert_eq!(spend.status, 200, "{}", spend.body);
+    let lanes = spend.body["window"]["by_lane"].as_array().unwrap();
+    assert!(lanes.iter().any(|row| row["lane"] == "Fixture lane"));
+
     let (local, cookie) = Receiver::start_local(&home, &cache);
     for report in ["tasks", "communication"] {
         let path = format!("/api/analytics/{report}");

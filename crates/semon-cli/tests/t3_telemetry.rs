@@ -85,21 +85,21 @@ fn verify_factory_queries(home: &fixture::Fixture) {
     );
     assert_eq!(
         *lane_touches,
-        json!([[20261201, "hp-code-2", "thread-codex", "unknown", 2]])
+        json!([[20261201, "host-b", "thread-codex", "unknown", 2]])
     );
     let [codex, custom] = lane_hours.as_array().unwrap().as_slice() else {
         panic!("expected two root-thread lanes");
     };
     assert_eq!(
         json!(&codex.as_array().unwrap()[..4]),
-        json!(["hp-code-2", "thread-codex", "Fixture project", "unknown"])
+        json!(["host-b", "thread-codex", "Fixture project", "unknown"])
     );
     assert!((codex[4].as_f64().unwrap() - 843_333.0 / 3_600_000.0).abs() < 1e-9);
     assert!((codex[5].as_f64().unwrap() - 18_056_667.0 / 3_600_000.0).abs() < 1e-9);
     assert_eq!(codex[6], 4.75);
     assert_eq!(
         *custom,
-        json!(["hp-code-2", "thread-custom", null, "unknown", 0.0, 1.5, 1.5])
+        json!(["host-b", "thread-custom", null, "unknown", 0.0, 1.5, 1.5])
     );
     assert!(waits.as_array().unwrap().iter().any(|row| {
         row[1] == "thread-codex" && row[3] == "user_input" && row[4] == "resolved" && row[5] == 3
@@ -107,7 +107,7 @@ fn verify_factory_queries(home: &fixture::Fixture) {
     assert_eq!(
         *worker_runs,
         json!([[
-            "hp-code-2",
+            "host-b",
             "thread-codex",
             "unknown",
             "subagent",
@@ -124,7 +124,7 @@ fn verify_factory_queries(home: &fixture::Fixture) {
 fn standalone_t3_materialization_publishes_and_replaces_only_its_machine() {
     let home = fixture::Fixture::new();
     let hostname = "empty-proc/sys/kernel/hostname";
-    home.write(hostname, b"hp-code-2\n");
+    home.write(hostname, b"host-b\n");
     let store = home.root.join("state/analytics-store");
     let path = home.root.join("native-t3.sqlite");
     let sqlite = Connection::open(&path).unwrap();
@@ -204,7 +204,7 @@ fn standalone_t3_materialization_publishes_and_replaces_only_its_machine() {
         FROM dim_t3_source"
         ),
         json!([[
-            "hp-code-2",
+            "host-b",
             1796078700000_i64,
             1796091600789_i64,
             1796092680000_i64,
@@ -230,8 +230,8 @@ fn standalone_t3_materialization_publishes_and_replaces_only_its_machine() {
         FROM fact_t3_owner_interaction_hour GROUP BY machine_key, date_key ORDER BY date_key"
         ),
         json!([
-            ["hp-code-2", 20261130, 0, 1, 0, 0, 0],
-            ["hp-code-2", 20261201, 3, 4, 2, 3, 1]
+            ["host-b", 20261130, 0, 1, 0, 0, 0],
+            ["host-b", 20261201, 3, 4, 2, 3, 1]
         ])
     );
 
@@ -459,9 +459,9 @@ fn standalone_t3_materialization_publishes_and_replaces_only_its_machine() {
     materialize(&home, Some(&path));
     assert_eq!(query(&home, hours), expected_hours);
     verify_factory_queries(&home);
-    home.write(hostname, b"t3-sg\n");
+    home.write(hostname, b"host-c\n");
     materialize(&home, Some(&path));
-    home.write(hostname, b"hp-code-2\n");
+    home.write(hostname, b"host-b\n");
     sqlite
         .execute_batch(
             "DELETE FROM orchestration_v2_projection_messages;
@@ -485,8 +485,8 @@ fn standalone_t3_materialization_publishes_and_replaces_only_its_machine() {
         FROM dim_t3_source s ORDER BY s.machine_key"
         ),
         json!([
-            ["hp-code-2", false, false, false, 0, 0, 0, 0],
-            ["t3-sg", true, true, true, 4, 8, 13, 8]
+            ["host-b", false, false, false, 0, 0, 0, 0],
+            ["host-c", true, true, true, 4, 8, 13, 8]
         ])
     );
 }
@@ -500,7 +500,7 @@ fn t3_materialization_combines_three_hosts_and_only_replaces_changed_snapshots()
     };
 
     let home = fixture::Fixture::new();
-    home.write("empty-proc/sys/kernel/hostname", b"hp-code-2\n");
+    home.write("empty-proc/sys/kernel/hostname", b"host-b\n");
     home.write("machine-id", b"11111111111111111111111111111111\n");
     let machine_id_path = home.root.join("machine-id");
     let store = home.root.join("state/analytics-store");
@@ -510,16 +510,16 @@ fn t3_materialization_combines_three_hosts_and_only_replaces_changed_snapshots()
         .execute_batch(SCHEMA)
         .unwrap();
     let snapshot = semon_sessions::read_t3_telemetry(&local_db, None, false).unwrap();
-    let hp_code_1 = "machine-aaaaaaaaaaaaaaaa";
-    let t3_sg = "machine-bbbbbbbbbbbbbbbb";
+    let host_a = "machine-aaaaaaaaaaaaaaaa";
+    let host_c = "machine-bbbbbbbbbbbbbbbb";
     let local_mirror = "machine-cccccccccccccccc";
     home.write(
         "received/enrollment/registry.json",
         json!({
             "format": semon_sessions::received_registry::RECEIVER_FORMAT,
             "machines": [
-                {"id":hp_code_1, "directory":hp_code_1, "owner_name":"hp-code-1"},
-                {"id":t3_sg, "directory":t3_sg, "owner_name":null},
+                {"id":host_a, "directory":host_a, "owner_name":"host-a"},
+                {"id":host_c, "directory":host_c, "owner_name":null},
                 {"id":local_mirror, "directory":local_mirror, "owner_name":"Local mirror"}
             ]
         })
@@ -538,11 +538,11 @@ fn t3_materialization_combines_three_hosts_and_only_replaces_changed_snapshots()
         snapshot,
     };
     for (id, hostname, host_id) in [
-        (hp_code_1, "remote-host", "a".repeat(64)),
-        (t3_sg, "t3-sg", "b".repeat(64)),
+        (host_a, "remote-host", "a".repeat(64)),
+        (host_c, "host-c", "b".repeat(64)),
         (
             local_mirror,
-            "hp-code-2",
+            "host-b",
             "36e593bd7b71bfcd0d3796c23b8e5cf47b9366f55925f9ed2678324efdeda747".into(),
         ),
     ] {
@@ -589,13 +589,13 @@ fn t3_materialization_combines_three_hosts_and_only_replaces_changed_snapshots()
             &home,
             "SELECT machine_key FROM dim_t3_source ORDER BY machine_key"
         ),
-        json!([["hp-code-1"], ["hp-code-2"], ["t3-sg"]])
+        json!([["host-a"], ["host-b"], ["host-c"]])
     );
     let hours = "SELECT machine_key, count(*), sum(typed_messages)
         FROM fact_t3_owner_interaction_hour GROUP BY machine_key ORDER BY machine_key";
     assert_eq!(
         query(&home, hours),
-        json!([["hp-code-1", 4, 3], ["hp-code-2", 4, 3], ["t3-sg", 4, 3]])
+        json!([["host-a", 4, 3], ["host-b", 4, 3], ["host-c", 4, 3]])
     );
     let identical = materialize();
     assert_eq!(identical.generation, first.generation);
@@ -616,7 +616,7 @@ fn t3_materialization_combines_three_hosts_and_only_replaces_changed_snapshots()
             secret_prompts: 0,
             secret_saved: 0,
         });
-    write_snapshot(hp_code_1, &updated);
+    write_snapshot(host_a, &updated);
     let replaced = materialize();
     assert_eq!(replaced.generation, first.generation + 1);
     for table in ["dim_t3_thread", "fact_t3_wait", "fact_t3_run"] {
@@ -627,10 +627,10 @@ fn t3_materialization_combines_three_hosts_and_only_replaces_changed_snapshots()
     }
     assert_eq!(
         query(&home, hours),
-        json!([["hp-code-1", 1, 1], ["hp-code-2", 4, 3], ["t3-sg", 4, 3]])
+        json!([["host-a", 1, 1], ["host-b", 4, 3], ["host-c", 4, 3]])
     );
     updated.observed_at_ms += 1;
-    write_snapshot(hp_code_1, &updated);
+    write_snapshot(host_a, &updated);
     assert_eq!(materialize().generation, replaced.generation);
 }
 

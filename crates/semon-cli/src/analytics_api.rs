@@ -642,6 +642,7 @@ pub(crate) struct Reports {
     store_root: PathBuf,
     machines: Option<PathBuf>,
     lane_map: Option<PathBuf>,
+    peers_file: Option<PathBuf>,
     triage_dir: Option<PathBuf>,
     manifest_cache: ManifestCache,
     spend_cache: Mutex<SpendCache>,
@@ -669,6 +670,7 @@ impl Reports {
             store_root,
             machines,
             lane_map: settings.lane_map.or_else(|| env_path("SEMON_LANE_MAP")),
+            peers_file: env_path("SEMON_PEERS_FILE"),
             triage_dir: settings
                 .triage_dir
                 .or_else(|| env_path("SEMON_PROMPT_TRIAGE_DIR")),
@@ -754,7 +756,10 @@ impl Reports {
     }
 
     pub(crate) fn lanes(&self) -> Result<crate::analytics_t3_snapshots::LaneMap, Value> {
-        crate::analytics_t3_snapshots::LaneMap::load(self.lane_map.as_deref())
+        crate::analytics_t3_snapshots::LaneMap::load(
+            self.lane_map.as_deref(),
+            self.peers_file.as_deref(),
+        )
     }
 
     pub(crate) fn triage_dir(&self) -> Option<&Path> {
@@ -832,14 +837,7 @@ impl Reports {
         let inputs = SpendInputs {
             generation: manifest.generation,
             hosts: json!(self.hostnames(manifest)),
-            lanes: self
-                .lane_map
-                .as_deref()
-                .map(read_lanes)
-                .transpose()
-                .map_err(|_| unavailable("lane_map"))?
-                .map_or_else(analytics_spend::peer_lanes, Ok)
-                .map_err(|_| unavailable("lane_map"))?,
+            lanes: self.lanes()?.into_value(),
             quota: quota_cache_path()
                 .and_then(|path| read_json(&path, CONFIG_LIMIT).ok())
                 .and_then(parse_quota),

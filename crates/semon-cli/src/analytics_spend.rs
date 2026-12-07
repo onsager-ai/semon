@@ -2,7 +2,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     io,
-    path::PathBuf,
+    path::Path,
 };
 
 use chrono::{DateTime, Datelike, Days, NaiveDate};
@@ -1182,12 +1182,11 @@ pub(crate) fn enrich(
     Some(())
 }
 
-pub(crate) fn peer_lanes() -> io::Result<Value> {
-    let Some(home) = std::env::var_os("HOME") else {
+pub(crate) fn peer_lanes(path: Option<&Path>) -> io::Result<Value> {
+    let Some(path) = path else {
         return Ok(Value::Null);
     };
-    let path = PathBuf::from(home).join(".agents/skills/workbench-personal/peers.md");
-    match crate::analytics_api::read_regular_file(&path, super::analytics_api::CONFIG_LIMIT) {
+    match crate::analytics_api::read_regular_file(path, super::analytics_api::CONFIG_LIMIT) {
         Ok(bytes) => String::from_utf8(bytes)
             .map(|text| parse_peer_lanes(&text))
             .map_err(io::Error::other),
@@ -1199,6 +1198,7 @@ pub(crate) fn peer_lanes() -> io::Result<Value> {
 fn parse_peer_lanes(text: &str) -> Value {
     let mut projects = BTreeMap::new();
     let mut repos: BTreeMap<String, BTreeSet<&str>> = BTreeMap::new();
+    let mut chief_threads = BTreeSet::new();
     for line in text.lines().filter(|line| line.starts_with('|')) {
         let fields: Vec<_> = line
             .trim()
@@ -1212,6 +1212,11 @@ fn parse_peer_lanes(text: &str) -> Value {
             || fields[1].is_empty()
         {
             continue;
+        }
+        if fields[0] == "Coase · Chief of Staff"
+            && semon_asi::projection::t3::valid_token(fields[3])
+        {
+            chief_threads.insert(fields[3]);
         }
         let lane = match fields[0] {
             "AWB · Harness" => "agent-workbench",
@@ -1269,5 +1274,34 @@ fn parse_peer_lanes(text: &str) -> Value {
         .filter(|(_, lanes)| lanes.len() == 1)
         .filter_map(|(key, lanes)| Some((key, lanes.into_iter().next()?)))
         .collect();
-    json!({"source": "peers", "projects": projects, "repos": repos})
+    let chief = chief_threads.first().filter(|_| chief_threads.len() == 1);
+    json!({"source": "peers", "projects": projects, "repos": repos, "peer_chief_thread": chief})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_optional_operator_peer_registry() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("peers.md");
+        assert_eq!(peer_lanes(None).unwrap(), Value::Null);
+        assert_eq!(peer_lanes(Some(&path)).unwrap(), Value::Null);
+
+        std::fs::write(
+            &path,
+            "| Fixture lane | host-a | env | thread | active | /work/project | example-org/project |\n",
+        )
+        .unwrap();
+        assert_eq!(
+            peer_lanes(Some(&path)).unwrap(),
+            json!({
+                "source": "peers",
+                "peer_chief_thread": null,
+                "projects": {"host-a:/work/project": "Fixture lane"},
+                "repos": {"github.com/example-org/project": "Fixture lane"},
+            }),
+        );
+    }
 }

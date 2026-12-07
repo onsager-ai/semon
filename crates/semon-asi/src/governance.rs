@@ -1555,21 +1555,21 @@ mod tests {
             (
                 "fact_t3_wait",
                 object(serde_json::json!({
-                    "machine_key": "hp-code-2", "kind": "approval", "status": "resolved",
+                    "machine_key": "host-b", "kind": "approval", "status": "resolved",
                     "has_answers": false, "issued_at": 1000, "resolved_at": 2000, "duration_ms": 1000,
                 })),
             ),
             (
                 "fact_t3_run",
                 object(serde_json::json!({
-                    "machine_key": "hp-code-2", "ordinal": 1, "provider": "codex", "status": "failed",
+                    "machine_key": "host-b", "ordinal": 1, "provider": "codex", "status": "failed",
                     "requested_at": 1000, "failed": true, "selected_model": "example/model",
                 })),
             ),
             (
                 "dim_t3_thread",
                 object(serde_json::json!({
-                    "machine_key": "hp-code-2", "repo_key": "unknown", "thread_role": "subagent",
+                    "machine_key": "host-b", "repo_key": "unknown", "thread_role": "subagent",
                     "created_at": 1000, "updated_at": 2000,
                 })),
             ),
