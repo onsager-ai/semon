@@ -1458,6 +1458,8 @@ fn private_owner_log_push_api_and_privacy() {
     object.insert("sha256".into(), json!(sha256_hex(b"replacement fixture")));
     let mut gap_replay = gap.clone();
     gap_replay.as_object_mut().unwrap().remove("recordedAt");
+    let from = gap["fromAt"].as_str().unwrap().strip_suffix('Z').unwrap();
+    gap_replay["fromAt"] = json!(format!("{from}+00:00"));
     let replay = json!({"version":1,"entries":[replay],"gaps":[gap_replay]}).to_string();
     let ack = check(&http(&url, PUSH, &bearer(&token), Some(&replay)), 200);
     assert_eq!(ack["accepted_entries"], 0);

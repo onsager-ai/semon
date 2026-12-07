@@ -643,11 +643,16 @@ impl Client {
                 }
             }
             // Appends are offset/head checked, status is sequenced, and facts
-            // and sidecars are snapshots. These requests can be repeated.
+            // and sidecars are snapshots. Owner-log records are deduplicated.
             let transient = |answer: &std::result::Result<(u16, String, u64), String>| {
                 matches!(
                     route,
-                    "append" | "facts" | "status" | "t3-telemetry" | "magpie-cache-receipts"
+                    "append"
+                        | "facts"
+                        | "status"
+                        | "t3-telemetry"
+                        | "magpie-cache-receipts"
+                        | "owner-log"
                 ) && match answer {
                     Ok((status, text, _)) => {
                         matches!(status, 502..=504) && !receiver_rebuilding(*status, text)
@@ -3243,12 +3248,12 @@ mod tests {
             }
         });
         for _ in 0..3 {
-            push_running(&options, false, &stop, &hold, &mut client).unwrap();
+            push_running(&options, false, &stop, &hold, &mut client, None).unwrap();
             assert!(client.warned_missing_magpie_endpoint);
             assert!(client.state.last_magpie_cache_receipts_sha256.is_none());
         }
         assert!(client.state.last_t3_sha256.is_some());
-        push_running(&options, false, &stop, &hold, &mut client).unwrap();
+        push_running(&options, false, &stop, &hold, &mut client, None).unwrap();
         assert!(client.state.last_magpie_cache_receipts_sha256.is_some());
         worker.join().unwrap();
     }

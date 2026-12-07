@@ -129,8 +129,9 @@ impl Store {
                     | OpenFlags::SQLITE_OPEN_NO_MUTEX
                     | OpenFlags::SQLITE_OPEN_NOFOLLOW,
             )?;
+            db.execute_batch("PRAGMA busy_timeout = 5000;")?;
             let journal: String = db.query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))?;
-            if journal != "wal" {
+            if !journal.eq_ignore_ascii_case("wal") {
                 return Err(rusqlite::Error::InvalidQuery);
             }
             db.execute_batch("PRAGMA synchronous=FULL")?;
@@ -292,7 +293,7 @@ impl Store {
                     query.ids_json,
                     cursor_at,
                     cursor_id,
-                    query.range.limit + 1
+                    (query.range.limit + 1) as i64
                 ],
                 read_entry,
             )?
@@ -310,13 +311,13 @@ impl Store {
             [allow_private],
             |row| row.get(0),
         )?;
-        let gap_count =
+        let gap_count: i64 =
             db.query_row("SELECT count(*) FROM owner_log_gaps", [], |row| row.get(0))?;
         Ok(Page {
             entries: entries.into_iter().map(|(_, entry)| entry).collect(),
             next,
             latest,
-            gap_count,
+            gap_count: u64::try_from(gap_count).unwrap_or_default(),
         })
     }
 
@@ -349,18 +350,21 @@ impl Store {
               WHERE (?1 IS NULL OR to_at_ms >= ?1) AND (?2 IS NULL OR from_at_ms <= ?2)
               ORDER BY from_at_ms DESC, gap_id DESC LIMIT ?3",
         )?;
-        stmt.query_map(params![range.since, range.until, range.limit], |row| {
-            Ok(json!({
-                "gapId": row.get::<_, String>(0)?,
-                "sourceHost": row.get::<_, String>(1)?,
-                "sourceEnvId": row.get::<_, String>(2)?,
-                "threadId": row.get::<_, String>(3)?,
-                "fromAt": row.get::<_, String>(4)?,
-                "toAt": row.get::<_, String>(5)?,
-                "reason": row.get::<_, String>(6)?,
-                "recordedAt": row.get::<_, String>(7)?,
-            }))
-        })?
+        stmt.query_map(
+            params![range.since, range.until, range.limit as i64],
+            |row| {
+                Ok(json!({
+                    "gapId": row.get::<_, String>(0)?,
+                    "sourceHost": row.get::<_, String>(1)?,
+                    "sourceEnvId": row.get::<_, String>(2)?,
+                    "threadId": row.get::<_, String>(3)?,
+                    "fromAt": row.get::<_, String>(4)?,
+                    "toAt": row.get::<_, String>(5)?,
+                    "reason": row.get::<_, String>(6)?,
+                    "recordedAt": row.get::<_, String>(7)?,
+                }))
+            },
+        )?
         .collect()
     }
 }
@@ -474,7 +478,7 @@ fn validate_gap(gap: &OwnerLogGap) -> Option<(Timestamp, Timestamp)> {
             gap.reason.as_str(),
             "history_unavailable_or_compacted" | "unreadable_payload"
         )
-        || owner_log::gap_id(env, thread, &gap.from_at, &gap.to_at, &gap.reason) != gap.gap_id
+        || owner_log::gap_id(env, thread, &from.0, &to.0, &gap.reason) != gap.gap_id
     {
         return None;
     }

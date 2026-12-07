@@ -316,8 +316,10 @@ envelope contains `version`, `entries`, and `gaps`. Each list carries at most
 the read shape without `capturedAt` or `private`. Gaps use the read shape
 without `recordedAt`. The 200 response reports `accepted_entries`,
 `duplicate_entries`, `accepted_gaps` and `duplicate_gaps`. The client checkpoints
-after the receiver acknowledges every batch. Request resolution time and ID
-jointly advance the card-answer cursor, including requests resolved in place.
+after the receiver acknowledges every batch. The card-answer cursor tracks the
+latest resolution time and every request ID seen at that time. Each poll also
+revisits previously pending requests, including those that resolve without a
+resolution timestamp and use their creation time.
 Duplicate pushes preserve the original data and its privacy setting.
 
 The `semon-owner-log/v1` read API uses only the configured owner-log bearer

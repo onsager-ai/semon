@@ -1,6 +1,7 @@
 //! Opt-in extraction of verbatim owner interactions from T3's local projection.
 use std::{
-    collections::BTreeMap,
+    cmp::Ordering,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, OpenOptions},
     io,
     path::Path,
@@ -158,8 +159,11 @@ pub fn read_private_json<T: serde::de::DeserializeOwned>(path: &Path) -> io::Res
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Cursor {
     last_message_rowid: i64,
-    last_request_resolved_at: String,
-    last_request_id: String,
+    last_request_resolved_at: Option<String>,
+    #[serde(default)]
+    last_request_ids: BTreeSet<String>,
+    #[serde(default)]
+    pending_request_ids: BTreeSet<String>,
     backfill_completed_at: Option<String>,
 }
 
@@ -228,7 +232,7 @@ const MESSAGES: &str = "
     )
     SELECT rowid, message_id, authored_at, CAST(payload_json AS BLOB)
       FROM candidates
-     WHERE (?3 IS NULL OR authored_at >= ?3)
+     WHERE (?3 IS NULL OR authored_at >= ?3 OR authored_at IS NULL)
        AND CASE WHEN NOT json_valid(payload_json) THEN 1
                 ELSE streaming = 0
                  AND json_extract(payload_json, '$.createdBy') = 'user'
@@ -261,7 +265,9 @@ const REQUESTS: &str = "
                         THEN json_extract(candidate.payload_json, '$.requestId') END = r.runtime_request_id
              ORDER BY candidate.rowid DESC LIMIT 1
         )
-     WHERE (r.authored_at, r.runtime_request_id) > (?2, ?3)
+     WHERE r.authored_at >= ?2
+        OR r.runtime_request_id IN (SELECT value FROM json_each(?3))
+        OR (?4 AND r.authored_at IS NULL)
      ORDER BY r.authored_at, r.runtime_request_id";
 
 /// Reads one SQLite snapshot and advances only the proposed cursor in memory.
@@ -280,10 +286,12 @@ pub fn extract(
     let db = open_source(db_path).map_err(read_error)?;
     // Fixed precision preserves chronological order for offsets and fractional seconds.
     db.create_scalar_function("owner_utc", 1, FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
-        let raw = ctx.get::<String>(0)?;
-        normalize_timestamp(&raw)
-            .map(|(time, _)| time)
-            .ok_or(rusqlite::Error::InvalidQuery)
+        Ok(ctx
+            .get_raw(0)
+            .as_str()
+            .ok()
+            .and_then(normalize_timestamp)
+            .map(|(time, _)| time))
     })
     .map_err(read_error)?;
 
@@ -296,12 +304,13 @@ pub fn extract(
         let mut out = ThreadLog {
             targets,
             thread,
+            now: &now,
             batch: &mut batch,
         };
         let initial = cursor.backfill_completed_at.is_none();
         if initial {
             out.backfill_gap(&db, &cutoff).map_err(read_error)?;
-            cursor.last_request_resolved_at.clone_from(&cutoff);
+            cursor.last_request_resolved_at = Some(cutoff.clone());
         }
         out.messages(&db, cursor, initial.then_some(cutoff.as_str()))
             .map_err(read_error)?;
@@ -320,6 +329,7 @@ fn read_error(error: rusqlite::Error) -> io::Error {
 struct ThreadLog<'a> {
     targets: &'a Targets,
     thread: &'a str,
+    now: &'a str,
     batch: &'a mut Batch,
 }
 
@@ -374,8 +384,8 @@ impl ThreadLog<'_> {
         let created: Option<String> = db.query_row(
             "SELECT owner_utc(created_at) FROM orchestration_v2_projection_threads WHERE thread_id = ?1",
             [self.thread],
-            |row| row.get(0),
-        ).optional()?;
+            |row| row.get::<_, Option<String>>(0),
+        ).optional()?.flatten();
         if created.is_some_and(|created| created.as_str() < cutoff) {
             let earliest: Option<String> = db.query_row(
                 "SELECT min(owner_utc(created_at)) FROM orchestration_v2_projection_messages WHERE thread_id = ?1",
@@ -400,13 +410,9 @@ impl ThreadLog<'_> {
         while let Some(row) = rows.next()? {
             cursor.last_message_rowid = row.get(0)?;
             let item_id: String = row.get(1)?;
-            let at: String = row.get(2)?;
-            let raw: Vec<u8> = row.get(3)?;
-            let Ok(payload) = serde_json::from_slice::<Value>(&raw) else {
-                self.gap(&at, &at, "unreadable_payload");
-                continue;
-            };
-            self.message(item_id, &at, &payload);
+            let at: Option<String> = row.get(2)?;
+            let raw: Option<Vec<u8>> = row.get(3)?;
+            self.message(item_id, at.as_deref(), raw.as_deref());
         }
         if cutoff.is_some() {
             // Consume pre-backfill rowids even if no eligible rows were found.
@@ -421,11 +427,7 @@ impl ThreadLog<'_> {
         Ok(())
     }
 
-    fn message(&mut self, item_id: String, at: &str, payload: &Value) {
-        let Some(text) = payload["text"].as_str() else {
-            self.gap(at, at, "unreadable_payload");
-            return;
-        };
+    fn message(&mut self, item_id: String, at: Option<&str>, raw: Option<&[u8]>) {
         if [
             "async-answer:runtime-request:",
             "scheduled-task-message:",
@@ -433,10 +435,28 @@ impl ThreadLog<'_> {
         ]
         .iter()
         .any(|prefix| item_id.starts_with(prefix))
-            || text
-                .lines()
-                .rfind(|line| !line.trim().is_empty())
-                .is_some_and(|line| line.starts_with(crate::t3_wb_msg::FOOTER))
+        {
+            return;
+        }
+        let Some(at) = at else {
+            self.gap(self.now, self.now, "unreadable_payload");
+            return;
+        };
+        let Some(payload) = raw.and_then(|raw| serde_json::from_slice::<Value>(raw).ok()) else {
+            self.gap(at, at, "unreadable_payload");
+            return;
+        };
+        let text = match payload.get("text") {
+            Some(Value::String(text)) => Some(text.as_str()),
+            None | Some(Value::Null) => None,
+            _ => {
+                self.gap(at, at, "unreadable_payload");
+                return;
+            }
+        };
+        if text
+            .and_then(|text| text.lines().rfind(|line| !line.trim().is_empty()))
+            .is_some_and(|line| line.starts_with(crate::t3_wb_msg::FOOTER))
         {
             return;
         }
@@ -460,27 +480,45 @@ impl ThreadLog<'_> {
             entry.preview_annotation = Some(annotation);
             self.batch.entries.push(entry);
         }
-        if !text.is_empty() || !has_annotation {
-            self.batch
+        match text {
+            Some(text) if !text.is_empty() || !has_annotation => self
+                .batch
                 .entries
-                .push(self.entry(Kind::Message, item_id, at, text.to_owned()));
+                .push(self.entry(Kind::Message, item_id, at, text.to_owned())),
+            None if !has_annotation => self.gap(at, at, "unreadable_payload"),
+            _ => {}
         }
     }
 
     fn requests(&mut self, db: &Connection, cursor: &mut Cursor) -> rusqlite::Result<()> {
         let mut stmt = db.prepare(REQUESTS)?;
+        let prior_pending_request_ids = &cursor.pending_request_ids;
+        // Undated rows can be reported during backfill or when a known pending request resolves.
         let mut rows = stmt.query(params![
             self.thread,
             cursor.last_request_resolved_at,
-            cursor.last_request_id
+            serde_json::json!(prior_pending_request_ids).to_string(),
+            cursor.backfill_completed_at.is_none(),
         ])?;
         while let Some(row) = rows.next()? {
             let item_id: String = row.get(0)?;
-            let at: String = row.get(1)?;
-            cursor.last_request_resolved_at.clone_from(&at);
-            cursor.last_request_id.clone_from(&item_id);
-            let raw: Vec<u8> = row.get(2)?;
-            let Ok(payload) = serde_json::from_slice::<Value>(&raw) else {
+            let Some(at) = row.get::<_, Option<String>>(1)? else {
+                self.gap(self.now, self.now, "unreadable_payload");
+                continue;
+            };
+            match Some(at.as_str()).cmp(&cursor.last_request_resolved_at.as_deref()) {
+                Ordering::Less if !prior_pending_request_ids.contains(&item_id) => continue,
+                Ordering::Greater => {
+                    cursor.last_request_resolved_at = Some(at.clone());
+                    cursor.last_request_ids.clear();
+                    cursor.last_request_ids.insert(item_id.clone());
+                }
+                Ordering::Equal if !cursor.last_request_ids.insert(item_id.clone()) => continue,
+                _ => {}
+            }
+            let raw: Option<Vec<u8>> = row.get(2)?;
+            let Some(payload) = raw.and_then(|raw| serde_json::from_slice::<Value>(&raw).ok())
+            else {
                 self.gap(&at, &at, "unreadable_payload");
                 continue;
             };
@@ -495,6 +533,13 @@ impl ThreadLog<'_> {
             entry.card_answer = Some(answer);
             self.batch.entries.push(entry);
         }
+        cursor.pending_request_ids = db
+            .prepare(
+                "SELECT runtime_request_id FROM orchestration_v2_projection_runtime_requests
+                  WHERE thread_id = ?1 AND kind = 'user_input' AND status = 'pending'",
+            )?
+            .query_map([self.thread], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
         Ok(())
     }
 }
@@ -534,7 +579,12 @@ fn preview_annotation(record: &Value) -> PreviewAnnotation {
 fn card_answer(payload: &Value, turn: &Value) -> Option<(String, CardAnswer)> {
     let answers = payload["answers"]
         .as_object()
-        .or_else(|| turn["questionAnswer"]["answers"].as_object())?;
+        .filter(|answers| !answers.is_empty())
+        .or_else(|| {
+            turn["questionAnswer"]["answers"]
+                .as_object()
+                .filter(|answers| !answers.is_empty())
+        })?;
     let mut keys: Vec<_> = answers.keys().collect();
     keys.sort_unstable();
     let mut question = Vec::new();
@@ -761,6 +811,97 @@ mod tests {
     }
 
     #[test]
+    fn standalone_annotations_allow_omitted_and_null_text() {
+        let fixture = Fixture::new();
+        let mut payload = json!({
+            "createdBy":"user", "creationSource":"desktop",
+            "context":{"records":[{"kind":"preview-annotation", "comment":"fixture comment"}]}
+        });
+        fixture.message("omitted", "user", false, &payload);
+        payload["text"] = Value::Null;
+        fixture.message("null", "user", false, &payload);
+
+        let batch = fixture.read(&mut Cursors::new());
+        assert!(batch.gaps.is_empty());
+        assert_eq!(batch.entries.len(), 2);
+        for entry in batch.entries {
+            assert_eq!(entry.kind, Kind::PreviewAnnotation);
+            assert_eq!(entry.text, "fixture comment");
+        }
+    }
+
+    #[test]
+    fn excluded_message_prefixes_allow_omitted_text() {
+        let fixture = Fixture::new();
+        let payload = json!({"createdBy":"user", "creationSource":"web"});
+        for id in [
+            "async-answer:runtime-request:req-1",
+            "scheduled-task-message:msg-2",
+            "idle-compact:msg-3",
+        ] {
+            fixture.message(id, "user", false, &payload);
+        }
+
+        let batch = fixture.read(&mut Cursors::new());
+        assert!(batch.entries.is_empty());
+        assert!(batch.gaps.is_empty());
+    }
+
+    #[test]
+    fn same_timestamp_resolutions_allow_a_lower_request_id_in_a_later_poll() {
+        let fixture = Fixture::new();
+        let mut cursors = Cursors::new();
+        for id in ["req-z", "req-a"] {
+            fixture.db.execute(
+                r#"INSERT INTO orchestration_v2_projection_runtime_requests VALUES
+                    (?1, 'thread-1', 'user_input', 'resolved', ?2, ?2, '{"answers":{"q":"answer"}}')"#,
+                params![id, RECENT],
+            ).unwrap();
+            let batch = fixture.read(&mut cursors);
+            assert!(batch.gaps.is_empty());
+            assert_eq!(batch.entries.len(), 1);
+            assert_eq!(batch.entries[0].item_id, id);
+        }
+        assert!(fixture.read(&mut cursors).entries.is_empty());
+    }
+
+    #[test]
+    fn previously_pending_request_without_resolution_time_uses_its_creation_time() {
+        let fixture = Fixture::new();
+        fixture.db.execute_batch(
+            r#"INSERT INTO orchestration_v2_projection_runtime_requests VALUES
+                ('req-1', 'thread-1', 'user_input', 'pending', '2026-01-07T00:00:00Z', NULL, '{"answers":{}}'),
+                ('req-2', 'thread-1', 'user_input', 'resolved', '2026-01-08T00:00:00Z',
+                 '2026-01-08T00:30:00Z', '{"answers":{"q":"newer answer"}}');
+               INSERT INTO orchestration_v2_projection_turn_items VALUES
+                ('thread-1', 'user_input_request', '{"requestId":"req-1",
+                 "questionAnswer":{"answers":{"q":"answer from turn item"}}}');"#,
+        ).unwrap();
+        let mut cursors = Cursors::new();
+        let first = fixture.read(&mut cursors);
+        assert_eq!(first.entries.len(), 1);
+        assert_eq!(first.entries[0].item_id, "req-2");
+        fixture
+            .db
+            .execute_batch(
+                "UPDATE orchestration_v2_projection_runtime_requests SET status = 'resolved'
+                  WHERE runtime_request_id = 'req-1'",
+            )
+            .unwrap();
+
+        let next = fixture.read(&mut cursors);
+        assert!(next.gaps.is_empty());
+        assert_eq!(next.entries.len(), 1);
+        assert_eq!(next.entries[0].item_id, "req-1");
+        assert_eq!(
+            next.entries[0].authored_at,
+            "2026-01-07T00:00:00.000000000Z"
+        );
+        assert_eq!(next.entries[0].text, "answer from turn item");
+        assert!(fixture.read(&mut cursors).entries.is_empty());
+    }
+
+    #[test]
     fn pending_requests_resolved_in_place_are_captured_incrementally() {
         let fixture = Fixture::new();
         fixture.db.execute_batch(
@@ -839,6 +980,40 @@ mod tests {
         assert_eq!(gap.gap_id, fixture.read(&mut Cursors::new()).gaps[0].gap_id);
         for gap in &batch.gaps[1..] {
             assert_eq!(gap.reason, "unreadable_payload");
+            assert_eq!(gap.from_at, gap.to_at);
+        }
+        let next = fixture.read(&mut cursors);
+        assert!(next.entries.is_empty());
+        assert!(next.gaps.is_empty());
+    }
+
+    #[test]
+    fn malformed_timestamps_report_a_gap_and_leave_other_threads_readable() {
+        let mut fixture = Fixture::new();
+        fixture.targets.threads.push("thread-2".into());
+        fixture
+            .db
+            .execute_batch(
+                r#"INSERT INTO orchestration_v2_projection_threads VALUES ('thread-1', 'invalid');
+               INSERT INTO orchestration_v2_projection_messages VALUES
+                ('msg-1', 'thread-1', 'user', 0, NULL,
+                 '{"createdBy":"user","creationSource":"web","text":"missing time"}'),
+                ('msg-2', 'thread-2', 'user', 0, '2026-01-09T00:00:00Z',
+                 '{"createdBy":"user","creationSource":"web","text":"valid time"}');
+               INSERT INTO orchestration_v2_projection_runtime_requests VALUES
+                ('req-1', 'thread-2', 'user_input', 'resolved', 'invalid', NULL,
+                 '{"answers":{"q":"malformed time"}}');"#,
+            )
+            .unwrap();
+        let mut cursors = Cursors::new();
+        let batch = fixture.read(&mut cursors);
+        assert_eq!(batch.entries.len(), 1);
+        assert_eq!(batch.entries[0].item_id, "msg-2");
+        assert_eq!(batch.gaps.len(), 2);
+        for (gap, thread) in batch.gaps.iter().zip(["thread-1", "thread-2"]) {
+            assert_eq!(gap.thread_id, thread);
+            assert_eq!(gap.reason, "unreadable_payload");
+            assert_eq!(gap.from_at, "2026-01-10T00:00:00.000000000Z");
             assert_eq!(gap.from_at, gap.to_at);
         }
         let next = fixture.read(&mut cursors);
