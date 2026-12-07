@@ -357,15 +357,15 @@ class SwapTests(unittest.TestCase):
             patch.object(deploy, "verify_sha", monitor.sha),
             patch.object(deploy.os, "replace", monitor.replace),
         ):
-            target = contextlib.nullcontext()
-            original = contextlib.nullcontext()
+            target = io.BytesIO()
+            original = io.BytesIO(b"candidate")
             monitor.open.side_effect = [target, original]
             deploy.swap(candidate, binary, CANDIDATE_SHA)
 
         self.assertEqual(monitor.mock_calls, [
             call.open("xb"),
             call.open("rb"),
-            call.copy(None, None),
+            call.copy(original, target),
             call.chmod(0o755),
             call.sha(stage, CANDIDATE_SHA, "staged binary"),
             call.replace(stage, binary),
