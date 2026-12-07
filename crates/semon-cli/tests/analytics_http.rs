@@ -2104,3 +2104,109 @@ fn price_publication_changes_live_spend_without_rewriting_facts() {
     .unwrap();
     assert_eq!(coverage["active_price_version"], version_b);
 }
+
+#[test]
+fn context_alerts_serve_canonical_files_and_use_the_matched_watermark_for_live_filters() {
+    use std::fs;
+
+    const ROUTE: &str = "/api/analytics/context-alerts";
+    const DAY: &[u8] =
+        include_bytes!("../../../docs/reference/fixtures/context-alerts-v1/24h-utc.json");
+    const WEEK: &[u8] =
+        include_bytes!("../../../docs/reference/fixtures/context-alerts-v1/7d-utc.json");
+
+    let home = fixture::Fixture::new();
+    let cache = home.root.join("state/index.json");
+    let source = home.root.join("receiver");
+    let analytics = home.root.join("state/analytics-store/analytics");
+    let dir = analytics.join("published/context-alerts");
+    let receiver = Receiver::start_with(&home, &source, &cache, |command| {
+        command.args(["--query-workers", "1"]);
+    });
+    let (secret, _) =
+        semon_push::read_token::create(&source, semon_push::simple_pair::now().unwrap()).unwrap();
+    let id = semon_push::read_token::list(&source).unwrap().remove(0).0;
+    let token = Some(secret.expose());
+    let local = &receiver.address;
+    let check = |path: &str, expected: u16, cache: &str| {
+        let reply = receiver.request("GET", path, local, token);
+        assert_eq!(reply.status, expected, "{}", reply.body);
+        let headers: Vec<_> = reply
+            .headers
+            .lines()
+            .filter_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("cache-control").then(|| value.trim())
+            })
+            .collect();
+        assert_eq!(headers, [cache]);
+        reply.body
+    };
+    assert_eq!(receiver.request("GET", ROUTE, local, None).status, 403);
+    let cookie = format!("Cookie: semon_session={id}.{}", secret.expose());
+    assert_eq!(
+        receiver.request_with_headers("GET", ROUTE, local, [cookie.as_str()]).status,
+        403
+    );
+    assert_eq!(
+        receiver.request("GET", &format!("{ROUTE}?%74={}", secret.expose()), local, token).status,
+        403
+    );
+    for suffix in ["?limit=201", "?window=7d&window=24h", "?unknown=value"] {
+        check(&format!("{ROUTE}{suffix}"), 400, "no-store");
+    }
+    let missing = check(ROUTE, 503, "no-store");
+    assert_eq!(missing["error"]["code"], "not_materialized");
+    assert_eq!(missing["error"]["detail"], "snapshot_uninitialized");
+
+    fs::create_dir_all(&dir).unwrap();
+    let day = dir.join("24h-utc.json");
+    fs::write(&day, b"{").unwrap();
+    let broken = check(ROUTE, 500, "no-store");
+    assert_eq!(broken["error"]["code"], "internal_error");
+    assert_eq!(broken["error"]["detail"], "snapshot_corrupt");
+
+    fs::write(&day, DAY).unwrap();
+    fs::write(dir.join("7d-utc.json"), WEEK).unwrap();
+    for (suffix, range) in [("", "24h"), ("?window=24h", "24h"), ("?window=7d", "7d")] {
+        let report = check(&format!("{ROUTE}{suffix}"), 200, "max-age=300");
+        assert_eq!(report["served_from"], "published_snapshot");
+        assert_eq!(report["window"]["range"], range);
+        assert_eq!(report["refresh_interval_seconds"], 300);
+    }
+    let replacement = day.with_extension("json.tmp");
+    fs::write(&replacement, b"{").unwrap();
+    fs::rename(replacement, &day).unwrap();
+    let fallback = check(ROUTE, 200, "max-age=300");
+    assert_eq!(fallback["stale"], true);
+    assert_eq!(fallback["summary"]["compactions"], 5);
+    let filtered = format!("{ROUTE}?limit=100");
+    let live = check(&filtered, 503, "no-store");
+    assert_eq!(live["error"]["detail"], "manifest_uninitialized");
+    assert!(!analytics.join("manifest.json").exists());
+
+    successful(
+        home.command(SEMON)
+            .args(["analytics", "materialize", "--all", "--publish-context-alerts", "--cache"])
+            .arg(&cache)
+            .env("SEMON_PRICING_REFRESH", "off")
+            .output()
+            .unwrap(),
+    );
+    let published = check(ROUTE, 200, "max-age=300");
+    assert_eq!(published["stale"], false);
+    let same_window = check(&filtered, 200, "no-store");
+    assert_eq!(same_window["served_from"], "live_query");
+    for key in ["as_of", "window", "thresholds", "summary", "coverage", "sessions", "compactions"] {
+        assert_eq!(same_window[key], published[key], "{key}");
+    }
+    let stamp = analytics.join("materialize-watermark.json");
+    let mut mismatched: Value = serde_json::from_slice(&fs::read(&stamp).unwrap()).unwrap();
+    mismatched["manifest_generation"] = json!(mismatched["manifest_generation"].as_u64().unwrap() + 1);
+    fs::write(&stamp, serde_json::to_vec(&mismatched).unwrap()).unwrap();
+    let fallback_clock = check(&filtered, 200, "no-store");
+    assert_eq!(fallback_clock["as_of"], fallback_clock["evaluated_at"]);
+    fs::remove_file(&stamp).unwrap();
+    let fallback_clock = check(&filtered, 200, "no-store");
+    assert_eq!(fallback_clock["as_of"], fallback_clock["evaluated_at"]);
+}
