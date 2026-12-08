@@ -802,7 +802,10 @@ impl Client {
     }
 
     fn push_memory_files(&mut self) -> std::result::Result<(), Failure> {
-        if self.push_memory_projects.is_empty() && self.state.memory_projects.is_empty() {
+        if self.push_memory_projects.is_empty()
+            && self.state.memory_projects.is_empty()
+            && self.state.memory_manifest_payload.is_none()
+        {
             return Ok(());
         }
         let projects = self.push_memory_projects.clone();
@@ -974,22 +977,21 @@ impl Client {
             redactor_version: redact::VERSION as u8,
             entries,
         };
-        let body = if manifest_changed {
-            serde_json::to_vec(&manifest).map_err(|error| Failure::Local(error.to_string()))?
-        } else {
-            self.state
-                .memory_manifest_payload
-                .as_deref()
-                .expect("acknowledged manifest payload")
-                .as_bytes()
-                .to_vec()
-        };
-        if body.len() > 1 << 20 {
-            return Err(Failure::Local(
-                "Claude memory manifest exceeds 1 MiB".into(),
-            ));
-        }
         if publish_manifest {
+            let body = if manifest_changed {
+                serde_json::to_vec(&manifest).map_err(|error| Failure::Local(error.to_string()))?
+            } else {
+                match self.state.memory_manifest_payload.as_deref() {
+                    Some(payload) => payload.as_bytes().to_vec(),
+                    None => serde_json::to_vec(&manifest)
+                        .map_err(|error| Failure::Local(error.to_string()))?,
+                }
+            };
+            if body.len() > 1 << 20 {
+                return Err(Failure::Local(
+                    "Claude memory manifest exceeds 1 MiB".into(),
+                ));
+            }
             let append = Append {
                 redactor_version: redact::VERSION,
                 relocation: None,
@@ -1014,10 +1016,6 @@ impl Client {
                     ));
                 }
             }
-        }
-        self.state.memory_files = files;
-        self.state.memory_projects = projects;
-        if publish_manifest || had_manifest {
             self.state.memory_manifest_sha256 = Some(manifest_sha256);
             self.state.memory_manifest_head_sha256 = Some(head_sha256(&body));
             self.state.memory_manifest_payload =
@@ -1025,6 +1023,8 @@ impl Client {
                     Failure::Local(format!("memory manifest was not UTF-8: {error}"))
                 })?);
         }
+        self.state.memory_files = files;
+        self.state.memory_projects = projects;
         self.save().map_err(Failure::Local)?;
         Ok(())
     }
