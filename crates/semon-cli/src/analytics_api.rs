@@ -969,6 +969,13 @@ impl Reports {
         self
     }
 
+    pub(crate) fn retire_workers(&self) {
+        #[cfg(unix)]
+        if let Some(workers) = &self.workers {
+            workers.retire_idle();
+        }
+    }
+
     #[cfg(unix)]
     pub(crate) fn prewarm_query_worker(&self) {
         let reports = self.clone();
