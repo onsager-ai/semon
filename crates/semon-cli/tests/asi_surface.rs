@@ -592,7 +592,7 @@ fn content(reply: &Value) -> (Value, bool) {
 }
 
 #[test]
-fn cli_and_mcp_search_and_view_native_fixture_text() {
+fn viewer_search_and_cli_mcp_view_native_fixture_text() {
     let home = fixture::Fixture::new();
     home.write("configured-claude/projects/fixture/00000000-0000-4000-8000-000000000001.jsonl", b"{\"type\":\"user\",\"uuid\":\"prompt\",\"sessionId\":\"00000000-0000-4000-8000-000000000001\",\"timestamp\":\"2026-11-10T00:00:00Z\",\"message\":{\"role\":\"user\",\"content\":\"uniqueftsneedle\"}}\n");
     home.write(
@@ -613,22 +613,6 @@ fn cli_and_mcp_search_and_view_native_fixture_text() {
         String::from_utf8_lossy(&output.stderr)
     );
     let cache = home.root.join("state/index.json");
-    let output = cli(&["query", "search", "uniqueftsneedle"], cache.clone());
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(result["hits"].as_array().unwrap().len(), 1);
-    let uid = result["hits"][0]["body_uid"].as_str().unwrap().to_owned();
-    let output = cli(&["query", "view", &uid], cache.clone());
-    assert!(output.status.success());
-    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(
-        result["bodies"][0]["text"]["untrusted_text"],
-        "uniqueftsneedle"
-    );
     let viewer = Viewer::start(cache.clone(), false);
     let (status, headers, result) = viewer.request(
         "POST",
@@ -640,6 +624,14 @@ fn cli_and_mcp_search_and_view_native_fixture_text() {
     assert_eq!(result["hits"].as_array().unwrap().len(), 1);
     assert!(headers.contains("Cache-Control: no-store"));
     assert!(headers.contains("Referrer-Policy: no-referrer"));
+    let uid = result["hits"][0]["body_uid"].as_str().unwrap().to_owned();
+    let output = cli(&["query", "view", &uid], cache.clone());
+    assert!(output.status.success());
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        result["bodies"][0]["text"]["untrusted_text"],
+        "uniqueftsneedle"
+    );
     let (status, headers, result) = viewer.request(
         "POST",
         "/api/asi/view",
@@ -657,21 +649,19 @@ fn cli_and_mcp_search_and_view_native_fixture_text() {
         (1, "claude", "uniqueftsneedle"),
         (2, "codex", "codexftsneedle"),
     ] {
-        let output = cli(
-            &["query", "search", needle, "--harness", harness],
-            cache.clone(),
+        let (status, _, hits) = viewer.request(
+            "POST",
+            "/api/asi/search",
+            &json!({"query": needle, "harness": harness}).to_string(),
+            &viewer.headers(),
         );
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let expected: Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert_eq!(expected["hits"].as_array().unwrap().len(), 1, "{harness}");
-        let reply = server.request(json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":"search","arguments":{"query":needle,"harness":harness}}}));
+        assert_eq!(status, 200, "{hits}");
+        assert_eq!(hits["hits"].as_array().unwrap().len(), 1, "{harness}");
+        let uid = hits["hits"][0]["body_uid"].as_str().unwrap();
+        let reply = server.request(json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":"view","arguments":{"uid":uid}}}));
         let (result, failed) = content(&reply);
         assert!(!failed, "{result}");
-        assert_eq!(result, expected, "{harness}");
+        assert_eq!(result["bodies"][0]["text"]["untrusted_text"], needle);
     }
 }
 
@@ -945,7 +935,8 @@ fn query_help_distinguishes_native_and_search_since_flags() {
         .lines()
         .find(|line| line.trim_start().starts_with("search "))
         .unwrap();
-    assert!(search.contains("--since VALUE"));
+    assert!(search.contains("--since UTC_MS"));
+    assert!(search.contains("--url URL --token-file PATH"));
     assert!(!search.contains("--newer-than"));
     let native = help
         .lines()
@@ -955,28 +946,33 @@ fn query_help_distinguishes_native_and_search_since_flags() {
 }
 
 #[test]
-fn cli_body_queries_emit_json_and_remote_refusal() {
+fn cli_search_requires_receiver_and_local_view_emits_json_refusals() {
     let dir = tempfile::tempdir().unwrap();
     let cache = dir.path().join("state/index.json");
-    for args in [
-        vec!["query", "search", "needle"],
-        vec!["query", "view", "label/one"],
-    ] {
-        let output = cli(&args, cache.clone());
-        assert!(!output.status.success());
-        let value: Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert_eq!(value["error"]["code"], "not_materialized");
-    }
+    let output = Command::new(env!("CARGO_BIN_EXE_semon"))
+        .args(["query", "search", "needle"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert!(error.contains("centralized Semon receiver"));
+    assert!(error.contains("--url and --token-file"));
+
+    let output = cli(&["query", "view", "label/one"], cache.clone());
+    assert!(!output.status.success());
+    let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["error"]["code"], "not_materialized");
     let output = cli(
         &[
             "query",
-            "search",
-            "needle",
+            "view",
+            "label/one",
             "--machine",
             "/missing/receiver",
         ],
         cache,
     );
+    assert!(!output.status.success());
     let value: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(value["error"]["code"], "capability_unavailable");
 }
@@ -1079,6 +1075,12 @@ fn mcp_advertises_asi_tools_and_serves_schema_resource() {
         let tool = tools.iter().find(|tool| tool["name"] == name).unwrap();
         assert_eq!(tool["inputSchema"]["additionalProperties"], false);
     }
+    let search = tools.iter().find(|tool| tool["name"] == "search").unwrap();
+    assert_eq!(search["inputSchema"], semon_push::search_tool_schema());
+    let reply = server.request(json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"search","arguments":{"status":true}}}));
+    let (error, failed) = content(&reply);
+    assert!(failed);
+    assert_eq!(error["error"]["code"], "search_unconfigured");
     assert!(!names.contains(&"find"));
     let sql = tools.iter().find(|tool| tool["name"] == "sql").unwrap();
     assert_eq!(sql["inputSchema"]["required"], json!(["query"]));

@@ -292,7 +292,11 @@ impl SearchApi {
                 })
             }
             "ping" => json!({}),
-            "tools/list" => json!({"tools": [tool()]}),
+            "tools/list" => json!({"tools": [{
+                "name": "search",
+                "description": "Search indexed session text or inspect the index status for an authorized scope.",
+                "inputSchema": search_tool_schema(),
+            }]}),
             "tools/call" => {
                 if !rpc.params.is_object() {
                     return rpc_error(rpc.id, -32602, "Invalid params");
@@ -481,35 +485,32 @@ fn rpc_error(id: Value, code: i32, message: &str) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
 }
 
-fn tool() -> Value {
+/// Input contract shared by the receiver and the stdio search tool.
+pub fn search_tool_schema() -> Value {
     json!({
-        "name": "search",
-        "description": "Search indexed session text or inspect the index status for an authorized scope.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "query": {"type": "string", "minLength": 1, "maxLength": 512},
-                "kind": {"type": "string", "enum": KINDS},
-                "host": {"type": "string", "minLength": 1},
-                "thread": {"type": "string", "minLength": 1},
-                "repo": {"type": "string", "minLength": 1},
-                "since": {"type": "integer", "description": "Inclusive UTC epoch milliseconds."},
-                "limit": {"type": "integer", "minimum": 1, "maximum": 50, "default": 10},
-                "scope": {"type": "string", "enum": ["fleet", "fleet_and_owner_log"], "default": "fleet"},
-                "status": {"type": "boolean", "const": true}
-            },
-            "oneOf": [
-                {"required": ["query"], "not": {"required": ["status"]}},
-                {
-                    "required": ["status"],
-                    "not": {"anyOf": [
-                        {"required": ["query"]}, {"required": ["kind"]}, {"required": ["host"]},
-                        {"required": ["thread"]}, {"required": ["repo"]}, {"required": ["since"]},
-                        {"required": ["limit"]}
-                    ]}
-                }
-            ],
-            "additionalProperties": false
-        }
+        "type": "object",
+        "properties": {
+            "query": {"type": "string", "minLength": 1, "maxLength": 512, "description": "Plain text search terms."},
+            "kind": {"type": "string", "enum": KINDS},
+            "host": {"type": "string", "minLength": 1},
+            "thread": {"type": "string", "minLength": 1},
+            "repo": {"type": "string", "minLength": 1},
+            "since": {"type": "integer", "description": "Inclusive UTC epoch milliseconds."},
+            "limit": {"type": "integer", "minimum": 1, "maximum": 50, "default": 10},
+            "scope": {"type": "string", "enum": ["fleet", "fleet_and_owner_log"], "default": "fleet"},
+            "status": {"type": "boolean", "const": true}
+        },
+        "oneOf": [
+            {"required": ["query"], "not": {"required": ["status"]}},
+            {
+                "required": ["status"],
+                "not": {"anyOf": [
+                    {"required": ["query"]}, {"required": ["kind"]}, {"required": ["host"]},
+                    {"required": ["thread"]}, {"required": ["repo"]}, {"required": ["since"]},
+                    {"required": ["limit"]}
+                ]}
+            }
+        ],
+        "additionalProperties": false
     })
 }

@@ -46,13 +46,16 @@ pub fn index_kb_dir(
         return Ok(skipped);
     };
     let source_id = identity(&["kb", host]);
-    let Some(files) = scan(root)? else {
-        conn.execute(
-            "UPDATE source_cursors SET state='unavailable', received_cursor=NULL, received_at_ms=NULL
-             WHERE source_id=?1 AND scope='fleet' AND state!='unavailable'",
-            [&source_id],
-        )?;
-        return Ok(skipped);
+    let files = match scan(root) {
+        Ok(Some(files)) => files,
+        Ok(None) | Err(_) => {
+            conn.execute(
+                "UPDATE source_cursors SET state='unavailable', received_cursor=NULL, received_at_ms=NULL
+                 WHERE source_id=?1 AND scope='fleet' AND state!='unavailable'",
+                [&source_id],
+            )?;
+            return Ok(skipped);
+        }
     };
     let revision = revision(&files);
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -172,6 +175,7 @@ fn scan(root: &Path) -> io::Result<Option<BTreeMap<String, MarkdownFile>>> {
             if kind.is_dir() && !name.starts_with('.') {
                 directories.push((entry.path(), format!("{prefix}{name}/")));
             } else if kind.is_file()
+                && !name.starts_with('.')
                 && Path::new(name)
                     .extension()
                     .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
@@ -227,16 +231,30 @@ fn glossary_sections<'a>(text: &'a str, aliases: &mut Vec<(&'a str, &'a str)>) -
         offset += line.len();
         let line = line.trim_end();
         let trimmed = line.trim_start();
+        let indent = line.bytes().take_while(|&byte| byte == b' ').count();
+        let fence_line = if indent <= 3 { &line[indent..] } else { line };
         if let Some((marker, length)) = fence {
-            let run = trimmed.bytes().take_while(|&byte| byte == marker).count();
-            if run >= length && trimmed[run..].is_empty() {
+            let run = fence_line
+                .bytes()
+                .take_while(|&byte| byte == marker)
+                .count();
+            if run >= length && fence_line[run..].trim().is_empty() {
                 fence = None;
             }
             continue;
         }
-        if let Some(marker @ (b'`' | b'~')) = trimmed.bytes().next() {
-            let run = trimmed.bytes().take_while(|&byte| byte == marker).count();
-            if run >= 3 {
+        if let Some(marker @ (b'`' | b'~')) = fence_line.bytes().next() {
+            let run = fence_line
+                .bytes()
+                .take_while(|&byte| byte == marker)
+                .count();
+            let rest = &fence_line[run..];
+            let valid_open = if marker == b'`' {
+                !rest.contains('`')
+            } else {
+                !rest.contains("~~~")
+            };
+            if run >= 3 && valid_open {
                 fence = Some((marker, run));
                 continue;
             }

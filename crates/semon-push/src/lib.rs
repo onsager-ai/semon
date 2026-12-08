@@ -55,6 +55,7 @@ pub mod read_token;
 pub mod receiver;
 pub use semon_sessions::redact;
 mod search_api;
+pub use search_api::search_tool_schema;
 pub mod serve;
 pub mod simple_pair;
 mod status;

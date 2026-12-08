@@ -532,6 +532,7 @@ fn dedicated_writer_pauses_across_batches_and_shuts_down_while_sensor_is_unreada
     let config = IndexerConfig {
         database: path.clone(),
         scan_interval: Duration::from_millis(10),
+        kb_dir: None,
         transcripts: IndexOptions {
             local_codex_dirs: vec![dir.path().join("codex")],
             batch_max_bytes: 32,
