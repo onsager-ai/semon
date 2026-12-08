@@ -3404,10 +3404,9 @@ fn published_spend_files_match_the_golden_envelopes_and_additive_schema() {
 fn tasks_reject_invalid_pagination_before_loading_the_store() {
     let reports = Reports::new(AnalyticsSettings::default(), None).unwrap();
     for (key, value) in [
-        ("threadOffset", "-1"),
-        ("taskOffset", "+1"),
-        ("threadOffset", "all"),
-        ("taskOffset", "184467440737095516160"),
+        ("asOfMs", "-1"),
+        ("asOfMs", "all"),
+        ("asOfMs", "184467440737095516160"),
     ] {
         let params = BTreeMap::from([(key.to_owned(), value.to_owned())]);
         let error = ViewerAnalytics::tasks(&reports, &params).unwrap_err();

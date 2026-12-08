@@ -41,7 +41,7 @@ WITH args AS (
     WHERE u.dt BETWEEN CAST($3 AS VARCHAR) AND CAST($4 AS VARCHAR)
 ), linked_usage AS (
     SELECT u.attributed_ms, u.as_of, u.host, l.family, l.thread_id, u.is_turn, u.eligible_google_id,
-           u.model_key, u.model_alias, u.provider, u.speed, u.service_tier, u.split_unknown,
+           u.dt, u.harness_key, u.model_key, u.model_alias, u.provider, u.speed, u.service_tier, u.split_unknown,
            u.cache_unknown, u.prompt_size_tokens, u.input_tokens, u.output_tokens,
            u.cache_read_tokens, u.cache_write_5m_tokens, u.cache_write_1h_tokens,
            u.web_search_requests, u.tokens, u.override_usd
@@ -56,27 +56,35 @@ WITH args AS (
            OR r.status IN ('running', 'waiting', 'queued', 'preparing', 'starting'))
 ), page_threads AS MATERIALIZED (
     SELECT f.* FROM families f CROSS JOIN args
-    WHERE EXISTS (SELECT 1 FROM active_runs r WHERE r.host = f.host AND r.thread_id = f.thread_id)
+    WHERE (EXISTS (SELECT 1 FROM active_runs r WHERE r.host = f.host AND r.thread_id = f.thread_id)
        OR EXISTS (SELECT 1 FROM linked_usage u WHERE u.host = f.host AND u.thread_id = f.thread_id
-                   AND u.attributed_ms >= since_ms AND u.attributed_ms < now_ms)
-    ORDER BY f.host, f.thread_id LIMIT 500 OFFSET CAST($6 AS BIGINT)
+                   AND u.attributed_ms >= since_ms AND u.attributed_ms < now_ms))
+      AND (f.host, f.thread_id) > (CAST($6 AS VARCHAR), CAST($7 AS VARCHAR))
+    ORDER BY f.host, f.thread_id LIMIT 500
 ), matched_usage AS MATERIALIZED (
     SELECT u.* FROM linked_usage u CROSS JOIN args
     SEMI JOIN page_threads p ON p.host = u.host AND p.thread_id = u.thread_id
     WHERE u.attributed_ms >= since_ms AND u.attributed_ms < now_ms
 )
 /* task pricing */
+, usage_rows AS (
+    SELECT p.* EXCLUDE (gateway), epoch_ms(attributed_ms) AS ts,
+           prompt_size_tokens AS prompt, input_tokens AS inputs, output_tokens AS outputs,
+           cache_read_tokens AS reads, cache_write_5m_tokens AS writes_5m,
+           cache_write_1h_tokens AS writes_1h, true AS executed
+    FROM priced_usage p
+), /* spend estimates */
 , thread_spend AS (
     SELECT host, thread_id, sum(tokens) AS tokens,
            sum(tokens) FILTER (WHERE usd IS NOT NULL) AS priced_tokens,
            sum(tokens) FILTER (WHERE cache_unknown) AS cache_unknown_tokens,
            sum(tokens) FILTER (WHERE usd IS NULL) AS unpriced_tokens,
            sum(exact) AS metered_exact_usd,
-           sum(usd) FILTER (WHERE NOT is_turn AND NOT cache_unknown AND exact IS NULL) AS metered_proxy_usd,
-           sum(usd) FILTER (WHERE is_turn) AS subscription_list_usd,
+           sum(estimate) FILTER (WHERE NOT is_turn AND NOT cache_unknown AND exact IS NULL) AS metered_proxy_usd,
+           sum(estimate) FILTER (WHERE is_turn AND NOT cache_unknown) AS subscription_list_usd,
            count(*) FILTER (WHERE NOT is_turn) AS metered_usage_rows,
            count(*) FILTER (WHERE is_turn) AS subscription_usage_rows
-    FROM priced_usage GROUP BY host, thread_id
+    FROM estimates GROUP BY host, thread_id
 )
 SELECT f.host, f.thread_id, f.family, f.parent_thread_id, f.thread_role,
        EXISTS (SELECT 1 FROM native_links n WHERE n.host = f.host AND n.thread_id = f.thread_id) AS native_linked,

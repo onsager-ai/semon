@@ -9,7 +9,7 @@ WITH args AS (
     FROM (SELECT unnest(windows) AS w FROM args) AS expanded
 ), families AS (
     SELECT lower(ltrim(rtrim(th.machine_key))) AS host, th.thread_id,
-           coalesce(th.root_thread_id, th.thread_id) AS family, th.machine_key, th.parent_thread_id,
+           coalesce(th.root_thread_id, th.thread_id) AS family, th.machine_key, th.parent_thread_id, th.updated_at,
            IF(th.thread_role = 'subagent', 'delegated_child', 'root') AS thread_role
     FROM dim_t3_thread th
     JOIN (SELECT DISTINCT host, family FROM windows) w
@@ -18,6 +18,20 @@ WITH args AS (
     QUALIFY row_number() OVER (
         PARTITION BY lower(ltrim(rtrim(th.machine_key))), th.thread_id ORDER BY th.updated_at DESC, th.machine_key
     ) = 1
+), ranked_refs AS (
+    SELECT *, row_number() OVER (
+        PARTITION BY host, family
+        ORDER BY thread_id = family DESC, updated_at DESC, thread_id
+    ) AS ref_rank
+    FROM families
+), bounded_refs AS (
+    SELECT host, family,
+           to_json(list(struct_pack(host := host, threadId := thread_id,
+               parentThreadId := parent_thread_id, threadRole := thread_role)
+               ORDER BY ref_rank)) AS refs
+    FROM ranked_refs WHERE ref_rank <= 128 GROUP BY host, family
+), family_counts AS (
+    SELECT host, family, count(*) AS ref_count FROM families GROUP BY host, family
 ), native_links AS (
     SELECT lower(ltrim(rtrim(r.machine_key))) AS host,
            IF(r.provider = 'claudeAgent', 'claude', r.provider) AS provider,
@@ -50,7 +64,7 @@ WITH args AS (
     WHERE u.dt BETWEEN CAST($3 AS VARCHAR) AND CAST($4 AS VARCHAR)
 ), linked_usage AS (
     SELECT u.attributed_ms, u.as_of, u.host, l.family, u.is_turn, u.eligible_google_id,
-           u.model_key, u.model_alias, u.provider, u.speed, u.service_tier, u.split_unknown,
+           u.dt, u.harness_key, u.model_key, u.model_alias, u.provider, u.speed, u.service_tier, u.split_unknown,
            u.cache_unknown, u.prompt_size_tokens, u.input_tokens, u.output_tokens,
            u.cache_read_tokens, u.cache_write_5m_tokens, u.cache_write_1h_tokens,
            u.web_search_requests, u.tokens, u.override_usd
@@ -69,24 +83,31 @@ WITH args AS (
     GROUP BY w.task_index
 )
 /* task pricing */
+, usage_rows AS (
+    SELECT p.* EXCLUDE (gateway), epoch_ms(attributed_ms) AS ts,
+           prompt_size_tokens AS prompt, input_tokens AS inputs, output_tokens AS outputs,
+           cache_read_tokens AS reads, cache_write_5m_tokens AS writes_5m,
+           cache_write_1h_tokens AS writes_1h, true AS executed
+    FROM priced_usage p
+), /* spend estimates */
 SELECT w.task_index, coalesce(sum(p.tokens), 0) AS tokens,
-       coalesce(sum(p.exact), 0.0) AS metered_exact_usd, coalesce(sum(p.usd) FILTER (WHERE NOT p.is_turn AND NOT p.cache_unknown AND p.exact IS NULL), 0.0) AS metered_proxy_usd,
+       coalesce(sum(p.exact), 0.0) AS metered_exact_usd, coalesce(sum(p.estimate) FILTER (WHERE NOT p.is_turn AND NOT p.cache_unknown AND p.exact IS NULL), 0.0) AS metered_proxy_usd,
        coalesce(sum(p.tokens) FILTER (WHERE p.usd IS NOT NULL), 0) AS priced_tokens,
        count(p.attributed_ms) AS attributed_usage_rows,
        max(m.next_eligible_ms) AS next_eligible_ms,
-       coalesce(sum(p.usd) FILTER (WHERE p.is_turn), 0.0) AS subscription_list_usd,
+       coalesce(sum(p.estimate) FILTER (WHERE p.is_turn AND NOT p.cache_unknown), 0.0) AS subscription_list_usd,
        coalesce(sum(p.tokens) FILTER (WHERE p.cache_unknown), 0) AS cache_unknown_tokens,
        coalesce(sum(p.tokens) FILTER (WHERE p.usd IS NULL), 0) AS unpriced_tokens,
        count(p.attributed_ms) FILTER (WHERE NOT p.is_turn) AS metered_usage_rows,
        count(p.attributed_ms) FILTER (WHERE p.is_turn) AS subscription_usage_rows,
        CASE WHEN w.task_index = (SELECT min(other.task_index) FROM windows other
            WHERE other.host = w.host AND other.family = w.family)
-       THEN coalesce((SELECT to_json(list(struct_pack(host := f.host, threadId := f.thread_id,
-           parentThreadId := f.parent_thread_id, threadRole := f.thread_role) ORDER BY f.host, f.thread_id))
-           FROM families f WHERE f.host = w.host AND f.family = w.family), '[]') ELSE '[]' END AS thread_refs,
+       THEN coalesce((SELECT refs FROM bounded_refs f
+           WHERE f.host = w.host AND f.family = w.family), '[]') ELSE '[]' END AS thread_refs,
        EXISTS (SELECT 1 FROM families f JOIN native_links n ON n.host = f.host AND n.thread_id = f.thread_id
-               WHERE f.host = w.host AND f.family = w.family) AS native_linked
-FROM windows w LEFT JOIN priced_usage p ON p.host = w.host AND p.family = w.family
+               WHERE f.host = w.host AND f.family = w.family) AS native_linked,
+       coalesce((SELECT ref_count FROM family_counts f WHERE f.host = w.host AND f.family = w.family), 0) AS thread_ref_count
+FROM windows w LEFT JOIN estimates p ON p.host = w.host AND p.family = w.family
                                        AND p.attributed_ms BETWEEN w.opened AND w.ended
 LEFT JOIN watermarks m USING (task_index)
 GROUP BY w.task_index, w.host, w.family ORDER BY w.task_index

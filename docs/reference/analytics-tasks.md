@@ -16,22 +16,32 @@ merge outcome or confirmed human approval facts.
 | `status` | Task-only filter: `open`, `waiting_on_owner`, `late`, `done`. |
 | `goalId` | Task-only filter by exact structured goal ID. |
 | `planned` | Task-only filter: `true`, `false`, `all` (default). |
-| `threadOffset` | Nonnegative offset into threads sorted by `(host, threadId)`; default 0. |
-| `taskOffset` | Nonnegative offset into tasks sorted by newest opening, then task ID; default 0. |
+| `asOfMs` | Fixed evaluation timestamp in Unix milliseconds; defaults to the first request's current time. Required for continuation. |
+| `afterHost`, `afterThreadId` | Thread continuation key; supply both, using the returned cursor. Threads sort by `(host, threadId)`. |
+| `afterTaskId` | Task continuation key from the returned cursor. Tasks sort by newest opening, then task ID. |
 
-`pagination.threads` and `pagination.tasks` each contain `offset`, `limit`,
-`totalCount` and nullable `nextOffset`. Thread pages contain at most 500 items;
-task pages contain at most 100. A task page also stops before its rendered items
-exceed 1 MiB (one larger first item is retained so traversal advances). Family
-references are emitted only once per family in each internal spend query and
-reused by diagnostic tasks in memory. A task page also stops before its rendered items
-exceed 1 MiB (one larger first item is retained so traversal advances). Family
-references are returned only once per family in each internal spend query, then
-reused by diagnostic tasks in memory. Follow each independent `nextOffset` until null.
-Use the same filters when following offsets. Each response uses one manifest;
-if `asiSnapshot` changes between pages, restart the traversal to avoid shifting
-membership. Live evaluation time can also change rolling-period membership.
+`pagination.threads` and `pagination.tasks` each contain `limit`, `totalCount`
+and nullable `nextCursor`. Thread pages contain at most 500 items; task pages
+contain at most 100. Follow each independent `nextCursor` until null: copy its
+fields into query parameters and keep the same filters. A thread cursor contains
+`asOfMs`, `afterHost` and `afterThreadId`; a task cursor contains `asOfMs` and
+`afterTaskId`. When advancing both, send their shared `asOfMs` once.
+
+The response exposes `asOfMs`, `windowStartMs` and `windowEndMs`. Every continuation
+uses that fixed evaluation time for rolling-period membership, lifecycle state,
+ETA status and spend. Keyset continuation resumes strictly after the last item.
+Wall-clock advances cannot skip or duplicate items on an unchanged `asiSnapshot`.
+Each response uses one manifest; restart traversal if `asiSnapshot` changes.
 Task filters never alter the period thread ledger or lane overhead.
+
+A task page also stops before its rendered items exceed 1 MiB (one larger first
+item is retained so traversal advances). Before building any JSON cell, SQL caps
+`threadRefs` at 128 per family: the root first, then children by most recent
+`updated_at`, with thread ID breaking ties. `threadRefCount` is the full number
+of distinct family threads; `threadRefsTruncated` is true when this exceeds the
+emitted count. The cap affects references only; all family usage still contributes
+to spend. SQL emits the bounded list once per family per internal spend query,
+then diagnostic tasks share it in memory.
 
 DuckDB aggregates usage by host and thread before returning a page. Each worker
 query returns at most 500 compact rows, with a 501-row wire limit and a 1 MiB
@@ -46,7 +56,8 @@ usage timestamp expires a moving cache entry.
 
 The top level contains `schema`, `generatedAt` (UTC timestamp), `asiSnapshot`
 (manifest generation string), `windowDays`, `threads`, `laneOverhead`, `tasks`,
-`totals`, `byGoal`, `byLane`, `taskRollupScope` and `pagination`.
+`totals`, `byGoal`, `byLane`, `taskRollupScope`, `pagination`, `asOfMs`,
+`windowStartMs` and `windowEndMs`.
 `taskRollupScope` is `page`: task counts, lifecycle aggregates and diagnostic
 spend in `totals`, `byGoal` and `byLane` describe the returned task page.
 `laneOverhead` always describes the full requested rolling period.
@@ -66,7 +77,7 @@ Every `spend` object has exactly these fields:
 | `subscriptionUsageRows` | Count of attributed subscription usage rows, including unpriced rows. |
 | `pricingCatalogVersion` | Active ASI price version, or null when absent (also null on an empty task rollup). |
 
-These use the same shared pricing SQL, timestamped catalog selectors, gateway
+These use the same shared pricing SQL, digest-rate fallback, timestamped catalog selectors, gateway
 classification, custody override precedence and subscription eligibility as
 [analytics spend](analytics-spend.md). `meteredExactUsd` corresponds to exact
 metered spend; `meteredProxyUsd` is the proxy-only part of
@@ -127,7 +138,7 @@ nullable `etaAt`, nullable `etaSource` (`footer` or `text_backfill`),
 `etaRevisionCount`, nullable `estimateMinutes`, nullable `actualWallClockMinutes`,
 nullable `deltaMinutes`, `isPastEta`, `etaCompliance`, `workerActiveMinutes`,
 `costAttributionCoverage` and `replies`. It adds `rootThreadId`, deduplicated
-`threadRefs`, separated `spend` and `attribution`.
+`threadRefs`, `threadRefCount`, `threadRefsTruncated`, separated `spend` and `attribution`.
 
 Each reference has `host`, `threadId`, nullable `parentThreadId` and `threadRole`.
 References identify the published host-scoped family, including threads without
@@ -168,6 +179,9 @@ not establish accepted delivery.
   "generatedAt": "2026-01-02T12:00:00.000Z",
   "asiSnapshot": "42",
   "windowDays": 1,
+  "asOfMs": 1767355200000,
+  "windowStartMs": 1767268800000,
+  "windowEndMs": 1767355200000,
   "taskRollupScope": "page",
   "totals": {
     "taskCount": 1,
@@ -301,6 +315,8 @@ not establish accepted delivery.
       "lane": "sample-lane",
       "threadId": "root-demo",
       "rootThreadId": "root-demo",
+      "threadRefCount": 2,
+      "threadRefsTruncated": false,
       "threadRefs": [
         {
           "host": "host-a",
@@ -545,16 +561,14 @@ not establish accepted delivery.
   },
   "pagination": {
     "threads": {
-      "offset": 0,
       "limit": 500,
       "totalCount": 2,
-      "nextOffset": null
+      "nextCursor": null
     },
     "tasks": {
-      "offset": 0,
       "limit": 100,
       "totalCount": 1,
-      "nextOffset": null
+      "nextCursor": null
     }
   }
 }

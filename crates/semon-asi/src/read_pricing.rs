@@ -569,8 +569,21 @@ CREATE MACRO task_usage_cost(from_dt, to_dt, from_ms, to_ms, dates) AS TABLE (
 
 #[doc(hidden)]
 pub fn spend_usage_cost_template() -> String {
-    include_str!("spend_usage_cost.sql")
+    include_str!("spend_usage_cost.sql").replace(
+        "/* spend estimates */",
+        &spend_estimates_sql(r#"    SELECT p.*, s.native_session_id, l.scope, epoch_ms(ts) AS ms, mc.* EXCLUDE (model_key)
+    FROM usage_rows p JOIN spend_sessions s USING (session_uid)
+    LEFT JOIN scopes l
+      ON p.session_uid = l.session_uid AND p.repo_key IS NOT DISTINCT FROM l.repo_key
+      AND p.thread_id IS NOT DISTINCT FROM l.thread_id
+    LEFT JOIN model_catalog mc ON p.model_key IS NOT DISTINCT FROM mc.model_key"#),
+    )
+}
+
+fn spend_estimates_sql(labels: &str) -> String {
+    include_str!("spend_estimates.sql")
         .replace("/* digest rates */", SPEND_DIGEST_RATES_SQL)
+        .replace("/* spend labels */", labels)
         .replace("/* digest native model */", digest_native_model!())
         .replace("/* digest OpenAI family */", digest_openai_family!())
         .replace(
@@ -581,6 +594,20 @@ pub fn spend_usage_cost_template() -> String {
             "/* digest rate model */",
             digest_rate_model!("native_model", "prompt"),
         )
+}
+
+/// Task money classes use the same digest fallback as the spend report.
+pub fn task_spend_query(template: &str) -> String {
+    task_usage_query(template).replace(
+        "/* spend estimates */",
+        &spend_estimates_sql(
+            r#"
+        SELECT p.*, mc.* EXCLUDE (model_key)
+        FROM usage_rows p LEFT JOIN model_catalog mc
+          ON p.model_key IS NOT DISTINCT FROM mc.model_key
+    "#,
+        ),
+    )
 }
 
 /// Apply the spend window before the raw pricing view builds distinct selectors.

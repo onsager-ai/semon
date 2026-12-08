@@ -222,6 +222,7 @@ struct CachedSpend {
     evaluated_ms: i64,
     next_eligible_ms: Option<i64>,
     thread_refs: Arc<Vec<Value>>,
+    thread_ref_count: u64,
     native_linked: bool,
 }
 
@@ -325,6 +326,7 @@ struct Task<'a> {
     active: f64,
     spend: Spend,
     thread_refs: Arc<Vec<Value>>,
+    thread_ref_count: u64,
     native_linked: bool,
 }
 
@@ -362,6 +364,8 @@ impl Task<'_> {
             "isPastEta": self.past_eta, "etaCompliance": self.eta.compliance(),
             "workerActiveMinutes": self.active, "spend": self.spend,
             "rootThreadId": self.family, "threadRefs": self.thread_refs.as_ref(),
+            "threadRefCount": self.thread_ref_count,
+            "threadRefsTruncated": self.thread_ref_count > self.thread_refs.len() as u64,
             "attribution": {"method": "thread_family_window", "diagnosticOnly": true,
                 "overlap": self.overlap, "nativeSessionLinked": self.native_linked},
             "costAttributionCoverage": {
@@ -499,6 +503,7 @@ fn lifecycle<'a>(
         active: 0.0,
         spend: Spend::default(),
         thread_refs: Arc::default(),
+        thread_ref_count: 0,
         native_linked: false,
     }
 }
@@ -562,7 +567,7 @@ fn spend_request(windows: &[Value], hosts: &str) -> Request {
     let max_dt =
         semon_asi::schema::dt_from_ms(windows.iter().filter_map(|w| w["ended"].as_i64()).max());
     Request {
-        query: semon_asi::read_pricing::task_usage_query(SQL),
+        query: semon_asi::read_pricing::task_spend_query(SQL),
         params: vec![
             json!(json!(windows).to_string()),
             json!(hosts),
@@ -610,6 +615,7 @@ fn load_spend(
             }) {
                 task.spend = spend.spend.clone();
                 task.thread_refs.clone_from(&spend.thread_refs);
+                task.thread_ref_count = spend.thread_ref_count;
                 task.native_linked = spend.native_linked;
             } else {
                 missing.push((index, key));
@@ -684,7 +690,8 @@ fn load_spend(
                 subscription_rows,
                 _refs,
                 linked,
-            ]: [Value; 14] = row.try_into().map_err(|_| unavailable("task_spend"))?;
+                ref_count,
+            ]: [Value; 15] = row.try_into().map_err(|_| unavailable("task_spend"))?;
             if id.as_u64() != Some(index as u64) {
                 return Err(unavailable("task_spend").into());
             }
@@ -706,6 +713,10 @@ fn load_spend(
                 .cloned()
                 .unwrap_or_default();
             let native_linked = linked.as_bool().ok_or_else(|| unavailable("task_spend"))?;
+            let thread_ref_count = ref_count
+                .as_u64()
+                .ok_or_else(|| unavailable("task_spend"))?;
+            tasks[task_index].thread_ref_count = thread_ref_count;
             tasks[task_index].spend = spend.clone();
             tasks[task_index].thread_refs.clone_from(&refs);
             tasks[task_index].native_linked = native_linked;
@@ -719,6 +730,7 @@ fn load_spend(
                         evaluated_ms: now,
                         next_eligible_ms,
                         thread_refs: refs,
+                        thread_ref_count,
                         native_linked,
                     },
                 );
@@ -816,9 +828,9 @@ fn render(tasks: &[Task<'_>], now: i64, days: i64, snapshot: String) -> Value {
 // pages thread detail independently; overhead always covers the entire period.
 const THREAD_BATCH: usize = 500;
 
-fn thread_request(since: i64, now: i64, hosts: &str, offset: usize) -> Request {
+fn thread_request(since: i64, now: i64, hosts: &str, after: (&str, &str)) -> Request {
     Request {
-        query: semon_asi::read_pricing::task_usage_query(include_str!(
+        query: semon_asi::read_pricing::task_spend_query(include_str!(
             "analytics_thread_spend.sql"
         )),
         params: vec![
@@ -827,7 +839,8 @@ fn thread_request(since: i64, now: i64, hosts: &str, offset: usize) -> Request {
             json!(semon_asi::schema::dt_from_ms(Some(since))),
             json!(semon_asi::schema::dt_from_ms(Some(now))),
             json!(now),
-            json!(offset),
+            json!(after.0),
+            json!(after.1),
         ],
         limit: THREAD_BATCH + 1,
         timeout_ms: 8_000,
@@ -903,6 +916,7 @@ struct ThreadReport {
     overhead: BTreeMap<Option<String>, LaneSpend>,
     total: LaneSpend,
     count: usize,
+    remaining: usize,
 }
 
 fn load_threads(
@@ -912,19 +926,25 @@ fn load_threads(
     lanes: &crate::analytics_t3_snapshots::LaneMap,
     hosts: &str,
     now: i64,
-    page_offset: usize,
+    after: (&str, &str),
 ) -> Result<ThreadReport, ReportError> {
     let mut report = ThreadReport {
         threads: Vec::new(),
         overhead: BTreeMap::new(),
         total: LaneSpend::default(),
         count: 0,
+        remaining: 0,
     };
-    let mut offset = 0;
+    let mut cursor = (String::new(), String::new());
     loop {
         let result = backend.query(
             manifest,
-            &thread_request(now - filters.days * DAY_MS, now, hosts, offset),
+            &thread_request(
+                now - filters.days * DAY_MS,
+                now,
+                hosts,
+                (&cursor.0, &cursor.1),
+            ),
         )?;
         let size = result.rows.len();
         for row in result.rows {
@@ -949,6 +969,7 @@ fn load_threads(
             ]: [Value; 17] = row.try_into().map_err(|_| unavailable("thread_spend"))?;
             let host_str = host.as_str().ok_or_else(|| unavailable("thread_spend"))?;
             let thread_str = thread.as_str().ok_or_else(|| unavailable("thread_spend"))?;
+            cursor = (host_str.to_owned(), thread_str.to_owned());
             let lane = lanes.lane_for_scope(
                 host_str,
                 thread_str,
@@ -975,7 +996,10 @@ fn load_threads(
                 .or_default()
                 .add(&spend, child, linked);
             report.total.add(&spend, child, linked);
-            if report.count >= page_offset && report.threads.len() < THREAD_BATCH {
+            if (host_str, thread_str) > after {
+                report.remaining += 1;
+            }
+            if (host_str, thread_str) > after && report.threads.len() < THREAD_BATCH {
                 report.threads.push(json!({"host": host, "threadId": thread, "rootThreadId": root,
                     "parentThreadId": parent, "threadRole": role, "lane": lane,
                     "spend": spend, "nativeSessionLinked": linked, "costAttributionCoverage": spend.coverage()}));
@@ -985,7 +1009,6 @@ fn load_threads(
         if size < THREAD_BATCH {
             break;
         }
-        offset += THREAD_BATCH;
     }
     Ok(report)
 }
@@ -1014,7 +1037,15 @@ pub(crate) fn report(
     let filters = Filters::parse(
         params,
         30,
-        &["status", "goalId", "planned", "threadOffset", "taskOffset"],
+        &[
+            "status",
+            "goalId",
+            "planned",
+            "asOfMs",
+            "afterHost",
+            "afterThreadId",
+            "afterTaskId",
+        ],
     )?;
     let status = params.get("status").map(String::as_str);
     if status.is_some_and(|status| !matches!(status, "open" | "waiting_on_owner" | "late" | "done"))
@@ -1031,30 +1062,59 @@ pub(crate) fn report(
         Some("false") => Some(false),
         _ => return Err(invalid("planned")),
     };
-    let offset = |key: &str| -> Result<usize, Value> {
-        params.get(key).map_or(Ok(0), |value| {
-            if !value.bytes().all(|byte| byte.is_ascii_digit()) {
-                return Err(invalid(key));
-            }
-            value.parse().map_err(|_| invalid(key))
-        })
+    let evaluated_at = evaluation_time(params, now)?;
+    let key = |name: &str| -> Result<Option<&str>, Value> {
+        params
+            .get(name)
+            .map(|value| {
+                if valid_token(value) {
+                    Ok(value.as_str())
+                } else {
+                    Err(invalid(name))
+                }
+            })
+            .transpose()
     };
+    let after_host = key("afterHost")?;
+    let after_thread = key("afterThreadId")?;
+    if after_host.is_some() != after_thread.is_some() {
+        return Err(invalid("afterThreadId"));
+    }
     let selection = TaskSelection {
         status,
         goal,
         planned,
-        thread_offset: offset("threadOffset")?,
-        task_offset: offset("taskOffset")?,
+        after_thread: (after_host.unwrap_or(""), after_thread.unwrap_or("")),
+        after_task: key("afterTaskId")?,
     };
-    backend.with_snapshot(|manifest| report_at(backend, manifest, &filters, &selection, now))
+    backend
+        .with_snapshot(|manifest| report_at(backend, manifest, &filters, &selection, evaluated_at))
+}
+
+// Keep rolling windows, lifecycle state and spend fixed across continuation requests.
+fn evaluation_time(params: &BTreeMap<String, String>, now: i64) -> Result<i64, Value> {
+    match params.get("asOfMs") {
+        Some(value) => value
+            .parse::<i64>()
+            .ok()
+            .filter(|at| *at >= 0 && *at <= now)
+            .ok_or_else(|| invalid("asOfMs")),
+        None if ["afterHost", "afterThreadId", "afterTaskId"]
+            .iter()
+            .any(|key| params.contains_key(*key)) =>
+        {
+            Err(invalid("asOfMs"))
+        }
+        None => Ok(now),
+    }
 }
 
 struct TaskSelection<'a> {
     status: Option<&'a str>,
     goal: Option<&'a str>,
     planned: Option<bool>,
-    thread_offset: usize,
-    task_offset: usize,
+    after_thread: (&'a str, &'a str),
+    after_task: Option<&'a str>,
 }
 
 fn report_at(
@@ -1068,8 +1128,8 @@ fn report_at(
         status,
         goal,
         planned,
-        thread_offset,
-        task_offset,
+        after_thread,
+        after_task,
     } = *selection;
     let since = now - filters.days * DAY_MS;
     let snapshots = backend.t3_snapshots_window(manifest, since - 7 * DAY_MS, now)?;
@@ -1201,7 +1261,16 @@ fn report_at(
         .map(|(machine_key, host)| json!({"machine_key": machine_key, "host": host}))
         .collect();
     let task_count = tasks.len();
-    let mut tasks: Vec<_> = tasks.into_iter().skip(task_offset).take(100).collect();
+    if let Some(after) = after_task {
+        let key = tasks
+            .iter()
+            .find(|task| task.id == after)
+            .map(|task| (std::cmp::Reverse(task.opened()), task.id))
+            .ok_or_else(|| invalid("afterTaskId"))?;
+        tasks.retain(|task| (std::cmp::Reverse(task.opened()), task.id) > key);
+    }
+    let remaining_tasks = tasks.len();
+    let mut tasks: Vec<_> = tasks.into_iter().take(100).collect();
     load_spend(
         &mut tasks,
         &json!(hosts).to_string(),
@@ -1219,20 +1288,24 @@ fn report_at(
         &lanes,
         &json!(hosts).to_string(),
         now,
-        thread_offset,
+        after_thread,
     )?;
     let mut report = render(&tasks, now, filters.days, manifest.generation.to_string());
-    report["threads"] = json!(threads.threads);
+    report["threads"] = json!(&threads.threads);
     report["laneOverhead"] = json!({"totals": threads.total.render(),
         "byLane": threads.overhead.into_iter().map(|(lane, spend)| {
             let mut row = spend.render(); row["lane"] = json!(lane); row
         }).collect::<Vec<_>>()});
+    report["asOfMs"] = json!(now);
+    report["windowStartMs"] = json!(since);
+    report["windowEndMs"] = json!(now);
     report["pagination"] = json!({
-        "threads": {"offset": thread_offset, "limit": THREAD_BATCH, "totalCount": threads.count,
-            "nextOffset": (thread_offset.saturating_add(THREAD_BATCH) < threads.count)
-                .then(|| thread_offset + THREAD_BATCH)},
-        "tasks": {"offset": task_offset, "limit": 100, "totalCount": task_count,
-            "nextOffset": (task_offset.saturating_add(page_len) < task_count).then(|| task_offset + page_len)}});
+        "threads": {"limit": THREAD_BATCH, "totalCount": threads.count,
+            "nextCursor": threads.threads.last().filter(|_| threads.remaining > THREAD_BATCH)
+                .map(|row| json!({"asOfMs": now, "afterHost": row["host"], "afterThreadId": row["threadId"]}))},
+        "tasks": {"limit": 100, "totalCount": task_count,
+            "nextCursor": tasks.last().filter(|_| remaining_tasks > page_len)
+                .map(|task| json!({"asOfMs": now, "afterTaskId": task.id}))}});
     Ok(report)
 }
 
@@ -1294,6 +1367,7 @@ mod tests {
             evaluated_ms: 10,
             next_eligible_ms: Some(15),
             thread_refs: Arc::default(),
+            thread_ref_count: 0,
             native_linked: false,
         };
         assert!(!cached.valid(true, 9));
@@ -1368,6 +1442,7 @@ mod tests {
                                 json!(1),
                                 json!(if i == 0 { r#"[{"host":"host","threadId":"child","parentThreadId":"manager","threadRole":"delegated_child"}]"# } else { "[]" }),
                                 json!(true),
+                                json!(1),
                             ]
                         })
                         .collect(),

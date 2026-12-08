@@ -4,6 +4,29 @@ use semon_asi::read_pricing::{Connection, V_PRICE_WIDE_SQL, V_STEP_COST_SQL, V_T
 
 const RAW_TASKS: &str = include_str!("analytics_tasks_raw_test.sql");
 
+fn query_rows<T>(
+    db: &Connection,
+    request: &Request,
+    read: impl Fn(&semon_asi::read_pricing::DuckdbRow<'_>) -> T,
+) -> Vec<T> {
+    let mut stmt = db.prepare(&request.query).unwrap();
+    for (index, param) in request.params.iter().enumerate() {
+        match param {
+            Value::String(value) => stmt.raw_bind_parameter(index + 1, value),
+            Value::Number(value) => stmt.raw_bind_parameter(index + 1, value.as_i64().unwrap()),
+            _ => unreachable!(),
+        }
+        .unwrap();
+    }
+    stmt.raw_execute().unwrap();
+    let mut rows = stmt.raw_query();
+    let mut result = Vec::new();
+    while let Some(row) = rows.next().unwrap() {
+        result.push(read(row));
+    }
+    result
+}
+
 const FIXTURE: &str = "
     CREATE TABLE dim_machine AS SELECT * FROM
         (VALUES ('origin-a', 'wrong-host'), ('origin-b', ' Host-B ')) m(machine_key, display_name);
@@ -217,6 +240,211 @@ fn open_task_watermark_is_the_first_new_matching_row() {
     assert_eq!(next_at(86_410_000), Some(129_599_999));
     assert_eq!(next_at(129_599_999), Some(129_600_000));
     assert_eq!(next_at(129_600_003), None);
+}
+
+#[test]
+fn digest_fallback_matches_spend_without_changing_catalog_coverage() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(FIXTURE).unwrap();
+    db.execute_batch(
+        "DELETE FROM dim_price;
+        DELETE FROM dim_price_override;
+        DELETE FROM fact_step WHERE step_uid NOT IN ('start', 'cache');
+        UPDATE fact_step SET model_key = 'gpt-6.1-sol', model_alias = 'gpt-6.1-sol',
+            input_tokens = 1000000, prompt_size_tokens = 300000;
+        DELETE FROM fact_turn WHERE turn_uid <> 'cross-midnight';
+        UPDATE fact_turn SET selected_model = 'gemini-4-neon';
+        DELETE FROM agg_task_usage WHERE NOT is_turn AND input_tokens NOT IN (4, 5);
+        DELETE FROM agg_task_usage WHERE is_turn AND eligible_google_id IS NULL;
+        UPDATE agg_task_usage SET model_key = 'gpt-6.1-sol', model_alias = 'gpt-6.1-sol',
+            input_tokens = 1000000, tokens = 1000000, prompt_size_tokens = 300000,
+            override_usd = NULL WHERE NOT is_turn;
+        UPDATE agg_task_usage SET model_key = 'gemini-4-neon' WHERE is_turn;
+        ALTER TABLE dim_session ADD COLUMN repo_key VARCHAR;
+        ALTER TABLE fact_t3_run ADD COLUMN completed_at TIMESTAMP;",
+    )
+    .unwrap();
+    for (view, body) in [
+        ("v_price_wide", V_PRICE_WIDE_SQL),
+        ("v_step_cost", V_STEP_COST_SQL),
+        ("v_turn_cost", V_TURN_COST_SQL),
+    ] {
+        db.execute_batch(&format!("CREATE VIEW {view} AS {body}"))
+            .unwrap();
+    }
+    db.execute_batch(&semon_asi::read_pricing::spend_usage_cost_template())
+        .unwrap();
+    let reference = db.query_row("SELECT coalesce(sum(exact), 0),
+        coalesce(sum(estimate) FILTER (WHERE NOT is_turn AND NOT cache_unknown AND exact IS NULL), 0),
+        coalesce(sum(estimate) FILTER (WHERE is_turn AND NOT cache_unknown), 0),
+        sum(tokens) FILTER (WHERE cache_unknown), sum(tokens) FILTER (WHERE usd IS NULL)
+        FROM spend_usage_cost('1970-01-01', '1970-01-02', NULL,
+            '{\"origin-a\":\"host-a\"}', NULL)", [], |row| {
+            Ok((row.get::<_, f64>(0)?, row.get::<_, f64>(1)?, row.get::<_, f64>(2)?,
+                row.get::<_, i64>(3)?, row.get::<_, i64>(4)?))
+        }).unwrap();
+    let request = spend_request(
+        &[
+            json!({"task_index": 0, "host": "host-a", "family": "manager",
+        "opened": 0, "ended": 2 * DAY_MS}),
+        ],
+        r#"[{"machine_key":"origin-a","host":"host-a"}]"#,
+    );
+    let actual = run(&db, &request).remove(0);
+    assert_eq!(actual.exact, reference.0);
+    assert!((actual.proxy - reference.1).abs() < 1e-12);
+    assert!((actual.listed - reference.2).abs() < 1e-12);
+    assert_eq!((actual.cache, actual.unpriced), (reference.3, reference.4));
+    assert_eq!(actual.priced, 0);
+    assert_eq!(actual.exact, 0.0);
+    assert_eq!(actual.proxy, 4.0);
+    assert!(actual.listed > 0.0);
+    db.execute_batch(
+        "ALTER TABLE fact_t3_run ADD COLUMN started_at TIMESTAMP;
+        ALTER TABLE fact_t3_run ADD COLUMN status VARCHAR;",
+    )
+    .unwrap();
+    let threads = query_rows(
+        &db,
+        &thread_request(
+            0,
+            2 * DAY_MS,
+            r#"[{"machine_key":"origin-a","host":"host-a"}]"#,
+            ("", ""),
+        ),
+        |row| {
+            (
+                row.get::<_, f64>(10).unwrap(),
+                row.get::<_, f64>(11).unwrap(),
+                row.get::<_, f64>(12).unwrap(),
+                row.get::<_, i64>(8).unwrap(),
+                row.get::<_, i64>(9).unwrap(),
+            )
+        },
+    );
+    assert_eq!(threads.iter().map(|row| row.0).sum::<f64>(), reference.0);
+    assert!((threads.iter().map(|row| row.1).sum::<f64>() - reference.1).abs() < 1e-12);
+    assert!((threads.iter().map(|row| row.2).sum::<f64>() - reference.2).abs() < 1e-12);
+    assert_eq!(threads.iter().map(|row| row.3).sum::<i64>(), reference.3);
+    assert_eq!(threads.iter().map(|row| row.4).sum::<i64>(), reference.4);
+}
+
+#[test]
+fn oversized_families_are_capped_before_json_serialization() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(FIXTURE).unwrap();
+    db.execute_batch(&format!("CREATE VIEW v_price_wide AS {V_PRICE_WIDE_SQL}"))
+        .unwrap();
+    db.execute_batch(
+        "INSERT INTO dim_t3_thread
+        SELECT * REPLACE ('manager' AS thread_id, 'top_level' AS thread_role)
+        FROM dim_t3_thread WHERE machine_key = ' Host-A ';
+        INSERT INTO dim_t3_thread
+        SELECT t.* REPLACE ('child-' || lpad(i::VARCHAR, 5, '0') AS thread_id,
+            epoch_ms(i) AS updated_at, 'manager' AS parent_thread_id)
+        FROM dim_t3_thread t CROSS JOIN range(10000) r(i)
+        WHERE t.machine_key = ' Host-A ' AND t.thread_id = 'child';",
+    )
+    .unwrap();
+    let request = spend_request(
+        &[
+            json!({"task_index": 0, "host": "host-a", "family": "manager",
+        "opened": 0, "ended": 2 * DAY_MS}),
+        ],
+        "[]",
+    );
+    let rows = query_rows(&db, &request, |row| {
+        (
+            row.get::<_, String>(12).unwrap(),
+            row.get::<_, i64>(14).unwrap(),
+        )
+    });
+    let refs: Vec<Value> = serde_json::from_str(&rows[0].0).unwrap();
+    assert_eq!(refs.len(), 128);
+    assert_eq!(rows[0].1, 10003);
+    assert_eq!(refs[0]["threadId"], "manager");
+    assert_eq!(refs[1]["threadId"], "child-09999");
+    assert!(rows[0].0.len() < 32 * 1024);
+    let opening = message("task", 0);
+    let evidence = TaskEvidence {
+        replies: &Replies::new(),
+        extracts: &Extracts::new(),
+        waits: &[],
+        threads: &Threads::default(),
+        chief: None,
+    };
+    let mut task = lifecycle("task", ("host-a", &opening), "sample", &evidence, 100);
+    task.thread_ref_count = rows[0].1 as u64;
+    task.thread_refs = Arc::new(refs);
+    assert_eq!(task.render()["threadRefCount"], 10003);
+    assert_eq!(task.render()["threadRefsTruncated"], true);
+}
+
+#[test]
+fn continuation_keeps_the_501st_thread_when_wall_clock_advances() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(FIXTURE).unwrap();
+    db.execute_batch(&format!("CREATE VIEW v_price_wide AS {V_PRICE_WIDE_SQL}"))
+        .unwrap();
+    db.execute_batch(
+        "DELETE FROM dim_t3_thread;
+        DELETE FROM fact_t3_run;
+        DELETE FROM agg_task_usage;
+        ALTER TABLE fact_t3_run ADD COLUMN started_at TIMESTAMP;
+        ALTER TABLE fact_t3_run ADD COLUMN completed_at TIMESTAMP;
+        ALTER TABLE fact_t3_run ADD COLUMN status VARCHAR;
+        INSERT INTO dim_t3_thread
+        SELECT 'host-a', 'thread-' || lpad(i::VARCHAR, 3, '0'), NULL, epoch_ms(0),
+            '/work/project', 'org/project', NULL, 'top_level' FROM range(501) r(i);
+        INSERT INTO fact_t3_run
+        SELECT 'host-a', 'codex', NULL, thread_id, thread_id, 0, epoch_ms(0), epoch_ms(0),
+            epoch_ms(1), 'completed' FROM dim_t3_thread;",
+    )
+    .unwrap();
+    let first_now = DAY_MS;
+    let first = thread_request(first_now - DAY_MS, first_now, "[]", ("", ""));
+    let ids = |request: &Request| query_rows(&db, request, |row| row.get::<_, String>(1).unwrap());
+    let page1 = ids(&first);
+    assert_eq!(page1.len(), 500);
+    let params = BTreeMap::from([
+        ("asOfMs".into(), first_now.to_string()),
+        ("afterHost".into(), "host-a".into()),
+        ("afterThreadId".into(), page1[499].clone()),
+    ]);
+    let later_now = first_now + 60_000;
+    let frozen_now = evaluation_time(&params, later_now).unwrap();
+    let page2 = ids(&thread_request(
+        frozen_now - DAY_MS,
+        frozen_now,
+        "[]",
+        ("host-a", &page1[499]),
+    ));
+    assert_eq!(page2, ["thread-500"]);
+    assert_eq!(
+        page1
+            .into_iter()
+            .chain(page2)
+            .collect::<BTreeSet<_>>()
+            .len(),
+        501
+    );
+    // A rolling cutoff would remove the run before the continuation request.
+    assert!(
+        ids(&thread_request(
+            later_now - DAY_MS,
+            later_now,
+            "[]",
+            ("", "")
+        ))
+        .is_empty()
+    );
+    assert!(
+        evaluation_time(
+            &BTreeMap::from([("afterTaskId".into(), "task".into())]),
+            later_now
+        )
+        .is_err()
+    );
 }
 
 #[test]
@@ -535,7 +763,7 @@ fn thread_spend_preserves_child_units_and_root_overhead() {
         86_399_998,
         129_600_003,
         r#"[{"machine_key":"origin-a","host":"host-a"}]"#,
-        0,
+        ("", ""),
     );
     assert!(request.query.len() <= semon_asi::query::MAX_SQL_BYTES);
     semon_asi::query::check_sql(&db, &request.query).unwrap();
@@ -637,6 +865,7 @@ fn task_refs_are_deduplicated_and_windows_are_diagnostic() {
         chief: None,
     };
     let mut task = lifecycle("task", ("host-a", &opening), "sample", &evidence, 100);
+    task.thread_ref_count = refs.len() as u64;
     task.thread_refs = Arc::new(refs);
     task.native_linked = true;
     task.overlap = true;
@@ -678,15 +907,12 @@ fn coverage_and_rollups_keep_all_money_classes_separate() {
 
 #[test]
 fn thread_sql_and_response_pages_have_independent_bounds() {
-    let request = thread_request(DAY_MS, 2 * DAY_MS, "[]", 500);
+    let request = thread_request(DAY_MS, 2 * DAY_MS, "[]", ("host-a", "thread-500"));
     assert_eq!(request.limit, 501);
     assert!(request.max_bytes < semon_asi::query::MAX_RESPONSE_BYTES);
-    assert_eq!(request.params[5], 500);
-    assert!(
-        request
-            .query
-            .contains("LIMIT 500 OFFSET CAST($6 AS BIGINT)")
-    );
+    assert_eq!(request.params[5], "host-a");
+    assert_eq!(request.params[6], "thread-500");
+    assert!(request.query.contains("LIMIT 500"));
     assert!(request.query.contains("GROUP BY host, thread_id"));
     assert!(
         request
@@ -744,6 +970,8 @@ fn documented_payload_matches_current_spend_and_thread_contracts() {
     let payload: Value = serde_json::from_str(example).unwrap();
     assert_eq!(payload["schema"], "semon-analytics-tasks/v2");
     assert_eq!(payload["taskRollupScope"], "page");
+    assert_eq!(payload["windowEndMs"], payload["asOfMs"]);
+    assert_eq!(payload["pagination"]["threads"]["nextCursor"], Value::Null);
     for thread in payload["threads"].as_array().unwrap() {
         let spend: Spend = serde_json::from_value(thread["spend"].clone()).unwrap();
         assert_eq!(thread["costAttributionCoverage"], spend.coverage());
@@ -754,6 +982,11 @@ fn documented_payload_matches_current_spend_and_thread_contracts() {
         assert_eq!(thread["spend"].as_object().unwrap().len(), 10);
     }
     for task in payload["tasks"].as_array().unwrap() {
+        assert_eq!(
+            task["threadRefCount"],
+            task["threadRefs"].as_array().unwrap().len()
+        );
+        assert_eq!(task["threadRefsTruncated"], false);
         assert_eq!(task["attribution"]["diagnosticOnly"], true);
         assert_eq!(task["attribution"]["method"], "thread_family_window");
         let _: Spend = serde_json::from_value(task["spend"].clone()).unwrap();
