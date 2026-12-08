@@ -10,6 +10,7 @@ use std::{
 use bush_search::{
     indexer::{IndexerConfig, run_indexer_loop},
     kb::index_kb_dir,
+    memory::{MemoryOptions, index_memory, valid_project_slug},
     schema,
     transcripts::{IndexOptions, index_pass},
 };
@@ -19,6 +20,7 @@ use crate::{interrupt, sd_notify::Notifier, thermal::Thermal};
 
 pub(crate) const USAGE: &str = "Usage: semon search-index --db PATH [--received-dir PATH] \
      [--exclude-machine ID]... [--local-claude-dir PATH]... [--local-codex-dir PATH]... \
+     [--memory-machine ID]... [--memory-project SLUG]... [--local-claude-memory-dir PATH]... \
      [--local-host NAME] [--kb-dir PATH] [--batch-max-bytes N] [--poll-interval-secs N] \
      [--thermal-sensor off|auto|PATH] [--thermal-pause-c N] [--thermal-resume-c N] [--once]";
 
@@ -39,6 +41,9 @@ pub(crate) fn parse(mut arguments: impl Iterator<Item = String>) -> Result<Args,
     let mut thermal_sensor = None;
     let (mut thermal_pause_c, mut thermal_resume_c) = (75, 65);
     let mut once = false;
+    let mut memory_machines = Vec::new();
+    let mut memory_projects = Vec::new();
+    let mut local_memory_dirs = Vec::new();
     while let Some(argument) = arguments.next() {
         if let Some(path) = argument.strip_prefix("--kb-dir=") {
             if path.is_empty() {
@@ -48,6 +53,27 @@ pub(crate) fn parse(mut arguments: impl Iterator<Item = String>) -> Result<Args,
                 return Err("--kb-dir may be specified once".into());
             }
             kb_dir = Some(PathBuf::from(path));
+            continue;
+        }
+        if [
+            "--memory-machine",
+            "--memory-project",
+            "--local-claude-memory-dir",
+        ]
+        .iter()
+        .any(|flag| argument.starts_with(&format!("{flag}=")))
+        {
+            let (flag, value) = argument.split_once('=').ok_or("invalid memory option")?;
+            if value.is_empty() {
+                return Err(format!("{flag} requires a value"));
+            }
+            add_memory_arg(
+                flag,
+                value,
+                &mut memory_machines,
+                &mut memory_projects,
+                &mut local_memory_dirs,
+            )?;
             continue;
         }
         let mut value = || {
@@ -62,6 +88,20 @@ pub(crate) fn parse(mut arguments: impl Iterator<Item = String>) -> Result<Args,
             }
             "--received-dir" => return Err("--received-dir may be specified once".into()),
             "--exclude-machine" => transcripts.exclude_machines.push(value()?),
+            "--memory-machine" | "--memory-project" | "--local-claude-memory-dir" => {
+                let flag = argument.as_str();
+                let val = value()?;
+                if val.is_empty() {
+                    return Err(format!("{flag} requires a value"));
+                }
+                add_memory_arg(
+                    flag,
+                    &val,
+                    &mut memory_machines,
+                    &mut memory_projects,
+                    &mut local_memory_dirs,
+                )?;
+            }
             "--local-claude-dir" => transcripts.local_claude_dirs.push(value()?.into()),
             "--local-codex-dir" => transcripts.local_codex_dirs.push(value()?.into()),
             "--kb-dir" => {
@@ -120,12 +160,22 @@ pub(crate) fn parse(mut arguments: impl Iterator<Item = String>) -> Result<Args,
     transcripts.local_host = host
         .or_else(|| semon_sessions::observed_local_hostname(&semon_sessions::Options::default()))
         .unwrap_or_else(|| "localhost".into());
+    let memory = MemoryOptions {
+        received_dir: transcripts.received_dir.clone(),
+        allowed_received_machines: memory_machines,
+        exclude_machines: transcripts.exclude_machines.clone(),
+        local_claude_dirs: local_memory_dirs,
+        local_host: transcripts.local_host.clone(),
+        local_origin: transcripts.local_origin.clone(),
+        allowed_projects: memory_projects,
+    };
     Ok(Args {
         config: IndexerConfig {
             database,
             transcripts,
             scan_interval,
             kb_dir,
+            memory,
         },
         thermal_sensor,
         thermal_pause_c,
@@ -170,9 +220,13 @@ pub(crate) fn run(args: Args) -> Result<(), String> {
                     }
                     index_kb_dir(&mut db, &args.config.transcripts.local_host, Some(dir))?;
                 }
+                if stop.is_stopped() { return Err(io::Error::from(io::ErrorKind::Interrupted).into()); }
+                wait_if_hot();
+                if stop.is_stopped() { return Err(io::Error::from(io::ErrorKind::Interrupted).into()); }
+                let memory_report = index_memory(&mut db, &args.config.memory)?;
                 println!(
-                    "search index: indexed={} unavailable={}",
-                    report.indexed, report.unavailable
+                    "search index: indexed={} unavailable={} memory_indexed={} memory_unavailable={}",
+                    report.indexed, report.unavailable, memory_report.indexed, memory_report.unavailable
                 );
                 Ok(())
             })
@@ -213,4 +267,30 @@ pub(crate) fn run(args: Args) -> Result<(), String> {
         }
         result => result.map_err(|error| format!("search-index: {error}")),
     }
+}
+
+fn add_memory_arg(
+    flag: &str,
+    value: &str,
+    machines: &mut Vec<String>,
+    projects: &mut Vec<String>,
+    dirs: &mut Vec<PathBuf>,
+) -> Result<(), String> {
+    match flag {
+        "--memory-machine" => {
+            if !semon_sessions::is_machine_name(value) {
+                return Err("--memory-machine requires a valid machine ID".into());
+            }
+            machines.push(value.to_owned());
+        }
+        "--memory-project" => {
+            if !valid_project_slug(value) {
+                return Err("--memory-project requires a safe project slug".into());
+            }
+            projects.push(value.to_owned());
+        }
+        "--local-claude-memory-dir" => dirs.push(PathBuf::from(value)),
+        _ => return Err(format!("unknown memory option: {flag}")),
+    }
+    Ok(())
 }
