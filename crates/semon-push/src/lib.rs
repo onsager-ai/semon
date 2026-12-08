@@ -3667,7 +3667,7 @@ mod tests {
         });
 
         let mut request = loop {
-            let mut request = server
+            let request = server
                 .recv_timeout(Duration::from_secs(5))
                 .unwrap()
                 .expect("push request");
@@ -3723,7 +3723,7 @@ mod tests {
                 .unwrap();
         });
         let mut request = loop {
-            let mut request = server
+            let request = server
                 .recv_timeout(Duration::from_secs(5))
                 .unwrap()
                 .expect("push request");
@@ -3755,8 +3755,7 @@ mod tests {
                 Ok(Err(error)) => panic!("push failed: {error}"),
                 Err(mpsc::RecvTimeoutError::Disconnected) => panic!("push result channel closed"),
                 Err(mpsc::RecvTimeoutError::Timeout) => {
-                    if let Some(mut heartbeat) =
-                        server.recv_timeout(Duration::from_millis(10)).unwrap()
+                    if let Some(heartbeat) = server.recv_timeout(Duration::from_millis(10)).unwrap()
                     {
                         assert_eq!(heartbeat.method(), &tiny_http::Method::Head);
                         assert_eq!(heartbeat.url(), "/v1/push/status");
