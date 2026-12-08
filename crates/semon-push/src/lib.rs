@@ -1311,11 +1311,17 @@ impl Client {
             self.pass(sessions)?
         };
         if self.push_memory && self.memory_supported && self.memory_complete {
-            if let Err(error) = self.push_memory_files() {
-                if error.contains(" 404 ") || error.contains(" 405 ") {
-                    self.memory_supported = false;
+            match self.push_memory_files() {
+                Ok(()) => {}
+                Err(Failure::Stopped) => return Ok((report, false)),
+                Err(Failure::Refused(error)) => return Err(error),
+                Err(error) => {
+                    let message = error.message();
+                    if message.contains(" 404 ") || message.contains(" 405 ") {
+                        self.memory_supported = false;
+                    }
+                    eprintln!("semon push: Claude memory push was not committed: {message}");
                 }
-                eprintln!("semon push: Claude memory push was not committed: {error}");
             }
         }
         match self.push_magpie_cache_receipts(hold) {
