@@ -5,7 +5,7 @@ use std::{
     fs, io,
     io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime},
 };
 
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
@@ -20,6 +20,7 @@ use sha2::{Digest, Sha256};
 use crate::{
     Result,
     schema::{self, Corpus, Cursor, Document},
+    source::{epoch_ms, identity},
     text::redact_metadata,
 };
 
@@ -591,19 +592,6 @@ fn extend_record(record: &mut Vec<u8>, bytes: &[u8]) -> io::Result<()> {
     }
     record.extend_from_slice(bytes);
     Ok(())
-}
-
-fn identity(parts: &[&str]) -> String {
-    let mut hash = Sha256::new();
-    for part in parts {
-        hash.update((part.len() as u64).to_be_bytes());
-        hash.update(part.as_bytes());
-    }
-    hex::encode(hash.finalize())
-}
-
-fn epoch_ms(time: SystemTime) -> Option<i64> {
-    i64::try_from(time.duration_since(UNIX_EPOCH).ok()?.as_millis()).ok()
 }
 
 fn previous(conn: &Connection, id: &str) -> Result<Option<Progress>> {

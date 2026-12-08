@@ -1,6 +1,6 @@
 use std::{collections::BTreeMap, io};
 
-use rusqlite::{Connection, TransactionBehavior, params};
+use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -363,22 +363,37 @@ fn lag(source: &SourceStatus) -> Option<i64> {
 /// Replace fleet glossary mappings. The receiver supplies configured entries.
 pub fn replace_aliases(conn: &mut Connection, aliases: &[(&str, &str)]) -> Result<()> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    tx.execute("DELETE FROM glossary_aliases", [])?;
-    {
-        let mut insert = tx.prepare(
-            "INSERT INTO glossary_aliases (alias, target) VALUES (?1, ?2)
-             ON CONFLICT(alias, target) DO NOTHING",
-        )?;
-        for (alias, target) in aliases {
-            let alias = redact_metadata(alias);
-            let target = redact_metadata(target);
-            if alias.chars().take(513).count() > 512 || target.chars().take(513).count() > 512 {
-                return Err(invalid("glossary alias or target exceeds 512 characters").into());
-            }
-            insert.execute(params![alias, target])?;
-        }
-    }
+    write_aliases(&tx, aliases.iter().copied())?;
     tx.commit()?;
+    Ok(())
+}
+
+pub(crate) fn write_aliases<'a>(
+    tx: &Transaction<'_>,
+    aliases: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> Result<()> {
+    tx.execute("DELETE FROM glossary_aliases", [])?;
+    let mut insert = tx.prepare(
+        "INSERT INTO glossary_aliases (alias, target) VALUES (?1, ?2)
+             ON CONFLICT(alias, target) DO NOTHING",
+    )?;
+    for (alias, target) in aliases {
+        let normalize = |text| {
+            redact_metadata(text)
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let alias = normalize(alias).to_ascii_lowercase();
+        let target = normalize(target);
+        if alias.is_empty() || target.is_empty() {
+            continue;
+        }
+        if alias.chars().take(513).count() > 512 || target.chars().take(513).count() > 512 {
+            return Err(invalid("glossary alias or target exceeds 512 characters").into());
+        }
+        insert.execute(params![alias, target])?;
+    }
     Ok(())
 }
 

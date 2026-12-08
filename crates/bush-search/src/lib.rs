@@ -1,8 +1,10 @@
-//! Derived, scope-isolated full-text search for native session transcripts.
+//! Derived, scope-isolated full-text search for native transcripts and fleet knowledge.
 
 pub mod indexer;
+pub mod kb;
 pub mod query;
 pub mod schema;
+mod source;
 pub mod text;
 pub mod transcripts;
 
