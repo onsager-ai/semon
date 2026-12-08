@@ -333,7 +333,7 @@ def wait_ready(probe, ready_timeout, probe_timeout, *, worker_ready_timeout=60,
                 before = read_cpu_usage_usec(cpu_stat)
                 started = time.monotonic()
                 try:
-                    verify_spend(probe, SPEND, cold_spend_timeout, "today", deadline=startup_deadline)
+                    verify_spend(probe, SPEND, cold_spend_timeout, "today")
                 finally:
                     cold_spend_ms = (time.monotonic() - started) * 1000
                     cold_spend_cpu_ms = cpu_delta_ms(before, read_cpu_usage_usec(cpu_stat))

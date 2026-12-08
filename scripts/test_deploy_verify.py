@@ -210,7 +210,7 @@ class ProbeTests(unittest.TestCase):
                 self.assertEqual([entry.kwargs["timeout"]
                                   for entry in probe.opener.open.call_args_list], [3, 2, 1])
 
-    def test_readiness_retries_slow_proxy_502_during_cold_spend(self):
+    def test_readiness_waits_for_worker_before_cold_spend(self):
         clock = Clock()
         with patch.object(deploy, "build_opener"), patch.object(deploy, "time", clock):
             probe = deploy.HttpProbe(BASE, TOKEN)
@@ -238,6 +238,43 @@ class ProbeTests(unittest.TestCase):
         self.assertEqual(clock.sleeps, [])
         self.assertEqual([entry.args[0].full_url for entry in probe.opener.open.call_args_list],
                          [BASE + path for path in (deploy.CHECKPOINTS, deploy.SPEND)])
+
+    def test_worker_boot_may_exceed_ready_timeout_before_cold_spend(self):
+        clock = Clock()
+        with patch.object(deploy, "build_opener"), patch.object(deploy, "time", clock):
+            probe = deploy.HttpProbe(BASE, TOKEN)
+            results = iter([
+                (0, response({"queryWorkerReady": False})),
+                (3, response({"queryWorkerReady": False})),
+                (0, response({"queryWorkerReady": True})),
+                (0, response(spend_response("today"), headers=[("Cache-Control", "max-age=300")])),
+            ])
+
+            def open_response(req, *, timeout):
+                elapsed, result = next(results)
+                clock.now += elapsed
+                if req.full_url.endswith(deploy.SPEND):
+                    self.assertEqual(timeout, 30)
+                return result
+
+            probe.opener.open.side_effect = open_response
+            with contextlib.redirect_stdout(io.StringIO()):
+                deploy.wait_ready(probe, ready_timeout=2, probe_timeout=30,
+                                  worker_ready_timeout=10, cold_spend_timeout=30)
+            self.assertEqual([entry.kwargs["timeout"] for entry in probe.opener.open.call_args_list],
+                             [2, 9, 5, 30])
+
+    def test_no_spend_budgets_uses_full_probe_timeout_for_cold_read(self):
+        clock = Clock()
+        with patch.object(deploy, "build_opener"), patch.object(deploy, "time", clock):
+            probe = deploy.HttpProbe(BASE, TOKEN)
+            probe.opener.open.side_effect = [response({"queryWorkerReady": True}),
+                                             response(spend_response("today"), headers=[("Cache-Control", "max-age=300")])]
+            with contextlib.redirect_stdout(io.StringIO()):
+                deploy.wait_ready(probe, ready_timeout=2, probe_timeout=30,
+                                  cold_spend_timeout=30)
+            self.assertEqual([entry.kwargs["timeout"] for entry in probe.opener.open.call_args_list],
+                             [2, 30])
 
     def test_readiness_fails_fast_on_slow_cold_spend_timeout(self):
         clock = Clock()
@@ -1061,14 +1098,11 @@ class SeedFirstTests(unittest.TestCase):
         cold_done = False
         cpu_reads = iter([10000, 10000 + round(cold_cpu_ms * 1000), 15000, 17000, 19000, 20000,
                           21000, 24000, 25000, 29000, 30000, 35000])
-        cpu_samples = []
-
         def sample_cpu(path):
             if not measure_cpu:
                 self.assertIsNone(path)
                 return None
             self.assertEqual(path, Path("/sys/fs/cgroup/example/receiver.service/cpu.stat"))
-            cpu_samples.append(len(events))
             return next(cpu_reads)
         if previous is not None:
             self.drop_in.parent.mkdir(parents=True, exist_ok=True)
@@ -1146,7 +1180,7 @@ class SeedFirstTests(unittest.TestCase):
                 canonical = dict(deploy.CANONICAL_SPEND).get(path.removeprefix(deploy.SPEND))
                 report = spend_response(canonical)
                 if cold_done and not cold_this_call:
-                    self.clock.now += 0.01
+                    self.clock.now += 0.005
             elif path == deploy.CHECKPOINTS:
                 report = {"queryWorkerReady": True}
             else:
@@ -1197,7 +1231,7 @@ class SeedFirstTests(unittest.TestCase):
             "status": "verified", "installed_sha256": self.candidate_sha,
             "seed_start_utc": 123456, "spend_snapshot_published": self.PUBLICATION,
             "cold_spend_ms": 25.0, "cold_spend_cpu_ms": 3.2,
-            "canonical_spend_ms": {"reads": 5, "min": 10.0, "p50": 10.0, "max": 10.0},
+            "canonical_spend_ms": {"reads": 5, "min": 5.0, "p50": 5.0, "max": 5.0},
             "canonical_spend_cpu_ms": {"reads": 5, "min": 1.0, "p50": 3.0, "max": 5.0},
         })
 
@@ -1233,7 +1267,7 @@ class SeedFirstTests(unittest.TestCase):
                 self.assertFalse(self.drop_in.exists())
                 self.assert_rollback(status, events, errors, None, "example")
 
-    def test_cold_budget_violation_rolls_back_before_checkpoints_or_warm_reads(self):
+    def test_cold_budget_violation_rolls_back_before_warm_reads(self):
         status, events, _, errors = self.run_cutover(
             cold_seconds=0.12, extra_args=("--spend-cold-budget-ms", "100"))
         first_receive_restart = events.index(("restart", RECEIVE))
@@ -1247,6 +1281,10 @@ class SeedFirstTests(unittest.TestCase):
         status, _, _, errors = self.run_cutover(
             extra_args=("--spend-warm-p50-budget-ms", "1"))
         self.assert_rollback(status, [], errors, None, "warm canonical spend p50")
+        report = json.loads(errors[-1])
+        for field in ("cold_spend_ms", "cold_spend_cpu_ms",
+                      "canonical_spend_ms", "canonical_spend_cpu_ms"):
+            self.assertIsNotNone(report[field])
 
     def test_missing_cold_cpu_measurement_fails_cpu_budget(self):
         status, _, _, errors = self.run_cutover(

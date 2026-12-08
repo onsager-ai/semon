@@ -74,6 +74,8 @@ individual spend budget options. CPU time comes from `cpu.stat` for the whole
 receiver cgroup, so it includes other receiver work during the measurement;
 it is reported on success and failure. All measured cold and repeat-read fields
 remain in the failure report after rollback.
+With `--no-spend-budgets`, the cold read uses `--probe-timeout` instead of
+`--cold-spend-timeout`.
 
 A canonical read arriving during roughly the first four seconds after a
 receiver restart can take about 200 ms while the DuckDB query worker boots
