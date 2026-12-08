@@ -26,6 +26,13 @@ pub struct IndexerConfig {
     pub memory: MemoryOptions,
 }
 
+/// The work currently being performed by the search indexer.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum IndexerPhase {
+    Indexing,
+    Idle,
+}
+
 const CHECK_INTERVAL: Duration = Duration::from_millis(100);
 const THERMAL_POLL_INTERVAL: Duration = Duration::from_secs(5);
 const PAUSE_CELSIUS: f64 = 75.0;
@@ -39,7 +46,7 @@ pub fn spawn_indexer_thread(
 ) -> io::Result<JoinHandle<Result<()>>> {
     thread::Builder::new()
         .name("semon-search-indexer".into())
-        .spawn(move || run_indexer_loop(&config, &shutdown, thermal_check, || {}))
+        .spawn(move || run_indexer_loop(&config, &shutdown, thermal_check, |_| {}))
 }
 
 /// Run the single index writer on the calling thread. An unreadable sensor
@@ -47,19 +54,23 @@ pub fn spawn_indexer_thread(
 /// reading below the resume threshold.
 ///
 /// `on_tick` runs after the database opens, at scan boundaries and during
-/// waits, including a thermal pause. Callers can signal readiness on the first
-/// call and rate-limit subsequent watchdog notifications.
+/// waits, including a thermal pause. Calls during a pass report `Indexing`;
+/// calls between passes report `Idle`.
 pub fn run_indexer_loop(
     config: &IndexerConfig,
     shutdown: &AtomicBool,
     mut thermal_check: impl FnMut() -> Option<f64>,
-    mut on_tick: impl FnMut(),
+    mut on_tick: impl FnMut(IndexerPhase),
 ) -> Result<()> {
     let mut db = schema::open(&config.database)?;
     let mut paused = false;
     loop {
+        if shutdown.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        on_tick(IndexerPhase::Indexing);
         let mut pace = |delay| {
-            wait(delay, shutdown, &mut on_tick)?;
+            wait(delay, shutdown, IndexerPhase::Indexing, &mut on_tick)?;
             loop {
                 let reading = thermal_check().filter(|value| value.is_finite());
                 check_shutdown(shutdown)?;
@@ -73,7 +84,12 @@ pub fn run_indexer_loop(
                 if !paused {
                     return Ok(());
                 }
-                wait(THERMAL_POLL_INTERVAL, shutdown, &mut on_tick)?;
+                wait(
+                    THERMAL_POLL_INTERVAL,
+                    shutdown,
+                    IndexerPhase::Indexing,
+                    &mut on_tick,
+                )?;
             }
         };
         if let Err(error) = index_pass(&mut db, &config.transcripts, &mut pace) {
@@ -102,7 +118,14 @@ pub fn run_indexer_loop(
             return Err(error.into());
         }
         index_memory(&mut db, &config.memory)?;
-        if wait(config.scan_interval, shutdown, &mut on_tick).is_err() {
+        if wait(
+            config.scan_interval,
+            shutdown,
+            IndexerPhase::Idle,
+            &mut on_tick,
+        )
+        .is_err()
+        {
             return Ok(());
         }
     }
@@ -116,11 +139,16 @@ fn check_shutdown(shutdown: &AtomicBool) -> io::Result<()> {
     }
 }
 
-fn wait(delay: Duration, shutdown: &AtomicBool, on_tick: &mut impl FnMut()) -> io::Result<()> {
+fn wait(
+    delay: Duration,
+    shutdown: &AtomicBool,
+    phase: IndexerPhase,
+    on_tick: &mut impl FnMut(IndexerPhase),
+) -> io::Result<()> {
     let start = Instant::now();
     loop {
         check_shutdown(shutdown)?;
-        on_tick();
+        on_tick(phase);
         let remaining = delay.saturating_sub(start.elapsed());
         if remaining.is_zero() {
             return Ok(());

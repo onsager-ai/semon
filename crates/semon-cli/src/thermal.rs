@@ -35,9 +35,20 @@ impl Thermal {
         }
     }
 
-    pub(crate) fn wait_if_hot(&self, stop: &Stop, notifier: &Notifier) {
+    /// Wait for a hot or unreadable sensor to cool. Returns whether this call
+    /// entered a thermal pause.
+    pub(crate) fn wait_if_hot(&self, stop: &Stop, notifier: &Notifier) -> bool {
+        self.wait_if_hot_with_interval(stop, notifier, Duration::from_secs(5))
+    }
+
+    fn wait_if_hot_with_interval(
+        &self,
+        stop: &Stop,
+        notifier: &Notifier,
+        poll_interval: Duration,
+    ) -> bool {
         let Some(sensor) = &self.sensor else {
-            return;
+            return false;
         };
         let mut paused = false;
         while !stop.is_stopped() {
@@ -45,7 +56,7 @@ impl Thermal {
                 .ok()
                 .and_then(|value| value.trim().parse::<i64>().ok());
             if !must_pause(temp, paused, self.pause_c, self.resume_c) {
-                return;
+                return paused;
             }
             let status = match temp {
                 Some(milli) => format!("thermal_paused temp={}C", milli / 1000),
@@ -58,10 +69,11 @@ impl Thermal {
             } else {
                 notifier.watchdog(&status);
             }
-            if stop.sleep(Duration::from_secs(5)) {
-                return;
+            if stop.sleep(poll_interval) {
+                return paused;
             }
         }
+        paused
     }
 }
 
@@ -156,5 +168,34 @@ mod tests {
         let package = zone.join("temp");
         fs::write(&package, "75000\n").unwrap();
         assert_eq!(discover_sensor(sys.path()), Some(package));
+    }
+
+    #[test]
+    fn wait_if_hot_reports_pause_and_cool_sensor() {
+        let sensor_dir = tempfile::tempdir().unwrap();
+        let sensor = sensor_dir.path().join("temp");
+        fs::write(&sensor, "75000\n").unwrap();
+        let thermal = Thermal::new(Some(&sensor), 75, 65);
+        let stop = Stop::new();
+        let stopped = Stop::new();
+        stopped.stop();
+        assert!(!thermal.wait_if_hot_with_interval(
+            &stopped,
+            &Notifier::new(),
+            Duration::from_millis(1)
+        ));
+        let sensor_to_cool = sensor.clone();
+        let cooling = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            fs::write(sensor_to_cool, "65000\n").unwrap();
+        });
+
+        assert!(thermal.wait_if_hot_with_interval(
+            &stop,
+            &Notifier::new(),
+            Duration::from_millis(1)
+        ));
+        cooling.join().unwrap();
+        assert!(!thermal.wait_if_hot(&stop, &Notifier::new()));
     }
 }
