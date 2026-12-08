@@ -164,9 +164,7 @@ and generation across all three files.
 
 **Option A (primary).** Publish from `semon analytics materialize --watch`
 under `analytics.lock`, using its thermal pause and resume and systemd watchdog.
-Use the same local quota cache path as the receiver. Preserve existing lane-map
-input behavior until the separately queued removal of deprecated `by_lane`
-fields and their lane-map input.
+Use the same local quota cache path as the receiver.
 Publish the initial set once inputs are ready. Coalesce materialization and
 price changes on a 300-second debounce. Refresh at least every 300 seconds in
 steady state and schedule a refresh at UTC hour and day rollover. A rollover

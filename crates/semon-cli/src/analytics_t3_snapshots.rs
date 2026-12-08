@@ -272,10 +272,6 @@ impl LaneMap {
         lanes.map(Self).map_err(|_| unavailable("lane_map"))
     }
 
-    pub(crate) fn into_value(self) -> Value {
-        self.0
-    }
-
     pub(crate) fn lane(&self, host: &str, thread: &str, metadata: &Threads) -> &str {
         let entry = metadata.get(host, thread);
         let root = entry.and_then(|t| metadata.get(host, &t.family));
@@ -635,10 +631,7 @@ mod tests {
         .unwrap();
 
         let lanes = LaneMap::load(Some(&lane_map), Some(&peers_file)).unwrap();
-        assert_eq!(
-            lanes.into_value()["repos"]["example-org/telemetry"],
-            "explicit"
-        );
+        assert_eq!(lanes.0["repos"]["example-org/telemetry"], "explicit");
     }
 
     #[test]

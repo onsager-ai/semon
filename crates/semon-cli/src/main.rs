@@ -866,9 +866,7 @@ fn parse_analytics_report_args(
         match argument.as_str() {
             "--cache" => settings.cache = Some(path()?),
             "--machines" => machines = Some(path()?),
-            "--lane-map" if report == AnalyticsReport::Spend || t3_report => {
-                settings.lane_map = Some(path()?)
-            }
+            "--lane-map" if t3_report => settings.lane_map = Some(path()?),
             "--triage-dir" if report == AnalyticsReport::Communication => {
                 settings.triage_dir = Some(path()?)
             }
@@ -3583,11 +3581,11 @@ fn analytics_usage() -> String {
      Usage: semon analytics eval-extractor --extractor eta --t3-db PATH --ids FILE [--json]\n\
      Reports one published live-row snapshot and checks for compressed rollouts in the local Codex home.\n\n\
      Usage: semon analytics spend [--range RANGE | --date DATE | --from DATE --to DATE] \
-       [--granularity hour|day] [--tz ZONE] [--format json|markdown] [--cache PATH] [--machines DIR] [--lane-map PATH]\n\
+       [--granularity hour|day] [--tz ZONE] [--format json|markdown] [--cache PATH] [--machines DIR]\n\
      Usage: semon analytics completeness [--json] [--cache PATH] [--machines DIR]\n\
      Usage: semon analytics tasks [--json] [--cache PATH] [--machines DIR] [--lane-map PATH] [--days N] [--status STATUS] [--lane LANE] [--host HOST] [--goal-id ID] [--planned true|false|all]\n\
      Usage: semon analytics communication [--json] [--cache PATH] [--machines DIR] [--lane-map PATH] [--triage-dir PATH] [--days N] [--lane LANE] [--host HOST]\n\
-     Read curated reports from one published snapshot (requires asi-query). SEMON_LANE_MAP supplies the default lane map.\n\
+     Read curated reports from one published snapshot (requires asi-query). SEMON_LANE_MAP supplies the default lane map for tasks and communication.\n\
      Usage: semon analytics export DESTINATION [--cache PATH]\n\
      Copies one verified local analytics snapshot into an empty destination.\n\n\
      Usage: semon analytics reset --confirm NAMESPACE (--verified-export DIR | --without-export) [--new-namespace] [--cache PATH]\n\

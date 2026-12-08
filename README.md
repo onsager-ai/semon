@@ -121,12 +121,6 @@ daily buckets contain periods with observed usage. Antigravity quota uses the op
 `SEMON_AGY_USAGE_CACHE` file (default `$XDG_STATE_HOME/semon/agy-usage-cache.json`)
 and reports observed token burn separately.
 
-Pass `--lane-map PATH` to spend or receive, or set `SEMON_LANE_MAP` to a file
-with `projects` and `repos` objects. Project entries use
-`<lowercase-host>:<workspace_root>` keys for workspaces linked by warehouse T3
-evidence. Repository entries can use the full repo key or the repository slug,
-in that order. An unmatched entry is reported as `unattributed`.
-
 ### Tasks and communication reports
 
 | HTTP route | CLI | Filters |
@@ -161,8 +155,10 @@ are uncorrelated routine status updates. `--triage-dir PATH` or
 triage observations already available in T3 telemetry.
 
 The reports read body-free local and enrolled receiver T3 snapshot files.
-Their lane map can add a `threads` object keyed by `<host>:<thread_id>` or
-`<thread_id>` ahead of the project and repository rules. Chief PM thread
+Use `--lane-map PATH` or `SEMON_LANE_MAP` to configure their lane map. Entries
+in `threads` use `<host>:<thread_id>` or `<thread_id>`, entries in `projects`
+use `<lowercase-host>:<workspace_root>`, and entries in `repos` use the full
+repository key or slug. Matches follow that order. Chief PM thread
 resolution checks `chief_pm.thread` in the map, `SEMON_CHIEF_PM_THREAD`,
 and then a thread attributed to the `coase` lane.
 

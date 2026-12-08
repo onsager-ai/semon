@@ -301,32 +301,6 @@
         "usd_range": null
       }
     ],
-    "by_lane": [
-      {
-        "antigravity_list_usd": 7.0,
-        "cache_unknown_steps": 1,
-        "cache_unknown_tokens": 1000000,
-        "cache_unknown_usd_range": [
-          0.2,
-          4.0
-        ],
-        "exact_plus_proxy_usd": 28.0,
-        "exact_usd": 7.0,
-        "lane": "unattributed",
-        "metered_exact_plus_proxy_usd": 21.0,
-        "metered_exact_usd": 7.0,
-        "prev_7d_daily_avg_usd": 4.0,
-        "priced_steps": 3,
-        "total_tokens": 1000414,
-        "unpriced_steps": 1,
-        "unpriced_tokens": 16,
-        "usd_est": 28.0,
-        "usd_range": [
-          0.2,
-          4.0
-        ]
-      }
-    ],
     "by_route": [
       {
         "access": "unknown",
@@ -727,7 +701,7 @@
         "At 01:20Z (5.6% of day), steps with exact prices project to $126.00 vs $1.00/day (126.00\u00d7) \u00b7 All non-Kiro steps incl. gateway proxies $378.00 vs $3.00/day (126.00\u00d7) \u00b7 Combined non-Kiro list-equivalent $504.00.",
         "cache_unknown cost band: today $0.20\u2013$4.00 \u00b7 prev 7d $0.03\u2013$0.57/day.",
         "cache_unknown by day: 2026-12-02 $0.20\u2013$4.00, 2026-12-03 $0.20\u2013$4.00",
-        "Top drivers: unattributed / codex / group/auto-gpt-6.1-sol \u00b7 $14.00; unattributed / codex / codex-model \u00b7 $7.00; unattributed / antigravity / gemini \u00b7 $7.00"
+        "Top drivers: org/repo / codex/group/auto-gpt-6.1-sol \u00b7 $14.00; org/repo / codex/codex-model \u00b7 $7.00; org/managed / antigravity/gemini \u00b7 $7.00"
       ]
     },
     "evaluated_at": "2026-12-03T01:30:00.000Z",
@@ -1039,44 +1013,6 @@
     "snapshot_age_seconds": 2,
     "stale": false,
     "stale_after_seconds": 900,
-    "top_drivers_today": [
-      {
-        "cache_unknown_steps": 0,
-        "cache_unknown_tokens": 0,
-        "cache_unknown_usd_range": null,
-        "harness": "codex",
-        "lane": "unattributed",
-        "model": "group/auto-gpt-6.1-sol",
-        "tokens": 256,
-        "total_tokens": 256,
-        "usd_est": 14.0,
-        "usd_range": null
-      },
-      {
-        "cache_unknown_steps": 0,
-        "cache_unknown_tokens": 0,
-        "cache_unknown_usd_range": null,
-        "harness": "codex",
-        "lane": "unattributed",
-        "model": "codex-model",
-        "tokens": 128,
-        "total_tokens": 128,
-        "usd_est": 7.0,
-        "usd_range": null
-      },
-      {
-        "cache_unknown_steps": 0,
-        "cache_unknown_tokens": 0,
-        "cache_unknown_usd_range": null,
-        "harness": "antigravity",
-        "lane": "unattributed",
-        "model": "gemini",
-        "tokens": 14,
-        "total_tokens": 14,
-        "usd_est": 7.0,
-        "usd_range": null
-      }
-    ],
     "totals": {
       "24h": {
         "antigravity_list_usd": 7.0,
@@ -1424,33 +1360,6 @@
           "unpriced_tokens": 16,
           "usd_est": null,
           "usd_range": null
-        }
-      ],
-      "by_lane": [
-        {
-          "antigravity_list_usd": 7.0,
-          "cache_unknown_steps": 1,
-          "cache_unknown_tokens": 1000000,
-          "cache_unknown_usd_range": [
-            0.2,
-            4.0
-          ],
-          "exact_plus_proxy_usd": 28.0,
-          "exact_usd": 7.0,
-          "lane": "unattributed",
-          "metered_exact_plus_proxy_usd": 21.0,
-          "metered_exact_usd": 7.0,
-          "prev_7d_daily_avg_usd": 4.0,
-          "priced_steps": 3,
-          "prior_exact_usd": 7.0,
-          "total_tokens": 1000414,
-          "unpriced_steps": 1,
-          "unpriced_tokens": 16,
-          "usd_est": 28.0,
-          "usd_range": [
-            0.2,
-            4.0
-          ]
         }
       ],
       "by_scope": [

@@ -624,16 +624,6 @@ def summarize_spend(body, args):
     report = json_object(body)
     for path in args.require_spend_date_path:
         report_path(report, path)
-    lane_summary = None
-    if args.require_spend_lane:
-        lanes = report_list(report, "window.by_lane")
-        for lane in lanes:
-            if isinstance(lane, dict) and lane.get("lane") == args.require_spend_lane:
-                lane_summary = {"matched": True, **numeric_summary(lane, COST_FIELDS)}
-                break
-        else:
-            raise DeployError("required lane is missing from window.by_lane")
-
     lines = report_list(report, "digest.markdown_lines")
     summary = {
         "window.current": numeric_summary(report_path(report, "window.current"), COST_FIELDS),
@@ -647,7 +637,6 @@ def summarize_spend(body, args):
                 report_list(report, "billing_headline.subscription_list_equivalent")
             ),
         },
-        "matched_lane": lane_summary,
         "digest.markdown_lines": {
             "count": len(lines),
             "cache_unknown_band": any(
@@ -1019,7 +1008,6 @@ def parse_args(argv):
     parser.add_argument("--range-tz", default="Asia/Shanghai")
     parser.add_argument("--require-spend-date-path", action="append", default=[],
                         help="Require a dotted JSON field on the dated spend response")
-    parser.add_argument("--require-spend-lane", help="Require an exact dated spend lane")
     parser.add_argument("--ready-timeout", default=20, type=seconds_arg)
     parser.add_argument("--worker-ready-timeout", default=60, type=seconds_arg)
     parser.add_argument("--probe-timeout", default=30, type=seconds_arg)
@@ -1040,7 +1028,7 @@ def parse_args(argv):
         valid_origin = False
     if not valid_origin:
         parser.error("--base-url must be an HTTP or HTTPS origin")
-    if (args.require_spend_date_path or args.require_spend_lane) and not args.spend_date:
+    if args.require_spend_date_path and not args.spend_date:
         parser.error("dated spend requirements need --spend-date")
     if args.seed_first:
         if args.analytics_store is None:
