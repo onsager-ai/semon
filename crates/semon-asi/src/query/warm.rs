@@ -629,9 +629,11 @@ mod tests {
         let pool = WorkerPool::with_capacity_and_idle_ttl(1, Duration::from_millis(35));
         thread::scope(|scope| {
             let (send, receive) = mpsc::channel();
+            let pool_ref = &pool;
+            let exe_ref = &executable;
+            let root_path = root.path();
             scope.spawn(move || {
-                send.send(run_query(&pool, &executable, root.path()))
-                    .unwrap()
+                send.send(run_query(pool_ref, exe_ref, root_path)).unwrap();
             });
             let deadline = Instant::now() + Duration::from_secs(2);
             while !marker.exists() {
@@ -641,13 +643,11 @@ mod tests {
             thread::sleep(Duration::from_millis(80));
             assert!(pool.inner.state.lock().unwrap().slots[0].is_none());
             fs::write(&release, "release").unwrap();
-            assert_eq!(
-                receive
-                    .recv_timeout(Duration::from_secs(2))
-                    .unwrap()
-                    .map(|result| result.row_count),
-                Ok(0)
-            );
+            let result = receive
+                .recv_timeout(Duration::from_secs(2))
+                .unwrap()
+                .unwrap();
+            assert_eq!(result.row_count, 0);
         });
     }
 
