@@ -49,7 +49,8 @@ FROM (VALUES
     ('example-override', 'example-child', 'example-root', '2026-01-02T11:00:00.000Z'),
     (' Example-Override ', 'Example-Child', 'example-root', '2026-01-02T11:30:00.000Z'),
     ('example-override', 'example-root', 'example-root', '2026-01-02T11:45:00.000Z'),
-    ('other-host', 'example-child', 'other-root', '2026-01-02T11:59:00.000Z')
+    ('other-host', 'example-child', 'other-root', '2026-01-02T11:59:00.000Z'),
+    ('example-host', 'claude-thread', 'claude-thread', '2026-01-02T11:10:00.000Z')
 ) d(machine_key, thread_id, root_thread_id, ts);
 CREATE TABLE fact_t3_run AS
 SELECT machine_key, run_id, thread_id, native_session_id, provider,
@@ -58,5 +59,6 @@ FROM (VALUES
     ('example-override', 'r1', 'example-root', 'codex-native', 'codex', '2026-01-02T11:00:00.000Z'),
     (' EXAMPLE-OVERRIDE ', 'r2', ' example-child ', 'codex-native', 'codex', '2026-01-02T11:15:00.000Z'),
     ('example-override', 'r3', 'example-root', 'codex-native', 'codex', '2026-01-02T12:00:00.000Z'),
-    ('other-host', 'r4', 'example-child', 'codex-native', 'codex', '2026-01-02T11:59:00.000Z')
+    ('other-host', 'r4', 'example-child', 'codex-native', 'codex', '2026-01-02T11:59:00.000Z'),
+    ('example-host', 'r5', 'claude-thread', 'claude-native', 'claudeAgent', '2026-01-02T11:10:00.000Z')
 ) d(machine_key, run_id, thread_id, native_session_id, provider, ts);

@@ -45,10 +45,12 @@ has no pre-compaction measurement.
 
 Claude and receipt-qualified Codex calls supply context evidence. Managed
 Antigravity turn totals contribute coverage only. Copilot supplies recorded
-compactions. The coverage block includes all four harnesses. A matched Codex
-run supplies the direct T3 thread ID, including for subagents. Claude alerts
-have a null thread ID in v1. Consumers that need roster attribution resolve
-the thread ID through their orchestration registry.
+compactions. The coverage block includes all four harnesses. A matched Codex or
+Claude Code run supplies the direct T3 thread ID, including for subagents.
+Claude strong references match `fact_t3_run.provider` values `claude` and
+`claudeAgent` to the `claude` harness; provider and host must both match.
+Consumers that need roster attribution resolve the thread ID through their
+orchestration registry.
 
 Summary counts describe the filtered result before either limit is applied.
 Sessions appear in critical, high, then other alert order. Within each group
