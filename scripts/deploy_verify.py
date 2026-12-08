@@ -332,7 +332,7 @@ def wait_ready(probe, ready_timeout, probe_timeout, *, worker_ready_timeout=60,
             raise ProbeError(f"GET {CHECKPOINTS} expected a JSON object", status=200)
         ready = report.get("queryWorkerReady")
         if ready is True:
-            # Seed-first alert verification is deliberately outside both cold spend
+            # Context-alert verification is deliberately outside both cold spend
             # measurements, and its timeout is independent of the startup deadline.
             if cold_context_alerts_timeout is not None:
                 verify_context_alerts(probe, CONTEXT_ALERTS,
@@ -965,7 +965,10 @@ def cutover(args, probe):
         restart(args.receive_unit)
         wait_ready(probe, args.ready_timeout, args.probe_timeout,
                    worker_ready_timeout=args.worker_ready_timeout,
-                   cold_spend_timeout=args.cold_spend_timeout, metrics=metrics)
+                   cold_spend_timeout=args.cold_spend_timeout,
+                   cold_context_alerts_timeout=(args.cold_spend_timeout
+                                                if args.verify_context_alerts else None),
+                   metrics=metrics)
         verify_receive(args, probe, range_path)
 
         print("Restarting materialization daemon", flush=True)

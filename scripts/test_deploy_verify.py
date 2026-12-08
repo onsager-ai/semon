@@ -1360,6 +1360,29 @@ class SeedFirstTests(unittest.TestCase):
         self.assertEqual(wait_ready.call_args.kwargs["cold_context_alerts_timeout"],
                          args.cold_spend_timeout)
 
+    def test_cutover_enables_cold_context_alert_probe_when_requested(self):
+        args = deploy.parse_args([*self.args[:-3], "--verify-context-alerts"])
+        probe = Mock(token=TOKEN)
+        with (
+            patch.object(deploy, "swap"),
+            patch.object(deploy, "restart"),
+            patch.object(deploy, "wait_ready", return_value=(25.0, None)) as wait_ready,
+            patch.object(deploy, "verify_receive"),
+            patch.object(deploy, "unit_properties", return_value={"InvocationID": "example"}),
+            patch.object(deploy, "verify_running_binary"),
+            patch.object(deploy, "verify_push_inactive"),
+            patch.object(deploy, "wait_sweep"),
+            patch.object(deploy, "verify_spend"),
+            patch.object(deploy, "verify_context_alerts"),
+            patch.object(deploy, "verify_active"),
+            patch.object(deploy, "verify_restarts"),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            deploy.cutover(args, probe)
+
+        self.assertEqual(wait_ready.call_args.kwargs["cold_context_alerts_timeout"],
+                         args.cold_spend_timeout)
+
     def test_seed_first_measures_cpu_for_cold_and_repeated_spend_reads(self):
         status, _, output, errors = self.run_cutover(measure_cpu=True)
         self.assertEqual(status, 0)
