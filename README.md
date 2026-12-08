@@ -20,9 +20,10 @@ Control delivery, managed runtime and SSH are also retired, with their code and
 active entry points removed. Local collection, non-SSH Push/receive, native
 identity and lineage, passive questions and approvals from logs, archive and
 unarchive, enrollment, authorization, export, and passive runtime observation
-remain supported. With the `asi-query` feature, ASI SQL, schema, origin-local
-full-text search and focused body views are available through CLI and MCP after
-analytics materialization. Remote body access remains follow-up work. Retirement
+remain supported. With the `asi-query` feature, ASI SQL, schema and focused
+body views are available through CLI and MCP after analytics materialization.
+Fleet search uses an explicitly configured receiver and is available in default
+builds. Remote focused body access remains follow-up work. Retirement
 does not delete user data, credentials, history or installed services. See the [session foundation contract](docs/design/session-foundation-retirement.md#collection-retirement-scope).
 
 ## Start with local history
@@ -36,24 +37,23 @@ semon sessions --serve
 Open the printed local launch URL to browse your history. Semon works without
 T3 Code; the Viewer is read-only and does not start or control a harness.
 
-ASI SQL, full-text search and focused views need the `asi-query` feature. The
+ASI SQL and focused views need the `asi-query` feature. The
 `release-binary.yml` workflow artifact is built with it. Prepare the local
 analytics once, then query it:
 
 ```sh
 semon analytics materialize
 semon query sql 'SELECT COUNT(*) AS sessions FROM fact_session'
-semon query search 'timeout'
 ```
 
-Use `semon query view FULL_ASI_UID` with a `body_uid` returned by search to inspect
-a hit. `semon query schema` describes the analytics tables. Materialization refreshes
+Use `semon query view FULL_ASI_UID` with a full local body, step or turn UID to
+inspect its text. `semon query schema` describes the analytics tables. Materialization refreshes
 the full local Catalog; initial preparation can take time. It publishes one
 snapshot and exits. For ongoing publication, run `semon analytics materialize
 --watch` in another process; Viewer and MCP do not start that writer automatically.
 These commands keep data local. The [centralized default contract](docs/design/asi-centralized.md)
 uses `push`/`receive` for durable redacted-log custody across one owner's machines;
-receiver ASI materialization/SQL/search and integrated startup remain implementation
+receiver ASI materialization, SQL and integrated startup remain implementation
 work. The runnable setup below still needs separate push and Viewer commands.
 
 | Goal | Current command family |
@@ -389,11 +389,23 @@ The focused native tools read a window of recent logs: only the log files modifi
 | `stalls` | `idle_minutes`, `since` | sessions quiet for that long that are working, waiting on a question, or have a busy Claude PID record with an exited or unverified process, each with a `stall_reason` |
 | `sql` | `query`, `params`, `limit`, `timeout_ms` | read-only DuckDB SQL over the current local analytics snapshot (build with `--features asi-query`) |
 | `context_growth` | `session_uid`, `since`, `until`, `limit` | assistant-step context sizes and compaction markers from the local snapshot (build with `--features asi-query`) |
-| `search` | `query`, `repo`, `harness`, `part`, `since`, `until`, `limit` | origin-local FTS5 hits with untrusted snippets (build with `--features asi-query`) |
+| `search` | `query`, `kind`, `host`, `thread`, `repo`, `since`, `limit`, `scope`, or `status: true` with optional `scope` | authorized fleet hits with untrusted snippets or index status from the configured receiver |
 | `view` | `uid`, `part` | focused origin-local body, step or turn text by full ASI UID (build with `--features asi-query`) |
 | `schema` | `table` | generated ASI analytics schema reference (build with `--features asi-query`) |
 
-`sql` and `schema` read the current local analytics snapshot or generated schema rather than the native-log window; they return compact JSON by default (`--json` is accepted but redundant). `sql --format tsv` prints a tab-delimited header and rows; tabs, newlines and carriage returns in column names and values become spaces. Typed query failures print `{"error":{"code","message","detail"}}` on stdout and exit 1; successful commands exit 0. MCP exposes the generated JSON reference at `semon://asi/schema`. `search` and `view` also default to compact JSON and require materialization; their text is wrapped as untrusted data. Search time filters use inclusive UTC milliseconds (`--since` and `--until`). Remote body queries are refused.
+`sql` and `schema` read the current local analytics snapshot or generated schema rather than the native-log window; they return compact JSON by default (`--json` is accepted but redundant). `sql --format tsv` prints a tab-delimited header and rows; tabs, newlines and carriage returns in column names and values become spaces. Typed query failures print `{"error":{"code","message","detail"}}` on stdout and exit 1; successful commands exit 0. MCP exposes the generated JSON reference at `semon://asi/schema`. `view` also defaults to compact JSON and requires local materialization. Its text is wrapped as untrusted data.
+
+Fleet search uses plain text and an inclusive UTC millisecond `--since` filter.
+Give the CLI the receiver URL and a private mode `0600` Bearer token file.
+Use `--json` for the receiver response, or replace the query with `--status` to read index freshness.
+
+```sh
+semon query search 'timeout' --url https://semon.example.com --token-file /path/to/search-token
+semon mcp --remote https://semon.example.com --token-file /path/to/search-token
+```
+
+The receiver must enable `--search-config` and have a search index populated by
+`semon search-index`. See the [fleet search contract](docs/design/fleet-search.md#centralized-api-and-clients).
 
 Use `semon query context_growth SESSION_UID [--since MS] [--until MS] [--limit N]`
 with either a full ASI `session_uid` from `dim_session` or a bare native session ID. Bare IDs resolve through the analytics snapshot; unknown IDs return `unknown_session`, and IDs matching multiple sessions return `invalid_argument` with candidate UIDs. The MCP tool is also named

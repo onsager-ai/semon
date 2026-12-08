@@ -237,10 +237,9 @@ Bodies are appended with the ingest tail in the same transaction, so
 indexing work grows with new text and not with session length. A source
 rewrite deletes and reinserts that source's bodies.
 
-Search covers origin-local authorized index bodies. The receiver's search surface
-returns `capability_unavailable` before body I/O until federated coverage and audit
-exist, including when a replica or cache happens to hold bodies. It must not expose
-an incomplete cached/replica corpus as complete search. Hub has no search.
+The Viewer's `POST /api/asi/search` covers origin-local authorized index bodies.
+Its body worker refuses remote body access before opening an index. CLI and MCP
+search use the separate [centralized fleet search contract](fleet-search.md).
 
 - **Input:** `query` (FTS5 syntax; a malformed query is `invalid_query`), and
   optionally `repo`, `harness`, `part`, `since`, `until` and `limit` (default
@@ -256,7 +255,7 @@ an incomplete cached/replica corpus as complete search. Hub has no search.
   matches the persisted sanitized `repo_id` fact.
 - On Hub: `capability_unavailable`, before I/O.
 
-The CLI/MCP extension runs body requests in the [internal body worker](asi-store.md#internal-worker-entries), using SQL's
+The CLI/MCP focused view and the Viewer body routes run body requests in the [internal body worker](asi-store.md#internal-worker-entries), using SQL's
 four-slot admission and process runner, with a fixed two-second whole-request
 parent deadline. SQLite also checks that deadline through its progress handler.
 Each index is held in one read snapshot. `--machine` body requests and MCP servers
@@ -333,7 +332,7 @@ records; cancellation/source changes during a read publish no invalid partial pa
 | `schema_mismatch` | The store's and the engine's `asi_schema_version` differ |
 | `store_unavailable` | Analytics missing or unavailable; frozen retained facts and coverage remain visible where admitted |
 | `invalid_query` | Malformed FTS5 query |
-| `capability_unavailable` | Remote search before federated coverage/audit, or search/view on Hub |
+| `capability_unavailable` | Origin-local body access requested through a receiver or Hub |
 | `body_unavailable` | Remote view cannot supply evidence; closed reason distinguishes retryable `origin_offline` from permanent `source_missing` |
 | `stale_generation` | Requested source, activity, transcript or export-view generation no longer matches |
 | `not_found` | Unknown UID in `view`, including missing durable rows |
@@ -356,14 +355,14 @@ records; cancellation/source changes during a read publish no invalid partial pa
 | `sql` | `query` (required), `params` (positional; string, number or null), `limit`, `timeout_ms` |
 | `schema` | `table` |
 | `context_growth` | `session_uid` (required), `since`, `until`, `limit` |
-| `search` | `query` (required), `repo`, `harness`, `part`, `since`, `until`, `limit` |
 | `view` | `uid` (required), `part`; remote exact navigation also requires the origin and generation-qualified anchor |
 
-- **MCP** advertises these beside the existing focused tools. `find`, with
+- **MCP** advertises these beside the existing focused tools and forwards configured
+  fleet search calls to the receiver. `find`, with
   its retained schema, tests and pause notes, is removed.
-- **CLI:** the current local commands are `semon query sql|schema|context_growth|search|view`.
-  Body queries require an index ingested with the current schema and an existing
-  analytics materialization; `search QUERY` and `view UID` accept the table's inputs.
+- **CLI:** the current local commands are `semon query sql|schema|context_growth|view`.
+  Focused body queries require an index ingested with the current schema and an
+  existing analytics materialization. `view UID` accepts the table's inputs.
   Output is compact JSON by default; `--json` is accepted but redundant. `sql --format tsv` writes a
   tab-delimited header and rows, with tab, newline and carriage-return
   characters in column names and values replaced by spaces. Query failures write

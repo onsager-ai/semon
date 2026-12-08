@@ -807,7 +807,32 @@ fn semon_mcp_speaks_the_protocol_and_serves_every_tool() {
             name != "asi_add",
             "{name}"
         );
-        check_schema(name, &tool["inputSchema"]);
+        let schema = &tool["inputSchema"];
+        if name == "search" {
+            assert_eq!(schema["additionalProperties"], false);
+            let mut properties = schema["properties"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>();
+            properties.sort_unstable();
+            assert_eq!(
+                properties,
+                [
+                    "host", "kind", "limit", "query", "repo", "scope", "since", "status", "thread"
+                ]
+            );
+            assert_eq!(
+                schema["properties"]["limit"],
+                json!({
+                    "type": "integer", "minimum": 1, "maximum": 50, "default": 10
+                })
+            );
+            assert_eq!(schema["properties"]["status"]["type"], "boolean");
+        } else {
+            check_schema(name, schema);
+        }
     }
     // Every active tool answers as `semon query` does.
     for (id, (tool, arguments, _, answer)) in (10..).zip(expected(&model)) {
