@@ -1,6 +1,6 @@
 # Claude Markdown memory push
 
-**Protocol gate: PASS**, subject to the receiver-first rollout below.
+**Status: Proposed protocol contract; gate recorded on merge.**
 
 ## Problem and network path
 
@@ -51,6 +51,21 @@ accept a machine identifier in the request body or path. Memory admission is
 not a grant of owner scope: receiver source selection and privilege validation
 remain separate gates described in [Fleet search](fleet-search.md#service-and-custody).
 
+## Sender project admission
+
+`--push-memory` requires an explicit sender-side project-slug allowlist. Use a
+repeatable option such as `--push-memory-project <slug>`; the allowlist is empty
+by default, including when `--push-memory` is enabled. The sender reads memory
+files from disk only for allowlisted project slugs, pushes only those projects,
+and includes only those projects in `memory/manifest.json`. This keeps privileged
+or owner-only memory on the origin during Phase 1, before the full custody
+boundary is in place. Receiver-side source selection and privilege validation
+remain the second defense-in-depth check.
+
+Removing a project slug from the sender allowlist drops its paths from the next
+complete manifest. The materializer tombstones those paths in the derived search
+index; prior receiver files and archives remain retained.
+
 ## Atomic manifest and tombstones
 
 `/v1/push/append` never deletes retained receiver files. After the sender has
@@ -90,10 +105,12 @@ identity. A later manifest may restore a path without changing raw custody.
 ## Quota and receiver behavior
 
 Update `measure()` in `crates/semon-push/src/receiver.rs` to include
-`machines/<machine-id>/memory/` in per-machine `--max-bytes` accounting. The
-existing `507 machine_storage_full` response applies when a memory append would
-exceed that cap. Include both Markdown files and the manifest; do not count
-receiver `archive/` twice if the existing quota policy excludes it.
+`machines/<machine-id>/memory/` in per-machine `--max-bytes` accounting. Count
+Markdown files, the manifest, and memory archive chains created by `replace: true`
+under `machines/<machine-id>/archive/` toward the per-machine quota. This bounds
+disk growth from frequently rewritten files such as `MEMORY.md`. The existing
+`507 machine_storage_full` response applies when a memory append would exceed
+that cap.
 
 Reuse append authentication, length checks, offset/head reconciliation,
 rollback and raw archive replacement behavior. Return the existing append
@@ -114,9 +131,11 @@ Roll out receiver support before enabling any sender:
    explicitly designated non-privileged memory sources. Sender labels and file
    contents cannot grant scope.
 3. **PR B, sender:** add opt-in `--push-memory`, disabled by default until the
-   receiver-side source and privilege selection has been validated. The sender
-   redacts before upload, sends changed whole files, then publishes a manifest
-   only after a complete pass. Preserve the local source and cursor on refusal.
+   receiver-side source and privilege selection has been validated. Require the
+   explicit project-slug allowlist described above, empty by default. The sender
+   redacts before upload, reads and sends only allowlisted changed whole files,
+   then publishes a manifest containing only allowlisted projects after a
+   complete pass. Preserve the local source and cursor on refusal.
 
 Before privileged memory is enabled, satisfy the Fleet search custody boundary:
 agent lanes must have no direct OS or administrative access to the receiver
