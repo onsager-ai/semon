@@ -1,9 +1,6 @@
 # Fleet search
 
-**Status:** Proposed revision for architecture review. This revises
-[PR #922](https://github.com/onsager-ai/semon/pull/922) to put fleet search in
-the centralized Semon receiver and enforce owner-scope custody at its service
-boundary.
+**Status:** Phase 1 architecture review passed (with conditions below); revises [PR #922](https://github.com/onsager-ai/semon/pull/922) to put fleet search in the centralized Semon receiver and enforce owner-scope custody at its service boundary.
 
 The revision retains the SQLite STRICT schema and separate FTS5 corpora
 `documents_fleet_fts` and `documents_owner_log_fts`, v1 redaction of every
@@ -77,7 +74,10 @@ Bearer verification, before reading the MCP body or opening a query
 snapshot. Proxied hosts can share a loopback peer IP. Releasing the
 unauthenticated per-IP slot prevents accepted clients from counting toward
 `Limits::connections_per_ip = 4`. The listener's total connection limit
-still applies.
+still applies. Give `GET /api/search` and `POST /mcp` their own dedicated
+concurrency cap, such as `search_connections = 8`, inside the receiver's total
+`Limits::connections = 32` cap, so a burst of search callers can never exhaust
+slots needed by push senders.
 
 - **`GET /api/search`** accepts `?q=...` with optional `kind`, `host`,
   `thread`, `repo`, `since`, `limit` and `scope`. Accept `?status=1`
@@ -86,13 +86,13 @@ still applies.
   Return JSON with `Cache-Control: no-store`. Return `405` for other methods,
   `414` past a 4 KiB request target, `431` past an 8 KiB header block, and
   `400` for a `q` longer than 512 Unicode characters.
-- **`POST /mcp`** supports the MCP JSON-RPC 2.0 exchange over HTTP with one
-  message per request and a single JSON response for calls. Support
-  `initialize`, `ping`, `tools/list` and `tools/call` for the evolved
-  `search` tool, including `status: true`. Require an explicit
-  `Content-Length` and reject chunked bodies as the receiver already does
-  on token-authenticated body routes. Bound the body before reading it and
-  enforce the same query length as the GET endpoint.
+- **`POST /mcp`** is locked to the MCP JSON-RPC 2.0 methods `initialize`,
+  `ping`, `tools/list` and `tools/call` for the `search` tool. It accepts one
+  message per request and returns a single JSON response for calls, including
+  `status: true`. Any new MCP method or tool requires a separate architecture
+  review gate. Require an explicit `Content-Length` and reject chunked bodies
+  as the receiver already does on token-authenticated body routes. Bound the
+  body before reading it and enforce the same query length as the GET endpoint.
 - **Shared access checks.** Both routes use the same Bearer check and
   per-token-ID token bucket. Return `429` with `Retry-After` when it runs
   out. `search:fleet` grants fleet queries and status. The default scope is
@@ -316,14 +316,13 @@ from redacted index text.
 
 ## Operation and review gates
 
-Run bounded incremental indexing in the receiver's background, or in a
-paired indexer inside the same service boundary that shares only the derived
-database and owns its single writer. Pace backfill in
-`--batch-max-bytes` batches (default 4 MiB) and yield between batches. On
-thermally constrained hosts, pause indexing at 75 °C or when the configured
-sensor is unreadable and resume at or below 65 °C. Serve committed snapshots
-during pauses and expose backlog through cursor status. Index only durable
-qualified inputs. Report unavailable coverage for missing sources and
+Run bounded incremental indexing in one dedicated background thread inside
+`semon receive`. The thread holds no lock used by the push writer. Pace
+backfill in `--batch-max-bytes` batches (default 4 MiB) and yield between
+batches. On thermally constrained hosts, pause indexing at 75 °C or when the
+configured sensor is unreadable and resume at or below 65 °C. Serve committed
+snapshots during pauses and expose backlog through cursor status. Index only
+durable qualified inputs. Report unavailable coverage for missing sources and
 rebuild derived state from authorized retained inputs. Rebuilds reset
 aggregate search telemetry.
 
@@ -335,7 +334,9 @@ Use [Rust CI](../../.github/workflows/rust.yml) to verify scoped access,
 redaction, blob exclusion, replay and failed batches, privacy changes, and
 memory replacement and tombstones. Verify both routes work with Viewer
 disabled and that backfill leaves receiver and materializer writer paths
-intact. Measure end-to-end p50 below 200 ms on the fully indexed corpus.
+intact. Before enabling Phase 1 live, verify in CI or a bounded rehearsal that
+backfill under thermal pause does not increase push admission latency or cause
+push failures. Measure end-to-end p50 below 200 ms on the fully indexed corpus.
 Revisit embeddings or Tantivy after two weeks only if latency or recurring
 misses beyond alias coverage justify it.
 
@@ -348,8 +349,11 @@ authorized sources and leave source data in place.
   excluded. Codex memory deferred.
 - [ ] Complete architecture review before Phase 1 and before provisioning
   search tokens.
-- [ ] Choose the agent-free receiver and backups. Before Phase 2, revoke
-  ambient admin, SSH and console access from agent hosts and verify that
-  agents cannot read either database or the upstream owner-scope files.
-  Validate privileged-memory source selection and origin custody before
-  enabling that input.
+- [ ] Before any owner-scope ingest, complete a separate Phase 2 architecture
+  review gate covering the chosen agent-free host, backup plan and migration
+  path.
+- [ ] Handle removal of ambient administrative, SSH and console credentials
+  from agent hosts as a separate operator/owner decision; do not bundle it
+  inside search asks. Before Phase 2, verify that agents cannot read either
+  database or upstream owner-scope files. Validate privileged-memory source
+  selection and origin custody before enabling that input.
