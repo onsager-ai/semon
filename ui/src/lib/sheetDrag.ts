@@ -3,13 +3,11 @@ let serial = 0,
   locks = 0,
   scroll: [number, number] = [0, 0];
 
-export function createSheetHandle(close: () => void) {
-  const handle = document.createElement('button');
-  handle.type = 'button';
+export function createSheetHandle() {
+  const handle = document.createElement('div');
   handle.setAttribute('data-ui-sheet-handle', '');
-  handle.setAttribute('aria-label', 'Dismiss sheet');
+  handle.setAttribute('aria-hidden', 'true');
   handle.append(document.createElement('span'));
-  handle.addEventListener('click', close);
   return handle;
 }
 

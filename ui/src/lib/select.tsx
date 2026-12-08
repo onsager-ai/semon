@@ -302,11 +302,7 @@ export function createSelect(config: SelectConfig = {}): SelectController {
         </>,
         head,
       );
-      dialog.append(
-        createSheetHandle(() => close()),
-        head,
-        parts,
-      );
+      dialog.append(createSheetHandle(), head, parts);
       root.append(dialog);
       dialog.addEventListener('click', (event) => {
         if (event.target === dialog) close();
@@ -514,7 +510,7 @@ export function createSelect(config: SelectConfig = {}): SelectController {
     open: openList,
     close,
     focus() {
-      trigger?.focus();
+      trigger?.focus({ preventScroll: true });
     },
     destroy() {
       if (disposed) return;

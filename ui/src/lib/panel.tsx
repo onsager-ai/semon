@@ -69,7 +69,7 @@ export function createPanelChrome(options: PanelOptions, host: PanelHost): Panel
     close();
   };
   render(<PanelHeader heading={options.title} sub={options.sub} close={close} />, header);
-  if (!dialog.classList.contains('full')) dialog.append(createSheetHandle(close));
+  if (!dialog.classList.contains('full')) dialog.append(createSheetHandle());
   dialog.append(header, body);
   document.body.append(dialog);
   const backdrop = (event: MouseEvent) => {

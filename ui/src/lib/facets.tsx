@@ -108,10 +108,10 @@ export function createFacetChrome(host: FacetHost): FacetChrome {
       last = controls.at(-1);
     if (event.shiftKey && document.activeElement === first) {
       event.preventDefault();
-      last?.focus();
+      last?.focus({ preventScroll: true });
     } else if (!event.shiftKey && document.activeElement === last) {
       event.preventDefault();
-      first?.focus();
+      first?.focus({ preventScroll: true });
     }
   }
   return {
@@ -189,14 +189,9 @@ export function createFacetChrome(host: FacetHost): FacetChrome {
             onClick={backdrop}
             onKeyDown={tab}
           >
-            <button
-              data-ui-sheet-handle=""
-              type="button"
-              aria-label="Dismiss sheet"
-              onClick={close}
-            >
+            <div data-ui-sheet-handle="" aria-hidden="true">
               <span />
-            </button>
+            </div>
             <div class="vh">
               <div class="vt">
                 <span>Filter</span>
