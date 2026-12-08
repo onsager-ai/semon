@@ -59,7 +59,7 @@ const FIXTURE: &str = "
         SELECT 'host' AS machine_key, 'codex' AS thread_id, *,
                TIMESTAMP '2026-12-03 10:00:00' AS requested_at,
                TIMESTAMP '2026-12-03 10:00:00' AS completed_at
-        FROM (VALUES ('c-run', 'codex', 'native'), ('s-run', 'claude', NULL))
+        FROM (VALUES ('c-run', 'codex', 'native'), ('s-run', 'claudeAgent', NULL))
         r(run_id, provider, native_session_id);
     CREATE TABLE dim_t3_source AS
         SELECT 'host' AS machine_key,
@@ -1347,13 +1347,13 @@ fn v2_spend_breaks_out_scope_facts_and_comparisons() {
         .unwrap();
     assert!(standalone["workspace"].is_null() && standalone["repo"].is_null());
     assert_eq!(standalone["unpriced_tokens"], 512);
-    let legacy = report["by_lane"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|row| row["lane"] == "legacy")
-        .unwrap();
-    assert_eq!(legacy["total_tokens"], 128);
+    assert!(
+        report["by_lane"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row["lane"] != "legacy")
+    );
     let calendar = report["window"]["by_scope"]
         .as_array()
         .unwrap()
@@ -1569,8 +1569,7 @@ fn assert_v2_spend_native_workspaces(received: bool) {
          FROM fact_step WHERE step_uid = 'shared';
          INSERT INTO dim_t3_thread VALUES
              ('host', 'child', 'codex', TIMESTAMP '2026-12-03', '/work/child', 'org/repo');
-         UPDATE fact_t3_run SET thread_id = 'child' WHERE run_id = 'c-run';
-         UPDATE fact_t3_run SET provider = 'claudeAgent' WHERE run_id = 's-run';",
+         UPDATE fact_t3_run SET thread_id = 'child' WHERE run_id = 'c-run';",
     ).unwrap();
     for table in ["dim_machine", "dim_session"] {
         db.execute(&format!("UPDATE {table} SET machine_key = ?"), [&origin])

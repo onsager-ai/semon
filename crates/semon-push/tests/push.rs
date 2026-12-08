@@ -675,7 +675,7 @@ fn push_t3_telemetry_retries_after_receiver_upgrade_and_skips_unchanged_snapshot
             assert!(payload.observed_at_ms > 0);
             assert_eq!(payload.snapshot.interactions.len(), 4);
             assert_eq!(payload.snapshot.waits.len(), 8);
-            assert_eq!(payload.snapshot.runs.len(), 13);
+            assert_eq!(payload.snapshot.runs.len(), 15);
         }
     }
     db.execute(
