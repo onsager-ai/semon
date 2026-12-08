@@ -187,14 +187,15 @@ impl Fixture {
         serde_json::from_slice(&output.stdout).unwrap()
     }
 
+    fn copy_path(&self, relative: impl AsRef<Path>) -> PathBuf {
+        self.dir()
+            .join("machines/machine-6754a9c1e83f27b4")
+            .join(relative)
+    }
+
     /// The receiver's copy of a file under the home.
     fn copy(&self, relative: &str) -> Vec<u8> {
-        fs::read(
-            self.dir()
-                .join("machines/machine-6754a9c1e83f27b4")
-                .join(relative),
-        )
-        .unwrap_or_default()
+        fs::read(self.copy_path(relative)).unwrap_or_default()
     }
 
     /// The file under the home as a push sends it.
@@ -367,6 +368,134 @@ fn push_cli_sends_t3_metadata_to_the_authenticated_size_limited_route() {
     socket.read_to_string(&mut reply).unwrap();
     assert!(reply.starts_with("HTTP/1.1 413"), "{reply}");
     assert_eq!(fixture.copy(T3_TELEMETRY_FILE), body.as_bytes());
+}
+
+#[test]
+fn antigravity_cli_keeps_acknowledged_cursor_on_refusal_and_completes_a_live_run() {
+    use semon_asi::{Clock, SystemClock, antigravity_telemetry::Timestamp};
+    use semon_sessions::{ANTIGRAVITY_TELEMETRY_DB, ANTIGRAVITY_TELEMETRY_DIR};
+
+    let mut fixture = Fixture::new();
+    let token = pair_fixture(&fixture.dir());
+    fixture.write("token", token.as_bytes());
+    let url = fixture.start_receiver();
+    let init = semon()
+        .env("HOME", fixture.path("home"))
+        .env("XDG_STATE_HOME", fixture.path("state"))
+        .env("SEMON_PRICING_REFRESH", "off")
+        .args(["analytics", "materialize", "--all", "--cache"])
+        .arg(fixture.path("state/index.json"))
+        .arg("--proc-root")
+        .arg(fixture.path("home/proc"))
+        .output()
+        .unwrap();
+    assert_ok(&init, "initialize origin analytics");
+
+    let now = SystemClock.now_ms();
+    let started = String::from(Timestamp::from_ms(now - 10_000));
+    let ended = String::from(Timestamp::from_ms(now - 5_000));
+    let t3 = fixture.path("home/t3.sqlite");
+    let db = rusqlite::Connection::open(&t3).unwrap();
+    db.execute_batch(include_str!(
+        "../../../tests/fixtures/compatibility/t3-telemetry.sql"
+    ))
+    .unwrap();
+    db.execute_batch(
+        "ALTER TABLE orchestration_v2_projection_run_attempts ADD COLUMN status TEXT DEFAULT 'running';
+         ALTER TABLE orchestration_v2_projection_run_attempts ADD COLUMN attempt_ordinal INTEGER DEFAULT 1;
+         ALTER TABLE orchestration_v2_projection_run_attempts ADD COLUMN payload_json TEXT DEFAULT '{}';
+         ALTER TABLE orchestration_v2_projection_provider_turns ADD COLUMN status TEXT DEFAULT 'completed';
+         ALTER TABLE orchestration_v2_projection_provider_turns ADD COLUMN started_at TEXT;
+         ALTER TABLE orchestration_v2_projection_provider_turns ADD COLUMN completed_at TEXT;
+         UPDATE orchestration_v2_projection_provider_threads
+         SET payload_json = json_set(payload_json, '$.nativeThreadRef.nativeId', 'fixture-cascade+')
+         WHERE provider_thread_id = 'provider-ag';
+         UPDATE orchestration_v2_projection_run_attempts
+         SET payload_json = json_object('nativeThreadId', 'fixture-cascade+')
+         WHERE attempt_id = 'attempt-ag';",
+    ).unwrap();
+    db.execute(
+        "UPDATE orchestration_v2_projection_runs SET status = 'running', payload_json = ?1 WHERE run_id = 'run-ag'",
+        [json!({"startedAt": started, "synthetic_body": "private fixture body"}).to_string()],
+    ).unwrap();
+
+    let conversations = fixture.path("home/conversations");
+    fs::create_dir(&conversations).unwrap();
+    rusqlite::Connection::open(conversations.join("fixture-cascade+.db")).unwrap()
+        .execute_batch(include_str!("../../../tests/fixtures/compatibility/antigravity-acp-1.5.18/conversations/fixture-cascade+.db.sql"))
+        .unwrap();
+    let account = "home/transcript-account";
+    let transcript = format!(
+        "{account}/antigravity-acp/brain/fixture-cascade+/.system_generated/logs/transcript.jsonl"
+    );
+    fixture.write(&transcript, line(json!({
+        "step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+        "created_at": ended, "model": "fixture-model", "input_tokens": 13, "cache_read_tokens": 3,
+        "content": "private fixture body", "thinking": "private fixture body"
+    })).as_bytes());
+    let push = || {
+        fixture
+            .push_command(&url)
+            .arg("--t3-db")
+            .arg(&t3)
+            .arg("--antigravity-conversations")
+            .arg(&conversations)
+            .args([
+                "--t3-provider-instance",
+                "local-ag-instance",
+                "--antigravity-transcript-account",
+            ])
+            .arg(fixture.path(account))
+            .output()
+            .unwrap()
+    };
+    let state = || -> serde_json::Value {
+        serde_json::from_slice(&fs::read(fixture.path("state/push.json")).unwrap()).unwrap()
+    };
+    let prefix = format!("{ANTIGRAVITY_TELEMETRY_DIR}/{ANTIGRAVITY_TELEMETRY_DB}");
+    let path = fixture.copy_path(prefix);
+    let read_row = |sql| -> serde_json::Value {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        let row: String = conn.query_row(sql, [], |row| row.get(0)).unwrap();
+        assert!(!row.contains("private fixture body"));
+        serde_json::from_str(&row).unwrap()
+    };
+
+    assert_ok(&push(), "initial Antigravity push");
+    let watermark = state()["antigravity"]["watermark"].as_i64().unwrap();
+    assert!(state()["antigravity"]["last_daily"].is_number());
+    assert!(read_row("SELECT row FROM runs")["ended_at"].is_null());
+    assert_eq!(read_row("SELECT row FROM steps")["prompt_size_tokens"], 16);
+    let first_version = read_row("SELECT row FROM runs")["updated_at"].clone();
+
+    db.execute(
+        "UPDATE orchestration_v2_projection_runs SET status = 'completed', completed_at = ?1,
+         payload_json = json_set(payload_json, '$.completedAt', ?1) WHERE run_id = 'run-ag'",
+        [&ended],
+    )
+    .unwrap();
+    db.execute(
+        "UPDATE orchestration_v2_projection_run_attempts SET status = 'completed' WHERE attempt_id = 'attempt-ag'",
+        [],
+    ).unwrap();
+
+    let backup = path.with_extension("saved");
+    fs::rename(&path, &backup).unwrap();
+    fs::create_dir(&path).unwrap();
+    let refused = push();
+    assert!(!refused.status.success());
+    assert!(stderr(&refused).contains("antigravity-telemetry: 400"));
+    assert_eq!(state()["antigravity"]["watermark"], watermark);
+    fs::remove_dir(&path).unwrap();
+    fs::rename(backup, &path).unwrap();
+
+    assert_ok(&push(), "retry Antigravity push");
+    assert!(state()["antigravity"]["watermark"].as_i64().unwrap() > watermark);
+    let completed = read_row("SELECT row FROM runs");
+    assert_eq!(completed["duration_ms"], 5_000);
+    assert_ne!(completed["updated_at"], first_version);
+    assert_eq!(completed["ended_at"], ended);
+    assert_eq!(read_row("SELECT row FROM steps")["input_tokens"], 13);
 }
 
 #[cfg(feature = "asi-query")]

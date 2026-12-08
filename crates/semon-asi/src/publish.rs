@@ -28,6 +28,9 @@ use crate::store::{
     Update, Versions,
 };
 
+mod antigravity;
+pub use antigravity::publish_received_antigravity;
+
 const IDLE_CHECKPOINT_INTERVAL_MS: i64 = 60_000;
 
 /// The error from reading an input or writing its projected generation.

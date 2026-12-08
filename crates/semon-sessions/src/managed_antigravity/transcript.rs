@@ -9,6 +9,7 @@ use serde::Deserialize;
 
 /// The operator selects the local account associated with the configured T3
 /// provider instance. The file itself is resolved from the native conversation.
+#[derive(Clone, Debug)]
 pub struct AntigravityTranscriptSource {
     pub account_root: PathBuf,
     pub conversation_id: Option<String>,

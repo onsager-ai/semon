@@ -4,6 +4,7 @@
 //! generation store with its manifest ([`store`]) and tiered compaction
 //! ([`compact`]). It does not depend on `semon-sessions`.
 
+pub mod antigravity_telemetry;
 pub mod compact;
 pub mod coverage;
 pub mod durable;

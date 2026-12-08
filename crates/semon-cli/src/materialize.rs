@@ -1,6 +1,7 @@
 //! Native analytics publication over local and enrolled receiver sources.
 
 use std::{
+    cell::RefCell,
     collections::{BTreeMap, BTreeSet, VecDeque},
     fs,
     io::{self, Read},
@@ -215,6 +216,7 @@ pub(crate) fn run_received(
         local: options,
         root,
         machines,
+        antigravity_stamps: RefCell::new(BTreeMap::new()),
     };
     let stop = Stop::new();
     if let Some(options) = &args.watch {
@@ -617,6 +619,7 @@ struct Materialization<'a> {
     local: Options,
     root: PathBuf,
     machines: Option<ReceivedMachines>,
+    antigravity_stamps: RefCell<BTreeMap<(String, String), FileStamp>>,
 }
 
 type PassStatus = (usize, bool, SkippedReceived);
@@ -924,6 +927,7 @@ impl Materialization<'_> {
                 started,
                 retirement,
                 progress: progress.as_deref_mut(),
+                antigravity_stamps: &mut self.antigravity_stamps.borrow_mut(),
             },
             &mut skipped,
             warned,
@@ -1568,6 +1572,7 @@ struct DrainOptions<'a> {
     started: Instant,
     retirement: Option<&'a RetirementDeadline>,
     progress: Option<&'a mut WatchProgress>,
+    antigravity_stamps: &'a mut BTreeMap<(String, String), FileStamp>,
 }
 
 fn drain_targets<'a>(
@@ -1583,6 +1588,7 @@ fn drain_targets<'a>(
         started,
         retirement,
         mut progress,
+        antigravity_stamps,
     } = options;
     let watch = args.watch.is_some();
     let max_batches = args.max_batches.filter(|_| !watch);
@@ -1670,9 +1676,48 @@ fn drain_targets<'a>(
         config.retirement = retirement.map_or(RetirementSchedule::BeforeCompaction, |deadline| {
             RetirementSchedule::ReceiverWatch(deadline.clone())
         });
+        let mut next_stamp = None;
+        if let Some(source) = target.received
+            && let Some(sender) = target.identity.analytics_namespace.as_deref()
+        {
+            let key = (source.id.clone(), sender.to_owned());
+            let snapshot = (|| {
+                let Some(path) = source.antigravity_telemetry_path()? else {
+                    return Ok::<_, io::Error>(None);
+                };
+                let Some(stamp) = FileStamp::from_metadata(fs::symlink_metadata(&path)?)? else {
+                    return Ok(None);
+                };
+                if antigravity_stamps.get(&key) == Some(&stamp) {
+                    return Ok(None);
+                }
+                source
+                    .read_antigravity_telemetry(&path, &config.namespace, &control)
+                    .map(|rows| Some((stamp, rows)))
+            })();
+            match snapshot {
+                Ok(Some((stamp, rows))) => {
+                    config.received_antigravity = Some(rows);
+                    next_stamp = Some((key, stamp));
+                }
+                Ok(None) => {}
+                Err(_) if stop.is_stopped() => break,
+                Err(error) => {
+                    skip_received(
+                        source,
+                        &format!("invalid Antigravity telemetry: {error}"),
+                        skipped,
+                        warned,
+                    );
+                }
+            }
+        }
         let writer = initialized
             .owner
             .start_warehouse(config, target.options.clone())?;
+        if let Some((key, stamp)) = next_stamp {
+            antigravity_stamps.insert(key, stamp);
+        }
         let result = drain_warehouse(&writer, target.options, machine, stop, &control);
         let committed = writer.committed_batches();
         batches += committed;

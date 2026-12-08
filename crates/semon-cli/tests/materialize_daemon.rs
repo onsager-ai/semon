@@ -554,3 +554,128 @@ fn one_daemon_runs_all_three_legs_and_t3_pushes_use_the_received_only_path() {
         2
     );
 }
+
+#[test]
+fn received_antigravity_wake_materializes_under_no_local_without_t3() {
+    use semon_push::receiver::{Endpoint, Receiver};
+    use serde_json::json;
+
+    let home = fixture::Fixture::new();
+    let receiver_dir = receiver(&home, json!([{"id": REMOTE, "directory": REMOTE}]));
+    let namespace = format!("origin-{}", "a".repeat(64));
+    let uid = format!("{namespace}/antigravity/fixture-conversation");
+    home.write(
+        &format!("received/machines/{REMOTE}/facts.json"),
+        &serde_json::to_vec(&semon_sessions::Facts {
+            version: semon_sessions::FACTS_VERSION,
+            hostname: "fixture".into(),
+            analytics_namespace: Some(namespace.clone()),
+            ..Default::default()
+        })
+        .unwrap(),
+    );
+    signal(&receiver_dir, 0, 0);
+    let mut command = command(&home, &receiver_dir);
+    command.args(["--no-local", "--debounce-secs", "0", "--poll-secs", "300"]);
+    let daemon = Daemon::start(command, &home.root);
+    daemon.wait_for("READY=1\nSTATUS=ready");
+    daemon.wait_for(SESSIONS_FINISHED);
+
+    let receiver = Receiver::new(&receiver_dir).unwrap();
+    let request = json!({
+        "version": 1,
+        "watermark": "2026-01-01T00:02:00Z",
+        "runs": [{
+            "session_uid": uid,
+            "run_id": "fixture-run",
+            "thread_id": "fixture-thread",
+            "provider_instance_id": "fixture-provider",
+            "started_at": "2026-01-01T00:00:00Z",
+            "ended_at": null,
+            "duration_ms": null,
+            "selected_model": null,
+            "turn_uid": null,
+            "executed_model": null,
+            "updated_at": "2026-01-01T00:01:00Z"
+        }],
+        "transcript_steps": [{
+            "session_uid": uid,
+            "step_index": 4,
+            "observed_at": "2026-01-01T00:00:01Z",
+            "step_kind": "checkpoint",
+            "executed_model": null,
+            "input_tokens": null,
+            "cache_read_tokens": null,
+            "output_tokens": null,
+            "cache_write_tokens": null,
+            "reasoning_tokens": null,
+            "provider": "google",
+            "model_alias": null,
+            "speed": null,
+            "service_tier": "standard",
+            "prompt_size_tokens": null
+        }]
+    });
+    let post = |request: &serde_json::Value| {
+        let reply = receiver.handle(
+            REMOTE,
+            Endpoint::AntigravityTelemetry,
+            &serde_json::to_vec(request).unwrap(),
+        );
+        assert_eq!(reply.status, 200, "{}", reply.body);
+        assert_eq!(reply.body["watermark"], request["watermark"]);
+    };
+    post(&request);
+    signal(&receiver_dir, 1, 0);
+    daemon.wait_for(SESSIONS_FINISHED);
+
+    let root = home.root.join("state/analytics-store");
+    let first = semon_asi::read_manifest(&root).unwrap().unwrap();
+    assert!(first.t3_snapshots.is_empty());
+    assert_eq!(first.origin_identities.len(), 1);
+    let (origin, identity) = first.origin_identities.first_key_value().unwrap();
+    assert_eq!(
+        identity.analytics_namespace.as_deref(),
+        Some(namespace.as_str())
+    );
+    let live = semon_asi::read_live_map(&root, &first).unwrap();
+    assert_eq!(live.len(), 1);
+    assert!(live.contains_key(&format!("{origin}/antigravity/fixture-conversation")));
+    let partitions = semon_asi::store::read_partitions(&root, &first).unwrap();
+    for table in ["fact_antigravity_run", "fact_antigravity_transcript_step"] {
+        assert_eq!(
+            partitions
+                .values()
+                .flat_map(|part| &part.files)
+                .filter(|file| file.table == table)
+                .map(|file| file.rows)
+                .sum::<u64>(),
+            1
+        );
+    }
+
+    let mut completed = request;
+    completed["watermark"] = json!("2026-01-01T00:03:00Z");
+    completed["runs"][0]["ended_at"] = json!("2026-01-01T00:02:00Z");
+    completed["runs"][0]["duration_ms"] = json!(120_000);
+    completed["runs"][0]["updated_at"] = json!("2026-01-01T00:02:00Z");
+    completed["transcript_steps"] = json!([]);
+    post(&completed);
+    signal(&receiver_dir, 2, 0);
+    daemon.wait_for(SESSIONS_FINISHED);
+
+    let last = semon_asi::read_manifest(&root).unwrap().unwrap();
+    assert!(last.generation > first.generation);
+    assert!(last.t3_snapshots.is_empty());
+    assert!(last.source_missing.is_empty());
+    let live_after = semon_asi::read_live_map(&root, &last).unwrap();
+    assert_eq!(
+        live.keys().collect::<Vec<_>>(),
+        live_after.keys().collect::<Vec<_>>()
+    );
+    let output = daemon.terminate();
+    assert!(
+        !output.contains("invalid Antigravity telemetry"),
+        "{output}"
+    );
+}

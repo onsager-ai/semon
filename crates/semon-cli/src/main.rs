@@ -1614,6 +1614,10 @@ fn parse_push_args(mut arguments: impl Iterator<Item = String>) -> Result<PushAr
         .filter(|value| !value.is_empty())
         .map(PathBuf::from);
     let mut owner_log_targets = None;
+    let mut conversations = None;
+    let mut provider_instances = std::collections::BTreeSet::new();
+    let mut transcript_account = None;
+    let mut executed_model_writer = false;
     let mut since = None;
     let mut max_rate = None;
     while let Some(argument) = arguments.next() {
@@ -1634,6 +1638,21 @@ fn parse_push_args(mut arguments: impl Iterator<Item = String>) -> Result<PushAr
             "--watch" => watch = true,
             "--stream-cards" => stream_cards = true,
             "--t3-db" => t3_db = Some(value()?.into()),
+            "--antigravity-conversations" => conversations = Some(value()?.into()),
+            "--antigravity-transcript-account" => transcript_account = Some(value()?.into()),
+            "--t3-provider-instance" => {
+                let instance = value()?;
+                if instance.is_empty() {
+                    return Err("--t3-provider-instance requires a non-empty ID".into());
+                }
+                provider_instances.insert(instance);
+            }
+            "--t3-executed-model-writer" => {
+                if value()? != semon_sessions::EXECUTED_MODEL_WRITER {
+                    return Err("--t3-executed-model-writer requires the qualified writer SHA documented for the Antigravity pilot".into());
+                }
+                executed_model_writer = true;
+            }
             "--owner-log-targets" => owner_log_targets = Some(value()?.into()),
             "--since" => since = Some(value()?.parse()?),
             "--max-rate" => {
@@ -1649,6 +1668,24 @@ fn parse_push_args(mut arguments: impl Iterator<Item = String>) -> Result<PushAr
     if owner_log_targets.is_some() && t3_db.is_none() {
         return Err("--owner-log-targets requires --t3-db".into());
     }
+    let antigravity = match (conversations, t3_db.as_ref()) {
+        (Some(conversations), Some(t3_db)) if !provider_instances.is_empty() => {
+            Some(semon_sessions::ManagedAntigravitySources {
+                conversations,
+                t3_db: t3_db.clone(),
+                provider_instances,
+                executed_model_writer,
+                transcript: transcript_account.map(|account_root| semon_sessions::AntigravityTranscriptSource {
+                    account_root,
+                    conversation_id: None,
+                }),
+            })
+        }
+        (None, _) if provider_instances.is_empty() && transcript_account.is_none() && !executed_model_writer => None,
+        _ => return Err(
+            "Antigravity telemetry push requires --antigravity-conversations DIR, --t3-db PATH and at least one --t3-provider-instance ID".into()
+        ),
+    };
     let config = semon_push::simple_pair::Config::load()?;
     let url = receiver.unwrap_or(config.url);
     let credential = semon_push::Credential::Memory(semon_push::Token::new(&config.token)?);
@@ -1660,6 +1697,7 @@ fn parse_push_args(mut arguments: impl Iterator<Item = String>) -> Result<PushAr
             sessions,
             stream_cards,
             t3_db,
+            antigravity,
             owner_log_targets,
             since,
             max_rate,
@@ -3681,6 +3719,7 @@ fn usage() -> String {
          (docs/push-protocol.md), appending as they grow. Run semon pair URL CODE first. --watch keeps going:\n\
          new lines every 2 s, facts every 10 s. --stream-cards includes typed cards in full facts.\n\
          --t3-db PATH (or SEMON_T3_DB) sends T3 metadata once or every five minutes with --watch.\n\
+         Add --antigravity-conversations DIR and --t3-provider-instance ID to send Antigravity metadata every 30 minutes. Optional flags are --antigravity-transcript-account DIR and --t3-executed-model-writer SHA.\n\
          --owner-log-targets PATH opts in to verbatim owner-log push for the threads in a private JSON file.\n\
          --since sends inputs modified since YYYY-MM-DD (UTC) or a rolling duration such as 7d.\n\
          --max-rate caps average append body upload speed in KiB/s, unlimited by default.\n\

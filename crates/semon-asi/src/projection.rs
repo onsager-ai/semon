@@ -10,9 +10,9 @@ use crate::{
     error::{Error, Result},
     historical_prices::{PriceOverrideRow, step_evidence_sha256},
     input::{
-        Activity, AdmittedSession, AntigravityTranscriptKind, ContextBand, Price, PriceUnit,
-        RateKind, Step, StepCoverage, Trigger, UNKNOWN_REPO_KEY, UsageCoverage, UsageOwner,
-        WasteKind, encode_component, native_provider, pricing_model_alias,
+        Activity, AdmittedSession, ContextBand, Price, PriceUnit, RateKind, Step, StepCoverage,
+        Trigger, UNKNOWN_REPO_KEY, UsageCoverage, UsageOwner, WasteKind, encode_component,
+        native_provider, pricing_model_alias,
     },
     schema::{self, Type},
 };
@@ -98,39 +98,10 @@ pub fn project(session: &AdmittedSession) -> Result<ProjectedSession> {
     if let Some(managed) = &session.managed_antigravity {
         managed_turns(&mut output, session)?;
         for step in &managed.transcript_steps {
-            let kind = match step.kind {
-                AntigravityTranscriptKind::PlannerResponse => "planner_response",
-                AntigravityTranscriptKind::Checkpoint => "checkpoint",
-            };
             add(
                 &mut output,
                 "fact_antigravity_transcript_step",
-                row([
-                    ("session_uid", text(&session.session_uid)),
-                    ("step_index", int(Some(step.step_index))),
-                    ("observed_at", time(Some(step.observed_at))),
-                    ("step_kind", text(kind)),
-                    ("executed_model", text_opt(step.executed_model.as_deref())),
-                    ("input_tokens", int_opt(step.input_tokens)),
-                    ("cache_read_tokens", int_opt(step.cache_read_tokens)),
-                    ("output_tokens", int_opt(step.output_tokens)),
-                    ("cache_write_tokens", int_opt(None)),
-                    ("reasoning_tokens", int_opt(None)),
-                    ("provider", text("google")),
-                    (
-                        "model_alias",
-                        text_opt(step.executed_model.as_deref().map(pricing_model_alias)),
-                    ),
-                    ("speed", text_opt(None)),
-                    ("service_tier", text("standard")),
-                    (
-                        "prompt_size_tokens",
-                        int_opt(match (step.input_tokens, step.cache_read_tokens) {
-                            (Some(input), Some(cached)) => input.checked_add(cached),
-                            _ => None,
-                        }),
-                    ),
-                ]),
+                crate::antigravity_telemetry::Step::from_native(&session.session_uid, step).row(),
             )?;
         }
     } else {
@@ -402,28 +373,11 @@ fn managed_turns(output: &mut ProjectedSession, session: &AdmittedSession) -> Re
     let uid = &session.session_uid;
     for run in &managed.runs {
         let turn_uid = |id: &str| format!("{uid}/t/{}", encode_component(id));
-        let (unique_turn_uid, unique_model) = match run.turns.as_slice() {
-            [turn] => (
-                Some(turn_uid(&turn.provider_turn_id)),
-                turn.executed_model.as_deref(),
-            ),
-            _ => (None, None),
-        };
+        use crate::antigravity_telemetry::{Run, Timestamp};
         add(
             output,
             "fact_antigravity_run",
-            row([
-                ("session_uid", text(uid)),
-                ("run_id", text(&run.run_id)),
-                ("thread_id", text(&run.thread_id)),
-                ("provider_instance_id", text(&run.provider_instance_id)),
-                ("started_at", time(run.timing.started_at)),
-                ("ended_at", time(run.timing.ended_at)),
-                ("duration_ms", int_opt(run.timing.duration_ms)),
-                ("selected_model", text_opt(run.selected_model.as_deref())),
-                ("turn_uid", text_opt(unique_turn_uid.as_deref())),
-                ("executed_model", text_opt(unique_model)),
-            ]),
+            Run::from_native(uid, run, Timestamp::from_ms(0)).row(),
         )?;
         for turn in &run.turns {
             let usage = &turn.usage;

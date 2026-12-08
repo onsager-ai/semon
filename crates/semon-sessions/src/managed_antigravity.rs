@@ -31,6 +31,7 @@ pub use transcript::AntigravityTranscriptSource;
 
 /// One locally authorized cohort. An execution writer pin is an attestation
 /// about the selected observations, not a claim based on an installed version.
+#[derive(Clone, Debug)]
 pub struct ManagedAntigravitySources {
     pub conversations: PathBuf,
     pub t3_db: PathBuf,
@@ -60,13 +61,59 @@ impl ManagedAntigravitySources {
         origin: &str,
         control: &ProgressControl,
     ) -> io::Result<Vec<AdmittedSession>> {
+        self.read_sessions(origin, control, false)
+    }
+
+    /// Read only the metadata carried by the incremental push protocol.
+    pub fn read_telemetry(
+        &self,
+        origin: &str,
+        control: &ProgressControl,
+    ) -> io::Result<semon_asi::antigravity_telemetry::Rows> {
+        use semon_asi::antigravity_telemetry::{Rows, Run, Step, Timestamp};
+
+        let mut rows = Rows::default();
+        for session in self.read_sessions(origin, control, true)? {
+            control.check()?;
+            let Some(managed) = session.managed_antigravity else {
+                continue;
+            };
+            rows.runs.extend(managed.runs.iter().map(|run| {
+                let last_event = [run.timing.started_at, run.timing.ended_at]
+                    .into_iter()
+                    .chain(
+                        run.turns
+                            .iter()
+                            .flat_map(|turn| [turn.timing.started_at, turn.timing.ended_at]),
+                    )
+                    .flatten()
+                    .max()
+                    .unwrap_or(0);
+                Run::from_native(&session.session_uid, run, Timestamp::from_ms(last_event))
+            }));
+            rows.transcript_steps.extend(
+                managed
+                    .transcript_steps
+                    .iter()
+                    .map(|step| Step::from_native(&session.session_uid, step)),
+            );
+        }
+        Ok(rows)
+    }
+
+    fn read_sessions(
+        &self,
+        origin: &str,
+        control: &ProgressControl,
+        include_live: bool,
+    ) -> io::Result<Vec<AdmittedSession>> {
         control.check()?;
         let mut native = read_native(&self.conversations, control)?;
         let t3 = open_source(&self.t3_db).map_err(|e| source_error("T3 projections", e))?;
         control
             .install_sqlite_progress(&t3)
             .map_err(|error| source_error("T3 projections", error))?;
-        self.link(&t3, &mut native, control)
+        self.link(&t3, &mut native, control, include_live)
             .map_err(|e| source_error("T3 projections", e))?;
         if let Some(source) = &self.transcript {
             source.validate_account_root()?;
@@ -131,6 +178,7 @@ impl ManagedAntigravitySources {
         db: &Connection,
         native: &mut BTreeMap<String, NativeSession>,
         control: &ProgressControl,
+        include_live: bool,
     ) -> rusqlite::Result<()> {
         let mut providers = BTreeSet::new();
         for instance in &self.provider_instances {
@@ -210,7 +258,7 @@ impl ManagedAntigravitySources {
                     selected_model: agreed(threads.iter().map(|row| row.2.clone())).flatten(),
                 });
             }
-            self.link_runs(db, owner, native, control)?;
+            self.link_runs(db, owner, native, control, include_live)?;
         }
         Ok(())
     }
@@ -221,12 +269,13 @@ impl ManagedAntigravitySources {
         provider: &Owner,
         native: &mut BTreeMap<String, NativeSession>,
         control: &ProgressControl,
+        include_live: bool,
     ) -> rusqlite::Result<()> {
         let run_ids = read(
             db,
             "SELECT DISTINCT run_id FROM orchestration_v2_projection_runs
-             WHERE provider_thread_id = ?1 AND status = 'completed' ORDER BY run_id",
-            [&provider.provider],
+             WHERE provider_thread_id = ?1 AND (?2 OR status = 'completed') ORDER BY run_id",
+            rusqlite::params![provider.provider, include_live],
             |row| row.get::<_, String>(0),
         )?;
         for run_id in run_ids {
@@ -248,13 +297,16 @@ impl ManagedAntigravitySources {
                     ))
                 },
             )?;
-            if !runs
-                .iter()
-                .all(|run| run.0.as_ref() == Some(provider) && run.1 == "completed")
+            let Some(status) = agreed(runs.iter().map(|run| run.1.as_str())) else {
+                continue;
+            };
+            if (!include_live && status != "completed")
+                || !runs.iter().all(|run| run.0.as_ref() == Some(provider))
             {
                 continue;
             }
-            let attempts = completed_attempts(db, provider, &run_id)?;
+            let attempts =
+                run_attempts(db, provider, &run_id, include_live && status != "completed")?;
             let Some(cascade) = agreed(attempts.iter().map(|attempt| attempt.cascade.as_str()))
             else {
                 continue;
@@ -474,16 +526,17 @@ struct Attempt {
     forward: BTreeSet<String>,
 }
 
-fn completed_attempts(
+fn run_attempts(
     db: &Connection,
     provider: &Owner,
     run: &str,
+    include_live: bool,
 ) -> rusqlite::Result<Vec<Attempt>> {
     let ids = read(
         db,
         "SELECT DISTINCT attempt_id FROM orchestration_v2_projection_run_attempts
-         WHERE run_id = ?1 AND status = 'completed' ORDER BY attempt_id",
-        [run],
+         WHERE run_id = ?1 AND (?2 OR status = 'completed') ORDER BY attempt_id",
+        rusqlite::params![run, include_live],
         |row| row.get::<_, String>(0),
     )?;
     let mut attempts = Vec::new();
@@ -498,7 +551,7 @@ fn completed_attempts(
                 Ok((
                     owner(row)?.as_ref() == Some(provider)
                         && row.get::<_, String>(3)? == run
-                        && row.get::<_, String>(4)? == "completed"
+                        && (include_live || row.get::<_, String>(4)? == "completed")
                         && row.get::<_, i64>(5)? > 0,
                     json_string(row, 6)?,
                     row.get::<_, Option<String>>(7)?,
