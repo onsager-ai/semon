@@ -8,18 +8,18 @@ WITH args AS (
     SELECT w.task_index, w.host, w.family, w.opened, w.ended, w.moving
     FROM (SELECT unnest(windows) AS w FROM args) AS expanded
 ), families AS (
-    SELECT lower(ltrim(rtrim(th.machine_key))) AS host, th.thread_id,
+    SELECT lower(trim(th.machine_key)) AS host, th.thread_id,
            coalesce(th.root_thread_id, th.thread_id) AS family, th.machine_key, th.parent_thread_id, th.updated_at,
            IF(th.thread_role = 'subagent', 'delegated_child', 'root') AS thread_role
     FROM dim_t3_thread th
     JOIN (SELECT DISTINCT host, family FROM windows) w
-      ON w.host = lower(ltrim(rtrim(th.machine_key)))
+      ON w.host = lower(trim(th.machine_key))
      AND w.family = coalesce(th.root_thread_id, th.thread_id)
     QUALIFY row_number() OVER (
-        PARTITION BY lower(ltrim(rtrim(th.machine_key))), th.thread_id ORDER BY th.updated_at DESC, th.machine_key
+        PARTITION BY lower(trim(th.machine_key)), th.thread_id ORDER BY th.updated_at DESC, th.machine_key
     ) = 1
 ), ranked_refs AS (
-    SELECT *, row_number() OVER (
+    SELECT *, count(*) OVER (PARTITION BY host, family) AS ref_count, row_number() OVER (
         PARTITION BY host, family
         ORDER BY thread_id = family DESC, updated_at DESC, thread_id
     ) AS ref_rank
@@ -28,20 +28,18 @@ WITH args AS (
     SELECT host, family,
            to_json(list(struct_pack(host := host, threadId := thread_id,
                parentThreadId := parent_thread_id, threadRole := thread_role)
-               ORDER BY ref_rank)) AS refs
+               ORDER BY ref_rank)) AS refs, max(ref_count) AS ref_count
     FROM ranked_refs WHERE ref_rank <= 128 GROUP BY host, family
-), family_counts AS (
-    SELECT host, family, count(*) AS ref_count FROM families GROUP BY host, family
 ), native_links AS (
-    SELECT lower(ltrim(rtrim(r.machine_key))) AS host,
+    SELECT lower(trim(r.machine_key)) AS host,
            IF(r.provider = 'claudeAgent', 'claude', r.provider) AS provider,
            r.native_session_id, r.thread_id
     FROM fact_t3_run r
     WHERE r.native_session_id IS NOT NULL AND EXISTS (
-        SELECT 1 FROM windows w WHERE w.host = lower(ltrim(rtrim(r.machine_key)))
+        SELECT 1 FROM windows w WHERE w.host = lower(trim(r.machine_key))
     )
     QUALIFY row_number() OVER (
-        PARTITION BY lower(ltrim(rtrim(r.machine_key))),
+        PARTITION BY lower(trim(r.machine_key)),
                      IF(r.provider = 'claudeAgent', 'claude', r.provider), r.native_session_id
         ORDER BY r.requested_at DESC, r.machine_key, r.run_id
     ) = 1
@@ -55,19 +53,15 @@ WITH args AS (
 ), known_hosts AS (
     -- Resolve hostnames at machine grain before visiting the usage rows.
     SELECT coalesce(h.machine_key, m.machine_key) AS machine_key,
-           lower(ltrim(rtrim(coalesce(h.host, m.display_name, m.machine_key)))) AS host
+           lower(trim(coalesce(h.host, m.display_name, m.machine_key))) AS host
     FROM dim_machine m FULL JOIN explicit_hosts h ON h.machine_key = m.machine_key
 ), usage_hosts AS (
     SELECT u.*, epoch_ms(u.attributed_at) AS attributed_ms,
-           coalesce(m.host, lower(ltrim(rtrim(u.machine_key)))) AS host
+           coalesce(m.host, lower(trim(u.machine_key))) AS host
     FROM agg_task_usage u LEFT JOIN known_hosts m ON m.machine_key = u.machine_key
-    WHERE u.dt BETWEEN CAST($3 AS VARCHAR) AND CAST($4 AS VARCHAR)
+    WHERE u.dt BETWEEN $3::VARCHAR AND $4::VARCHAR
 ), linked_usage AS (
-    SELECT u.attributed_ms, u.as_of, u.host, l.family, u.is_turn, u.eligible_google_id,
-           u.dt, u.harness_key, u.model_key, u.model_alias, u.provider, u.speed, u.service_tier, u.split_unknown,
-           u.cache_unknown, u.prompt_size_tokens, u.input_tokens, u.output_tokens,
-           u.cache_read_tokens, u.cache_write_5m_tokens, u.cache_write_1h_tokens,
-           u.web_search_requests, u.tokens, u.override_usd
+    SELECT u.*, l.family
     FROM usage_hosts u JOIN task_links l ON l.host = u.host AND l.is_turn = u.is_turn
          AND l.link_id = CASE WHEN u.is_turn THEN u.thread_id ELSE u.native_session_id END
          AND l.provider IS NOT DISTINCT FROM CASE WHEN NOT u.is_turn THEN u.harness_key END
@@ -101,14 +95,13 @@ SELECT w.task_index, coalesce(sum(p.tokens), 0) AS tokens,
        coalesce(sum(p.tokens) FILTER (WHERE p.usd IS NULL), 0) AS unpriced_tokens,
        count(p.attributed_ms) FILTER (WHERE NOT p.is_turn) AS metered_usage_rows,
        count(p.attributed_ms) FILTER (WHERE p.is_turn) AS subscription_usage_rows,
-       CASE WHEN w.task_index = (SELECT min(other.task_index) FROM windows other
-           WHERE other.host = w.host AND other.family = w.family)
-       THEN coalesce((SELECT refs FROM bounded_refs f
-           WHERE f.host = w.host AND f.family = w.family), '[]') ELSE '[]' END AS thread_refs,
+       CASE WHEN w.task_index = min(w.task_index) OVER (PARTITION BY w.host, w.family)
+       THEN coalesce(first(f.refs), '[]') ELSE '[]' END AS thread_refs,
        EXISTS (SELECT 1 FROM families f JOIN native_links n ON n.host = f.host AND n.thread_id = f.thread_id
                WHERE f.host = w.host AND f.family = w.family) AS native_linked,
-       coalesce((SELECT ref_count FROM family_counts f WHERE f.host = w.host AND f.family = w.family), 0) AS thread_ref_count
+       coalesce(first(f.ref_count), 0) AS thread_ref_count
 FROM windows w LEFT JOIN estimates p ON p.host = w.host AND p.family = w.family
                                        AND p.attributed_ms BETWEEN w.opened AND w.ended
 LEFT JOIN watermarks m USING (task_index)
+LEFT JOIN bounded_refs f ON f.host = w.host AND f.family = w.family
 GROUP BY w.task_index, w.host, w.family ORDER BY w.task_index

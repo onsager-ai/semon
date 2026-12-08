@@ -4,21 +4,21 @@ WITH args AS (
            CAST($2 AS STRUCT(machine_key VARCHAR, host VARCHAR)[]) AS hosts,
            CAST($5 AS BIGINT) AS now_ms
 ), families AS (
-    SELECT lower(ltrim(rtrim(th.machine_key))) AS host, th.thread_id,
+    SELECT lower(trim(th.machine_key)) AS host, th.thread_id,
            coalesce(th.root_thread_id, th.thread_id) AS family, th.machine_key, th.workspace_root, th.repo_key, th.parent_thread_id,
            IF(th.thread_role = 'subagent', 'delegated_child', 'root') AS thread_role
     FROM dim_t3_thread th
     QUALIFY row_number() OVER (
-        PARTITION BY lower(ltrim(rtrim(th.machine_key))), th.thread_id ORDER BY th.updated_at DESC, th.machine_key
+        PARTITION BY lower(trim(th.machine_key)), th.thread_id ORDER BY th.updated_at DESC, th.machine_key
     ) = 1
 ), native_links AS (
-    SELECT lower(ltrim(rtrim(r.machine_key))) AS host,
+    SELECT lower(trim(r.machine_key)) AS host,
            IF(r.provider = 'claudeAgent', 'claude', r.provider) AS provider,
            r.native_session_id, r.thread_id
     FROM fact_t3_run r
     WHERE r.native_session_id IS NOT NULL
     QUALIFY row_number() OVER (
-        PARTITION BY lower(ltrim(rtrim(r.machine_key))),
+        PARTITION BY lower(trim(r.machine_key)),
                      IF(r.provider = 'claudeAgent', 'claude', r.provider), r.native_session_id
         ORDER BY r.requested_at DESC, r.machine_key, r.run_id
     ) = 1
@@ -32,24 +32,20 @@ WITH args AS (
 ), known_hosts AS (
     -- Resolve hostnames at machine grain before visiting the usage rows.
     SELECT coalesce(h.machine_key, m.machine_key) AS machine_key,
-           lower(ltrim(rtrim(coalesce(h.host, m.display_name, m.machine_key)))) AS host
+           lower(trim(coalesce(h.host, m.display_name, m.machine_key))) AS host
     FROM dim_machine m FULL JOIN explicit_hosts h ON h.machine_key = m.machine_key
 ), usage_hosts AS (
     SELECT u.*, epoch_ms(u.attributed_at) AS attributed_ms,
-           coalesce(m.host, lower(ltrim(rtrim(u.machine_key)))) AS host
+           coalesce(m.host, lower(trim(u.machine_key))) AS host
     FROM agg_task_usage u LEFT JOIN known_hosts m ON m.machine_key = u.machine_key
-    WHERE u.dt BETWEEN CAST($3 AS VARCHAR) AND CAST($4 AS VARCHAR)
+    WHERE u.dt BETWEEN $3::VARCHAR AND $4::VARCHAR
 ), linked_usage AS (
-    SELECT u.attributed_ms, u.as_of, u.host, l.family, l.thread_id, u.is_turn, u.eligible_google_id,
-           u.dt, u.harness_key, u.model_key, u.model_alias, u.provider, u.speed, u.service_tier, u.split_unknown,
-           u.cache_unknown, u.prompt_size_tokens, u.input_tokens, u.output_tokens,
-           u.cache_read_tokens, u.cache_write_5m_tokens, u.cache_write_1h_tokens,
-           u.web_search_requests, u.tokens, u.override_usd
+    SELECT u.* EXCLUDE (thread_id), l.family, l.thread_id
     FROM usage_hosts u JOIN task_links l ON l.host = u.host AND l.is_turn = u.is_turn
          AND l.link_id = CASE WHEN u.is_turn THEN u.thread_id ELSE u.native_session_id END
          AND l.provider IS NOT DISTINCT FROM CASE WHEN NOT u.is_turn THEN u.harness_key END
 ), active_runs AS (
-    SELECT DISTINCT lower(ltrim(rtrim(r.machine_key))) AS host, r.thread_id
+    SELECT DISTINCT lower(trim(r.machine_key)) AS host, r.thread_id
     FROM fact_t3_run r CROSS JOIN args
     WHERE epoch_ms(r.requested_at) < now_ms
       AND (epoch_ms(coalesce(r.completed_at, r.started_at, r.requested_at)) >= since_ms

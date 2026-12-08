@@ -236,11 +236,24 @@ fn step_pricing_hash_joins_resolved_rates_and_prunes_hive_scans() {
 }
 
 #[test]
+fn task_spend_templates_fit_the_query_byte_limit() {
+    for template in [
+        include_str!("../../../semon-cli/src/analytics_tasks.sql"),
+        include_str!("../../../semon-cli/src/analytics_thread_spend.sql"),
+    ] {
+        let sql = crate::read_pricing::task_spend_query(template);
+        assert!(sql.len() <= MAX_SQL_BYTES, "{} SQL bytes", sql.len());
+        assert!(!sql.contains("/* task pricing */"));
+        assert!(!sql.contains("/* spend estimates */"));
+    }
+}
+
+#[test]
 fn task_usage_prunes_hive_files_and_hash_joins_catalog_after_matching() {
     use crate::input::{Price, PriceUnit, RateKind};
     use crate::projection::t3::{Run, Snapshot, Thread};
     use crate::publish::publish_t3_snapshot;
-    use crate::read_pricing::task_usage_query;
+    use crate::read_pricing::task_spend_query;
     use crate::testutil::replace_column;
     use arrow::array::{BooleanArray, Int64Array, StringArray};
     use std::sync::Arc;
@@ -351,7 +364,7 @@ fn task_usage_prunes_hive_files_and_hash_joins_catalog_after_matching() {
         engine::DUCKDB_MEMORY_LIMIT,
     )
     .unwrap();
-    let sql = task_usage_query(include_str!("../../../semon-cli/src/analytics_tasks.sql"));
+    let sql = task_spend_query(include_str!("../../../semon-cli/src/analytics_tasks.sql"));
     assert!(sql.len() <= MAX_SQL_BYTES);
     let params = [
         r#"[{"task_index":0,"host":"host","family":"manager","opened":0,"ended":0}]"#,
@@ -1424,7 +1437,7 @@ fn v9_migration_preserves_curated_values_and_session_shape() {
         assert_eq!(claude.1["semon_steps_7d"], 2);
     }
 
-    let tasks_sql = crate::read_pricing::task_usage_query(include_str!(
+    let tasks_sql = crate::read_pricing::task_spend_query(include_str!(
         "../../../semon-cli/src/analytics_tasks.sql"
     ));
     let tasks = run(
@@ -1439,7 +1452,7 @@ fn v9_migration_preserves_curated_values_and_session_shape() {
         ],
     );
     assert_eq!(tasks.rows[0][2], 3.0);
-    assert_eq!(tasks.rows[0][3], 3.0);
+    assert_eq!(tasks.rows[0][3], 0.0);
     assert_eq!(tasks.rows[0][5], 2);
 
     let health = run(concat!(

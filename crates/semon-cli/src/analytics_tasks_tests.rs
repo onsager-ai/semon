@@ -533,6 +533,60 @@ fn task_usage_matches_raw_attribution_and_prices_at_exact_timestamps() {
 }
 
 #[test]
+fn task_rate_families_preserve_all_token_components() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(FIXTURE).unwrap();
+    db.execute_batch(
+        "DELETE FROM dim_price;
+         DELETE FROM agg_task_usage WHERE attributed_at <> epoch_ms(86399998);
+         UPDATE agg_task_usage SET model_key = 'reasoning', model_alias = 'reasoning',
+             input_tokens = 1000000, output_tokens = 1000000, cache_read_tokens = 1000000,
+             cache_write_5m_tokens = 1000000, cache_write_1h_tokens = 1000000, tokens = 5000000;
+         INSERT INTO dim_price
+         SELECT 'openai', 'reasoning', 'reasoning', false, NULL, kind, tier, 100,
+                base * factor, epoch_ms(0), NULL, speed, 'fast_rates', NULL, 'available', 'fixture'
+         FROM (VALUES ('input', 2.0), ('output', 3.0), ('cache_read', 0.5),
+                      ('cache_write_5m', 2.5), ('cache_write_1h', 4.0)) k(kind, base)
+         CROSS JOIN (VALUES (NULL, NULL, 1), (NULL, 'long_context', 2),
+                            ('fast', NULL, 10), ('fast', 'long_context', 20)) r(speed, tier, factor);",
+    )
+    .unwrap();
+    db.execute_batch(&format!("CREATE VIEW v_price_wide AS {V_PRICE_WIDE_SQL}"))
+        .unwrap();
+    let request = spend_request(
+        &[
+            json!({"task_index": 0, "host": "host-a", "family": "manager",
+            "opened": 86399998, "ended": 86399998}),
+        ],
+        r#"[{"machine_key":"origin-a","host":"host-a"}]"#,
+    );
+    semon_asi::query::check_sql(&db, &request.query).unwrap();
+    for (speed, mode, prompt, expected) in [
+        (None, "fast_rates", 100, 12.0),
+        (None, "fast_rates", 101, 24.0),
+        (Some("fast"), "fast_rates", 100, 120.0),
+        (Some("fast"), "fast_rates", 101, 240.0),
+        (Some("fast"), "fast_multiplier", 100, 36.0),
+        (Some("fast"), "fast_multiplier", 101, 72.0),
+        (Some("fast"), "standard", 100, 0.0),
+    ] {
+        db.execute(
+            "UPDATE agg_task_usage SET speed = ?, prompt_size_tokens = ?",
+            semon_asi::read_pricing::params![speed, prompt],
+        )
+        .unwrap();
+        db.execute(
+            "UPDATE dim_price SET fast_mode = ?, fast_multiplier = 3",
+            [mode],
+        )
+        .unwrap();
+        let result = run(&db, &request).remove(0);
+        assert_eq!(result.exact, expected, "{speed:?}, {mode}, {prompt}");
+        assert_eq!(result.rows, 1);
+    }
+}
+
+#[test]
 fn task_pricing_retains_distinct_thresholds_and_overrides_per_fact() {
     let db = Connection::open_in_memory().unwrap();
     db.execute_batch(FIXTURE).unwrap();

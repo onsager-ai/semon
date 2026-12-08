@@ -597,17 +597,24 @@ fn spend_estimates_sql(labels: &str) -> String {
 }
 
 /// Task money classes use the same digest fallback as the spend report.
+/// Strip template indentation and full-line comments to stay within the SQL byte cap.
 pub fn task_spend_query(template: &str) -> String {
-    task_usage_query(template).replace(
-        "/* spend estimates */",
-        &spend_estimates_sql(
-            r#"
+    task_usage_query(template)
+        .replace(
+            "/* spend estimates */",
+            &spend_estimates_sql(
+                r#"
         SELECT p.*, mc.* EXCLUDE (model_key)
         FROM usage_rows p LEFT JOIN model_catalog mc
           ON p.model_key IS NOT DISTINCT FROM mc.model_key
     "#,
-        ),
-    )
+            ),
+        )
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with("--"))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Apply the spend window before the raw pricing view builds distinct selectors.
@@ -679,18 +686,20 @@ const TASK_USAGE_PRICE_CTES: &str = concat!(
     SELECT catalog_start, lead(catalog_start) OVER (ORDER BY catalog_start) AS catalog_end FROM catalog_boundaries
 ), prompt_ranges AS (
     SELECT prompt_floor, lead(prompt_floor) OVER (ORDER BY prompt_floor) AS prompt_ceiling FROM prompt_thresholds
-), bucketed_usage AS MATERIALIZED (
+), usage_buckets AS (
     SELECT f.*, c.catalog_start, t.prompt_floor
     FROM matched_usage f
     LEFT JOIN catalog_ranges c ON f.as_of >= c.catalog_start AND (c.catalog_end IS NULL OR f.as_of < c.catalog_end)
     LEFT JOIN prompt_ranges t ON f.prompt_size_tokens > t.prompt_floor
                              AND (t.prompt_ceiling IS NULL OR f.prompt_size_tokens <= t.prompt_ceiling)
+), bucketed_usage AS MATERIALIZED (
+    SELECT *, dense_rank() OVER (ORDER BY is_turn, eligible_google_id, model_key, model_alias,
+        provider, speed, service_tier, split_unknown, cache_unknown, catalog_start, prompt_floor) AS selector_id
+    FROM usage_buckets
 ), task_selectors AS MATERIALIZED (
-    SELECT *, row_number() OVER () AS selector_id FROM (
-        SELECT DISTINCT is_turn, eligible_google_id, model_key, model_alias, provider, speed,
-            service_tier, split_unknown, cache_unknown, catalog_start, prompt_floor
-        FROM bucketed_usage
-    ) AS selectors
+    SELECT DISTINCT selector_id, is_turn, eligible_google_id, model_key, model_alias, provider, speed,
+        service_tier, split_unknown, cache_unknown, catalog_start, prompt_floor
+    FROM bucketed_usage
 ), task_models AS (
     SELECT f.*,
     "#,
@@ -748,27 +757,26 @@ const TASK_USAGE_PRICE_CTES: &str = concat!(
     FROM task_preferred
     QUALIFY is_turn OR row_number() OVER (PARTITION BY selector_id ORDER BY rate_provider) = 1
 ), task_selected_rates AS (
-    SELECT
-        "#,
-    step_rates!(),
-    r#"
-        selector_id, std_input, std_cache_read, std_output
+    -- Select the rate family once for all five token components.
+    SELECT selector_id, std_input, std_cache_read, std_output,
+        CASE WHEN ambiguous THEN NULL
+             WHEN speed = 'fast' AND fast_mode = 'fast_rates' THEN
+                 CASE WHEN prompt_long THEN [fast_long_input, fast_long_output, fast_long_cache_read, fast_long_cache_write_5m, fast_long_cache_write_1h]
+                      ELSE [fast_input, fast_output, fast_cache_read, fast_cache_write_5m, fast_cache_write_1h] END
+             WHEN speed = 'fast' AND fast_mode IS DISTINCT FROM 'fast_multiplier' THEN NULL
+             WHEN prompt_long THEN [std_long_input, std_long_output, std_long_cache_read, std_long_cache_write_5m, std_long_cache_write_1h]
+             ELSE [std_input, std_output, std_cache_read, std_cache_write_5m, std_cache_write_1h] END AS rate_components,
+        CASE WHEN speed = 'fast' AND fast_mode = 'fast_multiplier' THEN fast_multiplier ELSE 1 END AS rate_multiplier,
+        CASE WHEN ambiguous THEN NULL ELSE r_web_search END AS r_web
     FROM task_resolved
 ), task_rated_usage AS (
-    SELECT f.*, p.* EXCLUDE (selector_id)
-    FROM bucketed_usage f JOIN task_selectors s
-      ON f.is_turn IS NOT DISTINCT FROM s.is_turn
-     AND f.eligible_google_id IS NOT DISTINCT FROM s.eligible_google_id
-     AND f.model_key IS NOT DISTINCT FROM s.model_key
-     AND f.model_alias IS NOT DISTINCT FROM s.model_alias
-     AND f.provider IS NOT DISTINCT FROM s.provider
-     AND f.speed IS NOT DISTINCT FROM s.speed
-     AND f.service_tier IS NOT DISTINCT FROM s.service_tier
-     AND f.split_unknown IS NOT DISTINCT FROM s.split_unknown
-     AND f.cache_unknown IS NOT DISTINCT FROM s.cache_unknown
-     AND f.catalog_start IS NOT DISTINCT FROM s.catalog_start
-     AND f.prompt_floor IS NOT DISTINCT FROM s.prompt_floor
-    LEFT JOIN task_selected_rates p ON s.selector_id = p.selector_id
+    SELECT f.*, p.* EXCLUDE (selector_id),
+        rate_components[1] * rate_multiplier AS r_input,
+        rate_components[2] * rate_multiplier AS r_output,
+        rate_components[3] * rate_multiplier AS r_cache_read,
+        rate_components[4] * rate_multiplier AS r_cache_write_5m,
+        rate_components[5] * rate_multiplier AS r_cache_write_1h
+    FROM bucketed_usage f LEFT JOIN task_selected_rates p ON f.selector_id = p.selector_id
 ), task_rates AS (
     SELECT f.*,
         true AS usage_known,

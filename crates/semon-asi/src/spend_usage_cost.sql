@@ -90,10 +90,25 @@ WITH /* projected usage */ reported_hosts AS (
     LEFT JOIN scope_threads sn ON sn.host = k.unique_hostname AND sn.provider = k.harness_key
         AND sn.native_session_id = CASE WHEN k.thread_id IS NULL THEN k.native_session_id END
 ), /* spend estimates */
+, spend_details AS (
+    SELECT *,
+        CASE WHEN cache_unknown AND tokens > 0 AND (NOT gateway OR is_openai_family)
+                  AND low IS NOT NULL AND high IS NOT NULL THEN 'range'
+             WHEN estimate IS NULL THEN 'unpriced'
+             WHEN ascribed IS NULL OR gateway OR (starts_with(model, 'group/auto-') OR starts_with(model, 'onsager/auto/')) OR (is_turn AND NOT executed) THEN 'proxy:' || native_model
+             ELSE 'exact' END AS method,
+        CASE WHEN is_turn THEN 'antigravity_unpriced'
+             WHEN cache_unknown THEN 'cache_unknown'
+             WHEN native_model = 'claude-haiku-5-5' AND prompt > 100000 THEN 'haiku_long_context'
+             WHEN (starts_with(model, 'group/auto-') OR starts_with(model, 'onsager/auto/')) THEN 'alias'
+             WHEN starts_with(model, 'onsager/') OR (harness_key = 'claude' AND starts_with(model, 'gpt-'))
+                  THEN 'unmatched_gateway_id' ELSE 'missing_rate' END AS cause
+    FROM estimates
+)
 SELECT dt, ts, is_turn, harness_key, model_key, exact, usd, tokens, row_count, response_id, native_session_id,
        repo_key, thread_id, cache_unknown, executed, prompt,
        inputs, outputs, reads, writes_5m, writes_1h, ms,
        model, native_model, gateway, input_factor,
        output_factor, output_cost, high, low, ascribed, fallback, estimate, method, cause, scope
-FROM estimates
+FROM spend_details
 )
