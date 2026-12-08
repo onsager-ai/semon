@@ -35,6 +35,7 @@ ANALYTICS = "/api/analytics"
 CHECKPOINTS = f"{ANALYTICS}/checkpoints"
 COMPLETENESS = f"{ANALYTICS}/completeness"
 SPEND = f"{ANALYTICS}/spend"
+CONTEXT_ALERTS = f"{ANALYTICS}/context-alerts"
 CANONICAL_SPEND = (
     ("", "today"),
     ("?range=today", "today"),
@@ -114,10 +115,11 @@ class HttpProbe:
     def __call__(
         self, path, *, timeout_secs=30, expected_status=200,
         max_transient_retries=0, transient_retry_delay_secs=3, deadline=None,
-        cache_control=None,
+        cache_control=None, bearer=True,
     ):
         request = Request(self.base_url + path, headers={"Accept": "application/json"})
-        request.add_unredirected_header("Authorization", f"Bearer {self.token}")
+        if bearer:
+            request.add_unredirected_header("Authorization", f"Bearer {self.token}")
         label = redact(f"GET {path}", self.token)
         for attempt in range(max_transient_retries + 1):
             started = time.monotonic()
@@ -303,7 +305,8 @@ def verify_running_binary(unit, binary, expected_sha):
 
 def wait_ready(probe, ready_timeout, probe_timeout, *, worker_ready_timeout=60,
                cold_spend_timeout=None, cold_spend_budget_ms=None, cpu_stat=None,
-               cold_spend_cpu_budget_ms=None, metrics=None, sleep_fn=None):
+               cold_spend_cpu_budget_ms=None, metrics=None,
+               cold_context_alerts_timeout=None, sleep_fn=None):
     if sleep_fn is None:
         sleep_fn = time.sleep
     startup_deadline = time.monotonic() + ready_timeout
@@ -329,6 +332,11 @@ def wait_ready(probe, ready_timeout, probe_timeout, *, worker_ready_timeout=60,
             raise ProbeError(f"GET {CHECKPOINTS} expected a JSON object", status=200)
         ready = report.get("queryWorkerReady")
         if ready is True:
+            # Context-alert verification is deliberately outside both cold spend
+            # measurements, and its timeout is independent of the startup deadline.
+            if cold_context_alerts_timeout is not None:
+                verify_context_alerts(probe, CONTEXT_ALERTS,
+                                      cold_context_alerts_timeout, "24h")
             if cold_spend_timeout is not None:
                 before = read_cpu_usage_usec(cpu_stat)
                 started = time.monotonic()
@@ -685,14 +693,14 @@ def preflight(args, probe, range_path):
     run_baseline(probe, range_path, args.probe_timeout)
 
 
-def utc_stamp(report, path):
+def utc_stamp(report, path, label="spend"):
     value = report_path(report, path)
     try:
         if isinstance(value, str) and value.endswith("Z"):
             return datetime.datetime.fromisoformat(value[:-1] + "+00:00")
     except ValueError:
         pass
-    raise DeployError(f"spend {path} must be an ISO 8601 UTC timestamp")
+    raise DeployError(f"{label} {path} must be an ISO 8601 UTC timestamp")
 
 
 def verify_spend(probe, path, timeout, canonical=None, *, deadline=None):
@@ -757,8 +765,59 @@ def verify_spend_report(report, path, canonical):
             raise DeployError("canonical spend window has unexpected range or granularity")
 
 
+def verify_context_alerts(probe, path, timeout, window, *, deadline=None, live=False):
+    options = {"timeout_secs": timeout, "cache_control": "no-store" if live else "max-age=300"}
+    if deadline is not None:
+        options["deadline"] = deadline
+    report = json_object(probe(path, **options))
+    source = "live_query" if live else "published_snapshot"
+    if (report.get("schema") != "semon-analytics-context-alerts/v1"
+            or report.get("served_from") != source
+            or type(report.get("asi_schema_version")) is not int
+            or report["asi_schema_version"] < 10):
+        raise DeployError(f"GET {path} expected v1 context alerts served_from={source}")
+    as_of, evaluated, generated, start, end = (
+        utc_stamp(report, field, "context alerts")
+        for field in ("as_of", "evaluated_at", "generated_at", "window.start", "window.end")
+    )
+    days = 1 if window == "24h" else 7
+    if (report_path(report, "window.kind"), report_path(report, "window.tz"),
+            report_path(report, "window.range"), start, end) != (
+                "rolling", "UTC", window, as_of - datetime.timedelta(days=days), as_of,
+            ):
+        raise DeployError("context alerts window has incorrect declared bounds")
+    age = report.get("snapshot_age_seconds")
+    if (type(age) is not int or not 0 <= age <= 900 or report.get("stale") is not False
+            or report.get("stale_after_seconds") != 900
+            or report.get("refresh_interval_seconds") != 300 or generated < evaluated):
+        raise DeployError("context alerts snapshot is stale or has invalid freshness fields")
+    for field, count in (("sessions", "alerting_sessions"), ("compactions", "compactions")):
+        records = report_list(report, field)
+        total = report_path(report, f"summary.{count}")
+        if len(records) > 100 or type(total) is not int or total < len(records):
+            raise DeployError(f"context alerts {field} exceed the advertised bounds")
+    return report
+
+
+def verify_context_alert_routes(probe, timeout):
+    default = verify_context_alerts(probe, CONTEXT_ALERTS, timeout, "24h")
+    alias = verify_context_alerts(probe, CONTEXT_ALERTS + "?window=24h", timeout, "24h")
+    verify_context_alerts(probe, CONTEXT_ALERTS + "?window=7d", timeout, "7d")
+    probe(CONTEXT_ALERTS, timeout_secs=timeout, expected_status=403, bearer=False)
+    probe(CONTEXT_ALERTS + "?t=invalid", timeout_secs=timeout, expected_status=403)
+    live = verify_context_alerts(probe, CONTEXT_ALERTS + "?limit=100", timeout, "24h", live=True)
+    for report in (alias, live):
+        if report["as_of"] == default["as_of"] and any(
+            report[field] != default[field]
+            for field in ("window", "thresholds", "summary", "coverage", "sessions", "compactions")
+        ):
+            raise DeployError("context alert results differ at the same cutoff")
+
+
 def verify_receive(args, probe, range_path):
     print("Verifying receive service", flush=True)
+    if args.verify_context_alerts:
+        verify_context_alert_routes(probe, args.probe_timeout)
     for suffix, canonical in CANONICAL_SPEND:
         verify_spend(probe, SPEND + suffix, args.probe_timeout, canonical)
     verify_spend(probe, range_path, args.probe_timeout)
@@ -795,6 +854,8 @@ def seed_cutover(args, probe, range_path, metrics):
         cold_spend_timeout=(args.probe_timeout if args.no_spend_budgets
                             else args.cold_spend_timeout),
         cold_spend_budget_ms=args.spend_cold_budget_ms,
+        cold_context_alerts_timeout=(args.cold_spend_timeout
+                                     if args.verify_context_alerts else None),
         cpu_stat=cpu_stat,
         cold_spend_cpu_budget_ms=args.spend_cold_cpu_budget_ms,
         metrics=metrics,
@@ -904,7 +965,10 @@ def cutover(args, probe):
         restart(args.receive_unit)
         wait_ready(probe, args.ready_timeout, args.probe_timeout,
                    worker_ready_timeout=args.worker_ready_timeout,
-                   cold_spend_timeout=args.cold_spend_timeout, metrics=metrics)
+                   cold_spend_timeout=args.cold_spend_timeout,
+                   cold_context_alerts_timeout=(args.cold_spend_timeout
+                                                if args.verify_context_alerts else None),
+                   metrics=metrics)
         verify_receive(args, probe, range_path)
 
         print("Restarting materialization daemon", flush=True)
@@ -921,6 +985,9 @@ def cutover(args, probe):
                    args.sweep_timeout, args.sweep_quiet_secs)
         for _ in range(2):
             verify_spend(probe, SPEND, args.probe_timeout, "today")
+        if args.verify_context_alerts:
+            verify_context_alerts(probe, CONTEXT_ALERTS, args.probe_timeout, "24h")
+            verify_context_alerts(probe, CONTEXT_ALERTS + "?window=7d", args.probe_timeout, "7d")
         for unit in (args.receive_unit, args.daemon_unit):
             properties = unit_properties(unit, "ActiveState", "SubState", "NRestarts")
             verify_active(unit, properties)
@@ -1041,8 +1108,10 @@ def parse_args(argv):
     parser.add_argument("--ready-timeout", default=20, type=seconds_arg)
     parser.add_argument("--worker-ready-timeout", default=60, type=seconds_arg)
     parser.add_argument("--probe-timeout", default=30, type=seconds_arg)
+    parser.add_argument("--verify-context-alerts", action="store_true",
+                        help="Verify the preseeded context alerts API during cutover")
     parser.add_argument("--cold-spend-timeout", default=1, type=seconds_arg,
-                        help="End-to-end timeout for the first spend request after restart")
+                        help="End-to-end timeout for the first spend and opted-in context alerts requests")
     parser.add_argument("--sweep-timeout", default=90, type=seconds_arg)
     parser.add_argument("--sweep-quiet-secs", default=6, type=seconds_arg)
     parser.add_argument("--no-proxy", action="store_true")

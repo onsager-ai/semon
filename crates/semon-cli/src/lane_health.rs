@@ -17,7 +17,8 @@ const SQL: &str = concat!(
     ), steps AS (
         SELECT s.* FROM fact_step s JOIN family f USING (session_uid)
     ), compactions AS (
-        SELECT c.session_uid, c.compaction_uid, epoch_ms(c.ts) AS ts_ms, c.trigger, c.pre_tokens
+        SELECT c.session_uid, c.compaction_uid, epoch_ms(c.ts) AS ts_ms, c.trigger, c.pre_tokens,
+               false AS infer_pre_tokens
         FROM fact_compaction c JOIN family f USING (session_uid)
     ),\n",
     include_str!("compaction_context.sql"),

@@ -3062,7 +3062,7 @@ fn published_spend_uses_a_fixed_watermark_through_utc_rollover() {
         let result = SpendResult::from_query(run_fixture_query(&db, request)).unwrap();
         let billing = analytics_magpie::Billing::default();
         let report = render_spend_at(&result, &window, clock, None, None, &billing).unwrap();
-        crate::analytics_spend_snapshots::freshness(report, evaluated_at, as_of)
+        crate::analytics_snapshots::freshness(report, evaluated_at, as_of)
     };
     let before = render(midnight - 1, BTreeMap::new());
     let boundary = render(midnight, BTreeMap::new());
@@ -3089,72 +3089,6 @@ fn published_spend_uses_a_fixed_watermark_through_utc_rollover() {
         dated["window"]["current"]["total_tokens"],
         before["window"]["current"]["total_tokens"]
     );
-}
-
-/// Check the vocabulary used by the additive spend schema without a runtime
-/// schema dependency. An added assertion keyword must be handled here.
-fn matches_spend_schema(value: &Value, schema: &Value, root: &Value) -> bool {
-    schema
-        .as_object()
-        .unwrap()
-        .iter()
-        .all(|(key, rule)| match key.as_str() {
-            "$schema" | "title" | "$defs" => true,
-            "$ref" => matches_spend_schema(
-                value,
-                root.pointer(rule.as_str().unwrap().strip_prefix('#').unwrap())
-                    .unwrap(),
-                root,
-            ),
-            "anyOf" => rule
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|schema| matches_spend_schema(value, schema, root)),
-            "const" => value == rule,
-            "enum" => rule.as_array().unwrap().contains(value),
-            "type" => {
-                let has_type = |kind: &Value| match kind.as_str().unwrap() {
-                    "object" => value.is_object(),
-                    "array" => value.is_array(),
-                    "string" => value.is_string(),
-                    "number" => value.is_number(),
-                    "integer" => value.as_i64().is_some() || value.as_u64().is_some(),
-                    "boolean" => value.is_boolean(),
-                    "null" => value.is_null(),
-                    kind => panic!("unsupported spend schema type {kind}"),
-                };
-                rule.as_array()
-                    .map_or_else(|| has_type(rule), |kinds| kinds.iter().any(has_type))
-            }
-            "required" => rule
-                .as_array()
-                .unwrap()
-                .iter()
-                .all(|key| value.get(key.as_str().unwrap()).is_some()),
-            "properties" => rule.as_object().unwrap().iter().all(|(key, schema)| {
-                value
-                    .get(key)
-                    .is_none_or(|item| matches_spend_schema(item, schema, root))
-            }),
-            "items" => value.as_array().is_none_or(|items| {
-                items
-                    .iter()
-                    .all(|item| matches_spend_schema(item, rule, root))
-            }),
-            "minimum" => value.as_f64().is_none_or(|v| v >= rule.as_f64().unwrap()),
-            "minItems" => value
-                .as_array()
-                .is_none_or(|v| v.len() as u64 >= rule.as_u64().unwrap()),
-            "maxItems" => value
-                .as_array()
-                .is_none_or(|v| v.len() as u64 <= rule.as_u64().unwrap()),
-            "pattern" if rule == "Z$" => value.as_str().unwrap().ends_with('Z'),
-            "format" if rule == "date-time" => {
-                chrono::DateTime::parse_from_rfc3339(value.as_str().unwrap()).is_ok()
-            }
-            _ => panic!("unsupported spend schema assertion {key}={rule}"),
-        })
 }
 
 #[test]
@@ -3276,7 +3210,7 @@ fn published_spend_files_match_the_golden_envelopes_and_additive_schema() {
         let expected: Value = serde_json::from_str(expected).unwrap();
         for envelope in [&actual, &expected] {
             assert!(
-                matches_spend_schema(&envelope["payload"], &schema, &schema),
+                crate::test_json_schema::matches_schema(&envelope["payload"], &schema, &schema),
                 "{name}"
             );
         }

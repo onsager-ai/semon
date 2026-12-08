@@ -100,7 +100,7 @@ pub(crate) fn record_watermark(
 }
 
 #[cfg(feature = "asi-query")]
-pub(crate) fn spend_publisher(
+fn report_publisher(
     cache: PathBuf,
     machines: Option<PathBuf>,
 ) -> Result<crate::analytics_api::Reports, String> {
@@ -115,21 +115,82 @@ pub(crate) fn spend_publisher(
 }
 
 #[cfg(feature = "asi-query")]
-pub(crate) fn publish_spend(
-    publisher: &crate::analytics_api::Reports,
+#[derive(Clone, Copy)]
+enum Publication {
+    Spend,
+    ContextAlerts,
+}
+
+#[cfg(feature = "asi-query")]
+impl Publication {
+    const ALL: [Self; 2] = [Self::Spend, Self::ContextAlerts];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Spend => "spend",
+            Self::ContextAlerts => "context alert",
+        }
+    }
+
+    fn hour(self, now_ms: i64) -> Option<i64> {
+        match self {
+            Self::Spend => Some(now_ms.div_euclid(crate::analytics_spend_window::HOUR_MS)),
+            Self::ContextAlerts => None,
+        }
+    }
+
+    fn publish(
+        self,
+        publisher: &crate::analytics_api::Reports,
+        root: &Path,
+        lock_wait: Duration,
+        stop: &Stop,
+        mut before_query: impl FnMut() -> bool,
+    ) -> Result<bool, String> {
+        if !before_query() {
+            return Ok(false);
+        }
+        let _lock = WriterLock::acquire_with_wait_until(root, lock_wait, || stop.is_stopped())
+            .map_err(|error| error.to_string())?;
+        let result = match self {
+            Self::Spend => publisher.publish_spend(before_query),
+            Self::ContextAlerts => publisher.publish_context_alerts(before_query),
+        };
+        result.map_err(|error| error.to_string())
+    }
+}
+
+#[cfg(feature = "asi-query")]
+pub(crate) fn publish_requested(
+    requested: [bool; 2],
     root: &Path,
+    cache: PathBuf,
+    machines: Option<PathBuf>,
     lock_wait: Duration,
     stop: &Stop,
-    mut before_query: impl FnMut() -> bool,
-) -> Result<bool, String> {
-    if !before_query() {
-        return Ok(false);
+    complete_at: Option<i64>,
+) -> Result<(), String> {
+    if !requested.contains(&true) {
+        return Ok(());
     }
-    let _lock = WriterLock::acquire_with_wait_until(root, lock_wait, || stop.is_stopped())
-        .map_err(|error| error.to_string())?;
-    publisher
-        .publish_spend(before_query)
-        .map_err(|error| error.to_string())
+    let publisher = report_publisher(cache, machines)?;
+    for (report, requested) in Publication::ALL.into_iter().zip(requested) {
+        if !requested {
+            continue;
+        }
+        let label = report.label();
+        if complete_at.is_none() {
+            return Err(format!(
+                "{label} publication needs a complete materialization"
+            ));
+        }
+        if !report.publish(&publisher, root, lock_wait, stop, || true)? {
+            return Err(format!(
+                "{label} publication needs a matched materialization watermark"
+            ));
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn run_received(
@@ -189,19 +250,17 @@ pub(crate) fn run_received(
         record_watermark(&run.root, args.lock_wait, || stop.is_stopped(), complete_at)
             .map_err(|error| format!("recording materialization watermark: {error}"))?;
         #[cfg(feature = "asi-query")]
-        if args.publish_spend {
-            if complete_at.is_none() {
-                return Err("spend publication needs a complete materialization".into());
-            }
-            let machines = run
-                .machines
+        publish_requested(
+            [args.publish_spend, args.publish_context_alerts],
+            &run.root,
+            run.local.cache.clone(),
+            run.machines
                 .as_ref()
-                .map(|machines| machines.dir().to_owned());
-            let publisher = spend_publisher(run.local.cache.clone(), machines)?;
-            if !publish_spend(&publisher, &run.root, args.lock_wait, &stop, || true)? {
-                return Err("spend publication needs a matched materialization watermark".into());
-            }
-        }
+                .map(|machines| machines.dir().to_owned()),
+            args.lock_wait,
+            &stop,
+            complete_at,
+        )?;
         Ok(())
     }
 }
@@ -262,33 +321,25 @@ fn open_machines(
 
 #[cfg(feature = "asi-query")]
 #[derive(Default)]
-struct SpendSchedule {
+struct PublicationSchedule {
     last_hour: Option<i64>,
     next: Duration,
 }
 
 #[cfg(feature = "asi-query")]
-impl SpendSchedule {
-    fn due(&self, elapsed: Duration, now_ms: i64, materialized: bool) -> bool {
-        elapsed >= self.next
-            || self
-                .last_hour
-                .is_some_and(|hour| hour != Self::hour(now_ms))
-            || (self.last_hour.is_none() && materialized)
+impl PublicationSchedule {
+    fn due(&self, elapsed: Duration, hour: Option<i64>) -> bool {
+        elapsed >= self.next || self.last_hour.is_some_and(|last| Some(last) != hour)
     }
 
-    fn record(&mut self, after_publish: Duration, evaluated_at: i64, published: bool) {
-        self.last_hour = Some(Self::hour(evaluated_at));
+    fn record(&mut self, after_publish: Duration, hour: Option<i64>, published: bool) {
+        self.last_hour = hour;
         let delay = if published {
-            crate::analytics_spend_snapshots::REFRESH_INTERVAL
+            crate::analytics_snapshots::REFRESH_INTERVAL
         } else {
             Duration::from_secs(5)
         };
         self.next = after_publish + delay;
-    }
-
-    fn hour(now_ms: i64) -> i64 {
-        now_ms.div_euclid(crate::analytics_spend_window::HOUR_MS)
     }
 }
 
@@ -626,14 +677,14 @@ impl Materialization<'_> {
         let mut sweep_started = 0;
         let mut sweep_clean = true;
         #[cfg(feature = "asi-query")]
-        let publisher = spend_publisher(
+        let publisher = report_publisher(
             self.local.cache.clone(),
             self.machines
                 .as_ref()
                 .map(|machines| machines.dir().to_owned()),
         )?;
         #[cfg(feature = "asi-query")]
-        let mut spend_schedule = SpendSchedule::default();
+        let mut schedules = Publication::ALL.map(|_| PublicationSchedule::default());
 
         while !stop.is_stopped() {
             progress.notifier.watchdog("checking inputs");
@@ -804,17 +855,19 @@ impl Materialization<'_> {
                 Err(error) => return Err(format!("recording materialization watermark: {error}")),
             };
             #[cfg(feature = "asi-query")]
-            {
-                let now_ms = SystemClock.now_ms();
-                let elapsed = started.elapsed();
-                if !watermark_deferred
-                    && next_sessions != Duration::ZERO
-                    && spend_schedule.due(elapsed, now_ms, complete_at.is_some())
-                {
-                    // Let the spend schedule retry contention without blocking input checks.
+            if !watermark_deferred && next_sessions != Duration::ZERO {
+                for (report, schedule) in Publication::ALL.into_iter().zip(&mut schedules) {
+                    let hour = report.hour(SystemClock.now_ms());
+                    if (matches!(report, Publication::ContextAlerts) && more_work)
+                        || !schedule.due(started.elapsed(), hour)
+                    {
+                        continue;
+                    }
+                    let label = report.label();
+                    // Let the schedules retry contention without blocking input checks.
                     let result =
-                        publish_spend(&publisher, &self.root, Duration::ZERO, stop, || {
-                            progress.before_work(stop, "publishing spend snapshots");
+                        report.publish(&publisher, &self.root, Duration::ZERO, stop, || {
+                            progress.before_work(stop, &format!("publishing {label} snapshots"));
                             !stop.is_stopped()
                         });
                     let after_publish = started.elapsed();
@@ -822,12 +875,12 @@ impl Materialization<'_> {
                         Ok(published) => published,
                         Err(error) => {
                             eprintln!(
-                                "semon analytics materialize: spend publication failed: {error}"
+                                "semon analytics materialize: {label} publication failed: {error}"
                             );
                             false
                         }
                     };
-                    spend_schedule.record(after_publish, now_ms, published);
+                    schedule.record(after_publish, hour, published);
                 }
             }
             if ran_sessions && !watermark_deferred && !stop.is_stopped() {
@@ -1699,30 +1752,32 @@ mod tests {
     #[cfg(feature = "asi-query")]
     #[test]
     fn spend_schedule_coalesces_periodic_publication_and_utc_rollover() {
-        let mut schedule = SpendSchedule::default();
+        let mut schedule = PublicationSchedule::default();
+        let hour = |time| Publication::Spend.hour(time);
         let midnight = 86_400_000;
-        assert!(schedule.due(Duration::ZERO, midnight - 60_000, false));
-        schedule.record(Duration::ZERO, midnight - 60_000, true);
-        assert!(!schedule.due(Duration::from_secs(30), midnight - 30_000, true));
-        assert!(schedule.due(Duration::from_secs(60), midnight, true));
-        schedule.record(Duration::from_secs(60), midnight, true);
-        assert!(!schedule.due(Duration::from_secs(300), midnight + 240_000, true));
-        assert!(schedule.due(Duration::from_secs(360), midnight + 300_000, false));
+        assert!(schedule.due(Duration::ZERO, hour(midnight - 60_000)));
+        schedule.record(Duration::ZERO, hour(midnight - 60_000), true);
+        assert!(!schedule.due(Duration::from_secs(30), hour(midnight - 30_000)));
+        assert!(schedule.due(Duration::from_secs(60), hour(midnight)));
+        schedule.record(Duration::from_secs(60), hour(midnight), true);
+        assert!(!schedule.due(Duration::from_secs(300), hour(midnight + 240_000)));
+        assert!(schedule.due(Duration::from_secs(360), hour(midnight + 300_000)));
     }
 
     #[cfg(feature = "asi-query")]
     #[test]
     fn spend_schedule_backs_off_from_completion_and_preserves_render_hour() {
-        let mut schedule = SpendSchedule::default();
+        let mut schedule = PublicationSchedule::default();
+        let hour = |time| Publication::Spend.hour(time);
         let midnight = 86_400_000;
         let evaluated_at = midnight - 10_000;
         let after_publish = Duration::from_secs(20);
 
-        schedule.record(after_publish, evaluated_at, false);
-        assert!(!schedule.due(after_publish, midnight - 1, true));
-        assert!(!schedule.due(Duration::from_secs(24), midnight - 1, false));
-        assert!(schedule.due(Duration::from_secs(25), midnight - 1, false));
-        assert!(schedule.due(after_publish, midnight, false));
+        schedule.record(after_publish, hour(evaluated_at), false);
+        assert!(!schedule.due(after_publish, hour(midnight - 1)));
+        assert!(!schedule.due(Duration::from_secs(24), hour(midnight - 1)));
+        assert!(schedule.due(Duration::from_secs(25), hour(midnight - 1)));
+        assert!(schedule.due(after_publish, hour(midnight)));
     }
 
     fn local_options(directory: &Path) -> Options {

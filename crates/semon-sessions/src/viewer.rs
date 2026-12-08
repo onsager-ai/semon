@@ -407,6 +407,7 @@ pub struct ViewerSpend {
 /// Curated analytics reports supplied by the HTTP host.
 pub trait ViewerAnalytics: Send + Sync {
     fn spend(&self, params: &BTreeMap<String, String>) -> Result<ViewerSpend, Value>;
+    fn context_alerts(&self, params: &BTreeMap<String, String>) -> Result<Value, Value>;
     fn completeness(&self) -> Result<Value, Value>;
     fn checkpoints(&self) -> Result<Value, Value>;
     fn owner_interactions(&self, days: u32, host: Option<&str>) -> Result<Value, Value>;
@@ -418,7 +419,7 @@ pub trait ViewerAnalytics: Send + Sync {
 /// embedding [`ViewerCore`] sends them too: the page relies on this CSP (no
 /// inline script or style), nothing it serves may be framed, and every body
 /// is exactly the type it is sent as. Responses use `no-store` by default.
-/// Attachment images and authenticated spend snapshots specify their own
+/// Attachment images and authenticated analytics snapshots specify their own
 /// cache policy.
 pub const SECURITY_HEADERS: [(&str, &str); 5] = [
     ("Cache-Control", "no-store"),
@@ -890,6 +891,7 @@ fn asi_reply(result: Result<Value, Value>) -> ViewerReply {
 const ASI_BODY_LIMIT: usize = 512 * 1024;
 const OWNER_INTERACTIONS_PATH: &str = "/api/analytics/owner-interactions";
 const CHECKPOINTS_PATH: &str = "/api/analytics/checkpoints";
+const CONTEXT_ALERTS_PATH: &str = "/api/analytics/context-alerts";
 const TASKS_PATH: &str = "/api/analytics/tasks";
 const COMMUNICATION_PATH: &str = "/api/analytics/communication";
 
@@ -1067,7 +1069,7 @@ impl Viewer {
         }
         if matches!(
             path,
-            "/api/analytics/spend" | TASKS_PATH | COMMUNICATION_PATH
+            "/api/analytics/spend" | CONTEXT_ALERTS_PATH | TASKS_PATH | COMMUNICATION_PATH
         ) {
             let params = analytics_params(query)?;
             let analytics = self.analytics.as_ref().ok_or_else(unavailable)?;
@@ -1076,6 +1078,7 @@ impl Viewer {
                     let spend = analytics.spend(&params)?;
                     return Ok(analytics_json(spend.body, spend.published));
                 }
+                CONTEXT_ALERTS_PATH => analytics.context_alerts(&params),
                 TASKS_PATH => analytics.tasks(&params),
                 COMMUNICATION_PATH => analytics.communication(&params),
                 _ => unreachable!(),
@@ -1164,6 +1167,7 @@ impl Viewer {
                 path,
                 "/api/analytics/spend"
                     | "/api/analytics/completeness"
+                    | CONTEXT_ALERTS_PATH
                     | OWNER_INTERACTIONS_PATH
                     | CHECKPOINTS_PATH
                     | TASKS_PATH

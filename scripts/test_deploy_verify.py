@@ -293,6 +293,59 @@ class ProbeTests(unittest.TestCase):
                                   cold_spend_timeout=1, cold_spend_budget_ms=100)
         self.assertEqual(clock.sleeps, [])
 
+    def test_cold_context_alert_latency_is_excluded_from_cold_spend_budget(self):
+        clock = Clock()
+        cpu_usec = 1000
+
+        def verify_context(*args, **kwargs):
+            nonlocal cpu_usec
+            clock.now += 0.150
+            cpu_usec += 8000
+
+        def verify_cold_spend(*args, **kwargs):
+            nonlocal cpu_usec
+            clock.now += 0.020
+            cpu_usec += 3200
+
+        with patch.object(deploy, "time", clock), \
+                patch.object(deploy, "read_cpu_usage_usec", side_effect=lambda _: cpu_usec), \
+                patch.object(deploy, "verify_context_alerts", side_effect=verify_context), \
+                patch.object(deploy, "verify_spend", side_effect=verify_cold_spend):
+            cold_ms, cold_cpu_ms = deploy.wait_ready(
+                Mock(return_value=b'{"queryWorkerReady":true}'), ready_timeout=5, probe_timeout=3,
+                cold_context_alerts_timeout=1, cold_spend_timeout=1,
+                cold_spend_budget_ms=100, cpu_stat=Path("cpu.stat"),
+            )
+
+        self.assertAlmostEqual(cold_ms, 20)
+        self.assertAlmostEqual(cold_cpu_ms, 3.2)
+
+    def test_cold_context_alert_timeout_is_unclamped_after_worker_ready(self):
+        clock = Clock()
+        context_calls = 0
+
+        def verify_context(*args, **kwargs):
+            nonlocal context_calls
+            context_calls += 1
+            clock.now += 10
+            self.assertNotIn("deadline", kwargs)
+
+        def verify_cold_spend(*args, **kwargs):
+            clock.now += 0.020
+
+        with patch.object(deploy, "time", clock), \
+                patch.object(deploy, "verify_context_alerts", side_effect=verify_context), \
+                patch.object(deploy, "verify_spend", side_effect=verify_cold_spend):
+            cold_ms, _ = deploy.wait_ready(
+                Mock(return_value=b'{"queryWorkerReady":true}'), ready_timeout=5, probe_timeout=3,
+                cold_context_alerts_timeout=1, cold_spend_timeout=1,
+                cold_spend_budget_ms=100,
+            )
+
+        self.assertEqual(context_calls, 1)
+        self.assertEqual(clock.sleeps, [])
+        self.assertAlmostEqual(cold_ms, 20)
+
     def test_readiness_polls_until_worker_is_ready(self):
         clock = Clock()
         with patch.object(deploy, "build_opener"), patch.object(deploy, "time", clock):
@@ -395,6 +448,59 @@ class SpendTests(unittest.TestCase):
         probe.return_value = json.dumps(body).encode()
         with self.assertRaisesRegex(deploy.DeployError, "stale fields"):
             deploy.verify_spend(probe, RANGE, 5)
+
+
+class ContextAlertsTests(unittest.TestCase):
+    def fixture(self, window="24h"):
+        directory = Path(__file__).resolve().parents[1] / "docs/reference/fixtures/context-alerts-v1"
+        return json.loads((directory / f"{window}-utc.json").read_text())["payload"]
+
+    def test_optional_probes_cover_cold_read_and_canonical_and_live_forms(self):
+        calls = []
+
+        def probe(path, **options):
+            calls.append((path, options))
+            if path == deploy.CHECKPOINTS:
+                return b'{"queryWorkerReady":true}'
+            if options.get("expected_status") == 403:
+                return b""
+            payload = self.fixture("7d" if path.endswith("7d") else "24h")
+            if path.endswith("limit=100"):
+                payload["served_from"] = "live_query"
+            return json.dumps(payload).encode()
+
+        deploy.wait_ready(probe, 5, 5, cold_context_alerts_timeout=1)
+        self.assertEqual([path for path, _ in calls], [deploy.CHECKPOINTS, deploy.CONTEXT_ALERTS])
+        self.assertEqual(calls[1][1]["timeout_secs"], 1)
+        calls.clear()
+        deploy.verify_context_alert_routes(probe, 5)
+        self.assertEqual(calls, [
+            (deploy.CONTEXT_ALERTS, {"timeout_secs": 5, "cache_control": "max-age=300"}),
+            (deploy.CONTEXT_ALERTS + "?window=24h", {"timeout_secs": 5, "cache_control": "max-age=300"}),
+            (deploy.CONTEXT_ALERTS + "?window=7d", {"timeout_secs": 5, "cache_control": "max-age=300"}),
+            (deploy.CONTEXT_ALERTS, {"timeout_secs": 5, "expected_status": 403, "bearer": False}),
+            (deploy.CONTEXT_ALERTS + "?t=invalid", {"timeout_secs": 5, "expected_status": 403}),
+            (deploy.CONTEXT_ALERTS + "?limit=100", {"timeout_secs": 5, "cache_control": "no-store"}),
+        ])
+
+    def test_rejects_stale_fallback_and_wrong_window(self):
+        report = self.fixture()
+        report["stale"] = True
+        probe = Mock(return_value=json.dumps(report).encode())
+        with self.assertRaisesRegex(deploy.DeployError, "stale or has invalid freshness"):
+            deploy.verify_context_alerts(probe, deploy.CONTEXT_ALERTS, 1, "24h")
+        report["stale"] = False
+        report["window"]["end"] = report["evaluated_at"]
+        probe.return_value = json.dumps(report).encode()
+        with self.assertRaisesRegex(deploy.DeployError, "incorrect declared bounds"):
+            deploy.verify_context_alerts(probe, deploy.CONTEXT_ALERTS, 1, "24h")
+
+    def test_anonymous_probe_omits_authorization(self):
+        with patch.object(deploy, "build_opener"):
+            probe = deploy.HttpProbe(BASE, TOKEN)
+            probe.opener.open.side_effect = http_error(403, b"{}")
+            probe(deploy.CONTEXT_ALERTS, expected_status=403, bearer=False)
+            self.assertIsNone(probe.opener.open.call_args.args[0].get_header("Authorization"))
 
 
 class ReceiverCpuTests(unittest.TestCase):
@@ -1234,6 +1340,48 @@ class SeedFirstTests(unittest.TestCase):
             "canonical_spend_ms": {"reads": 5, "min": 5.0, "p50": 5.0, "max": 5.0},
             "canonical_spend_cpu_ms": {"reads": 5, "min": 1.0, "p50": 3.0, "max": 5.0},
         })
+
+    def test_seed_first_enables_cold_context_alert_probe_when_requested(self):
+        args = deploy.parse_args([*self.args, "--verify-context-alerts"])
+        probe = Mock(return_value=b"{}", token=TOKEN)
+        with (
+            patch.object(deploy, "restart"),
+            patch.object(deploy, "wait_seed", return_value=self.PUBLICATION),
+            patch.object(deploy, "wait_ready", return_value=(25.0, None)) as wait_ready,
+            patch.object(deploy, "verify_receive"),
+            patch.object(deploy, "verify_spend"),
+            patch.object(deploy, "verify_running_binary"),
+            patch.object(deploy, "verify_push_inactive"),
+            patch.object(deploy, "receiver_cpu_stat", return_value=Path("cpu.stat")),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            deploy.seed_cutover(args, probe, RANGE, {})
+
+        self.assertEqual(wait_ready.call_args.kwargs["cold_context_alerts_timeout"],
+                         args.cold_spend_timeout)
+
+    def test_cutover_enables_cold_context_alert_probe_when_requested(self):
+        args = deploy.parse_args([*self.args[:-3], "--verify-context-alerts"])
+        probe = Mock(token=TOKEN)
+        with (
+            patch.object(deploy, "swap"),
+            patch.object(deploy, "restart"),
+            patch.object(deploy, "wait_ready", return_value=(25.0, None)) as wait_ready,
+            patch.object(deploy, "verify_receive"),
+            patch.object(deploy, "unit_properties", return_value={"InvocationID": "example"}),
+            patch.object(deploy, "verify_running_binary"),
+            patch.object(deploy, "verify_push_inactive"),
+            patch.object(deploy, "wait_sweep"),
+            patch.object(deploy, "verify_spend"),
+            patch.object(deploy, "verify_context_alerts"),
+            patch.object(deploy, "verify_active"),
+            patch.object(deploy, "verify_restarts"),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            deploy.cutover(args, probe)
+
+        self.assertEqual(wait_ready.call_args.kwargs["cold_context_alerts_timeout"],
+                         args.cold_spend_timeout)
 
     def test_seed_first_measures_cpu_for_cold_and_repeated_spend_reads(self):
         status, _, output, errors = self.run_cutover(measure_cpu=True)
