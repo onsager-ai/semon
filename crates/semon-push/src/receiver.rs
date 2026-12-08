@@ -427,6 +427,19 @@ impl Receiver {
         }
     }
 
+    /// Settles a reservation against the bytes actually retained. Growth
+    /// beyond the reservation is counted even when the write has already
+    /// passed the configured cap.
+    fn settle_reserved(&self, machine: &str, reserved: u64, retained: u64) {
+        if retained > reserved {
+            let mut usage = self.usage();
+            let used = usage.entry(machine.to_owned()).or_default();
+            *used = used.saturating_add(retained - reserved);
+        } else {
+            self.release(machine, reserved - retained);
+        }
+    }
+
     /// Runs `write` with `grow` bytes reserved for `machine`: they stay
     /// counted, and `shrink` bytes are released, only if it changed the copy.
     ///
@@ -578,7 +591,9 @@ impl Receiver {
         }
 
         let target = self.machine_dir(machine).join(root).join(path);
-        with_received_file_lock(&target, || self.write_append(machine, request, &bytes))
+        with_received_file_lock(&target, || {
+            self.write_append(machine, request, &bytes, manifest)
+        })
     }
 
     /// Applies a checked append, holding its file's lock.
@@ -587,6 +602,7 @@ impl Receiver {
         machine: &str,
         request: &Append,
         bytes: &[u8],
+        manifest: bool,
     ) -> Result<Reply, Refusal> {
         let mut parts = vec![MACHINES_DIR, machine, request.root.as_str()];
         parts.extend(request.path.split('/'));
@@ -730,10 +746,8 @@ impl Receiver {
                 } else {
                     0
                 };
-                self.release(
-                    machine,
-                    reservation.saturating_add(archive_reservation.saturating_sub(retained)),
-                );
+                self.release(machine, reservation);
+                self.settle_reserved(machine, archive_reservation, retained);
                 return Err(error);
             }
         }
@@ -746,7 +760,7 @@ impl Receiver {
         } else {
             0
         };
-        self.release(machine, archive_reservation.saturating_sub(archive_growth));
+        self.settle_reserved(machine, archive_reservation, archive_growth);
         let mut mutated = false;
         let outcome = (|| -> Result<(), Refusal> {
             if write_interim {
@@ -1173,7 +1187,11 @@ impl Receiver {
 }
 
 fn replace_manifest(parent: &Path, name: &str, bytes: &[u8]) -> Result<(), Failed> {
-    let old = fs::read(parent.join(name)).ok();
+    let old = match fs::read(parent.join(name)) {
+        Ok(bytes) => Some(bytes),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error.into()),
+    };
     match replace_file(parent, name, bytes) {
         Err(failure) if failure.changed => {
             let restored = match old {
@@ -1592,7 +1610,7 @@ fn replace_file(parent: &Path, name: &str, bytes: &[u8]) -> Result<(), Failed> {
                 return Err(io::Error::last_os_error());
             }
             renamed = true;
-            return directory.sync_all();
+            return sync_directory_fd(&directory);
         }
         #[cfg(not(unix))]
         {
@@ -1632,13 +1650,22 @@ fn rename_nofollow_parent(parent: &Path, temporary: &Path, name: &str) -> io::Re
 
 /// Makes a directory's entries durable.
 fn sync_dir(dir: &Path) -> io::Result<()> {
-    #[cfg(test)]
-    {
-        if take_fault(|fault| fault == Fault::SyncDir).is_some() {
-            return Err(io::Error::other("an injected directory sync failure"));
-        }
-    }
+    check_sync_dir_fault()?;
     sync_dir_now(dir)
+}
+
+#[cfg(unix)]
+fn sync_directory_fd(directory: &File) -> io::Result<()> {
+    check_sync_dir_fault()?;
+    directory.sync_all()
+}
+
+fn check_sync_dir_fault() -> io::Result<()> {
+    #[cfg(test)]
+    if take_fault(|fault| fault == Fault::SyncDir).is_some() {
+        return Err(io::Error::other("an injected directory sync failure"));
+    }
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -2288,6 +2315,24 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn memory_manifest_sync_dir_failure_restores_the_prior_manifest() {
+        let (_dir, receiver) = receiver();
+        let prior = br#"{"version":1,"generated_at":"2026-12-08T12:00:00Z","redactor_version":1,"entries":[]}"#;
+        let replacement = br#"{"version":1,"generated_at":"2026-12-08T12:01:00Z","redactor_version":1,"entries":[]}"#;
+        assert_eq!(
+            receiver
+                .append("laptop", &memory_append("manifest.json", prior))
+                .status,
+            200
+        );
+
+        FAULT.with(|fault| fault.set(Some(Fault::SyncDir)));
+        let reply = receiver.append("laptop", &memory_append("manifest.json", replacement));
+        assert_eq!(reply.status, 500, "{reply:?}");
+        assert_eq!(copy(&receiver, "laptop", "memory/manifest.json"), prior);
+    }
+
+    #[test]
     fn memory_quota_counts_memory_files_and_memory_archive_chains() {
         let (dir, receiver) = receiver();
         assert_eq!(
@@ -2341,18 +2386,12 @@ pub(super) mod tests {
     #[test]
     fn memory_replace_does_not_create_native_generation_markers() {
         let (_dir, receiver) = receiver();
-        assert_eq!(
-            receiver
-                .append("laptop", &memory_append("claude/p/a.md", b"first"))
-                .status,
-            200
-        );
-        assert_eq!(
-            receiver
-                .append("laptop", &memory_append("claude/p/a.md", b"second"))
-                .status,
-            200
-        );
+        let mut first = memory_append("claude/p/a.md", b"first");
+        first.generation = Some("a".repeat(32));
+        assert_eq!(receiver.append("laptop", &first).status, 200);
+        let mut second = memory_append("claude/p/a.md", b"second");
+        second.generation = Some("b".repeat(32));
+        assert_eq!(receiver.append("laptop", &second).status, 200);
         assert!(
             !receiver
                 .machine_dir("laptop")
