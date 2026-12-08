@@ -5,7 +5,7 @@
     GROUP BY period
 ), compacted AS MATERIALIZED (
     SELECT epoch_ms(p.ms - (((p.ms - $9) % $10 + $10) % $10)) AS ts,
-           p.ts < (SELECT max(ends) FROM calendar WHERE period = 'prior') AS before_prior_cutoff,
+           coalesce(p.ts < prior_cutoff, false) AS before_prior_cutoff,
            CASE WHEN p.ts >= today THEN 'today' WHEN p.ts >= today - INTERVAL '7 days' THEN 'week' END AS legacy,
            if(legacy IS NOT NULL AND p.cache_unknown, p.dt, NULL) AS kiro_dt,
            CASE WHEN legacy = 'today' THEN date_trunc('hour', p.ts) END AS utc_hour,
@@ -28,6 +28,7 @@
                calls := count(*), latest_ms := max(p.ms)
            ) AS cost
     FROM spend_facts p CROSS JOIN bounds
+        CROSS JOIN (SELECT max(ends) AS prior_cutoff FROM calendar WHERE period = 'prior')
     WHERE p.ts < now_utc AND p.dt IN (SELECT unnest(detail_dates) FROM spend_settings)
     GROUP BY ALL
 ), slices AS MATERIALIZED (

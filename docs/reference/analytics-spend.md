@@ -138,8 +138,8 @@ chronological order and marks the in-progress bucket `partial`.
 `window.by_scope` and `window.by_harness_model` include
 `prior_exact_usd` for comparisons across the two intervals. For `range=today`,
 `window.prior_comparable` and `prior_exact_usd` cover yesterday from local
-midnight through the same elapsed time as `as_of`, capped at today's local
-midnight across daylight-saving transitions. Multi-day ranges and explicit
+midnight through the same elapsed time since local midnight as `as_of`, capped
+at today's local midnight across daylight-saving transitions. Multi-day ranges and explicit
 dates compare full prior calendar intervals. Daily averages on window rows use
 the seven calendar dates immediately before the requested interval.
 
@@ -155,13 +155,6 @@ last covers the seven completed UTC dates and reports `days: 7` and a
 `daily_avg` calculated across all seven days, including days with no usage.
 The top-level calendar window resolves its start and end in the requested
 timezone and clips the end to `as_of`. Bounds are rendered as UTC timestamps.
-
-## Changelog
-
-- Fixed `window.prior_comparable` and row `prior_exact_usd` for `range=today`:
-  they previously included all of yesterday by mistake and now stop at the same
-  elapsed local time as `as_of`. The `semon-analytics-spend/v2` schema is
-  unchanged.
 
 `verified_usd` sums exact metered spend. `estimate_usd` sums the metered proxy
 and subscription list-price parts of `estimate_components`. `combined_usd`
@@ -249,6 +242,11 @@ The root `overlay_as_of` reports when the applied gateway sample was fetched.
 
 ## v2 changelog
 
+- Fixed `window.prior_comparable` and `prior_exact_usd` for `range=today`, which
+  previously covered the full 24-hour calendar day of yesterday by mistake.
+  They now cover yesterday from local midnight through the same elapsed time
+  since local midnight as `as_of`, capped at today's local midnight across DST
+  transitions. The `semon-analytics-spend/v2` schema is unchanged.
 - Spend periods and buckets use half-open `[start, end)` membership. An event
   exactly at the start is included, and an event exactly at the end is
   excluded. At an exact hour boundary, the next zero-length bucket is omitted.

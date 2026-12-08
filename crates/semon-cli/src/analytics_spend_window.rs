@@ -503,7 +503,23 @@ mod tests {
                 .max()
                 .unwrap();
             assert_eq!(current_end - current_start, current_hours * HOUR_MS);
-            window.clamp_today_prior(current_start + 26 * HOUR_MS);
+            let mut interior = window.clone();
+            interior.clamp_today_prior(current_start + 5 * HOUR_MS);
+            assert_eq!(
+                interior
+                    .buckets
+                    .iter()
+                    .filter(|bucket| bucket.period == "prior")
+                    .map(|bucket| bucket.end)
+                    .max(),
+                Some(prior_start + 5 * HOUR_MS)
+            );
+            let elapsed = if current_day.starts_with("2026-03-09") {
+                23 * HOUR_MS + HOUR_MS / 2
+            } else {
+                24 * HOUR_MS + HOUR_MS / 2
+            };
+            window.clamp_today_prior(current_start + elapsed);
             assert_eq!(
                 window
                     .buckets

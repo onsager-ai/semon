@@ -1817,6 +1817,7 @@ fn spend_request_at(
 ) -> Request {
     let now = clock.as_of;
     let mut window = window.clone();
+    let (phase, grain) = window.compaction_grid();
     window.clamp_today_prior(clock.as_of);
     let projected = has_usage_rollups(manifest);
     let today = clock.today();
@@ -1901,7 +1902,6 @@ fn spend_request_at(
                     json_array(verified, proxy, subscription, low, high, tokens, unpriced, priced, missing)
                 )::VARCHAR FROM hourly_ranked",
         );
-    let (phase, grain) = window.compaction_grid();
     let mut params = vec![
         json!(now),
         json!(inputs.hosts.to_string()),
