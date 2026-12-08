@@ -77,14 +77,15 @@ fn commit(
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )?;
     db.pragma_update(None, "synchronous", "EXTRA")?;
-    let page_bytes: u64 = db.pragma_query_value(None, "page_size", |row| row.get(0))?;
-    if allowance < page_bytes {
+    let page_bytes: i64 = db.pragma_query_value(None, "page_size", |row| row.get(0))?;
+    if page_bytes <= 0 || allowance < page_bytes as u64 {
         return Err(rusqlite::Error::SqliteFailure(
             rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_FULL),
             None,
         ));
     }
-    db.pragma_update(None, "max_page_count", allowance / page_bytes)?;
+    let max_pages = i64::try_from(allowance / page_bytes as u64).unwrap_or(i64::MAX);
+    db.pragma_update(None, "max_page_count", max_pages.max(1))?;
     let tx = db.transaction()?;
     tx.execute_batch(
         "CREATE TABLE IF NOT EXISTS runs (run_id TEXT PRIMARY KEY, row TEXT NOT NULL) WITHOUT ROWID;
