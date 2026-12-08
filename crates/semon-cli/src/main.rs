@@ -36,6 +36,7 @@ mod lane_health;
 mod materialize;
 mod push_service;
 mod sd_notify;
+mod search_index;
 #[cfg(all(test, feature = "asi-query"))]
 mod test_json_schema;
 mod thermal;
@@ -81,6 +82,7 @@ enum Command {
     Token(Vec<String>),
     Unpair(Vec<String>),
     Receive(ReceiveArgs),
+    SearchIndex(search_index::Args),
     Query(QueryArgs),
     #[cfg(feature = "asi-query")]
     AsiQuery(AsiQueryArgs),
@@ -311,6 +313,7 @@ enum ReceiveArgs {
     Serve {
         options: semon_push::serve::ServeOptions,
         owner_log_config: Option<PathBuf>,
+        search_config: Option<PathBuf>,
         public_urls: Vec<String>,
         include_local: bool,
         analytics: AnalyticsSettings,
@@ -356,6 +359,7 @@ fn parse_args() -> Result<Command, String> {
         Some("pair") => Ok(Command::Pair(arguments.collect())),
         Some("unpair") => Ok(Command::Unpair(arguments.collect())),
         Some("receive") => parse_receive_args(arguments).map(Command::Receive),
+        Some("search-index") => search_index::parse(arguments).map(Command::SearchIndex),
         Some("query") => parse_query_command(arguments),
         Some("analytics") => parse_analytics_args(arguments),
         Some("pricing") => parse_pricing_args(arguments),
@@ -1750,6 +1754,7 @@ fn parse_receive_args(arguments: impl Iterator<Item = String>) -> Result<Receive
     let mut listen = semon_push::serve::DEFAULT_LISTEN.to_owned();
     let mut max_bytes = semon_push::receiver::DEFAULT_MAX_BYTES;
     let mut owner_log_config = None;
+    let mut search_config = None;
     let mut query_workers = 2;
     while let Some(argument) = arguments.next() {
         let mut value = || {
@@ -1762,6 +1767,7 @@ fn parse_receive_args(arguments: impl Iterator<Item = String>) -> Result<Receive
             "--listen" => listen = value()?,
             "--max-bytes" => max_bytes = parse_size(&value()?)?,
             "--owner-log-config" => owner_log_config = Some(value()?.into()),
+            "--search-config" => search_config = Some(value()?.into()),
             "--public-url" => {
                 let origin = semon_push::read_token::public_origin(&value()?)?;
                 if !public_urls.contains(&origin) {
@@ -1795,6 +1801,7 @@ fn parse_receive_args(arguments: impl Iterator<Item = String>) -> Result<Receive
     Ok(ReceiveArgs::Serve {
         options,
         owner_log_config,
+        search_config,
         public_urls,
         include_local,
         analytics,
@@ -1838,6 +1845,7 @@ fn run_receive(args: ReceiveArgs) -> Result<(), String> {
         ReceiveArgs::Serve {
             options,
             owner_log_config,
+            search_config,
             public_urls,
             include_local,
             analytics,
@@ -1850,6 +1858,11 @@ fn run_receive(args: ReceiveArgs) -> Result<(), String> {
             let server = semon_push::serve::Server::bind(&options)?;
             let server = if let Some(path) = owner_log_config {
                 server.with_owner_log(&path)?
+            } else {
+                server
+            };
+            let server = if let Some(path) = search_config {
+                server.with_search(&path)?
             } else {
                 server
             };
@@ -1938,9 +1951,10 @@ fn should_start_pricing_refresh(command: &Command) -> bool {
 }
 
 fn run(command: Command) -> Result<(), String> {
-    // Read-only reports use the published ASI snapshot without pricing initialization.
+    // Reports and the separate search writer do not initialize pricing.
     let command = match command {
         Command::Coverage(args) => return run_coverage(args),
+        Command::SearchIndex(args) => return search_index::run(args),
         Command::EvalExtractor { t3_db, ids, json } => {
             let result =
                 semon_sessions::eval_extractor(&t3_db, &ids).map_err(|error| error.to_string())?;
@@ -2089,7 +2103,8 @@ fn run(command: Command) -> Result<(), String> {
             println!("analytics prices published: generation={generation}");
             Ok(())
         }
-        Command::Coverage(_)
+        Command::SearchIndex(_)
+        | Command::Coverage(_)
         | Command::EvalExtractor { .. }
         | Command::AnalyticsReport(_)
         | Command::Export(_)
@@ -2099,7 +2114,7 @@ fn run(command: Command) -> Result<(), String> {
         | Command::BackfillPricing { .. }
         | Command::DurableAdd { .. }
         | Command::DurableBackup { .. } => {
-            unreachable!("analytics command returns before pricing initialization")
+            unreachable!("command returns before pricing initialization")
         }
         Command::Mcp(home) => run_mcp(&home),
         Command::ArchivePrune {
@@ -3667,8 +3682,10 @@ fn usage() -> String {
         .chain(["proc"])
         .collect::<Vec<_>>()
         .join(",");
-    format!("Usage: semon receive --dir DIR [--listen ADDR] [--public-url https://HOST]... [--max-bytes SIZE] [--owner-log-config PATH] [--include-local] [--cache PATH] [--lane-map PATH] [--triage-dir PATH] [--query-workers N]\n\
+    let search_index_usage = search_index::USAGE;
+    format!("Usage: semon receive --dir DIR [--listen ADDR] [--public-url https://HOST]... [--max-bytes SIZE] [--owner-log-config PATH] [--search-config PATH] [--include-local] [--cache PATH] [--lane-map PATH] [--triage-dir PATH] [--query-workers N]\n\
          --query-workers sets the warm analytics query limit on Unix with asi-query (1 to 4, default 2).\n\
+         {search_index_usage}\n\
          Usage: semon pair --dir DIR\n\
          Usage: semon pair URL CODE [--owner-log-targets PATH]\n\
          Usage: semon unpair [MACHINE_ID --dir DIR]\n\
@@ -3821,6 +3838,7 @@ mod tests {
         let receive = Command::Receive(ReceiveArgs::Serve {
             options: semon_push::serve::ServeOptions::new(PathBuf::new()),
             owner_log_config: None,
+            search_config: None,
             public_urls: Vec::new(),
             include_local: false,
             analytics: AnalyticsSettings::default(),
@@ -4209,6 +4227,8 @@ mod tests {
             "5G",
             "--owner-log-config",
             "/state/owner-log.json",
+            "--search-config",
+            "/state/search.json",
             "--cache",
             "/state/index.json",
             "--lane-map",
@@ -4217,6 +4237,7 @@ mod tests {
         let ReceiveArgs::Serve {
             options,
             owner_log_config,
+            search_config,
             public_urls,
             include_local,
             analytics,
@@ -4231,6 +4252,10 @@ mod tests {
             Some(Path::new("/state/owner-log.json"))
         );
         assert_eq!(options.dir, Path::new("/unused"));
+        assert_eq!(
+            search_config.as_deref(),
+            Some(Path::new("/state/search.json"))
+        );
         assert_eq!(options.listen.to_string(), "127.0.0.1:8736");
         assert_eq!(
             public_urls,

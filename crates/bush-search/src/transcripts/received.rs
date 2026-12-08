@@ -9,8 +9,11 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use semon_push::wire::{HEAD_BYTES, head_sha256, is_generation};
-use semon_sessions::{open_read_only_input, sealed::LogFile};
+use semon_sessions::{
+    open_read_only_input,
+    received_generation::{HEAD_BYTES, head_sha256, is_generation},
+    sealed::LogFile,
+};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
