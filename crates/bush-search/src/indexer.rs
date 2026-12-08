@@ -20,6 +20,7 @@ pub struct IndexerConfig {
     pub database: PathBuf,
     pub transcripts: IndexOptions,
     pub scan_interval: Duration,
+    pub kb_dir: Option<PathBuf>,
 }
 
 const CHECK_INTERVAL: Duration = Duration::from_millis(100);
@@ -54,7 +55,7 @@ pub fn run_indexer_loop(
     let mut db = schema::open(&config.database)?;
     let mut paused = false;
     loop {
-        let pace = |delay| {
+        let mut pace = |delay| {
             wait(delay, shutdown, &mut on_tick)?;
             loop {
                 let reading = thermal_check().filter(|value| value.is_finite());
@@ -72,7 +73,7 @@ pub fn run_indexer_loop(
                 wait(THERMAL_POLL_INTERVAL, shutdown, &mut on_tick)?;
             }
         };
-        if let Err(error) = index_pass(&mut db, &config.transcripts, pace) {
+        if let Err(error) = index_pass(&mut db, &config.transcripts, &mut pace) {
             if shutdown.load(Ordering::Acquire)
                 && error
                     .downcast_ref::<io::Error>()
@@ -81,6 +82,15 @@ pub fn run_indexer_loop(
                 return Ok(());
             }
             return Err(error);
+        }
+        if let Some(dir) = &config.kb_dir {
+            if let Err(error) = pace(Duration::ZERO) {
+                if shutdown.load(Ordering::Acquire) && error.kind() == io::ErrorKind::Interrupted {
+                    return Ok(());
+                }
+                return Err(error.into());
+            }
+            crate::kb::index_kb_dir(&mut db, &config.transcripts.local_host, Some(dir))?;
         }
         if wait(config.scan_interval, shutdown, &mut on_tick).is_err() {
             return Ok(());

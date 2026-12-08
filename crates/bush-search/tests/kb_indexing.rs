@@ -88,6 +88,23 @@ fn skips_omitted_and_missing_directories_and_retains_unavailable_snapshot() {
 }
 
 #[test]
+fn unreadable_markdown_marks_existing_kb_cursor_unavailable() {
+    let mut db = database();
+    let root = tempfile::tempdir().unwrap();
+    write(root.path(), "guide.md", "hydraulic press");
+    index_kb_dir(&mut db, HOST, Some(root.path())).unwrap();
+    fs::write(root.path().join("broken.md"), [0xff]).unwrap();
+
+    let report = index_kb_dir(&mut db, HOST, Some(root.path())).unwrap();
+    assert!(report.skipped);
+    assert_eq!(
+        query_status(&db, SearchScope::Fleet).unwrap().hosts[HOST].sources[0].state,
+        "unavailable"
+    );
+    assert_eq!(matches(&db, "hydraulic", "kb"), 1);
+}
+
+#[test]
 fn indexes_nested_markdown_and_expands_glossary_aliases() {
     let mut db = database();
     let root = tempfile::tempdir().unwrap();
@@ -100,21 +117,23 @@ fn indexes_nested_markdown_and_expands_glossary_aliases() {
         "## Parts\nAliases: ignored alias",
     );
     write(root, ".git/private.md", "hidden content");
+    write(root, ".hidden.md", "hidden filename content");
     write(root, "manuals/skip.txt", "plain text");
     write(
         root,
         "Glossary.MD",
         "## Hydraulic Press\nAliases: short name, other name, , SHORT   NAME\n\
+         ```inline```\n## Inline code remains prose\nAliases: inline alias\n\
          ```md\n## Example only\nAliases: ignored alias\n```\n\
          ## Gauge\n**Aliases:** dial, indicator\n\
          ## Spanner\n**Aliases.** wrench",
     );
 
     let report = index_kb_dir(&mut db, HOST, Some(root)).unwrap();
-    assert_eq!(report.indexed, 5);
+    assert_eq!(report.indexed, 6);
     assert_eq!(
         count(&db, "SELECT count(*) FROM documents WHERE scope='fleet'"),
-        5
+        6
     );
     assert_eq!(
         count(&db, "SELECT count(*) FROM documents_owner_log_fts"),
@@ -122,12 +141,17 @@ fn indexes_nested_markdown_and_expands_glossary_aliases() {
     );
     assert_eq!(matches(&db, "parts", "kb"), 1);
     assert_eq!(matches(&db, "hidden", "kb"), 0);
+    assert_eq!(matches(&db, "filename", "kb"), 0);
     assert_eq!(matches(&db, "plain", "kb"), 0);
     assert_eq!(
         aliases(&db),
         [
             ("dial".to_owned(), "Gauge".to_owned()),
             ("indicator".to_owned(), "Gauge".to_owned()),
+            (
+                "inline alias".to_owned(),
+                "Inline code remains prose".to_owned(),
+            ),
             ("other name".to_owned(), "Hydraulic Press".to_owned()),
             ("short name".to_owned(), "Hydraulic Press".to_owned()),
             ("wrench".to_owned(), "Spanner".to_owned()),
@@ -163,6 +187,26 @@ fn indexes_nested_markdown_and_expands_glossary_aliases() {
     assert_ne!(
         query_status(&db, SearchScope::Fleet).unwrap().hosts[HOST].sources[0].indexed_cursor,
         cursor.indexed_cursor
+    );
+}
+
+#[test]
+fn malformed_backtick_fence_info_does_not_hide_glossary_aliases() {
+    let mut db = database();
+    let root = tempfile::tempdir().unwrap();
+    write(
+        root.path(),
+        "glossary.md",
+        "## Press\n```foo`\nAliases: shop press\n## Gauge\n```inline```\nAliases: dial gauge",
+    );
+
+    index_kb_dir(&mut db, HOST, Some(root.path())).unwrap();
+    assert_eq!(
+        aliases(&db),
+        [
+            ("dial gauge".to_owned(), "Gauge".to_owned()),
+            ("shop press".to_owned(), "Press".to_owned()),
+        ]
     );
 }
 
