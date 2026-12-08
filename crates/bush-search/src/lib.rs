@@ -2,6 +2,7 @@
 
 pub mod indexer;
 pub mod kb;
+pub mod memory;
 pub mod query;
 pub mod schema;
 mod source;

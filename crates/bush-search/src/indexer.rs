@@ -12,7 +12,9 @@ use std::{
 };
 
 use crate::{
-    Result, schema,
+    Result,
+    memory::{MemoryOptions, index_memory},
+    schema,
     transcripts::{IndexOptions, index_pass},
 };
 
@@ -21,6 +23,7 @@ pub struct IndexerConfig {
     pub transcripts: IndexOptions,
     pub scan_interval: Duration,
     pub kb_dir: Option<PathBuf>,
+    pub memory: MemoryOptions,
 }
 
 const CHECK_INTERVAL: Duration = Duration::from_millis(100);
@@ -92,6 +95,13 @@ pub fn run_indexer_loop(
             }
             crate::kb::index_kb_dir(&mut db, &config.transcripts.local_host, Some(dir))?;
         }
+        if let Err(error) = pace(Duration::ZERO) {
+            if shutdown.load(Ordering::Acquire) && error.kind() == io::ErrorKind::Interrupted {
+                return Ok(());
+            }
+            return Err(error.into());
+        }
+        index_memory(&mut db, &config.memory)?;
         if wait(config.scan_interval, shutdown, &mut on_tick).is_err() {
             return Ok(());
         }
