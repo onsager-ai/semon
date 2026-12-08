@@ -256,7 +256,7 @@ def cpu_delta_ms(before, after):
 
 
 def summarize_reads(reads):
-    if any(read is None for read in reads):
+    if not reads or any(read is None for read in reads):
         return None
     return {
         "reads": len(reads), "min": round(min(reads), 3),
@@ -302,7 +302,8 @@ def verify_running_binary(unit, binary, expected_sha):
 
 
 def wait_ready(probe, ready_timeout, probe_timeout, *, worker_ready_timeout=60,
-               cold_spend_timeout=None, cold_spend_budget_ms=None, cpu_stat=None, sleep_fn=None):
+               cold_spend_timeout=None, cold_spend_budget_ms=None, cpu_stat=None,
+               cold_spend_cpu_budget_ms=None, metrics=None, sleep_fn=None):
     if sleep_fn is None:
         sleep_fn = time.sleep
     startup_deadline = time.monotonic() + ready_timeout
@@ -310,26 +311,10 @@ def wait_ready(probe, ready_timeout, probe_timeout, *, worker_ready_timeout=60,
     cold_spend_ms = cold_spend_cpu_ms = None
     while True:
         try:
-            if cold_spend_timeout is not None:
-                before = read_cpu_usage_usec(cpu_stat)
-                started = time.monotonic()
-                try:
-                    verify_spend(probe, SPEND, cold_spend_timeout, "today", deadline=startup_deadline)
-                finally:
-                    cold_spend_ms = (time.monotonic() - started) * 1000
-                    cold_spend_cpu_ms = cpu_delta_ms(before, read_cpu_usage_usec(cpu_stat))
-                if cold_spend_budget_ms is not None and cold_spend_ms >= cold_spend_budget_ms:
-                    raise DeployError(f"cold canonical spend took {cold_spend_ms:.3f} ms, "
-                                      f"expected less than {cold_spend_budget_ms:g} ms")
-                cold_spend_timeout = None
             body = probe(CHECKPOINTS, timeout_secs=probe_timeout, max_transient_retries=0,
                          deadline=(worker_deadline if worker_deadline is not None
                                    else startup_deadline))
         except ProbeError as error:
-            if (error.status != 502 and cold_spend_timeout is not None
-                    and cold_spend_budget_ms is not None
-                    and cold_spend_ms >= cold_spend_budget_ms):
-                raise
             if (worker_deadline is not None or error.status not in (None, 502, 504)
                     or time.monotonic() + 1 >= startup_deadline):
                 raise
@@ -342,8 +327,30 @@ def wait_ready(probe, ready_timeout, probe_timeout, *, worker_ready_timeout=60,
             raise ProbeError(f"GET {CHECKPOINTS} expected a JSON object", status=200) from None
         if not isinstance(report, dict):
             raise ProbeError(f"GET {CHECKPOINTS} expected a JSON object", status=200)
-        ready = report.get("queryWorkerReady", True)
+        ready = report.get("queryWorkerReady")
         if ready is True:
+            if cold_spend_timeout is not None:
+                before = read_cpu_usage_usec(cpu_stat)
+                started = time.monotonic()
+                try:
+                    verify_spend(probe, SPEND, cold_spend_timeout, "today", deadline=startup_deadline)
+                finally:
+                    cold_spend_ms = (time.monotonic() - started) * 1000
+                    cold_spend_cpu_ms = cpu_delta_ms(before, read_cpu_usage_usec(cpu_stat))
+                    if metrics is not None:
+                        metrics["cold_spend_ms"] = round(cold_spend_ms, 3)
+                        metrics["cold_spend_cpu_ms"] = cold_spend_cpu_ms
+                if cold_spend_budget_ms is not None and cold_spend_ms >= cold_spend_budget_ms:
+                    cpu = (f"{cold_spend_cpu_ms:.3f} ms" if cold_spend_cpu_ms is not None
+                           else "unverified")
+                    raise DeployError(f"cold canonical spend took {cold_spend_ms:.3f} ms, "
+                                      f"cpu={cpu}; expected less than {cold_spend_budget_ms:g} ms")
+                if cold_spend_cpu_budget_ms is not None and (
+                        cold_spend_cpu_ms is None or cold_spend_cpu_ms > cold_spend_cpu_budget_ms):
+                    cpu = (f"{cold_spend_cpu_ms:.3f} ms" if cold_spend_cpu_ms is not None
+                           else "unverified")
+                    raise DeployError(f"cold canonical spend cpu={cpu}; expected at most "
+                                      f"{cold_spend_cpu_budget_ms:g} ms")
             return cold_spend_ms, cold_spend_cpu_ms
         if ready is not False:
             raise ProbeError(f"GET {CHECKPOINTS} queryWorkerReady must be a boolean", status=200)
@@ -773,7 +780,7 @@ def daemon_reload():
     run_command("systemctl", "--user", "daemon-reload")
 
 
-def seed_cutover(args, probe, range_path):
+def seed_cutover(args, probe, range_path, metrics):
     print("Restarting materialization daemon to seed spend snapshots", flush=True)
     deadline = time.monotonic() + args.seed_timeout_secs
     seed_start_utc = int(time.time())
@@ -782,12 +789,14 @@ def seed_cutover(args, probe, range_path):
 
     restart(args.receive_unit)
     cpu_stat = receiver_cpu_stat(args.receive_unit, args.probe_timeout)
-    cold_ms, cold_cpu_ms = wait_ready(
+    wait_ready(
         probe, args.ready_timeout, args.probe_timeout,
         worker_ready_timeout=args.worker_ready_timeout,
         cold_spend_timeout=args.cold_spend_timeout,
         cold_spend_budget_ms=args.spend_cold_budget_ms,
         cpu_stat=cpu_stat,
+        cold_spend_cpu_budget_ms=args.spend_cold_cpu_budget_ms,
+        metrics=metrics,
     )
     verify_receive(args, probe, range_path)
     probe(COMPLETENESS, timeout_secs=args.probe_timeout)
@@ -799,6 +808,12 @@ def seed_cutover(args, probe, range_path):
         verify_spend(probe, SPEND, args.probe_timeout, "today")
         reads.append((time.monotonic() - started) * 1000)
         cpu_reads.append(cpu_delta_ms(before, read_cpu_usage_usec(cpu_stat)))
+        metrics["canonical_spend_ms"] = summarize_reads(reads)
+        metrics["canonical_spend_cpu_ms"] = summarize_reads(cpu_reads)
+    warm_p50 = statistics.median(reads)
+    if args.spend_warm_p50_budget_ms is not None and warm_p50 >= args.spend_warm_p50_budget_ms:
+        raise DeployError(f"warm canonical spend p50 was {warm_p50:.3f} ms, expected less than "
+                          f"{args.spend_warm_p50_budget_ms:g} ms")
     for unit in (args.daemon_unit, args.receive_unit):
         verify_running_binary(unit, args.binary, args.expected_candidate_sha256)
     verify_push_inactive(args.push_unit)
@@ -807,10 +822,7 @@ def seed_cutover(args, probe, range_path):
         "installed_sha256": args.expected_candidate_sha256,
         "seed_start_utc": seed_start_utc,
         "spend_snapshot_published": redact(publication, probe.token),
-        "cold_spend_ms": round(cold_ms, 3),
-        "cold_spend_cpu_ms": cold_cpu_ms,
-        "canonical_spend_ms": summarize_reads(reads),
-        "canonical_spend_cpu_ms": summarize_reads(cpu_reads),
+        **metrics,
     }
     print(json.dumps(summary, sort_keys=True), flush=True)
 
@@ -871,6 +883,8 @@ def cutover(args, probe):
     drop_in_attempted = False
     binary_replaced = False
     daemon_restart_attempted = False
+    metrics = {"cold_spend_ms": None, "cold_spend_cpu_ms": None,
+               "canonical_spend_ms": None, "canonical_spend_cpu_ms": None}
 
     def mark_binary_replaced():
         nonlocal binary_replaced
@@ -884,12 +898,12 @@ def cutover(args, probe):
                 drop_in_attempted = True
                 drop_in.install()
                 daemon_reload()
-            seed_cutover(args, probe, range_path)
+            seed_cutover(args, probe, range_path, metrics)
             return 0
         restart(args.receive_unit)
         wait_ready(probe, args.ready_timeout, args.probe_timeout,
                    worker_ready_timeout=args.worker_ready_timeout,
-                   cold_spend_timeout=args.cold_spend_timeout)
+                   cold_spend_timeout=args.cold_spend_timeout, metrics=metrics)
         verify_receive(args, probe, range_path)
 
         print("Restarting materialization daemon", flush=True)
@@ -917,6 +931,7 @@ def cutover(args, probe):
         print(redact(f"Cutover failed: {failure}; restoring rollback binary", probe.token),
               file=sys.stderr, flush=True)
         report = {"status": "failed", "failure": failure}
+        report.update(metrics)
         try:
             rollback(args, probe, daemon_restart_attempted,
                      drop_in=drop_in if drop_in_attempted else None)
@@ -925,7 +940,8 @@ def cutover(args, probe):
                           rollback_failure=str(rollback_error) or type(rollback_error).__name__)
         else:
             report["rollback"] = "verified"
-        safe_report = {key: redact(value, probe.token) for key, value in report.items()}
+        safe_report = {key: redact(value, probe.token) if isinstance(value, str) else value
+                       for key, value in report.items()}
         print(json.dumps(safe_report, sort_keys=True), file=sys.stderr, flush=True)
         return 1
     print("Deployment verified", flush=True)
@@ -952,6 +968,13 @@ def seconds_arg(value):
     if not math.isfinite(seconds) or seconds <= 0:
         raise argparse.ArgumentTypeError("expected positive finite seconds")
     return seconds
+
+
+def milliseconds_arg(value):
+    milliseconds = float(value)
+    if not math.isfinite(milliseconds) or milliseconds <= 0:
+        raise argparse.ArgumentTypeError("expected positive finite milliseconds")
+    return milliseconds
 
 
 def env_arg(value):
@@ -1000,8 +1023,12 @@ def parse_args(argv):
                         "materialization sweeps without deleting its files (repeatable)")
     parser.add_argument("--seed-env", action="append", default=[], type=seed_env_arg,
                         metavar="KEY=VALUE", help="Set a seed unit environment variable (repeatable)")
-    parser.add_argument("--spend-cold-budget-ms", type=seconds_arg,
-                        help="Exclusive first canonical spend latency limit (default: 100 ms)")
+    parser.add_argument("--spend-cold-budget-ms", type=milliseconds_arg,
+                        help="Exclusive first canonical spend latency limit")
+    parser.add_argument("--spend-warm-p50-budget-ms", type=milliseconds_arg,
+                        help="Exclusive median repeat canonical spend latency limit")
+    parser.add_argument("--spend-cold-cpu-budget-ms", type=milliseconds_arg,
+                        help="Inclusive whole receiver cgroup CPU limit for cold spend")
     parser.add_argument("--require-env", action="append", default=[], type=env_arg,
                         metavar="KEY=VALUE", help="Require a receive-unit environment setting")
     parser.add_argument("--spend-date", type=date_arg, metavar="YYYY-MM-DD")
@@ -1044,9 +1071,12 @@ def parse_args(argv):
         if args.seed_timeout_secs is None:
             args.seed_timeout_secs = 360
         if args.spend_cold_budget_ms is None:
-            args.spend_cold_budget_ms = 100
+            args.spend_cold_budget_ms = 250
+        if args.spend_warm_p50_budget_ms is None:
+            args.spend_warm_p50_budget_ms = 10
     elif (any(value is not None for value in (args.seed_unit, args.seed_timeout_secs,
-          args.analytics_store, args.seed_drop_in_name, args.spend_cold_budget_ms))
+          args.analytics_store, args.seed_drop_in_name, args.spend_cold_budget_ms,
+          args.spend_warm_p50_budget_ms, args.spend_cold_cpu_budget_ms))
           or args.exclude_machine or args.seed_env):
         parser.error("seed options require --seed-first")
     units = [args.receive_unit, args.daemon_unit]

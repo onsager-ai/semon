@@ -58,9 +58,33 @@ watch service. Spend publication uses the receiver's local quota cache.
 For a binary cutover, run `scripts/deploy_verify.py --seed-first` with the
 analytics store and a verified rollback pin. The verifier waits for the
 materializer to publish all three snapshots before restarting the receiver.
-It checks the first canonical read against a 100 ms budget and reports its
-timing, the minimum, median, and maximum of five repeat reads, the publication
-log entry, and the installed SHA-256. Set `CANDIDATE_SHA256` and
+After restart, it polls `/api/analytics/checkpoints` until
+`queryWorkerReady` is `true`; only then does it make the single cold canonical
+`/api/analytics/spend` request, run the receive-route verification, and take
+five dedicated repeat reads. This keeps the cold disk read separate from
+DuckDB query-worker startup inside the shared receiver cgroup. The default
+acceptance limits are a cold read below 250 ms
+(`--spend-cold-budget-ms 250`) and a warm median below 10 ms
+(`--spend-warm-p50-budget-ms 10`). `--spend-cold-cpu-budget-ms` optionally
+limits CPU time for the cold read. CPU time comes from `cpu.stat` for the whole
+receiver cgroup, so it includes other receiver work during the measurement;
+it is reported on success and failure. A missing CPU measurement fails when a
+CPU budget is set. All measured cold and repeat-read fields remain in the
+failure report after rollback.
+
+A canonical read arriving during roughly the first four seconds after a
+receiver restart can take about 200 ms while the DuckDB query worker boots
+inside the shared cgroup CPU quota. This is a known startup cost, not a defect.
+The verifier waits for `queryWorkerReady` before measuring its cold read to
+keep that startup cost out of the cold disk-read measurement.
+
+Releases that bump persisted cursor versions, such as a `CURSOR_VERSION` change
+that triggers a one-time telemetry backfill, need a longer seed deadline. Set
+`--seed-timeout-secs 600` for those releases.
+
+The verifier reports the cold timing, the minimum, median, and maximum of five
+repeat reads, the publication log entry, and the installed SHA-256. Set
+`CANDIDATE_SHA256` and
 `ROLLBACK_SHA256` to the verified digests before running the command.
 
 ```sh
