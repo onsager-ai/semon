@@ -312,7 +312,6 @@ def wait_ready(probe, ready_timeout, probe_timeout, *, worker_ready_timeout=60,
     worker_deadline = None
     cold_spend_ms = cold_spend_cpu_ms = None
     while True:
-        spend_started = None
         try:
             if cold_context_alerts_timeout is not None:
                 verify_context_alerts(probe, CONTEXT_ALERTS, cold_context_alerts_timeout,
