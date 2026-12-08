@@ -300,8 +300,8 @@ fn digest_fallback_matches_spend_without_changing_catalog_coverage() {
     assert_eq!(actual.proxy, 4.0);
     // Subscription turns intentionally price with prompt=0, so the 100k
     // Haiku threshold does not select the long-context digest rate.
-    let subscription_base = (10 * 0.10 + 4 * 0.50) / 1_000_000.0;
-    let subscription_long = (10 * 0.50 + 4 * 2.50) / 1_000_000.0;
+    let subscription_base = (10.0 * 0.10 + 4.0 * 0.50) / 1_000_000.0;
+    let subscription_long = (10.0 * 0.50 + 4.0 * 2.50) / 1_000_000.0;
     assert_eq!(actual.listed, subscription_base);
     assert_ne!(actual.listed, subscription_long);
     db.execute_batch(
