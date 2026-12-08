@@ -58,7 +58,9 @@ that already has OS or administrative access.
 
 ## Centralized API and clients
 
-Enable search with `semon receive --search-config PATH`. Load JSON with mode
+Enable search only when `--search-config PATH` is explicitly supplied to
+`semon receive`; it is off by default. Without this option, search adds zero
+behavior, startup work, or request latency. Load JSON with mode
 `0600` and `O_NOFOLLOW`, following `--owner-log-config`. The auth file holds
 token IDs, SHA-256 digests, and scope grants. Use the
 [#905 constant-time Bearer verification pattern](https://github.com/onsager-ai/semon/pull/905).
@@ -68,6 +70,12 @@ them in environment variables or Git.
 Mount both paths in [`serve.rs`](../../crates/semon-push/src/serve.rs) before
 Viewer admission using the
 [`owner_log_api.rs`](../../crates/semon-push/src/owner_log_api.rs) pattern.
+Exclude `/api/search` and `/mcp` from Viewer fallback, and give `log_refusal`
+the fixed route labels `"/api/search"` and `"/mcp"`; refused requests must
+neither log raw query strings such as `?q=...` nor fall through to Viewer HTML.
+Require strict Bearer authentication on both routes. Never accept Viewer
+cookies, including when a reverse proxy exposes Viewer routes on the same
+listener.
 Neither path uses Viewer browser slots, the `sessions-index` database, or
 `analytics.lock`. Call `slot.authenticated()` immediately after successful
 Bearer verification, before reading the MCP body or opening a query
@@ -86,13 +94,20 @@ slots needed by push senders.
   Return JSON with `Cache-Control: no-store`. Return `405` for other methods,
   `414` past a 4 KiB request target, `431` past an 8 KiB header block, and
   `400` for a `q` longer than 512 Unicode characters.
+  Preserve the receiver's global `HEAD_MAX_BYTES = 16 KiB` for push and Viewer
+  routes; enforce the search target limit of 4 KiB (`414`) and header limit of
+  8 KiB (`431`) inside the search handler.
 - **`POST /mcp`** is locked to the MCP JSON-RPC 2.0 methods `initialize`,
   `ping`, `tools/list` and `tools/call` for the `search` tool. It accepts one
   message per request and returns a single JSON response for calls, including
   `status: true`. Any new MCP method or tool requires a separate architecture
   review gate. Require an explicit `Content-Length` and reject chunked bodies
-  as the receiver already does on token-authenticated body routes. Bound the
-  body before reading it and enforce the same query length as the GET endpoint.
+  as the receiver already does on token-authenticated body routes. Preserve
+  `HEAD_MAX_BYTES = 16 KiB` globally for push and Viewer routes, and enforce
+  the search handler's 4 KiB target (`414`) and 8 KiB header (`431`) limits
+  there. Enforce an explicit small body cap (64 KiB) before calling
+  `read_body`; never inherit `MAX_BODY_BYTES = 6 MiB`. Enforce the same query
+  length as the GET endpoint.
 - **Shared access checks.** Both routes use the same Bearer check and
   per-token-ID token bucket. Return `429` with `Retry-After` when it runs
   out. `search:fleet` grants fleet queries and status. The default scope is
@@ -316,15 +331,23 @@ from redacted index text.
 
 ## Operation and review gates
 
-Run bounded incremental indexing in one dedicated background thread inside
-`semon receive`. The thread holds no lock used by the push writer. Pace
-backfill in `--batch-max-bytes` batches (default 4 MiB) and yield between
-batches. On thermally constrained hosts, pause indexing at 75 °C or when the
-configured sensor is unreadable and resume at or below 65 °C. Serve committed
-snapshots during pauses and expose backlog through cursor status. Index only
-durable qualified inputs. Report unavailable coverage for missing sources and
-rebuild derived state from authorized retained inputs. Rebuilds reset
-aggregate search telemetry.
+Run bounded incremental indexing in a paired `semon search-index` process:
+the same `semon` binary in a separate systemd unit, mirroring
+`semon-materialize-daemon.service`. Constrain that unit with `CPUQuota=15%`,
+`Nice=19`, `IOSchedulingClass=idle`, and `IOReadBandwidthMax`/
+`IOWriteBandwidthMax`; on thermally constrained hosts, pause at 75 °C (or
+when the configured sensor is unreadable) and resume at or below 65 °C. Keep
+the receiver service at `CPUQuota=30%`. The two processes share only
+`<state-dir>/search.sqlite3` inside the same service boundary. `semon receive`
+opens that database strictly read-only with `SQLITE_OPEN_READ_ONLY` and WAL
+snapshots, holds zero writer locks, and shares zero CPU quota with backfill.
+This protects live push admission and low-latency analytics endpoints while
+letting the two services restart independently. Pace backfill in
+`--batch-max-bytes` batches (default 4 MiB) and yield between batches. Serve
+committed snapshots during pauses and expose backlog through cursor status.
+Index only durable qualified inputs. Report unavailable coverage for missing
+sources and rebuild derived state from authorized retained inputs. Rebuilds
+reset aggregate search telemetry.
 
 Search ships inside `semon` through the existing
 [`release-binary.yml`](../../.github/workflows/release-binary.yml) packaging
