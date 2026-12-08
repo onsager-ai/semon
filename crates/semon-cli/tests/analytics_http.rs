@@ -1160,6 +1160,10 @@ fn receiver_admits_only_read_bearers_and_picks_up_a_published_snapshot() {
         assert_eq!(reply.body["as_of"], reply.body["generated_at_utc"]);
         assert_eq!(reply.body["refresh_interval_seconds"], 300);
         let headers = reply.headers.to_ascii_lowercase();
+        assert!(
+            headers.contains("content-type: application/json"),
+            "{headers}"
+        );
         assert!(headers.contains("cache-control: max-age=300"), "{headers}");
         assert!(!headers.contains("cache-control: no-store"), "{headers}");
     }

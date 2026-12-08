@@ -21,7 +21,7 @@ use semon_asi::{
     query::{self, QueryResult, Request},
     store::MaterializeWatermark,
 };
-use semon_sessions::{SqliteAnalyticsInput, ViewerAnalytics};
+use semon_sessions::{SqliteAnalyticsInput, ViewerAnalytics, ViewerSpend};
 use serde_json::{Value, json};
 
 use crate::{
@@ -1173,7 +1173,7 @@ impl Reports {
         }
     }
 
-    fn spending(&self, params: &BTreeMap<String, String>) -> Result<Value, Value> {
+    pub(crate) fn spending(&self, params: &BTreeMap<String, String>) -> Result<Value, Value> {
         let now = Self::clock()?;
         let window = Window::parse(params, now)?;
         self.with_spend_snapshot(|manifest, timing| {
@@ -1185,17 +1185,21 @@ impl Reports {
         &self,
         published: &PublishedSpend,
         params: &BTreeMap<String, String>,
-    ) -> Result<Value, Value> {
+    ) -> Result<ViewerSpend, Value> {
         let now = Self::clock()?;
         let window = Window::parse(params, now)?;
         if let Some(key) = Canonical::of(&window) {
-            return published.serve(&self.store_root, key, now, &self.magpie_cache);
+            let body = published.serve(&self.store_root, key, now, &self.magpie_cache)?;
+            return Ok(ViewerSpend {
+                body,
+                published: true,
+            });
         }
 
         let _live_query = published.live()?;
         let evaluated_at = Self::clock()?;
         let window = Window::parse(params, evaluated_at)?;
-        self.with_spend_snapshot(|manifest, _| {
+        let report = self.with_spend_snapshot(|manifest, _| {
             let watermark = match MaterializeWatermark::matched(&self.store_root, manifest) {
                 Ok(watermark) => watermark,
                 Err(error) => {
@@ -1226,7 +1230,8 @@ impl Reports {
             let mut report = crate::analytics_snapshots::freshness(report, served_at, clock.as_of);
             overlay.apply(&mut report);
             Ok(report)
-        })
+        })?;
+        live_spend_response(&report)
     }
 
     fn receiver_context_alerts(&self, params: &BTreeMap<String, String>) -> Result<Value, Value> {
@@ -1587,11 +1592,22 @@ impl Reports {
     }
 }
 
+fn live_spend_response(report: &Value) -> Result<ViewerSpend, Value> {
+    let body = serde_json::to_vec(report).map_err(|error| {
+        eprintln!("semon: encoding spend response: {error}");
+        crate::asi_error("internal_error", "Spend response unreadable", "report")
+    })?;
+    Ok(ViewerSpend {
+        body,
+        published: false,
+    })
+}
+
 impl ViewerAnalytics for Reports {
-    fn spend(&self, params: &BTreeMap<String, String>) -> Result<Value, Value> {
+    fn spend(&self, params: &BTreeMap<String, String>) -> Result<ViewerSpend, Value> {
         match &self.published_spend {
             Some(published) => self.receiver_spending(published, params),
-            None => self.spending(params),
+            None => live_spend_response(&self.spending(params)?),
         }
     }
 

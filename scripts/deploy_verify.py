@@ -226,6 +226,46 @@ def unit_properties(unit, *keys, timeout=None):
     return dict(line.split("=", 1) for line in output.splitlines() if "=" in line)
 
 
+def receiver_cpu_stat(unit, timeout):
+    try:
+        group = run_command("systemctl", "--user", "show", "-p", "ControlGroup",
+                            "--value", "--", unit, timeout=timeout).strip()
+    except (DeployError, OSError, subprocess.TimeoutExpired):
+        return None
+    path = Path(group)
+    if not path.is_absolute() or not path.name or ".." in path.parts:
+        return None
+    return Path("/sys/fs/cgroup") / group.lstrip("/") / "cpu.stat"
+
+
+def read_cpu_usage_usec(path):
+    if path is None:
+        return None
+    try:
+        for line in path.read_text(encoding="ascii").splitlines():
+            fields = line.split()
+            if len(fields) == 2 and fields[0] == "usage_usec" and fields[1].isdecimal():
+                return int(fields[1])
+    except (OSError, ValueError):
+        return None
+    return None
+
+
+def cpu_delta_ms(before, after):
+    if before is None or after is None or after < before:
+        return None
+    return (after - before) / 1000
+
+
+def summarize_reads(reads):
+    if any(read is None for read in reads):
+        return None
+    return {
+        "reads": len(reads), "min": round(min(reads), 3),
+        "p50": round(statistics.median(reads), 3), "max": round(max(reads), 3),
+    }
+
+
 def restart(unit, *, timeout=None):
     run_command("systemctl", "--user", "restart", "--", unit, timeout=timeout)
 
@@ -265,12 +305,12 @@ def verify_running_binary(unit, binary, expected_sha):
 
 def wait_ready(probe, ready_timeout, probe_timeout, *, worker_ready_timeout=60,
                cold_spend_timeout=None, cold_spend_budget_ms=None,
-               cold_context_alerts_timeout=None, sleep_fn=None):
+               cold_context_alerts_timeout=None, cpu_stat=None, sleep_fn=None):
     if sleep_fn is None:
         sleep_fn = time.sleep
     startup_deadline = time.monotonic() + ready_timeout
     worker_deadline = None
-    cold_spend_ms = None
+    cold_spend_ms = cold_spend_cpu_ms = None
     while True:
         spend_started = None
         try:
@@ -279,9 +319,13 @@ def wait_ready(probe, ready_timeout, probe_timeout, *, worker_ready_timeout=60,
                                       "24h", deadline=startup_deadline)
                 cold_context_alerts_timeout = None
             if cold_spend_timeout is not None:
+                before = read_cpu_usage_usec(cpu_stat)
                 spend_started = time.monotonic()
-                verify_spend(probe, SPEND, cold_spend_timeout, "today", deadline=startup_deadline)
-                cold_spend_ms = (time.monotonic() - spend_started) * 1000
+                try:
+                    verify_spend(probe, SPEND, cold_spend_timeout, "today", deadline=startup_deadline)
+                finally:
+                    cold_spend_ms = (time.monotonic() - spend_started) * 1000
+                    cold_spend_cpu_ms = cpu_delta_ms(before, read_cpu_usage_usec(cpu_stat))
                 if cold_spend_budget_ms is not None and cold_spend_ms >= cold_spend_budget_ms:
                     raise DeployError(f"cold canonical spend took {cold_spend_ms:.3f} ms, "
                                       f"expected less than {cold_spend_budget_ms:g} ms")
@@ -309,7 +353,7 @@ def wait_ready(probe, ready_timeout, probe_timeout, *, worker_ready_timeout=60,
             raise ProbeError(f"GET {CHECKPOINTS} expected a JSON object", status=200)
         ready = report.get("queryWorkerReady", True)
         if ready is True:
-            return cold_spend_ms
+            return cold_spend_ms, cold_spend_cpu_ms
         if ready is not False:
             raise ProbeError(f"GET {CHECKPOINTS} queryWorkerReady must be a boolean", status=200)
         now = time.monotonic()
@@ -808,21 +852,26 @@ def seed_cutover(args, probe, range_path):
     publication = wait_seed(args.daemon_unit, args.analytics_store, seed_start_utc, deadline)
 
     restart(args.receive_unit)
-    cold_ms = wait_ready(
+    cpu_stat = receiver_cpu_stat(args.receive_unit, args.probe_timeout)
+    cold_ms, cold_cpu_ms = wait_ready(
         probe, args.ready_timeout, args.probe_timeout,
         worker_ready_timeout=args.worker_ready_timeout,
         cold_spend_timeout=args.cold_spend_timeout,
         cold_spend_budget_ms=args.spend_cold_budget_ms,
         cold_context_alerts_timeout=(args.cold_spend_timeout
                                      if args.verify_context_alerts else None),
+        cpu_stat=cpu_stat,
     )
     verify_receive(args, probe, range_path)
     probe(COMPLETENESS, timeout_secs=args.probe_timeout)
     reads = []
+    cpu_reads = []
     for _ in range(5):
+        before = read_cpu_usage_usec(cpu_stat)
         started = time.monotonic()
         verify_spend(probe, SPEND, args.probe_timeout, "today")
         reads.append((time.monotonic() - started) * 1000)
+        cpu_reads.append(cpu_delta_ms(before, read_cpu_usage_usec(cpu_stat)))
     for unit in (args.daemon_unit, args.receive_unit):
         verify_running_binary(unit, args.binary, args.expected_candidate_sha256)
     verify_push_inactive(args.push_unit)
@@ -832,10 +881,9 @@ def seed_cutover(args, probe, range_path):
         "seed_start_utc": seed_start_utc,
         "spend_snapshot_published": redact(publication, probe.token),
         "cold_spend_ms": round(cold_ms, 3),
-        "canonical_spend_ms": {
-            "reads": len(reads), "min": round(min(reads), 3),
-            "p50": round(statistics.median(reads), 3), "max": round(max(reads), 3),
-        },
+        "cold_spend_cpu_ms": cold_cpu_ms,
+        "canonical_spend_ms": summarize_reads(reads),
+        "canonical_spend_cpu_ms": summarize_reads(cpu_reads),
     }
     print(json.dumps(summary, sort_keys=True), flush=True)
 

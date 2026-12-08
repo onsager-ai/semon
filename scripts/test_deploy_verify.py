@@ -230,9 +230,12 @@ class ProbeTests(unittest.TestCase):
 
             probe.opener.open.side_effect = open_response
             with contextlib.redirect_stdout(io.StringIO()):
-                cold_ms = deploy.wait_ready(probe, ready_timeout=5, probe_timeout=3,
-                                            cold_spend_timeout=1, cold_spend_budget_ms=100)
+                cold_ms, cold_cpu_ms = deploy.wait_ready(
+                    probe, ready_timeout=5, probe_timeout=3,
+                    cold_spend_timeout=1, cold_spend_budget_ms=100,
+                )
         self.assertAlmostEqual(cold_ms, 25)
+        self.assertIsNone(cold_cpu_ms)
         self.assertEqual(clock.sleeps, [1])
         self.assertEqual([entry.args[0].full_url for entry in probe.opener.open.call_args_list],
                          [BASE + path for path in (deploy.SPEND, deploy.SPEND, deploy.CHECKPOINTS)])
@@ -252,23 +255,30 @@ class ProbeTests(unittest.TestCase):
 
     def test_cold_context_alert_latency_is_excluded_from_cold_spend_budget(self):
         clock = Clock()
+        cpu_usec = 1000
 
         def verify_context(*args, **kwargs):
+            nonlocal cpu_usec
             clock.now += 0.150
+            cpu_usec += 8000
 
         def verify_cold_spend(*args, **kwargs):
+            nonlocal cpu_usec
             clock.now += 0.020
+            cpu_usec += 3200
 
         with patch.object(deploy, "time", clock), \
+                patch.object(deploy, "read_cpu_usage_usec", side_effect=lambda _: cpu_usec), \
                 patch.object(deploy, "verify_context_alerts", side_effect=verify_context), \
                 patch.object(deploy, "verify_spend", side_effect=verify_cold_spend):
-            cold_ms = deploy.wait_ready(
+            cold_ms, cold_cpu_ms = deploy.wait_ready(
                 Mock(return_value=b"{}"), ready_timeout=5, probe_timeout=3,
                 cold_context_alerts_timeout=1, cold_spend_timeout=1,
-                cold_spend_budget_ms=100,
+                cold_spend_budget_ms=100, cpu_stat=Path("cpu.stat"),
             )
 
         self.assertAlmostEqual(cold_ms, 20)
+        self.assertAlmostEqual(cold_cpu_ms, 3.2)
 
     def test_transient_context_alert_startup_error_retries_outside_spend_budget(self):
         clock = Clock()
@@ -287,7 +297,7 @@ class ProbeTests(unittest.TestCase):
         with patch.object(deploy, "time", clock), \
                 patch.object(deploy, "verify_context_alerts", side_effect=verify_context), \
                 patch.object(deploy, "verify_spend", side_effect=verify_cold_spend):
-            cold_ms = deploy.wait_ready(
+            cold_ms, _ = deploy.wait_ready(
                 Mock(return_value=b"{}"), ready_timeout=5, probe_timeout=3,
                 cold_context_alerts_timeout=1, cold_spend_timeout=1,
                 cold_spend_budget_ms=100,
@@ -435,6 +445,37 @@ class ContextAlertsTests(unittest.TestCase):
             probe.opener.open.side_effect = http_error(403, b"{}")
             probe(deploy.CONTEXT_ALERTS, expected_status=403, bearer=False)
             self.assertIsNone(probe.opener.open.call_args.args[0].get_header("Authorization"))
+
+
+class ReceiverCpuTests(unittest.TestCase):
+    def test_discovers_receiver_cgroup(self):
+        with patch.object(deploy, "run_command", return_value="/example/receiver.service\n") as run:
+            self.assertEqual(deploy.receiver_cpu_stat(RECEIVE, 5),
+                             Path("/sys/fs/cgroup/example/receiver.service/cpu.stat"))
+        run.assert_called_once_with("systemctl", "--user", "show", "-p", "ControlGroup",
+                                    "--value", "--", RECEIVE, timeout=5)
+
+    def test_parses_usage_usec_and_tolerates_missing_or_invalid_cpu_stat(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "cpu.stat"
+            self.assertIsNone(deploy.read_cpu_usage_usec(path))
+            for data, expected in [
+                ("user_usec 1100\nusage_usec 1234\nsystem_usec 134\n", 1234),
+                ("user_usec 1100\n", None),
+                ("usage_usec invalid\n", None),
+                ("usage_usec -1\n", None),
+            ]:
+                with self.subTest(data=data):
+                    path.write_text(data, encoding="ascii")
+                    self.assertEqual(deploy.read_cpu_usage_usec(path), expected)
+
+    def test_cpu_deltas_and_summary(self):
+        self.assertEqual(deploy.cpu_delta_ms(1000, 2300), 1.3)
+        self.assertEqual(deploy.cpu_delta_ms(1000, 1000), 0)
+        self.assertIsNone(deploy.cpu_delta_ms(2300, 1000))
+        self.assertIsNone(deploy.cpu_delta_ms(None, 2300))
+        self.assertIsNone(deploy.cpu_delta_ms(1000, None))
+        self.assertIsNone(deploy.summarize_reads([1.3, None, 0, 2, 3]))
 
 
 class RunningBinaryTests(unittest.TestCase):
@@ -1078,8 +1119,20 @@ class SeedFirstTests(unittest.TestCase):
             self.assertIsNone(deploy.prepare_seed_drop_in(args))
         self.assertEqual(self.drop_in.read_bytes(), drop_in.updated)
 
-    def run_cutover(self, *, previous=None, fail_at=None, cold_seconds=0.025):
+    def run_cutover(self, *, previous=None, fail_at=None, cold_seconds=0.025,
+                    measure_cpu=False):
         events = []
+        cpu_reads = iter([10000, 13200, 15000, 17000, 19000, 20000,
+                          21000, 24000, 25000, 29000, 30000, 35000])
+        cpu_samples = []
+
+        def sample_cpu(path):
+            if not measure_cpu:
+                self.assertIsNone(path)
+                return None
+            self.assertEqual(path, Path("/sys/fs/cgroup/example/receiver.service/cpu.stat"))
+            cpu_samples.append(len(events))
+            return next(cpu_reads)
         if previous is not None:
             self.drop_in.parent.mkdir(parents=True, exist_ok=True)
             self.drop_in.write_bytes(previous)
@@ -1122,6 +1175,10 @@ class SeedFirstTests(unittest.TestCase):
                 output = ""
                 if fail_at == unit and deploy.digest(self.binary) == self.candidate_sha:
                     status, stderr = 1, f"example restart failure for {unit}"
+            elif argv[2] == "show" and "--value" in argv:
+                self.assertEqual(argv[-1], RECEIVE)
+                status = 0 if measure_cpu else 1
+                output = "/example/receiver.service\n" if measure_cpu else ""
             elif argv[2] == "show":
                 self.assertEqual(argv[-1], DAEMON)
                 output = ("ActiveState=active\nSubState=running\nNRestarts=0\n"
@@ -1159,11 +1216,15 @@ class SeedFirstTests(unittest.TestCase):
             patch.object(deploy.os, "replace", side_effect=replace_file),
             patch.object(deploy.subprocess, "run", side_effect=command),
             patch.object(deploy, "verify_running_binary", side_effect=verify_binary),
+            patch.object(deploy, "read_cpu_usage_usec", side_effect=sample_cpu),
             contextlib.redirect_stdout(io.StringIO()) as output,
             contextlib.redirect_stderr(io.StringIO()) as errors,
         ):
             probe = Mock(side_effect=request, token=TOKEN)
             status = deploy.cutover(args, probe)
+        if measure_cpu:
+            starts = [12, *range(len(events) - 7, len(events) - 2)]
+            self.assertEqual(cpu_samples, [i for start in starts for i in (start, start + 1)])
         return status, events, output.getvalue().splitlines(), errors.getvalue().splitlines()
 
     def test_seed_first_waits_through_empty_journal_polls_before_cold_read(self):
@@ -1193,8 +1254,9 @@ class SeedFirstTests(unittest.TestCase):
         self.assertEqual(json.loads(output[-1]), {
             "status": "verified", "installed_sha256": self.candidate_sha,
             "seed_start_utc": 123456, "spend_snapshot_published": self.PUBLICATION,
-            "cold_spend_ms": 25.0,
+            "cold_spend_ms": 25.0, "cold_spend_cpu_ms": None,
             "canonical_spend_ms": {"reads": 5, "min": 10.0, "p50": 10.0, "max": 10.0},
+            "canonical_spend_cpu_ms": None,
         })
 
     def test_seed_first_enables_cold_context_alert_probe_when_requested(self):
@@ -1203,7 +1265,7 @@ class SeedFirstTests(unittest.TestCase):
         with (
             patch.object(deploy, "restart"),
             patch.object(deploy, "wait_seed", return_value=self.PUBLICATION),
-            patch.object(deploy, "wait_ready", return_value=25.0) as wait_ready,
+            patch.object(deploy, "wait_ready", return_value=(25.0, None)) as wait_ready,
             patch.object(deploy, "verify_receive"),
             patch.object(deploy, "verify_spend"),
             patch.object(deploy, "verify_running_binary"),
@@ -1214,6 +1276,15 @@ class SeedFirstTests(unittest.TestCase):
 
         self.assertEqual(wait_ready.call_args.kwargs["cold_context_alerts_timeout"],
                          args.cold_spend_timeout)
+
+    def test_seed_first_measures_cpu_for_cold_and_repeated_spend_reads(self):
+        status, _, output, errors = self.run_cutover(measure_cpu=True)
+        self.assertEqual(status, 0)
+        self.assertEqual(errors, [])
+        summary = json.loads(output[-1])
+        self.assertEqual(summary["cold_spend_cpu_ms"], 3.2)
+        self.assertEqual(summary["canonical_spend_cpu_ms"],
+                         {"reads": 5, "min": 1.0, "p50": 3.0, "max": 5.0})
 
     def test_seed_failure_removes_new_drop_in_and_restarts_both_units_on_old_binary(self):
         status, events, _, errors = self.run_cutover(fail_at="seed")

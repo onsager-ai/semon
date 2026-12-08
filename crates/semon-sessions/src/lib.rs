@@ -316,7 +316,7 @@ pub use union::{
 };
 pub use viewer::{
     SECURITY_HEADERS, ServeOptions, Viewer, ViewerAccess, ViewerAnalytics, ViewerAsi, ViewerReply,
-    serve, serve_listener, serve_with_asi,
+    ViewerSpend, serve, serve_listener, serve_with_asi,
 };
 
 /// Which native custody the calling host may use to recover an Index.
