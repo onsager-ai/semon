@@ -12,8 +12,8 @@
 //!   replace is acknowledged, the bytes it replaces (sealed or plain) are
 //!   copied into an immutable zstd chain there, with the redactor version
 //!   they were appended under (`redactor-versions/`; `unknown` for bytes
-//!   stored before that was recorded). The archive and that record are not
-//!   counted toward the cap.
+//!   stored before that was recorded). Native archive chains are not counted
+//!   toward the cap; memory archive chains are.
 //!
 //! Every answer of 200 is durable: the file's data is on disk (fsync) before
 //! it is given. An append that fails partway is cut back off, so the copy is
@@ -68,6 +68,81 @@ const VERSIONS_DIR: &str = "redactor-versions";
 /// The largest request body accepted: one append's 4 MiB of file bytes is
 /// 5.34 MiB as base64, plus the JSON around it, rounded up to 6 MiB.
 pub const MAX_BODY_BYTES: usize = 6 * 1024 * 1024;
+const MEMORY_MANIFEST_BYTES: usize = 1 << 20;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MemoryManifest {
+    version: u8,
+    generated_at: String,
+    redactor_version: u8,
+    entries: Vec<MemoryManifestEntry>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MemoryManifestEntry {
+    path: String,
+    sha256: String,
+    bytes: u64,
+    mtime_ms: u64,
+}
+
+fn is_memory_markdown_path(path: &str) -> bool {
+    if path.len() > 1024
+        || path.starts_with('/')
+        || path.chars().any(|c| c == '\\' || c.is_control())
+    {
+        return false;
+    }
+    let parts: Vec<_> = path.split('/').collect();
+    if parts.len() != 3
+        || parts
+            .iter()
+            .any(|p| p.is_empty() || *p == "." || *p == ".." || *p == ".seal")
+        || parts
+            .iter()
+            .any(|p| p.ends_with(".seal") || p.ends_with(".key"))
+    {
+        return false;
+    }
+    let ["claude", project, file] = parts.as_slice() else {
+        return false;
+    };
+    !project.is_empty()
+        && file.strip_suffix(".md").is_some_and(|stem| {
+            !stem.is_empty()
+                && stem != "."
+                && stem != ".."
+                && !stem.ends_with(".seal")
+                && !stem.ends_with(".key")
+        })
+}
+
+fn validate_memory_manifest(bytes: &[u8]) -> Result<(), Refusal> {
+    if bytes.len() > MEMORY_MANIFEST_BYTES {
+        return Err(Refusal::TooLarge("memory manifest exceeds 1 MiB".into()));
+    }
+    let manifest: MemoryManifest = serde_json::from_slice(bytes)
+        .map_err(|_| Refusal::Invalid("invalid memory manifest".into()))?;
+    if manifest.version != 1
+        || manifest.redactor_version != 1
+        || chrono::DateTime::parse_from_rfc3339(&manifest.generated_at).is_err()
+    {
+        return Err(Refusal::Invalid("invalid memory manifest metadata".into()));
+    }
+    let mut paths = std::collections::HashSet::new();
+    for entry in &manifest.entries {
+        let _nonnegative_fields = (entry.bytes, entry.mtime_ms);
+        if !is_memory_markdown_path(&entry.path)
+            || !paths.insert(&entry.path)
+            || !is_sha256_hex(&entry.sha256)
+        {
+            return Err(Refusal::Invalid("invalid memory manifest entry".into()));
+        }
+    }
+    Ok(())
+}
 
 /// The most bytes one machine's copy may hold unless told otherwise.
 pub const DEFAULT_MAX_BYTES: u64 = 20 * 1024 * 1024 * 1024;
@@ -352,6 +427,19 @@ impl Receiver {
         }
     }
 
+    /// Settles a reservation against the bytes actually retained. Growth
+    /// beyond the reservation is counted even when the write has already
+    /// passed the configured cap.
+    fn settle_reserved(&self, machine: &str, reserved: u64, retained: u64) {
+        if retained > reserved {
+            let mut usage = self.usage();
+            let used = usage.entry(machine.to_owned()).or_default();
+            *used = used.saturating_add(retained - reserved);
+        } else {
+            self.release(machine, reserved - retained);
+        }
+    }
+
     /// Runs `write` with `grow` bytes reserved for `machine`: they stay
     /// counted, and `shrink` bytes are released, only if it changed the copy.
     ///
@@ -456,7 +544,18 @@ impl Receiver {
         let _write = self.custody.admit_write().ok_or(Refusal::Rebuilding)?;
         check_machine(machine)?;
         let (root, path) = (request.root.as_str(), request.path.as_str());
-        if !is_input_path(root, path) {
+        let memory = root == "memory";
+        let manifest = memory && path == "manifest.json";
+        if memory {
+            if !manifest && !is_memory_markdown_path(path) {
+                return Err(Refusal::Invalid("unsupported memory append path".into()));
+            }
+            if !request.replace || request.offset != 0 || request.redactor_version != 1 {
+                return Err(Refusal::Invalid(
+                    "memory appends require replace, offset 0 and redactor version 1".into(),
+                ));
+            }
+        } else if !is_input_path(root, path) {
             return Err(Refusal::Invalid(format!(
                 "{root}/{path} is not a supported push input path"
             )));
@@ -468,6 +567,9 @@ impl Receiver {
                 "{} file bytes; one request carries at most {CHUNK_BYTES}",
                 bytes.len()
             )));
+        }
+        if manifest {
+            validate_memory_manifest(&bytes)?;
         }
         if !is_sha256_hex(&request.head_sha256) {
             return Err(Refusal::Invalid(
@@ -489,7 +591,9 @@ impl Receiver {
         }
 
         let target = self.machine_dir(machine).join(root).join(path);
-        with_received_file_lock(&target, || self.write_append(machine, request, &bytes))
+        with_received_file_lock(&target, || {
+            self.write_append(machine, request, &bytes, manifest)
+        })
     }
 
     /// Applies a checked append, holding its file's lock.
@@ -498,6 +602,7 @@ impl Receiver {
         machine: &str,
         request: &Append,
         bytes: &[u8],
+        manifest: bool,
     ) -> Result<Reply, Refusal> {
         let mut parts = vec![MACHINES_DIR, machine, request.root.as_str()];
         parts.extend(request.path.split('/'));
@@ -510,20 +615,26 @@ impl Receiver {
             Some(file) => (file.metadata()?.len(), read_head(file)?),
             None => (0, Vec::new()),
         };
+        let native_marker = request.root != "memory";
         let marker_base = self.machine_dir(machine).join("sync-generations");
-        let marker_dir =
-            if request.generation.is_some() || fs::symlink_metadata(&marker_base).is_ok() {
-                self.directories(&[MACHINES_DIR, machine, "sync-generations"])?
-            } else {
-                marker_base
-            };
+        let marker_dir = if native_marker
+            && (request.generation.is_some() || fs::symlink_metadata(&marker_base).is_ok())
+        {
+            self.directories(&[MACHINES_DIR, machine, "sync-generations"])?
+        } else {
+            marker_base
+        };
         let marker_name = format!(
             "{}.json",
             sha256_hex(format!("{}/{}", request.root, request.path).as_bytes())
         );
         let marker_path = marker_dir.join(&marker_name);
-        let marker_present = fs::symlink_metadata(&marker_path).is_ok();
-        let previous = read_generation(&marker_path)?;
+        let marker_present = native_marker && fs::symlink_metadata(&marker_path).is_ok();
+        let previous = if native_marker {
+            read_generation(&marker_path)?
+        } else {
+            None
+        };
         let current_generation = previous
             .filter(|g| {
                 g.length == length
@@ -593,36 +704,85 @@ impl Receiver {
             _ => incoming.clone(),
         };
         let write_interim = contributes && stored.as_deref() != Some(interim.as_str());
-        if request.replace && length > 0 {
-            let key = format!("{}/{}", request.root, request.path);
-            let version = held.as_deref().unwrap_or(archive::UNKNOWN_REDACTOR);
-            self.preserve(machine, &target, &key, version)?;
-        }
-
+        let memory_archive = request.root == "memory";
+        let archive_source = format!("{}/{}", request.root, request.path);
+        let archive_before = if memory_archive {
+            archive::memory_source_storage_size(
+                &self.machine_dir(machine).join(archive::DIR),
+                &archive_source,
+            )
+        } else {
+            0
+        };
+        let archive_reservation = if memory_archive && request.replace && length > 0 {
+            length.saturating_add(length / 128).saturating_add(4096)
+        } else {
+            0
+        };
         let new_length = bytes.len() as u64 + if request.replace { 0 } else { request.offset };
-        let old_marker = fs::symlink_metadata(&marker_path).map_or(0, |m| m.len());
+        let old_marker = if native_marker {
+            fs::symlink_metadata(&marker_path).map_or(0, |m| m.len())
+        } else {
+            0
+        };
         let old_total = length.saturating_add(old_marker);
-        // Reserve metadata before invalidation. Refused growth leaves proof intact.
         let reserved_total = new_length.saturating_add(if request.generation.is_some() {
             1024
         } else {
             0
         });
         let reservation = reserved_total.saturating_sub(old_total);
-        self.reserve(machine, reservation)?;
+        self.reserve(machine, reservation.saturating_add(archive_reservation))?;
+        if request.replace && length > 0 {
+            let key = format!("{}/{}", request.root, request.path);
+            let version = held.as_deref().unwrap_or(archive::UNKNOWN_REDACTOR);
+            if let Err(error) = self.preserve(machine, &target, &key, version) {
+                let retained = if memory_archive {
+                    archive::memory_source_storage_size(
+                        &self.machine_dir(machine).join(archive::DIR),
+                        &archive_source,
+                    )
+                    .saturating_sub(archive_before)
+                } else {
+                    0
+                };
+                self.release(machine, reservation);
+                self.settle_reserved(machine, archive_reservation, retained);
+                return Err(error);
+            }
+        }
+        let archive_growth = if memory_archive {
+            archive::memory_source_storage_size(
+                &self.machine_dir(machine).join(archive::DIR),
+                &archive_source,
+            )
+            .saturating_sub(archive_before)
+        } else {
+            0
+        };
+        self.settle_reserved(machine, archive_reservation, archive_growth);
         let mut mutated = false;
         let outcome = (|| -> Result<(), Refusal> {
             if write_interim {
                 write_redactor_version(&versions, &marker_name, &interim)?;
             }
             // Invalidate durably before admitted data mutation.
-            match fs::remove_file(&marker_path) {
+            match if native_marker {
+                fs::remove_file(&marker_path)
+            } else {
+                Err(io::Error::from(io::ErrorKind::NotFound))
+            } {
                 Ok(()) => sync_dir(&marker_dir)?,
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                 Err(e) => return Err(e.into()),
             }
             if request.replace {
-                replace_file(&parent, name, bytes).map_err(|e| {
+                let write = if manifest {
+                    replace_manifest(&parent, name, bytes)
+                } else {
+                    replace_file(&parent, name, bytes)
+                };
+                write.map_err(|e| {
                     mutated = e.changed;
                     e.refusal
                 })?;
@@ -645,7 +805,7 @@ impl Receiver {
                 })?;
                 mutated = true;
             }
-            if let Some(generation) = &request.generation {
+            if native_marker && let Some(generation) = &request.generation {
                 let marker = Generation {
                     generation: generation.clone(),
                     length: new_length,
@@ -664,7 +824,11 @@ impl Receiver {
         // Settle from bounded owned-path metadata even after a partial failure.
         let actual = fs::symlink_metadata(&target)
             .map_or(0, |m| m.len())
-            .saturating_add(fs::symlink_metadata(&marker_path).map_or(0, |m| m.len()));
+            .saturating_add(if native_marker {
+                fs::symlink_metadata(&marker_path).map_or(0, |m| m.len())
+            } else {
+                0
+            });
         let release = if actual >= old_total {
             reservation.saturating_sub(actual - old_total)
         } else {
@@ -1022,6 +1186,29 @@ impl Receiver {
     }
 }
 
+fn replace_manifest(parent: &Path, name: &str, bytes: &[u8]) -> Result<(), Failed> {
+    let old = match fs::read(parent.join(name)) {
+        Ok(bytes) => Some(bytes),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error.into()),
+    };
+    match replace_file(parent, name, bytes) {
+        Err(failure) if failure.changed => {
+            let restored = match old {
+                Some(old) => replace_file(parent, name, &old).is_ok(),
+                None => fs::remove_file(parent.join(name))
+                    .and_then(|()| sync_dir(parent))
+                    .is_ok(),
+            };
+            Err(Failed {
+                refusal: failure.refusal,
+                changed: !restored,
+            })
+        }
+        result => result,
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 struct Generation {
     identity: crate::FileStat,
@@ -1326,6 +1513,7 @@ fn measure(machines: &Path) -> HashMap<String, u64> {
         let bytes: u64 = [
             "claude",
             "codex",
+            "memory",
             FACTS_FILE,
             T3_TELEMETRY_FILE,
             semon_sessions::ANTIGRAVITY_TELEMETRY_DIR,
@@ -1335,7 +1523,8 @@ fn measure(machines: &Path) -> HashMap<String, u64> {
         ]
         .iter()
         .map(|part| tree_size(&dir.join(part), 0))
-        .sum();
+        .sum::<u64>()
+        .saturating_add(archive::memory_storage_size(&dir.join(archive::DIR)));
         usage.insert(name, bytes);
     }
     usage
@@ -1376,12 +1565,62 @@ fn replace_file(parent: &Path, name: &str, bytes: &[u8]) -> Result<(), Failed> {
     ));
     let mut renamed = false;
     let result = (|| -> io::Result<()> {
-        let mut file = create_new(&temporary)?;
-        write_bytes(&mut file, bytes)?;
-        file.sync_all()?;
-        fs::rename(&temporary, parent.join(name))?;
-        renamed = true;
-        sync_dir(parent)
+        #[cfg(unix)]
+        {
+            use std::{
+                ffi::CString,
+                os::{
+                    fd::{AsRawFd, FromRawFd},
+                    unix::ffi::OsStrExt,
+                },
+            };
+            let directory = open_directory_nofollow(parent)?;
+            let temp_name = CString::new(temporary.file_name().unwrap_or_default().as_bytes())
+                .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+            let final_name =
+                CString::new(name).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+            let fd = unsafe {
+                libc::openat(
+                    directory.as_raw_fd(),
+                    temp_name.as_ptr(),
+                    libc::O_WRONLY
+                        | libc::O_CREAT
+                        | libc::O_EXCL
+                        | libc::O_CLOEXEC
+                        | libc::O_NOFOLLOW,
+                    0o600,
+                )
+            };
+            if fd < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let mut file = unsafe { File::from_raw_fd(fd) };
+            write_bytes(&mut file, bytes)?;
+            file.sync_all()?;
+            drop(file);
+            if unsafe {
+                libc::renameat(
+                    directory.as_raw_fd(),
+                    temp_name.as_ptr(),
+                    directory.as_raw_fd(),
+                    final_name.as_ptr(),
+                )
+            } < 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            renamed = true;
+            sync_directory_fd(&directory)
+        }
+        #[cfg(not(unix))]
+        {
+            let mut file = create_new(&temporary)?;
+            write_bytes(&mut file, bytes)?;
+            file.sync_all()?;
+            rename_nofollow_parent(parent, &temporary, name)?;
+            renamed = true;
+            sync_dir(parent)
+        }
     })();
     let Err(error) = result else {
         return Ok(());
@@ -1395,15 +1634,38 @@ fn replace_file(parent: &Path, name: &str, bytes: &[u8]) -> Result<(), Failed> {
     })
 }
 
+#[cfg(unix)]
+fn open_directory_nofollow(parent: &Path) -> io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(parent)
+}
+
+#[cfg(not(unix))]
+fn rename_nofollow_parent(parent: &Path, temporary: &Path, name: &str) -> io::Result<()> {
+    fs::rename(temporary, parent.join(name))
+}
+
 /// Makes a directory's entries durable.
 fn sync_dir(dir: &Path) -> io::Result<()> {
-    #[cfg(test)]
-    {
-        if take_fault(|fault| fault == Fault::SyncDir).is_some() {
-            return Err(io::Error::other("an injected directory sync failure"));
-        }
-    }
+    check_sync_dir_fault()?;
     sync_dir_now(dir)
+}
+
+#[cfg(unix)]
+fn sync_directory_fd(directory: &File) -> io::Result<()> {
+    check_sync_dir_fault()?;
+    directory.sync_all()
+}
+
+fn check_sync_dir_fault() -> io::Result<()> {
+    #[cfg(test)]
+    if take_fault(|fault| fault == Fault::SyncDir).is_some() {
+        return Err(io::Error::other("an injected directory sync failure"));
+    }
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -1924,6 +2186,218 @@ pub(super) mod tests {
             bytes: base64_encode(bytes),
             replace,
         }
+    }
+
+    fn memory_append(path: &str, bytes: &[u8]) -> Append {
+        let mut request = append(path, b"", 0, bytes, true);
+        request.root = "memory".into();
+        request.redactor_version = 1;
+        request
+    }
+
+    #[test]
+    fn memory_path_allowlist_is_separate_from_native_inputs() {
+        for path in ["claude/project-a/MEMORY.md", "claude/p/a.md"] {
+            assert!(is_memory_markdown_path(path), "{path}");
+        }
+        for path in [
+            "../claude/p/a.md",
+            "/claude/p/a.md",
+            "claude//a.md",
+            "claude/../a.md",
+            "claude/p\\a.md",
+            "claude/p/a.txt",
+            "claude/p/a.md/extra",
+            "claude/p/a.key",
+            "claude/p/a.seal",
+            "claude/p/.seal/a.md",
+            "claude/p/memories_1.sqlite",
+        ] {
+            assert!(!is_memory_markdown_path(path), "{path}");
+        }
+        assert!(!is_memory_markdown_path("claude/p/a\u{0085}.md"));
+        assert!(!is_input_path("memory", "claude/p/a.md"));
+        assert!(semon_sessions::InputRoot::parse("memory").is_none());
+    }
+
+    #[test]
+    fn memory_replacement_preserves_old_markdown_and_rejects_symlink() {
+        let (_dir, receiver) = receiver();
+        let first = memory_append("claude/project-a/MEMORY.md", b"old memory");
+        assert_eq!(receiver.append("laptop", &first).status, 200);
+        assert_eq!(
+            receiver
+                .append(
+                    "laptop",
+                    &memory_append("claude/project-a/MEMORY.md", b"new memory")
+                )
+                .status,
+            200
+        );
+        let key = "memory/claude/project-a/MEMORY.md";
+        let held = chains(&receiver, key);
+        assert_eq!(held.len(), 1);
+        assert_eq!(held[0].1, b"old memory");
+        FAULT.with(|fault| fault.set(Some(Fault::WriteAfter(2))));
+        assert_eq!(
+            receiver
+                .append(
+                    "laptop",
+                    &memory_append("claude/project-a/MEMORY.md", b"failed replacement")
+                )
+                .status,
+            500
+        );
+        assert_eq!(
+            copy(&receiver, "laptop", "memory/claude/project-a/MEMORY.md"),
+            b"new memory"
+        );
+        let target = receiver
+            .machine_dir("laptop")
+            .join("memory/claude/project-b/NOTE.md");
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("../project-a/MEMORY.md", &target).unwrap();
+        #[cfg(unix)]
+        assert_eq!(
+            receiver
+                .append("laptop", &memory_append("claude/project-b/NOTE.md", b"bad"))
+                .status,
+            400
+        );
+    }
+
+    #[test]
+    fn memory_manifest_is_strict_and_invalid_replacement_keeps_previous() {
+        let valid = br#"{"version":1,"generated_at":"2026-12-08T12:00:00Z","redactor_version":1,"entries":[{"path":"claude/project-a/MEMORY.md","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","bytes":7,"mtime_ms":12}]}"#;
+        validate_memory_manifest(valid).unwrap();
+        for invalid in [
+            br#"{"version":1,"generated_at":"2026-12-08T12:00:00Z","redactor_version":1,"entries":[],"extra":true}"#.as_slice(),
+            br#"{"version":1,"generated_at":"2026-12-08T12:00:00Z","redactor_version":1,"entries":[{"path":"claude/p/a.md","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","bytes":1,"mtime_ms":1},{"path":"claude/p/a.md","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","bytes":1,"mtime_ms":1}]}"#,
+            br#"{"version":1,"generated_at":"2026-12-08T12:00:00Z","redactor_version":1,"entries":[{"path":"claude/p/a.md","sha256":"ABC","bytes":1,"mtime_ms":1}]}"#,
+        ] {
+            assert!(validate_memory_manifest(invalid).is_err());
+        }
+        assert!(validate_memory_manifest(&vec![b' '; MEMORY_MANIFEST_BYTES + 1]).is_err());
+        let (_dir, receiver) = receiver();
+        assert_eq!(
+            receiver
+                .append("laptop", &memory_append("manifest.json", valid))
+                .status,
+            200
+        );
+        assert_eq!(
+            receiver
+                .append(
+                    "laptop",
+                    &memory_append("manifest.json", &vec![b' '; MEMORY_MANIFEST_BYTES + 1])
+                )
+                .status,
+            413
+        );
+        let invalid = br#"{"version":1,"generated_at":"bad","redactor_version":1,"entries":[]}"#;
+        assert_eq!(
+            receiver
+                .append("laptop", &memory_append("manifest.json", invalid))
+                .status,
+            400
+        );
+        assert_eq!(copy(&receiver, "laptop", "memory/manifest.json"), valid);
+        let replacement = br#"{"version":1,"generated_at":"2026-12-08T12:01:00Z","redactor_version":1,"entries":[]}"#;
+        FAULT.with(|fault| fault.set(Some(Fault::WriteAfter(2))));
+        assert_eq!(
+            receiver
+                .append("laptop", &memory_append("manifest.json", replacement))
+                .status,
+            500
+        );
+        assert_eq!(copy(&receiver, "laptop", "memory/manifest.json"), valid);
+    }
+
+    #[test]
+    fn memory_manifest_sync_dir_failure_restores_the_prior_manifest() {
+        let (_dir, receiver) = receiver();
+        let prior = br#"{"version":1,"generated_at":"2026-12-08T12:00:00Z","redactor_version":1,"entries":[]}"#;
+        let replacement = br#"{"version":1,"generated_at":"2026-12-08T12:01:00Z","redactor_version":1,"entries":[]}"#;
+        assert_eq!(
+            receiver
+                .append("laptop", &memory_append("manifest.json", prior))
+                .status,
+            200
+        );
+
+        FAULT.with(|fault| fault.set(Some(Fault::SyncDir)));
+        let reply = receiver.append("laptop", &memory_append("manifest.json", replacement));
+        assert_eq!(reply.status, 500, "{reply:?}");
+        assert_eq!(copy(&receiver, "laptop", "memory/manifest.json"), prior);
+    }
+
+    #[test]
+    fn memory_quota_counts_memory_files_and_memory_archive_chains() {
+        let (dir, receiver) = receiver();
+        assert_eq!(
+            receiver
+                .append("laptop", &memory_append("claude/p/a.md", b"old content"))
+                .status,
+            200
+        );
+        assert_eq!(
+            receiver
+                .append(
+                    "laptop",
+                    &memory_append("claude/p/a.md", b"replacement content")
+                )
+                .status,
+            200
+        );
+        fs::write(
+            receiver.machine_dir("laptop").join("memory/manifest.json"),
+            b"manifest",
+        )
+        .unwrap();
+        let measured = measure(&dir.0.join(MACHINES_DIR))["laptop"];
+        assert!(measured >= b"replacement content".len() as u64 + b"manifest".len() as u64);
+        assert!(measured > b"replacement content".len() as u64 + b"manifest".len() as u64);
+        drop(receiver);
+        let receiver = Receiver::new(&dir.0).unwrap().with_max_bytes(measured);
+        assert_eq!(receiver.used_bytes("laptop"), measured);
+        assert_eq!(
+            receiver
+                .append("laptop", &memory_append("claude/p/b.md", b"more"))
+                .status,
+            507
+        );
+        drop(receiver);
+        let receiver = Receiver::new(&dir.0)
+            .unwrap()
+            .with_max_bytes(measured + b"replacement content".len() as u64);
+        assert_eq!(
+            receiver
+                .append("laptop", &memory_append("claude/p/a.md", b"next content"))
+                .status,
+            507
+        );
+        assert_eq!(
+            copy(&receiver, "laptop", "memory/claude/p/a.md"),
+            b"replacement content"
+        );
+    }
+
+    #[test]
+    fn memory_replace_does_not_create_native_generation_markers() {
+        let (_dir, receiver) = receiver();
+        let mut first = memory_append("claude/p/a.md", b"first");
+        first.generation = Some("a".repeat(32));
+        assert_eq!(receiver.append("laptop", &first).status, 200);
+        let mut second = memory_append("claude/p/a.md", b"second");
+        second.generation = Some("b".repeat(32));
+        assert_eq!(receiver.append("laptop", &second).status, 200);
+        assert!(
+            !receiver
+                .machine_dir("laptop")
+                .join("sync-generations")
+                .exists()
+        );
     }
 
     fn copy(receiver: &Receiver, machine: &str, relative: &str) -> Vec<u8> {
