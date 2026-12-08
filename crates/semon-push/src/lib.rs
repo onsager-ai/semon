@@ -77,6 +77,9 @@ const WHOLE_CAP: u64 = 4 * 1024 * 1024;
 /// Keep upload requests short on slow links. This is the sender's default,
 /// independent of the protocol's larger [`wire::CHUNK_BYTES`] maximum.
 const UPLOAD_CHUNK_BYTES: usize = 256 * 1024;
+/// Leave time for the process to drain in-flight requests before a service
+/// manager's stop deadline.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 /// End a watch sweep after one foreground/history scheduling cycle so
 /// growing logs get fresh targets while old history continues backfilling.
 const WATCH_BATCHES: usize = 4;
@@ -503,7 +506,7 @@ impl Client {
             let token = credential.token()?;
             let http = builder();
             http.redirect(reqwest::redirect::Policy::none())
-                .timeout(Duration::from_secs(120))
+                .timeout(REQUEST_TIMEOUT)
                 .user_agent(concat!("semon-push/", env!("CARGO_PKG_VERSION")))
                 .build()
                 .map(|http| (http, token))
@@ -2015,7 +2018,7 @@ pub fn push(options: &PushOptions, watch: bool) -> Result<()> {
 ///
 /// It holds the state file's [`StateLock`] while it runs, and fails at once
 /// when another push holds it. Work a stop left running keeps holding the
-/// lock until that work ends (at most the 120 s request timeout, or the
+/// lock until that work ends (at most the 20 s request timeout, or the
 /// facts collection in progress), so a push started again right after a
 /// stop can fail with a "still finishing" error; retry it shortly.
 ///
@@ -3626,6 +3629,48 @@ mod tests {
             assert!(result.recv_timeout(Duration::from_secs(2)).unwrap().is_ok());
             push.join().unwrap();
         }
+    }
+
+    #[test]
+    fn drained_watch_stops_after_a_stalled_request_times_out() {
+        let fixture = Fixture::new();
+        fixture.write("claude/projects/-work/transcript.jsonl", b"hello\n");
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", server.server_addr());
+        let options = fixture.push_options(&url);
+        let stop = Stop::new();
+        let stopped = stop.clone();
+        let (ended, result) = mpsc::channel();
+        let push = thread::spawn(move || {
+            ended
+                .send(push_until_drained(&options, true, &stopped))
+                .unwrap();
+        });
+
+        let mut request = server
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .expect("push request");
+        assert_eq!(request.url(), "/v1/push/append");
+        let mut body = String::new();
+        request.as_reader().read_to_string(&mut body).unwrap();
+        let _: Append = serde_json::from_str(&body).unwrap();
+
+        let started = Instant::now();
+        stop.stop();
+        assert!(
+            matches!(
+                result.recv_timeout(REQUEST_TIMEOUT + Duration::from_secs(5)),
+                Ok(Ok(()))
+            ),
+            "push should finish after the request deadline"
+        );
+        assert!(started.elapsed() < Duration::from_secs(30));
+        push.join().unwrap();
+        assert!(
+            !fixture.root.join("state/push.json").exists(),
+            "an unacknowledged request must not advance the durable cursor"
+        );
     }
 
     #[test]
