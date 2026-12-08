@@ -2019,7 +2019,7 @@ pub fn push(options: &PushOptions, watch: bool) -> Result<()> {
 ///
 /// It holds the state file's [`StateLock`] while it runs, and fails at once
 /// when another push holds it. Work a stop left running keeps holding the
-/// lock until that work ends (at most the 20 s request timeout, or the
+/// lock until that work ends (at most the 120 s request timeout, or the
 /// facts collection in progress), so a push started again right after a
 /// stop can fail with a "still finishing" error; retry it shortly.
 ///
@@ -3748,10 +3748,27 @@ mod tests {
         request
             .respond(Response::from_string(answer.body.to_string()).with_status_code(answer.status))
             .unwrap();
-        assert!(matches!(
-            result.recv_timeout(Duration::from_secs(2)),
-            Ok(Ok(()))
-        ));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            match result.recv_timeout(Duration::from_millis(10)) {
+                Ok(Ok(())) => break,
+                Ok(Err(error)) => panic!("push failed: {error}"),
+                Err(mpsc::RecvTimeoutError::Disconnected) => panic!("push result channel closed"),
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if let Some(mut heartbeat) =
+                        server.recv_timeout(Duration::from_millis(10)).unwrap()
+                    {
+                        assert_eq!(heartbeat.method(), &tiny_http::Method::Head);
+                        assert_eq!(heartbeat.url(), "/v1/push/status");
+                        heartbeat.respond(Response::empty(405)).unwrap();
+                    }
+                    assert!(
+                        Instant::now() < deadline,
+                        "push should return after its drain budget"
+                    );
+                }
+            }
+        }
         assert!(response_started.elapsed() < Duration::from_secs(1));
         push.join().unwrap();
     }
