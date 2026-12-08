@@ -69,7 +69,8 @@ WITH args AS (
 /* task pricing */
 , usage_rows AS (
     SELECT p.* EXCLUDE (gateway), epoch_ms(attributed_ms) AS ts,
-           prompt_size_tokens AS prompt, input_tokens AS inputs, output_tokens AS outputs,
+           CASE WHEN is_turn THEN 0 ELSE prompt_size_tokens END AS prompt,
+           input_tokens AS inputs, output_tokens AS outputs,
            cache_read_tokens AS reads, cache_write_5m_tokens AS writes_5m,
            cache_write_1h_tokens AS writes_1h, true AS executed
     FROM priced_usage p

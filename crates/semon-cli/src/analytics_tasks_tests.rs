@@ -259,7 +259,7 @@ fn digest_fallback_matches_spend_without_changing_catalog_coverage() {
         UPDATE agg_task_usage SET model_key = 'gpt-6.1-sol', model_alias = 'gpt-6.1-sol',
             input_tokens = 1000000, tokens = 1000000, prompt_size_tokens = 300000,
             override_usd = NULL WHERE NOT is_turn;
-        UPDATE agg_task_usage SET model_key = 'gemini-4-neon' WHERE is_turn;
+        UPDATE agg_task_usage SET model_key = 'gemini-4-neon', prompt_size_tokens = 300000 WHERE is_turn;
         ALTER TABLE dim_session ADD COLUMN repo_key VARCHAR;
         ALTER TABLE fact_t3_run ADD COLUMN completed_at TIMESTAMP;",
     )
