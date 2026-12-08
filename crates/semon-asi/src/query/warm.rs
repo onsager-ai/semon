@@ -5,7 +5,7 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{
-    Condvar, Mutex,
+    Arc, Condvar, Mutex,
     atomic::{AtomicBool, Ordering},
     mpsc,
 };
@@ -22,6 +22,7 @@ use super::{
 const MAX_FRAME_REQUEST: usize = MAX_REQUEST_BYTES + 4096;
 const PREWARM_TIMEOUT: Duration = Duration::from_secs(55);
 pub const DEFAULT_WORKERS: usize = 2;
+const DEFAULT_IDLE_TTL: Duration = Duration::from_secs(300);
 
 #[derive(Serialize, Deserialize)]
 #[serde(untagged, deny_unknown_fields)]
@@ -38,18 +39,29 @@ struct Prewarm {
 }
 
 pub struct WorkerPool {
+    inner: Arc<PoolInner>,
+    reaper: Option<JoinHandle<()>>,
+}
+
+struct PoolInner {
     state: Mutex<PoolState>,
     available: Condvar,
     worker_ready: AtomicBool,
 }
 
 struct PoolState {
-    slots: Vec<Option<Worker>>,
+    slots: Vec<Option<IdleWorker>>,
     in_use: Vec<bool>,
+    closed: bool,
+}
+
+struct IdleWorker {
+    worker: Worker,
+    last_used: Instant,
 }
 
 struct Checkout<'a> {
-    pool: &'a WorkerPool,
+    inner: &'a PoolInner,
     index: usize,
     worker: Option<Worker>,
 }
@@ -57,13 +69,16 @@ struct Checkout<'a> {
 impl Drop for Checkout<'_> {
     fn drop(&mut self) {
         let mut state = self
-            .pool
+            .inner
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        state.slots[self.index] = self.worker.take();
+        state.slots[self.index] = self.worker.take().map(|worker| IdleWorker {
+            worker,
+            last_used: Instant::now(),
+        });
         state.in_use[self.index] = false;
-        self.pool.available.notify_all();
+        self.inner.available.notify_all();
     }
 }
 
@@ -75,15 +90,28 @@ impl Default for WorkerPool {
 
 impl WorkerPool {
     pub fn with_capacity(capacity: usize) -> Self {
+        Self::with_capacity_and_idle_ttl(capacity, DEFAULT_IDLE_TTL)
+    }
+
+    fn with_capacity_and_idle_ttl(capacity: usize, idle_ttl: Duration) -> Self {
         let capacity = capacity.clamp(1, 4);
-        Self {
+        let inner = Arc::new(PoolInner {
             state: Mutex::new(PoolState {
                 slots: (0..capacity).map(|_| None).collect(),
                 in_use: vec![false; capacity],
+                closed: false,
             }),
             available: Condvar::new(),
             worker_ready: AtomicBool::new(false),
-        }
+        });
+        let reaper = (idle_ttl > Duration::ZERO).then(|| {
+            let inner = Arc::clone(&inner);
+            thread::Builder::new()
+                .name("semon-warm-reaper".into())
+                .spawn(move || reap_idle_workers(inner, idle_ttl))
+                .expect("spawn warm worker reaper")
+        });
+        Self { inner, reaper }
     }
 
     fn checkout(
@@ -95,26 +123,31 @@ impl WorkerPool {
             Some(index) => (!state.in_use[index]).then_some(index),
             None => state.in_use.iter().position(|&used| !used),
         };
-        let state = self.state.lock().map_err(|_| Failure::unavailable())?;
+        let state = self
+            .inner
+            .state
+            .lock()
+            .map_err(|_| Failure::unavailable())?;
         let remaining = deadline.saturating_duration_since(Instant::now());
         let (mut state, _) = self
+            .inner
             .available
             .wait_timeout_while(state, remaining, |state| idle_slot(state).is_none())
             .map_err(|_| Failure::unavailable())?;
         let index = idle_slot(&state).ok_or_else(|| {
             Failure::new("store_busy", "Report query workers busy", "concurrency")
         })?;
-        let worker = state.slots[index].take();
+        let worker = state.slots[index].take().map(|idle| idle.worker);
         state.in_use[index] = true;
         Ok(Checkout {
-            pool: self,
+            inner: &self.inner,
             index,
             worker,
         })
     }
 
     pub fn is_ready(&self) -> bool {
-        self.worker_ready.load(Ordering::Relaxed)
+        self.inner.worker_ready.load(Ordering::Relaxed)
     }
 
     /// Open slot zero's DuckDB connection and optionally prepare an admitted
@@ -149,7 +182,7 @@ impl WorkerPool {
             return Err(Failure::unavailable());
         }
         lease.worker = Some(worker);
-        self.worker_ready.store(true, Ordering::Relaxed);
+        self.inner.worker_ready.store(true, Ordering::Relaxed);
         Ok(())
     }
 
@@ -185,9 +218,102 @@ impl WorkerPool {
         });
         if response.is_ok() {
             lease.worker = Some(worker);
-            self.worker_ready.store(true, Ordering::Relaxed);
+            self.inner.worker_ready.store(true, Ordering::Relaxed);
         }
         response
+    }
+}
+
+impl Drop for WorkerPool {
+    fn drop(&mut self) {
+        {
+            let mut state = self
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.closed = true;
+            self.inner.available.notify_all();
+        }
+        if let Some(reaper) = self.reaper.take() {
+            let _ = reaper.join();
+        }
+        let workers = {
+            let mut state = self
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state
+                .slots
+                .iter_mut()
+                .filter_map(Option::take)
+                .collect::<Vec<_>>()
+        };
+        drop(workers);
+    }
+}
+
+fn reap_idle_workers(inner: Arc<PoolInner>, idle_ttl: Duration) {
+    let mut state = inner
+        .state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    loop {
+        if state.closed {
+            let workers = state
+                .slots
+                .iter_mut()
+                .filter_map(Option::take)
+                .collect::<Vec<_>>();
+            drop(state);
+            drop(workers);
+            return;
+        }
+        let now = Instant::now();
+        let expired = state
+            .slots
+            .iter()
+            .flatten()
+            .filter_map(|slot| slot.last_used.checked_add(idle_ttl))
+            .filter(|&expires| expires <= now)
+            .count();
+        if expired > 0 {
+            let workers = state
+                .slots
+                .iter_mut()
+                .filter(|slot| {
+                    slot.as_ref()
+                        .is_some_and(|idle| idle.last_used.elapsed() >= idle_ttl)
+                })
+                .filter_map(Option::take)
+                .collect::<Vec<_>>();
+            drop(state);
+            drop(workers);
+            state = inner
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            continue;
+        }
+        let next_expiry = state
+            .slots
+            .iter()
+            .flatten()
+            .filter_map(|slot| slot.last_used.checked_add(idle_ttl))
+            .min();
+        state = if let Some(expires) = next_expiry {
+            inner
+                .available
+                .wait_timeout(state, expires.saturating_duration_since(Instant::now()))
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .0
+        } else {
+            inner
+                .available
+                .wait(state)
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        };
     }
 }
 
@@ -391,10 +517,152 @@ pub fn warm_worker_stdio() -> i32 {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
     use std::os::unix::fs::PermissionsExt;
     use std::panic::{AssertUnwindSafe, catch_unwind};
 
     use super::*;
+
+    fn query_worker(
+        dir: &Path,
+        delay_ms: u64,
+        marker: Option<&Path>,
+        release: Option<&Path>,
+        pid_log: Option<&Path>,
+    ) -> PathBuf {
+        let script = dir.join("worker");
+        let marker_write = marker.map_or_else(String::new, |path| {
+            format!(
+                "    open({:?}, 'w').write('active')\n",
+                path.to_str().unwrap()
+            )
+        });
+        let release_wait = release.map_or_else(String::new, |path| {
+            format!(
+                "    while not __import__('os').path.exists({:?}): time.sleep(0.005)\n",
+                path.to_str().unwrap()
+            )
+        });
+        let pid_write = pid_log.map_or_else(String::new, |path| {
+            format!(
+                "    open({:?}, 'a').write(str(__import__('os').getpid()) + '\\n')\n",
+                path.to_str().unwrap()
+            )
+        });
+        fs::write(
+            &script,
+            format!(
+                "#!/usr/bin/python3\nimport json,struct,sys,time\nwhile True:\n    h=sys.stdin.buffer.read(4)\n    if not h: break\n    n=struct.unpack('<I',h)[0]\n    sys.stdin.buffer.read(n)\n{marker_write}{pid_write}{release_wait}    time.sleep({})\n    b=json.dumps({{'asi_schema_version':1,'snapshot':'','columns':[],'rows':[],'row_count':0,'truncated':False,'elapsed_ms':0,'data_notice':''}}).encode()\n    sys.stdout.buffer.write(struct.pack('<I',len(b))+b)\n    sys.stdout.buffer.flush()\n",
+                delay_ms as f64 / 1000.0,
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&script, PermissionsExt::from_mode(0o700)).unwrap();
+        script
+    }
+
+    fn wait_for_slot(pool: &WorkerPool, present: bool) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let state = pool.inner.state.lock().unwrap();
+            let matches = state.slots[0].is_some() == present;
+            drop(state);
+            if matches {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "worker slot did not reach expected state"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn run_query(
+        pool: &WorkerPool,
+        executable: &Path,
+        root: &Path,
+    ) -> Result<QueryResult, Failure> {
+        pool.run(executable, root, &Request::new("SELECT 1"))
+    }
+
+    #[test]
+    fn idle_worker_is_reaped_without_an_incoming_query() {
+        let dir = tempfile::tempdir().unwrap();
+        let executable = query_worker(dir.path(), 0, None, None, None);
+        let root = tempfile::tempdir().unwrap();
+        let pool = WorkerPool::with_capacity_and_idle_ttl(1, Duration::from_millis(40));
+        run_query(&pool, &executable, root.path()).unwrap();
+        assert!(pool.is_ready());
+        wait_for_slot(&pool, false);
+        assert!(pool.is_ready());
+    }
+
+    #[test]
+    fn query_after_idle_reap_spawns_a_fresh_worker() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_log = dir.path().join("pids");
+        let executable = query_worker(dir.path(), 0, None, None, Some(&pid_log));
+        let root = tempfile::tempdir().unwrap();
+        let pool = WorkerPool::with_capacity_and_idle_ttl(1, Duration::from_millis(40));
+        run_query(&pool, &executable, root.path()).unwrap();
+        wait_for_slot(&pool, false);
+        assert_eq!(
+            run_query(&pool, &executable, root.path())
+                .unwrap()
+                .row_count,
+            0
+        );
+        let pids = fs::read_to_string(pid_log).unwrap();
+        let pids: Vec<_> = pids.lines().collect();
+        assert_eq!(pids.len(), 2);
+        assert_ne!(pids[0], pids[1]);
+    }
+
+    #[test]
+    fn in_flight_query_is_not_reaped() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("active");
+        let release = dir.path().join("release");
+        let executable = query_worker(dir.path(), 0, Some(&marker), Some(&release), None);
+        let root = tempfile::tempdir().unwrap();
+        let pool = WorkerPool::with_capacity_and_idle_ttl(1, Duration::from_millis(35));
+        thread::scope(|scope| {
+            let (send, receive) = mpsc::channel();
+            let pool_ref = &pool;
+            let exe_ref = &executable;
+            let root_path = root.path();
+            scope.spawn(move || {
+                send.send(run_query(pool_ref, exe_ref, root_path)).unwrap();
+            });
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !marker.exists() {
+                assert!(Instant::now() < deadline, "worker did not begin query");
+                thread::sleep(Duration::from_millis(5));
+            }
+            thread::sleep(Duration::from_millis(80));
+            assert!(pool.inner.state.lock().unwrap().slots[0].is_none());
+            fs::write(&release, "release").unwrap();
+            let result = receive
+                .recv_timeout(Duration::from_secs(2))
+                .unwrap()
+                .unwrap();
+            assert_eq!(result.row_count, 0);
+        });
+    }
+
+    #[test]
+    fn dropping_pool_joins_reaper_and_releases_idle_worker() {
+        let dir = tempfile::tempdir().unwrap();
+        let executable = query_worker(dir.path(), 0, None, None, None);
+        let root = tempfile::tempdir().unwrap();
+        let pool = WorkerPool::with_capacity_and_idle_ttl(1, Duration::from_secs(30));
+        run_query(&pool, &executable, root.path()).unwrap();
+        wait_for_slot(&pool, true);
+        let started = Instant::now();
+        drop(pool);
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
 
     #[test]
     fn prewarm_requires_a_framed_ack_before_reporting_ready() {

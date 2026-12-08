@@ -16,6 +16,8 @@ use crate::store::{
     read_partitions,
 };
 
+pub(super) const DUCKDB_MEMORY_LIMIT: &str = "512MiB";
+
 fn quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "''"))
 }
@@ -479,7 +481,7 @@ pub(super) fn execute(
 ) -> Result<QueryResult, Failure> {
     let manifest = snapshot(root)?;
     let scratch = tempfile::tempdir().map_err(|_| Failure::unavailable())?;
-    let db = open(scratch.path(), "1GiB")?;
+    let db = open(scratch.path(), DUCKDB_MEMORY_LIMIT)?;
     execute_query(&db, &manifest, request, started, || {
         let views = required_views(ast::check(&db, &request.query)?);
         register(&db, root, &manifest, &views)
@@ -497,7 +499,7 @@ pub(super) struct WarmEngine {
 impl WarmEngine {
     pub(super) fn new(scratch: &Path) -> Result<Self, Failure> {
         Ok(Self {
-            db: open(scratch, "1GiB")?,
+            db: open(scratch, DUCKDB_MEMORY_LIMIT)?,
             snapshot: None,
             views: BTreeSet::new(),
         })
@@ -523,7 +525,7 @@ impl WarmEngine {
             // The allowed path list is part of DuckDB's locked configuration.
             // Replace the connection before granting access to a new file set.
             if let Some((path, _)) = &self.snapshot {
-                self.db = open(scratch, "1GiB")?;
+                self.db = open(scratch, DUCKDB_MEMORY_LIMIT)?;
                 if path.as_path() != root {
                     self.views.clear();
                 }
@@ -1002,7 +1004,7 @@ mod provenance_tests {
                 &["fact_t3_run"],
             ),
         ] {
-            let db = open(scratch.path(), "1GiB").unwrap();
+            let db = open(scratch.path(), DUCKDB_MEMORY_LIMIT).unwrap();
             let required = required_views(ast::check(&db, sql).unwrap());
             let expected: BTreeSet<_> = expected.iter().map(|name| (*name).to_owned()).collect();
             assert_eq!(required, expected, "{sql}");
@@ -1024,7 +1026,7 @@ mod provenance_tests {
         let root = tempfile::tempdir().unwrap();
         let scratch = tempfile::tempdir().unwrap();
         for spend in [true, false] {
-            let db = open(scratch.path(), "1GiB").unwrap();
+            let db = open(scratch.path(), DUCKDB_MEMORY_LIMIT).unwrap();
             let mut sql = String::from("SELECT 1 FROM task_usage_cost('1970-01-01', '1970-01-01', 0, 0, list_value('1970-01-01'))
                  CROSS JOIN report_activity(0, '{}', '1970-01-01')
                  CROSS JOIN fact_t3_run CROSS JOIN dim_t3_source");
@@ -1055,7 +1057,7 @@ mod provenance_tests {
         let root = tempfile::tempdir().unwrap();
         let scratch = tempfile::tempdir().unwrap();
         for view in SEMANTIC_VIEWS {
-            let db = open(scratch.path(), "1GiB").unwrap();
+            let db = open(scratch.path(), DUCKDB_MEMORY_LIMIT).unwrap();
             let sql = format!("SELECT * FROM {}", view.name);
             let required = required_views(ast::check(&db, &sql).unwrap());
             register(&db, root.path(), &Manifest::empty(), &required).unwrap();
@@ -1087,7 +1089,13 @@ mod provenance_tests {
         );
         assert!(!TABLES.iter().any(|table| table.name == "provenance"));
         let scratch = tempfile::tempdir().unwrap();
-        let db = setup(directory.path(), store.manifest(), scratch.path(), "1GiB").unwrap();
+        let db = setup(
+            directory.path(),
+            store.manifest(),
+            scratch.path(),
+            DUCKDB_MEMORY_LIMIT,
+        )
+        .unwrap();
         for sql in [
             "SELECT * FROM provenance",
             "SELECT * FROM read_parquet('analytics/provenance/dt=1970-01-01/g1.parquet')",

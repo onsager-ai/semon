@@ -109,8 +109,6 @@ fn report_publisher(
         ..Default::default()
     };
     let reports = crate::analytics_api::Reports::new(settings, machines)?;
-    #[cfg(unix)]
-    let reports = reports.with_warm_workers(1);
     Ok(reports)
 }
 
