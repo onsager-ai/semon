@@ -398,9 +398,15 @@ pub trait ViewerAsi: Send + Sync {
     fn call(&self, tool: &str, arguments: &Value) -> Result<Value, Value>;
 }
 
+/// Serialized spend report and its cache policy.
+pub struct ViewerSpend {
+    pub body: Vec<u8>,
+    pub published: bool,
+}
+
 /// Curated analytics reports supplied by the HTTP host.
 pub trait ViewerAnalytics: Send + Sync {
-    fn spend(&self, params: &BTreeMap<String, String>) -> Result<Value, Value>;
+    fn spend(&self, params: &BTreeMap<String, String>) -> Result<ViewerSpend, Value>;
     fn completeness(&self) -> Result<Value, Value>;
     fn checkpoints(&self) -> Result<Value, Value>;
     fn owner_interactions(&self, days: u32, host: Option<&str>) -> Result<Value, Value>;
@@ -766,10 +772,14 @@ fn authorized(request: &Request, query: &str, token: &str, port: u16) -> Option<
 }
 
 fn json_reply(status: u16, value: Value) -> ViewerReply {
+    json_bytes(status, value.to_string().into_bytes())
+}
+
+fn json_bytes(status: u16, body: Vec<u8>) -> ViewerReply {
     ViewerReply {
         status,
         content_type: "application/json; charset=utf-8",
-        body: value.to_string().into_bytes(),
+        body,
         etag: None,
         extra_headers: Vec::new(),
     }
@@ -844,17 +854,21 @@ fn asi_error(code: &str, message: &str, detail: &str) -> Value {
     serde_json::json!({"error": {"code": code, "message": message, "detail": detail}})
 }
 
+fn analytics_json(body: Vec<u8>, published: bool) -> ViewerReply {
+    let mut reply = json_bytes(200, body);
+    if published {
+        reply
+            .extra_headers
+            .push(("Cache-Control", "max-age=300".into()));
+    }
+    reply
+}
+
 fn asi_reply(result: Result<Value, Value>) -> ViewerReply {
     match result {
         Ok(value) => {
             let published = value["served_from"] == "published_snapshot";
-            let mut reply = json_reply(200, value);
-            if published {
-                reply
-                    .extra_headers
-                    .push(("Cache-Control", "max-age=300".into()));
-            }
-            reply
+            analytics_json(value.to_string().into_bytes(), published)
         }
         Err(value) => {
             let status = match value["error"]["code"].as_str().unwrap_or("") {
@@ -1022,12 +1036,13 @@ impl Viewer {
                 asi_error("not_allowed", "Method not allowed", "method"),
             )
         } else {
-            asi_reply(self.analytics_report(path, query))
+            self.analytics_report(path, query)
+                .unwrap_or_else(|error| asi_reply(Err(error)))
         };
         respond(request, reply, None);
     }
 
-    fn analytics_report(&self, path: &str, query: &str) -> Result<Value, Value> {
+    fn analytics_report(&self, path: &str, query: &str) -> Result<ViewerReply, Value> {
         let unavailable = || {
             asi_error(
                 "capability_unavailable",
@@ -1047,7 +1062,8 @@ impl Viewer {
                 .analytics
                 .as_ref()
                 .ok_or_else(unavailable)?
-                .owner_interactions(days, host.as_deref());
+                .owner_interactions(days, host.as_deref())
+                .map(|value| asi_reply(Ok(value)));
         }
         if matches!(
             path,
@@ -1056,11 +1072,15 @@ impl Viewer {
             let params = analytics_params(query)?;
             let analytics = self.analytics.as_ref().ok_or_else(unavailable)?;
             return match path {
-                "/api/analytics/spend" => analytics.spend(&params),
+                "/api/analytics/spend" => {
+                    let spend = analytics.spend(&params)?;
+                    return Ok(analytics_json(spend.body, spend.published));
+                }
                 TASKS_PATH => analytics.tasks(&params),
                 COMMUNICATION_PATH => analytics.communication(&params),
                 _ => unreachable!(),
-            };
+            }
+            .map(|value| asi_reply(Ok(value)));
         }
         if !query.is_empty() {
             return Err(asi_error(
@@ -1074,6 +1094,7 @@ impl Viewer {
             CHECKPOINTS_PATH => analytics.checkpoints(),
             _ => analytics.completeness(),
         }
+        .map(|value| asi_reply(Ok(value)))
     }
 
     fn handle(&self, mut request: Request) {

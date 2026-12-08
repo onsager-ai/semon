@@ -92,14 +92,18 @@ impl Overlay {
         }
     }
 
-    pub(crate) fn apply(self, report: &mut Value) {
-        let (as_of, reason) = match self {
+    pub(crate) fn fields(self) -> (Option<String>, Option<&'static str>) {
+        match self {
             Self::Applied(at) => (
                 Some(at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)),
                 None,
             ),
             Self::Absent(reason) => (None, Some(reason)),
-        };
+        }
+    }
+
+    pub(crate) fn apply(self, report: &mut Value) {
+        let (as_of, reason) = self.fields();
         report["overlay_as_of"] = json!(as_of);
         report["overlay_reason"] = json!(reason);
     }

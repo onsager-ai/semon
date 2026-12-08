@@ -950,7 +950,7 @@ fn run_analytics_report(args: AnalyticsReportArgs) -> Result<(), String> {
         };
         use semon_sessions::ViewerAnalytics;
         let result = match report {
-            AnalyticsReport::Spend => backend.spend(&params),
+            AnalyticsReport::Spend => backend.spending(&params),
             AnalyticsReport::Completeness => backend.completeness(),
             AnalyticsReport::Tasks => backend.tasks(&params),
             AnalyticsReport::Communication => backend.communication(&params),
