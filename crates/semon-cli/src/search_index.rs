@@ -9,6 +9,7 @@ use std::{
 
 use bush_search::{
     indexer::{IndexerConfig, run_indexer_loop},
+    kb::index_kb_dir,
     schema,
     transcripts::{IndexOptions, index_pass},
 };
@@ -18,7 +19,7 @@ use crate::{interrupt, sd_notify::Notifier, thermal::Thermal};
 
 pub(crate) const USAGE: &str = "Usage: semon search-index --db PATH [--received-dir PATH] \
      [--exclude-machine ID]... [--local-claude-dir PATH]... [--local-codex-dir PATH]... \
-     [--local-host NAME] [--batch-max-bytes N] [--poll-interval-secs N] \
+     [--local-host NAME] [--kb-dir PATH] [--batch-max-bytes N] [--poll-interval-secs N] \
      [--thermal-sensor off|auto|PATH] [--thermal-pause-c N] [--thermal-resume-c N] [--once]";
 
 pub(crate) struct Args {
@@ -32,12 +33,23 @@ pub(crate) struct Args {
 pub(crate) fn parse(mut arguments: impl Iterator<Item = String>) -> Result<Args, String> {
     let mut database = None;
     let mut host = None;
+    let mut kb_dir = None;
     let mut transcripts = IndexOptions::default();
     let mut scan_interval = Duration::from_secs(15);
     let mut thermal_sensor = None;
     let (mut thermal_pause_c, mut thermal_resume_c) = (75, 65);
     let mut once = false;
     while let Some(argument) = arguments.next() {
+        if let Some(path) = argument.strip_prefix("--kb-dir=") {
+            if path.is_empty() {
+                return Err("--kb-dir requires a value".into());
+            }
+            if kb_dir.is_some() {
+                return Err("--kb-dir may be specified once".into());
+            }
+            kb_dir = Some(PathBuf::from(path));
+            continue;
+        }
         let mut value = || {
             arguments
                 .next()
@@ -52,6 +64,16 @@ pub(crate) fn parse(mut arguments: impl Iterator<Item = String>) -> Result<Args,
             "--exclude-machine" => transcripts.exclude_machines.push(value()?),
             "--local-claude-dir" => transcripts.local_claude_dirs.push(value()?.into()),
             "--local-codex-dir" => transcripts.local_codex_dirs.push(value()?.into()),
+            "--kb-dir" => {
+                if kb_dir.is_some() {
+                    return Err("--kb-dir may be specified once".into());
+                }
+                let path = value()?;
+                if path.is_empty() {
+                    return Err("--kb-dir requires a value".into());
+                }
+                kb_dir = Some(PathBuf::from(path));
+            }
             "--local-host" => {
                 let name = value()?;
                 if name.trim().is_empty() || name.chars().any(char::is_control) {
@@ -103,6 +125,7 @@ pub(crate) fn parse(mut arguments: impl Iterator<Item = String>) -> Result<Args,
             database,
             transcripts,
             scan_interval,
+            kb_dir,
         },
         thermal_sensor,
         thermal_pause_c,
@@ -136,11 +159,22 @@ pub(crate) fn run(args: Args) -> Result<(), String> {
                 }
                 Ok(())
             })
-            .map(|report| {
+            .and_then(|report| {
+                if let Some(dir) = &args.config.kb_dir {
+                    if stop.is_stopped() {
+                        return Err(io::Error::from(io::ErrorKind::Interrupted).into());
+                    }
+                    wait_if_hot();
+                    if stop.is_stopped() {
+                        return Err(io::Error::from(io::ErrorKind::Interrupted).into());
+                    }
+                    index_kb_dir(&mut db, &args.config.transcripts.local_host, Some(dir))?;
+                }
                 println!(
                     "search index: indexed={} unavailable={}",
                     report.indexed, report.unavailable
                 );
+                Ok(())
             })
         })
     } else {
