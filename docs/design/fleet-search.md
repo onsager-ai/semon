@@ -5,11 +5,16 @@ implementation contract for a derived search index on the receiver host.
 
 ## Scope
 
-Search received and origin-local transcripts, the owner log, stamped Workbench
-messages (WB_MSG), current versions of agent memory, and an optional knowledge
-base and glossary. The receiver host answers from its local index. Existing
-incremental push carries remote data, and origin hosts do no search indexing.
-A source that is offline can still contribute results up to its indexed cursor.
+Search received and origin-local Claude and Codex transcripts, the owner log,
+stamped Workbench messages (WB_MSG), current versions of agent memory, and an
+optional knowledge base and glossary. Antigravity transcripts are deferred;
+`semon push` does not send them. The receiver host answers from its local index.
+Existing incremental push carries remote data, and origin hosts do no search
+indexing. A source that is offline can still contribute results up to its
+indexed cursor. When local inputs are configured alongside received inputs,
+support repeatable `--exclude-machine <id>` selection using the materializer's
+machine matching convention. The local host excludes its own stale received
+machine directory and reads its live transcripts directly.
 
 Under the [pre-release policy](../../AGENTS.md#pre-release-compatibility-policy),
 `semon query search` changes directly from origin-local body search to fleet
@@ -18,7 +23,14 @@ search. Update the CLI and MCP schemas and callers together. Keep
 with its current access checks and full ASI UIDs. Leave
 [`body_fts` and its writer](../../crates/semon-sessions/src/events/store/bodies.rs)
 in `sessions-index` in place until fleet search supersedes it. Remove
-superseded search code only after checking its current callers.
+superseded search code only after checking its current callers. The MCP
+`search` tool's present consumer contract and the proposed fleet contract are
+recorded in [MCP search consumer audit](#mcp-search-consumer-audit). The audit
+found no live external consumers of the current origin-local search surface;
+update internal callers with the CLI and MCP change. Preserve `semon query
+view` and `body_query::stream_cards` (`StreamCard`, `collect_stream_cards`),
+also used by push and session facts. The stream-card module may move out of
+`body_query` if that gives it a cleaner owner.
 
 Consumers resolve lanes to thread IDs outside Semon. The search contract has
 no lane filter, raw tool results, base64 payloads, live host fan-out, or write
@@ -41,9 +53,11 @@ derived database. It never acquires `analytics.lock` or a `sessions-index`
 writer lock. Open `--owner-log-db` and any SQLite source using `mode=ro`
 or equivalent read-only open flags with ordinary WAL visibility. Open received
 and local files read-only and use native source readers for qualified ranges
-and sealed copies. Search neither checkpoints source databases nor repairs
-or promotes input files. Copy source data only from authorized, durably
-available evidence. Search text stays out of analytics and the Hub.
+and sealed copies. Read received transcript logs through
+`semon_sessions::sealed::LogFile`; sealed segments may replace ranges in the
+original file with holes, so direct reads can return zeroed bytes. Search
+neither checkpoints source databases nor repairs or promotes input files.
+Copy source data only from authorized, durably available evidence. Search text stays out of analytics and the Hub.
 
 Rebuild the database from retained sources and the current selection policy.
 Rebuild discards aggregate search telemetry and derived state. If a source or
@@ -191,9 +205,15 @@ redacted pushes. Persist only redacted text and produce snippets exclusively
 from it. The existing redactor recognizes known secret shapes. Scope and
 filesystem permissions remain the custody controls.
 
-- **Transcripts.** Read received native inputs under
-  `<received-dir>/machines/<machine-id>/` and configured local native
-  inputs. Preserve qualified machine, harness and native session identity.
+- **Transcripts.** Start with received and local Claude and Codex native inputs
+  under `<received-dir>/machines/<machine-id>/` and configured local native
+  inputs. Antigravity is deferred because `semon push` does not push those
+  transcripts. Read received logs through `semon_sessions::sealed::LogFile`
+  so sealed segments are read instead of hole-punched zeroes. Accept repeatable
+  `--exclude-machine <id>` values using the materializer's matching
+  convention; this lets a host ignore a stale received copy of itself and
+  read its live local transcripts. Preserve qualified machine, harness and
+  native session identity.
   Use verified received generation and complete-record boundary information
   where available. Reuse the source reader's archive and retained-history
   rules so an active-to-archive move or re-ingest does not multiply hits.
@@ -227,34 +247,42 @@ filesystem permissions remain the custody controls.
   owner log is reconciled. Fleet queries have no dependency on this check.
 - **WB_MSG.** Use the native [footer parser](../../crates/semon-sessions/src/t3_wb_msg.rs)
   to identify stamped messages and strip the sender note and footer. Redact
-  the body, then keep its first 500 Unicode characters in `fleet`. Use
-  the scope-qualified origin and native message identity so repeat pushes
-  and edits upsert one row. The existing
-  [`WbMessage`](../../crates/semon-asi/src/projection/t3.rs) uses
-  `deny_unknown_fields` and has metadata only. A Semon push wire change
-  must provide a bounded, redacted text projection for the search source
-  without adding message bodies to analytics. Do not send a new field to
-  a decoder that rejects it. Land the reader and receiver contract before
-  enabling production on pushers. Metadata-only observations produce no
-  search document.
+  the body, then keep its first 500 Unicode characters in `fleet`. Use the
+  scope-qualified origin and native message identity so repeat pushes and
+  edits upsert one row. Keep the existing
+  [`WbMessage`](../../crates/semon-asi/src/projection/t3.rs), which denies
+  unknown fields, and `t3-telemetry.json` strictly body-free. Put excerpts in
+  the separate body-bearing sidecar
+  `machines/<machine-id>/wb-excerpts.jsonl`, keyed by `message_id`, delivered
+  through a dedicated push route or body-sidecar push. This preserves the
+  analytics and Hub boundary: body text never enters either; metadata
+  projections remain separate. Do not add a field to the strict decoder.
+  Metadata-only observations produce no search document.
 - **Agent memory.** Collect local files read-only through Semon's memory
-  source, including local files on the indexing host. Publish durable versions
-  through Semon into `<received-dir>/machines/<machine-id>/memory/<harness>/`.
-  Identify each file by origin, harness and normalized source-relative path.
-  Record a redacted content digest and redactor version for each revision.
-  Publish a new revision when content changes and a tombstone on deletion.
-  An ordered source revision determines the current version. The digest
-  identifies content and cannot order a tombstone and a later recreation.
-  Superseded versions follow received retention. Index only the current
-  durable revision, so a rebuild does not depend on a live file still being
-  present. Apply `--privileged-memory-match` as a deterministic configured
-  predicate on origin, harness and normalized relative path. Matching
-  files are `owner_log`; other files go to `fleet` only after the
+  source, including local files on the indexing host. BU3 v1 publishes Claude
+  Markdown first through the existing whole-file push with `replace: true`
+  and `redactor_version: 1`, using `semon_push::redact` and automatic
+  `archive/` versioning. Files land under
+  `<received-dir>/machines/<machine-id>/memory/claude/<project-slug>/<file>.md`.
+  The receiver's append route never deletes retained files. Instead, each
+  complete pass writes an atomic
+  `machines/<machine-id>/memory/manifest.json` mirroring
+  `Facts.codex_rollouts`; it lists live relative paths, SHA-256 digests and
+  mtimes. A previously indexed path absent from the latest complete manifest
+  is tombstoned in the derived search index while Semon retains raw custody
+  and archive bytes. Identify files by origin, harness and normalized
+  source-relative path. Record a redacted content digest and redactor version
+  for each revision. Apply `--privileged-memory-match` as a deterministic
+  configured predicate on origin, harness and normalized relative path.
+  Matching files are `owner_log`; other files go to `fleet` only after the
   predicate and source configuration are validated. Scope is neither
-  inferred from file content nor promoted by sender labels. On a rule
-  change, rebuild the affected scope before serving queries so stale hits
-  cannot escape the change. Codex SQLite memory needs an agreed export
-  contract with Semon. Index only supported exports.
+  inferred from file content nor promoted by sender labels. On a rule change,
+  rebuild the affected scope before serving queries so stale hits cannot
+  escape the change. Exclude `memories_1.sqlite` from raw-byte push because
+  its WAL can be captured mid-write. Codex memory is supported only as
+  redacted rows exported from a read-only SQLite snapshot to
+  `memory/codex/memories.jsonl`; if Codex memory is inactive across hosts,
+  defer that export.
 - **KB and glossary.** Read an optional `--kb-dir` with existing host
   access. Omission or absence skips this source gracefully. Import Markdown
   entry text and source-relative links with `fleet` scope. An
@@ -262,6 +290,51 @@ filesystem permissions remain the custody controls.
   aliases to the entry's canonical heading. Redact both sides before
   storing them in `glossary_aliases` and refresh alias mappings in the
   same transaction as glossary documents. Expand at query time only.
+
+## MCP search consumer audit
+
+The current `search` tool in `crates/semon-cli/src/main.rs` is an
+origin-local body search. Its input object requires `query` and permits
+`repo`, `harness`, `part` (`user`, `assistant`, `command`, `tool_output`, or
+`error`), inclusive `since` and `until` UTC milliseconds, and `limit` from 1
+to 200 (default 20); additional properties are rejected. Its description
+identifies the query as FTS5 syntax. Each result contains `body_uid`,
+`session_uid`, `turn_uid`, nullable `step_uid`, `part`, nullable millisecond
+`ts`, and `snippet: {untrusted_text}`; the envelope contains `hits`,
+`truncated`, and `data_notice`. The related `view` tool remains focused
+origin-local body access by required full ASI `uid`, with optional `part`.
+
+The evolved MCP `search` input matches the fleet query contract below:
+`query` is plain text; optional exact-match filters are `kind`, `host`,
+`thread`, and `repo`; `since` is inclusive UTC epoch milliseconds; `limit`
+defaults to 10 and ranges from 1 to 50; and `scope` is `fleet` by default or
+`fleet_and_owner_log` for authorized callers. `status: true` selects status
+instead of a document query. The input disallows unknown properties. Document
+results contain ranked hits with `kind`, `host`, nullable `thread`,
+`path_or_link`, nullable UTC `date`, redacted `snippet` (maximum 200 Unicode
+characters), and numeric `score`, plus total matching rows and per-host
+`index_as_of`. Status returns per-host and per-source cursors, state and lag,
+plus the aggregate zero-result count. Fleet-only callers cannot request the
+owner-log scope.
+
+| Contract | Current MCP `search` | Evolved fleet MCP `search` |
+| --- | --- | --- |
+| Query | Required FTS5 expression | Plain text; compiled as quoted prefix terms |
+| Filters | `repo`, `harness`, `part`, `since`, `until` | `kind`, `host`, `thread`, `repo`, `since`, `limit`, `scope` |
+| Limit | 1–200, default 20 | 1–50, default 10 |
+| Status | Not available | `status: true`; source cursors and lag |
+| Hit fields | `body_uid`, `session_uid`, `turn_uid`, nullable `step_uid`, `part`, nullable `ts`, `snippet: {untrusted_text}` | `kind`, `host`, nullable `thread`, `path_or_link`, nullable UTC `date`, `snippet`, `score` |
+| Envelope | `hits`, `truncated`, `data_notice` | `hits`, total matching rows, per-host `index_as_of`; status is a separate response |
+| Read companion | `view` by full ASI UID | Preserve `view` unchanged |
+
+The implementation change updates CLI parsing, MCP schema and dispatch
+atomically, and updates `crates/semon-cli/tests/asi_surface.rs`,
+`crates/semon-cli/tests/agent_surface.rs`,
+`crates/semon-sessions/src/model/tests.rs`, and
+`docs/design/asi-operator-journey.md` in the same PR. Preserve
+`body_query::stream_cards` (`StreamCard`, `collect_stream_cards`) and
+`semon query view`; moving stream cards out of `body_query` is allowed if
+needed to keep their existing push and session-facts consumers intact.
 
 ## Query and access
 
@@ -327,12 +400,15 @@ and the explicit scope selector.
 
 ## Deployment, verification and rollback
 
-Build and upload `bush-search` in an independent GitHub-hosted job in
-[`release-binary.yml`](../../.github/workflows/release-binary.yml).
-Include search-specific path triggers and smoke checks for the artifact.
-The job and the deployment do not depend on the Semon `/manage`
-verification job or the analytics `--seed-first` cutover. Put index and
-scope regressions in [Rust CI](../../.github/workflows/rust.yml).
+Package `bush-search` through the separate GitHub-hosted
+`.github/workflows/release-bush-search.yml` workflow, with path filters for
+Bush search crates. Leave
+[`release-binary.yml`](../../.github/workflows/release-binary.yml) completely
+untouched: its `semon-linux-x86_64` artifact, `deploy_verify.py`, and `/manage`
+verification remain independent of search packaging. Include search-specific
+smoke checks for the artifact. The search deployment does not depend on the
+analytics `--seed-first` cutover. Put index and scope regressions in
+[Rust CI](../../.github/workflows/rust.yml).
 
 Run a standalone user systemd service with `Type=notify`,
 `WatchdogSec=180s`, `CPUQuota=15%`, `Nice=19` and
@@ -370,7 +446,7 @@ The receiver, analytics and native inputs stay in place.
   with `search:owner_log`. Exclusion is the proposed default.
 - Approve the privileged-memory predicate and where its configuration is
   maintained before enabling memory ingestion.
-- Agree with Semon on the Codex SQLite memory export and the bounded WB_MSG
-  text push contract, including receiver-first rollout.
+- Decide whether Codex memory is active across hosts; if so, use the
+  redacted read-only snapshot export to `memory/codex/memories.jsonl`.
 - Assign the loopback port and provision the two search grants through
   the existing credential process.
