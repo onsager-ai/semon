@@ -599,20 +599,26 @@ impl Receiver {
             Some(file) => (file.metadata()?.len(), read_head(file)?),
             None => (0, Vec::new()),
         };
+        let native_marker = request.root != "memory";
         let marker_base = self.machine_dir(machine).join("sync-generations");
-        let marker_dir =
-            if request.generation.is_some() || fs::symlink_metadata(&marker_base).is_ok() {
-                self.directories(&[MACHINES_DIR, machine, "sync-generations"])?
-            } else {
-                marker_base
-            };
+        let marker_dir = if native_marker
+            && (request.generation.is_some() || fs::symlink_metadata(&marker_base).is_ok())
+        {
+            self.directories(&[MACHINES_DIR, machine, "sync-generations"])?
+        } else {
+            marker_base
+        };
         let marker_name = format!(
             "{}.json",
             sha256_hex(format!("{}/{}", request.root, request.path).as_bytes())
         );
         let marker_path = marker_dir.join(&marker_name);
-        let marker_present = fs::symlink_metadata(&marker_path).is_ok();
-        let previous = read_generation(&marker_path)?;
+        let marker_present = native_marker && fs::symlink_metadata(&marker_path).is_ok();
+        let previous = if native_marker {
+            read_generation(&marker_path)?
+        } else {
+            None
+        };
         let current_generation = previous
             .filter(|g| {
                 g.length == length
@@ -683,8 +689,12 @@ impl Receiver {
         };
         let write_interim = contributes && stored.as_deref() != Some(interim.as_str());
         let memory_archive = request.root == "memory";
+        let archive_source = format!("{}/{}", request.root, request.path);
         let archive_before = if memory_archive {
-            archive::memory_storage_size(&self.machine_dir(machine).join(archive::DIR))
+            archive::memory_source_storage_size(
+                &self.machine_dir(machine).join(archive::DIR),
+                &archive_source,
+            )
         } else {
             0
         };
@@ -694,7 +704,11 @@ impl Receiver {
             0
         };
         let new_length = bytes.len() as u64 + if request.replace { 0 } else { request.offset };
-        let old_marker = fs::symlink_metadata(&marker_path).map_or(0, |m| m.len());
+        let old_marker = if native_marker {
+            fs::symlink_metadata(&marker_path).map_or(0, |m| m.len())
+        } else {
+            0
+        };
         let old_total = length.saturating_add(old_marker);
         let reserved_total = new_length.saturating_add(if request.generation.is_some() {
             1024
@@ -707,13 +721,28 @@ impl Receiver {
             let key = format!("{}/{}", request.root, request.path);
             let version = held.as_deref().unwrap_or(archive::UNKNOWN_REDACTOR);
             if let Err(error) = self.preserve(machine, &target, &key, version) {
-                self.release(machine, reservation.saturating_add(archive_reservation));
+                let retained = if memory_archive {
+                    archive::memory_source_storage_size(
+                        &self.machine_dir(machine).join(archive::DIR),
+                        &archive_source,
+                    )
+                    .saturating_sub(archive_before)
+                } else {
+                    0
+                };
+                self.release(
+                    machine,
+                    reservation.saturating_add(archive_reservation.saturating_sub(retained)),
+                );
                 return Err(error);
             }
         }
         let archive_growth = if memory_archive {
-            archive::memory_storage_size(&self.machine_dir(machine).join(archive::DIR))
-                .saturating_sub(archive_before)
+            archive::memory_source_storage_size(
+                &self.machine_dir(machine).join(archive::DIR),
+                &archive_source,
+            )
+            .saturating_sub(archive_before)
         } else {
             0
         };
@@ -724,13 +753,22 @@ impl Receiver {
                 write_redactor_version(&versions, &marker_name, &interim)?;
             }
             // Invalidate durably before admitted data mutation.
-            match fs::remove_file(&marker_path) {
+            match if native_marker {
+                fs::remove_file(&marker_path)
+            } else {
+                Err(io::Error::from(io::ErrorKind::NotFound))
+            } {
                 Ok(()) => sync_dir(&marker_dir)?,
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                 Err(e) => return Err(e.into()),
             }
             if request.replace {
-                replace_file(&parent, name, bytes).map_err(|e| {
+                let write = if manifest {
+                    replace_manifest(&parent, name, bytes)
+                } else {
+                    replace_file(&parent, name, bytes)
+                };
+                write.map_err(|e| {
                     mutated = e.changed;
                     e.refusal
                 })?;
@@ -753,7 +791,7 @@ impl Receiver {
                 })?;
                 mutated = true;
             }
-            if let Some(generation) = &request.generation {
+            if native_marker && let Some(generation) = &request.generation {
                 let marker = Generation {
                     generation: generation.clone(),
                     length: new_length,
@@ -772,7 +810,11 @@ impl Receiver {
         // Settle from bounded owned-path metadata even after a partial failure.
         let actual = fs::symlink_metadata(&target)
             .map_or(0, |m| m.len())
-            .saturating_add(fs::symlink_metadata(&marker_path).map_or(0, |m| m.len()));
+            .saturating_add(if native_marker {
+                fs::symlink_metadata(&marker_path).map_or(0, |m| m.len())
+            } else {
+                0
+            });
         let release = if actual >= old_total {
             reservation.saturating_sub(actual - old_total)
         } else {
@@ -1127,6 +1169,25 @@ impl Receiver {
             }
         }
         Ok(Some(dir))
+    }
+}
+
+fn replace_manifest(parent: &Path, name: &str, bytes: &[u8]) -> Result<(), Failed> {
+    let old = fs::read(parent.join(name)).ok();
+    match replace_file(parent, name, bytes) {
+        Err(failure) if failure.changed => {
+            let restored = match old {
+                Some(old) => replace_file(parent, name, &old).is_ok(),
+                None => fs::remove_file(parent.join(name))
+                    .and_then(|()| sync_dir(parent))
+                    .is_ok(),
+            };
+            Err(Failed {
+                refusal: failure.refusal,
+                changed: !restored,
+            })
+        }
+        result => result,
     }
 }
 
@@ -1486,12 +1547,62 @@ fn replace_file(parent: &Path, name: &str, bytes: &[u8]) -> Result<(), Failed> {
     ));
     let mut renamed = false;
     let result = (|| -> io::Result<()> {
-        let mut file = create_new(&temporary)?;
-        write_bytes(&mut file, bytes)?;
-        file.sync_all()?;
-        fs::rename(&temporary, parent.join(name))?;
-        renamed = true;
-        sync_dir(parent)
+        #[cfg(unix)]
+        {
+            use std::{
+                ffi::CString,
+                os::{
+                    fd::{AsRawFd, FromRawFd},
+                    unix::ffi::OsStrExt,
+                },
+            };
+            let directory = open_directory_nofollow(parent)?;
+            let temp_name = CString::new(temporary.file_name().unwrap_or_default().as_bytes())
+                .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+            let final_name =
+                CString::new(name).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+            let fd = unsafe {
+                libc::openat(
+                    directory.as_raw_fd(),
+                    temp_name.as_ptr(),
+                    libc::O_WRONLY
+                        | libc::O_CREAT
+                        | libc::O_EXCL
+                        | libc::O_CLOEXEC
+                        | libc::O_NOFOLLOW,
+                    0o600,
+                )
+            };
+            if fd < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let mut file = unsafe { File::from_raw_fd(fd) };
+            write_bytes(&mut file, bytes)?;
+            file.sync_all()?;
+            drop(file);
+            if unsafe {
+                libc::renameat(
+                    directory.as_raw_fd(),
+                    temp_name.as_ptr(),
+                    directory.as_raw_fd(),
+                    final_name.as_ptr(),
+                )
+            } < 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            renamed = true;
+            return directory.sync_all();
+        }
+        #[cfg(not(unix))]
+        {
+            let mut file = create_new(&temporary)?;
+            write_bytes(&mut file, bytes)?;
+            file.sync_all()?;
+            rename_nofollow_parent(parent, &temporary, name)?;
+            renamed = true;
+            sync_dir(parent)
+        }
     })();
     let Err(error) = result else {
         return Ok(());
@@ -1503,6 +1614,20 @@ fn replace_file(parent: &Path, name: &str, bytes: &[u8]) -> Result<(), Failed> {
         refusal: Refusal::Storage(error),
         changed: renamed,
     })
+}
+
+#[cfg(unix)]
+fn open_directory_nofollow(parent: &Path) -> io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(parent)
+}
+
+#[cfg(not(unix))]
+fn rename_nofollow_parent(parent: &Path, temporary: &Path, name: &str) -> io::Result<()> {
+    fs::rename(temporary, parent.join(name))
 }
 
 /// Makes a directory's entries durable.
@@ -2210,6 +2335,29 @@ pub(super) mod tests {
         assert_eq!(
             copy(&receiver, "laptop", "memory/claude/p/a.md"),
             b"replacement content"
+        );
+    }
+
+    #[test]
+    fn memory_replace_does_not_create_native_generation_markers() {
+        let (_dir, receiver) = receiver();
+        assert_eq!(
+            receiver
+                .append("laptop", &memory_append("claude/p/a.md", b"first"))
+                .status,
+            200
+        );
+        assert_eq!(
+            receiver
+                .append("laptop", &memory_append("claude/p/a.md", b"second"))
+                .status,
+            200
+        );
+        assert!(
+            !receiver
+                .machine_dir("laptop")
+                .join("sync-generations")
+                .exists()
         );
     }
 

@@ -73,6 +73,16 @@ const MAX_PREFIX_DIGESTS: usize = 256;
 /// The source journal maps caller keys to opaque directory names; only those
 /// recorded mappings are followed, and symlinks are never counted.
 pub fn memory_storage_size(dir: &Path) -> u64 {
+    memory_storage_size_for(dir, None)
+}
+
+/// Stored bytes for one memory source, including orphaned files in its
+/// recorded archive directory after an interrupted preservation.
+pub fn memory_source_storage_size(dir: &Path, source: &str) -> u64 {
+    memory_storage_size_for(dir, Some(source))
+}
+
+fn memory_storage_size_for(dir: &Path, source: Option<&str>) -> u64 {
     if !fs::symlink_metadata(dir).is_ok_and(|meta| meta.is_dir()) {
         return 0;
     }
@@ -93,6 +103,7 @@ pub fn memory_storage_size(dir: &Path) -> u64 {
             continue;
         };
         if !record.source.starts_with("memory/")
+            || source.is_some_and(|source| record.source != source)
             || record.id.len() != 32
             || !record
                 .id
