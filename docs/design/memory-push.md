@@ -16,6 +16,8 @@ transport in transit; the receiver can read the redacted content.
 
 ## Scope and transport
 
+The sender reconciles each allowlisted memory file and `memory/manifest.json` with a read-only zero-byte `POST /v1/push/append` probe (`replace: false`, empty `bytes`, `offset` set to the expected length, `head_sha256` set to the expected head, and `redactor_version: 1`). The receiver returns 200 when length and head match, or 409 when the file is missing or differs. A probe never mutates or archives receiver data.
+
 The append `root` gains the dedicated value `memory`, with a memory-specific
 path allowlist. It admits only `claude/<project-slug>/<file>.md` and the
 per-machine `memory/manifest.json`. The receiver stores these beneath

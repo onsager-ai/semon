@@ -425,11 +425,15 @@ struct State {
     memory_manifest_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     memory_manifest_payload: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    memory_manifest_head_sha256: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct MemoryFileState {
     sha256: String,
+    #[serde(default)]
+    head_sha256: String,
     bytes: u64,
     mtime_ms: u64,
 }
@@ -475,7 +479,6 @@ pub struct Client {
     memory_complete: bool,
     memory_projects_root: PathBuf,
     memory_supported: bool,
-    memory_reconciled: bool,
     warned_missing_t3_endpoint: bool,
     warned_missing_magpie_endpoint: bool,
     magpie_routing_dir: Option<PathBuf>,
@@ -556,6 +559,7 @@ impl Client {
                 memory_projects: BTreeSet::new(),
                 memory_manifest_sha256: None,
                 memory_manifest_payload: None,
+                memory_manifest_head_sha256: None,
             });
         Ok(Self {
             url,
@@ -569,7 +573,6 @@ impl Client {
             memory_complete: false,
             memory_projects_root: options.sessions.claude_home.join("projects"),
             memory_supported: true,
-            memory_reconciled: false,
             warned_missing_t3_endpoint: false,
             warned_missing_magpie_endpoint: false,
             magpie_routing_dir: semon_sessions::local_magpie_routing_dir(),
@@ -804,7 +807,6 @@ impl Client {
         }
         let projects = self.push_memory_projects.clone();
         let mut files = BTreeMap::new();
-        let mut files_repaired = false;
         for slug in &projects {
             if !safe_memory_component(slug) {
                 return Err(Failure::Local("invalid Claude memory project slug".into()));
@@ -880,18 +882,21 @@ impl Client {
                     .unwrap_or(0);
                 let state = MemoryFileState {
                     sha256: sha256_hex(&bytes),
+                    head_sha256: head_sha256(&bytes),
                     bytes: bytes.len() as u64,
                     mtime_ms,
                 };
                 let known = self.state.memory_files.get(&relative);
-                let content_changed = known.map(|old| &old.sha256) != Some(&state.sha256);
-                let remote_matches = if !content_changed && !self.memory_reconciled {
-                    self.probe_memory_file(&relative, &bytes)?
+                let content_changed = known.is_none_or(|old| {
+                    old.sha256 != state.sha256 || old.head_sha256 != state.head_sha256
+                });
+                let remote_matches = if !content_changed {
+                    let saved = known.expect("unchanged memory file has saved state");
+                    self.probe_memory_file(&relative, saved.bytes, &saved.head_sha256)?
                 } else {
-                    !content_changed
+                    false
                 };
                 if !remote_matches {
-                    files_repaired = true;
                     let append = Append {
                         redactor_version: redact::VERSION,
                         relocation: None,
@@ -899,7 +904,7 @@ impl Client {
                         root: "memory".into(),
                         path: relative.clone(),
                         offset: 0,
-                        head_sha256: head_sha256(&bytes),
+                        head_sha256: state.head_sha256.clone(),
                         bytes: base64_encode(&bytes),
                         replace: true,
                     };
@@ -946,8 +951,23 @@ impl Client {
         let manifest_sha256 = sha256_hex(&manifest_state);
         let manifest_changed =
             self.state.memory_manifest_sha256.as_deref() != Some(manifest_sha256.as_str());
-        let publish_manifest =
-            manifest_changed || files_repaired || (!self.memory_reconciled && files.is_empty());
+        let had_manifest = self.state.memory_manifest_payload.is_some();
+        let publish_manifest = if manifest_changed {
+            !files.is_empty() || had_manifest
+        } else if had_manifest {
+            let bytes = self
+                .state
+                .memory_manifest_payload
+                .as_deref()
+                .expect("saved manifest payload")
+                .as_bytes();
+            match self.state.memory_manifest_head_sha256.as_deref() {
+                Some(head) => !self.probe_memory_file("manifest.json", bytes.len() as u64, head)?,
+                None => true,
+            }
+        } else {
+            false
+        };
         let manifest = Manifest {
             version: 1,
             generated_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
@@ -997,25 +1017,32 @@ impl Client {
         }
         self.state.memory_files = files;
         self.state.memory_projects = projects;
-        self.state.memory_manifest_sha256 = Some(manifest_sha256);
-        self.state.memory_manifest_payload =
-            Some(String::from_utf8(body).map_err(|error| {
-                Failure::Local(format!("memory manifest was not UTF-8: {error}"))
-            })?);
+        if publish_manifest || had_manifest {
+            self.state.memory_manifest_sha256 = Some(manifest_sha256);
+            self.state.memory_manifest_head_sha256 = Some(head_sha256(&body));
+            self.state.memory_manifest_payload =
+                Some(String::from_utf8(body).map_err(|error| {
+                    Failure::Local(format!("memory manifest was not UTF-8: {error}"))
+                })?);
+        }
         self.save().map_err(Failure::Local)?;
-        self.memory_reconciled = true;
         Ok(())
     }
 
-    fn probe_memory_file(&self, path: &str, bytes: &[u8]) -> std::result::Result<bool, Failure> {
+    fn probe_memory_file(
+        &self,
+        path: &str,
+        bytes: u64,
+        expected_head_sha256: &str,
+    ) -> std::result::Result<bool, Failure> {
         let append = Append {
             redactor_version: redact::VERSION,
             relocation: None,
             generation: None,
             root: "memory".into(),
             path: path.into(),
-            offset: bytes.len() as u64,
-            head_sha256: head_sha256(bytes),
+            offset: bytes,
+            head_sha256: expected_head_sha256.into(),
             bytes: String::new(),
             replace: false,
         };
@@ -3216,10 +3243,14 @@ mod tests {
 
         client.push_memory_files().unwrap();
         let unchanged = receiver.from(first.len());
-        assert_eq!(
-            unchanged.len(),
-            0,
-            "an unchanged pass sends no append requests"
+        assert_eq!(unchanged.len(), 2, "each file and the manifest are probed");
+        assert!(unchanged.iter().all(|append| !append.replace));
+        assert!(
+            !fixture
+                .root
+                .join("received/machines/test-machine/archive")
+                .exists(),
+            "unchanged probes do not create archive entries"
         );
 
         fs::write(memory.join("MEMORY.md"), "updated version\n").unwrap();
@@ -3232,6 +3263,7 @@ mod tests {
         client.push_memory_files().unwrap();
         let deleted = receiver.from(first.len() + unchanged.len() + updated.len());
         assert_eq!(deleted.len(), 1);
+        assert!(deleted[0].replace);
         assert_eq!(
             serde_json::from_slice::<serde_json::Value>(&base64_decode(&deleted[0].bytes).unwrap())
                 .unwrap()["entries"]
@@ -3241,16 +3273,15 @@ mod tests {
             0
         );
         client.push_memory_files().unwrap();
-        assert!(
-            receiver
-                .from(first.len() + updated.len() + deleted.len())
-                .is_empty()
-        );
+        let empty_unchanged =
+            receiver.from(first.len() + unchanged.len() + updated.len() + deleted.len());
+        assert_eq!(empty_unchanged.len(), 1);
+        assert!(!empty_unchanged[0].replace);
 
         client.push_memory_projects.clear();
         client.push_memory_files().unwrap();
-        let removed_project =
-            receiver.from(first.len() + unchanged.len() + updated.len() + deleted.len());
+        let removed_project_start = receiver.len();
+        let removed_project = receiver.from(removed_project_start);
         assert_eq!(removed_project.len(), 1);
         assert_eq!(
             serde_json::from_slice::<serde_json::Value>(
@@ -3262,17 +3293,24 @@ mod tests {
                 .len(),
             0
         );
-        let removed_project_count =
-            first.len() + updated.len() + deleted.len() + removed_project.len();
+        let removed_project_count = receiver.len();
         client.push_memory_files().unwrap();
-        assert!(receiver.from(removed_project_count).is_empty());
+        let empty_project_unchanged = receiver.from(removed_project_count);
+        assert_eq!(empty_project_unchanged.len(), 1);
+        assert!(!empty_project_unchanged[0].replace);
 
         fs::remove_dir_all(fixture.root.join("received/machines/test-machine")).unwrap();
-        let mut restored = Client::new(&options).unwrap();
-        restored.push_memory_files().unwrap();
-        let repaired = receiver.from(removed_project_count);
-        assert_eq!(repaired.len(), 1, "reset receiver gets its empty manifest");
+        let reset_start = receiver.len();
+        client.push_memory_files().unwrap();
+        let repaired = receiver.from(reset_start);
+        assert_eq!(
+            repaired.len(),
+            2,
+            "reset receiver gets a probe and empty manifest"
+        );
         assert_eq!(repaired[0].path, "manifest.json");
+        assert!(!repaired[0].replace);
+        assert!(repaired[1].replace);
     }
 
     #[test]
@@ -3289,21 +3327,17 @@ mod tests {
         let mut client = Client::new(&options).unwrap();
         client.push_memory_files().unwrap();
         assert_eq!(receiver.len(), 2);
-        drop(client);
-
         fs::remove_dir_all(fixture.root.join("received/machines/test-machine")).unwrap();
-        let mut restored = Client::new(&options).unwrap();
-        restored.push_memory_files().unwrap();
+        client.push_memory_files().unwrap();
         let repaired = receiver.from(2);
-        assert_eq!(repaired.len(), 3);
+        assert_eq!(repaired.len(), 4);
         assert_eq!(repaired[0].path, "claude/project-a/MEMORY.md");
-        assert!(
-            !repaired[0].replace,
-            "the first request probes the receiver copy"
-        );
+        assert!(!repaired[0].replace, "the sender probes the receiver copy");
         assert_eq!(repaired[1].path, "claude/project-a/MEMORY.md");
         assert!(repaired[1].replace);
         assert_eq!(repaired[2].path, "manifest.json");
+        assert!(!repaired[2].replace);
+        assert!(repaired[3].replace);
         let machine = persisted.machine_dir("test-machine");
         assert_eq!(
             fs::read(machine.join("memory/claude/project-a/MEMORY.md")).unwrap(),
@@ -3313,6 +3347,67 @@ mod tests {
             serde_json::from_slice(&fs::read(machine.join("memory/manifest.json")).unwrap())
                 .unwrap();
         assert_eq!(manifest["entries"][0]["path"], "claude/project-a/MEMORY.md");
+        drop(client);
+        let mut restored = Client::new(&options).unwrap();
+        restored.push_memory_files().unwrap();
+        let after_reload = receiver.from(6);
+        assert_eq!(after_reload.len(), 2);
+        assert!(after_reload.iter().all(|append| !append.replace));
+    }
+
+    #[test]
+    fn memory_push_repairs_partial_loss_and_probes_the_first_4096_bytes() {
+        let fixture = Fixture::new();
+        let (receiver, persisted) = memory_receiver(&fixture.root.join("received"));
+        let memory = fixture.root.join("claude/projects/project-a/memory");
+        fs::create_dir_all(&memory).unwrap();
+        let large = vec![b'x'; HEAD_BYTES + 128];
+        fs::write(memory.join("MEMORY.md"), &large).unwrap();
+        fs::write(memory.join("notes.md"), b"second file\n").unwrap();
+        let mut options = fixture.push_options(&receiver.url);
+        options.push_memory = true;
+        options.push_memory_projects.insert("project-a".into());
+        let mut client = Client::new(&options).unwrap();
+        client.push_memory_files().unwrap();
+        assert_eq!(receiver.len(), 3);
+
+        fs::remove_file(
+            persisted
+                .machine_dir("test-machine")
+                .join("memory/claude/project-a/notes.md"),
+        )
+        .unwrap();
+        client.push_memory_files().unwrap();
+        let repaired = receiver.from(3);
+        assert_eq!(repaired.len(), 4);
+        assert!(repaired[0..2].iter().all(|append| !append.replace));
+        assert_eq!(repaired[2].path, "claude/project-a/notes.md");
+        assert!(repaired[2].replace);
+        assert_eq!(repaired[3].path, "manifest.json");
+        assert!(!repaired[3].replace);
+
+        fs::remove_file(
+            persisted
+                .machine_dir("test-machine")
+                .join("memory/manifest.json"),
+        )
+        .unwrap();
+        client.push_memory_files().unwrap();
+        let manifest_repaired = receiver.from(7);
+        assert_eq!(manifest_repaired.len(), 4);
+        assert!(manifest_repaired[..3].iter().all(|append| !append.replace));
+        assert_eq!(manifest_repaired[3].path, "manifest.json");
+        assert!(manifest_repaired[3].replace);
+
+        client.push_memory_files().unwrap();
+        let large_probe = receiver
+            .from(11)
+            .into_iter()
+            .find(|append| append.path == "claude/project-a/MEMORY.md")
+            .expect("large file probe");
+        assert!(!large_probe.replace);
+        assert_eq!(large_probe.head_sha256, head_sha256(&large));
+        assert_ne!(large_probe.head_sha256, sha256_hex(&large));
     }
 
     #[test]
