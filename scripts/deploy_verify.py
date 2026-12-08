@@ -336,8 +336,8 @@ def wait_ready(probe, ready_timeout, probe_timeout, *, worker_ready_timeout=60,
         except ProbeError as error:
             if (error.status != 502 and cold_spend_timeout is not None
                     and cold_spend_budget_ms is not None
-                    and spend_started is not None
-                    and (time.monotonic() - spend_started) * 1000 >= cold_spend_budget_ms):
+                    and cold_spend_ms is not None
+                    and cold_spend_ms >= cold_spend_budget_ms):
                 raise
             if (worker_deadline is not None or error.status not in (None, 502, 504)
                     or time.monotonic() + 1 >= startup_deadline):

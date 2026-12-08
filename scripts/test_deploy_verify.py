@@ -1270,6 +1270,7 @@ class SeedFirstTests(unittest.TestCase):
             patch.object(deploy, "verify_spend"),
             patch.object(deploy, "verify_running_binary"),
             patch.object(deploy, "verify_push_inactive"),
+            patch.object(deploy, "receiver_cpu_stat", return_value=Path("cpu.stat")),
             contextlib.redirect_stdout(io.StringIO()),
         ):
             deploy.seed_cutover(args, probe, RANGE)

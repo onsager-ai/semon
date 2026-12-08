@@ -15,7 +15,9 @@ use serde_json::{Value, json, value::RawValue};
 use crate::{
     analytics_api::FileStamp,
     analytics_magpie,
-    analytics_snapshots::{self as snapshots, REFRESH_INTERVAL, freshness, millis},
+    analytics_snapshots::{
+        self as snapshots, REFRESH_INTERVAL, STALE_AFTER_SECONDS, age_seconds, freshness, millis,
+    },
     analytics_spend::RouteInputs,
     analytics_spend_window::Window,
     asi_error,

@@ -26,8 +26,12 @@ pub(crate) fn millis(stamp: &str) -> Option<i64> {
     Some(DateTime::parse_from_rfc3339(stamp).ok()?.timestamp_millis())
 }
 
+pub(crate) fn age_seconds(now: i64, as_of: i64) -> i64 {
+    now.saturating_sub(as_of).max(0) / 1000
+}
+
 pub(crate) fn freshness(mut payload: Value, now: i64, as_of: i64) -> Value {
-    let age = now.saturating_sub(as_of).max(0) / 1000;
+    let age = age_seconds(now, as_of);
     payload["snapshot_age_seconds"] = json!(age);
     payload["stale"] = json!(age > STALE_AFTER_SECONDS);
     payload["stale_after_seconds"] = json!(STALE_AFTER_SECONDS);
