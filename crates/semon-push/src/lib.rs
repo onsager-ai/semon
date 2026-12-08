@@ -3748,7 +3748,9 @@ mod tests {
         let append: Append = serde_json::from_str(&body).unwrap();
         stop.stop();
         let response_started = Instant::now();
-        let answer = receiver::Receiver::new(fixture.root.join("receiver"))
+        let receiver_dir = fixture.root.join("receiver");
+        fs::create_dir_all(&receiver_dir).unwrap();
+        let answer = receiver::Receiver::new(receiver_dir)
             .unwrap()
             .append("fixture", &append);
         request
