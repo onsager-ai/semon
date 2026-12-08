@@ -24,7 +24,7 @@ impl Thermal {
             }
             let found = discover_sensor(Path::new("/sys/class"));
             if found.is_none() {
-                eprintln!("semon analytics materialize: no package thermal sensor found");
+                eprintln!("semon: no package thermal sensor found");
             }
             found
         });
@@ -52,7 +52,7 @@ impl Thermal {
                 None => format!("thermal_paused cannot read {}", sensor.display()),
             };
             if !paused {
-                eprintln!("semon analytics materialize: {status}");
+                eprintln!("semon: {status}");
                 notifier.watchdog_force(&status);
                 paused = true;
             } else {
