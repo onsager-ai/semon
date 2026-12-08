@@ -124,6 +124,46 @@ fn filters_resolved_hosts_and_latest_context_before_counting_and_capping() {
 }
 
 #[test]
+fn claude_strong_run_attributes_sessions_and_compactions() {
+    let db = fixture();
+    let report = query_rows(&db, &args(&[("harness", "claude")]).unwrap());
+    let session = report["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|session| session["session_uid"] == "example-claude")
+        .unwrap();
+    assert_eq!(session["thread_id"], "claude-thread");
+    assert_eq!(session["last_compaction"]["thread_id"], "claude-thread");
+    assert_eq!(report["compactions"][0]["thread_id"], "claude-thread");
+}
+
+#[test]
+fn mismatched_provider_does_not_cross_attribute_and_antigravity_stays_unattributed() {
+    let db = fixture();
+    db.execute_batch(
+        "DELETE FROM fact_t3_run WHERE run_id = 'r5';
+         INSERT INTO fact_t3_run VALUES
+           ('example-host', 'wrong-provider', 'claude-thread', 'claude-native', 'codex',
+            TIMESTAMPTZ '2026-01-02T11:10:00Z');
+         INSERT INTO fact_compaction VALUES
+           ('c-managed', 'example-managed', TIMESTAMPTZ '2026-01-02T11:20:00Z',
+            '2026-01-02', 'manual', NULL);",
+    )
+    .unwrap();
+    let claude = query_rows(&db, &args(&[("harness", "claude")]).unwrap());
+    let session = claude["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|session| session["session_uid"] == "example-claude")
+        .unwrap();
+    assert_eq!(session["thread_id"], Value::Null);
+    let managed = query_rows(&db, &args(&[("harness", "antigravity")]).unwrap());
+    assert_eq!(managed["compactions"][0]["thread_id"], Value::Null);
+}
+
+#[test]
 fn storm_stops_at_the_closed_boundary_and_early_math_accepts_bigints() {
     let db = fixture();
     db.execute_batch(

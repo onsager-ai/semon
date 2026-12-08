@@ -30,8 +30,9 @@ latest_calls AS (
     SELECT o.session_uid, o.host, lower(ltrim(rtrim(r.thread_id))) AS thread_key
     FROM observed o JOIN fact_t3_run r
       ON o.host = lower(ltrim(rtrim(r.machine_key))) AND r.native_session_id = o.native_session_id
-     AND r.provider = o.harness
-    WHERE o.harness = 'codex' AND epoch_ms(r.requested_at) < CAST($4 AS BIGINT)
+     AND if(r.provider = 'claudeAgent', 'claude', r.provider) = o.harness
+    WHERE o.harness IN ('codex', 'claude')
+      AND epoch_ms(r.requested_at) < CAST($4 AS BIGINT)
     QUALIFY row_number() OVER (
         PARTITION BY o.session_uid ORDER BY r.requested_at DESC, r.machine_key, r.run_id
     ) = 1
