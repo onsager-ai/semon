@@ -927,7 +927,9 @@ fn v2_spend_compacts_facts_without_crossing_subhour_or_utc_boundaries() {
              s.tokens AS input_tokens, s.exact AS exact_usd,
              'onsager/codex/gpt-6.2-sol' AS model_key)
          FROM fact_step f CROSS JOIN (VALUES
-            ('prior',   '2026-12-02 18:29:59.999', 64,  4.0),
+            ('prior',   '2026-12-02 11:59:59.999', 64,  4.0),
+            ('cutoff',  '2026-12-02 12:00:00.000', 512, 32.0),
+            ('late',    '2026-12-02 18:29:59.999', 1024, 64.0),
             ('day',     '2026-12-02 18:30:00.000', 128, 8.0),
             ('before',  '2026-12-03 06:29:59.999', 2,   0.125),
             ('at',      '2026-12-03 06:30:00.000', 4,   0.25),
@@ -990,6 +992,8 @@ fn v2_spend_compacts_facts_without_crossing_subhour_or_utc_boundaries() {
     assert_eq!(report["totals"]["today"]["total_tokens"], 14);
     assert_eq!(report["window"]["current"]["total_tokens"], 142);
     assert_eq!(report["window"]["prior_comparable"]["total_tokens"], 64);
+    assert_eq!(report["window"]["prior_comparable"]["exact_usd"], 4.0);
+    assert_eq!(report["window"]["by_scope"][0]["prior_exact_usd"], 4.0);
     assert_eq!(report["window"]["by_scope"][0]["exact_usd"], 8.875);
     assert_eq!(report["window"]["buckets"][11]["total_tokens"], 2);
     assert_eq!(report["window"]["buckets"][12]["total_tokens"], 12);
