@@ -8,7 +8,7 @@ use std::{
 };
 
 use bush_search::{
-    indexer::{IndexerConfig, run_indexer_loop},
+    indexer::{IndexerConfig, IndexerPhase, run_indexer_loop},
     kb::index_kb_dir,
     memory::{MemoryOptions, index_memory, valid_project_slug},
     schema,
@@ -194,7 +194,9 @@ pub(crate) fn run(args: Args) -> Result<(), String> {
         .map(|sensor| Thermal::new(Some(sensor), args.thermal_pause_c, args.thermal_resume_c));
     let wait_if_hot = || {
         if let Some(thermal) = &thermal {
-            thermal.wait_if_hot(&stop, &notifier);
+            thermal.wait_if_hot(&stop, &notifier)
+        } else {
+            false
         }
     };
     let result = if args.once {
@@ -232,26 +234,37 @@ pub(crate) fn run(args: Args) -> Result<(), String> {
             })
         })
     } else {
-        let mut ready = false;
+        let ready = std::cell::Cell::new(false);
+        let mut last_phase = None;
         let result = run_indexer_loop(
             &args.config,
             &stop.flag(),
             || {
                 // The materializer's thermal gate handles the thresholds and
                 // sends watchdog updates while paused.
-                wait_if_hot();
+                if wait_if_hot() && ready.get() && !stop.is_stopped() {
+                    notifier.watchdog_force("indexing");
+                }
                 Some(0.0)
             },
-            || {
-                if ready {
-                    notifier.watchdog("indexing");
-                } else {
+            |phase| {
+                if !ready.get() {
                     notifier.ready("ready");
-                    ready = true;
+                    ready.set(true);
+                }
+                let status = match phase {
+                    IndexerPhase::Indexing => "indexing",
+                    IndexerPhase::Idle => "idle",
+                };
+                if last_phase != Some(phase) {
+                    notifier.watchdog_force(status);
+                    last_phase = Some(phase);
+                } else {
+                    notifier.watchdog(status);
                 }
             },
         );
-        if ready {
+        if ready.get() {
             notifier.stopping();
         }
         result

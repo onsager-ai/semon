@@ -1,5 +1,4 @@
 use std::{
-    cell::Cell,
     fs,
     process::Command,
     sync::atomic::{AtomicBool, Ordering},
@@ -195,15 +194,12 @@ fn indexer_loop_runs_with_kb_dir_configured() {
         memory: Default::default(),
     };
     let shutdown = AtomicBool::new(false);
-    let ticks = Cell::new(0);
     run_indexer_loop(
         &config,
         &shutdown,
         || Some(20.0),
-        || {
-            let n = ticks.get() + 1;
-            ticks.set(n);
-            if n >= 3 {
+        |phase| {
+            if phase == bush_search::indexer::IndexerPhase::Idle {
                 shutdown.store(true, Ordering::Release);
             }
         },
@@ -223,6 +219,106 @@ fn indexer_loop_runs_with_kb_dir_configured() {
         .total,
         1
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn daemon_reports_ready_indexing_idle_and_stopping() {
+    use std::{io, os::unix::net::UnixDatagram, process::Child, time::Instant};
+
+    fn recv_until(
+        notify: &UnixDatagram,
+        deadline: Instant,
+        mut expected: impl FnMut(&[u8]) -> bool,
+    ) -> Vec<u8> {
+        let mut bytes = [0; 128];
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(!remaining.is_zero(), "notification deadline expired");
+            notify.set_read_timeout(Some(remaining)).unwrap();
+            match notify.recv(&mut bytes) {
+                Ok(size) if expected(&bytes[..size]) => return bytes[..size].to_vec(),
+                Ok(_) => {}
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                    ) =>
+                {
+                    panic!("notification deadline expired")
+                }
+                Err(error) => panic!("notify socket: {error}"),
+            }
+        }
+    }
+
+    struct ChildGuard(Child);
+
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let socket_dir = tempfile::tempdir().unwrap();
+    let socket = socket_dir.path().join("notify");
+    let notify = UnixDatagram::bind(&socket).unwrap();
+    let mut child = ChildGuard(
+        Command::new(env!("CARGO_BIN_EXE_semon"))
+            .args([
+                "search-index",
+                "--db",
+                root.path().join("index/search.sqlite3").to_str().unwrap(),
+                "--local-host",
+                "fixture-host",
+                "--poll-interval-secs",
+                "1",
+                "--thermal-sensor",
+                "off",
+            ])
+            .env("NOTIFY_SOCKET", socket)
+            .env("WATCHDOG_USEC", "30000000")
+            .spawn()
+            .unwrap(),
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    recv_until(&notify, deadline, |message| {
+        message == b"READY=1\nSTATUS=ready"
+    });
+    recv_until(&notify, deadline, |message| {
+        message == b"WATCHDOG=1\nSTATUS=indexing"
+    });
+    recv_until(&notify, deadline, |message| {
+        message == b"WATCHDOG=1\nSTATUS=idle"
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    recv_until(&notify, deadline, |message| {
+        message == b"WATCHDOG=1\nSTATUS=indexing"
+    });
+
+    // SAFETY: the test signals only its own child process.
+    assert_eq!(
+        unsafe { libc::kill(child.0.id() as libc::pid_t, libc::SIGTERM) },
+        0
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    recv_until(&notify, deadline, |message| message == b"STOPPING=1");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(status) = child.0.try_wait().unwrap() {
+            assert!(status.success());
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "child did not exit after SIGTERM"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 #[test]

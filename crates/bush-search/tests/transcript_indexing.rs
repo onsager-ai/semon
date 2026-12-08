@@ -564,7 +564,7 @@ fn dedicated_writer_pauses_across_batches_and_shuts_down_while_sensor_is_unreada
                     _ => None,
                 }
             },
-            || ticks.set(ticks.get() + 1),
+            |_| ticks.set(ticks.get() + 1),
         )
     });
 
