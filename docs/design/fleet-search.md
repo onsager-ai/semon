@@ -1,6 +1,7 @@
 # Fleet search
 
-Status proposed for Gate A architecture review. This document defines the
+Status: Gate A passed; implementation contract for a derived search index on
+the receiver host. This document defines the
 implementation contract for a derived search index on the receiver host.
 
 ## Scope
@@ -419,8 +420,10 @@ tokens for fleet-only access and for both grants. The additional
 `search:owner_log` grant permits the explicit `scope=fleet_and_owner_log`
 request (CLI `--scope fleet_and_owner_log`). Omitted `scope` selects
 `fleet`, even with both grants. CLI and
-MCP use a configured local index or a configured loopback endpoint and
-Bearer token. An HTTP credential or transport error fails the request.
+MCP use a configured local index or a configured loopback or tailnet HTTPS
+endpoint and Bearer token. Remote caller tokens live in the shared encrypted
+store or a mode 0600 config file, never in environment variables or Git. An
+HTTP credential or transport error fails the request.
 Direct mode is read-only and fleet-only, and requires the operating-system
 identity already trusted with the private database. Any identity that can
 open the SQLite file can read both corpora through SQLite, so grant other
@@ -483,6 +486,9 @@ The receiver, analytics and native inputs stay in place.
 
 ## Decisions for Gate A
 
+- Approve the private tailnet publication route (for example, a Tailscale
+  Serve HTTPS proxy) and the tailnet ACL host/tag scope that defines which
+  hosts may reach it.
 - Choose the custody deployment model. **(a) HTTP-enforced split:** on a
   shared-user indexing host, accept that the two-key split is enforced at the
   HTTP/client layer, with the same local exposure as existing
