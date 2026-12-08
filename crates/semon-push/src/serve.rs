@@ -1312,20 +1312,18 @@ mod tests {
 
         let route = "antigravity-telemetry";
         let mut antigravity = crate::receiver::tests::antigravity_fixture();
-        assert!(
-            post_as("invalid-fixture-token", route, &antigravity.to_string())
-                .starts_with("HTTP/1.1 401 ")
-        );
+        let body = antigravity.to_string();
+        assert!(post_as("invalid-fixture-token", route, &body).starts_with("HTTP/1.1 401 "));
         antigravity["message"] = json!("synthetic body");
-        assert!(post(route, &antigravity.to_string()).starts_with("HTTP/1.1 400 "));
+        let body = antigravity.to_string();
+        assert!(post(route, &body).starts_with("HTTP/1.1 400 "));
         antigravity.as_object_mut().unwrap().remove("message");
         assert_eq!(
             serde_json::from_slice::<WakeSignal>(&std::fs::read(&wake).unwrap()).unwrap(),
             next,
         );
-        assert!(
-            post_as(&second_token, route, &antigravity.to_string()).starts_with("HTTP/1.1 200 ")
-        );
+        let body = antigravity.to_string();
+        assert!(post_as(&second_token, route, &body).starts_with("HTTP/1.1 200 "));
         let second_db = shared
             .receiver
             .machine_dir(&second)
@@ -1334,7 +1332,8 @@ mod tests {
         let before = std::fs::read(&second_db).unwrap();
         antigravity["runs"][0]["selected_model"] = json!("other-model");
         antigravity["transcript_steps"][0]["input_tokens"] = json!(321);
-        assert!(post(route, &antigravity.to_string()).starts_with("HTTP/1.1 200 "));
+        let body = antigravity.to_string();
+        assert!(post(route, &body).starts_with("HTTP/1.1 200 "));
         assert_eq!(std::fs::read(second_db).unwrap(), before);
         let first_db = shared
             .receiver
