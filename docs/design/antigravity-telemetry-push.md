@@ -1,5 +1,7 @@
 # Antigravity telemetry push
 
+**Protocol gate: PASS**, incorporating the required protocol-gate edits below.
+
 ## Problem and network path
 
 Origins that collect Antigravity sessions currently materialize
@@ -36,16 +38,30 @@ consists of `session_uid`, `step_index`, `observed_at`, `step_kind`,
 
 ## Keys and updates
 
-Identify a run by its native `run_id`. Each run carries an origin-monotonic
+Derive the origin's `machine_id` strictly from the authenticated Bearer
+credential; never accept it from the request payload. Scope both primary keys
+by that authenticated identity: `(machine_id, run_id)` for runs and
+`(machine_id, session_uid, step_index)` for transcript steps. This prevents one
+origin, including one holding a leaked token, from overwriting another
+origin's rows by reusing IDs.
+
+Identify a run by its native `run_id` within the authenticated machine. Each run carries an origin-monotonic
 `updated_at` timestamp (or sequence number) that the receiver uses to apply
 newer-wins upserts. This lets active runs update status represented by
 `ended_at`, duration, attribution, and model fields without arrival order
 changing the result. Reject conflicting updates with a non-advancing version.
 
-Identify a transcript step by `(session_uid, step_index)`. Steps are append-only
+Identify a transcript step by `(machine_id, session_uid, step_index)`. Steps are append-only
 once observed. Upsert by this key so retransmitting a chunk is harmless; a
 conflicting value for an existing key is rejected rather than rewriting an
-observed step.
+observed step. A same-version run with identical values is a successful no-op.
+A same or older run version with different values, or a modified transcript
+step, rejects only that row; the receiver still atomically commits all other
+accepted rows in the request. Return rejected keys in the `200` response. The
+origin logs those keys and advances its acknowledged watermark; operators watch
+Semon's existing push error counter for rejected rows. Require an implementation
+test where machine A pushes machine B's `run_id` and machine B's row remains
+unchanged.
 
 ## Incremental cadence and recovery
 
@@ -56,7 +72,10 @@ returns the committed watermark in the `200` JSON response. Persist and advance
 the origin cursor only after receiving that acknowledgement.
 
 Once per day, send a full rolling 48-hour window to catch missed pushes and late
-updates. Split it into paced, standalone requests no larger than 6 MiB each.
+updates. Because the watermark is a timestamp, a row written during the origin's
+read can land just behind it; the daily 48-hour catch-up covers this cleanly,
+without a separate reconciliation mechanism. Split it into paced, standalone
+requests no larger than 6 MiB each.
 If an origin has been offline for more than 48 hours, resend forward from its
 last acknowledged watermark in bounded, paced chunks. Each chunk is a complete
 request and can be retried independently.
@@ -82,6 +101,9 @@ The receiver stages each validated request under
 `machines/<machine-id>/antigravity-telemetry/`, then atomically commits its rows
 into the existing `fact_antigravity_run` and
 `fact_antigravity_transcript_step` tables, scoped to `facts.analytics_namespace`.
+Delete each staged request directory or file immediately after commit (or retain
+only a strictly bounded count), so this staging directory never grows without
+bound.
 Requests are standalone and idempotent, so there is no multi-chunk assembly
 generation and no ASI schema or T3 cursor bump.
 
@@ -117,7 +139,7 @@ metadata is explicit as `null`.
 After durable commit, the response acknowledges the committed cursor:
 
 ```json
-{"watermark":"2026-12-08T12:00:00Z"}
+{"watermark":"2026-12-08T12:00:00Z","rejected":[]}
 ```
 
 ## Implementation file map
