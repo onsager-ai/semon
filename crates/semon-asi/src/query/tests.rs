@@ -44,7 +44,13 @@ fn fixture() -> (
         .unwrap();
     let manifest = store.manifest().clone();
     let scratch = tempfile::tempdir().unwrap();
-    let db = engine::setup(dir.path(), &manifest, scratch.path(), "1GiB").unwrap();
+    let db = engine::setup(
+        dir.path(),
+        &manifest,
+        scratch.path(),
+        engine::DUCKDB_MEMORY_LIMIT,
+    )
+    .unwrap();
     (dir, store, scratch, db, manifest)
 }
 
@@ -68,7 +74,13 @@ fn hive_dates_remain_text_and_prune_both_file_scans() {
     let mut data = dated_step_update(vec![Some(0), Some(86_400_000), None]);
     store.publish(&data).unwrap();
     let scratch = tempfile::tempdir().unwrap();
-    let db = engine::setup(dir.path(), store.manifest(), scratch.path(), "1GiB").unwrap();
+    let db = engine::setup(
+        dir.path(),
+        store.manifest(),
+        scratch.path(),
+        engine::DUCKDB_MEMORY_LIMIT,
+    )
+    .unwrap();
     let dates: Vec<(String, String)> = db
         .prepare("SELECT dt, typeof(dt) FROM fact_step ORDER BY dt")
         .unwrap()
@@ -100,7 +112,13 @@ fn hive_dates_remain_text_and_prune_both_file_scans() {
         .query_row("SELECT count(*) FROM fact_step", [], |row| row.get(0))
         .unwrap();
     assert_eq!(previous, 3);
-    let newer = engine::setup(dir.path(), store.manifest(), scratch.path(), "1GiB").unwrap();
+    let newer = engine::setup(
+        dir.path(),
+        store.manifest(),
+        scratch.path(),
+        engine::DUCKDB_MEMORY_LIMIT,
+    )
+    .unwrap();
     let current: i64 = newer
         .query_row("SELECT count(*) FROM fact_step", [], |row| row.get(0))
         .unwrap();
@@ -148,7 +166,13 @@ fn step_pricing_hash_joins_resolved_rates_and_prunes_hive_scans() {
         )
         .unwrap();
     let scratch = tempfile::tempdir().unwrap();
-    let db = engine::setup(dir.path(), store.manifest(), scratch.path(), "1GiB").unwrap();
+    let db = engine::setup(
+        dir.path(),
+        store.manifest(),
+        scratch.path(),
+        engine::DUCKDB_MEMORY_LIMIT,
+    )
+    .unwrap();
     let cases: [(&str, &[&str], &str, usize); 3] = [
         (
             "SELECT * FROM v_step_cost WHERE dt BETWEEN $1 AND $2",
@@ -320,7 +344,13 @@ fn task_usage_prunes_hive_files_and_hash_joins_catalog_after_matching() {
         )
         .unwrap();
     let scratch = tempfile::tempdir().unwrap();
-    let db = engine::setup(dir.path(), store.manifest(), scratch.path(), "1GiB").unwrap();
+    let db = engine::setup(
+        dir.path(),
+        store.manifest(),
+        scratch.path(),
+        engine::DUCKDB_MEMORY_LIMIT,
+    )
+    .unwrap();
     let sql = task_usage_query(include_str!("../../../semon-cli/src/analytics_tasks.sql"));
     assert!(sql.len() <= MAX_SQL_BYTES);
     let params = [
@@ -483,7 +513,13 @@ fn managed_daily_usage_prices_cross_midnight_turns_at_their_end_time() {
     store.publish_prices("fixture", &rates).unwrap();
     assert_eq!(store.manifest().midday_price_dts, ["1970-01-02"]);
     let scratch = tempfile::tempdir().unwrap();
-    let db = engine::setup(dir.path(), store.manifest(), scratch.path(), "1GiB").unwrap();
+    let db = engine::setup(
+        dir.path(),
+        store.manifest(),
+        scratch.path(),
+        engine::DUCKDB_MEMORY_LIMIT,
+    )
+    .unwrap();
     let (raw, daily, tokens): (f64, f64, i64) = db
         .query_row(
             "SELECT t.usd_est, d.turn_usd, d.tokens
@@ -875,10 +911,15 @@ fn bad_input_schema_and_snapshot_paths_refuse() {
     let (dir, _store, scratch, _db, mut manifest) = fixture();
     manifest.partitions.values_mut().next().unwrap().live_map = "../outside.parquet".into();
     assert_eq!(
-        engine::setup(dir.path(), &manifest, scratch.path(), "1GiB")
-            .unwrap_err()
-            .error
-            .code,
+        engine::setup(
+            dir.path(),
+            &manifest,
+            scratch.path(),
+            engine::DUCKDB_MEMORY_LIMIT
+        )
+        .unwrap_err()
+        .error
+        .code,
         "store_unavailable"
     );
     manifest.schema_version += 1;
@@ -1307,7 +1348,13 @@ fn v9_migration_preserves_curated_values_and_session_shape() {
 
     let snapshot = crate::read_manifest(&current).unwrap().unwrap();
     let scratch = tempfile::tempdir().unwrap();
-    let db = engine::setup(&current, &snapshot, scratch.path(), "1GiB").unwrap();
+    let db = engine::setup(
+        &current,
+        &snapshot,
+        scratch.path(),
+        engine::DUCKDB_MEMORY_LIMIT,
+    )
+    .unwrap();
     let run = |sql, params| {
         let mut request = Request::new(sql);
         request.params = params;
