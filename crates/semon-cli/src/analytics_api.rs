@@ -922,6 +922,7 @@ pub(crate) struct Reports {
     snapshots_cache: Arc<SnapshotCache>,
     published_spend: Option<Arc<PublishedSpend>>,
     published_context_alerts: Arc<context_alerts::Published>,
+    min_query_timeout_ms: u64,
     pub(crate) task_cache: Arc<crate::analytics_tasks::TaskCache>,
 }
 
@@ -954,12 +955,18 @@ impl Reports {
             snapshots_cache: Arc::default(),
             published_spend: None,
             published_context_alerts: Arc::default(),
+            min_query_timeout_ms: 0,
             task_cache: Arc::default(),
         })
     }
 
     pub(crate) fn with_published_spend(mut self) -> Self {
         self.published_spend = Some(Arc::default());
+        self
+    }
+
+    pub(crate) fn with_min_query_timeout_ms(mut self, timeout_ms: u64) -> Self {
+        self.min_query_timeout_ms = timeout_ms;
         self
     }
 
@@ -1080,15 +1087,22 @@ impl Reports {
         manifest: &Manifest,
         request: &Request,
     ) -> Result<QueryResult, ReportError> {
-        let cold = || query::run(&self.executable, &self.store_root, request);
+        let request = self.apply_min_query_timeout(request);
+        let cold = || query::run(&self.executable, &self.store_root, &request);
         #[cfg(unix)]
         let result = self.workers.as_ref().map_or_else(cold, |workers| {
-            workers.run(&self.executable, &self.store_root, request)
+            workers.run(&self.executable, &self.store_root, &request)
         });
         #[cfg(not(unix))]
         let result = cold();
         let result = result.map_err(|failure| unavailable(&failure.error.code))?;
         validate_snapshot(manifest, result)
+    }
+
+    fn apply_min_query_timeout(&self, request: &Request) -> Request {
+        let mut request = request.clone();
+        request.timeout_ms = request.timeout_ms.max(self.min_query_timeout_ms);
+        request
     }
 
     pub(crate) fn t3_snapshots_window(
