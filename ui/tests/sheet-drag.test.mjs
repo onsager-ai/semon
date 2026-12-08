@@ -15,7 +15,10 @@ const moduleURL =
   'data:text/javascript;base64,' + Buffer.from(outputFiles[0].text).toString('base64');
 const { holdModalSheet } = await import(moduleURL);
 
-function fixture(t, { reduced = false, mobile = true, holdSheet = holdModalSheet } = {}) {
+function fixture(
+  t,
+  { reduced = false, mobile = true, holdSheet = holdModalSheet, height = 400, eventMs = 20 } = {},
+) {
   class Element extends EventTarget {
     constructor(kind = '') {
       super();
@@ -48,7 +51,7 @@ function fixture(t, { reduced = false, mobile = true, holdSheet = holdModalSheet
       return this.kind === 'handle' ? this : null;
     }
     getBoundingClientRect() {
-      return { height: 400 };
+      return { height };
     }
   }
   class Sheet {
@@ -100,7 +103,7 @@ function fixture(t, { reduced = false, mobile = true, holdSheet = holdModalSheet
     }
   });
   function emit(type, target, y = 100, extra = {}) {
-    now += 20;
+    now += eventMs;
     const event = new Event(type, { bubbles: true, cancelable: true });
     const point = { identifier: 1, clientY: y };
     Object.defineProperties(event, {
@@ -152,6 +155,39 @@ for (const [start, move, end] of [
     f.emit(end, f.handle, 310);
     assert.equal(f.closed(), 1);
     assert.equal(f.document.adoptedStyleSheets.length, 0);
+  });
+
+  test(start + ': slow drags dismiss short sheets within the viewport', (t) => {
+    // Model a short Analytics slice with 124px below its handle center. These
+    // 200ms gestures cannot satisfy the 0.8px/ms flick condition.
+    const f = fixture(t, { height: 148, eventMs: 100 });
+    for (const distance of [28, 69]) {
+      f.emit(start, f.handle);
+      f.emit(move, f.handle, 100 + distance);
+      assert.equal(f.translation(), distance);
+      f.emit(end, f.handle, 100 + distance);
+      assert.equal(f.translation(), 0);
+      assert.equal(f.closed(), 0);
+    }
+    f.emit(start, f.handle);
+    f.emit(move, f.handle, 224);
+    assert.equal(f.translation(), 124);
+    f.emit(end, f.handle, 224);
+    assert.equal(f.closed(), 1);
+    assert.equal(f.document.adoptedStyleSheets.length, 0);
+  });
+
+  test(start + ': slow drags on tall sheets retain the proportional threshold', (t) => {
+    const f = fixture(t, { eventMs: 200 });
+    f.emit(start, f.handle);
+    f.emit(move, f.handle, 291);
+    f.emit(end, f.handle, 291);
+    assert.equal(f.closed(), 0);
+    assert.equal(f.translation(), 0);
+    f.emit(start, f.handle);
+    f.emit(move, f.handle, 293);
+    f.emit(end, f.handle, 293);
+    assert.equal(f.closed(), 1);
   });
 }
 
