@@ -150,6 +150,25 @@ impl WorkerPool {
         self.inner.worker_ready.load(Ordering::Relaxed)
     }
 
+    /// Drop every idle worker while leaving checked-out workers in use.
+    pub fn retire_idle(&self) {
+        let workers = {
+            let mut state = self
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let workers = state
+                .slots
+                .iter_mut()
+                .filter_map(Option::take)
+                .collect::<Vec<_>>();
+            self.inner.available.notify_all();
+            workers
+        };
+        drop(workers);
+    }
+
     /// Open slot zero's DuckDB connection and optionally prepare an admitted
     /// store's report views. Call this from a background thread at startup.
     pub fn prewarm(
@@ -617,6 +636,28 @@ mod tests {
         let pids: Vec<_> = pids.lines().collect();
         assert_eq!(pids.len(), 2);
         assert_ne!(pids[0], pids[1]);
+    }
+
+    #[test]
+    fn retiring_idle_worker_keeps_ready_state_and_allows_fresh_query() {
+        let dir = tempfile::tempdir().unwrap();
+        let executable = query_worker(dir.path(), 0, None, None, None);
+        let root = tempfile::tempdir().unwrap();
+        let pool = WorkerPool::with_capacity_and_idle_ttl(1, Duration::from_secs(30));
+
+        run_query(&pool, &executable, root.path()).unwrap();
+        wait_for_slot(&pool, true);
+        pool.retire_idle();
+
+        assert!(pool.is_ready());
+        assert!(pool.inner.state.lock().unwrap().slots[0].is_none());
+        assert_eq!(
+            run_query(&pool, &executable, root.path())
+                .unwrap()
+                .row_count,
+            0
+        );
+        wait_for_slot(&pool, true);
     }
 
     #[test]

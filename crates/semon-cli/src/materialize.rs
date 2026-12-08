@@ -109,6 +109,8 @@ fn report_publisher(
         ..Default::default()
     };
     let reports = crate::analytics_api::Reports::new(settings, machines)?;
+    #[cfg(unix)]
+    let reports = reports.with_warm_workers(1);
     Ok(reports)
 }
 
@@ -881,6 +883,8 @@ impl Materialization<'_> {
                     schedule.record(after_publish, hour, published);
                 }
             }
+            #[cfg(feature = "asi-query")]
+            publisher.retire_workers();
             if ran_sessions && !watermark_deferred && !stop.is_stopped() {
                 progress.notifier.watchdog_force("sessions finished");
             }
