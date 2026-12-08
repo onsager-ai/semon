@@ -146,12 +146,14 @@ fn provider_filter_and_cross_attribution_are_enforced() {
         "UPDATE fact_t3_run SET provider = 'claude' WHERE run_id = 'r5';
          INSERT INTO fact_t3_run VALUES
            ('example-host', 'wrong-claude-harness', 'wrong-claude-harness', 'claude-native', 'codex',
-            TIMESTAMPTZ '2026-01-02T11:10:00Z'),
+            TIMESTAMPTZ '2026-01-02T11:20:00Z'),
            ('example-override', 'wrong-codex-harness', 'wrong-codex-harness', 'codex-native', 'claudeAgent',
             TIMESTAMPTZ '2026-01-02T11:30:00Z'),
            ('example-host', 'copilot-run', 'copilot-thread', 'copilot-native', 'copilot',
             TIMESTAMPTZ '2026-01-02T11:10:00Z');
          INSERT INTO dim_t3_thread VALUES
+           ('example-host', 'wrong-claude-harness', 'wrong-claude-harness', TIMESTAMPTZ '2026-01-02T11:20:00Z'),
+           ('example-override', 'wrong-codex-harness', 'wrong-codex-harness', TIMESTAMPTZ '2026-01-02T11:30:00Z'),
            ('example-host', 'copilot-thread', 'copilot-thread', TIMESTAMPTZ '2026-01-02T11:10:00Z');",
     )
     .unwrap();
@@ -178,7 +180,9 @@ fn provider_filter_and_cross_attribution_are_enforced() {
             "DELETE FROM fact_t3_run WHERE run_id = 'r5';
          INSERT INTO fact_t3_run VALUES
            ('example-host', 'codex-on-claude-id', 'wrong-thread', 'claude-native', 'codex',
-            TIMESTAMPTZ '2026-01-02T11:10:00Z');",
+            TIMESTAMPTZ '2026-01-02T11:10:00Z');
+         INSERT INTO dim_t3_thread VALUES
+           ('example-host', 'wrong-thread', 'wrong-thread', TIMESTAMPTZ '2026-01-02T11:10:00Z');",
         )
         .unwrap();
     let claude = query_rows(&reverse, &args(&[("harness", "claude")]).unwrap());
