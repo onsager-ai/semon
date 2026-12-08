@@ -253,13 +253,13 @@ fn digest_fallback_matches_spend_without_changing_catalog_coverage() {
         UPDATE fact_step SET model_key = 'gpt-6.1-sol', model_alias = 'gpt-6.1-sol',
             input_tokens = 1000000, prompt_size_tokens = 300000;
         DELETE FROM fact_turn WHERE turn_uid <> 'cross-midnight';
-        UPDATE fact_turn SET selected_model = 'gemini-4-neon';
+        UPDATE fact_turn SET selected_model = 'claude-haiku-5-5', prompt_size_tokens = 100001;
         DELETE FROM agg_task_usage WHERE NOT is_turn AND input_tokens NOT IN (4, 5);
         DELETE FROM agg_task_usage WHERE is_turn AND eligible_google_id IS NULL;
         UPDATE agg_task_usage SET model_key = 'gpt-6.1-sol', model_alias = 'gpt-6.1-sol',
             input_tokens = 1000000, tokens = 1000000, prompt_size_tokens = 300000,
             override_usd = NULL WHERE NOT is_turn;
-        UPDATE agg_task_usage SET model_key = 'gemini-4-neon', prompt_size_tokens = 300000 WHERE is_turn;
+        UPDATE agg_task_usage SET model_key = 'claude-haiku-5-5', prompt_size_tokens = 100001 WHERE is_turn;
         ALTER TABLE dim_session ADD COLUMN repo_key VARCHAR;
         ALTER TABLE fact_t3_run ADD COLUMN completed_at TIMESTAMP;",
     )
@@ -298,7 +298,12 @@ fn digest_fallback_matches_spend_without_changing_catalog_coverage() {
     assert_eq!(actual.priced, 0);
     assert_eq!(actual.exact, 0.0);
     assert_eq!(actual.proxy, 4.0);
-    assert!(actual.listed > 0.0);
+    // Subscription turns intentionally price with prompt=0, so the 100k
+    // Haiku threshold does not select the long-context digest rate.
+    let subscription_base = (10 * 0.10 + 4 * 0.50) / 1_000_000.0;
+    let subscription_long = (10 * 0.50 + 4 * 2.50) / 1_000_000.0;
+    assert_eq!(actual.listed, subscription_base);
+    assert_ne!(actual.listed, subscription_long);
     db.execute_batch(
         "ALTER TABLE fact_t3_run ADD COLUMN started_at TIMESTAMP;
         ALTER TABLE fact_t3_run ADD COLUMN status VARCHAR;",
