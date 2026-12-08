@@ -1642,6 +1642,8 @@ fn parse_push_args(mut arguments: impl Iterator<Item = String>) -> Result<PushAr
     let mut executed_model_writer = false;
     let mut since = None;
     let mut max_rate = None;
+    let mut push_memory = false;
+    let mut push_memory_projects = std::collections::BTreeSet::new();
     while let Some(argument) = arguments.next() {
         let mut value = || {
             arguments
@@ -1683,12 +1685,23 @@ fn parse_push_args(mut arguments: impl Iterator<Item = String>) -> Result<PushAr
                         "--max-rate requires a positive integer in KiB/s".to_owned()
                     })?);
             }
+            "--push-memory" => push_memory = true,
+            "--push-memory-project" => {
+                let slug = value()?;
+                if !semon_push::valid_memory_project_slug(&slug) {
+                    return Err("--push-memory-project requires a safe project slug".into());
+                }
+                push_memory_projects.insert(slug);
+            }
             "-h" | "--help" => return Err(usage()),
             _ => return Err(format!("unknown argument: {argument}")),
         }
     }
     if owner_log_targets.is_some() && t3_db.is_none() {
         return Err("--owner-log-targets requires --t3-db".into());
+    }
+    if !push_memory && !push_memory_projects.is_empty() {
+        return Err("--push-memory-project requires --push-memory".into());
     }
     let antigravity = match (conversations, t3_db.as_ref()) {
         (Some(conversations), Some(t3_db)) if !provider_instances.is_empty() => {
@@ -1721,6 +1734,8 @@ fn parse_push_args(mut arguments: impl Iterator<Item = String>) -> Result<PushAr
             t3_db,
             antigravity,
             owner_log_targets,
+            push_memory,
+            push_memory_projects,
             since,
             max_rate,
             state,
@@ -3808,13 +3823,14 @@ fn usage() -> String {
          run over Model Context Protocol on stdin and stdout; no listener. Native queries read\n\
          the log files modified within the window, --since (30d by default), or all of them with --all.\n\
          \n\
-         Advanced: semon push [--receiver URL] [--watch] [--since DATE|DURATION] [--max-rate KiB/s] [--stream-cards] [--t3-db PATH] [--owner-log-targets PATH] [--state PATH] {home_options} [--claude-json PATH] [--proc-root PATH] [--cache PATH]\n\
+         Advanced: semon push [--receiver URL] [--watch] [--since DATE|DURATION] [--max-rate KiB/s] [--stream-cards] [--push-memory --push-memory-project SLUG...] [--t3-db PATH] [--owner-log-targets PATH] [--state PATH] {home_options} [--claude-json PATH] [--proc-root PATH] [--cache PATH]\n\
          Sends the session logs' input files, redacted, and this machine's facts to a push-protocol receiver\n\
          (docs/push-protocol.md), appending as they grow. Run semon pair URL CODE first. --watch keeps going:\n\
          new lines every 2 s, facts every 10 s. --stream-cards includes typed cards in full facts.\n\
          --t3-db PATH (or SEMON_T3_DB) sends T3 metadata once or every five minutes with --watch.\n\
          Add --antigravity-conversations DIR and --t3-provider-instance ID to send Antigravity metadata every 30 minutes. Optional flags are --antigravity-transcript-account DIR and --t3-executed-model-writer SHA.\n\
          --owner-log-targets PATH opts in to verbatim owner-log push for the threads in a private JSON file.\n\
+         --push-memory opts in to redacted Claude Markdown memory push; no projects are sent unless one or more --push-memory-project SLUG options are given.\n\
          --since sends inputs modified since YYYY-MM-DD (UTC) or a rolling duration such as 7d.\n\
          --max-rate caps average append body upload speed in KiB/s, unlimited by default.\n\
          \n\

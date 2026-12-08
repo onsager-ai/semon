@@ -623,6 +623,8 @@ impl Home {
             t3_db: None,
             antigravity: None,
             owner_log_targets: None,
+            push_memory: false,
+            push_memory_projects: std::collections::BTreeSet::new(),
             since: None,
             max_rate: None,
             state: self.root.join("state/push.json"),

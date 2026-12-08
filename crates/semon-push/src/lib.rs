@@ -114,6 +114,10 @@ pub struct PushOptions {
     pub antigravity: Option<semon_sessions::ManagedAntigravitySources>,
     /// Private JSON file selecting the T3 threads for verbatim owner-log push.
     pub owner_log_targets: Option<PathBuf>,
+    /// Send redacted Claude Markdown memory from explicitly selected projects.
+    pub push_memory: bool,
+    /// Project slugs eligible for memory discovery; empty means none.
+    pub push_memory_projects: std::collections::BTreeSet<String>,
     /// Restrict discovery to inputs modified at or after this cutoff.
     pub since: Option<Since>,
     /// Average serialized append body rate in KiB/s.
@@ -413,6 +417,25 @@ struct State {
     last_magpie_cache_receipts_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     owner_log_cursors: owner_log::Cursors,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    memory_files: BTreeMap<String, MemoryFileState>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    memory_projects: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    memory_manifest_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    memory_manifest_payload: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    memory_manifest_head_sha256: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct MemoryFileState {
+    sha256: String,
+    #[serde(default)]
+    head_sha256: String,
+    bytes: u64,
+    mtime_ms: u64,
 }
 
 /// What one pass sent.
@@ -451,6 +474,11 @@ pub struct Client {
     lock: Option<Arc<StateLock>>,
     state_path: PathBuf,
     state: State,
+    push_memory: bool,
+    push_memory_projects: BTreeSet<String>,
+    memory_complete: bool,
+    memory_projects_root: PathBuf,
+    memory_supported: bool,
     warned_missing_t3_endpoint: bool,
     warned_missing_magpie_endpoint: bool,
     magpie_routing_dir: Option<PathBuf>,
@@ -527,6 +555,11 @@ impl Client {
                 antigravity: None,
                 last_magpie_cache_receipts_sha256: None,
                 owner_log_cursors: BTreeMap::new(),
+                memory_files: BTreeMap::new(),
+                memory_projects: BTreeSet::new(),
+                memory_manifest_sha256: None,
+                memory_manifest_payload: None,
+                memory_manifest_head_sha256: None,
             });
         Ok(Self {
             url,
@@ -535,6 +568,11 @@ impl Client {
             lock: None,
             state_path: options.state.clone(),
             state,
+            push_memory: options.push_memory,
+            push_memory_projects: options.push_memory_projects.clone(),
+            memory_complete: false,
+            memory_projects_root: options.sessions.claude_home.join("projects"),
+            memory_supported: true,
             warned_missing_t3_endpoint: false,
             warned_missing_magpie_endpoint: false,
             magpie_routing_dir: semon_sessions::local_magpie_routing_dir(),
@@ -760,6 +798,258 @@ impl Client {
         match self.post("facts", body)? {
             (200..=299, _) => Ok(()),
             (status, text) => Err(Failure::Remote(format!("facts: {status} {}", text.trim()))),
+        }
+    }
+
+    fn push_memory_files(&mut self) -> std::result::Result<(), Failure> {
+        if self.push_memory_projects.is_empty()
+            && self.state.memory_projects.is_empty()
+            && self.state.memory_manifest_payload.is_none()
+        {
+            return Ok(());
+        }
+        let projects = self.push_memory_projects.clone();
+        let mut files = BTreeMap::new();
+        for slug in &projects {
+            if !safe_memory_component(slug) {
+                return Err(Failure::Local("invalid Claude memory project slug".into()));
+            }
+            let project = self.memory_projects_root.join(slug);
+            match fs::symlink_metadata(&project) {
+                Ok(metadata) if metadata.file_type().is_dir() => (),
+                Ok(_) => {
+                    return Err(Failure::Local(
+                        "Claude project path is not a directory".into(),
+                    ));
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(local(error)),
+            };
+            let root = project.join("memory");
+            match fs::symlink_metadata(&root) {
+                Ok(metadata) if metadata.file_type().is_dir() => (),
+                Ok(_) => {
+                    return Err(Failure::Local(
+                        "Claude memory path is not a directory".into(),
+                    ));
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(local(error)),
+            };
+            let entries = fs::read_dir(&root).map_err(local)?;
+            for entry in entries {
+                let entry = entry.map_err(local)?;
+                let path = entry.path();
+                let name = entry.file_name();
+                let Some(name) = name.to_str() else { continue };
+                if !safe_memory_markdown_filename(name) {
+                    continue;
+                }
+                let metadata = match fs::symlink_metadata(&path) {
+                    Ok(metadata) if metadata.file_type().is_file() => metadata,
+                    _ => continue,
+                };
+                if metadata.len() > wire::CHUNK_BYTES as u64 {
+                    return Err(Failure::Local("Claude memory file exceeds 4 MiB".into()));
+                }
+                let mut options = fs::OpenOptions::new();
+                options.read(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    options.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+                }
+                let file = options.open(&path).map_err(local)?;
+                let opened = file.metadata().map_err(local)?;
+                if !opened.file_type().is_file() || opened.len() != metadata.len() {
+                    return Err(Failure::Local(
+                        "Claude memory file changed during discovery".into(),
+                    ));
+                }
+                let mut bytes = Vec::with_capacity(opened.len() as usize);
+                file.take(wire::CHUNK_BYTES as u64 + 1)
+                    .read_to_end(&mut bytes)
+                    .map_err(local)?;
+                if bytes.len() > wire::CHUNK_BYTES {
+                    return Err(Failure::Local("Claude memory file exceeds 4 MiB".into()));
+                }
+                std::str::from_utf8(&bytes)
+                    .map_err(|_| Failure::Local("Claude memory file is not UTF-8".into()))?;
+                redact::redact(&mut bytes);
+                let relative = format!("claude/{slug}/{name}");
+                let mtime_ms = metadata
+                    .modified()
+                    .ok()
+                    .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+                    .map(|time| time.as_millis().min(u64::MAX as u128) as u64)
+                    .unwrap_or(0);
+                let state = MemoryFileState {
+                    sha256: sha256_hex(&bytes),
+                    head_sha256: head_sha256(&bytes),
+                    bytes: bytes.len() as u64,
+                    mtime_ms,
+                };
+                let known = self.state.memory_files.get(&relative);
+                let content_changed = known.is_none_or(|old| {
+                    old.sha256 != state.sha256 || old.head_sha256 != state.head_sha256
+                });
+                let remote_matches = if !content_changed {
+                    let saved = known.expect("unchanged memory file has saved state");
+                    self.probe_memory_file(&relative, saved.bytes, &saved.head_sha256)?
+                } else {
+                    false
+                };
+                if !remote_matches {
+                    let append = Append {
+                        redactor_version: redact::VERSION,
+                        relocation: None,
+                        generation: Some(wire::new_generation().map_err(Failure::Local)?),
+                        root: "memory".into(),
+                        path: relative.clone(),
+                        offset: 0,
+                        head_sha256: state.head_sha256.clone(),
+                        bytes: base64_encode(&bytes),
+                        replace: true,
+                    };
+                    match self.send(&append)? {
+                        Answer::Ok(ack) if ack.length == bytes.len() as u64 => {}
+                        Answer::Ok(_) => {
+                            return Err(Failure::Remote("memory file ACK length disagrees".into()));
+                        }
+                        Answer::Conflict(_) => {
+                            return Err(Failure::Remote(
+                                "memory file replacement was refused".into(),
+                            ));
+                        }
+                    }
+                }
+                files.insert(relative, state);
+            }
+        }
+        #[derive(Serialize)]
+        struct Manifest<'a> {
+            version: u8,
+            generated_at: String,
+            redactor_version: u8,
+            entries: Vec<ManifestEntry<'a>>,
+        }
+        #[derive(Serialize)]
+        struct ManifestEntry<'a> {
+            path: &'a str,
+            sha256: &'a str,
+            bytes: u64,
+            mtime_ms: u64,
+        }
+        let entries = files
+            .iter()
+            .map(|(path, state)| ManifestEntry {
+                path,
+                sha256: &state.sha256,
+                bytes: state.bytes,
+                mtime_ms: state.mtime_ms,
+            })
+            .collect();
+        let manifest_state = serde_json::to_vec(&(&projects, &files))
+            .map_err(|error| Failure::Local(error.to_string()))?;
+        let manifest_sha256 = sha256_hex(&manifest_state);
+        let manifest_changed =
+            self.state.memory_manifest_sha256.as_deref() != Some(manifest_sha256.as_str());
+        let had_manifest = self.state.memory_manifest_payload.is_some();
+        let publish_manifest = if manifest_changed {
+            !files.is_empty() || had_manifest
+        } else if had_manifest {
+            let bytes = self
+                .state
+                .memory_manifest_payload
+                .as_deref()
+                .expect("saved manifest payload")
+                .as_bytes();
+            match self.state.memory_manifest_head_sha256.as_deref() {
+                Some(head) => !self.probe_memory_file("manifest.json", bytes.len() as u64, head)?,
+                None => true,
+            }
+        } else {
+            false
+        };
+        let manifest = Manifest {
+            version: 1,
+            generated_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            redactor_version: redact::VERSION as u8,
+            entries,
+        };
+        if publish_manifest {
+            let body = if manifest_changed {
+                serde_json::to_vec(&manifest).map_err(|error| Failure::Local(error.to_string()))?
+            } else {
+                match self.state.memory_manifest_payload.as_deref() {
+                    Some(payload) => payload.as_bytes().to_vec(),
+                    None => serde_json::to_vec(&manifest)
+                        .map_err(|error| Failure::Local(error.to_string()))?,
+                }
+            };
+            if body.len() > 1 << 20 {
+                return Err(Failure::Local(
+                    "Claude memory manifest exceeds 1 MiB".into(),
+                ));
+            }
+            let append = Append {
+                redactor_version: redact::VERSION,
+                relocation: None,
+                generation: Some(wire::new_generation().map_err(Failure::Local)?),
+                root: "memory".into(),
+                path: "manifest.json".into(),
+                offset: 0,
+                head_sha256: head_sha256(&body),
+                bytes: base64_encode(&body),
+                replace: true,
+            };
+            match self.send(&append)? {
+                Answer::Ok(ack) if ack.length == body.len() as u64 => {}
+                Answer::Ok(_) => {
+                    return Err(Failure::Remote(
+                        "memory manifest ACK length disagrees".into(),
+                    ));
+                }
+                Answer::Conflict(_) => {
+                    return Err(Failure::Remote(
+                        "memory manifest replacement was refused".into(),
+                    ));
+                }
+            }
+            self.state.memory_manifest_sha256 = Some(manifest_sha256);
+            self.state.memory_manifest_head_sha256 = Some(head_sha256(&body));
+            self.state.memory_manifest_payload =
+                Some(String::from_utf8(body).map_err(|error| {
+                    Failure::Local(format!("memory manifest was not UTF-8: {error}"))
+                })?);
+        }
+        self.state.memory_files = files;
+        self.state.memory_projects = projects;
+        self.save().map_err(Failure::Local)?;
+        Ok(())
+    }
+
+    fn probe_memory_file(
+        &self,
+        path: &str,
+        bytes: u64,
+        expected_head_sha256: &str,
+    ) -> std::result::Result<bool, Failure> {
+        let append = Append {
+            redactor_version: redact::VERSION,
+            relocation: None,
+            generation: None,
+            root: "memory".into(),
+            path: path.into(),
+            offset: bytes,
+            head_sha256: expected_head_sha256.into(),
+            bytes: String::new(),
+            replace: false,
+        };
+        match self.send(&append)? {
+            Answer::Ok(ack) if ack.length == bytes => Ok(true),
+            Answer::Ok(_) => Ok(false),
+            Answer::Conflict(_) => Ok(false),
         }
     }
 
@@ -1041,11 +1331,26 @@ impl Client {
         watch: bool,
         hold: &Hold,
     ) -> Result<(Report, bool)> {
+        self.memory_complete = false;
         let report = if watch {
             self.watch_pass(sessions)?
         } else {
             self.pass(sessions)?
         };
+        if self.push_memory && self.memory_supported && self.memory_complete {
+            match self.push_memory_files() {
+                Ok(()) => {}
+                Err(Failure::Stopped) => return Ok((report, false)),
+                Err(Failure::Refused(error)) => return Err(error),
+                Err(error) => {
+                    let message = error.message();
+                    if message.contains(" 404 ") || message.contains(" 405 ") {
+                        self.memory_supported = false;
+                    }
+                    eprintln!("semon push: Claude memory push was not committed: {message}");
+                }
+            }
+        }
         match self.push_magpie_cache_receipts(hold) {
             Ok(acknowledged) => Ok((report, acknowledged)),
             Err(Failure::Stopped) => Ok((report, false)),
@@ -1213,6 +1518,7 @@ impl Client {
         self.catchup_pending = !foreground.is_empty() || !history.is_empty();
         self.save()?;
         if complete && !local_failure && !self.stop.is_stopped() {
+            self.memory_complete = true;
             self.completed_inventory = Some(
                 selected
                     .values()
@@ -1843,6 +2149,35 @@ type Synced = std::result::Result<(u64, bool), Failure>;
 
 fn local(error: io::Error) -> Failure {
     Failure::Local(error.to_string())
+}
+
+fn safe_memory_component(value: &str) -> bool {
+    !value.is_empty()
+        && value != "."
+        && value != ".."
+        && !value.ends_with(".seal")
+        && !value.ends_with(".key")
+        && !value
+            .chars()
+            .any(|character| character == '/' || character == '\\' || character.is_control())
+}
+
+fn safe_memory_markdown_filename(value: &str) -> bool {
+    if !safe_memory_component(value) {
+        return false;
+    }
+    value.strip_suffix(".md").is_some_and(|stem| {
+        !stem.is_empty()
+            && stem != "."
+            && stem != ".."
+            && !stem.ends_with(".seal")
+            && !stem.ends_with(".key")
+    })
+}
+
+/// Whether a Claude project slug is one safe path component for memory push.
+pub fn valid_memory_project_slug(value: &str) -> bool {
+    safe_memory_component(value)
 }
 
 fn open_input(path: &Path) -> io::Result<semon_sessions::sealed::LogFile> {
@@ -2578,6 +2913,8 @@ mod tests {
                 t3_db: None,
                 antigravity: None,
                 owner_log_targets: None,
+                push_memory: false,
+                push_memory_projects: std::collections::BTreeSet::new(),
                 since: None,
                 max_rate: None,
                 state: self.root.join("state/push.json"),
@@ -2653,6 +2990,45 @@ mod tests {
             server,
             appends,
         }
+    }
+
+    fn memory_receiver(dir: &Path) -> (Receiver, Arc<crate::receiver::Receiver>) {
+        fs::create_dir_all(dir).unwrap();
+        let actual = Arc::new(crate::receiver::Receiver::new(dir).unwrap());
+        let server = Arc::new(Server::http("127.0.0.1:0").unwrap());
+        let port = server.server_addr().to_ip().unwrap().port();
+        let appends = Arc::new(Mutex::new(Vec::<Append>::new()));
+        let (worker, shared, receiver) = (
+            Arc::clone(&server),
+            Arc::clone(&appends),
+            Arc::clone(&actual),
+        );
+        thread::spawn(move || {
+            for mut request in worker.incoming_requests() {
+                let mut body = String::new();
+                let _ = request.as_reader().read_to_string(&mut body);
+                let response = match serde_json::from_str::<Append>(&body) {
+                    Ok(append) if request.url() == "/v1/push/append" => {
+                        shared.lock().unwrap().push(append.clone());
+                        let reply = receiver.append("test-machine", &append);
+                        Response::from_data(reply.body.to_string().into_bytes())
+                            .with_status_code(tiny_http::StatusCode(reply.status))
+                    }
+                    _ => {
+                        Response::from_data(Vec::new()).with_status_code(tiny_http::StatusCode(400))
+                    }
+                };
+                let _ = request.respond(response);
+            }
+        });
+        (
+            Receiver {
+                url: format!("http://127.0.0.1:{port}"),
+                server,
+                appends,
+            },
+            actual,
+        )
     }
 
     fn generation_receiver(
@@ -2784,6 +3160,254 @@ mod tests {
             append_pacing_delay(rate, bytes, started, started + Duration::from_secs(2)),
             Duration::ZERO
         );
+    }
+
+    #[test]
+    fn memory_push_replaces_changed_files_and_publishes_complete_tombstones() {
+        let fixture = Fixture::new();
+        let (receiver, persisted) = memory_receiver(&fixture.root.join("received"));
+        let memory = fixture.root.join("claude/projects/project-a/memory");
+        fs::create_dir_all(&memory).unwrap();
+        fs::write(memory.join("MEMORY.md"), "first version\n").unwrap();
+        fs::write(memory.join("notes.txt"), "ignored\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            fs::write(fixture.root.join("outside.md"), "outside content\n").unwrap();
+            symlink(fixture.root.join("outside.md"), memory.join("linked.md")).unwrap();
+        }
+
+        let disabled = fixture.push_options(&receiver.url);
+        let hold = Hold::new(StateLock::acquire(&disabled.state).unwrap());
+        let mut client = Client::new(&disabled).unwrap();
+        client.push_pass(&disabled.sessions, false, &hold).unwrap();
+        assert_eq!(receiver.len(), 0, "memory is disabled by default");
+        drop(hold);
+
+        let mut empty = fixture.push_options(&receiver.url);
+        empty.push_memory = true;
+        let hold = Hold::new(StateLock::acquire(&empty.state).unwrap());
+        let mut client = Client::new(&empty).unwrap();
+        client.push_pass(&empty.sessions, false, &hold).unwrap();
+        assert_eq!(
+            receiver.len(),
+            0,
+            "an empty project allowlist sends nothing"
+        );
+        drop(hold);
+
+        let mut options = fixture.push_options(&receiver.url);
+        options.push_memory = true;
+        options.push_memory_projects.insert("project-a".into());
+        let mut client = Client::new(&options).unwrap();
+
+        client.push_memory_files().unwrap();
+        let first = receiver.from(0);
+        assert_eq!(first.len(), 2);
+        assert_eq!(first[0].root, "memory");
+        assert_eq!(first[0].path, "claude/project-a/MEMORY.md");
+        assert!(first[0].replace);
+        assert_eq!(first[1].path, "manifest.json");
+        assert_eq!(
+            fs::read(
+                persisted
+                    .machine_dir("test-machine")
+                    .join("memory/claude/project-a/MEMORY.md")
+            )
+            .unwrap(),
+            b"first version\n"
+        );
+        let first_manifest = base64_decode(&first[1].bytes).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&first_manifest).unwrap()["entries"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            fs::read(
+                persisted
+                    .machine_dir("test-machine")
+                    .join("memory/manifest.json")
+            )
+            .unwrap(),
+            first_manifest
+        );
+        assert!(
+            client
+                .state
+                .memory_files
+                .contains_key("claude/project-a/MEMORY.md")
+        );
+
+        client.push_memory_files().unwrap();
+        let unchanged = receiver.from(first.len());
+        assert_eq!(unchanged.len(), 2, "each file and the manifest are probed");
+        assert!(unchanged.iter().all(|append| !append.replace));
+        assert!(
+            !fixture
+                .root
+                .join("received/machines/test-machine/archive")
+                .exists(),
+            "unchanged probes do not create archive entries"
+        );
+
+        fs::write(memory.join("MEMORY.md"), "updated version\n").unwrap();
+        client.push_memory_files().unwrap();
+        let updated = receiver.from(first.len() + unchanged.len());
+        assert_eq!(updated.len(), 2);
+        assert_eq!(updated[0].path, "claude/project-a/MEMORY.md");
+
+        fs::remove_file(memory.join("MEMORY.md")).unwrap();
+        client.push_memory_files().unwrap();
+        let deleted = receiver.from(first.len() + unchanged.len() + updated.len());
+        assert_eq!(deleted.len(), 1);
+        assert!(deleted[0].replace);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&base64_decode(&deleted[0].bytes).unwrap())
+                .unwrap()["entries"]
+                .as_array()
+                .unwrap()
+                .len(),
+            0
+        );
+        client.push_memory_files().unwrap();
+        let empty_unchanged =
+            receiver.from(first.len() + unchanged.len() + updated.len() + deleted.len());
+        assert_eq!(empty_unchanged.len(), 1);
+        assert!(!empty_unchanged[0].replace);
+
+        client.push_memory_projects.clear();
+        let removed_project_start = receiver.len();
+        client.push_memory_files().unwrap();
+        let removed_project = receiver.from(removed_project_start);
+        assert_eq!(removed_project.len(), 1);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(
+                &base64_decode(&removed_project[0].bytes).unwrap()
+            )
+            .unwrap()["entries"]
+                .as_array()
+                .unwrap()
+                .len(),
+            0
+        );
+        let removed_project_count = receiver.len();
+        client.push_memory_files().unwrap();
+        let empty_project_unchanged = receiver.from(removed_project_count);
+        assert_eq!(empty_project_unchanged.len(), 1);
+        assert!(!empty_project_unchanged[0].replace);
+
+        fs::remove_dir_all(fixture.root.join("received/machines/test-machine")).unwrap();
+        let reset_start = receiver.len();
+        client.push_memory_files().unwrap();
+        let repaired = receiver.from(reset_start);
+        assert_eq!(
+            repaired.len(),
+            2,
+            "reset receiver gets a probe and empty manifest"
+        );
+        assert_eq!(repaired[0].path, "manifest.json");
+        assert!(!repaired[0].replace);
+        assert!(repaired[1].replace);
+    }
+
+    #[test]
+    fn memory_push_reconciles_a_reset_receiver_before_reusing_saved_state() {
+        let fixture = Fixture::new();
+        let (receiver, persisted) = memory_receiver(&fixture.root.join("received"));
+        let memory = fixture.root.join("claude/projects/project-a/memory");
+        fs::create_dir_all(&memory).unwrap();
+        fs::write(memory.join("MEMORY.md"), "retained memory\n").unwrap();
+        let mut options = fixture.push_options(&receiver.url);
+        options.push_memory = true;
+        options.push_memory_projects.insert("project-a".into());
+
+        let mut client = Client::new(&options).unwrap();
+        client.push_memory_files().unwrap();
+        assert_eq!(receiver.len(), 2);
+        fs::remove_dir_all(fixture.root.join("received/machines/test-machine")).unwrap();
+        client.push_memory_files().unwrap();
+        let repaired = receiver.from(2);
+        assert_eq!(repaired.len(), 4);
+        assert_eq!(repaired[0].path, "claude/project-a/MEMORY.md");
+        assert!(!repaired[0].replace, "the sender probes the receiver copy");
+        assert_eq!(repaired[1].path, "claude/project-a/MEMORY.md");
+        assert!(repaired[1].replace);
+        assert_eq!(repaired[2].path, "manifest.json");
+        assert!(!repaired[2].replace);
+        assert!(repaired[3].replace);
+        let machine = persisted.machine_dir("test-machine");
+        assert_eq!(
+            fs::read(machine.join("memory/claude/project-a/MEMORY.md")).unwrap(),
+            b"retained memory\n"
+        );
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&fs::read(machine.join("memory/manifest.json")).unwrap())
+                .unwrap();
+        assert_eq!(manifest["entries"][0]["path"], "claude/project-a/MEMORY.md");
+        drop(client);
+        let mut restored = Client::new(&options).unwrap();
+        restored.push_memory_files().unwrap();
+        let after_reload = receiver.from(6);
+        assert_eq!(after_reload.len(), 2);
+        assert!(after_reload.iter().all(|append| !append.replace));
+    }
+
+    #[test]
+    fn memory_push_repairs_partial_loss_and_probes_the_first_4096_bytes() {
+        let fixture = Fixture::new();
+        let (receiver, persisted) = memory_receiver(&fixture.root.join("received"));
+        let memory = fixture.root.join("claude/projects/project-a/memory");
+        fs::create_dir_all(&memory).unwrap();
+        let large = vec![b'x'; HEAD_BYTES + 128];
+        fs::write(memory.join("MEMORY.md"), &large).unwrap();
+        fs::write(memory.join("notes.md"), b"second file\n").unwrap();
+        let mut options = fixture.push_options(&receiver.url);
+        options.push_memory = true;
+        options.push_memory_projects.insert("project-a".into());
+        let mut client = Client::new(&options).unwrap();
+        client.push_memory_files().unwrap();
+        assert_eq!(receiver.len(), 3);
+
+        fs::remove_file(
+            persisted
+                .machine_dir("test-machine")
+                .join("memory/claude/project-a/notes.md"),
+        )
+        .unwrap();
+        client.push_memory_files().unwrap();
+        let repaired = receiver.from(3);
+        assert_eq!(repaired.len(), 4);
+        assert!(repaired[0..2].iter().all(|append| !append.replace));
+        assert_eq!(repaired[2].path, "claude/project-a/notes.md");
+        assert!(repaired[2].replace);
+        assert_eq!(repaired[3].path, "manifest.json");
+        assert!(!repaired[3].replace);
+
+        fs::remove_file(
+            persisted
+                .machine_dir("test-machine")
+                .join("memory/manifest.json"),
+        )
+        .unwrap();
+        client.push_memory_files().unwrap();
+        let manifest_repaired = receiver.from(7);
+        assert_eq!(manifest_repaired.len(), 4);
+        assert!(manifest_repaired[..3].iter().all(|append| !append.replace));
+        assert_eq!(manifest_repaired[3].path, "manifest.json");
+        assert!(manifest_repaired[3].replace);
+
+        client.push_memory_files().unwrap();
+        let large_probe = receiver
+            .from(11)
+            .into_iter()
+            .find(|append| append.path == "claude/project-a/MEMORY.md")
+            .expect("large file probe");
+        assert!(!large_probe.replace);
+        assert_eq!(large_probe.head_sha256, head_sha256(&large));
+        assert_ne!(large_probe.head_sha256, sha256_hex(&large));
     }
 
     #[test]
@@ -4094,6 +4718,8 @@ mod sync_status_tests {
             t3_db: None,
             antigravity: None,
             owner_log_targets: None,
+            push_memory: false,
+            push_memory_projects: std::collections::BTreeSet::new(),
             since: None,
             max_rate: None,
             state: root.join("push.json"),
@@ -4187,6 +4813,8 @@ mod sync_status_tests {
             t3_db: None,
             antigravity: None,
             owner_log_targets: None,
+            push_memory: false,
+            push_memory_projects: std::collections::BTreeSet::new(),
             since: None,
             max_rate: None,
             state: root.join("push.json"),
@@ -4259,6 +4887,8 @@ mod sync_status_tests {
             t3_db: None,
             antigravity: None,
             owner_log_targets: None,
+            push_memory: false,
+            push_memory_projects: std::collections::BTreeSet::new(),
             since: None,
             max_rate: None,
             state: root.join("push.json"),
@@ -4295,6 +4925,8 @@ mod sync_status_tests {
             t3_db: None,
             antigravity: None,
             owner_log_targets: None,
+            push_memory: false,
+            push_memory_projects: std::collections::BTreeSet::new(),
             since: None,
             max_rate: None,
             state: std::env::temp_dir().join("semon-phase-unwritten.json"),

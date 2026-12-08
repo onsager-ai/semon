@@ -546,11 +546,17 @@ impl Receiver {
         let (root, path) = (request.root.as_str(), request.path.as_str());
         let memory = root == "memory";
         let manifest = memory && path == "manifest.json";
+        let bytes = base64_decode(&request.bytes)
+            .ok_or_else(|| Refusal::Invalid("bytes is not standard base64".into()))?;
+        let memory_probe =
+            memory && !request.replace && bytes.is_empty() && request.redactor_version == 1;
         if memory {
             if !manifest && !is_memory_markdown_path(path) {
                 return Err(Refusal::Invalid("unsupported memory append path".into()));
             }
-            if !request.replace || request.offset != 0 || request.redactor_version != 1 {
+            if !memory_probe
+                && (!request.replace || request.offset != 0 || request.redactor_version != 1)
+            {
                 return Err(Refusal::Invalid(
                     "memory appends require replace, offset 0 and redactor version 1".into(),
                 ));
@@ -560,15 +566,13 @@ impl Receiver {
                 "{root}/{path} is not a supported push input path"
             )));
         }
-        let bytes = base64_decode(&request.bytes)
-            .ok_or_else(|| Refusal::Invalid("bytes is not standard base64".into()))?;
         if bytes.len() > CHUNK_BYTES {
             return Err(Refusal::TooLarge(format!(
                 "{} file bytes; one request carries at most {CHUNK_BYTES}",
                 bytes.len()
             )));
         }
-        if manifest {
+        if manifest && !memory_probe {
             validate_memory_manifest(&bytes)?;
         }
         if !is_sha256_hex(&request.head_sha256) {
@@ -592,8 +596,69 @@ impl Receiver {
 
         let target = self.machine_dir(machine).join(root).join(path);
         with_received_file_lock(&target, || {
-            self.write_append(machine, request, &bytes, manifest)
+            if memory_probe {
+                self.probe_memory(machine, request)
+            } else {
+                self.write_append(machine, request, &bytes, manifest)
+            }
         })
+    }
+
+    fn probe_memory(&self, machine: &str, request: &Append) -> Result<Reply, Refusal> {
+        let mut parts = vec![MACHINES_DIR, machine, "memory"];
+        let path_parts: Vec<_> = request.path.split('/').collect();
+        parts.extend(path_parts.iter().take(path_parts.len() - 1).copied());
+        let Some(parent) = self.walk_directories(&parts, false)? else {
+            return Ok(memory_probe_conflict(0, &[]));
+        };
+        let name = path_parts.last().expect("validated memory path");
+        let target = parent.join(name);
+        let metadata = match fs::symlink_metadata(&target) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok(memory_probe_conflict(0, &[]));
+            }
+            Err(error) => return Err(error.into()),
+        };
+        if metadata.file_type().is_symlink() {
+            return Err(Refusal::Invalid(format!(
+                "{name} is a symbolic link on the receiver"
+            )));
+        }
+        if !metadata.is_file() {
+            return Err(Refusal::Invalid(format!(
+                "{name} is not a regular file on the receiver"
+            )));
+        }
+        let mut options = OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+        }
+        let file = options.open(&target)?;
+        if !same_file(&file.metadata()?, &fs::symlink_metadata(&target)?) {
+            return Err(Refusal::Invalid(format!(
+                "{name} changed while it was opened"
+            )));
+        }
+        let length = file.metadata()?.len();
+        let head = read_head(&file)?;
+        let digest = sha256_hex(&head);
+        if request.offset == length && digest == request.head_sha256 {
+            Ok(Reply::new(
+                200,
+                serde_json::to_value(crate::wire::Length {
+                    length,
+                    head_sha256: None,
+                    generation: None,
+                })
+                .expect("length serializes"),
+            ))
+        } else {
+            Ok(memory_probe_conflict(length, &head))
+        }
     }
 
     /// Applies a checked append, holding its file's lock.
@@ -1184,6 +1249,18 @@ impl Receiver {
         }
         Ok(Some(dir))
     }
+}
+
+fn memory_probe_conflict(length: u64, head: &[u8]) -> Reply {
+    Reply::new(
+        409,
+        serde_json::to_value(crate::wire::Length {
+            length,
+            head_sha256: Some(sha256_hex(head)),
+            generation: None,
+        })
+        .expect("length serializes"),
+    )
 }
 
 fn replace_manifest(parent: &Path, name: &str, bytes: &[u8]) -> Result<(), Failed> {
@@ -2193,6 +2270,104 @@ pub(super) mod tests {
         request.root = "memory".into();
         request.redactor_version = 1;
         request
+    }
+
+    fn memory_probe(path: &str, offset: u64, head: &[u8]) -> Append {
+        Append {
+            redactor_version: 1,
+            relocation: None,
+            generation: None,
+            root: "memory".into(),
+            path: path.into(),
+            offset,
+            head_sha256: sha256_hex(head),
+            bytes: String::new(),
+            replace: false,
+        }
+    }
+
+    #[test]
+    fn memory_read_only_probes_match_conflict_and_leave_missing_paths_untouched() {
+        let (_dir, receiver) = receiver();
+        let machine = receiver.machine_dir("laptop");
+        for path in ["claude/project-a/MEMORY.md", "manifest.json"] {
+            let reply = receiver.append("laptop", &memory_probe(path, 0, b""));
+            assert_eq!(reply.status, 409);
+            assert!(!machine.join("memory").exists());
+        }
+
+        let markdown = b"saved memory";
+        let manifest = br#"{"version":1,"generated_at":"2026-01-01T00:00:00Z","redactor_version":1,"entries":[]}"#;
+        for (path, bytes) in [
+            ("claude/project-a/MEMORY.md", markdown.as_slice()),
+            ("manifest.json", manifest.as_slice()),
+        ] {
+            assert_eq!(
+                receiver
+                    .append("laptop", &memory_append(path, bytes))
+                    .status,
+                200
+            );
+            assert_eq!(
+                receiver
+                    .append("laptop", &memory_probe(path, bytes.len() as u64, bytes))
+                    .status,
+                200
+            );
+            assert_eq!(
+                receiver
+                    .append("laptop", &memory_probe(path, bytes.len() as u64 + 1, bytes))
+                    .status,
+                409
+            );
+            assert_eq!(
+                receiver
+                    .append(
+                        "laptop",
+                        &memory_probe(path, bytes.len() as u64, b"different")
+                    )
+                    .status,
+                409
+            );
+            assert!(chains(&receiver, &format!("memory/{path}")).is_empty());
+        }
+        let mut invalid = append("claude/project-a/MEMORY.md", b"", 1, b"nonempty", false);
+        invalid.root = "memory".into();
+        invalid.redactor_version = 1;
+        assert_eq!(receiver.append("laptop", &invalid).status, 400);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn memory_read_only_probe_refuses_parent_and_leaf_symlinks() {
+        let (dir, receiver) = receiver();
+        let memory = receiver.machine_dir("laptop").join("memory");
+        fs::create_dir_all(&memory).unwrap();
+        let outside = dir.0.join("outside");
+        fs::write(&outside, b"outside").unwrap();
+        fs::create_dir_all(memory.join("claude/project-a")).unwrap();
+        std::os::unix::fs::symlink(&outside, memory.join("claude/project-a/MEMORY.md")).unwrap();
+        assert_eq!(
+            receiver
+                .append(
+                    "laptop",
+                    &memory_probe("claude/project-a/MEMORY.md", 7, b"outside")
+                )
+                .status,
+            400
+        );
+        fs::remove_file(memory.join("claude/project-a/MEMORY.md")).unwrap();
+        fs::remove_dir_all(memory.join("claude/project-a")).unwrap();
+        std::os::unix::fs::symlink(&outside, memory.join("claude/project-a")).unwrap();
+        assert_eq!(
+            receiver
+                .append(
+                    "laptop",
+                    &memory_probe("claude/project-a/MEMORY.md", 0, b"")
+                )
+                .status,
+            400
+        );
     }
 
     #[test]
