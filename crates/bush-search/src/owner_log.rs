@@ -7,7 +7,6 @@ use std::{
 };
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
-use sha2::{Digest, Sha256};
 
 use crate::{
     Result,
@@ -35,6 +34,7 @@ pub struct OwnerLogFreshness {
     path: PathBuf,
     identity: Option<FileIdentity>,
     connection: Option<Connection>,
+    instance_id: Option<String>,
     verified_data_version: Option<i64>,
     verified_cursor: Option<String>,
 }
@@ -45,6 +45,7 @@ impl OwnerLogFreshness {
             path: db_path,
             identity: None,
             connection: None,
+            instance_id: None,
             verified_data_version: None,
             verified_cursor: None,
         }
@@ -53,6 +54,7 @@ impl OwnerLogFreshness {
     fn clear(&mut self) {
         self.identity = None;
         self.connection = None;
+        self.instance_id = None;
         self.verified_data_version = None;
         self.verified_cursor = None;
     }
@@ -83,7 +85,15 @@ impl OwnerLogFreshness {
             return Err(std::io::Error::other("owner-log cursor is not ready").into());
         }
         let generation = cursor_field(&cursor_value, "generation")?;
-        let fingerprint = cursor_field(&cursor_value, "fingerprint")?;
+        if cursor_field(&cursor_value, "mode")? != "ready" {
+            return Err(OwnerLogNotReconciled.into());
+        }
+        let cursor_rev = cursor_field(&cursor_value, "rev")?
+            .parse::<i64>()
+            .map_err(|_| std::io::Error::other("invalid owner-log revision"))?;
+        let cursor_seq = cursor_field(&cursor_value, "seq")?
+            .parse::<i64>()
+            .map_err(|_| std::io::Error::other("invalid owner-log sequence"))?;
         let redactor = cursor_field(&cursor_value, "redactor_version")?;
         if redactor.parse::<u32>().ok() != Some(semon_sessions::redact::VERSION) {
             return Err(std::io::Error::other("owner-log redactor version changed").into());
@@ -102,8 +112,20 @@ impl OwnerLogFreshness {
                 );
             }
             verify_source(&connection)?;
+            self.instance_id = Some(source_state(&connection)?.2);
             self.identity = Some(identity);
             self.connection = Some(connection);
+        }
+        if same_source {
+            let path_connection = open_freshness_source(&self.path)?;
+            verify_source(&path_connection)?;
+            let path_state = source_state(&path_connection)?;
+            if path_state.2 != self.instance_id.as_deref().unwrap_or("") {
+                self.connection = Some(path_connection);
+                self.instance_id = Some(path_state.2);
+                self.verified_data_version = None;
+                self.verified_cursor = None;
+            }
         }
         let connection = self.connection.as_ref().expect("connection opened");
         let data_version: i64 =
@@ -114,8 +136,10 @@ impl OwnerLogFreshness {
         {
             return Ok(());
         }
-        let live = source_fingerprint(connection)?;
-        if live != fingerprint {
+        let (live_rev, live_seq, instance_id) = source_state(connection)?;
+        if cursor_field(&cursor_value, "instance")? != instance_id
+            || (live_rev, live_seq) != (cursor_rev, cursor_seq)
+        {
             return Err(OwnerLogNotReconciled.into());
         }
         self.verified_data_version = Some(data_version);
@@ -135,10 +159,22 @@ fn cursor_field<'a>(cursor: &'a str, key: &str) -> Result<&'a str> {
         .ok_or_else(|| std::io::Error::other("owner-log cursor is incomplete").into())
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct OwnerLogOptions {
     /// The receiver's `owner-log.sqlite3`. `None` disables owner-log access.
     pub db_path: Option<PathBuf>,
+    pub batch_max_rows: usize,
+    pub batch_max_bytes: usize,
+}
+
+impl Default for OwnerLogOptions {
+    fn default() -> Self {
+        Self {
+            db_path: None,
+            batch_max_rows: 500,
+            batch_max_bytes: 4 * 1024 * 1024,
+        }
+    }
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -147,6 +183,7 @@ pub struct OwnerLogReport {
     pub deleted: usize,
     pub unavailable: bool,
     pub unchanged: bool,
+    pub more_work: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -208,14 +245,13 @@ impl FileIdentity {
     }
 }
 
-/// Keeps the source connection open so SQLite's `data_version` compares
-/// commits made by other connections between indexing passes.
+/// Keeps the source connection open for O(1) revision checks and bounded
+/// reconciliation between indexing passes.
 #[derive(Default)]
 pub struct OwnerLogReader {
     path: Option<PathBuf>,
     identity: Option<FileIdentity>,
     connection: Option<Connection>,
-    data_version: Option<i64>,
 }
 
 impl OwnerLogReader {
@@ -234,7 +270,7 @@ impl OwnerLogReader {
         };
 
         let mut destination_write = false;
-        let result = self.reconcile_if_changed(destination, path, &mut destination_write);
+        let result = self.reconcile_if_changed(destination, path, &mut destination_write, options);
         match result {
             Ok(report) => Ok(report),
             Err(error) if destination_write => Err(error),
@@ -253,7 +289,6 @@ impl OwnerLogReader {
         self.path = None;
         self.identity = None;
         self.connection = None;
-        self.data_version = None;
     }
 
     fn reconcile_if_changed(
@@ -261,6 +296,7 @@ impl OwnerLogReader {
         destination: &mut Connection,
         path: &Path,
         destination_write: &mut bool,
+        options: &OwnerLogOptions,
     ) -> Result<OwnerLogReport> {
         let identity = FileIdentity::at(path)?;
         let same_source = self.path.as_deref() == Some(path)
@@ -279,94 +315,245 @@ impl OwnerLogReader {
             self.path = Some(path.to_owned());
             self.identity = Some(identity);
             self.connection = Some(connection);
-            self.data_version = None;
+        }
+
+        if same_source {
+            let current_instance =
+                source_state(self.connection.as_ref().expect("source connection opened"))?.2;
+            let path_source = open_source(path)?;
+            verify_source(&path_source)?;
+            if source_state(&path_source)?.2 != current_instance {
+                self.connection = Some(path_source);
+            }
         }
 
         let source = self.connection.as_mut().expect("opened above");
-        let data_version: i64 =
-            source.pragma_query_value(None, "data_version", |row| row.get(0))?;
-        if same_source && self.data_version == Some(data_version) {
-            return Ok(OwnerLogReport {
-                unchanged: true,
-                ..Default::default()
-            });
+        let generation = self
+            .identity
+            .as_ref()
+            .expect("source identity")
+            .generation();
+        let redactor = semon_sessions::redact::VERSION;
+        let stored: Option<(String, Option<String>)> = destination.query_row(
+            "SELECT state,indexed_cursor FROM source_cursors WHERE source_id='owner_log' AND scope='owner_log'",
+            [], |r| Ok((r.get(0)?, r.get(1)?)),
+        ).optional()?;
+        let tx_source = source.transaction_with_behavior(TransactionBehavior::Deferred)?;
+        let (live_rev, max_seq, instance_id) = source_state(&tx_source)?;
+        let fields = stored
+            .as_ref()
+            .and_then(|(_, c)| c.as_deref())
+            .and_then(parse_cursor);
+        let mut report = OwnerLogReport::default();
+        let mut incremental = false;
+        let mut stored_seq = 0;
+        if let (Some((state, _)), Some(f)) = (&stored, fields)
+            && f.get("generation").map(String::as_str) == Some(generation.as_str())
+            && f.get("instance").map(String::as_str) == Some(instance_id.as_str())
+            && f.get("redactor_version")
+                .and_then(|v| v.parse::<u32>().ok())
+                == Some(redactor)
+            && let (Some(mode), Some(seq), Some(rev)) = (
+                f.get("mode"),
+                f.get("seq").and_then(|v| v.parse::<i64>().ok()),
+                f.get("rev").and_then(|v| v.parse::<i64>().ok()),
+            )
+            && (*mode == "ready" || *mode == "inc")
+            && seq <= max_seq
+            && (seq < max_seq || rev == live_rev)
+        {
+            incremental = true;
+            stored_seq = seq;
+            if *state == "ready" && *mode == "ready" && seq == max_seq && rev == live_rev {
+                tx_source.commit()?;
+                return Ok(OwnerLogReport {
+                    unchanged: true,
+                    ..Default::default()
+                });
+            }
         }
-
-        let (rows, fingerprint) = {
-            let tx = source.transaction_with_behavior(TransactionBehavior::Deferred)?;
-            let rows = read_rows(&tx)?;
-            let fingerprint = source_fingerprint(&tx)?;
-            tx.commit()?;
-            (rows, fingerprint)
-        };
-        let max_rowid = rows.iter().map(|row| row.rowid).max().unwrap_or(0);
-        let admitted = rows;
-        let cursor_value = format!(
-            "generation={};fingerprint={fingerprint};data_version={data_version};max_rowid={max_rowid};count={};redactor_version={}",
-            self.identity
+        let max_rows = options.batch_max_rows.max(1);
+        let max_bytes = options.batch_max_bytes.max(1);
+        let query_limit = i64::try_from(max_rows.saturating_add(1)).unwrap_or(i64::MAX);
+        let row_probe_limit = max_rows.saturating_add(1);
+        let mut actions: Vec<(String, Option<OwnerLogRow>)> = Vec::new();
+        let mut clear_existing = false;
+        let (cursor, caught_up);
+        if incremental {
+            let rows: Vec<(i64, String)> = {
+                let mut st=tx_source.prepare("SELECT seq,entry_id FROM owner_log_changelog WHERE seq>?1 AND seq<=?2 ORDER BY seq ASC LIMIT ?3")?;
+                st.query_map(params![stored_seq, max_seq, query_limit], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })?
+                .collect::<rusqlite::Result<_>>()?
+            };
+            let mut last = stored_seq;
+            let mut bytes = 0usize;
+            let mut seen = std::collections::BTreeSet::new();
+            for (consumed, (seq, id)) in rows.into_iter().enumerate() {
+                let row = read_entry(&tx_source, &id)?;
+                let size = row.as_ref().map_or(0, |r| r.text.len());
+                if consumed > 0 && (consumed >= max_rows || bytes.saturating_add(size) > max_bytes)
+                {
+                    break;
+                }
+                last = seq;
+                bytes = bytes.saturating_add(size);
+                if seen.insert(id.clone()) {
+                    actions.push((id, row));
+                }
+            }
+            caught_up = last == max_seq;
+            let mode = if caught_up { "ready" } else { "inc" };
+            let seq = if caught_up { max_seq } else { last };
+            cursor = format!(
+                "generation={generation};instance={instance_id};mode={mode};rev={live_rev};seq={seq};redactor_version={redactor}"
+            );
+        } else {
+            let resume = stored
                 .as_ref()
-                .expect("source identity")
-                .generation(),
-            admitted.len(),
-            semon_sessions::redact::VERSION
-        );
+                .and_then(|(_, c)| c.as_deref())
+                .and_then(parse_cursor)
+                .filter(|f| {
+                    f.get("mode").map(String::as_str) == Some("backfill")
+                        && f.get("generation").map(String::as_str) == Some(generation.as_str())
+                        && f.get("instance").map(String::as_str) == Some(instance_id.as_str())
+                        && f.get("redactor_version")
+                            .and_then(|v| v.parse::<u32>().ok())
+                            == Some(redactor)
+                });
+            let start_row = resume
+                .as_ref()
+                .and_then(|f| f.get("rowid"))
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0i64);
+            let start_seq = resume
+                .as_ref()
+                .and_then(|f| f.get("start_seq"))
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(max_seq);
+            clear_existing = resume.is_none();
+            let rows: Vec<OwnerLogRow> = {
+                let mut st=tx_source.prepare("SELECT rowid,entry_id,source_host,thread_id,link,authored_at_ms,text FROM owner_log_entries WHERE is_private=0 AND rowid>?1 ORDER BY rowid ASC LIMIT ?2")?;
+                st.query_map(params![start_row, query_limit], |r| {
+                    Ok(OwnerLogRow {
+                        rowid: r.get(0)?,
+                        entry_id: r.get(1)?,
+                        source_host: r.get(2)?,
+                        thread_id: r.get(3)?,
+                        link: r.get(4)?,
+                        authored_at_ms: r.get(5)?,
+                        text: r.get(6)?,
+                    })
+                })?
+                .collect::<rusqlite::Result<_>>()?
+            };
+            let mut bytes = 0usize;
+            let mut batch = Vec::new();
+            let mut stopped = false;
+            for row in rows.iter().take(row_probe_limit) {
+                if !batch.is_empty()
+                    && (batch.len() >= max_rows || bytes.saturating_add(row.text.len()) > max_bytes)
+                {
+                    stopped = true;
+                    break;
+                }
+                bytes = bytes.saturating_add(row.text.len());
+                batch.push(row);
+            }
+            let eof = !stopped && rows.len() < row_probe_limit;
+            let rowid = batch.last().map_or(start_row, |r| r.rowid);
+            actions = batch
+                .iter()
+                .map(|r| {
+                    (
+                        r.entry_id.clone(),
+                        Some(OwnerLogRow {
+                            rowid: r.rowid,
+                            entry_id: r.entry_id.clone(),
+                            source_host: r.source_host.clone(),
+                            thread_id: r.thread_id.clone(),
+                            link: r.link.clone(),
+                            authored_at_ms: r.authored_at_ms,
+                            text: r.text.clone(),
+                        }),
+                    )
+                })
+                .collect();
+            if eof && max_seq == start_seq {
+                caught_up = true;
+                cursor = format!(
+                    "generation={generation};instance={instance_id};mode=ready;rev={live_rev};seq={max_seq};redactor_version={redactor}"
+                );
+            } else if eof && max_seq > start_seq {
+                caught_up = false;
+                cursor = format!(
+                    "generation={generation};instance={instance_id};mode=inc;rev={live_rev};seq={start_seq};redactor_version={redactor}"
+                );
+            } else if eof && max_seq < start_seq {
+                caught_up = false;
+                clear_existing = true;
+                actions.clear();
+                cursor = format!(
+                    "generation={generation};instance={instance_id};mode=backfill;rowid=0;start_seq={max_seq};redactor_version={redactor}"
+                );
+            } else {
+                caught_up = false;
+                cursor = format!(
+                    "generation={generation};instance={instance_id};mode=backfill;rowid={rowid};start_seq={start_seq};redactor_version={redactor}"
+                );
+            }
+        }
+        tx_source.commit()?;
         let now = epoch_ms(SystemTime::now());
-
         *destination_write = true;
+        let state = if caught_up { "ready" } else { "pending" };
+        let target_cursor = if caught_up {
+            cursor.clone()
+        } else {
+            format!(
+                "generation={generation};instance={instance_id};mode=ready;rev={live_rev};seq={max_seq};redactor_version={redactor}"
+            )
+        };
         let tx = destination.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let cursor = Cursor {
+        if clear_existing {
+            report.deleted = clear_owner_docs_tx(&tx)?;
+        }
+        for (id, row) in actions {
+            let key = owner_key(&id);
+            if let Some(row) = row {
+                let c = Cursor {
+                    source_id: SOURCE_ID,
+                    host: &row.source_host,
+                    source_kind: "owner_log",
+                    corpus: Corpus::OwnerLog,
+                    received_cursor: Some(&target_cursor),
+                    received_at_ms: now,
+                    indexed_cursor: Some(&cursor),
+                    indexed_at_ms: now,
+                    state,
+                };
+                upsert_owner(&tx, &c, &key, &row)?;
+                report.indexed += 1;
+            } else {
+                report.deleted += usize::from(delete_owner(&tx, &key)?);
+            }
+        }
+        let c = Cursor {
             source_id: SOURCE_ID,
             host: SOURCE_HOST,
             source_kind: "owner_log",
             corpus: Corpus::OwnerLog,
-            received_cursor: Some(&cursor_value),
+            received_cursor: Some(&target_cursor),
             received_at_ms: now,
-            indexed_cursor: Some(&cursor_value),
+            indexed_cursor: Some(&cursor),
             indexed_at_ms: now,
-            state: "ready",
+            state,
         };
-        let mut keys = std::collections::BTreeSet::new();
-        for row in &admitted {
-            let key = owner_key(&row.entry_id);
-            keys.insert(key.clone());
-            let row_cursor = Cursor {
-                source_id: cursor.source_id,
-                host: &row.source_host,
-                source_kind: cursor.source_kind,
-                corpus: cursor.corpus,
-                received_cursor: cursor.received_cursor,
-                received_at_ms: cursor.received_at_ms,
-                indexed_cursor: cursor.indexed_cursor,
-                indexed_at_ms: cursor.indexed_at_ms,
-                state: cursor.state,
-            };
-            upsert_owner(&tx, &row_cursor, &key, row)?;
-        }
-        let existing = {
-            let mut statement = tx.prepare(
-                "SELECT source_key FROM documents WHERE source_id=?1 AND scope='owner_log' AND kind='owner_log'",
-            )?;
-            statement
-                .query_map([SOURCE_ID], |row| row.get::<_, String>(0))?
-                .collect::<rusqlite::Result<Vec<_>>>()?
-        };
-        let mut deleted = 0;
-        for key in existing {
-            if !keys.contains(&key) {
-                delete_owner(&tx, &key)?;
-                deleted += 1;
-            }
-        }
-        schema::write_cursor(&tx, &cursor)?;
+        schema::write_cursor(&tx, &c)?;
         tx.commit()?;
-        // Save the version sampled before the source read. A commit during the
-        // pass therefore forces another reconciliation on the next pass.
-        self.data_version = Some(data_version);
-        Ok(OwnerLogReport {
-            indexed: admitted.len(),
-            deleted,
-            ..Default::default()
-        })
+        report.more_work = !caught_up;
+        Ok(report)
     }
 }
 
@@ -419,7 +606,7 @@ fn upsert_owner(
     Ok(())
 }
 
-fn delete_owner(tx: &rusqlite::Transaction<'_>, key: &str) -> rusqlite::Result<()> {
+fn delete_owner(tx: &rusqlite::Transaction<'_>, key: &str) -> rusqlite::Result<bool> {
     let id: Option<i64> = tx
         .query_row(
             "SELECT id FROM documents WHERE source_key=?1 AND source_id=?2 AND scope='owner_log'",
@@ -434,7 +621,19 @@ fn delete_owner(tx: &rusqlite::Transaction<'_>, key: &str) -> rusqlite::Result<(
             params![id, SOURCE_ID],
         )?;
     }
-    Ok(())
+    Ok(id.is_some())
+}
+
+fn clear_owner_docs_tx(tx: &rusqlite::Transaction<'_>) -> rusqlite::Result<usize> {
+    let keys: Vec<String> = {
+        let mut st=tx.prepare("SELECT source_key FROM documents WHERE source_id=?1 AND scope='owner_log' AND kind='owner_log'")?;
+        st.query_map([SOURCE_ID], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?
+    };
+    for key in &keys {
+        delete_owner(tx, key)?;
+    }
+    Ok(keys.len())
 }
 
 /// One-shot indexing helper. Daemon callers should retain an `OwnerLogReader`.
@@ -442,7 +641,18 @@ pub fn index_owner_log(
     destination: &mut Connection,
     options: &OwnerLogOptions,
 ) -> Result<OwnerLogReport> {
-    OwnerLogReader::new().index(destination, options)
+    let mut reader = OwnerLogReader::new();
+    let mut total = OwnerLogReport::default();
+    loop {
+        let report = reader.index(destination, options)?;
+        total.indexed += report.indexed;
+        total.deleted += report.deleted;
+        total.unavailable = report.unavailable;
+        total.unchanged = report.unchanged;
+        if !report.more_work {
+            return Ok(total);
+        }
+    }
 }
 
 struct OwnerLogRow {
@@ -479,30 +689,6 @@ fn open_freshness_source(path: &Path) -> Result<Connection> {
     Ok(connection)
 }
 
-fn source_fingerprint(connection: &Connection) -> rusqlite::Result<String> {
-    let mut statement = connection.prepare("SELECT rowid, entry_id, source_host, thread_id, link, authored_at_ms, is_private, text FROM owner_log_entries ORDER BY rowid ASC")?;
-    let mut rows = statement.query([])?;
-    let mut hash = Sha256::new();
-    while let Some(row) = rows.next()? {
-        let values = [
-            row.get::<_, i64>(0)?.to_string(),
-            row.get::<_, String>(1)?,
-            row.get::<_, String>(2)?,
-            row.get::<_, String>(3)?,
-            row.get::<_, String>(4)?,
-            row.get::<_, i64>(5)?.to_string(),
-            row.get::<_, i64>(6)?.to_string(),
-            row.get::<_, String>(7)?,
-        ];
-        for value in values {
-            let bytes = value.as_bytes();
-            hash.update((bytes.len() as u64).to_be_bytes());
-            hash.update(bytes);
-        }
-    }
-    Ok(hex::encode(hash.finalize()))
-}
-
 fn verify_source(connection: &Connection) -> rusqlite::Result<()> {
     connection.query_row(
         "SELECT rowid, entry_id, source_host, thread_id, kind, link, authored_at_ms, text, is_private
@@ -510,7 +696,46 @@ fn verify_source(connection: &Connection) -> rusqlite::Result<()> {
         [],
         |_| Ok(()),
     ).optional()?;
+    let _: i64 =
+        connection.query_row("SELECT revision FROM owner_log_meta WHERE id=1", [], |r| {
+            r.get(0)
+        })?;
+    let _: i64 = connection.query_row(
+        "SELECT COALESCE(MAX(seq),0) FROM owner_log_changelog",
+        [],
+        |r| r.get(0),
+    )?;
+    let instance_id: String = connection.query_row(
+        "SELECT instance_id FROM owner_log_meta WHERE id=1",
+        [],
+        |r| r.get(0),
+    )?;
+    if instance_id.is_empty() {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
     Ok(())
+}
+
+fn source_state(connection: &Connection) -> rusqlite::Result<(i64, i64, String)> {
+    connection.query_row(
+        "SELECT m.revision, COALESCE((SELECT MAX(seq) FROM owner_log_changelog), 0), m.instance_id FROM owner_log_meta m WHERE m.id = 1",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )
+}
+
+fn parse_cursor(cursor: &str) -> Option<std::collections::BTreeMap<String, String>> {
+    cursor
+        .split(';')
+        .map(|part| {
+            let (k, v) = part.split_once('=')?;
+            Some((k.to_owned(), v.to_owned()))
+        })
+        .collect()
+}
+
+fn read_entry(conn: &Connection, id: &str) -> rusqlite::Result<Option<OwnerLogRow>> {
+    conn.query_row("SELECT rowid,entry_id,source_host,thread_id,link,authored_at_ms,text FROM owner_log_entries WHERE entry_id=?1 AND is_private=0", [id], |r| Ok(OwnerLogRow{rowid:r.get(0)?,entry_id:r.get(1)?,source_host:r.get(2)?,thread_id:r.get(3)?,link:r.get(4)?,authored_at_ms:r.get(5)?,text:r.get(6)?})).optional()
 }
 
 fn local_source_path(path: &Path) -> PathBuf {
@@ -552,27 +777,6 @@ fn safe_existing_components(path: &Path) -> std::io::Result<()> {
         }
     }
     Ok(())
-}
-
-fn read_rows(connection: &Connection) -> rusqlite::Result<Vec<OwnerLogRow>> {
-    let mut statement = connection.prepare(
-        "SELECT rowid, entry_id, source_host, thread_id, kind, link, authored_at_ms, text
-         FROM owner_log_entries WHERE is_private=0 ORDER BY rowid ASC",
-    )?;
-    statement
-        .query_map([], |row| {
-            let _: String = row.get(4)?;
-            Ok(OwnerLogRow {
-                rowid: row.get(0)?,
-                entry_id: row.get(1)?,
-                source_host: row.get(2)?,
-                thread_id: row.get(3)?,
-                link: row.get(5)?,
-                authored_at_ms: row.get(6)?,
-                text: row.get(7)?,
-            })
-        })?
-        .collect()
 }
 
 fn mark_unavailable(destination: &Connection) -> rusqlite::Result<()> {

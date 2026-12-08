@@ -17,18 +17,8 @@ fn search_db(root: &tempfile::TempDir) -> Connection {
 
 fn source_db(path: &std::path::Path) -> Connection {
     let db = Connection::open(path).unwrap();
-    db.execute_batch(
-        "CREATE TABLE owner_log_entries (
-            entry_id TEXT PRIMARY KEY, source_machine TEXT NOT NULL,
-            source_host TEXT NOT NULL, source_env_id TEXT NOT NULL,
-            thread_id TEXT NOT NULL, kind TEXT NOT NULL, item_id TEXT NOT NULL,
-            link TEXT NOT NULL, authored_at TEXT NOT NULL, authored_at_ms INTEGER NOT NULL,
-            captured_at TEXT NOT NULL, text TEXT NOT NULL, sha256 TEXT NOT NULL,
-            card_answer_json TEXT, preview_annotation_json TEXT,
-            is_private INTEGER NOT NULL DEFAULT 0, privacy_updated_at TEXT
-        );",
-    )
-    .unwrap();
+    db.execute_batch(semon_sessions::owner_log::OWNER_LOG_SCHEMA)
+        .unwrap();
     db
 }
 
@@ -48,6 +38,262 @@ fn insert(db: &Connection, id: &str, text: &str, private: i64) {
 fn owner_options(path: &std::path::Path) -> OwnerLogOptions {
     OwnerLogOptions {
         db_path: Some(path.to_owned()),
+        ..OwnerLogOptions::default()
+    }
+}
+
+#[test]
+fn owner_log_backfill_is_bounded_and_freshness_waits_for_ready() {
+    let root = tempfile::tempdir().unwrap();
+    let source_path = root.path().join("owner-log.sqlite3");
+    let source = source_db(&source_path);
+    for i in 0..5 {
+        insert(&source, &format!("entry-{i}"), &format!("content-{i}"), 0);
+    }
+    drop(source);
+    let mut db = search_db(&root);
+    let mut opts = owner_options(&source_path);
+    opts.batch_max_rows = 2;
+    let mut reader = OwnerLogReader::new();
+    let report = reader.index(&mut db, &opts).unwrap();
+    assert_eq!(report.indexed, 2);
+    assert!(report.more_work);
+    assert_eq!(
+        db.query_row(
+            "SELECT state FROM source_cursors WHERE source_id='owner_log'",
+            [],
+            |r| r.get::<_, String>(0)
+        )
+        .unwrap(),
+        "pending"
+    );
+    assert!(
+        OwnerLogFreshness::new(source_path.clone())
+            .ensure_reconciled(&db)
+            .is_err()
+    );
+    let mut report = report;
+    while report.more_work {
+        report = reader.index(&mut db, &opts).unwrap();
+    }
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM documents WHERE scope='owner_log'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        5
+    );
+    OwnerLogFreshness::new(source_path)
+        .ensure_reconciled(&db)
+        .unwrap();
+}
+
+#[test]
+fn gap_only_changes_do_not_stale_owner_log_freshness() {
+    let root = tempfile::tempdir().unwrap();
+    let source_path = root.path().join("owner-log.sqlite3");
+    let source = source_db(&source_path);
+    drop(source);
+    let mut db = search_db(&root);
+    index_owner_log(&mut db, &owner_options(&source_path)).unwrap();
+    let mut freshness = OwnerLogFreshness::new(source_path.clone());
+    freshness.ensure_reconciled(&db).unwrap();
+    let source = Connection::open(source_path).unwrap();
+    source.execute("INSERT INTO owner_log_gaps (gap_id,source_machine,source_host,source_env_id,thread_id,from_at,from_at_ms,to_at,to_at_ms,reason,recorded_at) VALUES ('gap','m','h','e','t','a',1,'b',2,'reason','now')",[]).unwrap();
+    freshness.ensure_reconciled(&db).unwrap();
+}
+
+#[test]
+fn incremental_changelog_batches_remove_private_and_deleted_entries() {
+    let root = tempfile::tempdir().unwrap();
+    let source_path = root.path().join("owner-log.sqlite3");
+    let source = source_db(&source_path);
+    for i in 0..4 {
+        insert(&source, &format!("entry-{i}"), &format!("text-{i}"), 0);
+    }
+    drop(source);
+    let mut db = search_db(&root);
+    let mut opts = owner_options(&source_path);
+    opts.batch_max_rows = 1;
+    index_owner_log(&mut db, &opts).unwrap();
+    let source = Connection::open(&source_path).unwrap();
+    source
+        .execute(
+            "UPDATE owner_log_entries SET is_private=1 WHERE entry_id='entry-0'",
+            [],
+        )
+        .unwrap();
+    source
+        .execute("DELETE FROM owner_log_entries WHERE entry_id='entry-1'", [])
+        .unwrap();
+    drop(source);
+    let mut reader = OwnerLogReader::new();
+    let mut report = reader.index(&mut db, &opts).unwrap();
+    assert!(report.more_work);
+    assert_eq!(
+        db.query_row(
+            "SELECT state FROM source_cursors WHERE source_id='owner_log'",
+            [],
+            |r| r.get::<_, String>(0)
+        )
+        .unwrap(),
+        "pending"
+    );
+    assert!(
+        OwnerLogFreshness::new(source_path.clone())
+            .ensure_reconciled(&db)
+            .is_err()
+    );
+    while report.more_work {
+        report = reader.index(&mut db, &opts).unwrap();
+    }
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM documents WHERE scope='owner_log'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        2
+    );
+    OwnerLogFreshness::new(source_path)
+        .ensure_reconciled(&db)
+        .unwrap();
+}
+
+#[test]
+fn backfill_catches_concurrent_write_after_final_batch() {
+    let root = tempfile::tempdir().unwrap();
+    let source_path = root.path().join("owner-log.sqlite3");
+    let source = source_db(&source_path);
+    for i in 0..3 {
+        insert(&source, &format!("entry-{i}"), &format!("content-{i}"), 0);
+    }
+    drop(source);
+    let mut db = search_db(&root);
+    let mut opts = owner_options(&source_path);
+    opts.batch_max_rows = 2;
+    let mut reader = OwnerLogReader::new();
+    let first = reader.index(&mut db, &opts).unwrap();
+    assert!(first.more_work);
+    assert!(indexed_mode(&db).contains("mode=backfill"));
+
+    let source = Connection::open(&source_path).unwrap();
+    insert(&source, "concurrent-entry", "concurrent content", 0);
+    drop(source);
+
+    let second = reader.index(&mut db, &opts).unwrap();
+    assert!(second.more_work);
+    assert!(indexed_mode(&db).contains("mode=inc"));
+    let third = reader.index(&mut db, &opts).unwrap();
+    assert!(!third.more_work);
+    assert!(indexed_mode(&db).contains("mode=ready"));
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM documents WHERE scope='owner_log' AND text='concurrent content'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        1
+    );
+}
+
+#[test]
+fn oversized_single_entry_is_admitted() {
+    let root = tempfile::tempdir().unwrap();
+    let source_path = root.path().join("owner-log.sqlite3");
+    let source = source_db(&source_path);
+    insert(&source, "large", &"x".repeat(100), 0);
+    drop(source);
+    let mut db = search_db(&root);
+    let mut opts = owner_options(&source_path);
+    opts.batch_max_bytes = 16;
+    let report = index_owner_log(&mut db, &opts).unwrap();
+    assert_eq!(report.indexed, 1);
+    assert!(!report.more_work);
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM documents WHERE scope='owner_log'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        1
+    );
+}
+
+fn indexed_mode(db: &Connection) -> String {
+    db.query_row(
+        "SELECT indexed_cursor FROM source_cursors WHERE source_id='owner_log' AND scope='owner_log'",
+        [],
+        |r| r.get(0),
+    )
+    .unwrap()
+}
+
+#[test]
+fn direct_entry_id_rename_reconciles_old_and_new_keys() {
+    let root = tempfile::tempdir().unwrap();
+    let source_path = root.path().join("owner-log.sqlite3");
+    let source = source_db(&source_path);
+    insert(&source, "old-id", "rename body", 0);
+    drop(source);
+    let mut db = search_db(&root);
+    index_owner_log(&mut db, &owner_options(&source_path)).unwrap();
+    let source = Connection::open(&source_path).unwrap();
+    source
+        .execute(
+            "UPDATE owner_log_entries SET entry_id='new-id' WHERE entry_id='old-id'",
+            [],
+        )
+        .unwrap();
+    drop(source);
+    index_owner_log(&mut db, &owner_options(&source_path)).unwrap();
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM documents WHERE scope='owner_log'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        1
+    );
+    assert_eq!(
+        db.query_row(
+            "SELECT text FROM documents WHERE scope='owner_log'",
+            [],
+            |r| r.get::<_, String>(0)
+        )
+        .unwrap(),
+        "rename body"
+    );
+}
+
+#[test]
+fn source_missing_revision_tables_fails_closed_as_unavailable() {
+    for table in ["owner_log_meta", "owner_log_changelog"] {
+        let root = tempfile::tempdir().unwrap();
+        let source_path = root.path().join("owner-log.sqlite3");
+        let source = source_db(&source_path);
+        source
+            .execute_batch(&format!("DROP TABLE {table};"))
+            .unwrap();
+        drop(source);
+        let mut db = search_db(&root);
+        let report = index_owner_log(&mut db, &owner_options(&source_path)).unwrap();
+        assert!(report.unavailable);
+        assert_eq!(
+            db.query_row(
+                "SELECT state FROM source_cursors WHERE source_id='owner_log'",
+                [],
+                |r| r.get::<_, String>(0)
+            )
+            .unwrap(),
+            "unavailable"
+        );
     }
 }
 

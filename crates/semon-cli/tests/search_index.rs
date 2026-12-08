@@ -112,22 +112,16 @@ fn once_indexes_kb_markdown_and_glossary_alias() {
 
 fn owner_log_fixture(path: &std::path::Path) {
     let db = Connection::open(path).unwrap();
-    db.execute_batch(
-        "CREATE TABLE owner_log_entries (
-            entry_id TEXT PRIMARY KEY, source_machine TEXT NOT NULL,
-            source_host TEXT NOT NULL, source_env_id TEXT NOT NULL,
-            thread_id TEXT NOT NULL, kind TEXT NOT NULL, item_id TEXT NOT NULL,
-            link TEXT NOT NULL, authored_at TEXT NOT NULL, authored_at_ms INTEGER NOT NULL,
-            captured_at TEXT NOT NULL, text TEXT NOT NULL, sha256 TEXT NOT NULL,
-            card_answer_json TEXT, preview_annotation_json TEXT,
-            is_private INTEGER NOT NULL DEFAULT 0, privacy_updated_at TEXT
-        );
-        INSERT INTO owner_log_entries
+    db.execute_batch(semon_sessions::owner_log::OWNER_LOG_SCHEMA)
+        .unwrap();
+    db.execute(
+        "INSERT INTO owner_log_entries
         (entry_id, source_machine, source_host, source_env_id, thread_id, kind,
          item_id, link, authored_at, authored_at_ms, captured_at, text, sha256)
         VALUES ('owner-fixture', 'machine', 'fixture-host', 'env', 'thread', 'message',
                 'item', 't3://fixture/thread', '2026-01-01T00:00:00Z', 1767225600000,
-                '2026-01-01T00:00:00Z', 'optin ownerlog searchable', 'digest');",
+                '2026-01-01T00:00:00Z', 'optin ownerlog searchable', 'digest')",
+        [],
     )
     .unwrap();
 }
@@ -433,6 +427,7 @@ fn indexer_loop_runs_with_kb_dir_configured() {
         memory: Default::default(),
         owner_log: bush_search::owner_log::OwnerLogOptions {
             db_path: Some(owner_db),
+            ..Default::default()
         },
     };
     let shutdown = AtomicBool::new(false);

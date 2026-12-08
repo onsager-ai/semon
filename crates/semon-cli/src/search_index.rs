@@ -206,6 +206,7 @@ pub(crate) fn parse(mut arguments: impl Iterator<Item = String>) -> Result<Args,
         exclude_machines: transcripts.exclude_machines.clone(),
         allowed_projects: memory_projects,
     };
+    let owner_log_batch_max_bytes = transcripts.batch_max_bytes;
     Ok(Args {
         config: IndexerConfig {
             database,
@@ -215,6 +216,8 @@ pub(crate) fn parse(mut arguments: impl Iterator<Item = String>) -> Result<Args,
             memory,
             owner_log: OwnerLogOptions {
                 db_path: owner_log_db,
+                batch_max_bytes: owner_log_batch_max_bytes,
+                ..OwnerLogOptions::default()
             },
         },
         thermal_sensor,

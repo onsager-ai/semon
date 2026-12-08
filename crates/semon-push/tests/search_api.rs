@@ -67,16 +67,7 @@ impl Fixture {
             content["owner_log_db"] = json!(owner_db);
             let source = Connection::open(&owner_db).unwrap();
             source
-                .execute_batch(
-                    "CREATE TABLE owner_log_entries (
-                entry_id TEXT PRIMARY KEY, source_machine TEXT NOT NULL, source_host TEXT NOT NULL,
-                source_env_id TEXT NOT NULL, thread_id TEXT NOT NULL, kind TEXT NOT NULL,
-                item_id TEXT NOT NULL, link TEXT NOT NULL, authored_at TEXT NOT NULL,
-                authored_at_ms INTEGER NOT NULL, captured_at TEXT NOT NULL, text TEXT NOT NULL,
-                sha256 TEXT NOT NULL, card_answer_json TEXT, preview_annotation_json TEXT,
-                is_private INTEGER NOT NULL DEFAULT 0, privacy_updated_at TEXT
-            );",
-                )
+                .execute_batch(semon_sessions::owner_log::OWNER_LOG_SCHEMA)
                 .unwrap();
             drop(source);
             let mut index = schema::open(&db).unwrap();
@@ -85,6 +76,7 @@ impl Fixture {
                     &mut index,
                     &OwnerLogOptions {
                         db_path: Some(owner_db.clone()),
+                        ..OwnerLogOptions::default()
                     },
                 )
                 .unwrap();
@@ -269,6 +261,7 @@ fn index_owner(fixture: &Fixture) {
             &mut db,
             &OwnerLogOptions {
                 db_path: Some(fixture.owner_db.clone()),
+                ..OwnerLogOptions::default()
             },
         )
         .unwrap();
@@ -492,6 +485,26 @@ fn live_owner_log_privacy_flip_blocks_combined_search_until_reconciled() {
         }),
     );
     assert_eq!(mcp["error"]["code"], -32603);
+    let status = get(addr, "status=1&scope=fleet_and_owner_log", OWNER).json();
+    assert_eq!(
+        status["hosts"]["owner_log"]["sources"][0]["state"],
+        "unavailable"
+    );
+    assert!(status["hosts"]["owner_log"]["sources"][0]["lag_secs"].is_null());
+    assert!(status["hosts"]["owner_log"]["index_as_of"].is_null());
+    assert_eq!(get(addr, "status=1&scope=fleet", OWNER).status, 200);
+    let mcp_status = rpc(
+        addr,
+        OWNER,
+        "tools/call",
+        json!({
+            "name": "search", "arguments": {"status": true, "scope": "fleet_and_owner_log"}
+        }),
+    );
+    assert_eq!(
+        mcp_status["result"]["structuredContent"]["hosts"]["owner_log"]["sources"][0]["state"],
+        "unavailable"
+    );
     assert_eq!(
         get(addr, "q=uniqueownerfreshnessneedle&scope=fleet", OWNER).status,
         200
@@ -502,6 +515,34 @@ fn live_owner_log_privacy_flip_blocks_combined_search_until_reconciled() {
     let reconciled = get(addr, combined, OWNER);
     assert_eq!(reconciled.status, 200);
     assert_eq!(reconciled.json()["total"], 0);
+}
+
+#[test]
+fn live_owner_log_delete_marks_status_unavailable_until_reindexed() {
+    let fixture = Fixture::new(Some("full"));
+    insert_owner(&Connection::open(&fixture.owner_db).unwrap(), 0);
+    index_owner(&fixture);
+    let addr = fixture.start();
+    Connection::open(&fixture.owner_db)
+        .unwrap()
+        .execute(
+            "DELETE FROM owner_log_entries WHERE entry_id='owner-entry'",
+            [],
+        )
+        .unwrap();
+    let stale = get(addr, "status=1&scope=fleet_and_owner_log", OWNER).json();
+    assert_eq!(
+        stale["hosts"]["owner_log"]["sources"][0]["state"],
+        "unavailable"
+    );
+    assert!(stale["hosts"]["owner_log"]["index_as_of"].is_null());
+    assert_eq!(get(addr, "status=1&scope=fleet", OWNER).status, 200);
+    index_owner(&fixture);
+    let current = get(addr, "status=1&scope=fleet_and_owner_log", OWNER).json();
+    assert_eq!(
+        current["hosts"]["owner_log"]["sources"][0]["state"],
+        "ready"
+    );
 }
 
 #[test]

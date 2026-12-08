@@ -15,6 +15,55 @@ use sha2::{Digest, Sha256};
 
 use crate::t3_telemetry::{open_source, source_error};
 
+/// Current durable schema for the private owner-log source database.
+pub const OWNER_LOG_SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS owner_log_entries (
+    entry_id TEXT PRIMARY KEY, source_machine TEXT NOT NULL, source_host TEXT NOT NULL,
+    source_env_id TEXT NOT NULL, thread_id TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK(kind IN ('message', 'card_answer', 'preview_annotation')),
+    item_id TEXT NOT NULL, link TEXT NOT NULL, authored_at TEXT NOT NULL,
+    authored_at_ms INTEGER NOT NULL, captured_at TEXT NOT NULL, text TEXT NOT NULL,
+    sha256 TEXT NOT NULL, card_answer_json TEXT, preview_annotation_json TEXT,
+    is_private INTEGER NOT NULL DEFAULT 0, privacy_updated_at TEXT,
+    UNIQUE(source_env_id, thread_id, kind, item_id)
+);
+CREATE INDEX IF NOT EXISTS owner_log_private_at ON owner_log_entries(is_private, authored_at_ms DESC, entry_id DESC);
+CREATE INDEX IF NOT EXISTS owner_log_at ON owner_log_entries(authored_at_ms DESC, entry_id DESC);
+CREATE INDEX IF NOT EXISTS owner_log_kind_at ON owner_log_entries(kind, authored_at_ms DESC, entry_id DESC);
+CREATE VIRTUAL TABLE IF NOT EXISTS owner_log_entries_fts USING fts5(text, content='owner_log_entries', content_rowid='rowid', tokenize='unicode61');
+CREATE TRIGGER IF NOT EXISTS owner_log_index_entry AFTER INSERT ON owner_log_entries BEGIN
+    INSERT INTO owner_log_entries_fts(rowid, text) VALUES (new.rowid, new.text);
+END;
+CREATE TABLE IF NOT EXISTS owner_log_gaps (
+    gap_id TEXT PRIMARY KEY, source_machine TEXT NOT NULL, source_host TEXT NOT NULL,
+    source_env_id TEXT NOT NULL, thread_id TEXT NOT NULL, from_at TEXT NOT NULL,
+    from_at_ms INTEGER NOT NULL, to_at TEXT NOT NULL, to_at_ms INTEGER NOT NULL,
+    reason TEXT NOT NULL, recorded_at TEXT NOT NULL,
+    UNIQUE(source_env_id, thread_id, from_at, to_at, reason)
+);
+CREATE TABLE IF NOT EXISTS owner_log_meta (
+    id INTEGER PRIMARY KEY CHECK(id = 1),
+    revision INTEGER NOT NULL DEFAULT 0,
+    instance_id TEXT NOT NULL DEFAULT (lower(hex(randomblob(16))))
+);
+INSERT OR IGNORE INTO owner_log_meta (id, revision, instance_id)
+VALUES (1, 0, lower(hex(randomblob(16))));
+CREATE TABLE IF NOT EXISTS owner_log_changelog (seq INTEGER PRIMARY KEY AUTOINCREMENT, entry_id TEXT NOT NULL);
+CREATE TRIGGER IF NOT EXISTS owner_log_meta_insert AFTER INSERT ON owner_log_entries BEGIN
+    UPDATE owner_log_meta SET revision = revision + 1 WHERE id = 1;
+    INSERT INTO owner_log_changelog(entry_id) VALUES (new.entry_id);
+END;
+CREATE TRIGGER IF NOT EXISTS owner_log_meta_update AFTER UPDATE ON owner_log_entries BEGIN
+    UPDATE owner_log_meta SET revision = revision + 1 WHERE id = 1;
+    INSERT INTO owner_log_changelog(entry_id) VALUES (new.entry_id);
+    INSERT INTO owner_log_changelog(entry_id) SELECT old.entry_id WHERE old.entry_id != new.entry_id;
+END;
+CREATE TRIGGER IF NOT EXISTS owner_log_meta_delete AFTER DELETE ON owner_log_entries BEGIN
+    UPDATE owner_log_meta SET revision = revision + 1 WHERE id = 1;
+    INSERT INTO owner_log_changelog(entry_id) VALUES (old.entry_id);
+END;
+"#;
+
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Kind {

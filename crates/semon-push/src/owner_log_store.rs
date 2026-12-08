@@ -54,54 +54,6 @@ pub(crate) enum Scope {
     MarkPrivate,
 }
 
-const SCHEMA: &str = "
-    CREATE TABLE IF NOT EXISTS owner_log_entries (
-        entry_id TEXT PRIMARY KEY,
-        source_machine TEXT NOT NULL,
-        source_host TEXT NOT NULL,
-        source_env_id TEXT NOT NULL,
-        thread_id TEXT NOT NULL,
-        kind TEXT NOT NULL CHECK(kind IN ('message', 'card_answer', 'preview_annotation')),
-        item_id TEXT NOT NULL,
-        link TEXT NOT NULL,
-        authored_at TEXT NOT NULL,
-        authored_at_ms INTEGER NOT NULL,
-        captured_at TEXT NOT NULL,
-        text TEXT NOT NULL,
-        sha256 TEXT NOT NULL,
-        card_answer_json TEXT,
-        preview_annotation_json TEXT,
-        is_private INTEGER NOT NULL DEFAULT 0,
-        privacy_updated_at TEXT,
-        UNIQUE(source_env_id, thread_id, kind, item_id)
-    );
-    CREATE INDEX IF NOT EXISTS owner_log_private_at ON
-        owner_log_entries(is_private, authored_at_ms DESC, entry_id DESC);
-    CREATE INDEX IF NOT EXISTS owner_log_at ON
-        owner_log_entries(authored_at_ms DESC, entry_id DESC);
-    CREATE INDEX IF NOT EXISTS owner_log_kind_at ON
-        owner_log_entries(kind, authored_at_ms DESC, entry_id DESC);
-    CREATE VIRTUAL TABLE IF NOT EXISTS owner_log_entries_fts USING fts5(
-        text, content='owner_log_entries', content_rowid='rowid', tokenize='unicode61'
-    );
-    CREATE TRIGGER IF NOT EXISTS owner_log_index_entry AFTER INSERT ON owner_log_entries BEGIN
-        INSERT INTO owner_log_entries_fts(rowid, text) VALUES (new.rowid, new.text);
-    END;
-    CREATE TABLE IF NOT EXISTS owner_log_gaps (
-        gap_id TEXT PRIMARY KEY,
-        source_machine TEXT NOT NULL,
-        source_host TEXT NOT NULL,
-        source_env_id TEXT NOT NULL,
-        thread_id TEXT NOT NULL,
-        from_at TEXT NOT NULL,
-        from_at_ms INTEGER NOT NULL,
-        to_at TEXT NOT NULL,
-        to_at_ms INTEGER NOT NULL,
-        reason TEXT NOT NULL,
-        recorded_at TEXT NOT NULL,
-        UNIQUE(source_env_id, thread_id, from_at, to_at, reason)
-    );";
-
 impl Store {
     pub(crate) fn open(path: &Path) -> Result<Self, String> {
         let config: Config =
@@ -136,7 +88,7 @@ impl Store {
             }
             db.execute_batch("PRAGMA synchronous=FULL")?;
             let schema = db.unchecked_transaction()?;
-            schema.execute_batch(SCHEMA)?;
+            schema.execute_batch(owner_log::OWNER_LOG_SCHEMA)?;
             schema.commit()?;
             Ok(db)
         };
