@@ -7,6 +7,7 @@ use std::{
 };
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
+use sha2::{Digest, Sha256};
 
 use crate::{
     Result,
@@ -17,6 +18,122 @@ use crate::{
 
 const SOURCE_ID: &str = "owner_log";
 const SOURCE_HOST: &str = "owner_log";
+
+#[derive(Debug)]
+struct OwnerLogNotReconciled;
+
+impl std::fmt::Display for OwnerLogNotReconciled {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("owner-log source has not been reconciled")
+    }
+}
+
+impl std::error::Error for OwnerLogNotReconciled {}
+
+/// Verifies that the indexed owner-log snapshot still matches its live source.
+pub struct OwnerLogFreshness {
+    path: PathBuf,
+    identity: Option<FileIdentity>,
+    connection: Option<Connection>,
+    verified_data_version: Option<i64>,
+    verified_cursor: Option<String>,
+}
+
+impl OwnerLogFreshness {
+    pub fn new(db_path: PathBuf) -> Self {
+        Self {
+            path: db_path,
+            identity: None,
+            connection: None,
+            verified_data_version: None,
+            verified_cursor: None,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.identity = None;
+        self.connection = None;
+        self.verified_data_version = None;
+        self.verified_cursor = None;
+    }
+
+    pub fn ensure_reconciled(&mut self, index_db: &Connection) -> Result<()> {
+        let result = self.ensure_inner(index_db);
+        if let Err(error) = &result {
+            if error.downcast_ref::<OwnerLogNotReconciled>().is_some() {
+                self.verified_data_version = None;
+                self.verified_cursor = None;
+            } else {
+                self.clear();
+            }
+        }
+        result
+    }
+
+    fn ensure_inner(&mut self, index_db: &Connection) -> Result<()> {
+        let cursor_value: Option<String> = index_db.query_row(
+            "SELECT indexed_cursor FROM source_cursors WHERE source_id='owner_log' AND scope='owner_log' AND state='ready'",
+            [], |row| row.get(0),
+        ).optional()?.flatten();
+        let Some(cursor_value) = cursor_value else {
+            return Err(std::io::Error::other("owner-log cursor is not ready").into());
+        };
+        let not_ready: i64 = index_db.query_row("SELECT EXISTS(SELECT 1 FROM source_cursors WHERE scope='owner_log' AND state!='ready')", [], |row| row.get(0))?;
+        if not_ready != 0 {
+            return Err(std::io::Error::other("owner-log cursor is not ready").into());
+        }
+        let generation = cursor_field(&cursor_value, "generation")?;
+        let fingerprint = cursor_field(&cursor_value, "fingerprint")?;
+        let redactor = cursor_field(&cursor_value, "redactor_version")?;
+        if redactor.parse::<u32>().ok() != Some(semon_sessions::redact::VERSION) {
+            return Err(std::io::Error::other("owner-log redactor version changed").into());
+        }
+        let identity = FileIdentity::at(&self.path)?;
+        if identity.generation() != generation {
+            return Err(std::io::Error::other("owner-log source generation changed").into());
+        }
+        let same_source = self.identity.as_ref() == Some(&identity) && self.connection.is_some();
+        if !same_source {
+            self.clear();
+            let connection = open_freshness_source(&self.path)?;
+            if identity != FileIdentity::at(&self.path)? {
+                return Err(
+                    std::io::Error::other("owner-log database changed while opening").into(),
+                );
+            }
+            verify_source(&connection)?;
+            self.identity = Some(identity);
+            self.connection = Some(connection);
+        }
+        let connection = self.connection.as_ref().expect("connection opened");
+        let data_version: i64 =
+            connection.pragma_query_value(None, "data_version", |row| row.get(0))?;
+        if same_source
+            && self.verified_data_version == Some(data_version)
+            && self.verified_cursor.as_deref() == Some(cursor_value.as_str())
+        {
+            return Ok(());
+        }
+        let live = source_fingerprint(connection)?;
+        if live != fingerprint {
+            return Err(OwnerLogNotReconciled.into());
+        }
+        self.verified_data_version = Some(data_version);
+        self.verified_cursor = Some(cursor_value);
+        Ok(())
+    }
+}
+
+fn cursor_field<'a>(cursor: &'a str, key: &str) -> Result<&'a str> {
+    cursor
+        .split(';')
+        .find_map(|part| {
+            part.strip_prefix(key)
+                .and_then(|value| value.strip_prefix('='))
+        })
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| std::io::Error::other("owner-log cursor is incomplete").into())
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct OwnerLogOptions {
@@ -165,7 +282,7 @@ impl OwnerLogReader {
             self.data_version = None;
         }
 
-        let source = self.connection.as_ref().expect("opened above");
+        let source = self.connection.as_mut().expect("opened above");
         let data_version: i64 =
             source.pragma_query_value(None, "data_version", |row| row.get(0))?;
         if same_source && self.data_version == Some(data_version) {
@@ -175,11 +292,17 @@ impl OwnerLogReader {
             });
         }
 
-        let rows = read_rows(source)?;
+        let (rows, fingerprint) = {
+            let tx = source.transaction_with_behavior(TransactionBehavior::Deferred)?;
+            let rows = read_rows(&tx)?;
+            let fingerprint = source_fingerprint(&tx)?;
+            tx.commit()?;
+            (rows, fingerprint)
+        };
         let max_rowid = rows.iter().map(|row| row.rowid).max().unwrap_or(0);
         let admitted = rows;
         let cursor_value = format!(
-            "generation={};data_version={data_version};max_rowid={max_rowid};count={};redactor_version={}",
+            "generation={};fingerprint={fingerprint};data_version={data_version};max_rowid={max_rowid};count={};redactor_version={}",
             self.identity
                 .as_ref()
                 .expect("source identity")
@@ -342,6 +465,42 @@ fn open_source(path: &Path) -> Result<Connection> {
     connection.busy_timeout(std::time::Duration::from_millis(2000))?;
     connection.execute_batch("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF;")?;
     Ok(connection)
+}
+
+fn open_freshness_source(path: &Path) -> Result<Connection> {
+    let connection = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?;
+    connection.busy_timeout(std::time::Duration::from_millis(5000))?;
+    connection.execute_batch("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF;")?;
+    Ok(connection)
+}
+
+fn source_fingerprint(connection: &Connection) -> rusqlite::Result<String> {
+    let mut statement = connection.prepare("SELECT rowid, entry_id, source_host, thread_id, link, authored_at_ms, is_private, text FROM owner_log_entries ORDER BY rowid ASC")?;
+    let mut rows = statement.query([])?;
+    let mut hash = Sha256::new();
+    while let Some(row) = rows.next()? {
+        let values = [
+            row.get::<_, i64>(0)?.to_string(),
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, String>(3)?,
+            row.get::<_, String>(4)?,
+            row.get::<_, i64>(5)?.to_string(),
+            row.get::<_, i64>(6)?.to_string(),
+            row.get::<_, String>(7)?,
+        ];
+        for value in values {
+            let bytes = value.as_bytes();
+            hash.update((bytes.len() as u64).to_be_bytes());
+            hash.update(bytes);
+        }
+    }
+    Ok(hex::encode(hash.finalize()))
 }
 
 fn verify_source(connection: &Connection) -> rusqlite::Result<()> {

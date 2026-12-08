@@ -110,6 +110,7 @@ fn receiver(root: &Path) -> String {
     write_file(&config, 0o600, &json!({
         "phase": "full",
         "db_path": db_path,
+        "owner_log_db": root.join("owner-log.sqlite3"),
         "tokens": [{"id": "fixture-fleet", "sha256": sha256_hex(TOKEN.as_bytes()), "scopes": ["search:fleet"]}],
     }).to_string());
     let mut options = ServeOptions::new(root.join("received"));

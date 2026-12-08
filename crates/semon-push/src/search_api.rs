@@ -9,7 +9,8 @@ use std::{
 };
 
 use bush_search::{
-    query::{SearchRequest, SearchScope, query_status, search},
+    owner_log::OwnerLogFreshness,
+    query::{SearchRequest, SearchScope, query_status, search_with_owner_check},
     schema,
 };
 use chrono::{DateTime, SecondsFormat};
@@ -63,6 +64,8 @@ pub(crate) fn matches(target: &str) -> bool {
 #[serde(deny_unknown_fields)]
 struct Config {
     db_path: PathBuf,
+    #[serde(default)]
+    owner_log_db: Option<PathBuf>,
     #[serde(default)]
     phase: Phase,
     tokens: Vec<TokenConfig>,
@@ -118,6 +121,7 @@ pub(crate) struct SearchApi {
     tokens: Vec<Token>,
     buckets: Mutex<HashMap<String, Bucket>>,
     stats: Mutex<HourlyStats>,
+    owner_log_freshness: Option<Mutex<OwnerLogFreshness>>,
 }
 
 impl SearchApi {
@@ -141,12 +145,22 @@ impl SearchApi {
         if config.db_path.as_os_str().is_empty() {
             return Err("search config requires a database path".into());
         }
+        let owner_log_freshness = if config.phase == Phase::Full {
+            let path = config
+                .owner_log_db
+                .filter(|path| !path.as_os_str().is_empty())
+                .ok_or("full search config requires an owner-log database path")?;
+            Some(Mutex::new(OwnerLogFreshness::new(path)))
+        } else {
+            None
+        };
         Ok(Self {
             db_path: config.db_path,
             phase: config.phase,
             tokens,
             buckets: Mutex::default(),
             stats: Mutex::default(),
+            owner_log_freshness,
         })
     }
 
@@ -203,7 +217,20 @@ impl SearchApi {
             return serde_json::to_value(status).map_err(|_| STORAGE);
         };
 
-        let response = search(&db, &request).map_err(|error| {
+        let response = search_with_owner_check(&db, &request, |index_db| {
+            if owner {
+                let freshness = self
+                    .owner_log_freshness
+                    .as_ref()
+                    .ok_or_else(|| io::Error::other("owner-log freshness guard is unavailable"))?;
+                freshness
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .ensure_reconciled(index_db)?;
+            }
+            Ok(())
+        })
+        .map_err(|error| {
             if error
                 .downcast_ref::<io::Error>()
                 .is_some_and(|error| error.kind() == io::ErrorKind::InvalidInput)
