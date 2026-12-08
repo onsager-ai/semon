@@ -937,6 +937,18 @@ fn bad_input_schema_and_snapshot_paths_refuse() {
     );
 }
 
+#[test]
+fn request_validation_allows_60_second_timeout_only() {
+    let mut request = Request::new("SELECT 1");
+    request.timeout_ms = 60_000;
+    request.validate().unwrap();
+    request.timeout_ms = 60_001;
+    assert_eq!(
+        request.validate().unwrap_err().error.code,
+        "invalid_argument"
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn four_slots_are_cross_process_locks_and_release() {

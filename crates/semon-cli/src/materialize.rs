@@ -105,11 +105,13 @@ fn report_publisher(
     cache: PathBuf,
     machines: Option<PathBuf>,
 ) -> Result<crate::analytics_api::Reports, String> {
+    const PUBLISHER_QUERY_TIMEOUT_MS: u64 = 60_000;
     let settings = crate::AnalyticsSettings {
         cache: Some(cache),
         ..Default::default()
     };
     let reports = crate::analytics_api::Reports::new(settings, machines)?;
+    let reports = reports.with_min_query_timeout_ms(PUBLISHER_QUERY_TIMEOUT_MS);
     #[cfg(unix)]
     let reports = reports.with_warm_workers(1);
     Ok(reports)

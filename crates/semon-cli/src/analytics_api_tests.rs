@@ -70,6 +70,16 @@ const FIXTURE: &str = "
                TIMESTAMP '2026-12-03 11:00:00' AS materialized_at;
 ";
 
+#[test]
+fn reports_min_query_timeout_is_opt_in() {
+    let reports = Reports::new(AnalyticsSettings::default(), None).unwrap();
+    let request = Request::new("SELECT 1");
+    assert_eq!(reports.apply_min_query_timeout(&request).timeout_ms, 2_000);
+
+    let reports = reports.with_min_query_timeout_ms(60_000);
+    assert_eq!(reports.apply_min_query_timeout(&request).timeout_ms, 60_000);
+}
+
 fn register_fixture_spend(db: &Connection) {
     db.execute_batch(&semon_asi::read_pricing::spend_usage_cost_template())
         .unwrap();
