@@ -8,15 +8,15 @@ WITH args AS (
     SELECT w.task_index, w.host, w.family, w.opened, w.ended, w.moving
     FROM (SELECT unnest(windows) AS w FROM args) AS expanded
 ), families AS (
-    SELECT lower(trim(th.machine_key)) AS host, th.thread_id,
+    SELECT lower(ltrim(rtrim(th.machine_key))) AS host, th.thread_id,
            coalesce(th.root_thread_id, th.thread_id) AS family, th.machine_key, th.parent_thread_id, th.updated_at,
            IF(th.thread_role = 'subagent', 'delegated_child', 'root') AS thread_role
     FROM dim_t3_thread th
     JOIN (SELECT DISTINCT host, family FROM windows) w
-      ON w.host = lower(trim(th.machine_key))
+      ON w.host = lower(ltrim(rtrim(th.machine_key)))
      AND w.family = coalesce(th.root_thread_id, th.thread_id)
     QUALIFY row_number() OVER (
-        PARTITION BY lower(trim(th.machine_key)), th.thread_id ORDER BY th.updated_at DESC, th.machine_key
+        PARTITION BY lower(ltrim(rtrim(th.machine_key))), th.thread_id ORDER BY th.updated_at DESC, th.machine_key
     ) = 1
 ), ranked_refs AS (
     SELECT *, count(*) OVER (PARTITION BY host, family) AS ref_count, row_number() OVER (
@@ -31,15 +31,15 @@ WITH args AS (
                ORDER BY ref_rank)) AS refs, max(ref_count) AS ref_count
     FROM ranked_refs WHERE ref_rank <= 128 GROUP BY host, family
 ), native_links AS (
-    SELECT lower(trim(r.machine_key)) AS host,
+    SELECT lower(ltrim(rtrim(r.machine_key))) AS host,
            IF(r.provider = 'claudeAgent', 'claude', r.provider) AS provider,
            r.native_session_id, r.thread_id
     FROM fact_t3_run r
     WHERE r.native_session_id IS NOT NULL AND EXISTS (
-        SELECT 1 FROM windows w WHERE w.host = lower(trim(r.machine_key))
+        SELECT 1 FROM windows w WHERE w.host = lower(ltrim(rtrim(r.machine_key)))
     )
     QUALIFY row_number() OVER (
-        PARTITION BY lower(trim(r.machine_key)),
+        PARTITION BY lower(ltrim(rtrim(r.machine_key))),
                      IF(r.provider = 'claudeAgent', 'claude', r.provider), r.native_session_id
         ORDER BY r.requested_at DESC, r.machine_key, r.run_id
     ) = 1
@@ -53,11 +53,11 @@ WITH args AS (
 ), known_hosts AS (
     -- Resolve hostnames at machine grain before visiting the usage rows.
     SELECT coalesce(h.machine_key, m.machine_key) AS machine_key,
-           lower(trim(coalesce(h.host, m.display_name, m.machine_key))) AS host
+           lower(ltrim(rtrim(coalesce(h.host, m.display_name, m.machine_key)))) AS host
     FROM dim_machine m FULL JOIN explicit_hosts h ON h.machine_key = m.machine_key
 ), usage_hosts AS (
     SELECT u.*, epoch_ms(u.attributed_at) AS attributed_ms,
-           coalesce(m.host, lower(trim(u.machine_key))) AS host
+           coalesce(m.host, lower(ltrim(rtrim(u.machine_key)))) AS host
     FROM agg_task_usage u LEFT JOIN known_hosts m ON m.machine_key = u.machine_key
     WHERE u.dt BETWEEN $3::VARCHAR AND $4::VARCHAR
 ), linked_usage AS (

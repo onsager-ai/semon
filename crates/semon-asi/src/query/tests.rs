@@ -236,7 +236,8 @@ fn step_pricing_hash_joins_resolved_rates_and_prunes_hive_scans() {
 }
 
 #[test]
-fn task_spend_templates_fit_the_query_byte_limit() {
+fn task_spend_templates_fit_the_query_contract() {
+    let db = duckdb::Connection::open_in_memory().unwrap();
     for template in [
         include_str!("../../../semon-cli/src/analytics_tasks.sql"),
         include_str!("../../../semon-cli/src/analytics_thread_spend.sql"),
@@ -245,6 +246,7 @@ fn task_spend_templates_fit_the_query_byte_limit() {
         assert!(sql.len() <= MAX_SQL_BYTES, "{} SQL bytes", sql.len());
         assert!(!sql.contains("/* task pricing */"));
         assert!(!sql.contains("/* spend estimates */"));
+        ast::check(&db, &sql).unwrap();
     }
 }
 
