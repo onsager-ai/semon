@@ -792,7 +792,8 @@ def seed_cutover(args, probe, range_path, metrics):
     wait_ready(
         probe, args.ready_timeout, args.probe_timeout,
         worker_ready_timeout=args.worker_ready_timeout,
-        cold_spend_timeout=args.cold_spend_timeout,
+        cold_spend_timeout=(args.probe_timeout if args.no_spend_budgets
+                            else args.cold_spend_timeout),
         cold_spend_budget_ms=args.spend_cold_budget_ms,
         cpu_stat=cpu_stat,
         cold_spend_cpu_budget_ms=args.spend_cold_cpu_budget_ms,
@@ -1029,6 +1030,8 @@ def parse_args(argv):
                         help="Exclusive median repeat canonical spend latency limit")
     parser.add_argument("--spend-cold-cpu-budget-ms", type=milliseconds_arg,
                         help="Inclusive whole receiver cgroup CPU limit for cold spend")
+    parser.add_argument("--no-spend-budgets", action="store_true",
+                        help="Measure spend reads without latency or CPU budgets (seed-first only)")
     parser.add_argument("--require-env", action="append", default=[], type=env_arg,
                         metavar="KEY=VALUE", help="Require a receive-unit environment setting")
     parser.add_argument("--spend-date", type=date_arg, metavar="YYYY-MM-DD")
@@ -1070,15 +1073,24 @@ def parse_args(argv):
             parser.error("--seed-drop-in-name must be a .conf filename")
         if args.seed_timeout_secs is None:
             args.seed_timeout_secs = 360
-        if args.spend_cold_budget_ms is None:
-            args.spend_cold_budget_ms = 250
-        if args.spend_warm_p50_budget_ms is None:
-            args.spend_warm_p50_budget_ms = 10
+        if args.no_spend_budgets:
+            if any(value is not None for value in (args.spend_cold_budget_ms,
+                    args.spend_warm_p50_budget_ms, args.spend_cold_cpu_budget_ms)):
+                parser.error("--no-spend-budgets conflicts with spend budget options")
+        else:
+            if args.spend_cold_budget_ms is None:
+                args.spend_cold_budget_ms = 250
+            if args.spend_warm_p50_budget_ms is None:
+                args.spend_warm_p50_budget_ms = 10
+            if args.spend_cold_cpu_budget_ms is None:
+                args.spend_cold_cpu_budget_ms = 20
     elif (any(value is not None for value in (args.seed_unit, args.seed_timeout_secs,
           args.analytics_store, args.seed_drop_in_name, args.spend_cold_budget_ms,
           args.spend_warm_p50_budget_ms, args.spend_cold_cpu_budget_ms))
           or args.exclude_machine or args.seed_env):
         parser.error("seed options require --seed-first")
+    elif args.no_spend_budgets:
+        parser.error("--no-spend-budgets requires --seed-first")
     units = [args.receive_unit, args.daemon_unit]
     if args.push_unit is not None:
         units.append(args.push_unit)

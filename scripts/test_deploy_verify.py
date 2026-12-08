@@ -964,7 +964,8 @@ class SeedFirstTests(unittest.TestCase):
         for arguments in (["--seed-first"], ["--exclude-machine", self.FIRST_MACHINE],
                           ["--seed-timeout-secs", "10"],
                           ["--spend-warm-p50-budget-ms", "10"],
-                          ["--spend-cold-cpu-budget-ms", "1"]):
+                          ["--spend-cold-cpu-budget-ms", "1"],
+                          ["--no-spend-budgets"]):
             with (self.subTest(arguments=arguments),
                   contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit)):
                 deploy.parse_args([*without_seed, *arguments])
@@ -973,6 +974,15 @@ class SeedFirstTests(unittest.TestCase):
         self.assertEqual(options.seed_timeout_secs, 360)
         self.assertEqual(options.spend_cold_budget_ms, 250)
         self.assertEqual(options.spend_warm_p50_budget_ms, 10)
+        self.assertEqual(options.spend_cold_cpu_budget_ms, 20)
+        for flag in ("--spend-cold-budget-ms", "--spend-warm-p50-budget-ms",
+                     "--spend-cold-cpu-budget-ms"):
+            with (contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit)):
+                deploy.parse_args([*self.args, "--no-spend-budgets", flag, "1"])
+        options = deploy.parse_args([*self.args, "--no-spend-budgets"])
+        self.assertIsNone(options.spend_cold_budget_ms)
+        self.assertIsNone(options.spend_warm_p50_budget_ms)
+        self.assertIsNone(options.spend_cold_cpu_budget_ms)
 
     @staticmethod
     def exec_property(executable, argv, flags=()):
@@ -1046,10 +1056,10 @@ class SeedFirstTests(unittest.TestCase):
         self.assertEqual(self.drop_in.read_bytes(), drop_in.updated)
 
     def run_cutover(self, *, previous=None, fail_at=None, cold_seconds=0.025,
-                    measure_cpu=False, extra_args=()):
+                    measure_cpu=True, cold_cpu_ms=3.2, extra_args=()):
         events = []
         cold_done = False
-        cpu_reads = iter([10000, 13200, 15000, 17000, 19000, 20000,
+        cpu_reads = iter([10000, 10000 + round(cold_cpu_ms * 1000), 15000, 17000, 19000, 20000,
                           21000, 24000, 25000, 29000, 30000, 35000])
         cpu_samples = []
 
@@ -1157,9 +1167,6 @@ class SeedFirstTests(unittest.TestCase):
         ):
             probe = Mock(side_effect=request, token=TOKEN)
             status = deploy.cutover(args, probe)
-        if measure_cpu:
-            starts = [*range(len(events) - 7, len(events) - 2)]
-            self.assertEqual(cpu_samples, [13, 14, *[i for start in starts for i in (start, start + 1)]])
         return status, events, output.getvalue().splitlines(), errors.getvalue().splitlines()
 
     def test_seed_first_waits_through_empty_journal_polls_before_cold_read(self):
@@ -1189,9 +1196,9 @@ class SeedFirstTests(unittest.TestCase):
         self.assertEqual(json.loads(output[-1]), {
             "status": "verified", "installed_sha256": self.candidate_sha,
             "seed_start_utc": 123456, "spend_snapshot_published": self.PUBLICATION,
-            "cold_spend_ms": 25.0, "cold_spend_cpu_ms": None,
+            "cold_spend_ms": 25.0, "cold_spend_cpu_ms": 3.2,
             "canonical_spend_ms": {"reads": 5, "min": 10.0, "p50": 10.0, "max": 10.0},
-            "canonical_spend_cpu_ms": None,
+            "canonical_spend_cpu_ms": {"reads": 5, "min": 1.0, "p50": 3.0, "max": 5.0},
         })
 
     def test_seed_first_measures_cpu_for_cold_and_repeated_spend_reads(self):
@@ -1234,7 +1241,7 @@ class SeedFirstTests(unittest.TestCase):
                          [("probe", deploy.CHECKPOINTS), ("probe", deploy.SPEND),
                           ("reload", None)])
         failure = self.assert_rollback(status, events, errors, None, "expected less than 100 ms")
-        self.assertIn("cpu=unverified", failure)
+        self.assertIn("cpu=3.200 ms", failure)
 
     def test_warm_median_budget_failure_includes_all_metrics(self):
         status, _, _, errors = self.run_cutover(
@@ -1243,8 +1250,36 @@ class SeedFirstTests(unittest.TestCase):
 
     def test_missing_cold_cpu_measurement_fails_cpu_budget(self):
         status, _, _, errors = self.run_cutover(
-            extra_args=("--spend-cold-cpu-budget-ms", "1"))
+            measure_cpu=False, extra_args=("--spend-cold-cpu-budget-ms", "1"))
         self.assert_rollback(status, [], errors, None, "cpu=unverified")
+
+    def test_missing_default_cold_cpu_measurement_fails_and_reports_metrics(self):
+        status, _, _, errors = self.run_cutover(measure_cpu=False)
+        failure = self.assert_rollback(status, [], errors, None, "cpu=unverified")
+        report = json.loads(errors[-1])
+        self.assertEqual(report["cold_spend_cpu_ms"], None)
+        self.assertIsNotNone(report["cold_spend_ms"])
+        for field in ("cold_spend_ms", "cold_spend_cpu_ms",
+                      "canonical_spend_ms", "canonical_spend_cpu_ms"):
+            self.assertIn(field, report)
+
+    def test_seed_first_no_spend_budgets_measures_without_threshold_failures(self):
+        status, _, output, errors = self.run_cutover(
+            measure_cpu=False, cold_seconds=0.3,
+            extra_args=("--no-spend-budgets",))
+        self.assertEqual(status, 0, errors)
+        summary = json.loads(output[-1])
+        self.assertGreater(summary["cold_spend_ms"], 250)
+        self.assertIsNone(summary["cold_spend_cpu_ms"])
+        self.assertEqual(summary["canonical_spend_ms"]["reads"], 5)
+        self.assertIsNone(summary["canonical_spend_cpu_ms"])
+
+    def test_default_cold_cpu_budget_rejects_more_than_twenty_ms(self):
+        status, _, _, errors = self.run_cutover(cold_cpu_ms=20.1)
+        report = json.loads(errors[-1])
+        self.assertEqual(status, 1)
+        self.assertEqual(report["cold_spend_cpu_ms"], 20.1)
+        self.assertIn("expected at most 20 ms", report["failure"])
 
     def test_seed_fails_immediately_when_unit_is_failed_or_auto_restarted(self):
         healthy = {"ActiveState": "active", "SubState": "running", "NRestarts": "0",

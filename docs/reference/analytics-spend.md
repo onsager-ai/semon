@@ -64,13 +64,16 @@ After restart, it polls `/api/analytics/checkpoints` until
 five dedicated repeat reads. This keeps the cold disk read separate from
 DuckDB query-worker startup inside the shared receiver cgroup. The default
 acceptance limits are a cold read below 250 ms
-(`--spend-cold-budget-ms 250`) and a warm median below 10 ms
-(`--spend-warm-p50-budget-ms 10`). `--spend-cold-cpu-budget-ms` optionally
-limits CPU time for the cold read. CPU time comes from `cpu.stat` for the whole
+(`--spend-cold-budget-ms 250`), a warm median below 10 ms
+(`--spend-warm-p50-budget-ms 10`), and cold CPU at most 20 ms
+(`--spend-cold-cpu-budget-ms 20`). Missing CPU measurement fails with this
+default CPU budget. For untimed backfill or cursor-migration rollouts,
+`--no-spend-budgets` disables all three thresholds while still measuring and
+reporting cold and repeat reads; it requires `--seed-first` and conflicts with
+individual spend budget options. CPU time comes from `cpu.stat` for the whole
 receiver cgroup, so it includes other receiver work during the measurement;
-it is reported on success and failure. A missing CPU measurement fails when a
-CPU budget is set. All measured cold and repeat-read fields remain in the
-failure report after rollback.
+it is reported on success and failure. All measured cold and repeat-read fields
+remain in the failure report after rollback.
 
 A canonical read arriving during roughly the first four seconds after a
 receiver restart can take about 200 ms while the DuckDB query worker boots
