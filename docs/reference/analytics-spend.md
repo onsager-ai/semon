@@ -71,8 +71,7 @@ python3 scripts/deploy_verify.py \
   --expected-candidate-sha256 "$CANDIDATE_SHA256" \
   --expected-rollback-sha256 "$ROLLBACK_SHA256" \
   --seed-first --analytics-store /srv/semon/analytics-store \
-  --exclude-machine machine-0000000000000001 \
-  --seed-env SEMON_PEERS_FILE=/srv/semon/peers.json
+  --exclude-machine machine-0000000000000001
 ```
 
 Repeat `--exclude-machine` to omit additional received machine enrollments

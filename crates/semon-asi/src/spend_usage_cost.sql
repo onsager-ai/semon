@@ -62,7 +62,7 @@ WITH /* projected usage */ reported_hosts AS (
     JOIN step_link_keys k ON k.host = lower(r.machine_key) AND k.native_session_id = r.native_session_id
     WHERE r.provider IN ('codex', 'claude', 'claudeAgent')
     QUALIFY row_number() OVER (
-        PARTITION BY k.host, provider, r.native_session_id
+        PARTITION BY k.host, IF(r.provider = 'claudeAgent', 'claude', r.provider), r.native_session_id
         ORDER BY r.completed_at DESC NULLS LAST, r.requested_at DESC, r.machine_key, r.run_id
     ) = 1
 ), turn_threads AS (

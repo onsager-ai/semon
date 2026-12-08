@@ -1290,6 +1290,44 @@ fn assert_spend_sums(rows: &Value, totals: &Value, fields: &[&str]) {
 }
 
 #[test]
+fn v2_spend_deduplicates_claude_provider_aliases_for_one_session() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(FIXTURE).unwrap();
+    db.execute_batch(
+        "DELETE FROM fact_step WHERE session_uid <> 's';
+         UPDATE fact_t3_run SET native_session_id = 'shared' WHERE run_id = 's-run';
+         INSERT INTO fact_t3_run
+             SELECT * REPLACE ('claude' AS provider, 'claude-run' AS run_id)
+             FROM fact_t3_run WHERE run_id = 's-run';",
+    )
+    .unwrap();
+    register_fixture_spend(&db);
+
+    let window = Window::parse(&BTreeMap::new(), NOW_MS).unwrap();
+    let inputs = SpendInputs {
+        price_fingerprint: 1,
+        spend_fingerprint: 1,
+        hosts: json!({"origin": "HOST"}),
+        quota: None,
+    };
+    let request = spend_request(NOW_MS, &inputs, &Manifest::empty(), &window);
+    assert!(request.query.len() <= query::MAX_SQL_BYTES);
+    let result = SpendResult::from_query(run_fixture_query(&db, request)).unwrap();
+    let report = render_spend(
+        &result,
+        &window,
+        NOW_MS,
+        None,
+        &analytics_magpie::Billing::default(),
+    )
+    .unwrap();
+
+    assert_eq!(report["by_scope"].as_array().unwrap().len(), 1);
+    assert_eq!(report["totals"]["today"]["exact_usd"], 512.0);
+    assert_eq!(report["totals"]["today"]["total_tokens"], 1024);
+}
+
+#[test]
 fn v2_spend_breaks_out_scope_facts_and_comparisons() {
     let db = Connection::open_in_memory().unwrap();
     db.execute_batch(FIXTURE).unwrap();
