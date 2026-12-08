@@ -213,12 +213,27 @@ fn with_scope(scope: SearchScope, select: impl Fn(Corpus) -> String) -> String {
 }
 
 pub fn search(conn: &Connection, request: &SearchRequest<'_>) -> Result<SearchResponse> {
+    search_with_owner_check(conn, request, |_| Ok(()))
+}
+
+pub fn search_with_owner_check<F>(
+    conn: &Connection,
+    request: &SearchRequest<'_>,
+    check_owner: F,
+) -> Result<SearchResponse>
+where
+    F: FnOnce(&Connection) -> Result<()>,
+{
     let limit = request.limit.unwrap_or(10);
     if !(1..=50).contains(&limit) {
         return Err(invalid("search limit must be between 1 and 50").into());
     }
+    // Validate and compile before the owner freshness check so invalid input
+    // retains its client-error classification.
+    let expression = compile_query(conn, request.query)?;
     let tx = conn.unchecked_transaction()?;
     if request.scope == SearchScope::FleetAndOwnerLog {
+        check_owner(&tx)?;
         let unavailable: bool = tx.query_row(
             "SELECT NOT EXISTS (
                  SELECT 1 FROM source_cursors WHERE scope='owner_log' AND state='ready'
@@ -236,7 +251,6 @@ pub fn search(conn: &Connection, request: &SearchRequest<'_>) -> Result<SearchRe
             .into());
         }
     }
-    let expression = compile_query(&tx, request.query)?;
     let count = with_scope(request.scope, |corpus| branch(corpus, "count(*) AS n"));
     let total = tx.query_row(
         &format!("SELECT sum(n) FROM ({count})"),
