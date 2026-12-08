@@ -1,3 +1,4 @@
+use super::tests::message;
 use super::*;
 use semon_asi::read_pricing::{Connection, V_PRICE_WIDE_SQL, V_STEP_COST_SQL, V_TURN_COST_SQL};
 

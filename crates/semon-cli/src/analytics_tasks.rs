@@ -907,7 +907,7 @@ mod tests {
 
     const MINUTE: i64 = 60_000;
 
-    fn message(kind: &str, time: i64) -> WbMessage {
+    pub(super) fn message(kind: &str, time: i64) -> WbMessage {
         WbMessage {
             message_id: format!("{kind}-{time}"),
             thread_id: "manager".into(),
