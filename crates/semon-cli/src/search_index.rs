@@ -10,7 +10,7 @@ use std::{
 use bush_search::{
     indexer::{IndexerConfig, IndexerPhase, run_indexer_loop},
     kb::index_kb_dir,
-    memory::{MemoryOptions, index_memory, valid_project_slug},
+    memory::{MemoryOptions, MemoryPolicy, index_memory, valid_project_slug},
     owner_log::{OwnerLogOptions, index_owner_log},
     schema,
     transcripts::{IndexOptions, index_pass},
@@ -22,6 +22,7 @@ use crate::{interrupt, sd_notify::Notifier, thermal::Thermal};
 pub(crate) const USAGE: &str = "Usage: semon search-index --db PATH [--received-dir PATH] \
      [--exclude-machine ID]... [--local-claude-dir PATH]... [--local-codex-dir PATH]... \
      [--memory-machine ID]... [--memory-project SLUG]... [--local-claude-memory-dir PATH]... \
+     [--memory-policy PATH] \
      [--local-host NAME] [--kb-dir PATH] [--owner-log-db PATH] [--batch-max-bytes N] [--poll-interval-secs N] \
      [--thermal-sensor off|auto|PATH] [--thermal-pause-c N] [--thermal-resume-c N] [--once]";
 
@@ -46,6 +47,7 @@ pub(crate) fn parse(mut arguments: impl Iterator<Item = String>) -> Result<Args,
     let mut memory_machines = Vec::new();
     let mut memory_projects = Vec::new();
     let mut local_memory_dirs = Vec::new();
+    let mut memory_policy = None;
     while let Some(argument) = arguments.next() {
         if let Some(path) = argument.strip_prefix("--kb-dir=") {
             if path.is_empty() {
@@ -65,6 +67,16 @@ pub(crate) fn parse(mut arguments: impl Iterator<Item = String>) -> Result<Args,
                 return Err("--owner-log-db may be specified once".into());
             }
             owner_log_db = Some(PathBuf::from(path));
+            continue;
+        }
+        if let Some(path) = argument.strip_prefix("--memory-policy=") {
+            if path.is_empty() {
+                return Err("--memory-policy requires a value".into());
+            }
+            if memory_policy.is_some() {
+                return Err("--memory-policy may be specified once".into());
+            }
+            memory_policy = Some(PathBuf::from(path));
             continue;
         }
         if [
@@ -113,6 +125,16 @@ pub(crate) fn parse(mut arguments: impl Iterator<Item = String>) -> Result<Args,
                     &mut memory_projects,
                     &mut local_memory_dirs,
                 )?;
+            }
+            "--memory-policy" => {
+                if memory_policy.is_some() {
+                    return Err("--memory-policy may be specified once".into());
+                }
+                let path = value()?;
+                if path.is_empty() {
+                    return Err("--memory-policy requires a value".into());
+                }
+                memory_policy = Some(PathBuf::from(path));
             }
             "--local-claude-dir" => transcripts.local_claude_dirs.push(value()?.into()),
             "--local-codex-dir" => transcripts.local_codex_dirs.push(value()?.into()),
@@ -179,10 +201,19 @@ pub(crate) fn parse(mut arguments: impl Iterator<Item = String>) -> Result<Args,
         return Err("--thermal-resume-c must be below --thermal-pause-c".into());
     }
     let database = database.ok_or("search-index requires --db PATH")?;
+    if memory_policy.is_some() && (!memory_machines.is_empty() || !memory_projects.is_empty()) {
+        return Err(
+            "--memory-policy cannot be combined with --memory-machine or --memory-project".into(),
+        );
+    }
+    if let Some(path) = &memory_policy {
+        MemoryPolicy::load(path).map_err(|e| format!("invalid --memory-policy: {e}"))?;
+    }
     transcripts.local_host = host
         .or_else(|| semon_sessions::observed_local_hostname(&semon_sessions::Options::default()))
         .unwrap_or_else(|| "localhost".into());
     let memory = MemoryOptions {
+        policy_path: memory_policy,
         received_dir: transcripts.received_dir.clone(),
         allowed_received_machines: memory_machines,
         exclude_machines: transcripts.exclude_machines.clone(),

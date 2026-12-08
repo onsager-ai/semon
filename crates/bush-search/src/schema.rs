@@ -7,7 +7,7 @@ use crate::{
     text::{redact_metadata, sanitize_body},
 };
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Corpus {
     Fleet,
     OwnerLog,

@@ -266,6 +266,97 @@ fn refuses_empty_or_duplicate_kb_dir() {
 }
 
 #[test]
+fn memory_policy_cli_is_opt_in_and_exclusive_with_legacy_selection() {
+    let root = tempfile::tempdir().unwrap();
+    let db = root.path().join("index/search.sqlite3");
+    let policy = root.path().join("policy.json");
+    fs::write(
+        &policy,
+        br#"{"version":1,"default_scope":"deny","rules":[]}"#,
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&policy, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_semon"))
+            .arg("search-index")
+            .arg("--db")
+            .arg(&db)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    assert!(!run(&["--memory-policy="]).status.success());
+    assert!(
+        !run(&[
+            "--memory-policy",
+            policy.to_str().unwrap(),
+            "--memory-machine",
+            "machine-a"
+        ])
+        .status
+        .success()
+    );
+    assert!(
+        !run(&[
+            "--memory-policy",
+            policy.to_str().unwrap(),
+            "--memory-project",
+            "project-a"
+        ])
+        .status
+        .success()
+    );
+    assert!(
+        !run(&[
+            "--memory-policy",
+            root.path().join("missing.json").to_str().unwrap()
+        ])
+        .status
+        .success()
+    );
+    fs::write(
+        &policy,
+        br#"{"version":1,"default_scope":"fleet","rules":[]}"#,
+    )
+    .unwrap();
+    assert!(
+        !run(&["--memory-policy", policy.to_str().unwrap()])
+            .status
+            .success()
+    );
+    fs::write(
+        &policy,
+        br#"{"version":1,"default_scope":"deny","rules":[]}"#,
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&policy, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let local = root.path().join("claude");
+    fs::create_dir_all(&local).unwrap();
+    let output = run(&[
+        "--memory-policy",
+        policy.to_str().unwrap(),
+        "--local-claude-memory-dir",
+        local.to_str().unwrap(),
+        "--once",
+        "--thermal-sensor",
+        "off",
+    ]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
 fn indexer_loop_runs_with_kb_dir_configured() {
     let root = tempfile::tempdir().unwrap();
     let kb = root.path().join("kb");
