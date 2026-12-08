@@ -1295,10 +1295,23 @@ fn v2_spend_deduplicates_claude_provider_aliases_for_one_session() {
     db.execute_batch(FIXTURE).unwrap();
     db.execute_batch(
         "DELETE FROM fact_step WHERE session_uid <> 's';
-         UPDATE fact_t3_run SET native_session_id = 'shared' WHERE run_id = 's-run';
+         DELETE FROM fact_turn;
+         UPDATE fact_step SET usage_owner = 'exclusive' WHERE session_uid = 's';
+         UPDATE fact_t3_run SET native_session_id = 'shared', thread_id = 'claude-agent-thread',
+             completed_at = TIMESTAMP '2026-12-03 10:00:00' WHERE run_id = 's-run';
+         UPDATE dim_t3_thread SET thread_id = 'claude-agent-thread',
+             workspace_root = '/work/claude-agent' WHERE thread_id = 'codex';
          INSERT INTO fact_t3_run
-             SELECT * REPLACE ('claude' AS provider, 'claude-run' AS run_id)
+             SELECT * REPLACE ('claude' AS provider, 'claude-run' AS run_id,
+                               'claude-thread' AS thread_id,
+                               TIMESTAMP '2026-12-03 11:00:00' AS completed_at)
              FROM fact_t3_run WHERE run_id = 's-run';",
+    )
+    .unwrap();
+    db.execute_batch(
+        "INSERT INTO dim_t3_thread
+         SELECT * REPLACE ('claude-thread' AS thread_id, '/work/claude' AS workspace_root)
+         FROM dim_t3_thread WHERE thread_id = 'claude-agent-thread';",
     )
     .unwrap();
     register_fixture_spend(&db);
@@ -1323,6 +1336,7 @@ fn v2_spend_deduplicates_claude_provider_aliases_for_one_session() {
     .unwrap();
 
     assert_eq!(report["by_scope"].as_array().unwrap().len(), 1);
+    assert_eq!(report["by_scope"][0]["thread_id"], "claude-thread");
     assert_eq!(report["totals"]["today"]["exact_usd"], 512.0);
     assert_eq!(report["totals"]["today"]["total_tokens"], 1024);
 }
