@@ -1510,7 +1510,7 @@ fn focused_today_report(
             .collect::<Vec<_>>()
             .join(",");
         db.execute_batch(&format!(
-            "CREATE TABLE fact_step AS SELECT id AS step_uid, session_uid, ts, CAST(ts AS DATE)::VARCHAR AS dt, 'exclusive' AS usage_owner, false AS cache_unknown, 100::BIGINT AS prompt_size_tokens, 'codex-model' AS model_key, 'org/repo' AS repo_key, 1::BIGINT AS input_tokens, 0::BIGINT AS output_tokens, 0::BIGINT AS cache_read_tokens, 0::BIGINT AS cache_write_5m_tokens, 0::BIGINT AS cache_write_1h_tokens, exact AS exact_usd, proxy AS proxy_usd FROM (VALUES {values}) v(id, session_uid, ts, exact, proxy);\n\
+            "CREATE TABLE fact_step AS SELECT id AS step_uid, session_uid, ts, CAST(ts AS DATE)::VARCHAR AS dt, 'exclusive' AS usage_owner, false AS cache_unknown, 100::BIGINT AS prompt_size_tokens, 'codex-model' AS model_key, 'org/repo' AS repo_key, 1::BIGINT AS input_tokens, 0::BIGINT AS output_tokens, 0::BIGINT AS cache_read_tokens, 0::BIGINT AS cache_write_5m_tokens, 0::BIGINT AS cache_write_1h_tokens, CAST(exact AS DOUBLE) AS exact_usd, CAST(proxy AS DOUBLE) AS proxy_usd FROM (VALUES {values}) v(id, session_uid, ts, exact, proxy);\n\
              CREATE VIEW v_step_cost AS SELECT * FROM fact_step;"
         )).unwrap();
     }
@@ -1553,13 +1553,13 @@ fn today_prior_comparison_uses_as_of_across_timezones_and_materialization_lag() 
         (
             "Asia/Shanghai",
             "2026-12-06T16:00:00Z",
-            "2026-12-07T18:30:00Z",
+            "2026-12-06T18:30:00Z",
             "2026-12-07T16:00:00Z",
         ),
         (
             "America/Los_Angeles",
             "2026-12-06T08:00:00Z",
-            "2026-12-07T10:30:00Z",
+            "2026-12-06T18:30:00Z",
             "2026-12-07T08:00:00Z",
         ),
     ] {
@@ -1579,7 +1579,8 @@ fn today_prior_comparison_uses_as_of_across_timezones_and_materialization_lag() 
             &[
                 ("before-24h", end - 1, 1.0),
                 ("24h", end, 2.0),
-                ("after-24h", start + DAY_MS, 3.0),
+                ("after-24h", start + DAY_MS - 1, 3.0),
+                ("before-prior-start", start - 1, 4.0),
                 ("midnight", current_start + 1, 5.0),
             ],
         );
