@@ -15,6 +15,7 @@ path = "src/main.rs"
 asi-query = ["semon-asi/query-engine", "dep:chrono", "dep:serde", "dep:reqwest"]
 
 [dependencies]
+bush-search = { path = "../bush-search" }
 chrono = { version = "0.4.45", default-features = false, features = ["std"], optional = true }
 libc.workspace = true
 reqwest = { workspace = true, optional = true }

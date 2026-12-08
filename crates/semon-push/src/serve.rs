@@ -34,6 +34,7 @@ use crate::{
     owner_log_api,
     owner_log_store::Store as OwnerLogStore,
     receiver::{DEFAULT_MAX_BYTES, Endpoint, MAX_BODY_BYTES, Receiver, WakeWriter},
+    search_api::{self, Route as SearchRoute, SearchApi},
 };
 
 /// Where `semon receive` listens unless told otherwise.
@@ -54,6 +55,8 @@ pub struct Limits {
     /// Connections not yet authenticated from one IP address (an IPv6
     /// address by its /64) at once (4).
     pub connections_per_ip: usize,
+    /// Authenticated search connections served at once (8).
+    pub search_connections: usize,
     /// From accepting a connection to the end of its first request's head,
     /// for a later request, from its first byte
     /// (10 s).
@@ -77,6 +80,7 @@ impl Default for Limits {
         Self {
             connections: 32,
             connections_per_ip: 4,
+            search_connections: 8,
             head: Duration::from_secs(10),
             idle: Duration::from_secs(30),
             gap: Duration::from_secs(30),
@@ -96,6 +100,7 @@ impl Limits {
         Self {
             connections: self.connections.max(1),
             connections_per_ip: self.connections_per_ip.max(1),
+            search_connections: self.search_connections.max(1),
             head: at_least(self.head),
             idle: at_least(self.idle),
             gap: at_least(self.gap),
@@ -145,6 +150,7 @@ impl ServeOptions {
 struct Admission {
     open: usize,
     viewers: usize,
+    search_connections: usize,
     per_ip: HashMap<IpAddr, usize>,
 }
 
@@ -155,6 +161,7 @@ struct Shared {
     limits: Limits,
     admission: Mutex<Admission>,
     viewer: Option<Arc<semon_sessions::Viewer>>,
+    search: Option<SearchApi>,
 }
 
 impl Shared {
@@ -171,6 +178,7 @@ struct Slot {
     /// The address it counts against, until it authenticates.
     ip: Option<IpAddr>,
     viewer: bool,
+    search: bool,
 }
 
 fn release_ip(admission: &mut Admission, ip: IpAddr) {
@@ -198,6 +206,7 @@ impl Slot {
             shared: Arc::clone(shared),
             ip: Some(ip),
             viewer: false,
+            search: false,
         })
     }
 
@@ -213,6 +222,16 @@ impl Slot {
         if let Some(ip) = self.ip.take() {
             release_ip(&mut admission, ip);
         }
+        true
+    }
+
+    fn admit_search(&mut self) -> bool {
+        let mut admission = self.shared.admission();
+        if admission.search_connections >= self.shared.limits.search_connections {
+            return false;
+        }
+        admission.search_connections += 1;
+        self.search = true;
         true
     }
 
@@ -232,6 +251,9 @@ impl Drop for Slot {
         if self.viewer {
             admission.viewers -= 1;
         }
+        if self.search {
+            admission.search_connections -= 1;
+        }
         if let Some(ip) = self.ip.take() {
             release_ip(&mut admission, ip);
         }
@@ -246,6 +268,7 @@ pub struct Server {
     tokens: Authenticator,
     limits: Limits,
     viewer: Option<Arc<semon_sessions::Viewer>>,
+    search: Option<SearchApi>,
 }
 
 impl Server {
@@ -267,6 +290,7 @@ impl Server {
             tokens,
             limits: Limits::default(),
             viewer: None,
+            search: None,
         })
     }
 
@@ -279,6 +303,12 @@ impl Server {
     /// Enables private owner-log push and API routes on this listener.
     pub fn with_owner_log(mut self, config: &std::path::Path) -> Result<Self, String> {
         self.receiver.owner_log = Some(OwnerLogStore::open(config)?);
+        Ok(self)
+    }
+
+    /// Enables the Bearer-authenticated search API and MCP routes on this listener.
+    pub fn with_search(mut self, config: &std::path::Path) -> Result<Self, String> {
+        self.search = Some(SearchApi::load(config)?);
         Ok(self)
     }
 
@@ -317,6 +347,7 @@ impl Server {
             limits: self.limits,
             admission: Mutex::new(Admission::default()),
             viewer: self.viewer,
+            search: self.search,
         });
         for accepted in self.listener.incoming() {
             let socket = match accepted {
@@ -393,6 +424,7 @@ impl Write for Timed {
 /// One request's head, as far as the receiver cares.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Head {
+    header_bytes: usize,
     headers: Vec<(String, String)>,
     method: String,
     target: String,
@@ -586,8 +618,10 @@ fn reason(status: u16) -> &'static str {
         409 => "Conflict",
         411 => "Length Required",
         413 => "Content Too Large",
+        414 => "URI Too Long",
         415 => "Unsupported Media Type",
         417 => "Expectation Failed",
+        429 => "Too Many Requests",
         431 => "Request Header Fields Too Large",
         503 => "Service Unavailable",
         505 => "HTTP Version Not Supported",
@@ -615,6 +649,7 @@ fn parse_head(bytes: &[u8]) -> Result<Head, (u16, &'static str)> {
     if request.contains(['\r', '\n']) {
         return Err(MALFORMED);
     }
+    let header_bytes = bytes.len().saturating_sub(request.len() + 2);
     let mut request = request.split(' ');
     let (Some(method), Some(target), Some(version), None) = (
         request.next(),
@@ -636,6 +671,7 @@ fn parse_head(bytes: &[u8]) -> Result<Head, (u16, &'static str)> {
         _ => return Err(MALFORMED),
     };
     let mut head = Head {
+        header_bytes,
         method: method.to_owned(),
         target: target.to_owned(),
         ..Head::default()
@@ -745,6 +781,7 @@ fn serve_connection(slot: &mut Slot, socket: TcpStream, accepted: Instant) {
             && !head.target.starts_with("/v1/push/")
             && !head.target.starts_with("/v1/manage/")
             && !owner_log_api::matches(&head.target)
+            && !search_api::matches(&head.target)
             && let Some(viewer) = &shared.viewer
         {
             if !slot.admit_viewer() {
@@ -827,7 +864,7 @@ fn log_refusal(head: &Head, status: u16) {
         "/v1/push/owner-log" => "/v1/push/owner-log",
         "/v1/push/status" => "/v1/push/status",
         target if owner_log_api::matches(target) => "/api/owner-log",
-        _ => "unknown",
+        target => SearchRoute::from_target(target).map_or("unknown", SearchRoute::label),
     };
     let reason = match status {
         401 if head.authorization.is_none() => "missing_token",
@@ -987,6 +1024,9 @@ fn answer_snapshot(
 }
 
 fn answer(shared: &Shared, slot: &mut Slot, connection: &mut Connection, head: &Head) -> Next {
+    if let Some(route) = SearchRoute::from_target(&head.target) {
+        return answer_search(shared.search.as_ref(), slot, connection, head, route);
+    }
     if owner_log_api::matches(&head.target) {
         return answer_owner_log(shared, slot, connection, head);
     }
@@ -1094,6 +1134,86 @@ fn answer(shared: &Shared, slot: &mut Slot, connection: &mut Connection, head: &
         Ok(()) => Next::Continue,
         Err(_) => Next::Close,
     }
+}
+
+fn answer_search(
+    api: Option<&SearchApi>,
+    slot: &mut Slot,
+    connection: &mut Connection,
+    head: &Head,
+    route: SearchRoute,
+) -> Next {
+    let Some(api) = api else {
+        return Next::Refuse(404, "unknown endpoint", &[]);
+    };
+    let Some(token) = api.authenticate(head.authorization.as_deref()) else {
+        return authority_refusal();
+    };
+    slot.authenticated();
+    if !slot.admit_search() {
+        // Over-capacity callers must not hold total slots while draining a
+        // body that was never admitted.
+        connection.limits.linger = Duration::ZERO;
+        return Next::Refuse(503, "search is busy", &[("Retry-After", "1")]);
+    }
+    if !api.take_request(token) {
+        return Next::Refuse(429, "search rate limit exceeded", &[("Retry-After", "1")]);
+    }
+    if head.target.len() > search_api::TARGET_LIMIT {
+        return Next::Refuse(414, "search request target exceeds 4 KiB", &[]);
+    }
+    if head.header_bytes > search_api::HEADER_LIMIT {
+        return Next::Refuse(431, "search request headers exceed 8 KiB", &[]);
+    }
+    let response = match route {
+        SearchRoute::Search => {
+            if head.expect_other {
+                return Next::Refuse(417, "only Expect: 100-continue is understood", &[]);
+            }
+            if head.method != "GET" {
+                return Next::Refuse(405, "search requires GET", &[("Allow", "GET")]);
+            }
+            if head.transfer_encoding
+                || head.content_length.unwrap_or(0) != 0
+                || head.expect_continue
+            {
+                return Next::Refuse(400, "search GET does not accept a body", &[]);
+            }
+            match api.http_search(token, &head.target) {
+                Ok(value) => value,
+                Err((status, message)) => return Next::Refuse(status, message, &[]),
+            }
+        }
+        SearchRoute::Mcp => {
+            if head.method != "POST" {
+                return Next::Refuse(405, "MCP requires POST", &[("Allow", "POST")]);
+            }
+            let Some(length) = head.content_length.filter(|_| !head.transfer_encoding) else {
+                return Next::Refuse(411, "MCP requires a Content-Length", &[]);
+            };
+            if length > search_api::BODY_LIMIT {
+                return Next::Refuse(413, "MCP body exceeds 64 KiB", &[]);
+            }
+            if head.expect_other {
+                return Next::Refuse(417, "only Expect: 100-continue is understood", &[]);
+            }
+            if head.expect_continue && connection.send(b"HTTP/1.1 100 Continue\r\n\r\n").is_err() {
+                return Next::Close;
+            }
+            let body = match connection.read_body(length as usize) {
+                Ok(body) => body,
+                Err(error) if is_timeout(&error) => {
+                    return Next::Refuse(408, "the request took too long", &[]);
+                }
+                Err(_) => return Next::Close,
+            };
+            api.mcp(token, &body)
+        }
+    };
+    // Search connections end with their response so idle clients do not hold
+    // admission slots while waiting to send another request.
+    let _ = connection.respond(200, &response, true, &[]);
+    Next::Close
 }
 
 fn answer_owner_log(
@@ -1224,6 +1344,7 @@ mod tests {
             limits: server.limits,
             admission: Mutex::new(Admission::default()),
             viewer: None,
+            search: None,
         });
         let post = |route: &str, body: &str| {
             thread::scope(|scope| {
@@ -1375,6 +1496,7 @@ mod tests {
         let zero = Limits {
             connections: 0,
             connections_per_ip: 0,
+            search_connections: 0,
             head: Duration::ZERO,
             idle: Duration::ZERO,
             gap: Duration::ZERO,
@@ -1385,6 +1507,7 @@ mod tests {
         .clamped();
         assert_eq!(zero.connections, 1);
         assert_eq!(zero.connections_per_ip, 1);
+        assert_eq!(zero.search_connections, 1);
         for duration in [zero.head, zero.idle, zero.gap, zero.body, zero.write] {
             assert!(!duration.is_zero());
         }

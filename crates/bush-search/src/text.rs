@@ -11,7 +11,7 @@ pub fn sanitize_body(text: &str) -> String {
 }
 
 fn redact(mut bytes: Vec<u8>) -> String {
-    semon_push::redact::redact(&mut bytes);
+    semon_sessions::redact::redact(&mut bytes);
     String::from_utf8(bytes).expect("push redaction preserves UTF-8")
 }
 

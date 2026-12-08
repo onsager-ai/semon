@@ -58,6 +58,7 @@ pub fn run_indexer_loop(
             wait(delay, shutdown, &mut on_tick)?;
             loop {
                 let reading = thermal_check().filter(|value| value.is_finite());
+                check_shutdown(shutdown)?;
                 paused = reading.is_none_or(|value| {
                     if paused {
                         value > RESUME_CELSIUS

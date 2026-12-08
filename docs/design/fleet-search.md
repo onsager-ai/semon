@@ -273,7 +273,7 @@ that sees the hidden fixture.
 All remote sources use the existing `semon push` → `semon receive` HTTPS
 path with zero new tailnet routes. Remote agents do no indexing. Accept only
 configured, authorized sources. Apply
-[`semon_push::redact::redact`](../../crates/semon-push/src/redact.rs) (v1)
+[`semon_sessions::redact::redact`](../../crates/semon-sessions/src/redact.rs) (v1)
 after decoding and before truncation to every indexed text byte and every
 source-derived string stored or returned, including metadata and aliases.
 This includes local inputs and already-redacted pushes. Generate snippets
