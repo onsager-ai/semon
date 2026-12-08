@@ -323,6 +323,9 @@ from redacted index text.
   validate a receiver-owned classification rule by origin, harness and
   normalized path. Sender labels and file content cannot grant scope.
   Reconcile affected scopes before serving queries after a rule change.
+  Receiver-owned Phase 2 classification is opt-in through
+  `semon search-index --memory-policy PATH`; without it, the Phase 1 source and
+  project allowlists remain the only admission path.
   Codex memory is deferred in BU3 v1. Exclude `memories_1.sqlite` from
   raw push.
 - **KB and glossary.** Skip an omitted or absent `--kb-dir`. Index

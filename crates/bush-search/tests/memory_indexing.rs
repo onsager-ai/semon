@@ -2,7 +2,7 @@ use std::{fs, path::Path};
 
 use bush_search::{
     memory::{MemoryOptions, index_memory},
-    query::{SearchRequest, search},
+    query::{SearchRequest, SearchScope, search},
     schema,
 };
 use serde_json::json;
@@ -53,6 +53,540 @@ fn hits(db: &rusqlite::Connection, needle: &str) -> i64 {
     )
     .unwrap()
     .total
+}
+
+fn write_policy(path: &Path, rules: serde_json::Value) {
+    fs::write(
+        path,
+        serde_json::to_vec(&json!({"version":1,"default_scope":"deny","rules":rules})).unwrap(),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+}
+
+fn scoped_hits(db: &rusqlite::Connection, needle: &str, scope: SearchScope) -> i64 {
+    search(
+        db,
+        &SearchRequest {
+            query: needle,
+            kind: Some("memory"),
+            scope,
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .total
+}
+
+#[test]
+fn policy_restricts_and_reconciles_memory_between_corpora() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    manifest(
+        root,
+        &[
+            ("claude/project-a/MEMORY.md", b"alpha policy text", 1),
+            ("claude/project-a/other.md", b"beta policy text", 2),
+        ],
+    );
+    let path = root.join("policy.json");
+    let fleet = json!([{"origin_kind":"received","origin":"machine-a","harness":"claude","project":"project-a","scope":"fleet"}]);
+    write_policy(&path, fleet.clone());
+    let mut options = received(root, &[]);
+    options.allowed_received_machines.clear();
+    options.allowed_projects.clear();
+    options.policy_path = Some(path.clone());
+    let mut db = schema::open(&root.join("index/search.sqlite3")).unwrap();
+    index_memory(&mut db, &options).unwrap();
+    assert_eq!(scoped_hits(&db, "alpha", SearchScope::Fleet), 1);
+    write_policy(
+        &path,
+        json!([
+            {"origin_kind":"received","origin":"machine-a","harness":"claude","project":"project-a","scope":"fleet"},
+            {"origin_kind":"received","origin":"machine-a","harness":"claude","project":"project-a","file":"MEMORY.md","scope":"owner_log"}
+        ]),
+    );
+    index_memory(&mut db, &options).unwrap();
+    assert_eq!(scoped_hits(&db, "alpha", SearchScope::Fleet), 0);
+    assert_eq!(scoped_hits(&db, "alpha", SearchScope::FleetAndOwnerLog), 1);
+    assert_eq!(scoped_hits(&db, "beta", SearchScope::Fleet), 1);
+    write_policy(
+        &path,
+        json!([
+            {"origin_kind":"received","origin":"machine-a","harness":"claude","project":"project-a","scope":"owner_log"},
+            {"origin_kind":"received","origin":"machine-a","harness":"claude","project":"project-a","file":"MEMORY.md","scope":"fleet"}
+        ]),
+    );
+    index_memory(&mut db, &options).unwrap();
+    assert_eq!(scoped_hits(&db, "alpha", SearchScope::Fleet), 0);
+    assert_eq!(scoped_hits(&db, "alpha", SearchScope::FleetAndOwnerLog), 1);
+    write_policy(&path, fleet.clone());
+    index_memory(&mut db, &options).unwrap();
+    assert_eq!(scoped_hits(&db, "alpha", SearchScope::Fleet), 1);
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM documents_owner_log_fts", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    write_policy(
+        &path,
+        json!([{"origin_kind":"received","origin":"machine-a","harness":"claude","project":"project-a","file":"MEMORY.md","scope":"deny"}]),
+    );
+    index_memory(&mut db, &options).unwrap();
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM documents WHERE kind='memory'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        0
+    );
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM documents_fleet_fts", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM documents_owner_log_fts", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+}
+
+#[test]
+fn missing_privileged_memory_source_marks_only_owner_scope_unavailable() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    manifest(
+        root,
+        &[("claude/project-a/MEMORY.md", b"owner classified text", 1)],
+    );
+    let path = root.join("policy.json");
+    write_policy(
+        &path,
+        json!([{"origin_kind":"received","origin":"machine-a","harness":"claude","project":"project-a","scope":"owner_log"}]),
+    );
+    let mut options = received(root, &[]);
+    options.allowed_received_machines.clear();
+    options.allowed_projects.clear();
+    options.policy_path = Some(path);
+    fs::remove_file(root.join("machines/machine-a/memory/manifest.json")).unwrap();
+    let mut db = schema::open(&root.join("index/search.sqlite3")).unwrap();
+    let report = index_memory(&mut db, &options).unwrap();
+    assert_eq!(report.unavailable, 1);
+    assert_eq!(
+        db.query_row(
+            "SELECT state FROM source_cursors WHERE scope='owner_log' AND source_kind='memory'",
+            [],
+            |r| r.get::<_, String>(0)
+        )
+        .unwrap(),
+        "unavailable"
+    );
+    assert_eq!(scoped_hits(&db, "anything", SearchScope::Fleet), 0);
+    assert!(
+        search(
+            &db,
+            &SearchRequest {
+                query: "owner",
+                kind: Some("memory"),
+                scope: SearchScope::FleetAndOwnerLog,
+                ..Default::default()
+            }
+        )
+        .is_err()
+    );
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM documents WHERE kind='memory'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        0
+    );
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM documents_owner_log_fts", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+}
+
+#[test]
+fn invalid_runtime_policy_marks_owner_scope_unavailable_and_recovers() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    manifest(
+        root,
+        &[("claude/project-a/MEMORY.md", b"private owner phrase", 1)],
+    );
+    let path = root.join("policy.json");
+    write_policy(
+        &path,
+        json!([{"origin_kind":"received","origin":"machine-a","harness":"claude","project":"project-a","scope":"owner_log"}]),
+    );
+    let mut options = received(root, &[]);
+    options.allowed_received_machines.clear();
+    options.allowed_projects.clear();
+    options.policy_path = Some(path.clone());
+    let mut db = schema::open(&root.join("index/search.sqlite3")).unwrap();
+    index_memory(&mut db, &options).unwrap();
+    fs::write(&path, b"invalid").unwrap();
+    let report = index_memory(&mut db, &options).unwrap();
+    assert_eq!(report.unavailable, 1);
+    assert_eq!(scoped_hits(&db, "private", SearchScope::Fleet), 0);
+    assert!(
+        search(
+            &db,
+            &SearchRequest {
+                query: "private",
+                kind: Some("memory"),
+                scope: SearchScope::FleetAndOwnerLog,
+                ..Default::default()
+            }
+        )
+        .is_err()
+    );
+    write_policy(
+        &path,
+        json!([{"origin_kind":"received","origin":"machine-a","harness":"claude","project":"project-a","scope":"owner_log"}]),
+    );
+    index_memory(&mut db, &options).unwrap();
+    assert_eq!(
+        scoped_hits(&db, "private", SearchScope::FleetAndOwnerLog),
+        1
+    );
+}
+
+#[test]
+fn policy_rejects_invalid_rules_and_private_files() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("policy.json");
+    write_policy(
+        &path,
+        json!([{"origin_kind":"received","origin":"machine-a","harness":"claude","project":"project-a","scope":"fleet"}]),
+    );
+    assert!(bush_search::memory::MemoryPolicy::load(&path).is_ok());
+    for invalid in [
+        json!({"version":2,"default_scope":"deny","rules":[]}),
+        json!({"version":1,"default_scope":"fleet","rules":[]}),
+        json!({"version":1,"default_scope":"deny","extra":true,"rules":[]}),
+        json!({"version":1,"default_scope":"deny","rules":[{"origin_kind":"received","origin":"machine-a","harness":"codex","project":"project-a","scope":"fleet"}]}),
+        json!({"version":1,"default_scope":"deny","rules":[{"origin_kind":"received","origin":"machine-a","harness":"claude","project":"../escape","scope":"fleet"}]}),
+        json!({"version":1,"default_scope":"deny","rules":[{"origin_kind":"received","origin":"machine-a","harness":"claude","project":"project-a","file":"../escape.md","scope":"fleet"}]}),
+    ] {
+        write_policy(&path, invalid["rules"].clone());
+        if invalid["extra"].is_boolean()
+            || invalid["version"] != 1
+            || invalid["default_scope"] != "deny"
+        {
+            fs::write(&path, serde_json::to_vec(&invalid).unwrap()).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+            }
+        }
+        assert!(bush_search::memory::MemoryPolicy::load(&path).is_err());
+    }
+    write_policy(
+        &path,
+        json!([
+            {"origin_kind":"received","origin":"machine-a","harness":"claude","project":"project-a","scope":"fleet"},
+            {"origin_kind":"received","origin":"machine-a","harness":"claude","project":"project-a","scope":"owner_log"}
+        ]),
+    );
+    assert!(bush_search::memory::MemoryPolicy::load(&path).is_err());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        write_policy(
+            &path,
+            json!([{"origin_kind":"received","origin":"machine-a","harness":"claude","project":"project-a","scope":"fleet"}]),
+        );
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(bush_search::memory::MemoryPolicy::load(&path).is_err());
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let link = temp.path().join("linked.json");
+        symlink(&path, &link).unwrap();
+        assert!(bush_search::memory::MemoryPolicy::load(&link).is_err());
+    }
+}
+
+#[test]
+fn unavailable_policy_reconciles_denied_and_narrowed_scopes_and_phase_one() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    manifest(
+        root,
+        &[("claude/project-a/MEMORY.md", b"scope transition phrase", 1)],
+    );
+    let path = root.join("policy.json");
+    let rule = |scope: &str| json!([{"origin_kind":"received","origin":"machine-a","harness":"claude","project":"project-a","scope":scope}]);
+    write_policy(&path, rule("fleet"));
+    let mut options = received(root, &[]);
+    options.allowed_received_machines.clear();
+    options.policy_path = Some(path.clone());
+    let mut db = db();
+    index_memory(&mut db, &options).unwrap();
+    fs::remove_file(root.join("machines/machine-a/memory/manifest.json")).unwrap();
+    write_policy(&path, rule("owner_log"));
+    assert_eq!(index_memory(&mut db, &options).unwrap().unavailable, 1);
+    assert_eq!(scoped_hits(&db, "scope transition", SearchScope::Fleet), 0);
+    assert!(
+        search(
+            &db,
+            &SearchRequest {
+                query: "scope transition",
+                kind: Some("memory"),
+                scope: SearchScope::FleetAndOwnerLog,
+                ..Default::default()
+            }
+        )
+        .is_err()
+    );
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM documents WHERE kind='memory'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        0
+    );
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM documents_owner_log_fts", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    let scopes: Vec<String> = db
+        .prepare("SELECT scope FROM source_cursors WHERE source_kind='memory'")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(scopes, vec!["owner_log"]);
+    write_policy(&path, rule("deny"));
+    assert_eq!(index_memory(&mut db, &options).unwrap().unavailable, 0);
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM source_cursors WHERE source_kind='memory'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        0
+    );
+    write_policy(&path, rule("owner_log"));
+    manifest(
+        root,
+        &[("claude/project-a/MEMORY.md", b"phase transition private", 2)],
+    );
+    index_memory(&mut db, &options).unwrap();
+    options.allowed_received_machines = vec!["machine-a".into()];
+    options.allowed_projects = vec!["project-a".into()];
+    options.policy_path = None;
+    index_memory(&mut db, &options).unwrap();
+    assert!(
+        search(
+            &db,
+            &SearchRequest {
+                query: "phase transition",
+                kind: Some("memory"),
+                scope: SearchScope::FleetAndOwnerLog,
+                ..Default::default()
+            }
+        )
+        .is_err()
+    );
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM documents WHERE scope='owner_log'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        0
+    );
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM documents_owner_log_fts", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM source_cursors WHERE source_kind='memory' AND scope='owner_log'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        0
+    );
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM source_cursors WHERE source_kind='memory' AND scope='fleet'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        1
+    );
+    assert_eq!(scoped_hits(&db, "phase transition", SearchScope::Fleet), 1);
+
+    options.allowed_received_machines.clear();
+    options.allowed_projects.clear();
+    index_memory(&mut db, &options).unwrap();
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM source_cursors WHERE source_kind='memory'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        0
+    );
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM documents WHERE kind='memory'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        0
+    );
+}
+
+#[test]
+fn local_policy_uses_local_origin_and_marks_missing_home_unavailable() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let home = root.join("claude-home");
+    let file = home.join("projects/project-a/memory/MEMORY.md");
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::write(&file, "local classification phrase").unwrap();
+    let path = root.join("policy.json");
+    write_policy(
+        &path,
+        json!([{"origin_kind":"local","origin":"device-a","harness":"claude","project":"project-a","scope":"owner_log"}]),
+    );
+    let mut options = MemoryOptions {
+        policy_path: Some(path),
+        local_origin: Some("device-a".into()),
+        local_host: "machine-a".into(),
+        local_claude_dirs: vec![home],
+        ..Default::default()
+    };
+    let mut db = db();
+    index_memory(&mut db, &options).unwrap();
+    assert_eq!(
+        scoped_hits(&db, "local classification", SearchScope::Fleet),
+        0
+    );
+    assert_eq!(
+        scoped_hits(&db, "local classification", SearchScope::FleetAndOwnerLog),
+        1
+    );
+    options.local_claude_dirs.clear();
+    assert_eq!(index_memory(&mut db, &options).unwrap().unavailable, 1);
+    assert_eq!(
+        db.query_row(
+            "SELECT state FROM source_cursors WHERE source_kind='memory' AND scope='owner_log'",
+            [],
+            |r| r.get::<_, String>(0)
+        )
+        .unwrap(),
+        "unavailable"
+    );
+    assert!(db.query_row("SELECT received_cursor IS NULL AND received_at_ms IS NULL FROM source_cursors WHERE source_kind='memory' AND scope='owner_log'", [], |r| r.get::<_, bool>(0)).unwrap());
+}
+
+#[test]
+fn local_policy_defaults_origin_to_local_host() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let home = root.join("claude-home");
+    let file = home.join("projects/project-a/memory/MEMORY.md");
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::write(&file, "host fallback phrase").unwrap();
+    let path = root.join("policy.json");
+    write_policy(
+        &path,
+        json!([{"origin_kind":"local","origin":"machine-a","harness":"claude","project":"project-a","scope":"owner_log"}]),
+    );
+    let mut db = db();
+    let options = MemoryOptions {
+        policy_path: Some(path),
+        local_host: "machine-a".into(),
+        local_claude_dirs: vec![home],
+        ..Default::default()
+    };
+    index_memory(&mut db, &options).unwrap();
+    assert_eq!(
+        scoped_hits(&db, "host fallback", SearchScope::FleetAndOwnerLog),
+        1
+    );
+}
+
+#[test]
+fn policy_unchanged_fast_path_and_digest_invalidation() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    manifest(
+        root,
+        &[("claude/project-a/MEMORY.md", b"fast path phrase", 1)],
+    );
+    let path = root.join("policy.json");
+    let base = json!([{"origin_kind":"received","origin":"machine-a","harness":"claude","project":"project-a","scope":"fleet"}]);
+    write_policy(&path, base.clone());
+    let mut options = received(root, &[]);
+    options.allowed_received_machines.clear();
+    options.policy_path = Some(path.clone());
+    let mut db = db();
+    index_memory(&mut db, &options).unwrap();
+    db.execute(
+        "UPDATE source_cursors SET indexed_at_ms=7 WHERE source_kind='memory'",
+        [],
+    )
+    .unwrap();
+    index_memory(&mut db, &options).unwrap();
+    assert_eq!(
+        db.query_row(
+            "SELECT indexed_at_ms FROM source_cursors WHERE source_kind='memory'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        7
+    );
+    let old_cursor: String = db
+        .query_row(
+            "SELECT received_cursor FROM source_cursors WHERE source_kind='memory'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    write_policy(
+        &path,
+        json!([
+            {"origin_kind":"received","origin":"machine-a","harness":"claude","project":"project-a","scope":"fleet"},
+            {"origin_kind":"received","origin":"machine-a","harness":"claude","project":"project-a","file":"MEMORY.md","scope":"owner_log"}
+        ]),
+    );
+    index_memory(&mut db, &options).unwrap();
+    let cursor: String = db.query_row("SELECT received_cursor FROM source_cursors WHERE scope='fleet' AND source_kind='memory'", [], |r| r.get(0)).unwrap();
+    assert_ne!(cursor, old_cursor);
 }
 
 #[test]
