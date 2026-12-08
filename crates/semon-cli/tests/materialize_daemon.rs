@@ -320,6 +320,78 @@ fn debounce_coalesces_pushes_and_a_wake_during_work_gets_another_pass() {
 }
 
 #[test]
+fn watch_pass_gives_each_origin_one_batch_and_defers_compaction_when_partial() {
+    let peer = "machine-bbbbbbbbbbbbbbbb";
+    for bounded_input in [false, true] {
+        let home = fixture::Fixture::new();
+        home.write("empty-proc/sys/kernel/hostname", b"fixture-local\n");
+        let receiver = receiver(
+            &home,
+            serde_json::json!([
+                {"id": REMOTE, "directory": REMOTE},
+                {"id": peer, "directory": peer},
+            ]),
+        );
+        let log = "projects/fixture/00000000-0000-4000-8000-000000000001.jsonl";
+        let transcript = fs::read(home.claude.join(log)).unwrap();
+        for (id, identity) in [(REMOTE, "a"), (peer, "b")] {
+            let facts = semon_sessions::Facts {
+                version: semon_sessions::FACTS_VERSION,
+                hostname: format!("fixture-{identity}"),
+                host_id: Some(format!("host-id:{}", identity.repeat(64))),
+                ..Default::default()
+            };
+            let remote = format!("received/machines/{id}");
+            home.write(
+                &format!("{remote}/facts.json"),
+                &serde_json::to_vec(&facts).unwrap(),
+            );
+            home.write(&format!("{remote}/claude/{log}"), &transcript);
+        }
+
+        let mut command = command(&home, &receiver);
+        if bounded_input {
+            command.args(["--batch-sessions", "1", "--batch-steps", "1"]);
+        }
+        let daemon = Daemon::start(command, &home.root);
+        daemon.wait_for(SESSIONS_FINISHED);
+        if bounded_input {
+            daemon.wait_for(SESSIONS_FINISHED);
+        }
+        let store = home.root.join("state/analytics-store");
+        let manifest = semon_asi::read_manifest(&store).unwrap().unwrap();
+        assert!(
+            semon_asi::store::MaterializeWatermark::matched(&store, &manifest)
+                .unwrap()
+                .is_some(),
+            "{}",
+            daemon.output()
+        );
+        let output = daemon.terminate();
+        if bounded_input {
+            assert!(
+                output.contains("compaction_deferred batches=3 more_work=true"),
+                "{output}"
+            );
+            assert!(
+                output.contains("status=partial batches=3 more_work=true skipped=0"),
+                "{output}"
+            );
+            assert!(
+                output.contains("status=complete batches=1 more_work=false skipped=0"),
+                "{output}"
+            );
+        } else {
+            assert!(
+                output.contains("status=complete batches=3 more_work=false skipped=0"),
+                "{output}"
+            );
+            assert!(!output.contains("more_work=true"), "{output}");
+        }
+    }
+}
+
+#[test]
 fn term_interrupts_the_writer_lock_wait() {
     let home = fixture::Fixture::new();
     let lock =

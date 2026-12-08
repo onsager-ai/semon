@@ -24,6 +24,25 @@ use semon_sessions::{
 
 use crate::{MaterializeArgs, drain_warehouse, interrupt, sd_notify::Notifier, thermal::Thermal};
 
+const WATCH_COMPACTION_DEFER_MAX: Duration = Duration::from_secs(15 * 60);
+
+struct WatchCompactionGate {
+    last_compaction: Instant,
+}
+
+impl WatchCompactionGate {
+    fn deferred_for(&self, now: Instant, more_work: bool) -> Option<Duration> {
+        let elapsed = now.duration_since(self.last_compaction);
+        (more_work && elapsed < WATCH_COMPACTION_DEFER_MAX).then_some(elapsed)
+    }
+
+    fn record(&mut self, now: Instant, result: &semon_asi::Result<Option<u64>>) {
+        if result.is_ok() {
+            self.last_compaction = now;
+        }
+    }
+}
+
 pub(crate) struct WatchOptions {
     pub debounce: Duration,
     pub poll: Duration,
@@ -163,7 +182,7 @@ pub(crate) fn run_received(
     } else {
         let as_of_ms = SystemClock.now_ms();
         let mut status = None;
-        run.sessions(&stop, None, None, &mut BTreeSet::new(), &mut status)?;
+        run.sessions(&stop, None, None, None, &mut BTreeSet::new(), &mut status)?;
         let complete_at = status
             .filter(|(_, more, skipped)| !more && skipped.is_empty())
             .map(|_| as_of_ms);
@@ -570,6 +589,9 @@ impl Materialization<'_> {
         progress: &mut WatchProgress,
     ) -> Result<(), String> {
         let started = Instant::now();
+        let mut compaction = WatchCompactionGate {
+            last_compaction: started,
+        };
         let wake_path = self
             .machines
             .as_ref()
@@ -687,6 +709,7 @@ impl Materialization<'_> {
                     stop,
                     Some(&retirement),
                     Some(progress),
+                    Some(&mut compaction),
                     &mut warned,
                     &mut last_status,
                 )?;
@@ -827,6 +850,7 @@ impl Materialization<'_> {
         stop: &Stop,
         retirement: Option<&RetirementDeadline>,
         mut progress: Option<&mut WatchProgress>,
+        compaction: Option<&mut WatchCompactionGate>,
         warned: &mut BTreeSet<String>,
         last_status: &mut Option<PassStatus>,
     ) -> Result<bool, String> {
@@ -906,11 +930,20 @@ impl Materialization<'_> {
                 write_metadata(&lock)?;
             }
         }
-        if !stop.is_stopped()
+        let can_compact = !stop.is_stopped()
             && args
                 .max_wall_time
-                .is_none_or(|limit| started.elapsed() < limit)
+                .is_none_or(|limit| started.elapsed() < limit);
+        if can_compact
+            && let Some(elapsed) = compaction
+                .as_ref()
+                .and_then(|gate| gate.deferred_for(Instant::now(), more_work))
         {
+            println!(
+                "semon analytics materialize: compaction_deferred batches={batches} more_work=true since_last_compaction_secs={}",
+                elapsed.as_secs()
+            );
+        } else if can_compact {
             let control = work_control(stop, progress, "compacting analytics partitions".into());
             // Keep ordinary maintenance on idle one-shots. Coalesce small
             // cold partitions during publication or periodic watch passes.
@@ -936,6 +969,9 @@ impl Materialization<'_> {
                 cancelled,
                 || control.tick(),
             );
+            if let Some(gate) = compaction {
+                gate.record(Instant::now(), &result);
+            }
             if let Err(error) = result
                 && !matches!(error, semon_asi::Error::WriterBusy)
             {
@@ -1497,12 +1533,11 @@ fn drain_targets<'a>(
         retirement,
         mut progress,
     } = options;
-    let max_batches = if args.watch.is_some() {
-        Some(NonZeroUsize::MIN)
-    } else {
-        args.max_batches
-    };
-    let rotate = targets.len() > 1 && (max_batches.is_some() || args.max_wall_time.is_some());
+    let watch = args.watch.is_some();
+    let max_batches = args.max_batches.filter(|_| !watch);
+    let bounded_batches = watch || max_batches.is_some();
+    let initial_origins = targets.len();
+    let rotate = initial_origins > 1 && (bounded_batches || args.max_wall_time.is_some());
     if rotate {
         targets.sort_unstable_by_key(Target::key);
         if let Some(last_served) = semon_asi::store::read_received_rotation(root)
@@ -1516,7 +1551,10 @@ fn drain_targets<'a>(
     let mut batches = 0;
     let mut first = true;
     let mut last_served = None;
-    while let Some(mut target) = targets.pop_front() {
+    let mut visited = 0;
+    while (!watch || visited < initial_origins)
+        && let Some(mut target) = targets.pop_front()
+    {
         let max_wall_time = args
             .max_wall_time
             .map(|limit| limit.saturating_sub(started.elapsed()));
@@ -1526,6 +1564,7 @@ fn drain_targets<'a>(
             return Ok((batches, true, last_served));
         }
         first = false;
+        visited += usize::from(watch);
         let index = semon_sessions::analytics_index_path(&target.options.cache);
         let machine = target.key();
         let control = work_control(
@@ -1572,7 +1611,7 @@ fn drain_targets<'a>(
         config.compact_after_publish = false;
         // A bounded pass gives each origin one batch before returning to an
         // unfinished origin. The global budget counts only input batches.
-        config.max_batches = max_batches.map(|_| NonZeroUsize::MIN);
+        config.max_batches = bounded_batches.then_some(NonZeroUsize::MIN);
         config.max_wall_time = args
             .max_wall_time
             .map(|limit| limit.saturating_sub(started.elapsed()));
@@ -1597,12 +1636,51 @@ fn drain_targets<'a>(
             last_served = Some(machine);
         }
     }
+    if watch && !targets.is_empty() && !stop.is_stopped() {
+        return Ok((batches, true, last_served));
+    }
     Ok((batches, false, None))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn watch_compaction_defers_only_while_work_remains_before_the_deadline() {
+        let started = Instant::now();
+        let gate = WatchCompactionGate {
+            last_compaction: started,
+        };
+        let before_deadline = WATCH_COMPACTION_DEFER_MAX - Duration::from_secs(1);
+        assert_eq!(
+            gate.deferred_for(started + before_deadline, true),
+            Some(before_deadline)
+        );
+        assert_eq!(gate.deferred_for(started + before_deadline, false), None);
+        assert_eq!(
+            gate.deferred_for(started + WATCH_COMPACTION_DEFER_MAX, true),
+            None
+        );
+    }
+
+    #[test]
+    fn watch_compaction_restarts_the_window_only_after_success() {
+        let started = Instant::now();
+        let mut gate = WatchCompactionGate {
+            last_compaction: started,
+        };
+        let deadline = started + WATCH_COMPACTION_DEFER_MAX;
+        gate.record(deadline, &Err(semon_asi::Error::WriterBusy));
+        assert_eq!(gate.deferred_for(deadline, true), None);
+
+        gate.record(deadline, &Ok(None));
+        assert_eq!(gate.deferred_for(deadline, true), Some(Duration::ZERO));
+        assert_eq!(
+            gate.deferred_for(deadline + WATCH_COMPACTION_DEFER_MAX, true),
+            None
+        );
+    }
 
     #[test]
     fn standalone_telemetry_makes_the_session_poll_ready_immediately() {
