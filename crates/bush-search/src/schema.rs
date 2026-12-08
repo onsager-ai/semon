@@ -266,7 +266,7 @@ fn remove_old_fts(tx: &Transaction<'_>, key: &str) -> rusqlite::Result<()> {
     Ok(())
 }
 
-fn delete(tx: &Transaction<'_>, key: &str) -> rusqlite::Result<()> {
+pub(crate) fn delete(tx: &Transaction<'_>, key: &str) -> rusqlite::Result<()> {
     let key = redact_metadata(key);
     remove_old_fts(tx, &key)?;
     tx.execute("DELETE FROM documents WHERE source_key=?1", [&key])?;
