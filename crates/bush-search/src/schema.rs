@@ -127,7 +127,7 @@ pub fn initialize(conn: &mut Connection) -> Result<()> {
                 position TEXT NOT NULL
             ) STRICT;
             CREATE INDEX transcript_carrier ON transcript_progress(carrier);
-            PRAGMA user_version = 1;",
+            PRAGMA user_version = 2;",
         )?;
     } else {
         verify_schema(version)?;
@@ -137,7 +137,7 @@ pub fn initialize(conn: &mut Connection) -> Result<()> {
 }
 
 fn verify_schema(version: i64) -> io::Result<()> {
-    if version == 1 {
+    if version == 2 {
         Ok(())
     } else {
         Err(io::Error::other(

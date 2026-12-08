@@ -4,7 +4,7 @@ use std::{
     fs::{self, OpenOptions},
     io::{Read, Write},
     net::{Shutdown, SocketAddr, TcpStream},
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::{Arc, mpsc},
     thread,
@@ -505,6 +505,197 @@ fn live_owner_log_privacy_flip_blocks_combined_search_until_reconciled() {
 }
 
 #[test]
+fn live_memory_policy_change_fails_closed_until_reindexed() {
+    use bush_search::memory::{MemoryOptions, index_memory};
+
+    let fixture = Fixture::new(Some("full"));
+    let policy_dir = fixture.root.join("private-policy");
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&policy_dir)
+        .unwrap();
+    let policy_path = policy_dir.join("search-policy.json");
+    let policy_json = json!({"version":1,"default_scope":"deny","rules":[
+        {"origin":"machine-a","harness":"claude","project":"project-a","scope":"fleet"}
+    ]});
+    fs::write(&policy_path, policy_json.to_string()).unwrap();
+    fs::set_permissions(&policy_path, fs::Permissions::from_mode(0o600)).unwrap();
+    let mut config: Value = serde_json::from_slice(&fs::read(&fixture.config).unwrap()).unwrap();
+    config["memory_policy"] = json!(policy_path);
+    write_config(&fixture.config, &config);
+
+    let memory_root = fixture.root.join("memory-received");
+    let memory_dir = memory_root.join("machines/machine-a/memory");
+    fs::create_dir_all(memory_dir.join("claude/project-a")).unwrap();
+    let contents = b"unique memory policy needle";
+    fs::write(memory_dir.join("claude/project-a/MEMORY.md"), contents).unwrap();
+    fs::write(memory_dir.join("manifest.json"), json!({"version":1,"generated_at":"2026-12-09T00:00:00Z","redactor_version":1,"entries":[{"path":"claude/project-a/MEMORY.md","sha256":hex::encode(Sha256::digest(contents)),"bytes":contents.len(),"mtime_ms":1}]}).to_string()).unwrap();
+    let mut db = schema::open(&fixture.db).unwrap();
+    index_memory(
+        &mut db,
+        &MemoryOptions {
+            policy_path: Some(policy_path.clone()),
+            received_dir: Some(memory_root.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let transcript = source("transcript-fixture", "fixture-host", Corpus::Fleet, 10);
+    schema::apply_batch(
+        &mut db,
+        &transcript,
+        &[document(
+            "transcript-fixture",
+            "assistant",
+            "unique transcript policy needle",
+            1,
+        )],
+        &[],
+    )
+    .unwrap();
+    db.execute("INSERT INTO source_cursors(source_id,host,source_kind,scope,state,received_cursor,indexed_cursor) VALUES('owner-ready','owner-host','owner_log','owner_log','ready','ready','ready')", []).unwrap();
+    drop(db);
+
+    let addr = fixture.start();
+    assert_eq!(
+        get(addr, "q=unique&kind=memory&scope=fleet", FLEET).status,
+        200
+    );
+    assert_eq!(
+        get(
+            addr,
+            "q=unique&kind=memory&scope=fleet_and_owner_log",
+            OWNER
+        )
+        .status,
+        200
+    );
+    let db = schema::open(&fixture.db).unwrap();
+    db.execute("INSERT INTO source_cursors(source_id,host,source_kind,scope,state) VALUES('owner-memory-unavailable','machine-a','memory','owner_log','unavailable')", []).unwrap();
+    drop(db);
+    assert_eq!(
+        get(addr, "status=1", FLEET).json()["hosts"]["machine-a"]["sources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["scope"] == "fleet" && s["source_kind"] == "memory")
+            .unwrap()["state"],
+        "ready",
+    );
+    assert!(get(addr, "status=1", FLEET).json()["hosts"]["machine-a"]["index_as_of"].is_number());
+    let mcp = rpc(
+        addr,
+        OWNER,
+        "tools/call",
+        json!({"name":"search","arguments":{"query":"unique","kind":"memory","scope":"fleet"}}),
+    );
+    assert!(
+        mcp["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("unique memory policy needle")
+    );
+
+    // A valid edit that changes the fleet grant fails closed until reindexing.
+    let changed_policy = json!({"version":1,"default_scope":"deny","rules":[
+        {"origin":"machine-a","harness":"claude","project":"project-a","scope":"deny"}
+    ]});
+    fs::write(&policy_path, changed_policy.to_string()).unwrap();
+    assert_eq!(
+        get(addr, "q=unique&kind=memory&scope=fleet", FLEET).status,
+        503
+    );
+    let mixed = get(addr, "q=unique&scope=fleet", FLEET);
+    assert_eq!(mixed.status, 200);
+    assert_eq!(mixed.json()["total"], 1);
+    assert!(mixed.json()["index_as_of"].get("machine-a").is_none());
+    fs::write(&policy_path, policy_json.to_string()).unwrap();
+    let mut db = schema::open(&fixture.db).unwrap();
+    index_memory(
+        &mut db,
+        &MemoryOptions {
+            policy_path: Some(policy_path.clone()),
+            received_dir: Some(memory_root.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    drop(db);
+
+    fs::write(&policy_path, b"broken").unwrap();
+    assert_eq!(
+        get(addr, "q=unique&kind=memory&scope=fleet", FLEET).status,
+        503
+    );
+    assert_eq!(
+        get(
+            addr,
+            "q=unique&kind=memory&scope=fleet_and_owner_log",
+            OWNER
+        )
+        .status,
+        503
+    );
+    let mixed = get(addr, "q=unique&scope=fleet", FLEET);
+    assert_eq!(mixed.status, 200);
+    assert_eq!(mixed.json()["total"], 1);
+    let mcp = rpc(
+        addr,
+        OWNER,
+        "tools/call",
+        json!({"name":"search","arguments":{"query":"unique","kind":"memory","scope":"fleet_and_owner_log"}}),
+    );
+    assert_eq!(mcp["error"]["code"], -32603);
+    let status = get(addr, "status=1", FLEET).json();
+    assert_eq!(
+        status["hosts"]["machine-a"]["sources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["source_kind"] == "memory")
+            .unwrap()["state"],
+        "unavailable"
+    );
+    assert_eq!(status["hosts"]["machine-a"]["lag_secs"], Value::Null);
+    assert_eq!(status["hosts"]["machine-a"]["index_as_of"], Value::Null);
+
+    fs::write(&policy_path, policy_json.to_string()).unwrap();
+    let mut db = schema::open(&fixture.db).unwrap();
+    index_memory(
+        &mut db,
+        &MemoryOptions {
+            policy_path: Some(policy_path.clone()),
+            received_dir: Some(memory_root.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        get(addr, "q=unique&kind=memory&scope=fleet", FLEET).status,
+        200
+    );
+
+    config.as_object_mut().unwrap().remove("memory_policy");
+    write_config(&fixture.config, &config);
+    let mut options = ServeOptions::new(fixture.root.join("received-no-policy"));
+    options.listen.set_port(0);
+    let no_policy_addr = start(
+        Server::bind(&options)
+            .unwrap()
+            .with_search(&fixture.config)
+            .unwrap(),
+    );
+    assert_eq!(
+        get(no_policy_addr, "q=unique&kind=memory&scope=fleet", FLEET).status,
+        503
+    );
+    assert_eq!(
+        get(no_policy_addr, "q=unique&scope=fleet", FLEET).json()["total"],
+        1
+    );
+}
+
+#[test]
 fn full_configuration_requires_nonempty_owner_log_path() {
     let fixture = Fixture::new(None);
     let original: Value = serde_json::from_slice(&fs::read(&fixture.config).unwrap()).unwrap();
@@ -569,7 +760,6 @@ fn configuration_rejects_unknown_fields_scopes_and_unsafe_files() {
     let link = fixture.root.join("link.json");
     std::os::unix::fs::symlink(&fixture.config, &link).unwrap();
     assert!(fixture.server().with_search(&link).is_err());
-    use std::os::unix::fs::PermissionsExt;
     fs::set_permissions(&fixture.config, fs::Permissions::from_mode(0o644)).unwrap();
     assert!(fixture.server().with_search(&fixture.config).is_err());
 }

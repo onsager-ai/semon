@@ -3,7 +3,7 @@ use std::{
     cmp::Ordering,
     collections::{BTreeMap, BTreeSet},
     fs::{self, OpenOptions},
-    io,
+    io::{self, Read},
     path::Path,
 };
 
@@ -154,6 +154,162 @@ pub fn read_private_json<T: serde::de::DeserializeOwned>(path: &Path) -> io::Res
     }
     serde_json::from_reader(file)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid owner-log config JSON"))
+}
+
+/// Reads a private configuration file from a private, non-symlinked directory.
+pub fn read_private_json_in_private_dir<T: serde::de::DeserializeOwned>(
+    path: &Path,
+) -> io::Result<T> {
+    const CAP: u64 = 1024 * 1024;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "private config requires a parent directory",
+            )
+        })?;
+    let name = path
+        .file_name()
+        .filter(|n| *n != ".." && *n != ".")
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "private config requires a file name",
+            )
+        })?;
+    #[cfg(unix)]
+    {
+        use std::{
+            ffi::CString,
+            os::fd::{AsRawFd, FromRawFd},
+            os::unix::fs::{MetadataExt, OpenOptionsExt},
+            path::PathBuf,
+        };
+        let name = CString::new(name.as_encoded_bytes())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid config filename"))?;
+        #[cfg(target_os = "macos")]
+        let parent = {
+            let text = parent.to_string_lossy();
+            if text == "/tmp"
+                || text.starts_with("/tmp/")
+                || text == "/var"
+                || text.starts_with("/var/")
+            {
+                PathBuf::from("/private").join(parent.strip_prefix("/").unwrap())
+            } else {
+                parent.to_path_buf()
+            }
+        };
+        let mut current = PathBuf::new();
+        for component in parent.components() {
+            match component {
+                std::path::Component::RootDir | std::path::Component::Prefix(_) => {
+                    current.push(component.as_os_str())
+                }
+                std::path::Component::CurDir => {}
+                std::path::Component::Normal(part) => {
+                    current.push(part);
+                    let md = fs::symlink_metadata(&current)?;
+                    if md.file_type().is_symlink() || !md.is_dir() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            "config parent contains a symlink or non-directory",
+                        ));
+                    }
+                }
+                std::path::Component::ParentDir => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "parent component in config path",
+                    ));
+                }
+            }
+        }
+        let mut options = OpenOptions::new();
+        options.read(true).custom_flags(
+            libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        );
+        let dir = options.open(parent)?;
+        let dir_md = dir.metadata()?;
+        if !dir_md.is_dir()
+            || dir_md.uid() != unsafe { libc::geteuid() }
+            || dir_md.mode() & 0o077 != 0
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "config parent must be owned and private",
+            ));
+        }
+        let fd = unsafe {
+            libc::openat(
+                dir.as_raw_fd(),
+                name.as_ptr(),
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let file = unsafe { fs::File::from_raw_fd(fd) };
+        let md = file.metadata()?;
+        if !md.is_file()
+            || md.uid() != unsafe { libc::geteuid() }
+            || md.mode() & 0o077 != 0
+            || md.len() > CAP
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "config file must be owned, private, and within size limit",
+            ));
+        }
+        let mut bytes = Vec::with_capacity(md.len() as usize);
+        file.take(CAP + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > CAP {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "config exceeds size limit",
+            ));
+        }
+        serde_json::from_slice(&bytes)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid config JSON"))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = name;
+        if path
+            .components()
+            .any(|c| c == std::path::Component::ParentDir)
+            || !fs::symlink_metadata(parent)?.is_dir()
+            || fs::symlink_metadata(parent)?.file_type().is_symlink()
+            || fs::symlink_metadata(path)?.file_type().is_symlink()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid config path",
+            ));
+        }
+        let md = fs::metadata(path)?;
+        if !md.is_file() || md.len() > CAP {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "invalid config file",
+            ));
+        }
+        let mut bytes = Vec::with_capacity(md.len() as usize);
+        fs::File::open(path)?
+            .take(CAP + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > CAP {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "config exceeds size limit",
+            ));
+        }
+        serde_json::from_slice(&bytes)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid config JSON"))
+    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -635,6 +791,37 @@ fn card_answer(payload: &Value, turn: &Value) -> Option<(String, CardAnswer)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn private_json_in_private_directory_checks_directory_and_file_custody() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("private");
+        fs::create_dir(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let path = dir.join("config.json");
+        fs::write(&path, br#"{"ok":true}"#).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let value: serde_json::Value = read_private_json_in_private_dir(&path).unwrap();
+        assert_eq!(value["ok"], true);
+
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(read_private_json_in_private_dir::<serde_json::Value>(&path).is_err());
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(read_private_json_in_private_dir::<serde_json::Value>(&path).is_err());
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let link = dir.join("linked.json");
+        symlink(&path, &link).unwrap();
+        assert!(read_private_json_in_private_dir::<serde_json::Value>(&link).is_err());
+        let dir_link = root.path().join("linked-dir");
+        symlink(&dir, &dir_link).unwrap();
+        assert!(
+            read_private_json_in_private_dir::<serde_json::Value>(&dir_link.join("config.json"))
+                .is_err()
+        );
+    }
     use serde_json::json;
 
     const RECENT: &str = "2026-01-09T00:00:00Z";

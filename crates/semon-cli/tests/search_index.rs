@@ -269,7 +269,14 @@ fn refuses_empty_or_duplicate_kb_dir() {
 fn memory_policy_cli_is_opt_in_and_exclusive_with_legacy_selection() {
     let root = tempfile::tempdir().unwrap();
     let db = root.path().join("index/search.sqlite3");
-    let policy = root.path().join("policy.json");
+    let policy_dir = root.path().join("policy-dir");
+    fs::create_dir(&policy_dir).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&policy_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let policy = policy_dir.join("policy.json");
     fs::write(
         &policy,
         br#"{"version":1,"default_scope":"deny","rules":[]}"#,
@@ -338,13 +345,9 @@ fn memory_policy_cli_is_opt_in_and_exclusive_with_legacy_selection() {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&policy, fs::Permissions::from_mode(0o600)).unwrap();
     }
-    let local = root.path().join("claude");
-    fs::create_dir_all(&local).unwrap();
     let output = run(&[
         "--memory-policy",
         policy.to_str().unwrap(),
-        "--local-claude-memory-dir",
-        local.to_str().unwrap(),
         "--once",
         "--thermal-sensor",
         "off",
@@ -354,6 +357,63 @@ fn memory_policy_cli_is_opt_in_and_exclusive_with_legacy_selection() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+#[test]
+fn broken_startup_policy_marks_existing_memory_cursors_unavailable() {
+    let root = tempfile::tempdir().unwrap();
+    let db = root.path().join("index/search.sqlite3");
+    let policy_dir = root.path().join("policy-dir");
+    fs::create_dir(&policy_dir).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&policy_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let policy = policy_dir.join("policy.json");
+    fs::write(
+        &policy,
+        br#"{"version":1,"default_scope":"deny","rules":[]}"#,
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&policy, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let run = |path: &std::path::Path| {
+        Command::new(env!("CARGO_BIN_EXE_semon"))
+            .args(["search-index", "--db"])
+            .arg(&db)
+            .args(["--once", "--thermal-sensor", "off", "--memory-policy"])
+            .arg(path)
+            .output()
+            .unwrap()
+    };
+    assert!(run(&policy).status.success());
+    let conn = Connection::open(&db).unwrap();
+    conn.execute("INSERT INTO source_cursors(source_id,host,source_kind,scope,state,indexed_cursor) VALUES('memory:received:machine-a','machine-a','memory','fleet','ready','rev-1')", []).unwrap();
+    drop(conn);
+
+    fs::write(&policy, b"broken").unwrap();
+    assert!(!run(&policy).status.success());
+    let conn = schema::open_read_only(&db).unwrap();
+    let memory: String = conn
+        .query_row(
+            "SELECT state FROM source_cursors WHERE source_kind='memory' AND scope='fleet'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let policy: String = conn
+        .query_row(
+            "SELECT state FROM source_cursors WHERE source_kind='memory_policy' AND scope='fleet'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(memory, "unavailable");
+    assert_eq!(policy, "unavailable");
 }
 
 #[test]
@@ -517,7 +577,7 @@ fn daemon_reports_ready_indexing_idle_and_stopping() {
 }
 
 #[test]
-fn once_indexes_received_and_local_claude_memory() {
+fn once_indexes_received_memory() {
     let root = tempfile::tempdir().unwrap();
     let received = root.path().join("received");
     let memory = received.join("machines/machine-a/memory");
@@ -528,10 +588,6 @@ fn once_indexes_received_and_local_claude_memory() {
         "version":1,"generated_at":"2026-12-08T00:00:00Z","redactor_version":1,
         "entries":[{"path":"claude/project-a/NOTE.md","sha256":"38d154d4da0e07d4d299c1c4f45ee5ee10fd756c8e11d9e538a0d997722b55ac","bytes":received_body.len(),"mtime_ms":1}]
     })).unwrap()).unwrap();
-    let home = root.path().join("local-claude");
-    let local = home.join("projects/project-a/memory");
-    fs::create_dir_all(&local).unwrap();
-    fs::write(local.join("LOCAL.md"), "local memory phrase").unwrap();
     let db = root.path().join("index/search.sqlite3");
     let output = Command::new(env!("CARGO_BIN_EXE_semon"))
         .args(["search-index", "--db"])
@@ -543,8 +599,6 @@ fn once_indexes_received_and_local_claude_memory() {
             "machine-a",
             "--memory-project=project-a",
         ])
-        .arg("--local-claude-memory-dir")
-        .arg(&home)
         .args(["--once", "--thermal-sensor", "off"])
         .output()
         .unwrap();
@@ -555,21 +609,19 @@ fn once_indexes_received_and_local_claude_memory() {
     );
     assert!(String::from_utf8_lossy(&output.stdout).contains("search index: indexed="));
     let conn = schema::open_read_only(&db).unwrap();
-    for phrase in ["receiver", "local"] {
-        assert_eq!(
-            search(
-                &conn,
-                &SearchRequest {
-                    query: phrase,
-                    kind: Some("memory"),
-                    ..Default::default()
-                }
-            )
-            .unwrap()
-            .total,
-            1
-        );
-    }
+    assert_eq!(
+        search(
+            &conn,
+            &SearchRequest {
+                query: "receiver",
+                kind: Some("memory"),
+                ..Default::default()
+            }
+        )
+        .unwrap()
+        .total,
+        1
+    );
 }
 
 #[test]
@@ -583,8 +635,6 @@ fn rejects_empty_and_unsafe_memory_flags() {
         vec!["--memory-project", ""],
         vec!["--memory-project", "../private"],
         vec!["--memory-project", ".hidden"],
-        vec!["--local-claude-memory-dir="],
-        vec!["--local-claude-memory-dir", ""],
     ] {
         let output = Command::new(env!("CARGO_BIN_EXE_semon"))
             .arg("search-index")

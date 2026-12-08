@@ -2,7 +2,6 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs,
     io::{self, Read},
     path::{Component, Path, PathBuf},
     time::SystemTime,
@@ -22,37 +21,18 @@ use crate::{
 const MAX_FILE: u64 = 4 * 1024 * 1024;
 const MAX_MANIFEST: u64 = 1024 * 1024;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct MemoryOptions {
     pub policy_path: Option<PathBuf>,
     pub received_dir: Option<PathBuf>,
     pub allowed_received_machines: Vec<String>,
     pub exclude_machines: Vec<String>,
-    pub local_claude_dirs: Vec<PathBuf>,
-    pub local_host: String,
-    pub local_origin: Option<String>,
     pub allowed_projects: Vec<String>,
-}
-
-impl Default for MemoryOptions {
-    fn default() -> Self {
-        Self {
-            policy_path: None,
-            received_dir: None,
-            allowed_received_machines: Vec::new(),
-            exclude_machines: Vec::new(),
-            local_claude_dirs: Vec::new(),
-            local_host: "localhost".into(),
-            local_origin: None,
-            allowed_projects: Vec::new(),
-        }
-    }
 }
 
 #[derive(Debug, Deserialize, serde::Serialize, Clone, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(deny_unknown_fields)]
 struct PolicyRule {
-    origin_kind: String,
     origin: String,
     harness: String,
     project: String,
@@ -76,7 +56,7 @@ pub struct MemoryPolicy {
 
 impl MemoryPolicy {
     pub fn load(path: &Path) -> io::Result<Self> {
-        let policy: PolicyFile = semon_sessions::owner_log::read_private_json(path)?;
+        let policy: PolicyFile = semon_sessions::owner_log::read_private_json_in_private_dir(path)?;
         if policy.version != 1 || policy.default_scope != "deny" {
             return Err(invalid(
                 "unsupported memory policy version or default scope",
@@ -84,16 +64,7 @@ impl MemoryPolicy {
         }
         let mut seen = BTreeSet::new();
         for rule in &policy.rules {
-            if !matches!(rule.origin_kind.as_str(), "received" | "local")
-                || (rule.origin_kind == "received"
-                    && !semon_sessions::is_machine_name(&rule.origin))
-                || (rule.origin_kind == "local"
-                    && (rule.origin.is_empty()
-                        || rule.origin.trim() != rule.origin
-                        || rule
-                            .origin
-                            .chars()
-                            .any(|c| c.is_control() || c == '/' || c == '\\')))
+            if !semon_sessions::is_machine_name(&rule.origin)
                 || rule.harness != "claude"
                 || !valid_project_slug(&rule.project)
                 || !matches!(rule.scope.as_str(), "fleet" | "owner_log" | "deny")
@@ -102,7 +73,6 @@ impl MemoryPolicy {
                     .as_ref()
                     .is_some_and(|f| !valid_path(&format!("claude/{}/{f}", rule.project)))
                 || !seen.insert((
-                    rule.origin_kind.clone(),
                     rule.origin.clone(),
                     rule.harness.clone(),
                     rule.project.clone(),
@@ -117,21 +87,21 @@ impl MemoryPolicy {
         })
     }
 
-    fn projects(&self, kind: &str, origin: &str) -> BTreeSet<String> {
+    fn projects(&self, origin: &str) -> BTreeSet<String> {
         self.rules
             .iter()
-            .filter(|r| r.origin_kind == kind && r.origin == origin)
+            .filter(|r| r.origin == origin)
             .map(|r| r.project.clone())
             .collect()
     }
 
-    fn effective_scopes(&self, kind: &str, origin: &str) -> BTreeSet<Corpus> {
+    fn effective_scopes(&self, origin: &str) -> BTreeSet<Corpus> {
         let mut scopes = BTreeSet::new();
-        for project in self.projects(kind, origin) {
+        for project in self.projects(origin) {
             let rules: Vec<_> = self
                 .rules
                 .iter()
-                .filter(|r| r.origin_kind == kind && r.origin == origin && r.project == project)
+                .filter(|r| r.origin == origin && r.project == project)
                 .collect();
             let project_scope = rules
                 .iter()
@@ -161,16 +131,14 @@ impl MemoryPolicy {
         scopes
     }
 
-    fn effective_projects(&self, kind: &str, origin: &str) -> BTreeSet<String> {
-        self.projects(kind, origin)
+    fn effective_projects(&self, origin: &str) -> BTreeSet<String> {
+        self.projects(origin)
             .into_iter()
             .filter(|project| {
                 let rules: Vec<_> = self
                     .rules
                     .iter()
-                    .filter(|r| {
-                        r.origin_kind == kind && r.origin == origin && r.project == *project
-                    })
+                    .filter(|r| r.origin == origin && r.project == *project)
                     .collect();
                 let project_scope = rules
                     .iter()
@@ -183,20 +151,7 @@ impl MemoryPolicy {
             .collect()
     }
 
-    fn digest(&self, kind: &str, origin: &str) -> String {
-        let mut relevant: Vec<_> = self
-            .rules
-            .iter()
-            .filter(|r| r.origin_kind == kind && r.origin == origin)
-            .cloned()
-            .collect();
-        relevant.sort();
-        hex::encode(Sha256::digest(
-            serde_json::to_vec(&relevant).expect("serializable policy rules"),
-        ))
-    }
-
-    fn classify(&self, kind: &str, origin: &str, path: &str) -> Option<Corpus> {
+    fn classify(&self, origin: &str, path: &str) -> Option<Corpus> {
         let mut parts = path.split('/');
         let (Some("claude"), Some(project), Some(file), None) =
             (parts.next(), parts.next(), parts.next(), parts.next())
@@ -207,8 +162,7 @@ impl MemoryPolicy {
             .rules
             .iter()
             .filter(|r| {
-                r.origin_kind == kind
-                    && r.origin == origin
+                r.origin == origin
                     && r.harness == "claude"
                     && r.project == project
                     && r.file.as_deref().is_none_or(|f| f == file)
@@ -223,6 +177,122 @@ impl MemoryPolicy {
             Some(Corpus::Fleet)
         }
     }
+
+    pub fn fleet_policy_digest(&self) -> String {
+        self.global_digest(Corpus::Fleet)
+    }
+
+    pub fn owner_policy_digest(&self) -> String {
+        self.global_digest(Corpus::OwnerLog)
+    }
+
+    pub fn origin_scope_digest(&self, origin: &str, scope: Corpus) -> String {
+        let fleet_projects: BTreeSet<_> = self
+            .projects(origin)
+            .into_iter()
+            .filter(|project| {
+                let rules: Vec<_> = self
+                    .rules
+                    .iter()
+                    .filter(|r| r.origin == origin && r.project == *project)
+                    .collect();
+                let project_scope = rules
+                    .iter()
+                    .find(|r| r.file.is_none())
+                    .map(|r| r.scope.as_str());
+                project_scope != Some("deny")
+                    && (project_scope == Some("fleet")
+                        || (project_scope != Some("owner_log")
+                            && rules.iter().any(|r| r.file.is_some() && r.scope == "fleet")))
+            })
+            .collect();
+        let mut rules: Vec<_> = self
+            .rules
+            .iter()
+            .filter(|rule| {
+                rule.origin == origin
+                    && match scope {
+                        Corpus::Fleet => fleet_projects.contains(&rule.project),
+                        Corpus::OwnerLog => {
+                            self.effective_scopes(origin).contains(&Corpus::OwnerLog)
+                        }
+                    }
+            })
+            .cloned()
+            .collect();
+        rules.sort();
+        if scope == Corpus::Fleet {
+            let projects = self.projects(origin);
+            let mut projection = Vec::new();
+            for project in &projects {
+                let project_rules: Vec<_> =
+                    rules.iter().filter(|r| r.project == *project).collect();
+                let project_scope = project_rules
+                    .iter()
+                    .find(|r| r.file.is_none())
+                    .map(|r| r.scope.as_str());
+                match project_scope {
+                    Some("fleet") => {
+                        projection.push((origin, project.as_str(), "project", "fleet"));
+                        for rule in project_rules
+                            .into_iter()
+                            .filter(|r| r.file.is_some() && r.scope != "fleet")
+                        {
+                            projection.push((
+                                origin,
+                                project.as_str(),
+                                rule.file.as_deref().unwrap(),
+                                "exclude",
+                            ));
+                        }
+                    }
+                    None => {
+                        for rule in project_rules
+                            .into_iter()
+                            .filter(|r| r.file.is_some() && r.scope == "fleet")
+                        {
+                            projection.push((
+                                origin,
+                                project.as_str(),
+                                rule.file.as_deref().unwrap(),
+                                "fleet",
+                            ));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            projection.sort();
+            return hex::encode(Sha256::digest(
+                serde_json::to_vec(&projection).expect("serializable policy projection"),
+            ));
+        }
+        hex::encode(Sha256::digest(
+            serde_json::to_vec(&rules).expect("serializable policy rules"),
+        ))
+    }
+
+    fn global_digest(&self, scope: Corpus) -> String {
+        let origins: BTreeSet<_> = self
+            .rules
+            .iter()
+            .map(|r| r.origin.as_str())
+            .filter(|origin| self.effective_scopes(origin).contains(&scope))
+            .collect();
+        let digests: Vec<_> = origins
+            .into_iter()
+            .map(|origin| (origin, self.origin_scope_digest(origin, scope)))
+            .collect();
+        hex::encode(Sha256::digest(
+            serde_json::to_vec(&digests).expect("serializable policy digests"),
+        ))
+    }
+}
+
+/// Read and validate the current policy and return its scope-specific revisions.
+pub fn verified_policy_revisions(path: &Path) -> io::Result<(String, String)> {
+    let policy = MemoryPolicy::load(path)?;
+    Ok((policy.fleet_policy_digest(), policy.owner_policy_digest()))
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -282,69 +352,29 @@ pub fn index_memory(conn: &mut Connection, options: &MemoryOptions) -> Result<Me
     let mut report = MemoryReport::default();
     let mut active = BTreeSet::new();
 
-    if !projects.is_empty() {
-        if let Some(root) = &options.received_dir {
-            for machine in &options.allowed_received_machines {
-                if !semon_sessions::is_machine_name(machine) || excluded.contains(machine) {
-                    continue;
-                }
-                let source_id = identity(&["memory", "received", machine]);
-                if !active.insert(source_id.clone()) {
-                    continue;
-                }
-                let machine_dir = root.join("machines").join(machine);
-                let host = received_hostname(&machine_dir).unwrap_or_else(|| machine.clone());
-                let snapshot = received_snapshot(&machine_dir.join("memory"), &projects);
-                match snapshot {
-                    Ok((docs, revision)) => {
-                        report.indexed += docs.len();
-                        reconcile(
-                            conn, &source_id, &host, machine, "received", &revision, docs,
-                        )?;
-                    }
-                    Err(_) => {
-                        unavailable(conn, &source_id, &host)?;
-                        report.unavailable += 1;
-                    }
-                }
+    if !projects.is_empty()
+        && let Some(root) = &options.received_dir
+    {
+        for machine in &options.allowed_received_machines {
+            if !semon_sessions::is_machine_name(machine) || excluded.contains(machine) {
+                continue;
             }
-        }
-        if !options.local_claude_dirs.is_empty() {
-            let local = options
-                .local_origin
-                .as_deref()
-                .unwrap_or(&options.local_host);
-            let homes: BTreeSet<_> = options.local_claude_dirs.iter().collect();
-            let multi_home = homes.len() > 1;
-            for home in homes {
-                let home_name = hex::encode(Sha256::digest(home.as_os_str().as_encoded_bytes()));
-                let source_id = if !multi_home {
-                    identity(&["memory", "local", local])
-                } else {
-                    identity(&["memory", "local", local, &home_name])
-                };
-                if !active.insert(source_id.clone()) {
-                    continue;
+            let source_id = identity(&["memory", "received", machine]);
+            if !active.insert(source_id.clone()) {
+                continue;
+            }
+            let machine_dir = root.join("machines").join(machine);
+            let host = received_hostname(&machine_dir).unwrap_or_else(|| machine.clone());
+            let snapshot = received_snapshot(&machine_dir.join("memory"), &projects);
+            match snapshot {
+                Ok((docs, redactor)) => {
+                    let revision = scope_revision(docs.values(), &redactor, "phase1");
+                    report.indexed += docs.len();
+                    reconcile(conn, &source_id, &host, machine, &revision, docs)?;
                 }
-                let origin_id = if multi_home { &source_id } else { local };
-                match local_snapshot(home, &projects) {
-                    Ok(docs) => {
-                        let revision = snapshot_revision(&docs, &projects);
-                        report.indexed += docs.len();
-                        reconcile(
-                            conn,
-                            &source_id,
-                            &options.local_host,
-                            origin_id,
-                            "local",
-                            &revision,
-                            docs,
-                        )?;
-                    }
-                    Err(_) => {
-                        unavailable(conn, &source_id, &options.local_host)?;
-                        report.unavailable += 1;
-                    }
+                Err(_) => {
+                    unavailable(conn, &source_id, &host)?;
+                    report.unavailable += 1;
                 }
             }
         }
@@ -358,6 +388,10 @@ pub fn index_memory(conn: &mut Connection, options: &MemoryOptions) -> Result<Me
         )?;
     }
     cleanup_stale(&tx, &active)?;
+    tx.execute(
+        "DELETE FROM source_cursors WHERE source_kind='memory_policy'",
+        [],
+    )?;
     tx.commit()?;
     Ok(report)
 }
@@ -368,12 +402,12 @@ fn index_with_policy(
     policy: &MemoryPolicy,
 ) -> Result<MemoryReport> {
     let excluded: BTreeSet<_> = options.exclude_machines.iter().cloned().collect();
+    let _revoked = revoke_policy_changes(conn, policy, &excluded)?;
     let mut active = BTreeSet::new();
     let mut report = MemoryReport::default();
     for machine in policy
         .rules
         .iter()
-        .filter(|r| r.origin_kind == "received")
         .map(|r| r.origin.clone())
         .collect::<BTreeSet<_>>()
     {
@@ -381,7 +415,7 @@ fn index_with_policy(
             continue;
         }
         let id = identity(&["memory", "received", &machine]);
-        let scopes = policy.effective_scopes("received", &machine);
+        let scopes = policy.effective_scopes(&machine);
         if scopes.is_empty() {
             continue;
         }
@@ -394,8 +428,7 @@ fn index_with_policy(
             .as_deref()
             .and_then(received_hostname)
             .unwrap_or_else(|| machine.clone());
-        let projects = policy.effective_projects("received", &machine);
-        let pd = policy.digest("received", &machine);
+        let projects = policy.effective_projects(&machine);
         let snapshot = machine_dir
             .as_ref()
             .ok_or_else(|| invalid("received memory root is not configured"))
@@ -404,9 +437,21 @@ fn index_with_policy(
             Ok((docs, revision)) => {
                 report.indexed += docs
                     .values()
-                    .filter(|doc| policy.classify("received", &machine, &doc.path).is_some())
+                    .filter(|doc| policy.classify(&machine, &doc.path).is_some())
                     .count();
-                let revision = format!("{revision}:{pd}");
+                let fleet_revision = scope_revision(
+                    docs.values()
+                        .filter(|doc| policy.classify(&machine, &doc.path) == Some(Corpus::Fleet)),
+                    &revision,
+                    &policy.origin_scope_digest(&machine, Corpus::Fleet),
+                );
+                let owner_revision = scope_revision(
+                    docs.values().filter(|doc| {
+                        policy.classify(&machine, &doc.path) == Some(Corpus::OwnerLog)
+                    }),
+                    &revision,
+                    &policy.origin_scope_digest(&machine, Corpus::OwnerLog),
+                );
                 reconcile_policy(
                     conn,
                     PolicySource {
@@ -414,87 +459,135 @@ fn index_with_policy(
                         host: &host,
                         origin: &machine,
                         origin_key: &machine,
-                        kind: "received",
                     },
-                    &revision,
+                    (&fleet_revision, &owner_revision),
                     docs,
                     policy,
                 )?;
             }
             Err(_) => {
-                mark_configured_unavailable(conn, &id, &host, policy, "received", &machine)?;
+                mark_configured_unavailable(conn, &id, &host, policy, &machine)?;
                 report.unavailable += 1;
-            }
-        }
-    }
-    let local = options
-        .local_origin
-        .as_deref()
-        .unwrap_or(&options.local_host);
-    let local_projects = policy.effective_projects("local", local);
-    let local_scopes = policy.effective_scopes("local", local);
-    if !local_scopes.is_empty() {
-        let homes: BTreeSet<_> = options.local_claude_dirs.iter().collect();
-        if homes.is_empty() {
-            let id = identity(&["memory", "local", local]);
-            active.insert(id.clone());
-            mark_configured_unavailable(conn, &id, &options.local_host, policy, "local", local)?;
-            report.unavailable += 1;
-        }
-        let multi_home = homes.len() > 1;
-        for home in homes {
-            let home_name = hex::encode(Sha256::digest(home.as_os_str().as_encoded_bytes()));
-            let id = if multi_home {
-                identity(&["memory", "local", local, &home_name])
-            } else {
-                identity(&["memory", "local", local])
-            };
-            active.insert(id.clone());
-            let pd = policy.digest("local", local);
-            let origin_key = if multi_home { id.as_str() } else { local };
-            match local_snapshot(home, &local_projects) {
-                Ok(docs) => {
-                    report.indexed += docs
-                        .values()
-                        .filter(|doc| policy.classify("local", local, &doc.path).is_some())
-                        .count();
-                    let revision = format!("{}:{pd}", snapshot_revision(&docs, &local_projects));
-                    reconcile_policy(
-                        conn,
-                        PolicySource {
-                            id: &id,
-                            host: &options.local_host,
-                            origin: local,
-                            origin_key,
-                            kind: "local",
-                        },
-                        &revision,
-                        docs,
-                        policy,
-                    )?;
-                }
-                Err(_) => {
-                    mark_configured_unavailable(
-                        conn,
-                        &id,
-                        &options.local_host,
-                        policy,
-                        "local",
-                        local,
-                    )?;
-                    report.unavailable += 1;
-                }
             }
         }
     }
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     cleanup_stale(&tx, &active)?;
-    tx.execute(
-        "DELETE FROM source_cursors WHERE source_id='memory:policy' AND scope='owner_log'",
-        [],
-    )?;
+    for (scope, digest) in [
+        ("fleet", policy.fleet_policy_digest()),
+        ("owner_log", policy.owner_policy_digest()),
+    ] {
+        let blocked: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM source_cursors WHERE source_kind='memory' AND scope=?1 AND state!='ready')", [scope], |r| r.get(0))?;
+        let state = if blocked { "unavailable" } else { "ready" };
+        tx.execute("INSERT INTO source_cursors(source_id,host,source_kind,scope,state,received_cursor,received_at_ms,indexed_cursor,indexed_at_ms) VALUES('memory:policy','memory-policy','memory_policy',?1,?2,?3,?4,?3,?4) ON CONFLICT(source_id,scope) DO UPDATE SET state=excluded.state,received_cursor=excluded.received_cursor,received_at_ms=excluded.received_at_ms,indexed_cursor=excluded.indexed_cursor,indexed_at_ms=excluded.indexed_at_ms", params![scope, state, if blocked {None} else {Some(digest.as_str())}, if blocked { None } else { epoch_ms(SystemTime::now()) }])?;
+    }
     tx.commit()?;
     Ok(report)
+}
+
+fn scope_revision<'a>(
+    docs: impl Iterator<Item = &'a FileDoc>,
+    redactor: &str,
+    policy_digest: &str,
+) -> String {
+    let mut hash = Sha256::new();
+    for doc in docs {
+        hash_field(&mut hash, doc.path.as_bytes());
+        hash_field(&mut hash, doc.digest.as_bytes());
+        hash_field(&mut hash, &doc.bytes.to_be_bytes());
+        hash_field(&mut hash, &doc.mtime_ms.to_be_bytes());
+    }
+    hash_field(&mut hash, redactor.as_bytes());
+    hash_field(&mut hash, policy_digest.as_bytes());
+    hex::encode(hash.finalize())
+}
+
+fn revoke_policy_changes(
+    conn: &mut Connection,
+    policy: &MemoryPolicy,
+    excluded: &BTreeSet<String>,
+) -> Result<BTreeSet<String>> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let origins: BTreeMap<String, String> = policy
+        .rules
+        .iter()
+        .map(|rule| {
+            (
+                identity(&["memory", "received", &rule.origin]),
+                rule.origin.clone(),
+            )
+        })
+        .collect();
+    let mut revoked = BTreeSet::new();
+    let cursors = {
+        let mut stmt =
+            tx.prepare("SELECT source_id,scope FROM source_cursors WHERE source_kind='memory'")?;
+        stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    for (id, scope) in cursors {
+        let admitted = origins.get(&id).is_some_and(|origin| {
+            !excluded.contains(origin)
+                && policy
+                    .effective_scopes(origin)
+                    .contains(&if scope == "owner_log" {
+                        Corpus::OwnerLog
+                    } else {
+                        Corpus::Fleet
+                    })
+        });
+        if !admitted {
+            let corpus = if scope == "owner_log" {
+                Corpus::OwnerLog
+            } else {
+                Corpus::Fleet
+            };
+            schema::delete_source(&tx, &id, corpus)?;
+            tx.execute("DELETE FROM source_cursors WHERE source_id=?1 AND scope=?2 AND source_kind='memory'", params![id, scope])?;
+            revoked.insert(scope);
+        }
+    }
+    let rows = {
+        let mut stmt = tx.prepare(
+            "SELECT source_key,source_id,scope,path_or_link FROM documents WHERE kind='memory'",
+        )?;
+        stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    for (key, id, scope, path) in rows {
+        let origin = origins.get(&id);
+        let allowed_scope = origin
+            .filter(|origin| !excluded.contains(*origin))
+            .and_then(|origin| policy.classify(origin, &path));
+        if allowed_scope.is_none_or(|corpus| corpus.as_str() != scope) {
+            schema::delete(&tx, &key)?;
+            revoked.insert(scope);
+        }
+    }
+    for (scope, corpus) in [("fleet", Corpus::Fleet), ("owner_log", Corpus::OwnerLog)] {
+        let revision = if corpus == Corpus::Fleet {
+            policy.fleet_policy_digest()
+        } else {
+            policy.owner_policy_digest()
+        };
+        let current: Option<(String, Option<String>)> = tx.query_row("SELECT state,indexed_cursor FROM source_cursors WHERE source_id='memory:policy' AND scope=?1", [scope], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+        if revoked.contains(scope)
+            || current.as_ref().is_none_or(|(state, cursor)| {
+                state != "ready" || cursor.as_deref() != Some(revision.as_str())
+            })
+        {
+            tx.execute("INSERT INTO source_cursors(source_id,host,source_kind,scope,state,received_cursor,received_at_ms,indexed_cursor,indexed_at_ms) VALUES('memory:policy','memory-policy','memory_policy',?1,'pending',NULL,NULL,NULL,NULL) ON CONFLICT(source_id,scope) DO UPDATE SET state='pending',received_cursor=NULL,received_at_ms=NULL,indexed_cursor=NULL,indexed_at_ms=NULL", [scope])?;
+        }
+    }
+    tx.commit()?;
+    Ok(revoked)
 }
 
 fn mark_configured_unavailable(
@@ -502,11 +595,10 @@ fn mark_configured_unavailable(
     id: &str,
     host: &str,
     policy: &MemoryPolicy,
-    kind: &str,
     origin: &str,
 ) -> rusqlite::Result<()> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let scopes = policy.effective_scopes(kind, origin);
+    let scopes = policy.effective_scopes(origin);
     for corpus in [Corpus::Fleet, Corpus::OwnerLog] {
         if scopes.contains(&corpus) {
             set_unavailable(&tx, id, host, corpus.as_str())?;
@@ -539,8 +631,19 @@ fn policy_unavailable(conn: &mut Connection) -> rusqlite::Result<()> {
     for id in ids {
         tx.execute("UPDATE source_cursors SET state='unavailable',received_cursor=NULL,received_at_ms=NULL WHERE source_id=?1 AND source_kind='memory'", [&id])?;
     }
-    tx.execute("INSERT INTO source_cursors (source_id,host,source_kind,scope,state) SELECT 'memory:policy','memory-policy','memory','owner_log','unavailable' WHERE NOT EXISTS (SELECT 1 FROM source_cursors WHERE source_kind='memory' AND scope='owner_log') ON CONFLICT(source_id,scope) DO UPDATE SET state='unavailable',received_cursor=NULL,received_at_ms=NULL", [])?;
+    tx.execute("INSERT INTO source_cursors (source_id,host,source_kind,scope,state,received_cursor,received_at_ms,indexed_cursor,indexed_at_ms) VALUES ('memory:policy','memory-policy','memory_policy','fleet','unavailable',NULL,NULL,NULL,NULL) ON CONFLICT(source_id,scope) DO UPDATE SET state='unavailable',received_cursor=NULL,received_at_ms=NULL,indexed_cursor=NULL,indexed_at_ms=NULL", [])?;
+    tx.execute("INSERT INTO source_cursors (source_id,host,source_kind,scope,state,received_cursor,received_at_ms,indexed_cursor,indexed_at_ms) VALUES ('memory:policy','memory-policy','memory_policy','owner_log','unavailable',NULL,NULL,NULL,NULL) ON CONFLICT(source_id,scope) DO UPDATE SET state='unavailable',received_cursor=NULL,received_at_ms=NULL,indexed_cursor=NULL,indexed_at_ms=NULL", [])?;
     tx.commit()
+}
+
+/// Fail closed on startup when a configured policy cannot be verified.
+pub fn mark_policy_unavailable_on_startup(db_path: &Path) -> Result<()> {
+    if !db_path.exists() {
+        return Ok(());
+    }
+    let mut conn = schema::open(db_path)?;
+    policy_unavailable(&mut conn)?;
+    Ok(())
 }
 
 fn cleanup_stale(
@@ -570,84 +673,46 @@ struct PolicySource<'a> {
     host: &'a str,
     origin: &'a str,
     origin_key: &'a str,
-    kind: &'a str,
 }
 
 fn reconcile_policy(
     conn: &mut Connection,
     source: PolicySource<'_>,
-    revision: &str,
+    revisions: (&str, &str),
     docs: BTreeMap<String, FileDoc>,
     policy: &MemoryPolicy,
 ) -> Result<()> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let now = epoch_ms(SystemTime::now());
-    let scopes = policy.effective_scopes(source.kind, source.origin);
+    let scopes = policy.effective_scopes(source.origin);
     let expected_host = redact_metadata(source.host);
-    let cursors = {
-        let mut stmt = tx.prepare("SELECT scope,host,state,received_cursor,indexed_cursor FROM source_cursors WHERE source_id=?1 AND source_kind='memory'")?;
-        stmt.query_map([source.id], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, Option<String>>(3)?,
-                r.get::<_, Option<String>>(4)?,
-            ))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?
-    };
-    let unchanged = cursors.len() == scopes.len()
-        && cursors
-            .iter()
-            .all(|(scope, host, state, received, indexed)| {
-                let corpus = match scope.as_str() {
-                    "fleet" => Corpus::Fleet,
-                    "owner_log" => Corpus::OwnerLog,
-                    _ => return false,
-                };
-                scopes.contains(&corpus)
-                    && host == &expected_host
-                    && state == "ready"
-                    && received.as_deref() == Some(revision)
-                    && indexed.as_deref() == Some(revision)
-            });
-    if unchanged {
-        tx.commit()?;
-        return Ok(());
-    }
-    let mut fleet = Vec::new();
-    let mut owner = Vec::new();
-    let mut keys = BTreeSet::new();
+    let mut entries: BTreeMap<Corpus, Vec<(String, &FileDoc)>> = BTreeMap::new();
     for doc in docs.values() {
-        if let Some(scope) = policy.classify(source.kind, source.origin, &doc.path) {
-            let key = identity(&[
-                "memory",
-                source.kind,
-                source.origin_key,
-                "claude",
-                &doc.path,
-            ]);
-            keys.insert(key.clone());
-            if scope == Corpus::Fleet {
-                fleet.push((key, doc));
-            } else {
-                owner.push((key, doc));
-            }
+        if let Some(corpus) = policy.classify(source.origin, &doc.path) {
+            let key = identity(&["memory", "received", source.origin_key, "claude", &doc.path]);
+            entries.entry(corpus).or_default().push((key, doc));
         }
     }
-    let existing = {
-        let mut stmt = tx
-            .prepare("SELECT source_key FROM documents WHERE source_id=?1 AND scope IN ('fleet','owner_log')")?;
-        stmt.query_map([source.id], |r| r.get::<_, String>(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()?
-    };
-    for key in existing {
-        if !keys.contains(&key) {
-            schema::delete(&tx, &key)?;
+    for (corpus, revision) in [
+        (Corpus::Fleet, revisions.0),
+        (Corpus::OwnerLog, revisions.1),
+    ] {
+        if !scopes.contains(&corpus) {
+            schema::delete_source(&tx, source.id, corpus)?;
+            tx.execute("DELETE FROM source_cursors WHERE source_id=?1 AND scope=?2 AND source_kind='memory'", params![source.id, corpus.as_str()])?;
+            continue;
         }
-    }
-    for (corpus, entries) in [(Corpus::Fleet, &fleet), (Corpus::OwnerLog, &owner)] {
+        let current: Option<(String,String,Option<String>,Option<String>)> = tx.query_row(
+            "SELECT host,state,received_cursor,indexed_cursor FROM source_cursors WHERE source_id=?1 AND scope=?2 AND source_kind='memory'",
+            params![source.id, corpus.as_str()], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?;
+        if current.is_some_and(|(host, state, received, indexed)| {
+            host == expected_host
+                && state == "ready"
+                && received.as_deref() == Some(revision)
+                && indexed.as_deref() == Some(revision)
+        }) {
+            continue;
+        }
         let cursor = Cursor {
             source_id: source.id,
             host: source.host,
@@ -659,7 +724,25 @@ fn reconcile_policy(
             indexed_at_ms: now,
             state: "ready",
         };
-        for (key, doc) in entries {
+        let keys: BTreeSet<_> = entries
+            .get(&corpus)
+            .into_iter()
+            .flatten()
+            .map(|(key, _)| key.clone())
+            .collect();
+        let stale = {
+            let mut stmt = tx.prepare("SELECT source_key FROM documents WHERE source_id=?1 AND scope=?2 AND kind='memory'")?;
+            stmt.query_map(params![source.id, corpus.as_str()], |r| {
+                r.get::<_, String>(0)
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        for key in stale {
+            if !keys.contains(&key) {
+                schema::delete(&tx, &key)?;
+            }
+        }
+        for (key, doc) in entries.get(&corpus).into_iter().flatten() {
             schema::upsert(
                 &tx,
                 &cursor,
@@ -674,15 +757,7 @@ fn reconcile_policy(
                 },
             )?;
         }
-        let configured = scopes.contains(&corpus);
-        if configured {
-            schema::write_cursor(&tx, &cursor)?;
-        } else {
-            tx.execute(
-                "DELETE FROM source_cursors WHERE source_id=?1 AND scope=?2 AND source_kind='memory'",
-                params![source.id, corpus.as_str()],
-            )?;
-        }
+        schema::write_cursor(&tx, &cursor)?;
     }
     tx.commit()?;
     Ok(())
@@ -766,105 +841,10 @@ fn received_snapshot(
             },
         );
     }
-    let mut hash = Sha256::new();
-    hash_field(&mut hash, &bytes);
-    hash_field(&mut hash, &manifest.redactor_version.to_be_bytes());
-    hash_field(&mut hash, &project_digest(projects));
-    Ok((docs, hex::encode(hash.finalize())))
+    let redactor = format!("{}", manifest.redactor_version);
+    Ok((docs, redactor))
 }
 
-fn local_snapshot(
-    home: &Path,
-    projects: &BTreeSet<String>,
-) -> io::Result<BTreeMap<String, FileDoc>> {
-    let home = local_scan_path(home);
-    safe_local_directory(&home)?;
-    let mut docs = BTreeMap::new();
-    for project in projects {
-        if !valid_project_slug(project) {
-            continue;
-        }
-        let directory = home.join("projects").join(project).join("memory");
-        let projects_dir = home.join("projects");
-        safe_existing_components(&projects_dir)?;
-        match fs::symlink_metadata(&projects_dir) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(e),
-            Ok(md) if md.is_dir() => {}
-            Ok(_) => return Err(invalid("projects is not a directory")),
-        }
-        let project_dir = projects_dir.join(project);
-        safe_existing_components(&project_dir)?;
-        match fs::symlink_metadata(&project_dir) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(e),
-            Ok(md) if md.is_dir() => {}
-            Ok(_) => return Err(invalid("project is not a directory")),
-        }
-        safe_existing_components(&directory)?;
-        match fs::symlink_metadata(&directory) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(e),
-            Ok(md) if md.is_dir() => {}
-            Ok(_) => return Err(invalid("memory directory is not a directory")),
-        }
-        for entry in fs::read_dir(&directory)? {
-            let entry = entry?;
-            let file_name = entry.file_name();
-            let Some(name) = file_name.to_str() else {
-                continue;
-            };
-            if name.starts_with('.') || !name.ends_with(".md") {
-                continue;
-            }
-            let path = entry.path();
-            let md = fs::symlink_metadata(&path)?;
-            if !md.is_file() {
-                continue;
-            }
-            let bytes = read_secure(&path, MAX_FILE)?;
-            let mtime_ms = md.modified().ok().and_then(epoch_ms).unwrap_or(0);
-            let rel = format!("claude/{project}/{name}");
-            if !valid_path(&rel) {
-                continue;
-            }
-            let digest = hex::encode(Sha256::digest(&bytes));
-            let len = bytes.len() as u64;
-            let body = String::from_utf8(bytes).map_err(invalid)?;
-            docs.insert(
-                rel.clone(),
-                FileDoc {
-                    path: rel,
-                    body,
-                    digest,
-                    bytes: len,
-                    mtime_ms,
-                },
-            );
-        }
-    }
-    Ok(docs)
-}
-
-fn snapshot_revision(docs: &BTreeMap<String, FileDoc>, projects: &BTreeSet<String>) -> String {
-    let mut hash = Sha256::new();
-    for doc in docs.values() {
-        hash_field(&mut hash, doc.path.as_bytes());
-        hash_field(&mut hash, doc.digest.as_bytes());
-        hash_field(&mut hash, &doc.bytes.to_be_bytes());
-        hash_field(&mut hash, &doc.mtime_ms.to_be_bytes());
-    }
-    hash_field(&mut hash, &project_digest(projects));
-    hex::encode(hash.finalize())
-}
-
-fn project_digest(projects: &BTreeSet<String>) -> Vec<u8> {
-    let mut h = Sha256::new();
-    for p in projects {
-        hash_field(&mut h, p.as_bytes());
-    }
-    h.finalize().to_vec()
-}
 fn valid_sha(value: &str) -> bool {
     value.len() == 64
         && value
@@ -892,54 +872,6 @@ fn read_secure(path: &Path, cap: u64) -> io::Result<Vec<u8>> {
         return Err(invalid("memory file exceeds limit"));
     }
     Ok(bytes)
-}
-
-fn safe_local_directory(home: &Path) -> io::Result<()> {
-    let path = local_scan_path(home);
-    safe_existing_components(&path)?;
-    match fs::symlink_metadata(&path) {
-        Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => Ok(()),
-        Ok(_) => Err(invalid("Claude home is not a real directory")),
-        Err(error) => Err(error),
-    }
-}
-
-fn local_scan_path(home: &Path) -> PathBuf {
-    #[cfg(target_os = "macos")]
-    {
-        for (alias, canonical) in [("/tmp", "/private/tmp"), ("/var", "/private/var")] {
-            if let Ok(tail) = home.strip_prefix(alias) {
-                return Path::new(canonical).join(tail);
-            }
-        }
-    }
-    home.to_owned()
-}
-
-fn safe_existing_components(path: &Path) -> io::Result<()> {
-    let mut current = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::RootDir | Component::Prefix(_) => current.push(component.as_os_str()),
-            Component::CurDir => {}
-            Component::Normal(part) => {
-                current.push(part);
-                match fs::symlink_metadata(&current) {
-                    Ok(metadata) if metadata.file_type().is_symlink() => {
-                        return Err(invalid("symlink in memory directory path"));
-                    }
-                    Ok(metadata) if !metadata.is_dir() => {
-                        return Err(invalid("non-directory in memory directory path"));
-                    }
-                    Ok(_) => {}
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-                    Err(error) => return Err(error),
-                }
-            }
-            Component::ParentDir => return Err(invalid("parent component")),
-        }
-    }
-    Ok(())
 }
 
 fn received_hostname(dir: &Path) -> Option<String> {
@@ -973,7 +905,6 @@ fn reconcile(
     id: &str,
     host: &str,
     origin_id: &str,
-    origin_tag: &str,
     revision: &str,
     docs: BTreeMap<String, FileDoc>,
 ) -> Result<()> {
@@ -1002,7 +933,7 @@ fn reconcile(
     };
     let mut keys = BTreeSet::new();
     for doc in docs.values() {
-        let key = identity(&["memory", origin_tag, origin_id, "claude", &doc.path]);
+        let key = identity(&["memory", "received", origin_id, "claude", &doc.path]);
         keys.insert(key.clone());
         schema::upsert(
             &tx,
