@@ -1610,7 +1610,7 @@ fn replace_file(parent: &Path, name: &str, bytes: &[u8]) -> Result<(), Failed> {
                 return Err(io::Error::last_os_error());
             }
             renamed = true;
-            return sync_directory_fd(&directory);
+            sync_directory_fd(&directory)
         }
         #[cfg(not(unix))]
         {
