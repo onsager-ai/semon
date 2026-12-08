@@ -9,7 +9,8 @@ WITH args AS (
     FROM (SELECT unnest(windows) AS w FROM args) AS expanded
 ), families AS (
     SELECT lower(ltrim(rtrim(th.machine_key))) AS host, th.thread_id,
-           coalesce(th.root_thread_id, th.thread_id) AS family, th.machine_key
+           coalesce(th.root_thread_id, th.thread_id) AS family, th.machine_key, th.parent_thread_id,
+           IF(th.thread_role = 'subagent', 'delegated_child', 'root') AS thread_role
     FROM dim_t3_thread th
     JOIN (SELECT DISTINCT host, family FROM windows) w
       ON w.host = lower(ltrim(rtrim(th.machine_key)))
@@ -69,11 +70,23 @@ WITH args AS (
 )
 /* task pricing */
 SELECT w.task_index, coalesce(sum(p.tokens), 0) AS tokens,
-       coalesce(sum(p.exact), 0.0) AS exact_usd, coalesce(sum(p.usd), 0.0) AS exact_plus_proxy_usd,
+       coalesce(sum(p.exact), 0.0) AS metered_exact_usd, coalesce(sum(p.usd) FILTER (WHERE NOT p.is_turn AND NOT p.cache_unknown AND p.exact IS NULL), 0.0) AS metered_proxy_usd,
        coalesce(sum(p.tokens) FILTER (WHERE p.usd IS NOT NULL), 0) AS priced_tokens,
        count(p.attributed_ms) AS attributed_usage_rows,
-       max(m.next_eligible_ms) AS next_eligible_ms
+       max(m.next_eligible_ms) AS next_eligible_ms,
+       coalesce(sum(p.usd) FILTER (WHERE p.is_turn), 0.0) AS subscription_list_usd,
+       coalesce(sum(p.tokens) FILTER (WHERE p.cache_unknown), 0) AS cache_unknown_tokens,
+       coalesce(sum(p.tokens) FILTER (WHERE p.usd IS NULL), 0) AS unpriced_tokens,
+       count(p.attributed_ms) FILTER (WHERE NOT p.is_turn) AS metered_usage_rows,
+       count(p.attributed_ms) FILTER (WHERE p.is_turn) AS subscription_usage_rows,
+       CASE WHEN w.task_index = (SELECT min(other.task_index) FROM windows other
+           WHERE other.host = w.host AND other.family = w.family)
+       THEN coalesce((SELECT to_json(list(struct_pack(host := f.host, threadId := f.thread_id,
+           parentThreadId := f.parent_thread_id, threadRole := f.thread_role) ORDER BY f.host, f.thread_id))
+           FROM families f WHERE f.host = w.host AND f.family = w.family), '[]') ELSE '[]' END AS thread_refs,
+       EXISTS (SELECT 1 FROM families f JOIN native_links n ON n.host = f.host AND n.thread_id = f.thread_id
+               WHERE f.host = w.host AND f.family = w.family) AS native_linked
 FROM windows w LEFT JOIN priced_usage p ON p.host = w.host AND p.family = w.family
                                        AND p.attributed_ms BETWEEN w.opened AND w.ended
 LEFT JOIN watermarks m USING (task_index)
-GROUP BY w.task_index ORDER BY w.task_index
+GROUP BY w.task_index, w.host, w.family ORDER BY w.task_index

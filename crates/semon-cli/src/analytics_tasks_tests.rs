@@ -13,7 +13,9 @@ const FIXTURE: &str = "
         ('d', 'host-c', 'native', 'codex'), ('unlinked', 'origin-a', 'orphan', 'codex')
     ) s(session_uid, machine_key, native_session_id, harness_key);
     CREATE TABLE dim_t3_thread AS
-        SELECT *, epoch_ms(0) AS updated_at FROM (VALUES
+        SELECT *, epoch_ms(0) AS updated_at, '/work/project' AS workspace_root,
+               'org/project' AS repo_key, NULL::VARCHAR AS parent_thread_id,
+               IF(thread_id = root_thread_id, 'top_level', 'subagent') AS thread_role FROM (VALUES
             (' Host-A ', 'child', 'manager'), ('host-a', 'agy', 'manager'),
             ('host-a', 'outside', 'outside'), ('host-b', 'child', 'manager'),
             ('host-c', 'child', 'manager')
@@ -132,7 +134,12 @@ struct Totals {
     id: i64,
     tokens: i64,
     exact: f64,
-    combined: f64,
+    proxy: f64,
+    listed: f64,
+    cache: i64,
+    unpriced: i64,
+    metered_rows: i64,
+    subscription_rows: i64,
     priced: i64,
     rows: i64,
 }
@@ -152,7 +159,22 @@ fn run(db: &Connection, request: &Request) -> Vec<Totals> {
             id: row.get(0).unwrap(),
             tokens: row.get(1).unwrap(),
             exact: row.get(2).unwrap(),
-            combined: row.get(3).unwrap(),
+            proxy: row.get(3).unwrap(),
+            listed: row
+                .get(if request.query == RAW_TASKS { 6 } else { 7 })
+                .unwrap(),
+            cache: row
+                .get(if request.query == RAW_TASKS { 7 } else { 8 })
+                .unwrap(),
+            unpriced: row
+                .get(if request.query == RAW_TASKS { 8 } else { 9 })
+                .unwrap(),
+            metered_rows: row
+                .get(if request.query == RAW_TASKS { 9 } else { 10 })
+                .unwrap(),
+            subscription_rows: row
+                .get(if request.query == RAW_TASKS { 10 } else { 11 })
+                .unwrap(),
             priced: row.get(4).unwrap(),
             rows: row.get(5).unwrap(),
         });
@@ -237,7 +259,12 @@ fn task_usage_matches_raw_attribution_and_prices_at_exact_timestamps() {
                 (b.id, b.tokens, b.priced, b.rows)
             );
             assert!((a.exact - b.exact).abs() < 1e-9, "{a:?} vs {b:?}");
-            assert!((a.combined - b.combined).abs() < 1e-9, "{a:?} vs {b:?}");
+            assert!((a.proxy - b.proxy).abs() < 1e-9, "{a:?} vs {b:?}");
+            assert!((a.listed - b.listed).abs() < 1e-9);
+            assert_eq!(
+                (a.cache, a.unpriced, a.metered_rows, a.subscription_rows),
+                (b.cache, b.unpriced, b.metered_rows, b.subscription_rows)
+            );
         }
         actual
     };
@@ -252,7 +279,11 @@ fn task_usage_matches_raw_attribution_and_prices_at_exact_timestamps() {
     assert_eq!((first[3].tokens, first[3].rows), (17, 1));
     assert_eq!((first[4].tokens, first[4].rows), (0, 0));
     assert!((first[0].exact - 4.925).abs() < 1e-9);
-    assert!((first[0].combined - 8.005).abs() < 1e-9);
+    assert!((first[0].proxy - 0.3).abs() < 1e-9);
+
+    assert!((first[0].listed - 0.28).abs() < 1e-9);
+    assert_eq!((first[0].cache, first[0].unpriced), (5, 10));
+    assert_eq!((first[0].metered_rows, first[0].subscription_rows), (6, 2));
 
     // A catalog rate supersedes custody and a new prompt threshold takes
     // effect immediately, with the original projection still in place.
@@ -265,7 +296,7 @@ fn task_usage_matches_raw_attribution_and_prices_at_exact_timestamps() {
     ).unwrap();
     let after = compare();
     assert!((after[0].exact - 8.9).abs() < 1e-9);
-    assert!((after[0].combined - 11.98).abs() < 1e-9);
+    assert!((after[0].proxy - 0.3).abs() < 1e-9);
 }
 
 #[test]
@@ -304,7 +335,8 @@ fn task_pricing_retains_distinct_thresholds_and_overrides_per_fact() {
     for (row, exact) in actual.iter().zip([1.0_f64, 1.0, 2.0, 2.0, 0.25, 0.75]) {
         assert_eq!(row.rows, 1);
         assert_eq!(row.exact.to_bits(), exact.to_bits());
-        assert_eq!(row.combined.to_bits(), exact.to_bits());
+        assert_eq!(row.proxy, 0.0);
+        assert_eq!(row.listed, 0.0);
     }
 }
 
@@ -478,4 +510,252 @@ fn narrowed_evidence_preserves_family_runs_and_waits() {
     };
     let task = lifecycle("id", ("host", &opening), "fixture", &task_context, 10);
     assert!((active_minutes(&task, runs.into_iter()) - 9.0 / 60_000.0).abs() < 1e-12);
+}
+
+#[test]
+fn thread_spend_preserves_child_units_and_root_overhead() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(FIXTURE).unwrap();
+    db.execute_batch(&format!("CREATE VIEW v_price_wide AS {V_PRICE_WIDE_SQL}"))
+        .unwrap();
+    db.execute_batch("ALTER TABLE fact_t3_run ADD COLUMN started_at TIMESTAMP;
+        ALTER TABLE fact_t3_run ADD COLUMN completed_at TIMESTAMP;
+        ALTER TABLE fact_t3_run ADD COLUMN status VARCHAR;
+        UPDATE fact_t3_run SET started_at = requested_at, completed_at = requested_at, status = 'completed';
+        INSERT INTO dim_t3_thread SELECT * REPLACE ('manager' AS thread_id, 'top_level' AS thread_role)
+            FROM dim_t3_thread WHERE thread_id = 'child' AND machine_key = ' Host-A ';
+        INSERT INTO fact_t3_run SELECT * REPLACE ('manager' AS thread_id, 'root-native' AS native_session_id,
+            'root-run' AS run_id, epoch_ms(129600001) AS requested_at,
+            epoch_ms(129600001) AS completed_at)
+            FROM fact_t3_run WHERE run_id = 'new';
+        INSERT INTO agg_task_usage SELECT * REPLACE ('root-native' AS native_session_id,
+            20 AS input_tokens, 20 AS tokens, epoch_ms(129600001) AS attributed_at,
+            epoch_ms(129600001) AS as_of) FROM agg_task_usage WHERE input_tokens = 4;").unwrap();
+    let request = thread_request(
+        86_399_998,
+        129_600_003,
+        r#"[{"machine_key":"origin-a","host":"host-a"}]"#,
+        0,
+    );
+    assert!(request.query.len() <= semon_asi::query::MAX_SQL_BYTES);
+    semon_asi::query::check_sql(&db, &request.query).unwrap();
+    let mut stmt = db.prepare(&request.query).unwrap();
+    for (index, param) in request.params.iter().enumerate() {
+        match param {
+            Value::String(value) => stmt.raw_bind_parameter(index + 1, value),
+            Value::Number(value) => stmt.raw_bind_parameter(index + 1, value.as_i64().unwrap()),
+            _ => unreachable!(),
+        }
+        .unwrap();
+    }
+    stmt.raw_execute().unwrap();
+    let mut cursor = stmt.raw_query();
+    let mut totals = LaneSpend::default();
+    let mut seen = BTreeSet::new();
+    while let Some(row) = cursor.next().unwrap() {
+        let host: String = row.get(0).unwrap();
+        let thread: String = row.get(1).unwrap();
+        let root: String = row.get(2).unwrap();
+        let role: String = row.get(4).unwrap();
+        let linked: bool = row.get(5).unwrap();
+        assert!(seen.insert((host.clone(), thread.clone())));
+        let spend = Spend {
+            tokens: row.get::<_, i64>(6).unwrap() as u64,
+            priced_tokens: row.get::<_, i64>(7).unwrap() as u64,
+            cache_unknown_tokens: row.get::<_, i64>(8).unwrap() as u64,
+            unpriced_tokens: row.get::<_, i64>(9).unwrap() as u64,
+            metered_exact_usd: row.get(10).unwrap(),
+            metered_proxy_usd: row.get(11).unwrap(),
+            subscription_list_usd: row.get(12).unwrap(),
+            metered_usage_rows: row.get::<_, i64>(13).unwrap() as u64,
+            subscription_usage_rows: row.get::<_, i64>(14).unwrap() as u64,
+            ..Spend::default()
+        };
+        assert_eq!(root, "manager");
+        if host == "host-a" && thread == "child" {
+            assert_eq!(role, "delegated_child");
+            assert_eq!(spend.tokens, 32);
+            assert!(linked);
+            assert_eq!(spend.coverage(), "partial");
+        }
+        if thread == "manager" {
+            assert_eq!(role, "root");
+            assert_eq!(spend.tokens, 20);
+            assert_eq!(spend.metered_exact_usd, 4.0);
+        }
+        totals.add(&spend, role == "delegated_child", linked);
+    }
+    assert_eq!(seen.len(), 5);
+    let report = totals.render();
+    assert_eq!(report["threadCount"], 5);
+    assert_eq!(report["delegatedChildThreadCount"], 4);
+    assert_eq!(report["rootThreadCount"], 1);
+    assert_eq!(report["rootOverheadSpend"]["tokens"], 20);
+    assert_eq!(report["delegatedChildSpend"]["tokens"], 84);
+    assert_eq!(report["unlinkedThreadCount"], 1);
+    assert!(report["coverageShares"]["unpriced"]["meteredExactUsd"].is_null());
+}
+
+#[test]
+fn task_refs_are_deduplicated_and_windows_are_diagnostic() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(FIXTURE).unwrap();
+    db.execute_batch(&format!("CREATE VIEW v_price_wide AS {V_PRICE_WIDE_SQL}"))
+        .unwrap();
+    db.execute_batch(
+        "INSERT INTO dim_t3_thread SELECT * FROM dim_t3_thread;
+        UPDATE dim_t3_thread SET parent_thread_id = 'manager' WHERE thread_id = 'child';",
+    )
+    .unwrap();
+    let request = spend_request(
+        &[
+            json!({"task_index": 0, "host": "host-a", "family": "manager",
+        "opened": 86_399_998, "ended": 129_600_002}),
+        ],
+        r#"[{"machine_key":"origin-a","host":"host-a"}]"#,
+    );
+    semon_asi::query::check_sql(&db, &request.query).unwrap();
+    let mut stmt = db.prepare(&request.query).unwrap();
+    for (index, param) in request.params.iter().enumerate() {
+        stmt.raw_bind_parameter(index + 1, param.as_str().unwrap())
+            .unwrap();
+    }
+    stmt.raw_execute().unwrap();
+    let mut cursor = stmt.raw_query();
+    let row = cursor.next().unwrap().unwrap();
+    let refs: Vec<Value> = serde_json::from_str(&row.get::<_, String>(12).unwrap()).unwrap();
+    assert_eq!(refs.len(), 2);
+    assert_eq!(refs[1]["threadId"], "child");
+    assert_eq!(refs[1]["parentThreadId"], "manager");
+    assert_eq!(refs[1]["threadRole"], "delegated_child");
+    let opening = message("task", 0);
+    let evidence = TaskEvidence {
+        replies: &Replies::new(),
+        extracts: &Extracts::new(),
+        waits: &[],
+        threads: &Threads::default(),
+        chief: None,
+    };
+    let mut task = lifecycle("task", ("host-a", &opening), "sample", &evidence, 100);
+    task.thread_refs = Arc::new(refs);
+    task.native_linked = true;
+    task.overlap = true;
+    let rendered = task.render();
+    assert_eq!(rendered["rootThreadId"], "manager");
+    assert_eq!(
+        rendered["attribution"],
+        json!({"method": "thread_family_window", "diagnosticOnly": true,
+        "overlap": true, "nativeSessionLinked": true})
+    );
+    assert_eq!(rendered["threadRefs"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn coverage_and_rollups_keep_all_money_classes_separate() {
+    let mut spend = Spend::default();
+    assert_eq!(spend.coverage(), "none");
+    spend.metered_usage_rows = 1;
+    spend.tokens = 10;
+    spend.unpriced_tokens = 10;
+    assert_eq!(spend.coverage(), "unpriced");
+    spend.unpriced_tokens = 0;
+    spend.priced_tokens = 10;
+    assert_eq!(spend.coverage(), "complete");
+    spend.cache_unknown_tokens = 10;
+    assert_eq!(spend.coverage(), "partial");
+    spend.metered_exact_usd = 1.0;
+    spend.metered_proxy_usd = 2.0;
+    spend.subscription_list_usd = 30.0;
+    let mut total = Spend::default();
+    total.add(&spend);
+    total.add(&spend);
+    let rendered = json!(total);
+    assert_eq!(rendered["meteredExactUsd"], 2.0);
+    assert_eq!(rendered["meteredProxyUsd"], 4.0);
+    assert_eq!(rendered["subscriptionListUsd"], 60.0);
+    assert_eq!(rendered.as_object().unwrap().len(), 10);
+}
+
+#[test]
+fn thread_sql_and_response_pages_have_independent_bounds() {
+    let request = thread_request(DAY_MS, 2 * DAY_MS, "[]", 500);
+    assert_eq!(request.limit, 501);
+    assert!(request.max_bytes < semon_asi::query::MAX_RESPONSE_BYTES);
+    assert_eq!(request.params[5], 500);
+    assert!(
+        request
+            .query
+            .contains("LIMIT 500 OFFSET CAST($6 AS BIGINT)")
+    );
+    assert!(request.query.contains("GROUP BY host, thread_id"));
+    assert!(
+        request
+            .query
+            .contains("u.attributed_ms >= since_ms AND u.attributed_ms < now_ms")
+    );
+    assert_eq!(request.params[2], "1970-01-02");
+    assert_eq!(request.params[3], "1970-01-03");
+}
+
+#[test]
+fn repeated_family_refs_bound_task_pages_by_bytes() {
+    let opening = message("task", 0);
+    let evidence = TaskEvidence {
+        replies: &Replies::new(),
+        extracts: &Extracts::new(),
+        waits: &[],
+        threads: &Threads::default(),
+        chief: None,
+    };
+    let tasks: Vec<_> = (0..3)
+        .map(|_| {
+            let mut task = lifecycle("task", ("host-a", &opening), "sample", &evidence, 100);
+            task.thread_refs = Arc::new(
+                (0..4_000)
+                    .map(|i| {
+                        json!({"host": "host-a", "threadId": format!("child-{i}"),
+            "parentThreadId": "root-demo", "threadRole": "delegated_child"})
+                    })
+                    .collect(),
+            );
+            task
+        })
+        .collect();
+    let length = task_page_len(&tasks);
+    assert_eq!(length, 2);
+    let bytes: usize = tasks[..length]
+        .iter()
+        .map(|task| serde_json::to_vec(&task.render()).unwrap().len())
+        .sum();
+    assert!(bytes <= 1024 * 1024);
+    assert_eq!(task_page_len(&[]), 0);
+}
+
+#[test]
+fn documented_payload_matches_current_spend_and_thread_contracts() {
+    let doc = include_str!("../../../docs/reference/analytics-tasks.md");
+    let example = doc
+        .split("```json\n")
+        .nth(1)
+        .unwrap()
+        .split("\n```")
+        .next()
+        .unwrap();
+    let payload: Value = serde_json::from_str(example).unwrap();
+    assert_eq!(payload["schema"], "semon-analytics-tasks/v2");
+    assert_eq!(payload["taskRollupScope"], "page");
+    for thread in payload["threads"].as_array().unwrap() {
+        let spend: Spend = serde_json::from_value(thread["spend"].clone()).unwrap();
+        assert_eq!(thread["costAttributionCoverage"], spend.coverage());
+        assert!(matches!(
+            thread["threadRole"].as_str(),
+            Some("root" | "delegated_child")
+        ));
+        assert_eq!(thread["spend"].as_object().unwrap().len(), 10);
+    }
+    for task in payload["tasks"].as_array().unwrap() {
+        assert_eq!(task["attribution"]["diagnosticOnly"], true);
+        assert_eq!(task["attribution"]["method"], "thread_family_window");
+        let _: Spend = serde_json::from_value(task["spend"].clone()).unwrap();
+    }
 }
