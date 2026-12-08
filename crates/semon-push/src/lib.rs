@@ -74,12 +74,13 @@ use wire::{
 const LINE_CAP: usize = 64 * 1024 * 1024;
 /// Whole-file inputs (`*.json`) larger than this are skipped.
 const WHOLE_CAP: u64 = 4 * 1024 * 1024;
-/// Keep upload requests short on slow links. This is the sender's default,
-/// independent of the protocol's larger [`wire::CHUNK_BYTES`] maximum.
+/// Keep file uploads within the receiver's larger protocol chunk limit.
 const UPLOAD_CHUNK_BYTES: usize = 256 * 1024;
-/// Leave time for the process to drain in-flight requests before a service
-/// manager's stop deadline.
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
+/// Allow whole-file requests to finish on slow links; the receiver uses the
+/// same 120 s limit.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
+/// Bound how long the CLI waits for work left running after a stop.
+const DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 /// End a watch sweep after one foreground/history scheduling cycle so
 /// growing logs get fresh targets while old history continues backfilling.
 const WATCH_BATCHES: usize = 4;
@@ -2029,15 +2030,27 @@ pub fn push_until(options: &PushOptions, watch: bool, stop: &Stop) -> Result<()>
     push_locked(options, watch, stop, StateLock::acquire(&options.state)?)
 }
 
-/// Like [`push_until`], but waits for all work holding the state lock to finish.
-/// A CLI must use this before reporting it has stopped or exiting on a signal.
-/// The wait includes any in-flight request and Index collection.
+/// Like [`push_until`], but waits up to [`DRAIN_TIMEOUT`] for work holding the
+/// state lock to finish. A CLI uses this before reporting it has stopped or
+/// exiting on a signal. If the timeout expires, process exit releases the OS
+/// lock; acknowledged offsets are already durable in the state file.
 pub fn push_until_drained(options: &PushOptions, watch: bool, stop: &Stop) -> Result<()> {
+    push_until_drained_for(options, watch, stop, DRAIN_TIMEOUT)
+}
+
+/// Like [`push_until_drained`], with a caller supplied bound for the drain wait.
+pub fn push_until_drained_for(
+    options: &PushOptions,
+    watch: bool,
+    stop: &Stop,
+    timeout: Duration,
+) -> Result<()> {
     let mut lock = StateLock::acquire(&options.state)?;
     let released = lock.notify_on_release();
     let result = push_locked(options, watch, stop, lock);
-    // The last owner closes the lock file and disconnects the channel.
-    let _ = released.recv();
+    // The last owner closes the lock file and disconnects the channel. If it
+    // outlives the budget, the CLI will exit and the OS releases its flock.
+    let _ = released.recv_timeout(timeout);
     result
 }
 
@@ -3632,7 +3645,65 @@ mod tests {
     }
 
     #[test]
-    fn drained_watch_stops_after_a_stalled_request_times_out() {
+    fn drained_watch_bounds_a_stalled_request_and_drains_a_fast_one() {
+        let fixture = Fixture::new();
+        fixture.write("claude/projects/-work/transcript.jsonl", b"hello\n");
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", server.server_addr());
+        let options = fixture.push_options(&url);
+        let stop = Stop::new();
+        let stopped = stop.clone();
+        let (ended, result) = mpsc::channel();
+        let drain_timeout = Duration::from_millis(200);
+        let push = thread::spawn(move || {
+            ended
+                .send(push_until_drained_for(
+                    &options,
+                    true,
+                    &stopped,
+                    drain_timeout,
+                ))
+                .unwrap();
+        });
+
+        let mut request = loop {
+            let mut request = server
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .expect("push request");
+            if request.method() == &tiny_http::Method::Head {
+                assert_eq!(request.url(), "/v1/push/status");
+                request.respond(Response::empty(405)).unwrap();
+                continue;
+            }
+            if request.url() == "/v1/push/append" {
+                break request;
+            }
+            panic!("unexpected request: {}", request.url());
+        };
+        let mut body = String::new();
+        request.as_reader().read_to_string(&mut body).unwrap();
+        let _: Append = serde_json::from_str(&body).unwrap();
+
+        let started = Instant::now();
+        stop.stop();
+        assert!(matches!(
+            result.recv_timeout(drain_timeout / 2),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ));
+        assert!(
+            matches!(result.recv_timeout(Duration::from_secs(2)), Ok(Ok(()))),
+            "push should return after its drain budget"
+        );
+        assert!(started.elapsed() >= drain_timeout);
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(
+            !fixture.root.join("state/push.json").exists(),
+            "an unacknowledged request must not advance the durable cursor"
+        );
+        request.respond(Response::from_string("{}")).unwrap();
+        push.join().unwrap();
+
         let fixture = Fixture::new();
         fixture.write("claude/projects/-work/transcript.jsonl", b"hello\n");
         let server = Server::http("127.0.0.1:0").unwrap();
@@ -3643,34 +3714,46 @@ mod tests {
         let (ended, result) = mpsc::channel();
         let push = thread::spawn(move || {
             ended
-                .send(push_until_drained(&options, true, &stopped))
+                .send(push_until_drained_for(
+                    &options,
+                    true,
+                    &stopped,
+                    Duration::from_secs(2),
+                ))
                 .unwrap();
         });
-
-        let mut request = server
-            .recv_timeout(Duration::from_secs(5))
-            .unwrap()
-            .expect("push request");
-        assert_eq!(request.url(), "/v1/push/append");
+        let mut request = loop {
+            let mut request = server
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .expect("push request");
+            if request.method() == &tiny_http::Method::Head {
+                assert_eq!(request.url(), "/v1/push/status");
+                request.respond(Response::empty(405)).unwrap();
+                continue;
+            }
+            if request.url() == "/v1/push/append" {
+                break request;
+            }
+            panic!("unexpected request: {}", request.url());
+        };
         let mut body = String::new();
         request.as_reader().read_to_string(&mut body).unwrap();
-        let _: Append = serde_json::from_str(&body).unwrap();
-
-        let started = Instant::now();
+        let append: Append = serde_json::from_str(&body).unwrap();
         stop.stop();
-        assert!(
-            matches!(
-                result.recv_timeout(REQUEST_TIMEOUT + Duration::from_secs(5)),
-                Ok(Ok(()))
-            ),
-            "push should finish after the request deadline"
-        );
-        assert!(started.elapsed() < Duration::from_secs(30));
+        let response_started = Instant::now();
+        let answer = receiver::Receiver::new(fixture.root.join("receiver"))
+            .unwrap()
+            .append("fixture", &append);
+        request
+            .respond(Response::from_string(answer.body.to_string()).with_status_code(answer.status))
+            .unwrap();
+        assert!(matches!(
+            result.recv_timeout(Duration::from_secs(2)),
+            Ok(Ok(()))
+        ));
+        assert!(response_started.elapsed() < Duration::from_secs(1));
         push.join().unwrap();
-        assert!(
-            !fixture.root.join("state/push.json").exists(),
-            "an unacknowledged request must not advance the durable cursor"
-        );
     }
 
     #[test]
