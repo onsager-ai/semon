@@ -298,8 +298,9 @@ from redacted index text.
   re-admitting unmarked rows. Check file identity and SQLite `data_version`
   on the same read-only source connection used for the last reconciliation.
   Refuse owner-inclusive snapshots on change, reopen, or source failure
-  until reconciliation completes. Fleet queries are independent of that
-  check.
+  until reconciliation completes. Owner-inclusive queries are refused while
+  the owner-log source is unavailable or has not been reconciled. Fleet
+  queries and fleet status are independent of that check.
 - **WB_MSG · separate protocol gate.** Use the
   [native footer parser](../../crates/semon-sessions/src/t3_wb_msg.rs)
   to strip the sender note and footer from stamped messages. Redact and

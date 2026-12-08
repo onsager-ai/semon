@@ -11,6 +11,7 @@ use bush_search::{
     indexer::{IndexerConfig, IndexerPhase, run_indexer_loop},
     kb::index_kb_dir,
     memory::{MemoryOptions, index_memory, valid_project_slug},
+    owner_log::{OwnerLogOptions, index_owner_log},
     schema,
     transcripts::{IndexOptions, index_pass},
 };
@@ -21,7 +22,7 @@ use crate::{interrupt, sd_notify::Notifier, thermal::Thermal};
 pub(crate) const USAGE: &str = "Usage: semon search-index --db PATH [--received-dir PATH] \
      [--exclude-machine ID]... [--local-claude-dir PATH]... [--local-codex-dir PATH]... \
      [--memory-machine ID]... [--memory-project SLUG]... [--local-claude-memory-dir PATH]... \
-     [--local-host NAME] [--kb-dir PATH] [--batch-max-bytes N] [--poll-interval-secs N] \
+     [--local-host NAME] [--kb-dir PATH] [--owner-log-db PATH] [--batch-max-bytes N] [--poll-interval-secs N] \
      [--thermal-sensor off|auto|PATH] [--thermal-pause-c N] [--thermal-resume-c N] [--once]";
 
 pub(crate) struct Args {
@@ -36,6 +37,7 @@ pub(crate) fn parse(mut arguments: impl Iterator<Item = String>) -> Result<Args,
     let mut database = None;
     let mut host = None;
     let mut kb_dir = None;
+    let mut owner_log_db = None;
     let mut transcripts = IndexOptions::default();
     let mut scan_interval = Duration::from_secs(15);
     let mut thermal_sensor = None;
@@ -53,6 +55,16 @@ pub(crate) fn parse(mut arguments: impl Iterator<Item = String>) -> Result<Args,
                 return Err("--kb-dir may be specified once".into());
             }
             kb_dir = Some(PathBuf::from(path));
+            continue;
+        }
+        if let Some(path) = argument.strip_prefix("--owner-log-db=") {
+            if path.is_empty() {
+                return Err("--owner-log-db requires a value".into());
+            }
+            if owner_log_db.is_some() {
+                return Err("--owner-log-db may be specified once".into());
+            }
+            owner_log_db = Some(PathBuf::from(path));
             continue;
         }
         if [
@@ -113,6 +125,16 @@ pub(crate) fn parse(mut arguments: impl Iterator<Item = String>) -> Result<Args,
                     return Err("--kb-dir requires a value".into());
                 }
                 kb_dir = Some(PathBuf::from(path));
+            }
+            "--owner-log-db" => {
+                if owner_log_db.is_some() {
+                    return Err("--owner-log-db may be specified once".into());
+                }
+                let path = value()?;
+                if path.is_empty() {
+                    return Err("--owner-log-db requires a value".into());
+                }
+                owner_log_db = Some(PathBuf::from(path));
             }
             "--local-host" => {
                 let name = value()?;
@@ -176,6 +198,9 @@ pub(crate) fn parse(mut arguments: impl Iterator<Item = String>) -> Result<Args,
             scan_interval,
             kb_dir,
             memory,
+            owner_log: OwnerLogOptions {
+                db_path: owner_log_db,
+            },
         },
         thermal_sensor,
         thermal_pause_c,
@@ -226,9 +251,14 @@ pub(crate) fn run(args: Args) -> Result<(), String> {
                 wait_if_hot();
                 if stop.is_stopped() { return Err(io::Error::from(io::ErrorKind::Interrupted).into()); }
                 let memory_report = index_memory(&mut db, &args.config.memory)?;
+                if stop.is_stopped() { return Err(io::Error::from(io::ErrorKind::Interrupted).into()); }
+                wait_if_hot();
+                if stop.is_stopped() { return Err(io::Error::from(io::ErrorKind::Interrupted).into()); }
+                let owner_log_report = index_owner_log(&mut db, &args.config.owner_log)?;
                 println!(
-                    "search index: indexed={} unavailable={} memory_indexed={} memory_unavailable={}",
-                    report.indexed, report.unavailable, memory_report.indexed, memory_report.unavailable
+                    "search index: indexed={} unavailable={} memory_indexed={} memory_unavailable={} owner_log_indexed={} owner_log_unavailable={}",
+                    report.indexed, report.unavailable, memory_report.indexed, memory_report.unavailable,
+                    owner_log_report.indexed, owner_log_report.unavailable
                 );
                 Ok(())
             })

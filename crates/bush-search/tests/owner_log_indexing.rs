@@ -1,0 +1,532 @@
+use std::fs;
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
+#[cfg(unix)]
+use std::os::unix::fs::symlink;
+
+use bush_search::{
+    owner_log::{OwnerLogOptions, OwnerLogReader, index_owner_log},
+    query::{SearchRequest, SearchScope, query_status, search},
+    schema::{self, Corpus, Cursor, Document},
+};
+use rusqlite::{Connection, params};
+
+fn search_db(root: &tempfile::TempDir) -> Connection {
+    schema::open(&root.path().join("index/search.sqlite3")).unwrap()
+}
+
+fn source_db(path: &std::path::Path) -> Connection {
+    let db = Connection::open(path).unwrap();
+    db.execute_batch(
+        "CREATE TABLE owner_log_entries (
+            entry_id TEXT PRIMARY KEY, source_machine TEXT NOT NULL,
+            source_host TEXT NOT NULL, source_env_id TEXT NOT NULL,
+            thread_id TEXT NOT NULL, kind TEXT NOT NULL, item_id TEXT NOT NULL,
+            link TEXT NOT NULL, authored_at TEXT NOT NULL, authored_at_ms INTEGER NOT NULL,
+            captured_at TEXT NOT NULL, text TEXT NOT NULL, sha256 TEXT NOT NULL,
+            card_answer_json TEXT, preview_annotation_json TEXT,
+            is_private INTEGER NOT NULL DEFAULT 0, privacy_updated_at TEXT
+        );",
+    )
+    .unwrap();
+    db
+}
+
+fn insert(db: &Connection, id: &str, text: &str, private: i64) {
+    db.execute(
+        "INSERT INTO owner_log_entries
+         (entry_id, source_machine, source_host, source_env_id, thread_id, kind, item_id,
+          link, authored_at, authored_at_ms, captured_at, text, sha256, is_private)
+         VALUES (?1, 'machine', 'fixture-host', 'env', 'thread', 'message', ?1,
+                 't3://fixture/thread', '2026-01-01T00:00:00Z', 1767225600000,
+                 '2026-01-01T00:00:00Z', ?2, 'digest', ?3)",
+        params![id, text, private],
+    )
+    .unwrap();
+}
+
+fn owner_options(path: &std::path::Path) -> OwnerLogOptions {
+    OwnerLogOptions {
+        db_path: Some(path.to_owned()),
+    }
+}
+
+fn fleet_doc(db: &mut Connection) {
+    let cursor = Cursor {
+        source_id: "fleet-fixture",
+        host: "fleet-host",
+        source_kind: "transcript",
+        corpus: Corpus::Fleet,
+        received_cursor: Some("1"),
+        received_at_ms: Some(1),
+        indexed_cursor: Some("1"),
+        indexed_at_ms: Some(1),
+        state: "ready",
+    };
+    schema::apply_batch(
+        db,
+        &cursor,
+        &[Document {
+            source_key: "fleet-key",
+            kind: "user",
+            thread: Some("fleet-thread"),
+            repo: None,
+            path_or_link: "fleet.jsonl",
+            authored_at_ms: Some(1),
+            text: "shared fleetneedle text",
+        }],
+        &[],
+    )
+    .unwrap();
+}
+
+#[test]
+fn disabled_is_a_clean_noop_without_opening_the_source() {
+    let root = tempfile::tempdir().unwrap();
+    let mut db = search_db(&root);
+    let missing = root.path().join("does-not-exist.sqlite3");
+    let report = index_owner_log(&mut db, &OwnerLogOptions::default()).unwrap();
+    assert_eq!(report, Default::default());
+    assert!(!missing.exists());
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM source_cursors", [], |row| row
+            .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+}
+
+#[test]
+fn admits_only_public_rows_and_redacts_indexed_text() {
+    let root = tempfile::tempdir().unwrap();
+    let source_path = root.path().join("owner-log.sqlite3");
+    let source = source_db(&source_path);
+    insert(
+        &source,
+        "public",
+        "meeting notes sk-abcdefghijklmnopqrstuvwx0123456789ABCDEFGH",
+        0,
+    );
+    insert(&source, "private", "hidden owner-only phrase", 1);
+    drop(source);
+
+    let mut db = search_db(&root);
+    let report = index_owner_log(&mut db, &owner_options(&source_path)).unwrap();
+    assert_eq!(report.indexed, 1);
+    assert_eq!(
+        db.query_row("SELECT scope, kind, host FROM documents", [], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })
+        .unwrap(),
+        (
+            "owner_log".into(),
+            "owner_log".into(),
+            "fixture-host".into()
+        )
+    );
+    let text: String = db
+        .query_row("SELECT text FROM documents", [], |row| row.get(0))
+        .unwrap();
+    assert!(!text.contains("sk-abcdefghijklmnopqrstuvwx0123456789ABCDEFGH"));
+    assert!(text.contains("**********************"));
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM documents_owner_log_fts", [], |row| {
+            row.get::<_, i64>(0)
+        })
+        .unwrap(),
+        1
+    );
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM documents_fleet_fts", [], |row| row
+            .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        search(
+            &db,
+            &SearchRequest {
+                query: "hidden owner-only phrase",
+                scope: SearchScope::FleetAndOwnerLog,
+                ..Default::default()
+            }
+        )
+        .unwrap()
+        .total,
+        0
+    );
+}
+
+#[test]
+fn fleet_scope_and_bm25_are_independent_of_owner_log() {
+    let root = tempfile::tempdir().unwrap();
+    let source_path = root.path().join("owner-log.sqlite3");
+    let source = source_db(&source_path);
+    insert(
+        &source,
+        "owner-a",
+        "fleetneedle shared owner corpus long text",
+        0,
+    );
+    insert(
+        &source,
+        "owner-b",
+        "fleetneedle another long long long owner document",
+        0,
+    );
+    drop(source);
+
+    let mut db = search_db(&root);
+    fleet_doc(&mut db);
+    let request = SearchRequest {
+        query: "fleetneedle",
+        scope: SearchScope::Fleet,
+        ..Default::default()
+    };
+    let before = search(&db, &request).unwrap();
+    index_owner_log(&mut db, &owner_options(&source_path)).unwrap();
+    let after = search(&db, &request).unwrap();
+    assert_eq!(before, after);
+    assert!(after.hits.iter().all(|hit| hit.kind != "owner_log"));
+    assert_eq!(
+        search(
+            &db,
+            &SearchRequest {
+                query: "fleetneedle",
+                scope: SearchScope::FleetAndOwnerLog,
+                ..Default::default()
+            }
+        )
+        .unwrap()
+        .total,
+        3
+    );
+}
+
+#[test]
+fn privacy_changes_and_deletes_reconcile_on_data_version_change() {
+    let root = tempfile::tempdir().unwrap();
+    let source_path = root.path().join("owner-log.sqlite3");
+    let source = source_db(&source_path);
+    insert(&source, "entry", "uniqueprivacyneedle owner note", 0);
+    drop(source);
+    let mut db = search_db(&root);
+    let mut reader = OwnerLogReader::new();
+    let options = owner_options(&source_path);
+    assert_eq!(reader.index(&mut db, &options).unwrap().indexed, 1);
+
+    let source = Connection::open(&source_path).unwrap();
+    source
+        .execute(
+            "UPDATE owner_log_entries SET is_private=1 WHERE entry_id='entry'",
+            [],
+        )
+        .unwrap();
+    assert_eq!(reader.index(&mut db, &options).unwrap().deleted, 1);
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM documents WHERE scope='owner_log'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        0
+    );
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM documents_owner_log_fts", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+
+    source
+        .execute(
+            "UPDATE owner_log_entries SET is_private=0 WHERE entry_id='entry'",
+            [],
+        )
+        .unwrap();
+    assert_eq!(reader.index(&mut db, &options).unwrap().indexed, 1);
+    source
+        .execute("DELETE FROM owner_log_entries WHERE entry_id='entry'", [])
+        .unwrap();
+    assert_eq!(reader.index(&mut db, &options).unwrap().deleted, 1);
+}
+
+#[test]
+fn public_text_updates_replace_old_fts_terms() {
+    let root = tempfile::tempdir().unwrap();
+    let source_path = root.path().join("owner-log.sqlite3");
+    let source = source_db(&source_path);
+    insert(&source, "entry", "oldtextneedle public note", 0);
+    drop(source);
+
+    let mut db = search_db(&root);
+    let mut reader = OwnerLogReader::new();
+    let options = owner_options(&source_path);
+    reader.index(&mut db, &options).unwrap();
+    let source = Connection::open(&source_path).unwrap();
+    source
+        .execute(
+            "UPDATE owner_log_entries SET text='newtextneedle public note' WHERE entry_id='entry'",
+            [],
+        )
+        .unwrap();
+    reader.index(&mut db, &options).unwrap();
+
+    let query = |query| SearchRequest {
+        query,
+        scope: SearchScope::FleetAndOwnerLog,
+        ..Default::default()
+    };
+    assert_eq!(search(&db, &query("oldtextneedle")).unwrap().total, 0);
+    assert_eq!(search(&db, &query("newtextneedle")).unwrap().total, 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn unchanged_pass_does_not_write_and_replacement_reconciles() {
+    let root = tempfile::tempdir().unwrap();
+    let source_path = root.path().join("owner-log.sqlite3");
+    let source = source_db(&source_path);
+    insert(&source, "old", "old owner record", 0);
+    drop(source);
+    let mut db = search_db(&root);
+    let mut reader = OwnerLogReader::new();
+    let options = owner_options(&source_path);
+    reader.index(&mut db, &options).unwrap();
+    let writes: i64 = db
+        .query_row("SELECT total_changes()", [], |row| row.get(0))
+        .unwrap();
+    assert!(reader.index(&mut db, &options).unwrap().unchanged);
+    assert_eq!(
+        db.query_row("SELECT total_changes()", [], |row| row.get::<_, i64>(0))
+            .unwrap(),
+        writes
+    );
+
+    let old_identity = fs::metadata(&source_path).unwrap();
+    fs::remove_file(&source_path).unwrap();
+    let replacement = source_db(&source_path);
+    insert(&replacement, "new", "new owner record", 0);
+    drop(replacement);
+    assert_ne!(
+        old_identity.ino(),
+        fs::metadata(&source_path).unwrap().ino()
+    );
+    assert_eq!(reader.index(&mut db, &options).unwrap().deleted, 1);
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM documents WHERE scope='owner_log'",
+            [],
+            |row| row.get::<_, i64>(0)
+        )
+        .unwrap(),
+        1
+    );
+}
+
+#[test]
+fn unavailable_owner_source_preserves_fleet_documents() {
+    let root = tempfile::tempdir().unwrap();
+    let mut db = search_db(&root);
+    fleet_doc(&mut db);
+    let missing = root.path().join("owner-log.sqlite3");
+    let source = source_db(&missing);
+    insert(&source, "retained", "owner record retained on outage", 0);
+    drop(source);
+    let mut reader = OwnerLogReader::new();
+    let options = owner_options(&missing);
+    reader.index(&mut db, &options).unwrap();
+    fs::remove_file(&missing).unwrap();
+    assert!(reader.index(&mut db, &options).unwrap().unavailable);
+    assert_eq!(
+        db.query_row(
+            "SELECT state FROM source_cursors WHERE scope='owner_log'",
+            [],
+            |r| r.get::<_, String>(0)
+        )
+        .unwrap(),
+        "unavailable"
+    );
+    assert_eq!(
+        query_status(&db, SearchScope::Fleet).unwrap().hosts["fleet-host"]
+            .sources
+            .len(),
+        1
+    );
+    assert_eq!(
+        db.query_row(
+            "SELECT received_cursor, received_at_ms FROM source_cursors WHERE scope='owner_log'",
+            [],
+            |row| Ok((
+                row.get::<_, Option<String>>(0)?,
+                row.get::<_, Option<i64>>(1)?
+            ))
+        )
+        .unwrap(),
+        (None, None)
+    );
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM documents WHERE scope='owner_log'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        1
+    );
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM documents WHERE scope='fleet'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        1
+    );
+    assert_eq!(
+        search(
+            &db,
+            &SearchRequest {
+                query: "fleetneedle",
+                scope: SearchScope::Fleet,
+                ..Default::default()
+            }
+        )
+        .unwrap()
+        .total,
+        1
+    );
+    assert!(
+        search(
+            &db,
+            &SearchRequest {
+                query: "retained",
+                scope: SearchScope::FleetAndOwnerLog,
+                ..Default::default()
+            }
+        )
+        .is_err()
+    );
+
+    #[cfg(unix)]
+    {
+        let real = root.path().join("real.sqlite3");
+        drop(source_db(&real));
+        let link = root.path().join("linked.sqlite3");
+        symlink(real, &link).unwrap();
+        assert!(
+            index_owner_log(&mut db, &owner_options(&link))
+                .unwrap()
+                .unavailable
+        );
+        assert_eq!(
+            db.query_row(
+                "SELECT count(*) FROM documents WHERE scope='fleet'",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+            1
+        );
+    }
+
+    let corrupt = root.path().join("corrupt.sqlite3");
+    fs::write(&corrupt, b"not a sqlite database").unwrap();
+    assert!(
+        index_owner_log(&mut db, &owner_options(&corrupt))
+            .unwrap()
+            .unavailable
+    );
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM documents WHERE scope='fleet'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        1
+    );
+    assert_eq!(
+        search(
+            &db,
+            &SearchRequest {
+                query: "fleetneedle",
+                scope: SearchScope::Fleet,
+                ..Default::default()
+            }
+        )
+        .unwrap()
+        .total,
+        1
+    );
+    assert!(
+        search(
+            &db,
+            &SearchRequest {
+                query: "retained",
+                scope: SearchScope::FleetAndOwnerLog,
+                ..Default::default()
+            }
+        )
+        .is_err()
+    );
+
+    let recovered = source_db(&missing);
+    insert(&recovered, "fresh", "freshownerneedle public record", 0);
+    drop(recovered);
+    assert_eq!(reader.index(&mut db, &options).unwrap().indexed, 1);
+    assert_eq!(
+        search(
+            &db,
+            &SearchRequest {
+                query: "freshownerneedle",
+                scope: SearchScope::FleetAndOwnerLog,
+                ..Default::default()
+            }
+        )
+        .unwrap()
+        .total,
+        1
+    );
+}
+
+#[test]
+fn directory_source_is_unavailable_and_does_not_affect_fleet_search() {
+    let root = tempfile::tempdir().unwrap();
+    let mut db = search_db(&root);
+    fleet_doc(&mut db);
+    let directory = root.path().join("owner-log.sqlite3");
+    fs::create_dir(&directory).unwrap();
+    assert!(
+        index_owner_log(&mut db, &owner_options(&directory))
+            .unwrap()
+            .unavailable
+    );
+    assert!(
+        search(
+            &db,
+            &SearchRequest {
+                query: "fleetneedle",
+                scope: SearchScope::Fleet,
+                ..Default::default()
+            }
+        )
+        .is_ok()
+    );
+    assert!(
+        search(
+            &db,
+            &SearchRequest {
+                query: "fleetneedle",
+                scope: SearchScope::FleetAndOwnerLog,
+                ..Default::default()
+            }
+        )
+        .is_err()
+    );
+}

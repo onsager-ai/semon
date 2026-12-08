@@ -3,6 +3,7 @@
 pub mod indexer;
 pub mod kb;
 pub mod memory;
+pub mod owner_log;
 pub mod query;
 pub mod schema;
 mod source;

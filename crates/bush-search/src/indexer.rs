@@ -14,6 +14,7 @@ use std::{
 use crate::{
     Result,
     memory::{MemoryOptions, index_memory},
+    owner_log::{OwnerLogOptions, OwnerLogReader},
     schema,
     transcripts::{IndexOptions, index_pass},
 };
@@ -24,6 +25,7 @@ pub struct IndexerConfig {
     pub scan_interval: Duration,
     pub kb_dir: Option<PathBuf>,
     pub memory: MemoryOptions,
+    pub owner_log: OwnerLogOptions,
 }
 
 /// The work currently being performed by the search indexer.
@@ -63,6 +65,7 @@ pub fn run_indexer_loop(
     mut on_tick: impl FnMut(IndexerPhase),
 ) -> Result<()> {
     let mut db = schema::open(&config.database)?;
+    let mut owner_log_reader = OwnerLogReader::new();
     let mut paused = false;
     loop {
         if shutdown.load(Ordering::Acquire) {
@@ -118,6 +121,13 @@ pub fn run_indexer_loop(
             return Err(error.into());
         }
         index_memory(&mut db, &config.memory)?;
+        if let Err(error) = pace(Duration::ZERO) {
+            if shutdown.load(Ordering::Acquire) && error.kind() == io::ErrorKind::Interrupted {
+                return Ok(());
+            }
+            return Err(error.into());
+        }
+        owner_log_reader.index(&mut db, &config.owner_log)?;
         if wait(
             config.scan_interval,
             shutdown,

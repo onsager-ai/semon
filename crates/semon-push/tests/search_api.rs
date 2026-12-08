@@ -198,7 +198,11 @@ fn source<'a>(id: &'a str, host: &'a str, corpus: Corpus, at: i64) -> Cursor<'a>
         received_at_ms: Some(at + 1000),
         indexed_cursor: Some("generation:10"),
         indexed_at_ms: Some(at),
-        state: "pending",
+        state: if corpus == Corpus::Fleet {
+            "pending"
+        } else {
+            "ready"
+        },
     }
 }
 
@@ -364,6 +368,41 @@ fn hidden_mutations_leave_fleet_wire_results_byte_identical() {
     assert_eq!(
         disk, 2,
         "the receiver must never write query stats to SQLite"
+    );
+}
+
+#[test]
+fn unavailable_owner_log_blocks_combined_scope_but_not_fleet_scope() {
+    let fixture = Fixture::new(Some("full"));
+    let mut db = schema::open(&fixture.db).unwrap();
+    let fleet = source("fleet-source", "shared-host", Corpus::Fleet, 100);
+    let owner = source("owner-source", "shared-host", Corpus::OwnerLog, 50);
+    schema::apply_batch(
+        &mut db,
+        &fleet,
+        &[document("fleet-a", "assistant", "fixture query", 10)],
+        &[],
+    )
+    .unwrap();
+    schema::apply_batch(
+        &mut db,
+        &owner,
+        &[document("owner-a", "owner_log", "fixture query", 20)],
+        &[],
+    )
+    .unwrap();
+    db.execute(
+        "UPDATE source_cursors SET state='unavailable' WHERE source_id='owner-source'",
+        [],
+    )
+    .unwrap();
+    drop(db);
+
+    let addr = fixture.start();
+    assert_eq!(get(addr, "q=fixture", FLEET).status, 200);
+    assert_eq!(
+        get(addr, "q=fixture&scope=fleet_and_owner_log", OWNER).status,
+        503
     );
 }
 

@@ -33,7 +33,11 @@ fn cursor<'a>(source: &'a str, host: &'a str, corpus: Corpus, at: i64) -> Cursor
         received_at_ms: Some(at + 1000),
         indexed_cursor: Some("generation:10"),
         indexed_at_ms: Some(at),
-        state: "pending",
+        state: if corpus == Corpus::Fleet {
+            "pending"
+        } else {
+            "ready"
+        },
     }
 }
 
