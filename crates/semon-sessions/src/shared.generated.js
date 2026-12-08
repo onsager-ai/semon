@@ -689,13 +689,11 @@ var __semonUIShared = (() => {
   var serial = 0;
   var locks = 0;
   var scroll = [0, 0];
-  function createSheetHandle(close) {
-    const handle = document.createElement("button");
-    handle.type = "button";
+  function createSheetHandle() {
+    const handle = document.createElement("div");
     handle.setAttribute("data-ui-sheet-handle", "");
-    handle.setAttribute("aria-label", "Dismiss sheet");
+    handle.setAttribute("aria-hidden", "true");
     handle.append(document.createElement("span"));
-    handle.addEventListener("click", close);
     return handle;
   }
   function holdModalSheet(dialog, body, close, draggable = true) {
@@ -1130,11 +1128,7 @@ var __semonUIShared = (() => {
           ] }),
           head
         );
-        dialog.append(
-          createSheetHandle(() => close()),
-          head,
-          parts
-        );
+        dialog.append(createSheetHandle(), head, parts);
         root.append(dialog);
         dialog.addEventListener("click", (event) => {
           if (event.target === dialog) close();
@@ -1329,7 +1323,7 @@ var __semonUIShared = (() => {
       open: openList,
       close,
       focus() {
-        trigger?.focus();
+        trigger?.focus({ preventScroll: true });
       },
       destroy() {
         if (disposed) return;
