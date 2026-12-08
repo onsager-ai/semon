@@ -307,6 +307,65 @@ fn task_pricing_retains_distinct_thresholds_and_overrides_per_fact() {
     }
 }
 
+fn task_evidence(db: &Connection, request: Request) -> QueryResult {
+    let sql = format!(
+        "SELECT kind, host, {} FROM ({})",
+        [
+            "thread_ids",
+            "item_ids",
+            "first_texts",
+            "second_texts",
+            "flags",
+            "first_times",
+            "second_times",
+            "counts",
+            "requested_times",
+            "thread_refs"
+        ]
+        .map(|column| format!("to_json({column})::VARCHAR"))
+        .join(", "),
+        request.query
+    );
+    let mut stmt = db.prepare(&sql).unwrap();
+    for (index, param) in request.params.iter().enumerate() {
+        match param {
+            Value::Null => stmt.raw_bind_parameter(index + 1, None::<String>),
+            Value::Number(n) => stmt.raw_bind_parameter(index + 1, n.as_i64().unwrap()),
+            Value::String(s) => stmt.raw_bind_parameter(index + 1, s),
+            _ => unreachable!(),
+        }
+        .unwrap();
+    }
+    stmt.raw_execute().unwrap();
+    let mut cursor = stmt.raw_query();
+    let mut rows = Vec::new();
+    while let Some(row) = cursor.next().unwrap() {
+        let mut values = vec![
+            json!(row.get::<_, String>(0).unwrap()),
+            json!(row.get::<_, String>(1).unwrap()),
+        ];
+        for index in 2..12 {
+            let value = row
+                .get::<_, Option<String>>(index)
+                .unwrap()
+                .map(|text| serde_json::from_str(&text).unwrap())
+                .unwrap_or(Value::Null);
+            values.push(value);
+        }
+        rows.push(values);
+    }
+    QueryResult {
+        asi_schema_version: semon_asi::schema::ASI_SCHEMA_VERSION,
+        snapshot: "1".into(),
+        row_count: rows.len(),
+        rows,
+        columns: Vec::new(),
+        truncated: false,
+        elapsed_ms: 0,
+        data_notice: String::new(),
+    }
+}
+
 #[test]
 fn narrowed_evidence_preserves_family_runs_and_waits() {
     let db = Connection::open_in_memory().unwrap();
@@ -321,9 +380,13 @@ fn narrowed_evidence_preserves_family_runs_and_waits() {
              ('host', 'chief', NULL, 'manager')
          ) t(machine_key, thread_id, root_thread_id, thread_role);
          CREATE TABLE fact_t3_run AS SELECT *, epoch_ms(stamp) AS requested_at,
-                epoch_ms(stamp + 1) AS started_at, epoch_ms(stamp + 2) AS completed_at,
-                'done' AS status, 'model' AS executed_model, 1 AS ordinal
+                epoch_ms(stamp + 1) AS started_at,
+                CASE WHEN run_id = 'open' THEN NULL::TIMESTAMP ELSE epoch_ms(stamp + 2) END AS completed_at,
+                CASE WHEN run_id = 'open' THEN 'running' ELSE 'done' END AS status
          FROM (VALUES ('host', 'child', 'base', 5),
+                      ('host', 'child', 'base', 5),
+                      ('host', 'child', 'old', 1),
+                      ('host', 'child', 'open', 1),
                       ('host', 'unrelated', 'outside', 6),
                       ('another-host', 'child', 'wrong-host', 7))
          r(machine_key, thread_id, run_id, stamp);
@@ -335,45 +398,83 @@ fn narrowed_evidence_preserves_family_runs_and_waits() {
     let keys = EvidenceKeys {
         parents: vec![("host".into(), "manager".into(), "manager".into())],
         all_threads: false,
+        since_day: 5,
     };
-    let lookup = |request: Request| {
-        let sql = format!(
-            "SELECT kind, host, unnest(thread_ids), unnest(item_ids), unnest(requested_times) FROM ({})",
-            request.query
-        );
-        let mut stmt = db.prepare(&sql).unwrap();
-        for (index, param) in request.params.iter().enumerate() {
-            match param {
-                Value::Null => stmt.raw_bind_parameter(index + 1, None::<String>),
-                Value::Number(n) => stmt.raw_bind_parameter(index + 1, n.as_i64().unwrap()),
-                Value::String(s) => stmt.raw_bind_parameter(index + 1, s),
-                _ => unreachable!(),
-            }
-            .unwrap();
-        }
-        stmt.raw_execute().unwrap();
-        let mut rows = stmt.raw_query();
-        let mut output = BTreeSet::new();
-        while let Some(r) = rows.next().unwrap() {
-            output.insert((
-                r.get::<_, String>(0).unwrap(),
-                r.get::<_, String>(1).unwrap(),
-                r.get::<_, String>(2).unwrap(),
-                r.get::<_, Option<String>>(3).unwrap(),
-                r.get::<_, Option<i64>>(4).unwrap(),
-            ));
-        }
-        output
+    let result = task_evidence(&db, task_evidence_request(&keys));
+    assert!(result.rows.iter().any(|row| {
+        row[2]
+            .as_array()
+            .is_some_and(|ids| ids.iter().any(Value::is_null))
+            && row[11].is_array()
+    }));
+    let rows = evidence(&result).unwrap();
+    let runs: Vec<_> = rows.iter().filter(|row| row.kind == "run").collect();
+    assert_eq!(runs.len(), 2);
+    assert!(
+        runs.iter()
+            .all(|row| row.host == "host" && row.thread == "manager")
+    );
+    assert_eq!(
+        runs.iter().map(|row| row.first).collect::<BTreeSet<_>>(),
+        BTreeSet::from([Some(2), Some(6)])
+    );
+    assert!(
+        runs.iter()
+            .any(|row| row.first == Some(2) && row.flag == Some(true))
+    );
+    assert!(
+        rows.iter()
+            .any(|row| row.kind == "wait" && row.thread == "chief")
+    );
+    let mut threads = Threads::default();
+    for row in rows.iter().filter(|row| row.kind == "thread") {
+        threads.apply(*row);
+    }
+    let metadata: BTreeSet<_> = rows
+        .iter()
+        .filter(|row| row.kind == "thread")
+        .map(|row| (row.host, row.thread))
+        .collect();
+    assert!(metadata.contains(&("host", "manager")));
+    assert!(metadata.contains(&("host", "chief")));
+    assert!(!metadata.contains(&("host", "child")));
+    assert!(!metadata.contains(&("host", "unrelated")));
+    let config = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(
+        config.path(),
+        r#"{"chief_pm":{"thread":"chief"},"repos":{"repo":"fixture"}}"#,
+    )
+    .unwrap();
+    let lanes = crate::analytics_t3_snapshots::LaneMap::load(Some(config.path()), None).unwrap();
+    assert_eq!(lanes.chief(&threads).as_deref(), Some("chief"));
+    assert_eq!(lanes.lane("host", "manager", &threads), "fixture");
+    let all = task_evidence(
+        &db,
+        task_evidence_request(&EvidenceKeys {
+            parents: keys.parents.clone(),
+            all_threads: true,
+            since_day: 5,
+        }),
+    );
+    let all_rows = evidence(&all).unwrap();
+    assert!(
+        all_rows
+            .iter()
+            .any(|row| row.kind == "thread" && row.thread == "other")
+    );
+    assert!(
+        !all_rows
+            .iter()
+            .any(|row| row.kind == "thread" && row.thread == "unrelated")
+    );
+    let opening = message("task", 0);
+    let task_context = TaskEvidence {
+        replies: &Replies::new(),
+        extracts: &Extracts::new(),
+        waits: &[],
+        threads: &threads,
+        chief: None,
     };
-    let mut wide = task_evidence_request(&keys);
-    wide.params[5] = Value::Null;
-    let expected = lookup(wide)
-        .into_iter()
-        .filter(|(_, host, thread, _, _)| {
-            host == "host" && ["manager", "child", "chief"].contains(&thread.as_str())
-        })
-        .collect::<BTreeSet<_>>();
-    let actual = lookup(task_evidence_request(&keys));
-    assert_eq!(actual, expected);
-    assert_eq!(actual.iter().filter(|row| row.0 == "run").count(), 1);
+    let task = lifecycle("id", ("host", &opening), "fixture", &task_context, 10);
+    assert!((active_minutes(&task, runs.into_iter().copied()) - 9.0 / 60_000.0).abs() < 1e-12);
 }

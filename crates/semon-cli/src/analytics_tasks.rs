@@ -212,6 +212,7 @@ impl SpendCache {
 struct EvidenceKeys {
     parents: Vec<(String, String, String)>,
     all_threads: bool,
+    since_day: i64,
 }
 
 struct CachedEvidence {
@@ -478,22 +479,20 @@ fn mark_overlap(tasks: &mut [Task<'_>]) {
 }
 
 fn active_minutes<'a>(task: &Task<'_>, runs: impl Iterator<Item = &'a Evidence<'a>>) -> f64 {
-    let mut seen = BTreeSet::new();
     runs.filter_map(|run| {
         let start = run.first?.max(task.opened());
-        let status = run.text?;
+        let open = run.flag?;
         let end = run
             .second
-            .or_else(|| matches!(status, "running" | "waiting").then_some(task.end))?
+            .or_else(|| open.then_some(task.end))?
             .min(task.end);
-        (end > start && seen.insert((run.host, run.item?)))
-            .then(|| minutes(end.saturating_sub(start)))
+        (end > start).then(|| minutes(end.saturating_sub(start)))
     })
     .sum()
 }
 
 fn task_evidence_request(keys: &EvidenceKeys) -> Request {
-    let mut request = evidence_request(0, 0, 0, true, None);
+    let mut request = evidence_request(keys.since_day, 0, 0, true, None);
     let parents: Vec<_> = keys
         .parents
         .iter()
@@ -803,6 +802,7 @@ fn report_at(
         EvidenceKeys {
             parents,
             all_threads,
+            since_day: since.div_euclid(DAY_MS) * DAY_MS,
         },
         |request| backend.query(manifest, request),
     )?;
@@ -824,12 +824,10 @@ fn report_at(
     }
     let mut by_family = BTreeMap::<_, Vec<_>>::new();
     for run in &runs {
-        if threads.is_subagent(run.host, run.thread) {
-            by_family
-                .entry((run.host, threads.family(run.host, run.thread)))
-                .or_default()
-                .push(run);
-        }
+        by_family
+            .entry((run.host, run.thread))
+            .or_default()
+            .push(run);
     }
     let chief = explicit_chief.or_else(|| all_threads.then(|| lanes.chief(&threads)).flatten());
     let extracts = extracts(&snapshots);
@@ -1079,13 +1077,14 @@ mod tests {
         ];
         let cache = TaskCache::default();
         let lookups = std::cell::Cell::new(0);
-        let load = |manifest: &Manifest, parent: &str, all_threads| {
+        let load = |manifest: &Manifest, parent: &str, all_threads, since_day| {
             cache
                 .evidence(
                     manifest,
                     EvidenceKeys {
                         parents: vec![("host".into(), parent.into(), parent.into())],
                         all_threads,
+                        since_day,
                     },
                     |_| {
                         lookups.set(lookups.get() + 1);
@@ -1094,18 +1093,22 @@ mod tests {
                 )
                 .unwrap()
         };
-        let first = load(&manifest, "manager", false);
+        let first = load(&manifest, "manager", false, 0);
         manifest.generation += 1;
         manifest.global_files[3].generation += 1;
-        assert!(Arc::ptr_eq(&first, &load(&manifest, "manager", false)));
+        assert!(Arc::ptr_eq(&first, &load(&manifest, "manager", false, 0)));
         assert_eq!(lookups.get(), 1);
-        assert!(!Arc::ptr_eq(&first, &load(&manifest, "manager", true)));
-        assert!(!Arc::ptr_eq(&first, &load(&manifest, "other", false)));
+        assert!(!Arc::ptr_eq(&first, &load(&manifest, "manager", true, 0)));
+        assert!(!Arc::ptr_eq(&first, &load(&manifest, "other", false, 0)));
+        assert!(!Arc::ptr_eq(
+            &first,
+            &load(&manifest, "manager", false, DAY_MS)
+        ));
         for index in [0, 1, 2, 4] {
             manifest.global_files[index].generation += 1;
-            assert!(!Arc::ptr_eq(&first, &load(&manifest, "manager", false)));
+            assert!(!Arc::ptr_eq(&first, &load(&manifest, "manager", false, 0)));
         }
-        assert_eq!(lookups.get(), 7);
+        assert_eq!(lookups.get(), 8);
     }
 
     #[test]
@@ -1273,6 +1276,7 @@ mod tests {
                 .map(|i| ("host".into(), format!("thread-{i}"), "family".into()))
                 .collect(),
             all_threads: false,
+            since_day: 0,
         };
         let request = task_evidence_request(&keys);
         assert_eq!(request.params[5], Value::Null);
@@ -1280,7 +1284,7 @@ mod tests {
     }
 
     #[test]
-    fn eta_mismatch_uses_the_footer_due_time_and_worker_intervals_are_deduplicated() {
+    fn eta_mismatch_uses_the_footer_due_time_and_worker_intervals() {
         let mut eta = Eta::default();
         let extract = EtaExtract {
             message_id: "status".into(),
@@ -1309,15 +1313,15 @@ mod tests {
             host: "host",
             thread: "worker",
             item: Some("run"),
-            text: Some("completed"),
+            text: None,
             extra: None,
-            flag: None,
+            flag: Some(false),
             first: Some(-MINUTE),
             second: Some(4 * MINUTE),
             count: Some(1),
             requested: Some(-MINUTE),
         };
-        assert_eq!(active_minutes(&task, [&run, &run].into_iter()), 3.0);
+        assert_eq!(active_minutes(&task, [&run].into_iter()), 3.0);
     }
 }
 

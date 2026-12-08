@@ -30,14 +30,23 @@ WITH args AS (
     FROM threads t LEFT JOIN requested_families f
       ON f.host = t.host AND f.family = coalesce(t.root_thread_id, t.thread_id)
 ), task_runs AS (
-    SELECT lower(ltrim(rtrim(r.machine_key))) AS host, r.thread_id, r.run_id, r.status,
+    SELECT lower(ltrim(rtrim(r.machine_key))) AS host,
+           coalesce(t.root_thread_id, t.thread_id) AS thread_id,
+           r.status IN ('running', 'waiting') AS is_open,
            epoch_ms(r.started_at) AS started_ms,
            epoch_ms(r.completed_at) AS completed_ms,
            epoch_ms(r.requested_at) AS requested_ms
     FROM fact_t3_run r CROSS JOIN args
     JOIN scoped_threads t ON t.machine_key = r.machine_key AND t.thread_id = r.thread_id
     WHERE tasks AND t.thread_role = 'subagent' AND r.started_at IS NOT NULL
+      AND r.run_id IS NOT NULL
+      AND (r.completed_at IS NULL OR epoch_ms(r.completed_at) >= since_ms)
       AND (parents IS NULL OR t.in_family)
+    QUALIFY row_number() OVER (
+        PARTITION BY lower(ltrim(rtrim(r.machine_key))),
+                     coalesce(t.root_thread_id, t.thread_id), r.run_id
+        ORDER BY r.started_at, r.thread_id
+    ) = 1
 ), picked_up AS (
     SELECT lower(ltrim(rtrim(r.machine_key))) AS host, r.thread_id,
            epoch_ms(date_trunc('day', epoch_ms(epoch_ms(r.started_at)))) AS day_ms,
@@ -83,14 +92,15 @@ WITH args AS (
            CAST(NULL AS BIGINT) AS first_ms, CAST(NULL AS BIGINT) AS second_ms,
            CAST(NULL AS BIGINT) AS row_count, CAST(NULL AS BIGINT) AS requested_ms
     FROM scoped_threads t CROSS JOIN args
-    WHERE (tasks AND (all_threads OR parents IS NULL OR t.in_family
+    WHERE (tasks AND ((t.thread_role IS DISTINCT FROM 'subagent'
+           AND (all_threads OR parents IS NULL OR t.in_family))
        OR EXISTS (SELECT 1 FROM extra_threads e WHERE e.host = t.host AND e.thread_id = t.thread_id)))
        OR (NOT tasks AND EXISTS (
            SELECT 1 FROM communication_keys c
            WHERE c.host = t.host AND c.thread_id = t.thread_id
        ))
     UNION ALL
-    SELECT 'run', host, thread_id, run_id, status, NULL, NULL,
+    SELECT 'run', host, thread_id, NULL, NULL, NULL, is_open,
            started_ms, completed_ms, NULL, requested_ms
     FROM task_runs
     UNION ALL
@@ -110,7 +120,7 @@ WITH args AS (
            status, NULL, has_answers, issued_ms, resolved_ms, NULL, NULL
     FROM communication_waits
 ), numbered AS (
-    -- Communication repeats long thread IDs across pickup and metadata rows.
+    -- Evidence repeats long thread IDs across runs and metadata rows.
     -- Emit each string once per host and refer to it by its rank.
     SELECT *, row_number() OVER (PARTITION BY kind, host) AS n,
            dense_rank() OVER (PARTITION BY host ORDER BY thread_id) AS thread_ref,
@@ -118,7 +128,7 @@ WITH args AS (
     FROM evidence
 )
 SELECT kind, host,
-       list(CASE WHEN tasks OR appearance = 1 THEN thread_id END) AS thread_ids,
+       list(CASE WHEN appearance = 1 THEN thread_id END) AS thread_ids,
        CASE WHEN count(item_id) > 0 THEN list(item_id) END AS item_ids,
        CASE WHEN count(first_text) > 0 THEN list(first_text) END AS first_texts,
        CASE WHEN count(second_text) > 0 THEN list(second_text) END AS second_texts,
@@ -127,5 +137,5 @@ SELECT kind, host,
        CASE WHEN count(second_ms) > 0 THEN list(second_ms) END AS second_times,
        CASE WHEN count(row_count) > 0 THEN list(row_count) END AS counts,
        CASE WHEN count(requested_ms) > 0 THEN list(requested_ms) END AS requested_times,
-       CASE WHEN NOT tasks THEN list(thread_ref) END AS thread_refs
+       list(thread_ref) AS thread_refs
 FROM numbered CROSS JOIN args GROUP BY kind, host, floor((n - 1) / 250.0), tasks
