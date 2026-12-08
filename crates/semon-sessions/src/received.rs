@@ -31,6 +31,9 @@ use crate::{FACTS_VERSION, Facts, Options, SessionFactsWrite};
 /// The largest `facts.json` read. A larger one reads as unreadable.
 const FACTS_MAX: u64 = 16 * 1024 * 1024;
 
+pub const ANTIGRAVITY_TELEMETRY_DIR: &str = "antigravity-telemetry";
+pub const ANTIGRAVITY_TELEMETRY_DB: &str = "metadata.sqlite3";
+
 /// How old a received `facts.json` may be before its machine counts as
 /// offline. `semon push --watch` rewrites it every 10 seconds.
 pub(crate) const STALE_AFTER: Duration = Duration::from_secs(120);
@@ -80,6 +83,93 @@ pub struct ReceivedAnalyticsSource {
 impl ReceivedAnalyticsSource {
     pub fn t3_telemetry_path(&self) -> PathBuf {
         self.incoming_root.join("t3-telemetry.json")
+    }
+
+    /// Qualify the received ledger without following links beneath the machine.
+    pub fn antigravity_telemetry_path(&self) -> io::Result<Option<PathBuf>> {
+        let dir = self.incoming_root.join(ANTIGRAVITY_TELEMETRY_DIR);
+        match fs::symlink_metadata(&dir) {
+            Ok(metadata) if metadata.is_dir() => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+            Ok(_) => return Err(io::Error::other("Antigravity telemetry is not a directory")),
+        }
+        let path = dir.join(ANTIGRAVITY_TELEMETRY_DB);
+        match fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.is_file() && metadata.len() != 0 => Ok(Some(path)),
+            Ok(metadata) if metadata.is_file() => Ok(None),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+            Ok(_) => Err(io::Error::other(
+                "Antigravity telemetry is not a regular file",
+            )),
+        }
+    }
+
+    pub fn read_antigravity_telemetry(
+        &self,
+        path: &Path,
+        namespace: &str,
+        control: &crate::ProgressControl,
+    ) -> io::Result<semon_asi::antigravity_telemetry::Rows> {
+        use semon_asi::{
+            antigravity_telemetry::{Rows, Run, Step},
+            input::encode_component,
+        };
+
+        let Some(origin) = self
+            .origin_identity
+            .as_ref()
+            .and_then(|identity| identity.analytics_namespace.as_deref())
+        else {
+            return Ok(Rows::default());
+        };
+        let sender = format!("{}/antigravity/", encode_component(origin));
+        let receiver = format!("{}/antigravity/", encode_component(namespace));
+        let qualify_uid = |uid: &mut String| {
+            if let Some(suffix) = uid.strip_prefix(&sender) {
+                *uid = format!("{receiver}{suffix}");
+                true
+            } else {
+                false
+            }
+        };
+
+        let source_error =
+            |error| crate::t3_telemetry::source_error("received Antigravity telemetry", error);
+        let snapshot = crate::t3_telemetry::open_source(path).map_err(source_error)?;
+        control
+            .install_sqlite_progress(&snapshot)
+            .map_err(source_error)?;
+        let mut rows = Rows::default();
+        let mut runs = snapshot
+            .prepare("SELECT row FROM runs ORDER BY run_id")
+            .map_err(io::Error::other)?;
+        let mut runs = runs.query([]).map_err(io::Error::other)?;
+        while let Some(record) = runs.next().map_err(io::Error::other)? {
+            control.check()?;
+            let serialized: String = record.get(0).map_err(io::Error::other)?;
+            let mut run: Run = serde_json::from_str(&serialized)?;
+            if qualify_uid(&mut run.session_uid) {
+                if let Some(turn) = &mut run.turn_uid {
+                    qualify_uid(turn);
+                }
+                rows.runs.push(run);
+            }
+        }
+        let mut steps = snapshot
+            .prepare("SELECT row FROM steps ORDER BY session_uid, step_index")
+            .map_err(io::Error::other)?;
+        let mut steps = steps.query([]).map_err(io::Error::other)?;
+        while let Some(record) = steps.next().map_err(io::Error::other)? {
+            control.check()?;
+            let serialized: String = record.get(0).map_err(io::Error::other)?;
+            let mut step: Step = serde_json::from_str(&serialized)?;
+            if qualify_uid(&mut step.session_uid) {
+                rows.transcript_steps.push(step);
+            }
+        }
+        Ok(rows)
     }
 
     pub fn magpie_cache_receipts_path(&self) -> PathBuf {

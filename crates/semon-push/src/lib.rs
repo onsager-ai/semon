@@ -39,6 +39,7 @@ use semon_sessions::owner_log;
 use semon_sessions::{Facts, FactsSource, Input, MagpieRoutingFiles, Options};
 use serde::{Deserialize, Serialize};
 
+mod antigravity;
 mod archives;
 #[cfg(unix)]
 pub mod credentials;
@@ -83,6 +84,7 @@ const WATCH_BATCHES: usize = 4;
 const PASS_EVERY: Duration = Duration::from_secs(2);
 const FACTS_EVERY: Duration = Duration::from_secs(10);
 const T3_TELEMETRY_EVERY: Duration = Duration::from_secs(300);
+const ANTIGRAVITY_TELEMETRY_EVERY: Duration = Duration::from_secs(1800);
 
 #[cfg(test)]
 thread_local! {
@@ -102,6 +104,8 @@ pub struct PushOptions {
     pub stream_cards: bool,
     /// Native T3 projection database to publish separately from facts.
     pub t3_db: Option<PathBuf>,
+    /// Opt-in native Antigravity metadata source.
+    pub antigravity: Option<semon_sessions::ManagedAntigravitySources>,
     /// Private JSON file selecting the T3 threads for verbatim owner-log push.
     pub owner_log_targets: Option<PathBuf>,
     /// Restrict discovery to inputs modified at or after this cutoff.
@@ -398,6 +402,8 @@ struct State {
     #[serde(skip_serializing_if = "Option::is_none")]
     last_t3_sha256: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    antigravity: Option<antigravity::Cursor>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     last_magpie_cache_receipts_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     owner_log_cursors: owner_log::Cursors,
@@ -512,6 +518,7 @@ impl Client {
                 url: url.clone(),
                 files: BTreeMap::new(),
                 last_t3_sha256: None,
+                antigravity: None,
                 last_magpie_cache_receipts_sha256: None,
                 owner_log_cursors: BTreeMap::new(),
             });
@@ -577,7 +584,9 @@ impl Client {
     ) -> std::result::Result<(u16, String), Failure> {
         let mut retries = 0;
         let mut transient_retries = 0;
-        let rate = self.max_rate.filter(|_| route == "append");
+        let rate = self
+            .max_rate
+            .filter(|_| matches!(route, "append" | "antigravity-telemetry"));
         let body_bytes = body.len();
         loop {
             let started = rate.map(|_| Instant::now());
@@ -651,6 +660,7 @@ impl Client {
                         | "facts"
                         | "status"
                         | "t3-telemetry"
+                        | "antigravity-telemetry"
                         | "magpie-cache-receipts"
                         | "owner-log"
                 ) && match answer {
@@ -2123,7 +2133,14 @@ fn push_running(
             .t3_db
             .as_ref()
             .map(|db| client.push_t3_telemetry(db, hold));
-        for result in [owner_result, telemetry_result].into_iter().flatten() {
+        let antigravity_result = options
+            .antigravity
+            .as_ref()
+            .map(|sources| client.push_antigravity_telemetry(&options.sessions, sources, hold));
+        for result in [owner_result, telemetry_result, antigravity_result]
+            .into_iter()
+            .flatten()
+        {
             match result {
                 Ok(()) | Err(Failure::Stopped) => {}
                 Err(error) => return Err(error.message()),
@@ -2137,6 +2154,7 @@ fn push_running(
     let mut pass = initial_pass;
     let mut last_facts = Instant::now() - FACTS_EVERY;
     let mut last_t3 = None;
+    let mut last_antigravity = None;
     let mut last_owner_log_error = None;
     loop {
         if let Err(error) = &pass
@@ -2225,6 +2243,24 @@ fn push_running(
         {
             last_t3 = Some(Instant::now());
             match client.push_t3_telemetry(path, hold) {
+                Ok(()) => {}
+                Err(Failure::Stopped) => return Ok(()),
+                Err(failure) => {
+                    let error = failure.message();
+                    if error.contains("refused the token") {
+                        return Err(error);
+                    }
+                    eprintln!("semon push: {error}");
+                }
+            }
+        }
+        if backoff.state.is_none()
+            && let Some(sources) = &options.antigravity
+            && last_antigravity
+                .is_none_or(|last: Instant| last.elapsed() >= ANTIGRAVITY_TELEMETRY_EVERY)
+        {
+            last_antigravity = Some(Instant::now());
+            match client.push_antigravity_telemetry(&options.sessions, sources, hold) {
                 Ok(()) => {}
                 Err(Failure::Stopped) => return Ok(()),
                 Err(failure) => {
@@ -2522,6 +2558,7 @@ mod tests {
                 sessions: self.options.clone(),
                 stream_cards: false,
                 t3_db: None,
+                antigravity: None,
                 owner_log_targets: None,
                 since: None,
                 max_rate: None,
@@ -3892,6 +3929,7 @@ mod sync_status_tests {
             },
             stream_cards: false,
             t3_db: None,
+            antigravity: None,
             owner_log_targets: None,
             since: None,
             max_rate: None,
@@ -3984,6 +4022,7 @@ mod sync_status_tests {
             },
             stream_cards: false,
             t3_db: None,
+            antigravity: None,
             owner_log_targets: None,
             since: None,
             max_rate: None,
@@ -4055,6 +4094,7 @@ mod sync_status_tests {
             },
             stream_cards: false,
             t3_db: None,
+            antigravity: None,
             owner_log_targets: None,
             since: None,
             max_rate: None,
@@ -4090,6 +4130,7 @@ mod sync_status_tests {
             sessions: Options::default(),
             stream_cards: false,
             t3_db: None,
+            antigravity: None,
             owner_log_targets: None,
             since: None,
             max_rate: None,

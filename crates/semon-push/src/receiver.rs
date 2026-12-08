@@ -49,8 +49,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::wire::{
-    Append, CHUNK_BYTES, HEAD_BYTES, MAX_STATUS_TARGETS, RECEIVER_REBUILDING, Status,
-    T3TelemetryPush, base64_decode, is_generation, sha256_hex,
+    AntigravityTelemetryPush, Append, CHUNK_BYTES, HEAD_BYTES, MAX_STATUS_TARGETS,
+    RECEIVER_REBUILDING, Status, T3TelemetryPush, base64_decode, is_generation, sha256_hex,
 };
 
 /// Where each machine's copy lives under the receiver's directory.
@@ -143,6 +143,9 @@ fn write_wake(dir: &Path, signal: &WakeSignal) -> io::Result<()> {
     fs::rename(temporary, dir.join(WAKE_FILE))
 }
 
+#[path = "receiver_antigravity.rs"]
+mod antigravity;
+
 /// The push protocol request routes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Endpoint {
@@ -152,6 +155,8 @@ pub enum Endpoint {
     Facts,
     /// `POST <url>/v1/push/t3-telemetry`
     T3Telemetry,
+    /// `POST <url>/v1/push/antigravity-telemetry`
+    AntigravityTelemetry,
     /// `POST <url>/v1/push/owner-log`
     PushOwnerLog,
     /// `POST <url>/v1/push/magpie-cache-receipts`
@@ -167,6 +172,7 @@ impl Endpoint {
             "/v1/push/append" => Some(Self::Append),
             "/v1/push/facts" => Some(Self::Facts),
             "/v1/push/t3-telemetry" => Some(Self::T3Telemetry),
+            "/v1/push/antigravity-telemetry" => Some(Self::AntigravityTelemetry),
             "/v1/push/owner-log" => Some(Self::PushOwnerLog),
             "/v1/push/magpie-cache-receipts" => Some(Self::MagpieCacheReceipts),
             "/v1/push/status" => Some(Self::Status),
@@ -408,6 +414,14 @@ impl Receiver {
                     .unwrap_or_else(Refusal::reply),
                 Err(error) => Reply::error(400, format!("the body is not T3 telemetry: {error}")),
             },
+            Endpoint::AntigravityTelemetry => {
+                match serde_json::from_slice::<AntigravityTelemetryPush>(body) {
+                    Ok(payload) if payload.is_valid() => self
+                        .try_antigravity_telemetry(machine, payload)
+                        .unwrap_or_else(Refusal::reply),
+                    _ => Reply::error(400, "invalid Antigravity telemetry metadata"),
+                }
+            }
             Endpoint::PushOwnerLog => match &self.owner_log {
                 Some(store) => store.push(machine, body),
                 None => Reply::error(404, "unknown endpoint"),
@@ -1314,6 +1328,7 @@ fn measure(machines: &Path) -> HashMap<String, u64> {
             "codex",
             FACTS_FILE,
             T3_TELEMETRY_FILE,
+            semon_sessions::ANTIGRAVITY_TELEMETRY_DIR,
             MAGPIE_CACHE_RECEIPTS_FILE,
             "status.json",
             "sync-generations",
@@ -1430,7 +1445,7 @@ impl Locks {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::wire::{base64_encode, head_sha256};
 
@@ -1506,6 +1521,224 @@ mod tests {
             200
         );
         assert_eq!(receiver.used_bytes("laptop"), empty.len() as u64);
+    }
+
+    pub(crate) fn antigravity_fixture() -> Value {
+        json!({
+            "version": 1,
+            "watermark": "2026-01-01T00:01:00Z",
+            "runs": [{
+                "session_uid": "fixture/antigravity/conversation",
+                "run_id": "fixture-run",
+                "thread_id": "fixture-thread",
+                "provider_instance_id": "fixture-provider",
+                "started_at": "2026-01-01T00:00:00Z",
+                "ended_at": null,
+                "duration_ms": null,
+                "selected_model": "fixture-model",
+                "turn_uid": null,
+                "executed_model": null,
+                "updated_at": "2026-01-01T00:00:30Z"
+            }],
+            "transcript_steps": [{
+                "session_uid": "fixture/antigravity/conversation",
+                "step_index": 1,
+                "observed_at": "2026-01-01T00:00:45Z",
+                "step_kind": "planner_response",
+                "executed_model": null,
+                "input_tokens": 10,
+                "cache_read_tokens": null,
+                "output_tokens": null,
+                "cache_write_tokens": null,
+                "reasoning_tokens": null,
+                "provider": "google",
+                "model_alias": null,
+                "speed": null,
+                "service_tier": "standard",
+                "prompt_size_tokens": null
+            }]
+        })
+    }
+
+    fn antigravity_post(receiver: &Receiver, machine: &str, value: &Value) -> Reply {
+        receiver.handle(
+            machine,
+            Endpoint::AntigravityTelemetry,
+            &serde_json::to_vec(value).unwrap(),
+        )
+    }
+
+    fn antigravity_db(receiver: &Receiver, machine: &str) -> rusqlite::Connection {
+        let path = receiver
+            .machine_dir(machine)
+            .join(semon_sessions::ANTIGRAVITY_TELEMETRY_DIR);
+        rusqlite::Connection::open(path.join(semon_sessions::ANTIGRAVITY_TELEMETRY_DB)).unwrap()
+    }
+
+    fn stored_json(db: &rusqlite::Connection, sql: &str) -> Value {
+        let serialized: String = db.query_row(sql, [], |row| row.get(0)).unwrap();
+        serde_json::from_str(&serialized).unwrap()
+    }
+
+    #[test]
+    fn antigravity_rejects_non_metadata_before_staging() {
+        let (_dir, receiver) = receiver();
+        for (target, field) in [
+            ("/", "machine_id"),
+            ("/runs/0", "thinking"),
+            ("/transcript_steps/0", "tool_arguments"),
+            ("/transcript_steps/0", "message"),
+        ] {
+            let mut value = antigravity_fixture();
+            let target = if target == "/" {
+                &mut value
+            } else {
+                value.pointer_mut(target).unwrap()
+            };
+            target[field] = json!("synthetic body");
+            assert_eq!(antigravity_post(&receiver, "fixture", &value).status, 400);
+        }
+        for (target, invalid) in [
+            ("/version", json!(2)),
+            ("/watermark", json!("2026-01-01T00:01:00+02:00")),
+            ("/runs/0/run_id", json!("")),
+            ("/transcript_steps/0/input_tokens", json!(-1)),
+            ("/transcript_steps/0/step_kind", json!("user_message")),
+        ] {
+            let mut value = antigravity_fixture();
+            *value.pointer_mut(target).unwrap() = invalid;
+            assert_eq!(antigravity_post(&receiver, "fixture", &value).status, 400);
+        }
+        let mut missing_nullable = antigravity_fixture();
+        missing_nullable["runs"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("ended_at");
+        assert_eq!(
+            antigravity_post(&receiver, "fixture", &missing_nullable).status,
+            400
+        );
+        let oversized = vec![b' '; MAX_BODY_BYTES + 1];
+        assert_eq!(
+            receiver
+                .handle("fixture", Endpoint::AntigravityTelemetry, &oversized)
+                .status,
+            413
+        );
+        assert!(!receiver.machine_dir("fixture").exists());
+    }
+
+    #[test]
+    fn antigravity_acknowledges_retries_and_commits_siblings_of_conflicts() {
+        let (dir, receiver) = receiver();
+        let initial = antigravity_fixture();
+        let ack = Reply::new(
+            200,
+            json!({"watermark": initial["watermark"], "rejected": []}),
+        );
+        assert_eq!(antigravity_post(&receiver, "fixture", &initial), ack);
+        assert_eq!(antigravity_post(&receiver, "fixture", &initial), ack);
+
+        let mut request = initial.clone();
+        request["watermark"] = json!("2026-01-01T00:02:00Z");
+        request["runs"][0]["selected_model"] = json!("conflicting-model");
+        let mut older = request["runs"][0].clone();
+        older["updated_at"] = json!("2026-01-01T00:00:29Z");
+        let mut sibling = initial["runs"][0].clone();
+        sibling["run_id"] = json!("sibling-run");
+        request["runs"]
+            .as_array_mut()
+            .unwrap()
+            .extend([older, sibling.clone()]);
+        request["transcript_steps"][0]["input_tokens"] = json!(999);
+        let mut next_step = initial["transcript_steps"][0].clone();
+        next_step["step_index"] = json!(2);
+        request["transcript_steps"]
+            .as_array_mut()
+            .unwrap()
+            .push(next_step.clone());
+
+        let reply = antigravity_post(&receiver, "fixture", &request);
+        assert_eq!(
+            reply,
+            Reply::new(
+                200,
+                json!({
+                    "watermark": request["watermark"],
+                    "rejected": [
+                        {"kind": "run", "run_id": "fixture-run"},
+                        {"kind": "run", "run_id": "fixture-run"},
+                        {"kind": "transcript_step", "session_uid": initial["runs"][0]["session_uid"], "step_index": 1}
+                    ]
+                })
+            )
+        );
+        let db = antigravity_db(&receiver, "fixture");
+        assert_eq!(
+            stored_json(&db, "SELECT row FROM runs WHERE run_id = 'fixture-run'"),
+            initial["runs"][0]
+        );
+        assert_eq!(
+            stored_json(&db, "SELECT row FROM runs WHERE run_id = 'sibling-run'"),
+            sibling
+        );
+        assert_eq!(
+            stored_json(&db, "SELECT row FROM steps WHERE step_index = 1"),
+            initial["transcript_steps"][0]
+        );
+        assert_eq!(
+            stored_json(&db, "SELECT row FROM steps WHERE step_index = 2"),
+            next_step
+        );
+        assert_eq!(
+            stored_json(&db, "SELECT acknowledged FROM watermark"),
+            request["watermark"]
+        );
+
+        let mut completed = initial.clone();
+        completed["watermark"] = json!("2026-01-01T00:03:00Z");
+        completed["runs"][0]["updated_at"] = json!("2026-01-01T00:02:30Z");
+        completed["runs"][0]["ended_at"] = json!("2026-01-01T00:02:00Z");
+        completed["runs"][0]["duration_ms"] = json!(120_000);
+        assert_eq!(
+            antigravity_post(&receiver, "fixture", &completed).body["rejected"],
+            json!([])
+        );
+        assert_eq!(
+            stored_json(&db, "SELECT row FROM runs WHERE run_id = 'fixture-run'"),
+            completed["runs"][0]
+        );
+        let path = receiver
+            .machine_dir("fixture")
+            .join(semon_sessions::ANTIGRAVITY_TELEMETRY_DIR);
+        assert_eq!(fs::read_dir(&path).unwrap().count(), 1);
+        let bytes = fs::metadata(path.join(semon_sessions::ANTIGRAVITY_TELEMETRY_DB))
+            .unwrap()
+            .len();
+        assert_eq!(receiver.used_bytes("fixture"), bytes);
+
+        drop(db);
+        drop(receiver);
+        let receiver = Receiver::new(&dir.0).unwrap().with_max_bytes(bytes);
+        assert_eq!(receiver.used_bytes("fixture"), bytes);
+        let mut too_large = initial;
+        too_large["runs"][0] = completed["runs"][0].clone();
+        too_large["runs"][0]["updated_at"] = json!("2026-01-01T00:03:30Z");
+        too_large["runs"][0]["selected_model"] = json!("updated");
+        let mut grow = serde_json::from_value::<crate::wire::AntigravityRun>(sibling).unwrap();
+        grow.run_id = "oversized-sibling".into();
+        grow.selected_model = Some("x".repeat(64 * 1024));
+        too_large["runs"].as_array_mut().unwrap().push(json!(grow));
+        assert_eq!(
+            antigravity_post(&receiver, "fixture", &too_large).status,
+            507
+        );
+        let db = antigravity_db(&receiver, "fixture");
+        assert_eq!(
+            stored_json(&db, "SELECT row FROM runs WHERE run_id = 'fixture-run'"),
+            completed["runs"][0]
+        );
+        assert_eq!(fs::read_dir(path).unwrap().count(), 1);
     }
 
     #[test]

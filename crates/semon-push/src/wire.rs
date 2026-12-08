@@ -297,3 +297,45 @@ mod tests {
         }
     }
 }
+
+pub use semon_asi::antigravity_telemetry::{
+    Run as AntigravityRun, Step as AntigravityStep, Timestamp as AntigravityTimestamp,
+};
+
+pub const ANTIGRAVITY_TELEMETRY_VERSION: u32 = 1;
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AntigravityTelemetryPush {
+    pub version: u32,
+    pub watermark: AntigravityTimestamp,
+    pub runs: Vec<AntigravityRun>,
+    pub transcript_steps: Vec<AntigravityStep>,
+}
+
+impl AntigravityTelemetryPush {
+    pub(crate) fn is_valid(&self) -> bool {
+        self.version == ANTIGRAVITY_TELEMETRY_VERSION
+            && self.runs.iter().all(AntigravityRun::is_valid)
+            && self.transcript_steps.iter().all(AntigravityStep::is_valid)
+    }
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum RejectedAntigravityRow {
+    Run {
+        run_id: String,
+    },
+    TranscriptStep {
+        session_uid: String,
+        step_index: i64,
+    },
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AntigravityTelemetryAck {
+    pub watermark: AntigravityTimestamp,
+    pub rejected: Vec<RejectedAntigravityRow>,
+}

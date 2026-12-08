@@ -101,6 +101,7 @@ pub struct AnalyticsWriterConfig {
     pub origin_identity: Option<semon_asi::store::OriginIdentity>,
     /// Receipt snapshot for a received origin. None selects local Magpie routing.
     pub magpie_cache_receipts: Option<PathBuf>,
+    pub received_antigravity: Option<semon_asi::antigravity_telemetry::Rows>,
     /// Read-only native Event Index path.
     pub index_path: PathBuf,
     /// Root that contains `analytics.lock` and the `analytics/` directory.
@@ -134,6 +135,7 @@ impl AnalyticsWriterConfig {
             machine_display_name: None,
             origin_identity: None,
             magpie_cache_receipts: None,
+            received_antigravity: None,
             index_path: index_path.into(),
             store_root: store_root.into(),
             interval: DEFAULT_ANALYTICS_WRITER_INTERVAL,
@@ -613,7 +615,7 @@ impl Owner {
     /// starts publication implicitly.
     pub fn start_warehouse(
         self,
-        config: AnalyticsWriterConfig,
+        mut config: AnalyticsWriterConfig,
         options: Options,
     ) -> Result<Handle, String> {
         if crate::analytics_index_path(&options.cache) != config.index_path {
@@ -624,6 +626,16 @@ impl Owner {
             .to_string());
         }
         let (clock, mut store) = self.bind(&config)?;
+        if let Some(rows) = config.received_antigravity.take() {
+            config.control.check().map_err(|error| error.to_string())?;
+            semon_asi::publish::publish_received_antigravity(
+                &mut store,
+                &config.namespace,
+                rows,
+                target_versions(),
+            )
+            .map_err(|error| error.to_string())?;
+        }
         let custody = config
             .index_path
             .with_file_name("analytics-v5-price-custody");

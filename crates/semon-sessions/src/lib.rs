@@ -309,7 +309,10 @@ pub use query::{
     ACTIVITY_REFUSAL_REASONS, CatalogReaderFactory, DEFAULT_WINDOW, Query, QueryError, QueryTool,
     query_tools, validate_query_call,
 };
-pub use received::{ReceivedAnalyticsSource, ReceivedMachines, is_machine_name};
+pub use received::{
+    ANTIGRAVITY_TELEMETRY_DB, ANTIGRAVITY_TELEMETRY_DIR, ReceivedAnalyticsSource, ReceivedMachines,
+    is_machine_name,
+};
 pub use refresh::RefreshPool;
 pub use union::{
     AccountLink, AccountMenu, AccountWorkspace, AdminLink, Extras, LinkMethod, Refresh, ViewerCore,

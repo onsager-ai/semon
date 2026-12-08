@@ -5,7 +5,7 @@
 `semon receive` is the reference receiver (`semon_push::receiver::Receiver`, see the README's "Receive pushes from your other machines"). It keeps each machine's copy under `DIR/machines/<machine-id>/`, and caps a request body at 6 MiB: one append's 4 MiB of file bytes as base64, plus the JSON around it. Beyond the answers below, it may answer 411 (no `Content-Length`) and **507 Insufficient Storage** when the machine's copy would pass its size cap or the receiver's filesystem runs out of space (ENOSPC). A 507 body keeps the human-readable `error` string and includes a stable `code`: `machine_storage_full` for the per-machine cap, or `receiver_storage_full` for a full receiver volume. Other storage failures remain 500. Failed writes preserve the existing rollback and accounting behavior.
 
 While any received machine's Index is rebuilding, the receiver pauses custody
-writes across all machines. Authenticated appends, facts, T3 telemetry and Magpie receipts receive
+writes across all machines. Authenticated appends, facts, T3 telemetry, Antigravity telemetry and Magpie receipts receive
 **503 Service Unavailable** with `Retry-After: 60` and a JSON body containing a
 human-readable `error` and `"code":"receiver_rebuilding"`. The receiver drains
 admitted writes before taking its inventory and accepts new writes after Index
@@ -25,7 +25,7 @@ The receiver's authenticated Viewer exposes `GET /api/viewer/receiver-storage`:
 `time` is the last refusal in Unix seconds; `reason` is one of the 507 codes above.
 The Machines screen shows the storage reason and affected machines. The receiver
 keeps only the latest refusal per machine in memory, with no bodies or paths. An
-accepted append, facts, T3 telemetry or Magpie receipt write clears that machine's refusal. A status heartbeat
+accepted append, facts, T3 telemetry, Antigravity telemetry or Magpie receipt write clears that machine's refusal. A status heartbeat
 does not. Restarting the receiver clears these observations. The endpoint uses
 the existing Viewer read authority and `Cache-Control: no-store`.
 
@@ -149,7 +149,7 @@ Request bodies currently use identity encoding. Response gzip/Brotli and sealed
 storage are independent. See [native archive transport and codec measurements](native-archive-transport.md)
 for the bounded archive reader, coexistence/restart rules and upload experiment.
 
-The client retries append, facts, status, T3 telemetry and Magpie receipt requests up to three times after HTTP 502/503/504 or a connection reset/close before a response, using fresh connections and short backoff. The structured 503 `receiver_rebuilding` uses the watch backoff above. Repeat requests are safe under the receiver's offset/head reconciliation or snapshot/sequence semantics.
+The client retries append, facts, status, T3 telemetry, Antigravity telemetry and Magpie receipt requests up to three times after HTTP 502/503/504 or a connection reset/close before a response, using fresh connections and short backoff. The structured 503 `receiver_rebuilding` uses the watch backoff above. Repeat requests are safe under the receiver's offset/head reconciliation or snapshot/sequence semantics, or Antigravity row keys and versions.
 
 ### `POST <url>/v1/push/append`
 
@@ -262,6 +262,96 @@ reports ETA predictions and missing IDs without emitting message text. Supply
 one T3 message ID per line in a regular file up to 1 MiB and 10,000 IDs. Blank
 lines and lines starting with `#` are ignored.
 
+### `POST <url>/v1/push/antigravity-telemetry`
+
+An origin can send incremental Antigravity run and transcript-step metadata
+over public HTTPS using its push Bearer token. The token selects the receiver
+machine. The request cannot supply a machine ID. All request objects require
+the named fields and reject unknown fields with **400** before staging.
+Timestamps are UTC RFC 3339 strings. Send nullable columns as explicit JSON
+`null`. The 6 MiB request limit and custody rules apply.
+
+```json
+{
+  "version": 1,
+  "watermark": "2026-01-01T12:00:00Z",
+  "runs": [{
+    "session_uid": "origin-example/antigravity/conversation",
+    "run_id": "example-run",
+    "thread_id": "example-thread",
+    "provider_instance_id": "example-provider",
+    "started_at": "2026-01-01T11:45:00Z",
+    "ended_at": null,
+    "duration_ms": null,
+    "selected_model": "example-model",
+    "turn_uid": null,
+    "executed_model": null,
+    "updated_at": "2026-01-01T11:59:00Z"
+  }],
+  "transcript_steps": [{
+    "session_uid": "origin-example/antigravity/conversation",
+    "step_index": 3,
+    "observed_at": "2026-01-01T11:55:00Z",
+    "step_kind": "planner_response",
+    "executed_model": "example-model",
+    "input_tokens": 1000,
+    "cache_read_tokens": 400,
+    "output_tokens": 60,
+    "cache_write_tokens": null,
+    "reasoning_tokens": null,
+    "provider": "google",
+    "model_alias": "example-model",
+    "speed": null,
+    "service_tier": "standard",
+    "prompt_size_tokens": 1400
+  }]
+}
+```
+
+`session_uid` carries the sender's analytics namespace and native conversation
+ID as encoded components of `<namespace>/antigravity/<conversation>`.
+`step_kind` is `planner_response` or `checkpoint`. The run and step columns
+match `fact_antigravity_run` and `fact_antigravity_transcript_step`, with
+`updated_at` used only for transport. Message text, thinking, tool arguments
+and native source files stay at the origin.
+
+The machine's run keys are `run_id`. A newer `updated_at` replaces the
+previous run. The machine's step keys are `(session_uid, step_index)`, and
+step values are immutable. Identical retries succeed. A same-version or
+older run with conflicting values, or a changed existing step, is rejected
+individually. The reference receiver stages and commits the accepted rows
+together in a SQLite transaction under `machines/<machine-id>/antigravity-telemetry/`.
+The rollback journal is released after the transaction. A **200** acknowledges
+the submitted watermark after commit and lists any rejected keys.
+
+```json
+{"watermark":"2026-01-01T12:00:00Z","rejected":[{"kind":"run","run_id":"example-run"},{"kind":"transcript_step","session_uid":"origin-example/antigravity/conversation","step_index":3}]}
+```
+
+Enable with `semon push --antigravity-conversations DIR --t3-db PATH
+--t3-provider-instance ID`. Repeat the provider option to select more
+instances. Add `--antigravity-transcript-account DIR` to include transcript
+steps, or `--t3-executed-model-writer SHA` to qualify T3 execution models.
+Use the cache of the initialized local analytics producer so push facts
+include its analytics namespace.
+
+A one-shot push sends one cycle. With `--watch`, a cycle starts every 30
+minutes and sends changes since the last acknowledged watermark and every
+unfinished run. Once per 24 hours it resends the preceding 48 hours. After a
+longer outage it starts at the saved watermark. Requests are standalone,
+fit within 6 MiB, and use `--max-rate` pacing. The sender persists progress
+only after receiving the matching **200** acknowledgement. It reports
+rejected keys to the existing push log and continues from the acknowledged
+watermark. Seed or reseed older history using the analytics store migration
+path.
+
+A commit wakes the received session materializer. `semon analytics materialize
+--watch --all --no-local --machines DIR` uses `facts.analytics_namespace` to
+qualify the sender's identity and maps the session UIDs into that origin's
+existing warehouse binding. The two fact tables retain historical rows when a
+conversation disappears. Antigravity telemetry uses the session wake counter
+and leaves the T3 snapshot cursor alone.
+
 ### `POST <url>/v1/push/magpie-cache-receipts`
 
 An origin authenticated with its push Bearer token can replace its Magpie cache
@@ -359,7 +449,7 @@ and Hub exports never ingest this store.
 - **409.** When the receiver's copy is the client's redacted file up to a line boundary (same length prefix, same head hash), the client resumes from the receiver's length. Otherwise it sends the file again with `replace`.
 - **Deleted files** are not deleted on the receiver.
 - **Backfill window.** `--since YYYY-MM-DD` selects inputs modified at or after midnight UTC on that date. `--since 7d` or `--since 48h` selects by age, with the cutoff recalculated at the start of every `--watch` sweep. A new write can bring a skipped file into scope and resume its existing cursor. Coexisting plain and compressed representations of one input qualify when either is recent enough, and still undergo the usual prefix check. Skipped inputs are absent from status targets and make `inventory_complete` false. If the cutoff skips Codex inputs, full facts omit the authoritative Codex inventory so previously received copies remain available through the receiver's stored-file discovery.
-- **Upload rate.** `--max-rate N` paces append requests at an average of N KiB/s, where N is a positive integer. It counts the serialized request body, including base64 expansion and retries. Requests can transmit in bursts, followed by a cancellable wait that credits time spent sending. Facts and status use their existing cadence. The default is unlimited.
+- **Upload rate.** `--max-rate N` paces append and Antigravity telemetry requests at an average of N KiB/s, where N is a positive integer. It counts the serialized request body, including base64 expansion and retries. Requests can transmit in bursts, followed by a cancellable wait that credits time spent sending. Facts and status use their existing cadence. The default is unlimited.
 - **Cadence.** One complete pass and one facts post, then exit. With `--watch`, each sweep sends at most four complete redaction batches before waiting 2 s and discovering fresh targets. Recent/live batches and history retain the scheduler's three-to-one preference; a long line remains one indivisible redaction batch. Full facts are posted at most every 10 s, after a complete sweep only; a bounded partial sweep never commits a complete source inventory. Optional status heartbeats continue during backfill.
 - **Credential.** `semon pair URL CODE` atomically installs URL, token and machine ID in private pair.json. Advanced `semon push [--watch]` reads it by default and sends the Bearer only in the Authorization header. `semon unpair` revokes it and removes local pairing configuration. Old custody can still be selected explicitly with `push --receiver URL` until its removal in P3.
 

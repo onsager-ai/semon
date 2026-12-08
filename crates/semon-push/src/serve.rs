@@ -1056,9 +1056,10 @@ fn answer(shared: &Shared, slot: &mut Slot, connection: &mut Connection, head: &
     let reply = shared.receiver.handle(&machine, endpoint, &body);
     if reply.status == 200 {
         match endpoint {
-            Endpoint::Append | Endpoint::Facts | Endpoint::MagpieCacheReceipts => {
-                shared.wake.bump_sessions(shared.receiver.dir())
-            }
+            Endpoint::Append
+            | Endpoint::Facts
+            | Endpoint::MagpieCacheReceipts
+            | Endpoint::AntigravityTelemetry => shared.wake.bump_sessions(shared.receiver.dir()),
             Endpoint::T3Telemetry => shared.wake.bump_t3(shared.receiver.dir()),
             Endpoint::Status | Endpoint::PushOwnerLog => {}
         }
@@ -1075,6 +1076,7 @@ fn answer(shared: &Shared, slot: &mut Slot, connection: &mut Connection, head: &
                 Endpoint::Append
                     | Endpoint::Facts
                     | Endpoint::T3Telemetry
+                    | Endpoint::AntigravityTelemetry
                     | Endpoint::MagpieCacheReceipts
             ),
         );
@@ -1207,15 +1209,21 @@ mod tests {
         options.listen.set_port(0);
         let server = Server::bind(&options).unwrap();
         let now = simple_pair::now().unwrap();
-        let (code, _) = simple_pair::issue(&dir, now).unwrap();
-        let pair = serde_json::to_vec(&simple_pair::Request {
-            version: 1,
-            code: crate::pairing::display_code(&code).expose().into(),
-            machine_id: "machine-aaaaaaaaaaaaaaaa".into(),
-            hostname: "fixture".into(),
-        })
-        .unwrap();
-        let token = simple_pair::pair(&dir, &pair, now).unwrap().token;
+        let pair = |machine_id: &str| {
+            let (code, _) = simple_pair::issue(&dir, now).unwrap();
+            let body = serde_json::to_vec(&simple_pair::Request {
+                version: 1,
+                code: crate::pairing::display_code(&code).expose().into(),
+                machine_id: machine_id.into(),
+                hostname: "fixture".into(),
+            })
+            .unwrap();
+            simple_pair::pair(&dir, &body, now).unwrap().token
+        };
+        let first = format!("machine-{}", "a".repeat(16));
+        let second = format!("machine-{}", "b".repeat(16));
+        let token = pair(&first);
+        let second_token = pair(&second);
         let address = server.local_addr().unwrap();
         let shared = Arc::new(Shared {
             receiver: server.receiver,
@@ -1225,7 +1233,7 @@ mod tests {
             admission: Mutex::new(Admission::default()),
             viewer: None,
         });
-        let post = |route: &str, body: &str| {
+        let post_as = |token: &str, route: &str, body: &str| {
             thread::scope(|scope| {
                 scope.spawn(|| {
                     let (socket, peer) = server.listener.accept().unwrap();
@@ -1248,6 +1256,7 @@ mod tests {
                 reply.lines().next().unwrap().to_owned()
             })
         };
+        let post = |route, body| post_as(&token, route, body);
         let wake = dir.join(WAKE_FILE);
         let append = serde_json::to_string(&Append {
             redactor_version: crate::redact::VERSION,
@@ -1299,6 +1308,48 @@ mod tests {
                 t3: 1,
                 ..initial
             }
+        );
+
+        let route = "antigravity-telemetry";
+        let mut antigravity = crate::receiver::tests::antigravity_fixture();
+        assert!(
+            post_as("invalid-fixture-token", route, &antigravity.to_string())
+                .starts_with("HTTP/1.1 401 ")
+        );
+        antigravity["message"] = json!("synthetic body");
+        assert!(post(route, &antigravity.to_string()).starts_with("HTTP/1.1 400 "));
+        antigravity.as_object_mut().unwrap().remove("message");
+        assert_eq!(
+            serde_json::from_slice::<WakeSignal>(&std::fs::read(&wake).unwrap()).unwrap(),
+            next,
+        );
+        assert!(
+            post_as(&second_token, route, &antigravity.to_string()).starts_with("HTTP/1.1 200 ")
+        );
+        let second_db = shared
+            .receiver
+            .machine_dir(&second)
+            .join(semon_sessions::ANTIGRAVITY_TELEMETRY_DIR)
+            .join(semon_sessions::ANTIGRAVITY_TELEMETRY_DB);
+        let before = std::fs::read(&second_db).unwrap();
+        antigravity["runs"][0]["selected_model"] = json!("other-model");
+        antigravity["transcript_steps"][0]["input_tokens"] = json!(321);
+        assert!(post(route, &antigravity.to_string()).starts_with("HTTP/1.1 200 "));
+        assert_eq!(std::fs::read(second_db).unwrap(), before);
+        let first_db = shared
+            .receiver
+            .machine_dir(&first)
+            .join(semon_sessions::ANTIGRAVITY_TELEMETRY_DIR)
+            .join(semon_sessions::ANTIGRAVITY_TELEMETRY_DB);
+        assert_ne!(std::fs::read(first_db).unwrap(), before);
+        let next = WakeSignal {
+            sessions: 4,
+            t3: 1,
+            ..initial
+        };
+        assert_eq!(
+            serde_json::from_slice::<WakeSignal>(&std::fs::read(&wake).unwrap()).unwrap(),
+            next,
         );
 
         // Failure to create the temporary wake file leaves the HTTP ack intact.

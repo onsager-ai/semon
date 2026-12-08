@@ -120,7 +120,7 @@ metadata is explicit as `null`.
   "version": 1,
   "watermark": "2026-12-08T12:00:00Z",
   "runs": [{
-    "session_uid": "native-session-uid",
+    "session_uid": "origin-example/antigravity/conversation",
     "run_id": "native-run-id",
     "thread_id": "origin-thread-id",
     "provider_instance_id": "provider-instance",
