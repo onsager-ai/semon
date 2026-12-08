@@ -11,11 +11,11 @@ const { outputFiles } = await build({
   format: 'esm',
   platform: 'node',
 });
-const { holdModalSheet } = await import(
-  'data:text/javascript;base64,' + Buffer.from(outputFiles[0].text).toString('base64')
-);
+const moduleURL =
+  'data:text/javascript;base64,' + Buffer.from(outputFiles[0].text).toString('base64');
+const { holdModalSheet } = await import(moduleURL);
 
-function fixture(t, { reduced = false, mobile = true } = {}) {
+function fixture(t, { reduced = false, mobile = true, holdSheet = holdModalSheet } = {}) {
   class Element extends EventTarget {
     constructor(kind = '') {
       super();
@@ -88,7 +88,7 @@ function fixture(t, { reduced = false, mobile = true } = {}) {
     handle = new Element('handle'),
     header = new Element();
   body.parent = handle.parent = header.parent = dialog;
-  const release = holdModalSheet(dialog, body, () => {
+  const release = holdSheet(dialog, body, () => {
     closed++;
     release();
   });
@@ -241,6 +241,59 @@ test('nested teardown keeps the parent locked and restores the original page off
   f.window.scrollX = f.window.scrollY = 0;
   f.release();
   assert.equal(f.document.documentElement.classList.contains('ui-sheet-open'), false);
+  assert.deepEqual([f.window.scrollX, f.window.scrollY], [7, 140]);
+});
+
+test('distinct bundle copies share nested sheet gestures, locks and class names', async (t) => {
+  const parentCopy = await import(moduleURL + '#copy=parent');
+  const childCopy = await import(moduleURL + '#copy=child');
+  assert.notEqual(parentCopy.holdModalSheet, childCopy.holdModalSheet);
+  const f = fixture(t, { holdSheet: parentCopy.holdModalSheet });
+  f.emit('pointerdown', f.handle);
+  f.emit('pointermove', f.handle, 124);
+  f.emit('pointerup', f.handle, 124);
+  const parentGeometry = f.document.adoptedStyleSheets[0];
+  const parentRule = parentGeometry.text;
+  const child = new globalThis.Element(),
+    childBody = new globalThis.Element(),
+    childHandle = new globalThis.Element('handle');
+  child.parent = f.body;
+  childBody.parent = childHandle.parent = child;
+  let childClosed = 0,
+    restores = 0;
+  const scrollTo = f.window.scrollTo.bind(f.window);
+  f.window.scrollTo = (x, y) => {
+    restores++;
+    scrollTo(x, y);
+  };
+  const releaseChild = childCopy.holdModalSheet(child, childBody, () => {
+    childClosed++;
+    child.open = false;
+    releaseChild();
+  });
+  t.after(releaseChild);
+  assert.equal(f.document.adoptedStyleSheets.length, 2);
+  // Only the topmost sheet may contain input, even when the target is in its parent.
+  assert.equal(f.emit('wheel', f.body, 100, { deltaY: 96 }), true);
+  f.emit('pointerdown', childHandle);
+  f.emit('pointermove', childHandle, 310);
+  assert.equal(f.translation(), 210);
+  assert.equal(parentGeometry.text, parentRule);
+  const childRule = f.document.adoptedStyleSheets[1].text;
+  assert.notEqual(childRule.split('{')[0], parentRule.split('{')[0]);
+  f.window.scrollX = f.window.scrollY = 0;
+  f.emit('pointerup', childHandle, 310);
+  assert.equal(childClosed, 1);
+  assert.equal(f.closed(), 0);
+  assert.equal(f.dialog.open, true);
+  assert.equal(f.document.adoptedStyleSheets.length, 1);
+  assert.equal(f.document.documentElement.classList.contains('ui-sheet-open'), true);
+  assert.equal(restores, 0, 'closing the child must retain the parent scroll lock');
+  assert.equal(f.emit('wheel', f.body, 100, { deltaY: 96 }), false);
+  f.release();
+  assert.equal(f.document.documentElement.classList.contains('ui-sheet-open'), false);
+  assert.equal(f.document.adoptedStyleSheets.length, 0);
+  assert.equal(restores, 1);
   assert.deepEqual([f.window.scrollX, f.window.scrollY], [7, 140]);
 });
 

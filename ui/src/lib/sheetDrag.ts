@@ -1,7 +1,18 @@
-const modals: HTMLDialogElement[] = [];
-let serial = 0,
-  locks = 0,
-  scroll: [number, number] = [0, 0];
+type SheetState = {
+  modals: HTMLDialogElement[];
+  serial: number;
+  locks: number;
+  scroll: [number, number];
+};
+
+// Shared and host bundles can each contain this module. Keep one state per
+// document across those copies, without retaining discarded documents.
+const stateKey = Symbol.for('semon.ui.sheetState.v1');
+const states = ((
+  globalThis as typeof globalThis & {
+    [stateKey]?: WeakMap<Document, SheetState>;
+  }
+)[stateKey] ??= new WeakMap<Document, SheetState>());
 
 export function createSheetHandle() {
   const handle = document.createElement('div');
@@ -18,14 +29,22 @@ export function holdModalSheet(
   close: () => void,
   draggable = true,
 ) {
+  const state: SheetState = states.get(document) ?? {
+    modals: [],
+    serial: 0,
+    locks: 0,
+    scroll: [0, 0],
+  };
+  states.set(document, state);
+  const { modals } = state;
   const mobile = draggable && window.matchMedia('(max-width: 760px)').matches;
   const geometry = mobile ? new CSSStyleSheet() : null,
-    name = 'semon-sheet-' + ++serial;
+    name = 'semon-sheet-' + ++state.serial;
   if (geometry) {
     document.adoptedStyleSheets = [...document.adoptedStyleSheets, geometry];
     dialog.classList.add(name);
-    if (locks++ === 0) {
-      scroll = [window.scrollX, window.scrollY];
+    if (state.locks++ === 0) {
+      state.scroll = [window.scrollX, window.scrollY];
       document.documentElement.classList.add('ui-sheet-open');
     }
   }
@@ -189,9 +208,9 @@ export function holdModalSheet(
       document.adoptedStyleSheets = document.adoptedStyleSheets.filter((item) => item !== geometry);
       dialog.classList.remove(name);
       dialog.removeAttribute('data-ui-sheet-settling');
-      if (--locks === 0) {
+      if (--state.locks === 0) {
         document.documentElement.classList.remove('ui-sheet-open');
-        window.scrollTo(...scroll);
+        window.scrollTo(...state.scroll);
       }
     }
   }
