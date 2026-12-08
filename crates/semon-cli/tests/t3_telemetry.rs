@@ -123,6 +123,17 @@ fn verify_factory_queries(home: &fixture::Fixture) {
 #[test]
 fn standalone_t3_materialization_publishes_and_replaces_only_its_machine() {
     let home = fixture::Fixture::new();
+    let claude_transcript = include_str!(
+        "../../../tests/fixtures/compatibility/claude-2.1.288/initial-transcript.jsonl"
+    )
+    .replace(
+        "native-claude-compat",
+        "00000000-0000-4000-8000-000000000003",
+    );
+    home.write(
+        "configured-claude/projects/fixture/00000000-0000-4000-8000-000000000003.jsonl",
+        claude_transcript.as_bytes(),
+    );
     let hostname = "empty-proc/sys/kernel/hostname";
     home.write(hostname, b"host-b\n");
     let store = home.root.join("state/analytics-store");
@@ -364,7 +375,7 @@ fn standalone_t3_materialization_publishes_and_replaces_only_its_machine() {
                 3,
                 "claude",
                 "local-claude-instance",
-                null,
+                "claude-id",
                 "failed",
                 null,
                 null,
@@ -427,33 +438,44 @@ fn standalone_t3_materialization_publishes_and_replaces_only_its_machine() {
     assert_eq!(
         query(
             &home,
-            "SELECT run_id, native_session_id FROM fact_t3_run
+            "SELECT run_id, provider, native_session_id FROM fact_t3_run
              WHERE run_id LIKE 'run-%' ORDER BY run_id"
         ),
         json!([
-            ["run-ag", null],
-            ["run-claude", null],
-            ["run-codex", "00000000-0000-4000-8000-000000000002"],
-            ["run-custom", null],
-            ["run-empty", null],
-            ["run-invalid", null],
-            ["run-mismatch", null],
-            ["run-null", null],
-            ["run-number", null],
-            ["run-object", null],
-            ["run-queued", null],
-            ["run-weak", null],
-            ["run-whitespace", null]
+            ["run-ag", "antigravity", null],
+            ["run-claude", "claude", "claude-id"],
+            [
+                "run-claude-agent",
+                "claudeAgent",
+                "00000000-0000-4000-8000-000000000003"
+            ],
+            ["run-claude-queued", "claudeAgent", null],
+            ["run-codex", "codex", "00000000-0000-4000-8000-000000000002"],
+            ["run-custom", "unknown", null],
+            ["run-empty", "claudeAgent", null],
+            ["run-invalid", "codex", null],
+            ["run-mismatch", "claudeAgent", null],
+            ["run-null", "codex", null],
+            ["run-number", "claudeAgent", null],
+            ["run-object", "codex", null],
+            ["run-queued", "codex", null],
+            ["run-weak", "claudeAgent", null],
+            ["run-whitespace", "claudeAgent", null]
         ])
     );
     assert_eq!(
         query(
             &home,
-            "SELECT r.run_id, d.native_session_id FROM fact_t3_run r
-             JOIN dim_session d ON d.harness_key = 'codex' AND d.native_session_id = r.native_session_id
-             WHERE r.run_id = 'run-codex'"
+            "SELECT r.run_id, t.thread_id, d.native_session_id FROM fact_t3_run r
+             JOIN dim_session d ON d.harness_key = IF(r.provider = 'claudeAgent', 'claude', r.provider)
+                               AND d.native_session_id = r.native_session_id
+             JOIN dim_t3_thread t ON t.machine_key = r.machine_key AND t.thread_id = r.thread_id
+             WHERE r.run_id IN ('run-codex', 'run-claude-agent') ORDER BY r.run_id"
         ),
-        json!([["run-codex", "00000000-0000-4000-8000-000000000002"]])
+        json!([
+            ["run-claude-agent", "thread-claude", "00000000-0000-4000-8000-000000000003"],
+            ["run-codex", "thread-codex", "00000000-0000-4000-8000-000000000002"]
+        ])
     );
 
     materialize(&home, Some(&path));
@@ -486,7 +508,7 @@ fn standalone_t3_materialization_publishes_and_replaces_only_its_machine() {
         ),
         json!([
             ["host-b", false, false, false, 0, 0, 0, 0],
-            ["host-c", true, true, true, 4, 8, 13, 8]
+            ["host-c", true, true, true, 4, 8, 15, 8]
         ])
     );
 }

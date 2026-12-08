@@ -3,6 +3,7 @@ import datetime
 import io
 import json
 import subprocess
+import tempfile
 import unittest
 from email.message import Message
 from pathlib import Path
@@ -208,6 +209,46 @@ class ProbeTests(unittest.TestCase):
                 self.assertEqual(clock.sleeps, [1, 1])
                 self.assertEqual([entry.kwargs["timeout"]
                                   for entry in probe.opener.open.call_args_list], [3, 2, 1])
+
+    def test_readiness_retries_slow_proxy_502_during_cold_spend(self):
+        clock = Clock()
+        with patch.object(deploy, "build_opener"), patch.object(deploy, "time", clock):
+            probe = deploy.HttpProbe(BASE, TOKEN)
+
+            remaining = iter([
+                (0.2, http_error(502, b"Bad Gateway")),
+                (0.025, response(spend_response("today"), headers=[("Cache-Control", "max-age=300")])),
+                (0, response({})),
+            ])
+
+            def open_response(req, *, timeout):
+                elapsed, result = next(remaining)
+                clock.now += elapsed
+                if isinstance(result, HTTPError):
+                    raise result
+                return result
+
+            probe.opener.open.side_effect = open_response
+            with contextlib.redirect_stdout(io.StringIO()):
+                cold_ms = deploy.wait_ready(probe, ready_timeout=5, probe_timeout=3,
+                                            cold_spend_timeout=1, cold_spend_budget_ms=100)
+        self.assertAlmostEqual(cold_ms, 25)
+        self.assertEqual(clock.sleeps, [1])
+        self.assertEqual([entry.args[0].full_url for entry in probe.opener.open.call_args_list],
+                         [BASE + path for path in (deploy.SPEND, deploy.SPEND, deploy.CHECKPOINTS)])
+
+    def test_readiness_fails_fast_on_slow_cold_spend_timeout(self):
+        clock = Clock()
+
+        def probe(*args, **kwargs):
+            clock.now += 1
+            raise deploy.ProbeError("timed out")
+
+        with patch.object(deploy, "time", clock):
+            with self.assertRaisesRegex(deploy.ProbeError, "timed out"):
+                deploy.wait_ready(Mock(side_effect=probe), ready_timeout=5, probe_timeout=3,
+                                  cold_spend_timeout=1, cold_spend_budget_ms=100)
+        self.assertEqual(clock.sleeps, [])
 
     def test_readiness_polls_until_worker_is_ready(self):
         clock = Clock()
@@ -732,6 +773,395 @@ class SwapTests(unittest.TestCase):
                 deploy.swap(source, binary, CANDIDATE_SHA)
         unlink.assert_called_once_with(missing_ok=True)
         replace.assert_not_called()
+
+
+class SeedFirstTests(unittest.TestCase):
+    FIRST_MACHINE = "machine-0000000000000001"
+    SECOND_MACHINE = "machine-0000000000000002"
+    PUBLICATION = ("spend_snapshot_published as_of=2026-01-03T01:00:00Z "
+                   "manifest_generation=13872 duration_ms=30")
+    EXECUTABLE = "/srv/semon/bin/semon"
+    EXEC_ARGS = [
+        EXECUTABLE, "analytics", "materialize", "--watch",
+        "--machines", "/srv/semon/received copies", "--cache", "/srv/semon/analytics-store",
+        "--exclude-machine", FIRST_MACHINE,
+    ]
+
+    def setUp(self):
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        self.root = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+        stack.enter_context(patch.dict(deploy.os.environ, XDG_CONFIG_HOME=str(self.root / "config")))
+        self.clock = Clock()
+        stack.enter_context(patch.object(deploy, "time", self.clock))
+        self.store = self.root / "analytics-store"
+        self.analytics = self.store / "analytics"
+        self.watermark = self.analytics / "materialize-watermark.json"
+        self.snapshots = self.analytics / "published" / "spend"
+        self.snapshots.mkdir(parents=True)
+        self.snapshots.chmod(0o700)
+        self.drop_in = self.root / "config" / "systemd" / "user" / (
+            DAEMON + ".d"
+        ) / "70-spend-snapshots.conf"
+        self.binary = self.root / "semon"
+        self.candidate = self.root / "candidate"
+        self.rollback_pin = self.root / "rollback"
+        self.binary.write_bytes(b"previous binary")
+        self.rollback_pin.write_bytes(self.binary.read_bytes())
+        self.candidate.write_bytes(b"new binary")
+        self.candidate_sha = deploy.digest(self.candidate)
+        self.rollback_sha = deploy.digest(self.rollback_pin)
+        self.args = [
+            "--base-url", BASE, "--token-file", "/srv/semon/read.token",
+            "--binary", str(self.binary), "--candidate", str(self.candidate),
+            "--rollback", str(self.rollback_pin),
+            "--expected-candidate-sha256", self.candidate_sha,
+            "--expected-rollback-sha256", self.rollback_sha,
+            "--seed-first", "--analytics-store", str(self.store),
+        ]
+        self.settings = [
+            "--exclude-machine", self.FIRST_MACHINE, "--exclude-machine", self.SECOND_MACHINE,
+            "--exclude-machine", self.SECOND_MACHINE,
+            "--seed-env", 'SEMON_PEERS_FILE=/srv/semon/peer maps/"example".json',
+            "--seed-env", "SEMON_EXAMPLE=100% ready",
+        ]
+        self.write_seed_files()
+
+    @staticmethod
+    def write_json(path, value):
+        path.write_text(json.dumps(value), encoding="utf-8")
+        path.chmod(0o600)
+
+    def write_seed_files(self, *, watermark=13874, snapshots=(13872, 13872, 13872)):
+        self.write_json(self.watermark, {"manifest_generation": watermark})
+        for name, generation in zip(("today", "7d", "30d"), snapshots):
+            payload = spend_response(name)
+            self.write_json(self.snapshots / f"{name}-utc.json", {
+                "schema_version": 1, "manifest_generation": generation,
+                **{key: payload[key] for key in ("as_of", "evaluated_at", "generated_at")},
+                "payload": payload, "route_inputs": {},
+            })
+
+    def test_seed_accepts_newer_watermark_from_store_root_or_analytics_directory(self):
+        for store in (self.store, self.analytics):
+            with self.subTest(store=store):
+                self.assertEqual(deploy.verify_seed_files(store), 13872)
+
+    def test_seed_rejects_mismatched_snapshot_generations_and_older_watermark(self):
+        self.write_seed_files(snapshots=(13872, 13872, 13873))
+        with self.assertRaisesRegex(deploy.DeployError, "generations disagree"):
+            deploy.verify_seed_files(self.store)
+        self.write_seed_files(watermark=13870)
+        with self.assertRaisesRegex(deploy.DeployError, "watermark generation 13870 is behind"):
+            deploy.verify_seed_files(self.store)
+
+    def test_seed_rejects_wrong_modes_missing_files_and_invalid_envelopes(self):
+        today = self.snapshots / "today-utc.json"
+        for path, mode in ((self.watermark, 0o644), (self.snapshots, 0o755), (today, 0o644)):
+            with self.subTest(path=path):
+                original = path.stat().st_mode & 0o777
+                path.chmod(mode)
+                with self.assertRaisesRegex(deploy.DeployError, "must have mode"):
+                    deploy.verify_seed_files(self.store)
+                path.chmod(original)
+        self.write_json(today, {"manifest_generation": 13872})
+        with self.assertRaisesRegex(deploy.DeployError, "valid spend snapshot envelope"):
+            deploy.verify_seed_files(self.store)
+        self.write_seed_files()
+        envelope = json.loads(today.read_text(encoding="utf-8"))
+        envelope["payload"]["served_from"] = "live_query"
+        self.write_json(today, envelope)
+        with self.assertRaisesRegex(deploy.DeployError, "expected v2 spend served_from=published_snapshot"):
+            deploy.verify_seed_files(self.store)
+        today.write_bytes(b"{ incomplete json")
+        with self.assertRaisesRegex(deploy.DeployError, "valid manifest_generation"):
+            deploy.verify_seed_files(self.store)
+        today.unlink()
+        with self.assertRaises(FileNotFoundError):
+            deploy.verify_seed_files(self.store)
+
+    def test_exclusion_and_environment_arguments_reject_unsafe_values(self):
+        for flag, values in (
+            ("--exclude-machine", ("", " ", "example host", "example\nother", "foo\x00bar")),
+            ("--seed-env", ("EXAMPLE=foo\nbar", "EXAMPLE=foo\rbar", "EXAMPLE=foo\x00bar")),
+            ("--seed-unit", ("../example.service",)),
+            ("--seed-drop-in-name", ("../example.conf", "")),
+        ):
+            for value in values:
+                with (self.subTest(flag=flag, value=value),
+                      contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit)):
+                    deploy.parse_args([*self.args, flag, value])
+
+    def test_seed_options_require_opt_in_and_store(self):
+        without_seed = self.args[:-3]
+        for arguments in (["--seed-first"], ["--exclude-machine", self.FIRST_MACHINE],
+                          ["--seed-timeout-secs", "10"]):
+            with (self.subTest(arguments=arguments),
+                  contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit)):
+                deploy.parse_args([*without_seed, *arguments])
+        options = deploy.parse_args([*self.args, "--seed-unit", "example-seed.service"])
+        self.assertEqual(options.daemon_unit, "example-seed.service")
+        self.assertEqual(options.seed_timeout_secs, 360)
+        self.assertEqual(options.spend_cold_budget_ms, 100)
+
+    @staticmethod
+    def exec_property(executable, argv, flags=()):
+        return json.dumps({"type": "a(sasasttttuii)",
+                           "data": [[executable, argv, flags, 0, 0, 0, 0, 0, 0, 0]]})
+
+    def test_exec_start_preserves_argument_boundaries_and_flags(self):
+        exec_property = self.exec_property(
+            self.EXECUTABLE, ["example-argv0", "two words", "", 'a"b', ";",
+                              "$EXAMPLE", r"one\two", "literal%sign"],
+            ["ignore-failure", "no-env-expand"],
+        )
+        unit_path = "/org/freedesktop/systemd1/unit/example_2eservice"
+        args = deploy.parse_args([*self.args, "--exclude-machine", self.FIRST_MACHINE])
+        with patch.object(deploy, "run_command", side_effect=[
+            json.dumps({"type": "o", "data": [unit_path]}), exec_property,
+        ]) as command:
+            drop_in = deploy.prepare_seed_drop_in(args)
+        self.assertEqual(command.call_args_list, [
+            call("busctl", "--user", "--json=short", "call", "org.freedesktop.systemd1",
+                 "/org/freedesktop/systemd1", "org.freedesktop.systemd1.Manager", "LoadUnit",
+                 "s", DAEMON),
+            call("busctl", "--user", "--json=short", "get-property", "org.freedesktop.systemd1",
+                 unit_path, "org.freedesktop.systemd1.Service", "ExecStartEx"),
+        ])
+        self.assertEqual(drop_in.updated.decode(), (
+            '[Service]\nExecStart=\nExecStart=-:@"/srv/semon/bin/semon" "example-argv0" '
+            '"two words" "" "a\\"b" ";" "$EXAMPLE" "one\\\\two" "literal%%sign" '
+            f'"--exclude-machine" "{self.FIRST_MACHINE}"\n'
+        ))
+
+    def test_exec_start_rejects_empty_multiple_or_unsupported_commands(self):
+        single = [self.EXECUTABLE, self.EXEC_ARGS, []]
+        for commands in ([], [single, single], [[self.EXECUTABLE, self.EXEC_ARGS, ["unknown"]]]):
+            with (self.subTest(commands=commands), patch.object(deploy, "run_command", side_effect=[
+                '{"type":"o","data":["/org/freedesktop/systemd1/unit/example_2eservice"]}',
+                json.dumps({"data": commands}),
+            ])):
+                with self.assertRaisesRegex(deploy.DeployError, "one supported ExecStart"):
+                    deploy.seed_exec_start(DAEMON)
+
+    def test_existing_exclusion_does_not_reset_exec_start_for_env_update(self):
+        previous = b"[Service]\nEnvironment=EXAMPLE=previous\n"
+        self.drop_in.parent.mkdir(parents=True)
+        self.drop_in.write_bytes(previous)
+        args = deploy.parse_args([*self.args, "--exclude-machine", self.FIRST_MACHINE,
+                                  "--seed-env", "EXAMPLE=next value"])
+        with patch.object(deploy, "seed_exec_start", return_value=("", self.EXECUTABLE, self.EXEC_ARGS)):
+            drop_in = deploy.prepare_seed_drop_in(args)
+            drop_in.install()
+            self.assertIsNone(deploy.prepare_seed_drop_in(args))
+        self.assertEqual(self.drop_in.read_bytes(),
+                         previous + b'\n\n[Service]\nEnvironment="EXAMPLE=next value"\n')
+
+    def test_seed_env_only_does_not_query_exec_start(self):
+        args = deploy.parse_args([*self.args, "--seed-env", "EXAMPLE=example value"])
+        with patch.object(deploy, "run_command") as command:
+            drop_in = deploy.prepare_seed_drop_in(args)
+        command.assert_not_called()
+        self.assertEqual(drop_in.updated, b'[Service]\nEnvironment="EXAMPLE=example value"\n')
+
+    def test_same_exclusions_and_environment_leave_first_drop_in_intact(self):
+        args = deploy.parse_args([*self.args, *self.settings])
+        installed_args = [*self.EXEC_ARGS, "--exclude-machine", self.SECOND_MACHINE]
+        with patch.object(deploy, "seed_exec_start", side_effect=[
+            ("", self.EXECUTABLE, self.EXEC_ARGS), ("", self.EXECUTABLE, installed_args),
+        ]):
+            drop_in = deploy.prepare_seed_drop_in(args)
+            drop_in.install()
+            self.assertIsNone(deploy.prepare_seed_drop_in(args))
+        self.assertEqual(self.drop_in.read_bytes(), drop_in.updated)
+
+    def run_cutover(self, *, previous=None, fail_at=None, cold_seconds=0.025):
+        events = []
+        if previous is not None:
+            self.drop_in.parent.mkdir(parents=True, exist_ok=True)
+            self.drop_in.write_bytes(previous)
+            self.drop_in.chmod(0o640)
+        args = deploy.parse_args([*self.args, *self.settings, "--seed-timeout-secs", "12"])
+        replace = deploy.os.replace
+
+        def replace_file(source, target):
+            if target == self.binary:
+                events.append(("swap", deploy.digest(source)))
+            elif target == self.drop_in:
+                events.append(("write drop-in", source.read_bytes()))
+            replace(source, target)
+
+        def command(argv, **kwargs):
+            status, stderr = 0, ""
+            if argv[0] == "busctl":
+                if "call" in argv:
+                    events.append(("read seed command", self.drop_in.exists()))
+                    output = '{"type":"o","data":["/org/freedesktop/systemd1/unit/example_2eservice"]}'
+                else:
+                    output = self.exec_property(self.EXECUTABLE, self.EXEC_ARGS)
+            elif argv[0] == "journalctl":
+                events.append(("poll", DAEMON))
+                self.assertIn(f"_SYSTEMD_INVOCATION_ID={INVOCATION_ID}", argv)
+                self.assertEqual(argv[4:6], ["--since", "@123456"])
+                if events.count(("poll", DAEMON)) <= 2 or fail_at == "seed":
+                    output, status = "", 1
+                else:
+                    output = self.PUBLICATION + "\n"
+            elif argv[2] == "daemon-reload":
+                content = self.drop_in.read_bytes() if self.drop_in.exists() else None
+                events.append(("reload", content))
+                output = ""
+                if fail_at == "reload" and content != previous:
+                    status, stderr = 1, "example reload failure"
+            elif argv[2] == "restart":
+                unit = argv[-1]
+                events.append(("restart", unit))
+                output = ""
+                if fail_at == unit and deploy.digest(self.binary) == self.candidate_sha:
+                    status, stderr = 1, f"example restart failure for {unit}"
+            elif argv[2] == "show":
+                self.assertEqual(argv[-1], DAEMON)
+                output = ("ActiveState=active\nSubState=running\nNRestarts=0\n"
+                          f"InvocationID={INVOCATION_ID}\n")
+            else:
+                self.fail(f"Unexpected command: {argv}")
+            return subprocess.CompletedProcess(argv, status, stdout=output, stderr=stderr)
+
+        def request(path, **kwargs):
+            previous_event = events[-1] if events else None
+            events.append(("probe", path))
+            if path == deploy.SPEND and previous_event == ("restart", RECEIVE):
+                self.assertEqual(kwargs["cache_control"], "max-age=300")
+                self.clock.now += cold_seconds
+            if path == deploy.COMPLETENESS and fail_at == "probe":
+                raise deploy.ProbeError("example completeness probe failed", status=500)
+            if path == deploy.TASKS:
+                report = {"byLane": []}
+            elif path == deploy.COMMUNICATION:
+                report = {"byLaneDay": [], "sources": {"chiefThreadId": None}}
+            elif path.startswith(deploy.SPEND):
+                canonical = dict(deploy.CANONICAL_SPEND).get(path.removeprefix(deploy.SPEND))
+                report = spend_response(canonical)
+                if previous_event != ("restart", RECEIVE):
+                    self.clock.now += 0.01
+            else:
+                report = {}
+            return json.dumps(report).encode()
+
+        def verify_binary(unit, binary, expected):
+            self.assertEqual(deploy.digest(binary), expected)
+            events.append(("verify", unit, expected))
+
+        with (
+            patch.object(deploy.os, "replace", side_effect=replace_file),
+            patch.object(deploy.subprocess, "run", side_effect=command),
+            patch.object(deploy, "verify_running_binary", side_effect=verify_binary),
+            contextlib.redirect_stdout(io.StringIO()) as output,
+            contextlib.redirect_stderr(io.StringIO()) as errors,
+        ):
+            probe = Mock(side_effect=request, token=TOKEN)
+            status = deploy.cutover(args, probe)
+        return status, events, output.getvalue().splitlines(), errors.getvalue().splitlines()
+
+    def test_seed_first_waits_through_empty_journal_polls_before_cold_read(self):
+        status, events, output, errors = self.run_cutover()
+        self.assertEqual(status, 0)
+        self.assertEqual(errors, [])
+        updated = self.drop_in.read_bytes()
+        self.assertEqual(events[:12], [
+            *(("probe", path) for path in BASELINE),
+            ("read seed command", False), ("swap", self.candidate_sha),
+            ("write drop-in", updated), ("reload", updated), ("restart", DAEMON),
+            ("poll", DAEMON), ("poll", DAEMON), ("poll", DAEMON), ("restart", RECEIVE),
+        ])
+        self.assertEqual(events[12:14], [("probe", deploy.SPEND), ("probe", deploy.CHECKPOINTS)])
+        self.assertEqual(events[14:-2], [
+            *(("probe", path) for path in RECEIVE_SUITE[2:] if path != DATED),
+            ("probe", deploy.COMPLETENESS), *([("probe", deploy.SPEND)] * 5),
+        ])
+        self.assertEqual(self.clock.sleeps, [5, 5])
+        self.assertEqual(self.drop_in.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(updated.count(self.FIRST_MACHINE.encode()), 1)
+        self.assertEqual(updated.count(self.SECOND_MACHINE.encode()), 1)
+        self.assertIn(b'"/srv/semon/received copies"', updated)
+        self.assertIn(rb'Environment="SEMON_PEERS_FILE=/srv/semon/peer maps/\"example\".json"', updated)
+        self.assertIn(b'Environment="SEMON_EXAMPLE=100%% ready"', updated)
+        self.assertEqual(deploy.digest(self.rollback_pin), self.rollback_sha)
+        self.assertEqual(json.loads(output[-1]), {
+            "status": "verified", "installed_sha256": self.candidate_sha,
+            "seed_start_utc": 123456, "spend_snapshot_published": self.PUBLICATION,
+            "cold_spend_ms": 25.0,
+            "canonical_spend_ms": {"reads": 5, "min": 10.0, "p50": 10.0, "max": 10.0},
+        })
+
+    def test_seed_failure_removes_new_drop_in_and_restarts_both_units_on_old_binary(self):
+        status, events, _, errors = self.run_cutover(fail_at="seed")
+        self.assertFalse(self.drop_in.exists())
+        self.assertEqual(self.clock.sleeps, [5, 5, 2, 3])
+        self.assertEqual(events.count(("restart", RECEIVE)), 1)
+        self.assert_rollback(status, events, errors, None, "seed verification timed out")
+
+    def test_live_probe_failure_restores_preexisting_drop_in_content_and_mode(self):
+        previous = b"[Service]\nEnvironment=EXAMPLE=previous\n"
+        status, events, _, errors = self.run_cutover(previous=previous, fail_at="probe")
+        self.assertEqual(events[3], ("read seed command", True))
+        self.assertEqual(self.drop_in.read_bytes(), previous)
+        self.assertEqual(self.drop_in.stat().st_mode & 0o777, 0o640)
+        self.assert_rollback(status, events, errors, previous, "example completeness probe failed")
+
+    def test_cutover_rolls_back_on_reload_or_either_restart_failure(self):
+        for failure in ("reload", DAEMON, RECEIVE):
+            with self.subTest(failure=failure):
+                self.clock.now = 0
+                status, events, _, errors = self.run_cutover(fail_at=failure)
+                self.assertFalse(self.drop_in.exists())
+                self.assert_rollback(status, events, errors, None, "example")
+
+    def test_cold_budget_violation_rolls_back_before_checkpoints_or_warm_reads(self):
+        status, events, _, errors = self.run_cutover(cold_seconds=0.12)
+        first_receive_restart = events.index(("restart", RECEIVE))
+        self.assertEqual(events[first_receive_restart + 1:first_receive_restart + 3],
+                         [("probe", deploy.SPEND), ("reload", None)])
+        self.assert_rollback(status, events, errors, None, "expected less than 100 ms")
+
+    def test_seed_fails_immediately_when_unit_is_failed_or_auto_restarted(self):
+        healthy = {"ActiveState": "active", "SubState": "running", "NRestarts": "0",
+                   "InvocationID": INVOCATION_ID}
+        for state, error in (
+            ({"ActiveState": "failed", "SubState": "failed"}, "expected active/running"),
+            ({"NRestarts": "1"}, "expected NRestarts=0"),
+        ):
+            with (self.subTest(state=state),
+                  patch.object(deploy, "unit_properties", return_value=healthy | state),
+                  patch.object(deploy.subprocess, "run") as journal):
+                with self.assertRaisesRegex(deploy.DeployError, error):
+                    deploy.wait_seed(DAEMON, self.store, 123456, 12)
+                journal.assert_not_called()
+
+    def test_seed_waits_for_journal_generation_to_match_verified_files(self):
+        properties = {"ActiveState": "active", "SubState": "running", "NRestarts": "0",
+                      "InvocationID": INVOCATION_ID}
+        with (patch.object(deploy, "unit_properties", return_value=properties),
+              patch.object(deploy.subprocess, "run", side_effect=[
+                  subprocess.CompletedProcess([], 0, self.PUBLICATION.replace("13872", "13870"), ""),
+                  subprocess.CompletedProcess([], 0, self.PUBLICATION, ""),
+              ])):
+            self.assertEqual(deploy.wait_seed(DAEMON, self.store, 123456, 12), self.PUBLICATION)
+        self.assertEqual(self.clock.sleeps, [5])
+
+    def assert_rollback(self, status, events, errors, previous, reason):
+        self.assertEqual(status, 1)
+        self.assertEqual(deploy.digest(self.binary), self.rollback_sha)
+        self.assertEqual(deploy.digest(self.rollback_pin), self.rollback_sha)
+        report = json.loads(errors[-1])
+        self.assertEqual(report["rollback"], "verified")
+        self.assertIn(reason, report["failure"])
+        self.assertEqual(events[-8:], [
+            ("reload", previous), ("swap", self.rollback_sha),
+            ("restart", DAEMON), ("restart", RECEIVE),
+            ("probe", deploy.CHECKPOINTS), ("probe", deploy.SPEND),
+            ("verify", DAEMON, self.rollback_sha), ("verify", RECEIVE, self.rollback_sha),
+        ])
 
 
 if __name__ == "__main__":

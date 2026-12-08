@@ -21,7 +21,8 @@ const FIXTURE: &str = "
         SELECT *, epoch_ms(stamp) AS requested_at FROM (VALUES
             ('host-a', 'codex',  'native', 'outside', 'old', 0),
             ('host-a', 'codex',  'native', 'child',   'new', 1),
-            ('host-a', 'claude', 'native', 'child',   'kiro', 2),
+            ('host-a', 'claude', 'native', 'child',   'claude-old', 0),
+            ('host-a', 'claudeAgent', 'native', 'child', 'claude-new', 2),
             ('host-b', 'codex',  'native', 'child',   'b', 1),
             ('host-c', 'codex',  'native', 'child',   'd', 1)
         ) r(machine_key, provider, native_session_id, thread_id, run_id, stamp);

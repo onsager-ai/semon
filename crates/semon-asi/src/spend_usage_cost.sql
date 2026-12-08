@@ -55,12 +55,14 @@ WITH /* projected usage */ reported_hosts AS (
     SELECT DISTINCT unique_hostname AS host, native_session_id FROM scope_keys
     WHERE unique_hostname IS NOT NULL AND thread_id IS NULL AND harness_key IN ('codex', 'claude')
 ), scope_threads AS (
-    SELECT k.host, r.native_session_id, r.provider, th.scope_thread_id, th.root_workspace, th.repo_key
+    SELECT k.host, r.native_session_id,
+           IF(r.provider = 'claudeAgent', 'claude', r.provider) AS provider,
+           th.scope_thread_id, th.root_workspace, th.repo_key
     FROM fact_t3_run r JOIN threads th ON th.machine_key = r.machine_key AND th.thread_id = r.thread_id
     JOIN step_link_keys k ON k.host = lower(r.machine_key) AND k.native_session_id = r.native_session_id
-    WHERE r.provider IN ('codex', 'claude')
+    WHERE r.provider IN ('codex', 'claude', 'claudeAgent')
     QUALIFY row_number() OVER (
-        PARTITION BY k.host, r.provider, r.native_session_id
+        PARTITION BY k.host, provider, r.native_session_id
         ORDER BY r.completed_at DESC NULLS LAST, r.requested_at DESC, r.machine_key, r.run_id
     ) = 1
 ), turn_threads AS (
