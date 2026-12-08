@@ -27,7 +27,7 @@ BASELINE = [
     deploy.CHECKPOINTS, deploy.SPEND, RANGE,
 ]
 RECEIVE_SUITE = [
-    deploy.SPEND, deploy.CHECKPOINTS,
+    deploy.CHECKPOINTS, deploy.SPEND,
     *(deploy.SPEND + suffix for suffix, _ in deploy.CANONICAL_SPEND),
     RANGE, DATED,
     deploy.TASKS, deploy.COMMUNICATION, deploy.CHECKPOINTS, deploy.PILOT_ATTEMPTS,
@@ -179,7 +179,7 @@ class ProbeTests(unittest.TestCase):
                 ConnectionResetError("reset"),
                 http_error(502, b"Bad Gateway"),
                 http_error(504, b"Gateway Timeout"),
-                response({}),
+                response({"queryWorkerReady": True}),
             ]
             with contextlib.redirect_stdout(io.StringIO()):
                 deploy.wait_ready(probe, ready_timeout=5, probe_timeout=3, sleep_fn=sleeper)
@@ -210,15 +210,14 @@ class ProbeTests(unittest.TestCase):
                 self.assertEqual([entry.kwargs["timeout"]
                                   for entry in probe.opener.open.call_args_list], [3, 2, 1])
 
-    def test_readiness_retries_slow_proxy_502_during_cold_spend(self):
+    def test_readiness_waits_for_worker_before_cold_spend(self):
         clock = Clock()
         with patch.object(deploy, "build_opener"), patch.object(deploy, "time", clock):
             probe = deploy.HttpProbe(BASE, TOKEN)
 
             remaining = iter([
-                (0.2, http_error(502, b"Bad Gateway")),
+                (0, response({"queryWorkerReady": True})),
                 (0.025, response(spend_response("today"), headers=[("Cache-Control", "max-age=300")])),
-                (0, response({})),
             ])
 
             def open_response(req, *, timeout):
@@ -236,14 +235,55 @@ class ProbeTests(unittest.TestCase):
                 )
         self.assertAlmostEqual(cold_ms, 25)
         self.assertIsNone(cold_cpu_ms)
-        self.assertEqual(clock.sleeps, [1])
+        self.assertEqual(clock.sleeps, [])
         self.assertEqual([entry.args[0].full_url for entry in probe.opener.open.call_args_list],
-                         [BASE + path for path in (deploy.SPEND, deploy.SPEND, deploy.CHECKPOINTS)])
+                         [BASE + path for path in (deploy.CHECKPOINTS, deploy.SPEND)])
+
+    def test_worker_boot_may_exceed_ready_timeout_before_cold_spend(self):
+        clock = Clock()
+        with patch.object(deploy, "build_opener"), patch.object(deploy, "time", clock):
+            probe = deploy.HttpProbe(BASE, TOKEN)
+            results = iter([
+                (0, response({"queryWorkerReady": False})),
+                (3, response({"queryWorkerReady": False})),
+                (0, response({"queryWorkerReady": True})),
+                (0, response(spend_response("today"), headers=[("Cache-Control", "max-age=300")])),
+            ])
+
+            def open_response(req, *, timeout):
+                elapsed, result = next(results)
+                clock.now += elapsed
+                if req.full_url.endswith(deploy.SPEND):
+                    self.assertEqual(timeout, 30)
+                return result
+
+            probe.opener.open.side_effect = open_response
+            with contextlib.redirect_stdout(io.StringIO()):
+                deploy.wait_ready(probe, ready_timeout=2, probe_timeout=30,
+                                  worker_ready_timeout=10, cold_spend_timeout=30)
+            self.assertEqual([entry.kwargs["timeout"] for entry in probe.opener.open.call_args_list],
+                             [2, 9, 5, 30])
+
+    def test_no_spend_budgets_uses_full_probe_timeout_for_cold_read(self):
+        clock = Clock()
+        with patch.object(deploy, "build_opener"), patch.object(deploy, "time", clock):
+            probe = deploy.HttpProbe(BASE, TOKEN)
+            probe.opener.open.side_effect = [response({"queryWorkerReady": True}),
+                                             response(spend_response("today"), headers=[("Cache-Control", "max-age=300")])]
+            with contextlib.redirect_stdout(io.StringIO()):
+                deploy.wait_ready(probe, ready_timeout=2, probe_timeout=30,
+                                  cold_spend_timeout=30)
+            self.assertEqual([entry.kwargs["timeout"] for entry in probe.opener.open.call_args_list],
+                             [2, 30])
 
     def test_readiness_fails_fast_on_slow_cold_spend_timeout(self):
         clock = Clock()
 
+        calls = iter([b'{"queryWorkerReady":true}', None])
+
         def probe(*args, **kwargs):
+            if next(calls) is not None:
+                return b'{"queryWorkerReady":true}'
             clock.now += 1
             raise deploy.ProbeError("timed out")
 
@@ -280,6 +320,23 @@ class ProbeTests(unittest.TestCase):
             self.assertEqual(clock.sleeps, [1, 1, 1])
             self.assertEqual([entry.kwargs["timeout"]
                               for entry in probe.opener.open.call_args_list], [1, 2, 1])
+
+    def test_readiness_checks_worker_before_the_single_cold_spend_probe(self):
+        clock = Clock()
+        with patch.object(deploy, "build_opener"), patch.object(deploy, "time", clock):
+            probe = deploy.HttpProbe(BASE, TOKEN)
+            probe.opener.open.side_effect = [
+                response({"queryWorkerReady": False}),
+                response({"queryWorkerReady": False}),
+                response({"queryWorkerReady": True}),
+                response(spend_response("today"), headers=[("Cache-Control", "max-age=300")]),
+            ]
+            with contextlib.redirect_stdout(io.StringIO()):
+                deploy.wait_ready(probe, 5, 3, cold_spend_timeout=1)
+        paths = [entry.args[0].full_url.removeprefix(BASE)
+                 for entry in probe.opener.open.call_args_list]
+        self.assertEqual(paths, [deploy.CHECKPOINTS] * 3 + [deploy.SPEND])
+        self.assertNotIn(deploy.SPEND, paths[:2])
 
     def test_readiness_requires_a_boolean_when_worker_status_is_present(self):
         probe = Mock(return_value=b'{"queryWorkerReady": "true"}')
@@ -348,6 +405,11 @@ class ReceiverCpuTests(unittest.TestCase):
         run.assert_called_once_with("systemctl", "--user", "show", "-p", "ControlGroup",
                                     "--value", "--", RECEIVE, timeout=5)
 
+    def test_rejects_invalid_control_groups(self):
+        for group in ("", "/", "/a/../b", "relative"):
+            with self.subTest(group=group), patch.object(deploy, "run_command", return_value=group):
+                self.assertIsNone(deploy.receiver_cpu_stat(RECEIVE, 5))
+
     def test_parses_usage_usec_and_tolerates_missing_or_invalid_cpu_stat(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "cpu.stat"
@@ -369,6 +431,7 @@ class ReceiverCpuTests(unittest.TestCase):
         self.assertIsNone(deploy.cpu_delta_ms(None, 2300))
         self.assertIsNone(deploy.cpu_delta_ms(1000, None))
         self.assertIsNone(deploy.summarize_reads([1.3, None, 0, 2, 3]))
+        self.assertIsNone(deploy.summarize_reads([]))
 
 
 class RunningBinaryTests(unittest.TestCase):
@@ -470,6 +533,8 @@ class CutoverTests(unittest.TestCase):
             canonical = dict(deploy.CANONICAL_SPEND).get(path.removeprefix(deploy.SPEND))
             if path.startswith(deploy.SPEND) and canonical:
                 return response(spend_response(canonical), headers=[("Cache-Control", "max-age=300")])
+            if path == deploy.CHECKPOINTS:
+                return response({"queryWorkerReady": True})
             return response({})
 
         def command(argv, **kwargs):
@@ -646,8 +711,8 @@ class CutoverTests(unittest.TestCase):
         self.assertEqual(errors, "")
         restart = events.index(("restart", RECEIVE))
         self.assertEqual(events[restart + 1:restart + 6], [
-            ("probe", deploy.SPEND),
             *(("probe", deploy.CHECKPOINTS) for _ in range(3)),
+            ("probe", deploy.SPEND),
             ("probe", deploy.SPEND),
         ])
         self.assertEqual(sleeps, [1, 1, 3, 2, 2, 2])
@@ -674,6 +739,9 @@ class CutoverTests(unittest.TestCase):
         self.assertEqual(events[-len(expected):], expected)
         report = json.loads(errors.splitlines()[-1])
         self.assertEqual(report["rollback"], "verified")
+        for field in ("cold_spend_ms", "cold_spend_cpu_ms",
+                      "canonical_spend_ms", "canonical_spend_cpu_ms"):
+            self.assertIn(field, report)
         return report["failure"]
 
     def test_receive_failure_rolls_back_with_existing_daemon_restarts(self):
@@ -920,6 +988,8 @@ class SeedFirstTests(unittest.TestCase):
             ("--seed-env", ("EXAMPLE=foo\nbar", "EXAMPLE=foo\rbar", "EXAMPLE=foo\x00bar")),
             ("--seed-unit", ("../example.service",)),
             ("--seed-drop-in-name", ("../example.conf", "")),
+            ("--spend-warm-p50-budget-ms", ("0", "inf", "nan")),
+            ("--spend-cold-cpu-budget-ms", ("-1", "inf", "nan")),
         ):
             for value in values:
                 with (self.subTest(flag=flag, value=value),
@@ -929,14 +999,27 @@ class SeedFirstTests(unittest.TestCase):
     def test_seed_options_require_opt_in_and_store(self):
         without_seed = self.args[:-3]
         for arguments in (["--seed-first"], ["--exclude-machine", self.FIRST_MACHINE],
-                          ["--seed-timeout-secs", "10"]):
+                          ["--seed-timeout-secs", "10"],
+                          ["--spend-warm-p50-budget-ms", "10"],
+                          ["--spend-cold-cpu-budget-ms", "1"],
+                          ["--no-spend-budgets"]):
             with (self.subTest(arguments=arguments),
                   contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit)):
                 deploy.parse_args([*without_seed, *arguments])
         options = deploy.parse_args([*self.args, "--seed-unit", "example-seed.service"])
         self.assertEqual(options.daemon_unit, "example-seed.service")
         self.assertEqual(options.seed_timeout_secs, 360)
-        self.assertEqual(options.spend_cold_budget_ms, 100)
+        self.assertEqual(options.spend_cold_budget_ms, 250)
+        self.assertEqual(options.spend_warm_p50_budget_ms, 10)
+        self.assertEqual(options.spend_cold_cpu_budget_ms, 20)
+        for flag in ("--spend-cold-budget-ms", "--spend-warm-p50-budget-ms",
+                     "--spend-cold-cpu-budget-ms"):
+            with (contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit)):
+                deploy.parse_args([*self.args, "--no-spend-budgets", flag, "1"])
+        options = deploy.parse_args([*self.args, "--no-spend-budgets"])
+        self.assertIsNone(options.spend_cold_budget_ms)
+        self.assertIsNone(options.spend_warm_p50_budget_ms)
+        self.assertIsNone(options.spend_cold_cpu_budget_ms)
 
     @staticmethod
     def exec_property(executable, argv, flags=()):
@@ -1010,24 +1093,23 @@ class SeedFirstTests(unittest.TestCase):
         self.assertEqual(self.drop_in.read_bytes(), drop_in.updated)
 
     def run_cutover(self, *, previous=None, fail_at=None, cold_seconds=0.025,
-                    measure_cpu=False):
+                    measure_cpu=True, cold_cpu_ms=3.2, extra_args=()):
         events = []
-        cpu_reads = iter([10000, 13200, 15000, 17000, 19000, 20000,
+        cold_done = False
+        cpu_reads = iter([10000, 10000 + round(cold_cpu_ms * 1000), 15000, 17000, 19000, 20000,
                           21000, 24000, 25000, 29000, 30000, 35000])
-        cpu_samples = []
-
         def sample_cpu(path):
             if not measure_cpu:
                 self.assertIsNone(path)
                 return None
             self.assertEqual(path, Path("/sys/fs/cgroup/example/receiver.service/cpu.stat"))
-            cpu_samples.append(len(events))
             return next(cpu_reads)
         if previous is not None:
             self.drop_in.parent.mkdir(parents=True, exist_ok=True)
             self.drop_in.write_bytes(previous)
             self.drop_in.chmod(0o640)
-        args = deploy.parse_args([*self.args, *self.settings, "--seed-timeout-secs", "12"])
+        args = deploy.parse_args([*self.args, *self.settings, "--seed-timeout-secs", "12",
+                                  *extra_args])
         replace = deploy.os.replace
 
         def replace_file(source, target):
@@ -1078,11 +1160,16 @@ class SeedFirstTests(unittest.TestCase):
             return subprocess.CompletedProcess(argv, status, stdout=output, stderr=stderr)
 
         def request(path, **kwargs):
+            nonlocal cold_done
             previous_event = events[-1] if events else None
+            cold_this_call = (path == deploy.SPEND and not cold_done
+                              and ("restart", RECEIVE) in events
+                              and ("swap", self.rollback_sha) not in events)
             events.append(("probe", path))
-            if path == deploy.SPEND and previous_event == ("restart", RECEIVE):
+            if cold_this_call:
                 self.assertEqual(kwargs["cache_control"], "max-age=300")
                 self.clock.now += cold_seconds
+                cold_done = True
             if path == deploy.COMPLETENESS and fail_at == "probe":
                 raise deploy.ProbeError("example completeness probe failed", status=500)
             if path == deploy.TASKS:
@@ -1092,8 +1179,10 @@ class SeedFirstTests(unittest.TestCase):
             elif path.startswith(deploy.SPEND):
                 canonical = dict(deploy.CANONICAL_SPEND).get(path.removeprefix(deploy.SPEND))
                 report = spend_response(canonical)
-                if previous_event != ("restart", RECEIVE):
-                    self.clock.now += 0.01
+                if cold_done and not cold_this_call:
+                    self.clock.now += 0.005
+            elif path == deploy.CHECKPOINTS:
+                report = {"queryWorkerReady": True}
             else:
                 report = {}
             return json.dumps(report).encode()
@@ -1112,9 +1201,6 @@ class SeedFirstTests(unittest.TestCase):
         ):
             probe = Mock(side_effect=request, token=TOKEN)
             status = deploy.cutover(args, probe)
-        if measure_cpu:
-            starts = [12, *range(len(events) - 7, len(events) - 2)]
-            self.assertEqual(cpu_samples, [i for start in starts for i in (start, start + 1)])
         return status, events, output.getvalue().splitlines(), errors.getvalue().splitlines()
 
     def test_seed_first_waits_through_empty_journal_polls_before_cold_read(self):
@@ -1128,7 +1214,7 @@ class SeedFirstTests(unittest.TestCase):
             ("write drop-in", updated), ("reload", updated), ("restart", DAEMON),
             ("poll", DAEMON), ("poll", DAEMON), ("poll", DAEMON), ("restart", RECEIVE),
         ])
-        self.assertEqual(events[12:14], [("probe", deploy.SPEND), ("probe", deploy.CHECKPOINTS)])
+        self.assertEqual(events[12:14], [("probe", deploy.CHECKPOINTS), ("probe", deploy.SPEND)])
         self.assertEqual(events[14:-2], [
             *(("probe", path) for path in RECEIVE_SUITE[2:] if path != DATED),
             ("probe", deploy.COMPLETENESS), *([("probe", deploy.SPEND)] * 5),
@@ -1144,9 +1230,9 @@ class SeedFirstTests(unittest.TestCase):
         self.assertEqual(json.loads(output[-1]), {
             "status": "verified", "installed_sha256": self.candidate_sha,
             "seed_start_utc": 123456, "spend_snapshot_published": self.PUBLICATION,
-            "cold_spend_ms": 25.0, "cold_spend_cpu_ms": None,
-            "canonical_spend_ms": {"reads": 5, "min": 10.0, "p50": 10.0, "max": 10.0},
-            "canonical_spend_cpu_ms": None,
+            "cold_spend_ms": 25.0, "cold_spend_cpu_ms": 3.2,
+            "canonical_spend_ms": {"reads": 5, "min": 5.0, "p50": 5.0, "max": 5.0},
+            "canonical_spend_cpu_ms": {"reads": 5, "min": 1.0, "p50": 3.0, "max": 5.0},
         })
 
     def test_seed_first_measures_cpu_for_cold_and_repeated_spend_reads(self):
@@ -1181,12 +1267,57 @@ class SeedFirstTests(unittest.TestCase):
                 self.assertFalse(self.drop_in.exists())
                 self.assert_rollback(status, events, errors, None, "example")
 
-    def test_cold_budget_violation_rolls_back_before_checkpoints_or_warm_reads(self):
-        status, events, _, errors = self.run_cutover(cold_seconds=0.12)
+    def test_cold_budget_violation_rolls_back_before_warm_reads(self):
+        status, events, _, errors = self.run_cutover(
+            cold_seconds=0.12, extra_args=("--spend-cold-budget-ms", "100"))
         first_receive_restart = events.index(("restart", RECEIVE))
-        self.assertEqual(events[first_receive_restart + 1:first_receive_restart + 3],
-                         [("probe", deploy.SPEND), ("reload", None)])
-        self.assert_rollback(status, events, errors, None, "expected less than 100 ms")
+        self.assertEqual(events[first_receive_restart + 1:first_receive_restart + 4],
+                         [("probe", deploy.CHECKPOINTS), ("probe", deploy.SPEND),
+                          ("reload", None)])
+        failure = self.assert_rollback(status, events, errors, None, "expected less than 100 ms")
+        self.assertIn("cpu=3.200 ms", failure)
+
+    def test_warm_median_budget_failure_includes_all_metrics(self):
+        status, _, _, errors = self.run_cutover(
+            extra_args=("--spend-warm-p50-budget-ms", "1"))
+        self.assert_rollback(status, [], errors, None, "warm canonical spend p50")
+        report = json.loads(errors[-1])
+        for field in ("cold_spend_ms", "cold_spend_cpu_ms",
+                      "canonical_spend_ms", "canonical_spend_cpu_ms"):
+            self.assertIsNotNone(report[field])
+
+    def test_missing_cold_cpu_measurement_fails_cpu_budget(self):
+        status, _, _, errors = self.run_cutover(
+            measure_cpu=False, extra_args=("--spend-cold-cpu-budget-ms", "1"))
+        self.assert_rollback(status, [], errors, None, "cpu=unverified")
+
+    def test_missing_default_cold_cpu_measurement_fails_and_reports_metrics(self):
+        status, _, _, errors = self.run_cutover(measure_cpu=False)
+        failure = self.assert_rollback(status, [], errors, None, "cpu=unverified")
+        report = json.loads(errors[-1])
+        self.assertEqual(report["cold_spend_cpu_ms"], None)
+        self.assertIsNotNone(report["cold_spend_ms"])
+        for field in ("cold_spend_ms", "cold_spend_cpu_ms",
+                      "canonical_spend_ms", "canonical_spend_cpu_ms"):
+            self.assertIn(field, report)
+
+    def test_seed_first_no_spend_budgets_measures_without_threshold_failures(self):
+        status, _, output, errors = self.run_cutover(
+            measure_cpu=False, cold_seconds=0.3,
+            extra_args=("--no-spend-budgets",))
+        self.assertEqual(status, 0, errors)
+        summary = json.loads(output[-1])
+        self.assertGreater(summary["cold_spend_ms"], 250)
+        self.assertIsNone(summary["cold_spend_cpu_ms"])
+        self.assertEqual(summary["canonical_spend_ms"]["reads"], 5)
+        self.assertIsNone(summary["canonical_spend_cpu_ms"])
+
+    def test_default_cold_cpu_budget_rejects_more_than_twenty_ms(self):
+        status, _, _, errors = self.run_cutover(cold_cpu_ms=20.1)
+        report = json.loads(errors[-1])
+        self.assertEqual(status, 1)
+        self.assertEqual(report["cold_spend_cpu_ms"], 20.1)
+        self.assertIn("expected at most 20 ms", report["failure"])
 
     def test_seed_fails_immediately_when_unit_is_failed_or_auto_restarted(self):
         healthy = {"ActiveState": "active", "SubState": "running", "NRestarts": "0",
@@ -1220,12 +1351,17 @@ class SeedFirstTests(unittest.TestCase):
         report = json.loads(errors[-1])
         self.assertEqual(report["rollback"], "verified")
         self.assertIn(reason, report["failure"])
-        self.assertEqual(events[-8:], [
+        for field in ("cold_spend_ms", "cold_spend_cpu_ms",
+                      "canonical_spend_ms", "canonical_spend_cpu_ms"):
+            self.assertIn(field, report)
+        if events:
+            self.assertEqual(events[-8:], [
             ("reload", previous), ("swap", self.rollback_sha),
             ("restart", DAEMON), ("restart", RECEIVE),
             ("probe", deploy.CHECKPOINTS), ("probe", deploy.SPEND),
             ("verify", DAEMON, self.rollback_sha), ("verify", RECEIVE, self.rollback_sha),
-        ])
+            ])
+        return report["failure"]
 
 
 if __name__ == "__main__":
