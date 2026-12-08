@@ -331,7 +331,6 @@ struct SpendInputs {
     price_fingerprint: u64,
     spend_fingerprint: u64,
     hosts: Value,
-    lanes: Value,
     quota: Option<Value>,
 }
 
@@ -339,7 +338,6 @@ impl SpendInputs {
     fn same_config(&self, other: &Self) -> bool {
         self.price_fingerprint == other.price_fingerprint
             && self.hosts == other.hosts
-            && self.lanes == other.lanes
             && self.quota == other.quota
     }
 }
@@ -507,7 +505,6 @@ struct RouteKey {
     price_fingerprint: u64,
     spend_fingerprint: u64,
     hosts: Value,
-    lanes: Value,
 }
 
 impl RouteKey {
@@ -516,7 +513,6 @@ impl RouteKey {
             && self.price_fingerprint == inputs.price_fingerprint
             && self.spend_fingerprint == inputs.spend_fingerprint
             && self.hosts == inputs.hosts
-            && self.lanes == inputs.lanes
     }
 }
 
@@ -651,7 +647,6 @@ impl SpendCache {
                         price_fingerprint: inputs.price_fingerprint,
                         spend_fingerprint: inputs.spend_fingerprint,
                         hosts: inputs.hosts.clone(),
-                        lanes: inputs.lanes.clone(),
                     },
                     boundary_ms,
                     entry: OnceLock::new(),
@@ -1014,7 +1009,6 @@ impl Reports {
                 price_fingerprint: 0,
                 spend_fingerprint: 0,
                 hosts: Value::Null,
-                lanes: Value::Null,
                 quota: None,
             };
             Some((
@@ -1145,12 +1139,7 @@ impl Reports {
         SqliteAnalyticsInput::open(&index, origin).ok()
     }
 
-    fn resolve_spend_workspaces(
-        &self,
-        manifest: &Manifest,
-        lanes: &Value,
-        result: &mut SpendResult,
-    ) {
+    fn resolve_spend_workspaces(&self, manifest: &Manifest, result: &mut SpendResult) {
         let mut origins = BTreeMap::new();
         let mut workspaces = BTreeMap::new();
         for row in &mut result.scopes {
@@ -1168,7 +1157,7 @@ impl Reports {
                         origin.session_workspace(harness, session).ok()?
                     });
             if let Some(workspace) = workspace {
-                row.set_workspace(workspace.clone(), lanes);
+                row.set_workspace(workspace.clone());
             }
         }
     }
@@ -1211,7 +1200,7 @@ impl Reports {
                 evaluated_at,
                 as_of: watermark.map_or(evaluated_at, |stamp| stamp.as_of_ms),
             };
-            let inputs = self.spend_inputs(manifest)?;
+            let inputs = self.spend_inputs(manifest);
             let result = self.query_spend(manifest, &inputs, &window, clock)?;
             let route_steps = self.query_route_steps(manifest, &inputs, clock)?;
             let (billing, _, overlay) = self.magpie_cache.get_nonblocking(clock.date()?);
@@ -1347,7 +1336,7 @@ impl Reports {
     ) -> Result<SpendResult, ReportError> {
         let query = self.query(manifest, &spend_request_at(clock, inputs, manifest, window))?;
         let mut result = SpendResult::from_query(query).ok_or_else(|| unavailable("report"))?;
-        self.resolve_spend_workspaces(manifest, &inputs.lanes, &mut result);
+        self.resolve_spend_workspaces(manifest, &mut result);
         Ok(result)
     }
 
@@ -1385,7 +1374,7 @@ impl Reports {
             evaluated_at: Self::clock()?,
             as_of: watermark.as_of_ms,
         };
-        let inputs = self.spend_inputs(&manifest).map_err(Value::from)?;
+        let inputs = self.spend_inputs(&manifest);
         if !before_query() {
             return Ok(false);
         }
@@ -1474,16 +1463,15 @@ impl Reports {
         )
     }
 
-    fn spend_inputs(&self, manifest: &Manifest) -> Result<SpendInputs, ReportError> {
-        Ok(SpendInputs {
+    fn spend_inputs(&self, manifest: &Manifest) -> SpendInputs {
+        SpendInputs {
             price_fingerprint: price_fingerprint(manifest),
             spend_fingerprint: spend_fingerprint(manifest),
             hosts: json!(self.hostnames(manifest)),
-            lanes: self.lanes()?.into_value(),
             quota: quota_cache_path()
                 .and_then(|path| read_json(&path, CONFIG_LIMIT).ok())
                 .and_then(parse_quota),
-        })
+        }
     }
 
     fn spending_at(
@@ -1494,7 +1482,7 @@ impl Reports {
         manifest: &Manifest,
         mut timing: SpendTiming,
     ) -> SpendResponse {
-        let inputs = self.spend_inputs(manifest)?;
+        let inputs = self.spend_inputs(manifest);
         let lookup = SpendLookup {
             window,
             inputs: &inputs,
@@ -1510,7 +1498,7 @@ impl Reports {
                     let _ = refresh.spawn(move || {
                         let _ = reports.with_spend_snapshot(|manifest, mut timing| {
                             timing.mode = "bg";
-                            let inputs = reports.spend_inputs(manifest)?;
+                            let inputs = reports.spend_inputs(manifest);
                             let lookup = SpendLookup {
                                 window: &window,
                                 inputs: &inputs,
@@ -1564,7 +1552,7 @@ impl Reports {
                     },
                 )?);
                 timing.measure("workspaces_ms", || {
-                    self.resolve_spend_workspaces(manifest, &inputs.lanes, &mut result);
+                    self.resolve_spend_workspaces(manifest, &mut result);
                 });
                 Ok(result)
             },
@@ -1619,7 +1607,7 @@ impl ViewerAnalytics for Reports {
         let now = Self::clock()?;
         self.with_snapshot(|manifest| {
             let hosts = json!(self.hostnames(manifest));
-            let request = report_request(now, false, &hosts, &Value::Null, None, manifest);
+            let request = completeness_request(now, &hosts, manifest);
             Ok(render_report(self.query(manifest, &request)?, false, None)
                 .ok_or_else(|| unavailable("report"))?)
         })
@@ -1791,14 +1779,6 @@ fn compact_spend_sql(sql: &str) -> String {
     compact
 }
 
-fn replace_legacy_region(sql: &mut String, label: &str, replacement: &str) {
-    let start = format!("/* legacy {label} begin */");
-    let end = format!("/* legacy {label} end */");
-    let begin = sql.find(&start).expect("start of legacy SQL region");
-    let end = sql[begin..].find(&end).expect("end of legacy SQL region") + begin + end.len();
-    sql.replace_range(begin..end, replacement);
-}
-
 #[derive(Clone, Copy)]
 struct SpendClock {
     evaluated_at: i64,
@@ -1874,14 +1854,14 @@ fn spend_request_at(
                 "UNION ALL SELECT dt, epoch_ms(epoch_ms(attributed_at)), is_turn,
                 exact, usd, tokens, 1, cache_unknown, cache_low, cache_high
                 FROM task_usage_cost(epoch_ms($5::BIGINT)::DATE::VARCHAR, $4::VARCHAR,
-                $5, $1, json_extract_string($8::VARCHAR, '$.outside_detail[*]'))",
+                $5, $1, json_extract_string($7::VARCHAR, '$.outside_detail[*]'))",
             )
         };
         pricing = pricing
             .replace("FROM spend_usage_cost(", "FROM spend_projected_usage_cost(")
             .replace(
                 "/* detail date list */",
-                "json_extract_string($9::VARCHAR, '$.valuation[*]')",
+                "json_extract_string($8::VARCHAR, '$.valuation[*]')",
             )
             .replace(
                 "/* exact detail usage */",
@@ -1919,27 +1899,6 @@ fn spend_request_at(
                     json_array(verified, proxy, subscription, low, high, tokens, unpriced, priced, missing)
                 )::VARCHAR FROM hourly_ranked",
         );
-    for region in [
-        "lane attribution",
-        "lane fields",
-        "lane columns",
-        "lane groups",
-    ] {
-        replace_legacy_region(&mut sql, region, "");
-    }
-    replace_legacy_region(
-        &mut sql,
-        "bucket labels",
-        "IF(day_bucket IS NOT NULL, 'daily_90d', 'hourly_48h') AS section,
-         coalesce(strftime(day_bucket, '%Y-%m-%d'), strftime(hour_bucket, '%Y-%m-%dT%H')) AS label,
-         NULL AS model,",
-    );
-    replace_legacy_region(
-        &mut sql,
-        "lane join",
-        "FROM priced p CROSS JOIN spend_bounds",
-    );
-    replace_legacy_region(&mut sql, "cache bands", "p.cache_low, p.cache_high");
     let (phase, grain) = window.compaction_grid();
     let mut params = vec![
         json!(now),
@@ -1947,7 +1906,6 @@ fn spend_request_at(
         json!(from),
         json!(date_key(now)),
         json!(legacy_start),
-        json!(inputs.lanes.to_string()),
         inputs
             .quota
             .as_ref()
@@ -1963,7 +1921,7 @@ fn spend_request_at(
         json!(grain),
     ];
     if today != now.div_euclid(DAY_MS) * DAY_MS {
-        sql = sql.replace("date_trunc('day', now_utc)", "epoch_ms($12::BIGINT)");
+        sql = sql.replace("date_trunc('day', now_utc)", "epoch_ms($11::BIGINT)");
         params.push(json!(today));
     }
     let mut request = curated_request(&sql, params);
@@ -1993,7 +1951,6 @@ fn spend_routes_request_at(
         json!(clock.as_of),
         json!(date_key(clock.today())),
         json!(inputs.hosts.to_string()),
-        json!(inputs.lanes.to_string()),
     ];
     let mut request = if has_usage_rollups(manifest) {
         curated_request(
@@ -2014,106 +1971,30 @@ fn spend_routes(query: &QueryResult) -> Option<analytics_spend::RoutePayload> {
     serde_json::from_str(row.get(1)?.as_str()?).ok()
 }
 
-fn report_request(
-    now_ms: i64,
-    spend: bool,
-    hosts: &Value,
-    lanes: &Value,
-    quota: Option<&Value>,
-    manifest: &Manifest,
-) -> Request {
-    const DAY_MS: i64 = 86_400_000;
-    let today = now_ms - now_ms % DAY_MS;
-    let window_start = if spend {
-        today - 89 * DAY_MS
-    } else {
-        now_ms - DAY_MS
-    };
+fn completeness_request(now_ms: i64, hosts: &Value, manifest: &Manifest) -> Request {
+    let window_start = now_ms - DAY_MS;
     let dt = |ms: i64| semon_asi::schema::dt_from_ms(Some(ms.max(0)));
-    let mut params = vec![
+    let params = vec![
         json!(now_ms),
         json!(hosts.to_string()),
         json!(dt(window_start)),
         json!(dt(now_ms)),
         json!(window_start),
     ];
-    if spend {
-        params.extend([
-            json!(lanes.to_string()),
-            quota.map_or(Value::Null, |cache| cache["fetched_at_utc"].clone()),
-            json!(dt(today)),
-        ]);
-    }
-    let mut sql = if spend { SPEND_SQL } else { COMPLETENESS_SQL }.to_owned();
-    let current = has_usage_rollups(manifest);
-    let (activity, pricing, lane_sql) = if current {
+    let (activity, pricing) = if has_usage_rollups(manifest) {
         (
             include_str!("analytics_report_activity.sql"),
             include_str!("analytics_report_pricing.sql"),
-            include_str!("analytics_spend_lanes.sql"),
         )
     } else {
         (
             include_str!("analytics_report_activity_raw.sql"),
             include_str!("analytics_report_pricing_raw.sql"),
-            include_str!("analytics_spend_lanes_raw.sql"),
         )
     };
-    sql = sql
+    let sql = COMPLETENESS_SQL
         .replace("/* report activity */", activity)
-        .replace("/* report pricing */", pricing)
-        .replace("/* spend lanes */", lane_sql);
-    if spend {
-        let columns = if current { "lane_key" } else { "id, is_turn" };
-        sql = sql.replace("/* lane key columns */", columns);
-    }
-    sql = sql.replace(
-        "/* report watermark */",
-        if current && spend { include_str!("analytics_spend_watermark.sql") } else { "" },
-    ).replace(
-        "/* watermark result */",
-        if current && spend {
-            "UNION ALL SELECT 'watermark', CAST(next_boundary_ms AS VARCHAR) FROM spend_watermark"
-        } else {
-            ""
-        },
-    );
-    if current && spend {
-        sql = sql.replace(
-            "/* pricing upper bound */",
-            "epoch_ms(CAST(CAST($8 AS VARCHAR) AS TIMESTAMP)) + 86399999",
-        );
-        sql = sql.replace(
-            "/* exact rows */",
-            "WHERE ts < epoch_ms(CAST($1 AS BIGINT))",
-        );
-        sql = sql.replace(
-            "/* pricing lane key */",
-            include_str!("analytics_spend_lane_key.sql"),
-        );
-        let exact = exact_spend_dates(now_ms, manifest);
-        params.push(json!(json!(exact).to_string()));
-        sql = sql
-            .replace(
-                "/* exact pricing dates */",
-                "json_extract_string(CAST($9 AS VARCHAR), '$[*]')",
-            )
-            .replace(
-                "/* daily usage */",
-                "UNION ALL SELECT dt, CAST(dt AS TIMESTAMP), is_turn, NULL, NULL, exact_usd,
-                coalesce(exact_usd, proxy_usd, turn_usd), tokens, row_count, cache_unknown, NULL
-             FROM v_usage_daily_cost
-             WHERE dt BETWEEN CAST($3 AS VARCHAR) AND CAST($4 AS VARCHAR)
-               AND dt NOT IN (SELECT unnest(json_extract_string(CAST($9 AS VARCHAR), '$[*]')))",
-            );
-    }
-    if current && !spend {
-        sql = sql.replace("/* pricing upper bound */", "$1");
-        sql = sql.replace(
-            "/* exact pricing dates */",
-            "list_value(CAST($3 AS VARCHAR), CAST($4 AS VARCHAR))",
-        );
-    }
+        .replace("/* report pricing */", pricing);
     curated_request(&sql, params)
 }
 
@@ -2298,14 +2179,6 @@ fn quota_report(mut burn: Value, cached: Option<Value>) -> Option<Value> {
     Some(burn)
 }
 
-#[cfg(test)]
-fn spend_watermark(result: &QueryResult) -> Option<i64> {
-    result.rows.iter().find_map(|row| match row.as_slice() {
-        [section, value] if section == "watermark" => value.as_str()?.parse().ok(),
-        _ => None,
-    })
-}
-
 struct SpendResult {
     query: QueryResult,
     detail: Vec<analytics_spend::Detail>,
@@ -2404,7 +2277,6 @@ fn render_spend_at(
         route_steps,
         magpie,
     )?;
-    analytics_spend::render_scopes(&mut report, &result.scopes);
     analytics_spend::declare_totals(
         &mut report,
         clock.as_of,
@@ -2430,7 +2302,6 @@ fn render_report(result: QueryResult, spend: bool, cached: Option<Value>) -> Opt
         let [section, payload]: [Value; 2] = row.try_into().ok()?;
         let mut value: Value = serde_json::from_str(payload.as_str()?).ok()?;
         match section.as_str()? {
-            "watermark" => (),
             "freshness" => freshness = value,
             "quota" => quota = quota_report(value, cached.clone())?,
             "pricing_24h" => pricing_24h = Some(value),
@@ -2444,18 +2315,12 @@ fn render_report(result: QueryResult, spend: bool, cached: Option<Value>) -> Opt
                 let fields = value.as_object_mut()?;
                 let section = fields.remove("section")?.as_str()?.to_owned();
                 let label = fields.remove("label")?.as_str()?.to_owned();
-                let model = fields.remove("model")?;
                 let exact = fields.get("exact_usd")?.clone();
                 fields.insert("metered_exact_usd".into(), exact);
                 let key = match section.as_str() {
                     "period" => {
                         periods.insert(label, value);
                         continue;
-                    }
-                    "by_lane" => "lane",
-                    "by_harness_model" => {
-                        fields.insert("model".into(), model);
-                        "harness"
                     }
                     "hourly_48h" | "daily_90d" => "bucket",
                     _ => return None,
@@ -2496,11 +2361,9 @@ fn render_report(result: QueryResult, spend: bool, cached: Option<Value>) -> Opt
     let pricing_coverage = json!({"today": coverage(today), "prev_7d": coverage(previous)});
     let eod = projection(&freshness["elapsed_day_fraction"], today, previous)?;
     periods.insert("eod_projection".into(), eod);
-    let mut rows = |group: &str, key: &str| {
+    let mut buckets = |group: &str| {
         let mut entries = groups.remove(group).unwrap_or_default();
-        entries.sort_by(|a, b| {
-            (a[key].as_str(), a["model"].as_str()).cmp(&(b[key].as_str(), b["model"].as_str()))
-        });
+        entries.sort_by(|a, b| a["bucket"].as_str().cmp(&b["bucket"].as_str()));
         entries
     };
     Some(json!({
@@ -2510,11 +2373,9 @@ fn render_report(result: QueryResult, spend: bool, cached: Option<Value>) -> Opt
         "snapshot": result.snapshot,
         "asi_schema_version": result.asi_schema_version,
         "totals": periods,
-        "by_lane": rows("by_lane", "lane"),
-        "by_harness_model": rows("by_harness_model", "harness"),
         "buckets": {
-            "hourly_48h": rows("hourly_48h", "bucket"),
-            "daily_90d": rows("daily_90d", "bucket"),
+            "hourly_48h": buckets("hourly_48h"),
+            "daily_90d": buckets("daily_90d"),
         },
         "pricing_coverage": pricing_coverage,
         "freshness": freshness,
@@ -2605,21 +2466,22 @@ mod tests {
     }
 
     #[test]
-    fn report_request_keeps_configuration_in_bounded_parameters() {
-        let request = report_request(
-            1_796_212_800_000,
-            true,
-            &json!({}),
-            &json!({"projects":{"host:/path":"lane"}}),
-            None,
-            &Manifest::empty(),
-        );
+    fn spend_request_keeps_host_configuration_in_bounded_parameters() {
+        let now = 1_796_212_800_000;
+        let inputs = SpendInputs {
+            price_fingerprint: 0,
+            spend_fingerprint: 0,
+            hosts: json!({"origin": "fixture-host"}),
+            quota: None,
+        };
+        let window = Window::parse(&BTreeMap::new(), now).unwrap();
+        let request = spend_request(now, &inputs, &Manifest::empty(), &window);
         assert!(request.query.len() <= query::MAX_SQL_BYTES);
         assert_eq!(request.max_bytes, query::MAX_RESPONSE_BYTES);
         assert_eq!(request.limit, 10_000);
-        assert_eq!(request.timeout_ms, 8_000);
-        assert!(!request.query.contains("host:/path"));
-        assert!(request.params[5].as_str().unwrap().contains("host:/path"));
+        assert_eq!(request.timeout_ms, SPEND_TIMEOUT_MS);
+        assert!(!request.query.contains("fixture-host"));
+        assert_eq!(request.params[1], json!(inputs.hosts.to_string()));
     }
 }
 

@@ -506,7 +506,7 @@ class RunningBinaryTests(unittest.TestCase):
 
 class CutoverTests(unittest.TestCase):
     def run_cutover(self, *, fail_phase=None, fail_path=None, journal_counts=(1, 1, 1, 1),
-                    dated_lane="example-lane", invocation_id=INVOCATION_ID, bad_stage=False,
+                    dated_field="cache_unknown_usd_range", invocation_id=INVOCATION_ID, bad_stage=False,
                     bad_rollback_sha=False, final_substate="running",
                     failures=((500, b'{"error":{"detail":"example failure"}}'),)):
         events = []
@@ -523,7 +523,6 @@ class CutoverTests(unittest.TestCase):
             "--push-unit", PUSH, "--require-env", "SEMON_EXAMPLE=enabled value",
             "--spend-date", "2026-01-02",
             "--require-spend-date-path", "window.current.cache_unknown_usd_range",
-            "--require-spend-lane", "example-lane",
         ]
 
         def verify_sha(path, expected, label):
@@ -565,8 +564,7 @@ class CutoverTests(unittest.TestCase):
                 return response({
                     **spend_response(),
                     "window": {
-                        "current": {"exact_usd": 42, "cache_unknown_usd_range": None},
-                        "by_lane": [{"lane": dated_lane, "exact_usd": 12}],
+                        "current": {"exact_usd": 42, dated_field: None},
                     },
                     "billing_headline": {
                         "metered_cash": {"today_usd": 10}, "subscription_plans": [],
@@ -741,7 +739,6 @@ class CutoverTests(unittest.TestCase):
         ])
         self.assertEqual(sleeps, [3, 2, 2, 2])
         self.assertIn('"cache_unknown_band": true', output)
-        self.assertIn('"matched_lane": {"exact_usd": 12, "matched": true}', output)
         self.assertIn('Tasks {"lane_count": 1}', output)
         self.assertIn('Communication {"lane_count": 1, "chiefThreadId_present": true}', output)
         self.assertNotIn("example detail", output)
@@ -816,10 +813,10 @@ class CutoverTests(unittest.TestCase):
         task_probe = events.index(("probe", deploy.TASKS), len(self.baseline_events()))
         self.assertEqual(events[task_probe + 1], ("swap", "rollback", ROLLBACK_SHA))
 
-    def test_missing_dated_lane_triggers_rollback(self):
-        status, events, _, errors, _ = self.run_cutover(dated_lane="another-example")
+    def test_missing_dated_spend_field_triggers_rollback(self):
+        status, events, _, errors, _ = self.run_cutover(dated_field="unexpected_field")
         failure = self.assert_verified_rollback(status, events, errors)
-        self.assertIn("required lane is missing", failure)
+        self.assertIn("analytics response is missing window.current.cache_unknown_usd_range", failure)
         self.assertNotIn(("restart", DAEMON), events)
 
     def test_final_spend_failure_rolls_back_both_units(self):
@@ -835,7 +832,7 @@ class CutoverTests(unittest.TestCase):
 
     def test_rollback_checkpoint_gateway_error_fails_without_retrying(self):
         status, events, _, errors, sleeps = self.run_cutover(
-            dated_lane="another-example", fail_phase="rollback", fail_path=deploy.CHECKPOINTS,
+            dated_field="unexpected_field", fail_phase="rollback", fail_path=deploy.CHECKPOINTS,
             failures=((502, b"Bad Gateway"),),
         )
         self.assertEqual(status, 1)

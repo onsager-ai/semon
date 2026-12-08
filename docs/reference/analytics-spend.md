@@ -53,8 +53,7 @@ under `analytics/published/spend/` at startup once the watermark matches, then
 every 300 seconds and at UTC hour rollover. For standalone seeding,
 run one unbounded `semon analytics materialize
 --publish-spend` with the same cache and machine-selection arguments as the
-watch service. Use the receiver's local quota cache and lane-map environment
-for both commands.
+watch service. Spend publication uses the receiver's local quota cache.
 
 For a binary cutover, run `scripts/deploy_verify.py --seed-first` with the
 analytics store and a verified rollback pin. The verifier waits for the
@@ -72,8 +71,7 @@ python3 scripts/deploy_verify.py \
   --expected-candidate-sha256 "$CANDIDATE_SHA256" \
   --expected-rollback-sha256 "$ROLLBACK_SHA256" \
   --seed-first --analytics-store /srv/semon/analytics-store \
-  --exclude-machine machine-0000000000000001 \
-  --seed-env SEMON_PEERS_FILE=/srv/semon/peers.json
+  --exclude-machine machine-0000000000000001
 ```
 
 Repeat `--exclude-machine` to omit additional received machine enrollments
@@ -108,13 +106,13 @@ The `window` contains the requested calendar interval and the immediately
 preceding interval of the same number of calendar dates. Both include ASI
 estimates and token counts. `window.buckets` lists elapsed buckets in
 chronological order and marks the in-progress bucket `partial`.
-`window.by_scope`, `window.by_lane`, and `window.by_harness_model` include
+`window.by_scope` and `window.by_harness_model` include
 `prior_exact_usd` for comparisons across the two intervals. Daily averages on
 window rows use the seven calendar dates immediately before the requested
 interval.
 
 The top-level totals, hourly and daily history, completeness, and Antigravity
-quota retain their UTC definitions. Top-level lane, model, route, coverage,
+quota retain their UTC definitions. Top-level scope, model, route, coverage,
 billing, and digest rows use UTC today and the preceding seven completed UTC
 dates.
 
@@ -147,8 +145,7 @@ pricing. Its endpoints are rounded to 12 decimal places. The range is null
 when no matching usage has rates for both endpoints. The endpoints cover only
 usage with those rates. `cache_unknown_tokens` and `cache_unknown_steps` count
 all cache-unknown usage, including rows without rates, and are zero when absent.
-These fields also appear on scope, scope/model, lane, harness/model, driver,
-and route rows.
+These fields also appear on scope, scope/model, harness/model, and route rows.
 
 `metered_exact_plus_proxy_usd` includes exact metered spend and point proxies
 for usage with a known cache split. `exact_plus_proxy_usd` also includes
@@ -179,27 +176,19 @@ totals sum to UTC today for `by_scope` and to the requested interval for
 and `model`. The root thread ID in all three breakdowns lets Ostrom's roster attribute delegated worker spend to its owning Manager thread. Each row includes `total_tokens`, `unpriced_tokens`, `usd_est`, and
 `usd_range`. Rows are ordered by descending estimate with nulls last, then by
 descending band upper endpoint, descending token count, and ascending scope,
-harness, and model. Scope, lane, and harness/model breakdowns retain their key
-order.
+harness, and model. Scope and harness/model breakdowns retain their key order.
 
-`by_lane`, `window.by_lane`, and `top_drivers_today` are deprecated and scheduled
-for removal after Ostrom Phase 2b switches to roster mapping. Lane attribution
-uses the configured lane map first. Set `SEMON_PEERS_FILE` to the absolute
-path of an operator-managed peer registry before starting `semon receive` or
-running `semon analytics spend` to use the registry's active rows when no map
-is configured. The receiver also uses those rows for task and communication
-analytics. The pricing digest script accepts `SEMON_PEERS_FILE`, with
-`--peers-file` taking precedence. Project matches use T3
-workspace evidence. With no T3 workspace, an unknown repository or an
-unassigned peers repository can use a Claude or Codex session's working
-directory from the native index if the origin has a unique observed hostname.
-An explicit repository assignment can supply the lane when project evidence is
-unavailable.
+For task and communication analytics, set `SEMON_PEERS_FILE` to the absolute
+path of an operator-managed peer registry before starting `semon receive`.
+An explicitly configured lane map takes precedence. The pricing digest script
+also accepts `SEMON_PEERS_FILE`, with `--peers-file` taking precedence.
 
 `billing_headline` separates metered harness API costs, recorded monthly plans,
 and subscription usage valued at list rates. Cache-unknown usage stays outside
 the digest projection ratio. `digest.markdown_lines` shows its cost band in a
-separate line in the CLI's Markdown output.
+separate line in the CLI's Markdown output. Its top drivers are the three
+highest-ranked `by_scope_model` rows, labelled with the observed repository,
+workspace, or host when available, followed by the harness and model.
 
 Magpie usage and quotas share a 60-second cache. The receiver starts a
 background fetch on the first lookup for a snapshot's UTC day and serves

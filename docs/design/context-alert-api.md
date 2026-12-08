@@ -48,8 +48,7 @@ Use the receiver's [`hostnames(manifest)`](../../crates/semon-cli/src/analytics_
 mapping first, then [`dim_machine.display_name`](../../crates/semon-asi/src/schema.rs#L860-L862)
 for the same key. Trim and lowercase the resolved label to produce `host`,
 following the label precedence in
-[task attribution](../../crates/semon-cli/src/analytics_tasks.sql#L38-L48)
-and [spend attribution](../../crates/semon-asi/src/spend_usage_cost.sql#L3-L14).
+[task attribution](../../crates/semon-cli/src/analytics_tasks.sql#L38-L48).
 
 For Codex and Claude Code attribution, match [`fact_t3_run`](../../crates/semon-asi/src/schema.rs#L1234)
 on `host = lower(ltrim(rtrim(fact_t3_run.machine_key)))`, provider, and native

@@ -274,14 +274,14 @@ impl CachedSnapshot {
             return Ok(Some(Arc::clone(fields)));
         }
 
-        // Markdown also reads coverage and top drivers. Only the fields
-        // changed by RouteInputs::apply have to be encoded again.
+        // Markdown reads coverage and derives top drivers from by_scope_model.
+        // Only the fields changed by RouteInputs::apply have to be encoded again.
         let mut report = serde_json::Map::new();
         for key in [
             "billing_headline",
             "digest",
             "pricing_coverage",
-            "top_drivers_today",
+            "by_scope_model",
         ] {
             if let Some(raw) = self.payload.get(key) {
                 report.insert(key.into(), serde_json::from_str(raw.get())?);
