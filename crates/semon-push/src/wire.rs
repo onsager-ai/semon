@@ -2,8 +2,8 @@
 //! response bodies, standard base64 for the bytes, and the head hash.
 
 pub use semon_sessions::owner_log::{OwnerLogGap, OwnerLogIngestEntry};
+pub use semon_sessions::received_generation::{HEAD_BYTES, head_sha256, is_generation, sha256_hex};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 pub const OWNER_LOG_VERSION: u32 = 1;
 pub const OWNER_LOG_BATCH_LIMIT: usize = 200;
@@ -24,8 +24,6 @@ pub struct OwnerLogPushResponse {
     pub accepted_gaps: usize,
     pub duplicate_gaps: usize,
 }
-/// How many bytes of a file its head hash covers.
-pub const HEAD_BYTES: usize = 4096;
 /// The most file bytes one append carries.
 pub const CHUNK_BYTES: usize = 4 * 1024 * 1024;
 
@@ -175,23 +173,6 @@ pub(crate) fn new_generation() -> Result<String, String> {
     let mut bytes = [0; 16];
     getrandom::fill(&mut bytes).map_err(|_| "the system's random source failed".to_owned())?;
     Ok(hex::encode(bytes))
-}
-
-pub fn is_generation(text: &str) -> bool {
-    text.len() == 32
-        && text
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-}
-
-pub fn sha256_hex(bytes: &[u8]) -> String {
-    hex::encode(Sha256::digest(bytes))
-}
-
-/// The head hash of a file whose first bytes are `prefix` (only the first
-/// [`HEAD_BYTES`] count).
-pub fn head_sha256(prefix: &[u8]) -> String {
-    sha256_hex(&prefix[..prefix.len().min(HEAD_BYTES)])
 }
 
 const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";

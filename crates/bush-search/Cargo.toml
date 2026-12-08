@@ -8,11 +8,11 @@ license.workspace = true
 chrono = { version = "0.4.45", default-features = false, features = ["std"] }
 hex.workspace = true
 rusqlite = { workspace = true, features = ["pointer"] }
-semon-push = { path = "../semon-push" }
 semon-sessions = { path = "../semon-sessions" }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json.workspace = true
 sha2.workspace = true
 
 [dev-dependencies]
+semon-push = { path = "../semon-push" }
 tempfile = "3.27.0"
