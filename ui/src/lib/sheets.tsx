@@ -1,4 +1,5 @@
 import { render } from 'preact';
+import { createSheetHandle, holdModalSheet } from './sheetDrag';
 import { Glyph, screenText } from './screens';
 export interface NativeSheetHost {
   opened(dialog: HTMLDialogElement): void;
@@ -19,11 +20,13 @@ export function createNativeSheet(options: NativeSheetOptions, host: NativeSheet
   let body: HTMLDivElement | null = null,
     close: HTMLButtonElement | null = null,
     shown = false,
-    disposed = false;
+    disposed = false,
+    release = () => {};
   const cleanups: (() => void)[] = [];
   function finish() {
     if (disposed) return;
     disposed = true;
+    release();
     dialog.removeEventListener('close', finish);
     dialog.removeEventListener('click', backdrop);
     if (dialog.open) dialog.close();
@@ -80,6 +83,8 @@ export function createNativeSheet(options: NativeSheetOptions, host: NativeSheet
   );
   const slot = body as HTMLDivElement | null;
   if (!slot) throw new Error('Missing sheet content slot');
+  if (dialog.matches('.kids-sheet, .analytics-slice'))
+    dialog.prepend(createSheetHandle(() => dialog.close()));
   dialog.addEventListener('close', finish);
   dialog.addEventListener('click', backdrop);
   return {
@@ -93,6 +98,8 @@ export function createNativeSheet(options: NativeSheetOptions, host: NativeSheet
       shown = true;
       document.body.append(dialog);
       dialog.showModal();
+      if (dialog.matches('.kids-sheet, .analytics-slice'))
+        release = holdModalSheet(dialog, slot, () => dialog.close());
       close?.focus({ focusVisible: false } as FocusOptions);
       host.opened(dialog);
     },

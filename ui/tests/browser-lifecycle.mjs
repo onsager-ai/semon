@@ -101,11 +101,28 @@ for (const width of [390, 1280])
               panel.show();
               panel.show();
               assert(opens === 1 && listeners.size === 2, 'duplicate modal or scroll listeners');
+              const scrollEvent = (type, target) => {
+                if (type === 'wheel')
+                  return new WheelEvent(type, { bubbles: true, cancelable: true, deltaY: 24 });
+                const touch = (y) => new Touch({ identifier: 1, target, clientY: y });
+                target.dispatchEvent(
+                  new TouchEvent('touchstart', {
+                    bubbles: true,
+                    cancelable: true,
+                    touches: [touch(100)],
+                  }),
+                );
+                return new TouchEvent('touchmove', {
+                  bubbles: true,
+                  cancelable: true,
+                  touches: [touch(76)],
+                });
+              };
               for (const type of ['wheel', 'touchmove']) {
-                const event = new Event(type, { bubbles: true, cancelable: true });
+                const event = scrollEvent(type, panel.dialog);
                 panel.dialog.dispatchEvent(event);
                 assert(event.defaultPrevented, 'background scroll escaped');
-                const inner = new Event(type, { bubbles: true, cancelable: true });
+                const inner = scrollEvent(type, input);
                 input.dispatchEvent(inner);
                 assert(inner.defaultPrevented, 'non-scrollable body escaped');
                 Object.defineProperty(panel.body, 'scrollHeight', {
@@ -116,7 +133,7 @@ for (const width of [390, 1280])
                   configurable: true,
                   value: 100,
                 });
-                const scroll = new Event(type, { bubbles: true, cancelable: true });
+                const scroll = scrollEvent(type, input);
                 input.dispatchEvent(scroll);
                 assert(!scroll.defaultPrevented, 'scrollable host content was blocked');
                 delete panel.body.scrollHeight;
