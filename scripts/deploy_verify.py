@@ -272,15 +272,16 @@ def wait_ready(probe, ready_timeout, probe_timeout, *, worker_ready_timeout=60,
     worker_deadline = None
     cold_spend_ms = None
     while True:
-        started = time.monotonic()
+        spend_started = None
         try:
             if cold_context_alerts_timeout is not None:
                 verify_context_alerts(probe, CONTEXT_ALERTS, cold_context_alerts_timeout,
                                       "24h", deadline=startup_deadline)
                 cold_context_alerts_timeout = None
             if cold_spend_timeout is not None:
+                spend_started = time.monotonic()
                 verify_spend(probe, SPEND, cold_spend_timeout, "today", deadline=startup_deadline)
-                cold_spend_ms = (time.monotonic() - started) * 1000
+                cold_spend_ms = (time.monotonic() - spend_started) * 1000
                 if cold_spend_budget_ms is not None and cold_spend_ms >= cold_spend_budget_ms:
                     raise DeployError(f"cold canonical spend took {cold_spend_ms:.3f} ms, "
                                       f"expected less than {cold_spend_budget_ms:g} ms")
@@ -291,7 +292,8 @@ def wait_ready(probe, ready_timeout, probe_timeout, *, worker_ready_timeout=60,
         except ProbeError as error:
             if (error.status != 502 and cold_spend_timeout is not None
                     and cold_spend_budget_ms is not None
-                    and (time.monotonic() - started) * 1000 >= cold_spend_budget_ms):
+                    and spend_started is not None
+                    and (time.monotonic() - spend_started) * 1000 >= cold_spend_budget_ms):
                 raise
             if (worker_deadline is not None or error.status not in (None, 502, 504)
                     or time.monotonic() + 1 >= startup_deadline):

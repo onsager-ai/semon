@@ -250,6 +250,53 @@ class ProbeTests(unittest.TestCase):
                                   cold_spend_timeout=1, cold_spend_budget_ms=100)
         self.assertEqual(clock.sleeps, [])
 
+    def test_cold_context_alert_latency_is_excluded_from_cold_spend_budget(self):
+        clock = Clock()
+
+        def verify_context(*args, **kwargs):
+            clock.now += 0.150
+
+        def verify_cold_spend(*args, **kwargs):
+            clock.now += 0.020
+
+        with patch.object(deploy, "time", clock), \
+                patch.object(deploy, "verify_context_alerts", side_effect=verify_context), \
+                patch.object(deploy, "verify_spend", side_effect=verify_cold_spend):
+            cold_ms = deploy.wait_ready(
+                Mock(return_value=b"{}"), ready_timeout=5, probe_timeout=3,
+                cold_context_alerts_timeout=1, cold_spend_timeout=1,
+                cold_spend_budget_ms=100,
+            )
+
+        self.assertAlmostEqual(cold_ms, 20)
+
+    def test_transient_context_alert_startup_error_retries_outside_spend_budget(self):
+        clock = Clock()
+        context_calls = 0
+
+        def verify_context(*args, **kwargs):
+            nonlocal context_calls
+            context_calls += 1
+            clock.now += 0.150
+            if context_calls == 1:
+                raise deploy.ProbeError("startup unavailable")
+
+        def verify_cold_spend(*args, **kwargs):
+            clock.now += 0.020
+
+        with patch.object(deploy, "time", clock), \
+                patch.object(deploy, "verify_context_alerts", side_effect=verify_context), \
+                patch.object(deploy, "verify_spend", side_effect=verify_cold_spend):
+            cold_ms = deploy.wait_ready(
+                Mock(return_value=b"{}"), ready_timeout=5, probe_timeout=3,
+                cold_context_alerts_timeout=1, cold_spend_timeout=1,
+                cold_spend_budget_ms=100,
+            )
+
+        self.assertEqual(context_calls, 2)
+        self.assertEqual(clock.sleeps, [1])
+        self.assertAlmostEqual(cold_ms, 20)
+
     def test_readiness_polls_until_worker_is_ready(self):
         clock = Clock()
         with patch.object(deploy, "build_opener"), patch.object(deploy, "time", clock):
