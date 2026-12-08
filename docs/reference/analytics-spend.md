@@ -50,11 +50,40 @@ A clean `semon analytics materialize` pass writes
 passes advance that record without replacing Parquet files. With an
 `asi-query` build, `semon analytics materialize --watch` writes the three files
 under `analytics/published/spend/` at startup once the watermark matches, then
-every 300 seconds and at UTC hour rollover. Seed the files before restarting
-the receiver by running one unbounded `semon analytics materialize
+every 300 seconds and at UTC hour rollover. For standalone seeding,
+run one unbounded `semon analytics materialize
 --publish-spend` with the same cache and machine-selection arguments as the
 watch service. Use the receiver's local quota cache and lane-map environment
 for both commands.
+
+For a binary cutover, run `scripts/deploy_verify.py --seed-first` with the
+analytics store and a verified rollback pin. The verifier waits for the
+materializer to publish all three snapshots before restarting the receiver.
+It checks the first canonical read against a 100 ms budget and reports its
+timing, the minimum, median, and maximum of five repeat reads, the publication
+log entry, and the installed SHA-256. Set `CANDIDATE_SHA256` and
+`ROLLBACK_SHA256` to the verified digests before running the command.
+
+```sh
+python3 scripts/deploy_verify.py \
+  --base-url https://example.org --token-file /srv/semon/read.token \
+  --binary /srv/semon/bin/semon --candidate /srv/semon/bin/semon-candidate \
+  --rollback /srv/semon/bin/semon-rollback \
+  --expected-candidate-sha256 "$CANDIDATE_SHA256" \
+  --expected-rollback-sha256 "$ROLLBACK_SHA256" \
+  --seed-first --analytics-store /srv/semon/analytics-store \
+  --exclude-machine machine-0000000000000001 \
+  --seed-env SEMON_PEERS_FILE=/srv/semon/peers.json
+```
+
+Repeat `--exclude-machine` to omit additional received machine enrollments
+from materialization without deleting their files. The seed service must
+already use `--machines`. The default seed unit is
+`semon-materialize-daemon.service`. Use `--seed-unit` for a different user
+service or `--seed-timeout-secs` to change the 360-second deadline. With
+exclusions or environment settings, the verifier updates the seed unit's
+`70-spend-snapshots.conf` user drop-in as needed. If cutover fails, it restores
+the drop-in and binary and restarts both units.
 
 The linked golden envelopes use synthetic usage for a complete and a partial
 UTC hour. Their `payload` conforms to the

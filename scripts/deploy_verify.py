@@ -1,5 +1,11 @@
 #!/usr/bin/env python3
-"""Replace a live Semon binary, verify the split restart, and roll back on failure."""
+"""Replace a live Semon binary and roll back on verification failure.
+
+Use --seed-first --analytics-store PATH to wait for the materializer to publish
+canonical spend snapshots before restarting the receiver. Repeat
+--exclude-machine ID to skip retired or duplicate received enrollments without
+deleting their files. Repeat --seed-env KEY=VALUE for seed unit environment settings.
+"""
 
 import argparse
 import datetime
@@ -12,9 +18,13 @@ from pathlib import Path
 import re
 import shlex
 import shutil
+import stat
+import statistics
 import subprocess
 import sys
+import tempfile
 import time
+from dataclasses import dataclass
 from http.client import HTTPException
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlsplit
@@ -23,6 +33,7 @@ from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_ope
 
 ANALYTICS = "/api/analytics"
 CHECKPOINTS = f"{ANALYTICS}/checkpoints"
+COMPLETENESS = f"{ANALYTICS}/completeness"
 SPEND = f"{ANALYTICS}/spend"
 CANONICAL_SPEND = (
     ("", "today"),
@@ -205,16 +216,16 @@ def run_command(*command, timeout=None):
     return result.stdout
 
 
-def unit_properties(unit, *keys):
+def unit_properties(unit, *keys, timeout=None):
     command = ["systemctl", "--user", "show"]
     for key in keys:
         command.extend(("-p", key))
-    output = run_command(*command, "--", unit)
+    output = run_command(*command, "--", unit, timeout=timeout)
     return dict(line.split("=", 1) for line in output.splitlines() if "=" in line)
 
 
-def restart(unit):
-    run_command("systemctl", "--user", "restart", "--", unit)
+def restart(unit, *, timeout=None):
+    run_command("systemctl", "--user", "restart", "--", unit, timeout=timeout)
 
 
 def verify_push_inactive(unit):
@@ -251,20 +262,30 @@ def verify_running_binary(unit, binary, expected_sha):
 
 
 def wait_ready(probe, ready_timeout, probe_timeout, *, worker_ready_timeout=60,
-               cold_spend_timeout=None, sleep_fn=None):
+               cold_spend_timeout=None, cold_spend_budget_ms=None, sleep_fn=None):
     if sleep_fn is None:
         sleep_fn = time.sleep
     startup_deadline = time.monotonic() + ready_timeout
     worker_deadline = None
+    cold_spend_ms = None
     while True:
+        started = time.monotonic()
         try:
             if cold_spend_timeout is not None:
                 verify_spend(probe, SPEND, cold_spend_timeout, "today", deadline=startup_deadline)
+                cold_spend_ms = (time.monotonic() - started) * 1000
+                if cold_spend_budget_ms is not None and cold_spend_ms >= cold_spend_budget_ms:
+                    raise DeployError(f"cold canonical spend took {cold_spend_ms:.3f} ms, "
+                                      f"expected less than {cold_spend_budget_ms:g} ms")
                 cold_spend_timeout = None
             body = probe(CHECKPOINTS, timeout_secs=probe_timeout, max_transient_retries=0,
                          deadline=(worker_deadline if worker_deadline is not None
                                    else startup_deadline))
         except ProbeError as error:
+            if (error.status != 502 and cold_spend_timeout is not None
+                    and cold_spend_budget_ms is not None
+                    and (time.monotonic() - started) * 1000 >= cold_spend_budget_ms):
+                raise
             if (worker_deadline is not None or error.status not in (None, 502, 504)
                     or time.monotonic() + 1 >= startup_deadline):
                 raise
@@ -279,7 +300,7 @@ def wait_ready(probe, ready_timeout, probe_timeout, *, worker_ready_timeout=60,
             raise ProbeError(f"GET {CHECKPOINTS} expected a JSON object", status=200)
         ready = report.get("queryWorkerReady", True)
         if ready is True:
-            return
+            return cold_spend_ms
         if ready is not False:
             raise ProbeError(f"GET {CHECKPOINTS} queryWorkerReady must be a boolean", status=200)
         now = time.monotonic()
@@ -322,6 +343,206 @@ def wait_sweep(unit, invocation_id, restart_epoch, timeout, quiet):
         time.sleep(min(2, deadline - now))
     print(f"Startup sweep timed out after {timeout:g} s "
           f"({last_count} materialization lines observed); continuing to final probes", flush=True)
+
+
+def seed_exec_start(unit):
+    # systemctl show flattens argv into text. Read the same property over D-Bus
+    # to preserve argument boundaries, empty arguments, and execution flags.
+    service = "org.freedesktop.systemd1"
+    bus = ("busctl", "--user", "--json=short")
+    try:
+        unit_path, = json_object(run_command(
+            *bus, "call", service, "/org/freedesktop/systemd1",
+            service + ".Manager", "LoadUnit", "s", unit,
+        ))["data"]
+        command, = json_object(run_command(
+            *bus, "get-property", service, unit_path, service + ".Service", "ExecStartEx",
+        ))["data"]
+        executable, argv, flags = command[:3]
+        if not executable or not argv:
+            raise ValueError
+        prefixes = {"ignore-failure": "-", "privileged": "+", "no-setuid": "!",
+                    "ambient": "!!", "no-env-expand": ":"}
+        prefix = "".join(prefixes[flag] for flag in flags)
+    except (KeyError, TypeError, ValueError):
+        raise DeployError(f"{unit} needs one supported ExecStart command") from None
+    return prefix, executable, argv
+
+
+def systemd_quote(value):
+    # The manager has already expanded specifiers in ExecStartEx. Preserve
+    # literal percent signs when parsing the generated directive again.
+    return json.dumps(value.replace("%", "%%"), ensure_ascii=False)
+
+
+def atomic_write(path, content, mode):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as target:
+        staged = Path(target.name)
+        try:
+            target.write(content)
+            os.fchmod(target.fileno(), mode)
+            target.close()
+            os.replace(staged, path)
+        finally:
+            staged.unlink(missing_ok=True)
+
+
+@dataclass
+class SeedDropIn:
+    path: Path
+    previous: bytes | None
+    previous_mode: int
+    updated: bytes
+
+    def install(self):
+        atomic_write(self.path, self.updated, 0o600)
+
+    def restore(self):
+        if self.previous is None:
+            self.path.unlink(missing_ok=True)
+        else:
+            atomic_write(self.path, self.previous, self.previous_mode)
+
+
+def prepare_seed_drop_in(args):
+    if not (args.exclude_machine or args.seed_env):
+        return None
+    config = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+    path = config / "systemd" / "user" / f"{args.daemon_unit}.d" / args.seed_drop_in_name
+    try:
+        metadata = path.lstat()
+    except FileNotFoundError:
+        previous, mode = None, 0o600
+    else:
+        if not stat.S_ISREG(metadata.st_mode):
+            raise DeployError(f"seed drop-in is not a regular file: {path}")
+        previous, mode = path.read_bytes(), stat.S_IMODE(metadata.st_mode)
+
+    directives = []
+    if args.exclude_machine:
+        prefix, executable, argv = seed_exec_start(args.daemon_unit)
+        existing = {value for flag, value in zip(argv, argv[1:]) if flag == "--exclude-machine"}
+        missing = dict.fromkeys(machine for machine in args.exclude_machine if machine not in existing)
+        if missing:
+            if argv[0] == executable:
+                command_args = argv[1:]
+            else:
+                prefix += "@"
+                command_args = list(argv)
+            for machine in missing:
+                command_args.extend(("--exclude-machine", machine))
+            command = [prefix + systemd_quote(executable), *map(systemd_quote, command_args)]
+            directives.extend(("ExecStart=", "ExecStart=" + " ".join(command)))
+    environment = [f"Environment={systemd_quote(f'{key}={value}')}" for key, value in args.seed_env]
+    if not directives and environment and previous:
+        suffix = ("\n" + "\n".join(environment) + "\n").encode()
+        if previous.endswith(suffix):
+            return None
+    directives.extend(environment)
+    if directives:
+        block = ("[Service]\n" + "\n".join(directives) + "\n").encode()
+        if previous is not None and previous.endswith(block):
+            return None
+        # Retain existing settings, including exclusions which came from this
+        # very drop-in. The appended section takes effect last within the file.
+        updated = previous + b"\n\n" + block if previous else block
+        return SeedDropIn(path, previous, mode, updated)
+    return None
+
+
+def verify_file_mode(path, mode, file_type):
+    metadata = path.lstat()
+    if not file_type(metadata.st_mode):
+        expected = "directory" if file_type is stat.S_ISDIR else "regular file"
+        raise DeployError(f"{path} must be a {expected}")
+    actual = stat.S_IMODE(metadata.st_mode)
+    if actual != mode:
+        raise DeployError(f"{path} must have mode {mode:04o}, got {actual:04o}")
+
+
+def read_seed_generation(path, canonical=None):
+    verify_file_mode(path, 0o600, stat.S_ISREG)
+    report = json_object(path.read_bytes())
+    generation = report.get("manifest_generation")
+    if type(generation) is not int or generation < 0:
+        raise DeployError(f"{path} must contain a valid manifest_generation")
+    if canonical:
+        payload = report.get("payload")
+        if (type(report.get("schema_version")) is not int or report["schema_version"] != 1
+                or not isinstance(payload, dict) or not isinstance(report.get("route_inputs"), dict)):
+            raise DeployError(f"{path} must contain a valid spend snapshot envelope")
+        try:
+            for key in ("as_of", "evaluated_at", "generated_at"):
+                if utc_stamp(payload, key) != utc_stamp(report, key):
+                    raise DeployError(f"spend envelope {key} differs from its payload")
+            verify_spend_report(payload, SPEND, canonical)
+        except DeployError as error:
+            raise DeployError(f"{path}: {error}") from None
+    return generation
+
+
+def verify_seed_files(store):
+    analytics = store if (store / "materialize-watermark.json").exists() else store / "analytics"
+    directory = analytics / "published" / "spend"
+    verify_file_mode(directory, 0o700, stat.S_ISDIR)
+    generations = [
+        read_seed_generation(directory / f"{name}-utc.json", name)
+        for name in ("today", "7d", "30d")
+    ]
+    generation = generations[0]
+    if any(value != generation for value in generations):
+        raise DeployError(f"spend snapshot manifest generations disagree: {generations}")
+    watermark = read_seed_generation(analytics / "materialize-watermark.json")
+    if watermark < generation:
+        raise DeployError(f"watermark generation {watermark} is behind spend generation {generation}")
+    return generation
+
+
+def wait_seed(unit, store, restart_epoch, deadline):
+    invocation_id = None
+    last_issue = "no fresh spend_snapshot_published entry"
+    while (remaining := deadline - time.monotonic()) > 0:
+        try:
+            properties = unit_properties(
+                unit, "ActiveState", "SubState", "NRestarts", "InvocationID", timeout=remaining,
+            )
+            verify_active(unit, properties)
+            verify_restarts(unit, properties)
+            current_id = properties.get("InvocationID", "")
+            if not re.fullmatch(r"[0-9a-f]{32}", current_id) or current_id == "0" * 32:
+                raise DeployError(f"{unit} has no valid InvocationID")
+            if invocation_id is not None and current_id != invocation_id:
+                raise DeployError(f"{unit} invocation changed during seed verification")
+            invocation_id = current_id
+            if (remaining := deadline - time.monotonic()) <= 0:
+                break
+            command = [
+                "journalctl", "--user", "-u", unit, "--since", f"@{restart_epoch}",
+                f"_SYSTEMD_INVOCATION_ID={invocation_id}", "--output=cat", "--no-pager",
+            ]
+            journal = subprocess.run(command, capture_output=True, text=True, timeout=remaining)
+        except subprocess.TimeoutExpired:
+            break
+        if journal.returncode not in (0, 1):
+            raise DeployError(f"journalctl exited {journal.returncode}: {journal.stderr.strip()[:300]}")
+        publications = [
+            (int(match[1]), line) for line in journal.stdout.splitlines()
+            if (match := re.match(r"spend_snapshot_published\s+.*\bmanifest_generation=(\d+)\b", line))
+        ]
+        if publications:
+            try:
+                generation = verify_seed_files(store)
+            except (DeployError, OSError) as error:
+                last_issue = str(error)
+            else:
+                last_issue = f"no fresh spend_snapshot_published entry for generation {generation}"
+                for published_generation, line in reversed(publications):
+                    if published_generation == generation and time.monotonic() < deadline:
+                        return line
+        if (remaining := deadline - time.monotonic()) > 0:
+            time.sleep(min(5, remaining))
+    raise DeployError(f"{unit} seed verification timed out: {last_issue}")
 
 
 def report_path(report, path):
@@ -441,7 +662,11 @@ def verify_spend(probe, path, timeout, canonical=None, *, deadline=None):
     if canonical:
         kwargs["cache_control"] = "max-age=300"
     body = probe(path, **kwargs)
-    report = json_object(body)
+    verify_spend_report(json_object(body), path, canonical)
+    return body
+
+
+def verify_spend_report(report, path, canonical):
     source = "published_snapshot" if canonical else "live_query"
     if report.get("schema") != "semon-analytics-spend/v2" or report.get("served_from") != source:
         raise DeployError(f"GET {path} expected v2 spend served_from={source}")
@@ -490,7 +715,6 @@ def verify_spend(probe, path, timeout, canonical=None, *, deadline=None):
             canonical, granularity,
         ):
             raise DeployError("canonical spend window has unexpected range or granularity")
-    return body
 
 
 def verify_receive(args, probe, range_path):
@@ -512,18 +736,73 @@ def verify_receive(args, probe, range_path):
     probe(PILOT_ATTEMPTS, timeout_secs=args.probe_timeout, expected_status=404)
 
 
-def rollback(args, probe, daemon_restart_attempted):
-    swap(args.rollback, args.binary, args.expected_rollback_sha256)
-    units = [args.receive_unit]
-    if daemon_restart_attempted:
-        units.append(args.daemon_unit)
+def daemon_reload():
+    run_command("systemctl", "--user", "daemon-reload")
+
+
+def seed_cutover(args, probe, range_path):
+    print("Restarting materialization daemon to seed spend snapshots", flush=True)
+    deadline = time.monotonic() + args.seed_timeout_secs
+    seed_start_utc = int(time.time())
+    restart(args.daemon_unit, timeout=args.seed_timeout_secs)
+    publication = wait_seed(args.daemon_unit, args.analytics_store, seed_start_utc, deadline)
+
+    restart(args.receive_unit)
+    cold_ms = wait_ready(
+        probe, args.ready_timeout, args.probe_timeout,
+        worker_ready_timeout=args.worker_ready_timeout,
+        cold_spend_timeout=args.cold_spend_timeout,
+        cold_spend_budget_ms=args.spend_cold_budget_ms,
+    )
+    verify_receive(args, probe, range_path)
+    probe(COMPLETENESS, timeout_secs=args.probe_timeout)
+    reads = []
+    for _ in range(5):
+        started = time.monotonic()
+        verify_spend(probe, SPEND, args.probe_timeout, "today")
+        reads.append((time.monotonic() - started) * 1000)
+    for unit in (args.daemon_unit, args.receive_unit):
+        verify_running_binary(unit, args.binary, args.expected_candidate_sha256)
+    verify_push_inactive(args.push_unit)
+    summary = {
+        "status": "verified",
+        "installed_sha256": args.expected_candidate_sha256,
+        "seed_start_utc": seed_start_utc,
+        "spend_snapshot_published": redact(publication, probe.token),
+        "cold_spend_ms": round(cold_ms, 3),
+        "canonical_spend_ms": {
+            "reads": len(reads), "min": round(min(reads), 3),
+            "p50": round(statistics.median(reads), 3), "max": round(max(reads), 3),
+        },
+    }
+    print(json.dumps(summary, sort_keys=True), flush=True)
+
+
+def rollback(args, probe, daemon_restart_attempted, *, drop_in=None):
     errors = []
+    if drop_in is not None:
+        for label, restore in (("seed drop-in restore", drop_in.restore),
+                               ("daemon-reload", daemon_reload)):
+            try:
+                restore()
+            except Exception as error:
+                errors.append(f"{label}: {error}")
+    try:
+        swap(args.rollback, args.binary, args.expected_rollback_sha256)
+    except Exception as error:
+        errors.append(f"rollback binary: {error}")
+        raise DeployError("; ".join(errors)) from None
+    units = [args.receive_unit]
+    if args.seed_first:
+        units.insert(0, args.daemon_unit)
+    elif daemon_restart_attempted:
+        units.append(args.daemon_unit)
     for unit in units:
         try:
             restart(unit)
         except Exception as error:
             errors.append(f"{unit} restart: {error}")
-    if daemon_restart_attempted:
+    if args.seed_first or daemon_restart_attempted:
         time.sleep(3)
     try:
         probe(CHECKPOINTS, timeout_secs=min(args.probe_timeout, args.ready_timeout))
@@ -535,7 +814,7 @@ def rollback(args, probe, daemon_restart_attempted):
             verify_running_binary(unit, args.binary, args.expected_rollback_sha256)
         except Exception as error:
             errors.append(f"{unit}: {error}")
-    if not daemon_restart_attempted:
+    if not (args.seed_first or daemon_restart_attempted):
         try:
             properties = unit_properties(args.daemon_unit, "ActiveState", "SubState")
             verify_active(args.daemon_unit, properties)
@@ -551,6 +830,8 @@ def cutover(args, probe):
         parameters["granularity"] = "hour"
     range_path = f"{SPEND}?{urlencode(parameters)}"
     preflight(args, probe, range_path)
+    drop_in = prepare_seed_drop_in(args) if args.seed_first else None
+    drop_in_attempted = False
     binary_replaced = False
     daemon_restart_attempted = False
 
@@ -561,6 +842,13 @@ def cutover(args, probe):
     try:
         swap(args.candidate, args.binary, args.expected_candidate_sha256,
              before_replace=mark_binary_replaced)
+        if args.seed_first:
+            if drop_in is not None:
+                drop_in_attempted = True
+                drop_in.install()
+                daemon_reload()
+            seed_cutover(args, probe, range_path)
+            return 0
         restart(args.receive_unit)
         wait_ready(probe, args.ready_timeout, args.probe_timeout,
                    worker_ready_timeout=args.worker_ready_timeout,
@@ -593,7 +881,8 @@ def cutover(args, probe):
               file=sys.stderr, flush=True)
         report = {"status": "failed", "failure": failure}
         try:
-            rollback(args, probe, daemon_restart_attempted)
+            rollback(args, probe, daemon_restart_attempted,
+                     drop_in=drop_in if drop_in_attempted else None)
         except (Exception, KeyboardInterrupt) as rollback_error:
             report.update(rollback="failed",
                           rollback_failure=str(rollback_error) or type(rollback_error).__name__)
@@ -635,6 +924,18 @@ def env_arg(value):
     return key, expected
 
 
+def seed_env_arg(value):
+    if re.search(r"[\x00-\x1f\x7f]", value):
+        raise argparse.ArgumentTypeError("seed environment settings cannot contain control characters")
+    return env_arg(value)
+
+
+def machine_arg(value):
+    if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", value):
+        raise argparse.ArgumentTypeError("expected a machine ID or hostname without whitespace")
+    return value
+
+
 def parse_args(argv):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--base-url", required=True, help="Analytics service origin")
@@ -645,8 +946,25 @@ def parse_args(argv):
     parser.add_argument("--expected-candidate-sha256", required=True, type=sha256_arg)
     parser.add_argument("--expected-rollback-sha256", required=True, type=sha256_arg)
     parser.add_argument("--receive-unit", default="semon-receive.service")
-    parser.add_argument("--daemon-unit", default="semon-materialize-daemon.service")
+    parser.add_argument("--daemon-unit", help="Materializer user service (default: %(default)s)",
+                        default="semon-materialize-daemon.service")
     parser.add_argument("--push-unit", help="Verify this user unit is inactive")
+    parser.add_argument("--seed-first", action="store_true",
+                        help="Wait for spend publication before restarting the receiver")
+    parser.add_argument("--seed-unit", help="Override --daemon-unit for a seed-first cutover")
+    parser.add_argument("--seed-timeout-secs", type=seconds_arg,
+                        help="Time limit for seed restart and publication (default: 360)")
+    parser.add_argument("--analytics-store", type=Path,
+                        help="Store root or its analytics directory, required with --seed-first")
+    parser.add_argument("--seed-drop-in-name",
+                        help="Seed unit drop-in filename (default: 70-spend-snapshots.conf)")
+    parser.add_argument("--exclude-machine", action="append", default=[], type=machine_arg,
+                        metavar="ID", help="Skip a retired or duplicate received machine in seed "
+                        "materialization sweeps without deleting its files (repeatable)")
+    parser.add_argument("--seed-env", action="append", default=[], type=seed_env_arg,
+                        metavar="KEY=VALUE", help="Set a seed unit environment variable (repeatable)")
+    parser.add_argument("--spend-cold-budget-ms", type=seconds_arg,
+                        help="Exclusive first canonical spend latency limit (default: 100 ms)")
     parser.add_argument("--require-env", action="append", default=[], type=env_arg,
                         metavar="KEY=VALUE", help="Require a receive-unit environment setting")
     parser.add_argument("--spend-date", type=date_arg, metavar="YYYY-MM-DD")
@@ -676,6 +994,25 @@ def parse_args(argv):
         parser.error("--base-url must be an HTTP or HTTPS origin")
     if (args.require_spend_date_path or args.require_spend_lane) and not args.spend_date:
         parser.error("dated spend requirements need --spend-date")
+    if args.seed_first:
+        if args.analytics_store is None:
+            parser.error("--seed-first requires --analytics-store")
+        if args.seed_unit is not None:
+            args.daemon_unit = args.seed_unit
+        if not re.fullmatch(r"[a-zA-Z0-9_:.@-]+\.service", args.daemon_unit):
+            parser.error("the seed unit must be a systemd .service name")
+        if args.seed_drop_in_name is None:
+            args.seed_drop_in_name = "70-spend-snapshots.conf"
+        if not re.fullmatch(r"[a-zA-Z0-9_-][a-zA-Z0-9_.-]*\.conf", args.seed_drop_in_name):
+            parser.error("--seed-drop-in-name must be a .conf filename")
+        if args.seed_timeout_secs is None:
+            args.seed_timeout_secs = 360
+        if args.spend_cold_budget_ms is None:
+            args.spend_cold_budget_ms = 100
+    elif (any(value is not None for value in (args.seed_unit, args.seed_timeout_secs,
+          args.analytics_store, args.seed_drop_in_name, args.spend_cold_budget_ms))
+          or args.exclude_machine or args.seed_env):
+        parser.error("seed options require --seed-first")
     units = [args.receive_unit, args.daemon_unit]
     if args.push_unit is not None:
         units.append(args.push_unit)
