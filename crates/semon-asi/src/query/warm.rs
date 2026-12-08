@@ -523,7 +523,13 @@ mod tests {
 
     use super::*;
 
-    fn query_worker(dir: &Path, delay_ms: u64, marker: Option<&Path>) -> PathBuf {
+    fn query_worker(
+        dir: &Path,
+        delay_ms: u64,
+        marker: Option<&Path>,
+        release: Option<&Path>,
+        pid_log: Option<&Path>,
+    ) -> PathBuf {
         let script = dir.join("worker");
         let marker_write = marker.map_or_else(String::new, |path| {
             format!(
@@ -531,10 +537,22 @@ mod tests {
                 path.to_str().unwrap()
             )
         });
+        let release_wait = release.map_or_else(String::new, |path| {
+            format!(
+                "    while not __import__('os').path.exists({:?}): time.sleep(0.005)\n",
+                path.to_str().unwrap()
+            )
+        });
+        let pid_write = pid_log.map_or_else(String::new, |path| {
+            format!(
+                "    open({:?}, 'a').write(str(__import__('os').getpid()) + '\\n')\n",
+                path.to_str().unwrap()
+            )
+        });
         fs::write(
             &script,
             format!(
-                "#!/usr/bin/python3\nimport json,struct,sys,time\nwhile True:\n    h=sys.stdin.buffer.read(4)\n    if not h: break\n    n=struct.unpack('<I',h)[0]\n    sys.stdin.buffer.read(n)\n{marker_write}    time.sleep({})\n    b=json.dumps({{'asi_schema_version':1,'snapshot':'','columns':[],'rows':[],'row_count':0,'truncated':False,'elapsed_ms':0,'data_notice':''}}).encode()\n    sys.stdout.buffer.write(struct.pack('<I',len(b))+b)\n    sys.stdout.buffer.flush()\n",
+                "#!/usr/bin/python3\nimport json,struct,sys,time\nwhile True:\n    h=sys.stdin.buffer.read(4)\n    if not h: break\n    n=struct.unpack('<I',h)[0]\n    sys.stdin.buffer.read(n)\n{marker_write}{pid_write}{release_wait}    time.sleep({})\n    b=json.dumps({{'asi_schema_version':1,'snapshot':'','columns':[],'rows':[],'row_count':0,'truncated':False,'elapsed_ms':0,'data_notice':''}}).encode()\n    sys.stdout.buffer.write(struct.pack('<I',len(b))+b)\n    sys.stdout.buffer.flush()\n",
                 delay_ms as f64 / 1000.0,
             ),
         )
@@ -571,7 +589,7 @@ mod tests {
     #[test]
     fn idle_worker_is_reaped_without_an_incoming_query() {
         let dir = tempfile::tempdir().unwrap();
-        let executable = query_worker(dir.path(), 0, None);
+        let executable = query_worker(dir.path(), 0, None, None, None);
         let root = tempfile::tempdir().unwrap();
         let pool = WorkerPool::with_capacity_and_idle_ttl(1, Duration::from_millis(40));
         run_query(&pool, &executable, root.path()).unwrap();
@@ -583,7 +601,8 @@ mod tests {
     #[test]
     fn query_after_idle_reap_spawns_a_fresh_worker() {
         let dir = tempfile::tempdir().unwrap();
-        let executable = query_worker(dir.path(), 0, None);
+        let pid_log = dir.path().join("pids");
+        let executable = query_worker(dir.path(), 0, None, None, Some(&pid_log));
         let root = tempfile::tempdir().unwrap();
         let pool = WorkerPool::with_capacity_and_idle_ttl(1, Duration::from_millis(40));
         run_query(&pool, &executable, root.path()).unwrap();
@@ -594,19 +613,23 @@ mod tests {
                 .row_count,
             0
         );
-        wait_for_slot(&pool, true);
+        let pids = fs::read_to_string(pid_log).unwrap();
+        let pids: Vec<_> = pids.lines().collect();
+        assert_eq!(pids.len(), 2);
+        assert_ne!(pids[0], pids[1]);
     }
 
     #[test]
     fn in_flight_query_is_not_reaped() {
         let dir = tempfile::tempdir().unwrap();
         let marker = dir.path().join("active");
-        let executable = query_worker(dir.path(), 180, Some(&marker));
+        let release = dir.path().join("release");
+        let executable = query_worker(dir.path(), 0, Some(&marker), Some(&release), None);
         let root = tempfile::tempdir().unwrap();
         let pool = WorkerPool::with_capacity_and_idle_ttl(1, Duration::from_millis(35));
         thread::scope(|scope| {
             let (send, receive) = mpsc::channel();
-            scope.spawn(|| {
+            scope.spawn(move || {
                 send.send(run_query(&pool, &executable, root.path()))
                     .unwrap()
             });
@@ -615,15 +638,15 @@ mod tests {
                 assert!(Instant::now() < deadline, "worker did not begin query");
                 thread::sleep(Duration::from_millis(5));
             }
-            thread::sleep(Duration::from_millis(60));
+            thread::sleep(Duration::from_millis(80));
             assert!(pool.inner.state.lock().unwrap().slots[0].is_none());
+            fs::write(&release, "release").unwrap();
             assert_eq!(
                 receive
                     .recv_timeout(Duration::from_secs(2))
                     .unwrap()
-                    .unwrap()
-                    .row_count,
-                0
+                    .map(|result| result.row_count),
+                Ok(0)
             );
         });
     }
@@ -631,7 +654,7 @@ mod tests {
     #[test]
     fn dropping_pool_joins_reaper_and_releases_idle_worker() {
         let dir = tempfile::tempdir().unwrap();
-        let executable = query_worker(dir.path(), 0, None);
+        let executable = query_worker(dir.path(), 0, None, None, None);
         let root = tempfile::tempdir().unwrap();
         let pool = WorkerPool::with_capacity_and_idle_ttl(1, Duration::from_secs(30));
         run_query(&pool, &executable, root.path()).unwrap();
