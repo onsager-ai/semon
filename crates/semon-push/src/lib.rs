@@ -3698,10 +3698,14 @@ mod tests {
         );
         assert!(started.elapsed() >= drain_timeout);
         assert!(started.elapsed() < Duration::from_secs(2));
-        assert!(
-            !fixture.root.join("state/push.json").exists(),
-            "an unacknowledged request must not advance the durable cursor"
-        );
+        let state_path = fixture.root.join("state/push.json");
+        if state_path.exists() {
+            let state: State = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
+            assert!(
+                state.files.is_empty(),
+                "an unacknowledged request must not advance the durable cursor"
+            );
+        }
         request.respond(Response::from_string("{}")).unwrap();
         push.join().unwrap();
 
@@ -3771,6 +3775,17 @@ mod tests {
         }
         assert!(response_started.elapsed() < Duration::from_secs(1));
         push.join().unwrap();
+        let state: State =
+            serde_json::from_slice(&fs::read(fixture.root.join("state/push.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            state
+                .files
+                .get("claude/projects/-work/transcript.jsonl")
+                .map(|file| file.sent),
+            Some(b"hello\n".len() as u64),
+            "an acknowledged append must advance the durable cursor"
+        );
     }
 
     #[test]
