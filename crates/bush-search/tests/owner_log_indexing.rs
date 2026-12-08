@@ -5,7 +5,7 @@ use std::os::unix::fs::MetadataExt;
 use std::os::unix::fs::symlink;
 
 use bush_search::{
-    owner_log::{OwnerLogOptions, OwnerLogReader, index_owner_log},
+    owner_log::{OwnerLogFreshness, OwnerLogOptions, OwnerLogReader, index_owner_log},
     query::{SearchRequest, SearchScope, query_status, search},
     schema::{self, Corpus, Cursor, Document},
 };
@@ -284,6 +284,132 @@ fn public_text_updates_replace_old_fts_terms() {
     };
     assert_eq!(search(&db, &query("oldtextneedle")).unwrap().total, 0);
     assert_eq!(search(&db, &query("newtextneedle")).unwrap().total, 1);
+}
+
+#[test]
+fn freshness_accepts_indexed_source_and_reuses_verified_data_version() {
+    let root = tempfile::tempdir().unwrap();
+    let source_path = root.path().join("owner-log.sqlite3");
+    let source = source_db(&source_path);
+    insert(&source, "entry", "freshness fixture", 0);
+    drop(source);
+    let mut db = search_db(&root);
+    OwnerLogReader::new()
+        .index(&mut db, &owner_options(&source_path))
+        .unwrap();
+    let mut freshness = OwnerLogFreshness::new(source_path);
+    freshness.ensure_reconciled(&db).unwrap();
+    freshness.ensure_reconciled(&db).unwrap();
+}
+
+#[test]
+fn freshness_refuses_private_flip_until_reconciled() {
+    let root = tempfile::tempdir().unwrap();
+    let source_path = root.path().join("owner-log.sqlite3");
+    let source = source_db(&source_path);
+    insert(&source, "entry", "freshness fixture", 0);
+    drop(source);
+    let mut db = search_db(&root);
+    let options = owner_options(&source_path);
+    OwnerLogReader::new().index(&mut db, &options).unwrap();
+    let mut freshness = OwnerLogFreshness::new(source_path.clone());
+    freshness.ensure_reconciled(&db).unwrap();
+    Connection::open(&source_path)
+        .unwrap()
+        .execute(
+            "UPDATE owner_log_entries SET is_private=1 WHERE entry_id='entry'",
+            [],
+        )
+        .unwrap();
+    assert!(freshness.ensure_reconciled(&db).is_err());
+    OwnerLogReader::new().index(&mut db, &options).unwrap();
+    freshness.ensure_reconciled(&db).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn freshness_refuses_inserts_text_edits_deletes_and_replacements() {
+    let root = tempfile::tempdir().unwrap();
+    let source_path = root.path().join("owner-log.sqlite3");
+    let source = source_db(&source_path);
+    insert(&source, "entry", "freshness fixture", 0);
+    drop(source);
+    let mut db = search_db(&root);
+    let options = owner_options(&source_path);
+    OwnerLogReader::new().index(&mut db, &options).unwrap();
+    let mut freshness = OwnerLogFreshness::new(source_path.clone());
+    freshness.ensure_reconciled(&db).unwrap();
+    let source = Connection::open(&source_path).unwrap();
+    insert(&source, "inserted", "another row", 1);
+    assert!(freshness.ensure_reconciled(&db).is_err());
+    source
+        .execute(
+            "DELETE FROM owner_log_entries WHERE entry_id='inserted'",
+            [],
+        )
+        .unwrap();
+    source
+        .execute(
+            "UPDATE owner_log_entries SET text='edited text' WHERE entry_id='entry'",
+            [],
+        )
+        .unwrap();
+    assert!(freshness.ensure_reconciled(&db).is_err());
+    source
+        .execute(
+            "UPDATE owner_log_entries SET text='freshness fixture' WHERE entry_id='entry'",
+            [],
+        )
+        .unwrap();
+    source
+        .execute("DELETE FROM owner_log_entries WHERE entry_id='entry'", [])
+        .unwrap();
+    assert!(freshness.ensure_reconciled(&db).is_err());
+    drop(source);
+    let replacement = root.path().join("replacement.sqlite3");
+    let replacement_db = source_db(&replacement);
+    insert(&replacement_db, "entry", "freshness fixture", 0);
+    drop(replacement_db);
+    fs::rename(replacement, &source_path).unwrap();
+    assert!(freshness.ensure_reconciled(&db).is_err());
+}
+
+#[test]
+fn freshness_refuses_missing_symlinked_sources_and_non_ready_cursors() {
+    let root = tempfile::tempdir().unwrap();
+    let source_path = root.path().join("owner-log.sqlite3");
+    let source = source_db(&source_path);
+    insert(&source, "entry", "freshness fixture", 0);
+    drop(source);
+    let mut db = search_db(&root);
+    let options = owner_options(&source_path);
+    OwnerLogReader::new().index(&mut db, &options).unwrap();
+    let mut freshness = OwnerLogFreshness::new(source_path.clone());
+    freshness.ensure_reconciled(&db).unwrap();
+    db.execute(
+        "UPDATE source_cursors SET state='pending' WHERE source_id='owner_log'",
+        [],
+    )
+    .unwrap();
+    assert!(freshness.ensure_reconciled(&db).is_err());
+    db.execute(
+        "UPDATE source_cursors SET state='ready' WHERE source_id='owner_log'",
+        [],
+    )
+    .unwrap();
+    drop(freshness);
+    fs::remove_file(&source_path).unwrap();
+    let mut missing = OwnerLogFreshness::new(source_path.clone());
+    assert!(missing.ensure_reconciled(&db).is_err());
+    #[cfg(unix)]
+    {
+        let target = root.path().join("target.sqlite3");
+        let target_db = source_db(&target);
+        drop(target_db);
+        symlink(&target, &source_path).unwrap();
+        let mut linked = OwnerLogFreshness::new(source_path);
+        assert!(linked.ensure_reconciled(&db).is_err());
+    }
 }
 
 #[cfg(unix)]

@@ -12,10 +12,12 @@ use std::{
 };
 
 use bush_search::{
+    owner_log::{OwnerLogOptions, OwnerLogReader},
     query::{SearchScope, record_query_stat, replace_aliases},
     schema::{self, Corpus, Cursor, Document},
     transcripts::{IndexOptions, index_pass},
 };
+use rusqlite::Connection;
 use semon_push::{
     pairing::display_code,
     read_token,
@@ -34,6 +36,7 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 struct Fixture {
     root: PathBuf,
     db: PathBuf,
+    owner_db: PathBuf,
     config: PathBuf,
     received: PathBuf,
 }
@@ -45,6 +48,7 @@ impl Fixture {
         let root = std::env::temp_dir().join(format!("semon-search-test-{}", hex::encode(suffix)));
         fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
         let db = root.join("index/search.sqlite3");
+        let owner_db = root.join("owner-log.sqlite3");
         let config = root.join("search.json");
         let received = root.join("received");
         let grant = |id, token: &str, scopes| json!({"id": id, "sha256": hex::encode(Sha256::digest(token.as_bytes())), "scopes": scopes});
@@ -59,10 +63,37 @@ impl Fixture {
         if let Some(phase) = phase {
             content["phase"] = json!(phase);
         }
+        if phase == Some("full") {
+            content["owner_log_db"] = json!(owner_db);
+            let source = Connection::open(&owner_db).unwrap();
+            source
+                .execute_batch(
+                    "CREATE TABLE owner_log_entries (
+                entry_id TEXT PRIMARY KEY, source_machine TEXT NOT NULL, source_host TEXT NOT NULL,
+                source_env_id TEXT NOT NULL, thread_id TEXT NOT NULL, kind TEXT NOT NULL,
+                item_id TEXT NOT NULL, link TEXT NOT NULL, authored_at TEXT NOT NULL,
+                authored_at_ms INTEGER NOT NULL, captured_at TEXT NOT NULL, text TEXT NOT NULL,
+                sha256 TEXT NOT NULL, card_answer_json TEXT, preview_annotation_json TEXT,
+                is_private INTEGER NOT NULL DEFAULT 0, privacy_updated_at TEXT
+            );",
+                )
+                .unwrap();
+            drop(source);
+            let mut index = schema::open(&db).unwrap();
+            OwnerLogReader::new()
+                .index(
+                    &mut index,
+                    &OwnerLogOptions {
+                        db_path: Some(owner_db.clone()),
+                    },
+                )
+                .unwrap();
+        }
         write_config(&config, &content);
         Self {
             root,
             db,
+            owner_db,
             config,
             received,
         }
@@ -216,6 +247,31 @@ fn document<'a>(key: &'a str, kind: &'a str, text: &'a str, at: i64) -> Document
         authored_at_ms: Some(at),
         text,
     }
+}
+
+fn insert_owner(db: &Connection, private: i64) {
+    db.execute(
+        "INSERT INTO owner_log_entries
+        (entry_id, source_machine, source_host, source_env_id, thread_id, kind, item_id,
+         link, authored_at, authored_at_ms, captured_at, text, sha256, is_private)
+        VALUES ('owner-entry', 'machine', 'owner-host', 'env', 'owner-thread', 'message',
+                'item', 'owner-link', '2026-01-01T00:00:00Z', 1767225600000,
+                '2026-01-01T00:00:00Z', 'uniqueownerfreshnessneedle', 'digest', ?1)",
+        [private],
+    )
+    .unwrap();
+}
+
+fn index_owner(fixture: &Fixture) {
+    let mut db = schema::open(&fixture.db).unwrap();
+    OwnerLogReader::new()
+        .index(
+            &mut db,
+            &OwnerLogOptions {
+                db_path: Some(fixture.owner_db.clone()),
+            },
+        )
+        .unwrap();
 }
 
 #[test]
@@ -404,6 +460,63 @@ fn unavailable_owner_log_blocks_combined_scope_but_not_fleet_scope() {
         get(addr, "q=fixture&scope=fleet_and_owner_log", OWNER).status,
         503
     );
+}
+
+#[test]
+fn live_owner_log_privacy_flip_blocks_combined_search_until_reconciled() {
+    let fixture = Fixture::new(Some("full"));
+    insert_owner(&Connection::open(&fixture.owner_db).unwrap(), 0);
+    index_owner(&fixture);
+    let addr = fixture.start();
+    let combined = "q=uniqueownerfreshnessneedle&scope=fleet_and_owner_log";
+    let first = get(addr, combined, OWNER);
+    assert_eq!(first.status, 200);
+    assert_eq!(first.json()["total"], 1);
+
+    Connection::open(&fixture.owner_db)
+        .unwrap()
+        .execute(
+            "UPDATE owner_log_entries SET is_private=1 WHERE entry_id='owner-entry'",
+            [],
+        )
+        .unwrap();
+    let stale = get(addr, combined, OWNER);
+    assert_eq!(stale.status, 503);
+    assert!(!stale.body.contains("uniqueownerfreshnessneedle"));
+    let mcp = rpc(
+        addr,
+        OWNER,
+        "tools/call",
+        json!({
+            "name": "search", "arguments": {"query": "uniqueownerfreshnessneedle", "scope": "fleet_and_owner_log"}
+        }),
+    );
+    assert_eq!(mcp["error"]["code"], -32603);
+    assert_eq!(
+        get(addr, "q=uniqueownerfreshnessneedle&scope=fleet", OWNER).status,
+        200
+    );
+    assert_eq!(get(addr, "status=1", OWNER).status, 200);
+
+    index_owner(&fixture);
+    let reconciled = get(addr, combined, OWNER);
+    assert_eq!(reconciled.status, 200);
+    assert_eq!(reconciled.json()["total"], 0);
+}
+
+#[test]
+fn full_configuration_requires_nonempty_owner_log_path() {
+    let fixture = Fixture::new(None);
+    let original: Value = serde_json::from_slice(&fs::read(&fixture.config).unwrap()).unwrap();
+    for path in [None, Some("")] {
+        let mut config = original.clone();
+        config["phase"] = json!("full");
+        if let Some(path) = path {
+            config["owner_log_db"] = json!(path);
+        }
+        write_config(&fixture.config, &config);
+        assert!(fixture.server().with_search(&fixture.config).is_err());
+    }
 }
 
 #[test]
