@@ -115,6 +115,7 @@ fn filters_resolved_hosts_and_latest_context_before_counting_and_capping() {
 
     let managed = query_rows(&db, &args(&[("harness", "antigravity")]).unwrap());
     assert_eq!(managed["sessions"], json!([]));
+    assert_eq!(managed["compactions"], json!([]));
     assert_eq!(managed["coverage"]["antigravity"]["observed_sessions"], 1);
     let filtered = query_rows(&db, &args(&[("min_context_tokens", "100001")]).unwrap());
     assert_eq!(filtered["summary"]["alerting_sessions"], 1);
@@ -139,16 +140,19 @@ fn claude_strong_run_attributes_sessions_and_compactions() {
 }
 
 #[test]
-fn mismatched_provider_does_not_cross_attribute_and_antigravity_stays_unattributed() {
+fn provider_filter_and_cross_attribution_are_enforced() {
     let db = fixture();
     db.execute_batch(
-        "DELETE FROM fact_t3_run WHERE run_id = 'r5';
+        "UPDATE fact_t3_run SET provider = 'claude' WHERE run_id = 'r5';
          INSERT INTO fact_t3_run VALUES
-           ('example-host', 'wrong-provider', 'claude-thread', 'claude-native', 'codex',
+           ('example-host', 'wrong-claude-harness', 'wrong-claude-harness', 'claude-native', 'codex',
+            TIMESTAMPTZ '2026-01-02T11:10:00Z'),
+           ('example-override', 'wrong-codex-harness', 'wrong-codex-harness', 'codex-native', 'claudeAgent',
+            TIMESTAMPTZ '2026-01-02T11:30:00Z'),
+           ('example-host', 'copilot-run', 'copilot-thread', 'copilot-native', 'copilot',
             TIMESTAMPTZ '2026-01-02T11:10:00Z');
-         INSERT INTO fact_compaction VALUES
-           ('c-managed', 'example-managed', TIMESTAMPTZ '2026-01-02T11:20:00Z',
-            '2026-01-02', 'manual', NULL);",
+         INSERT INTO dim_t3_thread VALUES
+           ('example-host', 'copilot-thread', 'copilot-thread', TIMESTAMPTZ '2026-01-02T11:10:00Z');",
     )
     .unwrap();
     let claude = query_rows(&db, &args(&[("harness", "claude")]).unwrap());
@@ -158,9 +162,61 @@ fn mismatched_provider_does_not_cross_attribute_and_antigravity_stays_unattribut
         .iter()
         .find(|session| session["session_uid"] == "example-claude")
         .unwrap();
+    assert_eq!(session["thread_id"], "claude-thread");
+    assert!(!claude["compactions"].as_array().unwrap().is_empty());
+    assert!(
+        claude["compactions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|compaction| compaction["thread_id"] == "claude-thread")
+    );
+
+    let reverse = fixture();
+    reverse
+        .execute_batch(
+            "DELETE FROM fact_t3_run WHERE run_id = 'r5';
+         INSERT INTO fact_t3_run VALUES
+           ('example-host', 'codex-on-claude-id', 'wrong-thread', 'claude-native', 'codex',
+            TIMESTAMPTZ '2026-01-02T11:10:00Z');",
+        )
+        .unwrap();
+    let claude = query_rows(&reverse, &args(&[("harness", "claude")]).unwrap());
+    let session = claude["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|session| session["session_uid"] == "example-claude")
+        .unwrap();
     assert_eq!(session["thread_id"], Value::Null);
+    let compactions = claude["compactions"].as_array().unwrap();
+    assert!(!compactions.is_empty());
+    assert!(
+        compactions
+            .iter()
+            .all(|compaction| compaction["thread_id"] == Value::Null)
+    );
+
+    let copilot = query_rows(&db, &args(&[("harness", "copilot")]).unwrap());
+    let compactions = copilot["compactions"].as_array().unwrap();
+    assert_eq!(compactions.len(), 1);
+    assert!(
+        compactions
+            .iter()
+            .all(|compaction| compaction["thread_id"] == Value::Null)
+    );
     let managed = query_rows(&db, &args(&[("harness", "antigravity")]).unwrap());
-    assert_eq!(managed["compactions"][0]["thread_id"], Value::Null);
+    assert_eq!(managed["sessions"], json!([]));
+    assert_eq!(managed["compactions"], json!([]));
+
+    let reverse_claude = query_rows(&db, &args(&[("harness", "codex")]).unwrap());
+    let codex = reverse_claude["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|session| session["session_uid"] == "example-codex")
+        .unwrap();
+    assert_eq!(codex["thread_id"], "Example-Child");
 }
 
 #[test]
