@@ -218,6 +218,24 @@ pub fn search(conn: &Connection, request: &SearchRequest<'_>) -> Result<SearchRe
         return Err(invalid("search limit must be between 1 and 50").into());
     }
     let tx = conn.unchecked_transaction()?;
+    if request.scope == SearchScope::FleetAndOwnerLog {
+        let unavailable: bool = tx.query_row(
+            "SELECT NOT EXISTS (
+                 SELECT 1 FROM source_cursors WHERE scope='owner_log' AND state='ready'
+             ) OR EXISTS (
+                 SELECT 1 FROM source_cursors WHERE scope='owner_log' AND state!='ready'
+             )",
+            [],
+            |row| row.get(0),
+        )?;
+        if unavailable {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "owner-log source is unavailable",
+            )
+            .into());
+        }
+    }
     let expression = compile_query(&tx, request.query)?;
     let count = with_scope(request.scope, |corpus| branch(corpus, "count(*) AS n"));
     let total = tx.query_row(

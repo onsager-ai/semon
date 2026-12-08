@@ -7,9 +7,10 @@ use std::{
 
 use bush_search::{
     indexer::{IndexerConfig, run_indexer_loop},
-    query::{SearchRequest, search},
+    query::{SearchRequest, SearchScope, search},
     schema,
 };
+use rusqlite::Connection;
 use serde_json::json;
 
 #[test]
@@ -109,6 +110,91 @@ fn once_indexes_kb_markdown_and_glossary_alias() {
     assert_eq!(response.hits[0].path_or_link, "press.md");
 }
 
+fn owner_log_fixture(path: &std::path::Path) {
+    let db = Connection::open(path).unwrap();
+    db.execute_batch(
+        "CREATE TABLE owner_log_entries (
+            entry_id TEXT PRIMARY KEY, source_machine TEXT NOT NULL,
+            source_host TEXT NOT NULL, source_env_id TEXT NOT NULL,
+            thread_id TEXT NOT NULL, kind TEXT NOT NULL, item_id TEXT NOT NULL,
+            link TEXT NOT NULL, authored_at TEXT NOT NULL, authored_at_ms INTEGER NOT NULL,
+            captured_at TEXT NOT NULL, text TEXT NOT NULL, sha256 TEXT NOT NULL,
+            card_answer_json TEXT, preview_annotation_json TEXT,
+            is_private INTEGER NOT NULL DEFAULT 0, privacy_updated_at TEXT
+        );
+        INSERT INTO owner_log_entries
+        (entry_id, source_machine, source_host, source_env_id, thread_id, kind,
+         item_id, link, authored_at, authored_at_ms, captured_at, text, sha256)
+        VALUES ('owner-fixture', 'machine', 'fixture-host', 'env', 'thread', 'message',
+                'item', 't3://fixture/thread', '2026-01-01T00:00:00Z', 1767225600000,
+                '2026-01-01T00:00:00Z', 'optin ownerlog searchable', 'digest');",
+    )
+    .unwrap();
+}
+
+#[test]
+fn once_indexes_owner_log_with_separate_opt_in_flag_forms() {
+    for equals in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let owner_db = root.path().join("owner-log.sqlite3");
+        owner_log_fixture(&owner_db);
+        let db = root.path().join("index/search.sqlite3");
+        let mut command = Command::new(env!("CARGO_BIN_EXE_semon"));
+        command.arg("search-index").arg("--db").arg(&db);
+        if equals {
+            command.arg(format!("--owner-log-db={}", owner_db.display()));
+        } else {
+            command.arg("--owner-log-db").arg(&owner_db);
+        }
+        let output = command
+            .args(["--once", "--thermal-sensor", "off"])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let conn = schema::open_read_only(&db).unwrap();
+        assert_eq!(
+            search(
+                &conn,
+                &SearchRequest {
+                    query: "optin ownerlog",
+                    scope: SearchScope::FleetAndOwnerLog,
+                    ..Default::default()
+                }
+            )
+            .unwrap()
+            .total,
+            1
+        );
+    }
+}
+
+#[test]
+fn refuses_empty_or_duplicate_owner_log_db() {
+    let root = tempfile::tempdir().unwrap();
+    let db = root.path().join("index/search.sqlite3");
+    for args in [
+        vec!["--owner-log-db="],
+        vec!["--owner-log-db", ""],
+        vec!["--owner-log-db", "one", "--owner-log-db=two"],
+        vec!["--owner-log-db=one", "--owner-log-db", "two"],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_semon"))
+            .arg("search-index")
+            .arg("--db")
+            .arg(&db)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(error.contains("--owner-log-db"), "{error}");
+    }
+}
+
 #[test]
 fn accepts_equals_form_for_kb_dir() {
     let root = tempfile::tempdir().unwrap();
@@ -154,7 +240,7 @@ fn accepts_equals_form_for_kb_dir() {
 #[test]
 fn refuses_empty_or_duplicate_kb_dir() {
     let root = tempfile::tempdir().unwrap();
-    let db = root.path().join("search.sqlite3");
+    let db = root.path().join("index/search.sqlite3");
     for (args, expected) in [
         (vec!["--kb-dir="], "--kb-dir requires a value"),
         (vec!["--kb-dir", ""], "--kb-dir requires a value"),
@@ -186,12 +272,17 @@ fn indexer_loop_runs_with_kb_dir_configured() {
     fs::create_dir_all(&kb).unwrap();
     fs::write(kb.join("guide.md"), "loop hydraulic fixture").unwrap();
     let db = root.path().join("index/search.sqlite3");
+    let owner_db = root.path().join("owner-log.sqlite3");
+    owner_log_fixture(&owner_db);
     let config = IndexerConfig {
         database: db.clone(),
         transcripts: Default::default(),
         scan_interval: Duration::from_millis(1),
         kb_dir: Some(kb),
         memory: Default::default(),
+        owner_log: bush_search::owner_log::OwnerLogOptions {
+            db_path: Some(owner_db),
+        },
     };
     let shutdown = AtomicBool::new(false);
     run_indexer_loop(
@@ -212,6 +303,19 @@ fn indexer_loop_runs_with_kb_dir_configured() {
             &SearchRequest {
                 query: "hydraulic",
                 kind: Some("kb"),
+                ..Default::default()
+            }
+        )
+        .unwrap()
+        .total,
+        1
+    );
+    assert_eq!(
+        search(
+            &conn,
+            &SearchRequest {
+                query: "optin ownerlog",
+                scope: SearchScope::FleetAndOwnerLog,
                 ..Default::default()
             }
         )
