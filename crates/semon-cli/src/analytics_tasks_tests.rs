@@ -476,5 +476,5 @@ fn narrowed_evidence_preserves_family_runs_and_waits() {
         chief: None,
     };
     let task = lifecycle("id", ("host", &opening), "fixture", &task_context, 10);
-    assert!((active_minutes(&task, runs.into_iter().copied()) - 9.0 / 60_000.0).abs() < 1e-12);
+    assert!((active_minutes(&task, runs.into_iter()) - 9.0 / 60_000.0).abs() < 1e-12);
 }
