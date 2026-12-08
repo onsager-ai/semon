@@ -46,6 +46,14 @@ and MCP share its query implementation for direct reads and its request
 contract for HTTP. The receiver continues to own push admission and durable
 received data.
 
+The process binds `127.0.0.1:<port>` on the indexing host. To serve authorized
+remote hosts, publish it through the private tailnet (for example, a Tailscale
+Serve HTTPS proxy) and restrict reachable hosts with tailnet ACLs. Publishing
+that tailnet route requires operator/owner network approval. Local and remote
+HTTP callers use the same constant-time SHA-256 Bearer-token check; remote CLI
+and MCP callers connect to the configured tailnet HTTPS endpoint with their
+Bearer token.
+
 Create `<state-dir>/bush/search.sqlite3` with mode `0600` in a directory with
 mode `0700`. Use WAL mode, restrictive permissions on sidecars, a single
 writer, and a bounded `busy_timeout` on connections. Search owns only its
@@ -237,7 +245,10 @@ filesystem permissions remain the custody controls.
   [current API](../../crates/semon-push/src/owner_log_api.rs) checks a
   separate private-read grant. A rowid cursor alone cannot observe a privacy
   mark. Keep owner-log ingestion disabled until the private-row policy is
-  confirmed. The proposed policy admits only `is_private = 0`. With that
+  confirmed. Owner-log and agent-memory ingestion remain disabled by default
+  until both the `is_private = 1` exclusion default and the privileged-memory
+  predicate are confirmed. The proposed owner-log policy admits only
+  `is_private = 0`. With that
   policy, reconcile privacy flags for already indexed rows as well as
   importing new rows. Remove excluded rows from FTS. An unmark re-admits
   the row. Admit an owner-log search snapshot only when the read-only source
@@ -257,7 +268,11 @@ filesystem permissions remain the custody controls.
   through a dedicated push route or body-sidecar push. This preserves the
   analytics and Hub boundary: body text never enters either; metadata
   projections remain separate. Do not add a field to the strict decoder.
-  Metadata-only observations produce no search document.
+  Metadata-only observations produce no search document. Adding this sidecar
+  changes the push protocol. Before rollout, the implementation PR must choose
+  one concrete transport (dedicated push route or body-sidecar push) and define
+  its admission rules, payload size cap, and origin-side redaction for a
+  dedicated architecture review gate.
 - **Agent memory.** Collect local files read-only through Semon's memory
   source, including local files on the indexing host. BU3 v1 publishes Claude
   Markdown first through the existing whole-file push with `replace: true`
@@ -278,7 +293,10 @@ filesystem permissions remain the custody controls.
   predicate and source configuration are validated. Scope is neither
   inferred from file content nor promoted by sender labels. On a rule change,
   rebuild the affected scope before serving queries so stale hits cannot
-  escape the change. Exclude `memories_1.sqlite` from raw-byte push because
+  escape the change. Store `--privileged-memory-match` configuration alongside
+  `search-auth.json` in `<config-dir>/bush/search-policy.json` with mode
+  `0600`; changing it triggers the scope rebuild before serving queries.
+  Exclude `memories_1.sqlite` from raw-byte push because
   its WAL can be captured mid-write. Codex memory is supported only as
   redacted rows exported from a read-only SQLite snapshot to
   `memory/codex/memories.jsonl`; if Codex memory is inactive across hosts,
@@ -380,6 +398,17 @@ and document parameters, duplicate and unknown parameters, and invalid
 filter values. Return JSON with `Cache-Control: no-store`. Keep the
 route off the Semon receiver listener and off the Viewer and Hub.
 
+Apply the same HTTP limits locally and through the tailnet proxy. Accept only
+`GET`; other methods return `405 Method Not Allowed`, and any request body is
+rejected with `400` or `413`. Cap the request target/URI at 4 KiB and the
+complete header block at 8 KiB, returning `414 URI Too Long` or
+`431 Request Header Fields Too Large` when exceeded. Cap `q` at 512 Unicode characters and
+return `400 Bad Request` when it is longer. Apply a bounded per-token-ID
+token-bucket limiter (for example, 60 requests per minute with a burst of 20)
+and return `429 Too Many Requests` with `Retry-After` when exhausted. Responses
+are naturally bounded by `limit <= 50` and snippets of at most 200 Unicode
+characters.
+
 Follow the [owner-log multi-token pattern](https://github.com/onsager-ai/semon/pull/905).
 Load token IDs, SHA-256 digests and scope lists from
 `<config-dir>/bush/search-auth.json` with mode `0600`. Hash the Bearer
@@ -398,6 +427,14 @@ open the SQLite file can read both corpora through SQLite, so grant other
 consumers access through HTTP only. Owner-scoped CLI/MCP queries use HTTP
 and the explicit scope selector.
 
+**OS-user custody boundary:** if local consumers on the indexing host run as
+the same OS user that owns `<state-dir>/bush/search.sqlite3`, any local process
+running as that user can open the SQLite file directly and read both corpora.
+With a shared OS user, the `search:fleet` versus `search:owner_log` split is
+therefore enforced only over HTTP. This matches the existing local exposure of
+`owner-log.sqlite3` and adds no new risk. Remote and other HTTP callers still
+see only the scope granted to their token.
+
 ## Deployment, verification and rollback
 
 Package `bush-search` through the separate GitHub-hosted
@@ -412,7 +449,11 @@ analytics `--seed-first` cutover. Put index and scope regressions in
 
 Run a standalone user systemd service with `Type=notify`,
 `WatchdogSec=180s`, `CPUQuota=15%`, `Nice=19` and
-`IOSchedulingClass=idle`. Follow the materializer's
+`IOSchedulingClass=idle`. Bound each ingestion batch by read bytes with a
+configurable `--batch-max-bytes` (default `4 MiB`), and yield briefly between
+batches during backfill. Set systemd `IOReadBandwidthMax` and
+`IOWriteBandwidthMax` limits so a full-corpus backfill does not compete with
+the receiver or materializer. Follow the materializer's
 [`thermal.rs`](../../crates/semon-cli/src/thermal.rs) and
 [`sd_notify.rs`](../../crates/semon-cli/src/sd_notify.rs)
 behavior. Check the configured package-temperature sensor between bounded
@@ -442,10 +483,19 @@ The receiver, analytics and native inputs stay in place.
 
 ## Decisions for Gate A
 
+- Choose the custody deployment model. **(a) HTTP-enforced split:** on a
+  shared-user indexing host, accept that the two-key split is enforced at the
+  HTTP/client layer, with the same local exposure as existing
+  `owner-log.sqlite3`; remote and HTTP callers strictly see only their granted
+  scope. **(b) Dedicated service user:** run `bush-search` as a dedicated
+  system user owning `search.sqlite3` (mode `0600`). This closes local OS-level
+  reads only if the upstream `owner-log.sqlite3` source is also moved out of
+  the local consumers' OS-user readability.
 - Confirm whether `is_private = 1` owner-log entries are excluded even
   with `search:owner_log`. Exclusion is the proposed default.
-- Approve the privileged-memory predicate and where its configuration is
-  maintained before enabling memory ingestion.
+- Approve the privileged-memory predicate before enabling memory ingestion;
+  its configuration lives in `<config-dir>/bush/search-policy.json` (mode
+  `0600`) alongside `search-auth.json`, and changes trigger a scope rebuild.
 - Decide whether Codex memory is active across hosts; if so, use the
   redacted read-only snapshot export to `memory/codex/memories.jsonl`.
 - Assign the loopback port and provision the two search grants through
