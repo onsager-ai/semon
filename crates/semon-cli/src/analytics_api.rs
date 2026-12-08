@@ -1816,6 +1816,9 @@ fn spend_request_at(
     window: &Window,
 ) -> Request {
     let now = clock.as_of;
+    let mut window = window.clone();
+    let (phase, grain) = window.compaction_grid();
+    window.clamp_today_prior(clock.as_of);
     let projected = has_usage_rollups(manifest);
     let today = clock.today();
     let legacy_start = now.div_euclid(DAY_MS) * DAY_MS - 89 * DAY_MS;
@@ -1899,7 +1902,6 @@ fn spend_request_at(
                     json_array(verified, proxy, subscription, low, high, tokens, unpriced, priced, missing)
                 )::VARCHAR FROM hourly_ranked",
         );
-    let (phase, grain) = window.compaction_grid();
     let mut params = vec![
         json!(now),
         json!(inputs.hosts.to_string()),
@@ -2267,10 +2269,12 @@ fn render_spend_at(
     route_steps: Option<&analytics_spend::RoutePayload>,
     magpie: &analytics_magpie::Billing,
 ) -> Option<Value> {
+    let mut window = window.clone();
+    window.clamp_today_prior(clock.as_of);
     let mut report = render_report(result.query.clone(), true, quota)?;
     analytics_spend::enrich(
         &mut report,
-        window,
+        &window,
         clock.as_of,
         &result.detail,
         &result.scopes,

@@ -1,5 +1,6 @@
 use std::{sync::Barrier, thread, time::Duration};
 
+use chrono::DateTime;
 use semon_asi::read_pricing::Connection;
 use semon_asi::store::{FileEntry, PartitionRef};
 
@@ -927,7 +928,9 @@ fn v2_spend_compacts_facts_without_crossing_subhour_or_utc_boundaries() {
              s.tokens AS input_tokens, s.exact AS exact_usd,
              'onsager/codex/gpt-6.2-sol' AS model_key)
          FROM fact_step f CROSS JOIN (VALUES
-            ('prior',   '2026-12-02 18:29:59.999', 64,  4.0),
+            ('prior',   '2026-12-02 11:59:59.999', 64,  4.0),
+            ('cutoff',  '2026-12-02 12:00:00.000', 512, 32.0),
+            ('late',    '2026-12-02 18:29:59.999', 1024, 64.0),
             ('day',     '2026-12-02 18:30:00.000', 128, 8.0),
             ('before',  '2026-12-03 06:29:59.999', 2,   0.125),
             ('at',      '2026-12-03 06:30:00.000', 4,   0.25),
@@ -990,6 +993,8 @@ fn v2_spend_compacts_facts_without_crossing_subhour_or_utc_boundaries() {
     assert_eq!(report["totals"]["today"]["total_tokens"], 14);
     assert_eq!(report["window"]["current"]["total_tokens"], 142);
     assert_eq!(report["window"]["prior_comparable"]["total_tokens"], 64);
+    assert_eq!(report["window"]["prior_comparable"]["exact_usd"], 4.0);
+    assert_eq!(report["window"]["by_scope"][0]["prior_exact_usd"], 4.0);
     assert_eq!(report["window"]["by_scope"][0]["exact_usd"], 8.875);
     assert_eq!(report["window"]["buckets"][11]["total_tokens"], 2);
     assert_eq!(report["window"]["buckets"][12]["total_tokens"], 12);
@@ -1433,7 +1438,7 @@ fn v2_spend_breaks_out_scope_facts_and_comparisons() {
         .find(|row| row["thread_id"] == "codex")
         .unwrap();
     let mut expected = codex.clone();
-    expected["prior_exact_usd"] = json!(56.0);
+    expected["prior_exact_usd"] = json!(8.0);
     assert_report_close(&expected, calendar, "calendar");
 
     let fields = [
@@ -1476,6 +1481,151 @@ fn v2_spend_breaks_out_scope_facts_and_comparisons() {
             .sum::<f64>(),
         194.0
     );
+}
+
+fn focused_today_report(
+    evaluated_at: i64,
+    as_of: i64,
+    tz: &str,
+    facts: &[(&str, i64, f64)],
+) -> Value {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(FIXTURE).unwrap();
+    db.execute_batch("DELETE FROM fact_step; DELETE FROM fact_turn;")
+        .unwrap();
+    // Keep the fixture's full fact shape while setting only the rows relevant
+    // to this report.
+    if !facts.is_empty() {
+        db.execute_batch("DROP VIEW v_step_cost; DROP TABLE fact_step;")
+            .unwrap();
+        let values = facts
+            .iter()
+            .map(|(id, stamp, usd)| {
+                let stamp = timestamp(*stamp)
+                    .unwrap()
+                    .replace('T', " ")
+                    .trim_end_matches('Z')
+                    .to_owned();
+                format!("('{id}', 'c', TIMESTAMP '{stamp}', {usd}, NULL)")
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        db.execute_batch(&format!(
+            "CREATE TABLE fact_step AS SELECT id AS step_uid, session_uid, ts, CAST(ts AS DATE)::VARCHAR AS dt, 'exclusive' AS usage_owner, false AS cache_unknown, 100::BIGINT AS prompt_size_tokens, 'codex-model' AS model_key, 'org/repo' AS repo_key, 1::BIGINT AS input_tokens, 0::BIGINT AS output_tokens, 0::BIGINT AS cache_read_tokens, 0::BIGINT AS cache_write_5m_tokens, 0::BIGINT AS cache_write_1h_tokens, CAST(exact AS DOUBLE) AS exact_usd, CAST(proxy AS DOUBLE) AS proxy_usd FROM (VALUES {values}) v(id, session_uid, ts, exact, proxy);\n\
+             CREATE VIEW v_step_cost AS SELECT * FROM fact_step;"
+        )).unwrap();
+    }
+    register_fixture_spend(&db);
+    let manifest = Manifest::empty();
+    let inputs = SpendInputs {
+        price_fingerprint: 1,
+        spend_fingerprint: 1,
+        hosts: json!({"origin":"HOST"}),
+        quota: None,
+    };
+    let params = BTreeMap::from([("range".into(), "today".into()), ("tz".into(), tz.into())]);
+    let window = Window::parse(&params, evaluated_at).unwrap();
+    let clock = SpendClock {
+        evaluated_at,
+        as_of,
+    };
+    let request = spend_request_at(clock, &inputs, &manifest, &window);
+    if as_of.rem_euclid(1000) != 0 {
+        assert_eq!(request.params[9], json!(HOUR_MS));
+    }
+    let result = SpendResult::from_query(run_fixture_query(&db, request)).unwrap();
+    render_spend_at(
+        &result,
+        &window,
+        clock,
+        None,
+        None,
+        &analytics_magpie::Billing::default(),
+    )
+    .unwrap()
+}
+
+#[test]
+fn today_prior_comparison_uses_as_of_across_timezones_and_materialization_lag() {
+    let instant = DateTime::parse_from_rfc3339("2026-12-07T18:30:00Z")
+        .unwrap()
+        .timestamp_millis();
+    for (zone, prior_start, cutoff, current_start) in [
+        (
+            "Asia/Shanghai",
+            "2026-12-06T16:00:00Z",
+            "2026-12-06T18:30:00Z",
+            "2026-12-07T16:00:00Z",
+        ),
+        (
+            "America/Los_Angeles",
+            "2026-12-06T08:00:00Z",
+            "2026-12-06T18:30:00Z",
+            "2026-12-07T08:00:00Z",
+        ),
+    ] {
+        let start = DateTime::parse_from_rfc3339(prior_start)
+            .unwrap()
+            .timestamp_millis();
+        let end = DateTime::parse_from_rfc3339(cutoff)
+            .unwrap()
+            .timestamp_millis();
+        let current_start = DateTime::parse_from_rfc3339(current_start)
+            .unwrap()
+            .timestamp_millis();
+        let report = focused_today_report(
+            instant,
+            instant,
+            zone,
+            &[
+                ("before-24h", end - 1, 1.0),
+                ("24h", end, 2.0),
+                ("after-24h", start + DAY_MS - 1, 3.0),
+                ("before-prior-start", start - 1, 4.0),
+                ("midnight", current_start + 1, 5.0),
+            ],
+        );
+        assert_eq!(report["window"]["current"]["exact_usd"], 5.0);
+        assert_eq!(report["window"]["prior_comparable"]["exact_usd"], 1.0);
+        assert_eq!(report["window"]["by_scope"][0]["prior_exact_usd"], 1.0);
+    }
+
+    let evaluated = DateTime::parse_from_rfc3339("2026-12-03T12:00:00Z")
+        .unwrap()
+        .timestamp_millis();
+    let as_of = DateTime::parse_from_rfc3339("2026-12-03T10:00:00Z")
+        .unwrap()
+        .timestamp_millis();
+    let report = focused_today_report(
+        evaluated,
+        as_of,
+        "UTC",
+        &[
+            ("before-24h", as_of - DAY_MS - 1, 1.0),
+            ("24h", as_of - DAY_MS + HOUR_MS, 2.0),
+            ("after-24h", as_of - DAY_MS + 2 * HOUR_MS, 3.0),
+        ],
+    );
+    assert_eq!(report["window"]["prior_comparable"]["exact_usd"], 1.0);
+    assert_eq!(report["window"]["by_scope"][0]["prior_exact_usd"], 1.0);
+}
+
+#[test]
+fn today_prior_cutoff_preserves_subsecond_compaction_and_half_open_membership() {
+    let as_of = DateTime::parse_from_rfc3339("2026-12-03T12:15:30.500Z")
+        .unwrap()
+        .timestamp_millis();
+    let report = focused_today_report(
+        as_of,
+        as_of,
+        "UTC",
+        &[
+            ("before-24h", as_of - DAY_MS - 1, 1.0),
+            ("24h", as_of - DAY_MS, 2.0),
+        ],
+    );
+    assert_eq!(report["window"]["prior_comparable"]["exact_usd"], 1.0);
+    assert_eq!(report["window"]["by_scope"][0]["prior_exact_usd"], 1.0);
 }
 
 #[test]

@@ -136,9 +136,12 @@ preceding interval of the same number of calendar dates. Both include ASI
 estimates and token counts. `window.buckets` lists elapsed buckets in
 chronological order and marks the in-progress bucket `partial`.
 `window.by_scope` and `window.by_harness_model` include
-`prior_exact_usd` for comparisons across the two intervals. Daily averages on
-window rows use the seven calendar dates immediately before the requested
-interval.
+`prior_exact_usd` for comparisons across the two intervals. For `range=today`,
+`window.prior_comparable` and `prior_exact_usd` cover yesterday from local
+midnight through the same elapsed time since local midnight as `as_of`, capped
+at today's local midnight across daylight-saving transitions. Multi-day ranges and explicit
+dates compare full prior calendar intervals. Daily averages on window rows use
+the seven calendar dates immediately before the requested interval.
 
 The top-level totals, hourly and daily history, completeness, and Antigravity
 quota retain their UTC definitions. Top-level scope, model, route, coverage,
@@ -239,6 +242,11 @@ The root `overlay_as_of` reports when the applied gateway sample was fetched.
 
 ## v2 changelog
 
+- Fixed `window.prior_comparable` and `prior_exact_usd` for `range=today`, which
+  previously covered the full 24-hour calendar day of yesterday by mistake.
+  They now cover yesterday from local midnight through the same elapsed time
+  since local midnight as `as_of`, capped at today's local midnight across DST
+  transitions. The `semon-analytics-spend/v2` schema is unchanged.
 - Spend periods and buckets use half-open `[start, end)` membership. An event
   exactly at the start is included, and an event exactly at the end is
   excluded. At an exact hour boundary, the next zero-length bucket is omitted.

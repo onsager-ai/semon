@@ -176,6 +176,46 @@ impl Window {
         })
     }
 
+    pub(crate) fn clamp_today_prior(&mut self, as_of: i64) {
+        if self.range != Some("today") {
+            return;
+        }
+        let Some(current_start) = self
+            .buckets
+            .iter()
+            .filter(|bucket| bucket.period == "current")
+            .map(|bucket| bucket.start)
+            .min()
+        else {
+            return;
+        };
+        let Some(prior_start) = self
+            .buckets
+            .iter()
+            .filter(|bucket| bucket.period == "prior")
+            .map(|bucket| bucket.start)
+            .min()
+        else {
+            return;
+        };
+        let prior_day_end = self
+            .buckets
+            .iter()
+            .filter(|bucket| bucket.period == "prior")
+            .map(|bucket| bucket.end)
+            .max()
+            .expect("prior start exists");
+        let elapsed = as_of.saturating_sub(current_start).max(0);
+        let prior_cutoff = prior_start.saturating_add(elapsed).min(prior_day_end);
+        for bucket in &mut self.buckets {
+            if bucket.period == "prior" {
+                bucket.end = bucket.end.min(prior_cutoff);
+            }
+        }
+        self.buckets
+            .retain(|bucket| bucket.period != "prior" || bucket.start < bucket.end);
+    }
+
     fn resolve(params: &BTreeMap<String, String>, now: i64) -> Result<Self, &'static str> {
         if params.keys().any(|key| {
             !matches!(
@@ -379,5 +419,177 @@ mod tests {
         for invalid in ["Asia/NoSuchZone", "+24:00", "+02:90", "../UTC", "Europe/.."] {
             assert!(Window::parse(&inputs(&[("tz", invalid)]), now).is_err());
         }
+    }
+
+    #[test]
+    fn today_prior_uses_as_of_elapsed_time_and_caps_at_prior_day_end() {
+        let inputs = |values: &[(&str, &str)]| {
+            values
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect()
+        };
+        let stamp = |value: &str| {
+            DateTime::parse_from_rfc3339(value)
+                .unwrap()
+                .timestamp_millis()
+        };
+
+        let mut window = Window::parse(
+            &inputs(&[("range", "today"), ("tz", "Asia/Shanghai")]),
+            stamp("2026-12-03T12:00:00Z"),
+        )
+        .unwrap();
+        let prior_start = window
+            .buckets
+            .iter()
+            .filter(|bucket| bucket.period == "prior")
+            .map(|bucket| bucket.start)
+            .min()
+            .unwrap();
+        let prior_end = window
+            .buckets
+            .iter()
+            .filter(|bucket| bucket.period == "prior")
+            .map(|bucket| bucket.end)
+            .max()
+            .unwrap();
+        let current_start = window
+            .buckets
+            .iter()
+            .filter(|bucket| bucket.period == "current")
+            .map(|bucket| bucket.start)
+            .min()
+            .unwrap();
+        window.clamp_today_prior(current_start - 1);
+        assert!(!window.buckets.iter().any(|bucket| bucket.period == "prior"));
+
+        for (zone, current_day, prior_hours, current_hours) in [
+            ("America/New_York", "2026-03-09T00:00:00-04:00", 23, 24),
+            ("America/New_York", "2026-11-01T00:00:00-04:00", 24, 25),
+        ] {
+            let mut window = Window::parse(
+                &inputs(&[("range", "today"), ("tz", zone)]),
+                stamp(current_day),
+            )
+            .unwrap();
+            let prior_start = window
+                .buckets
+                .iter()
+                .filter(|bucket| bucket.period == "prior")
+                .map(|bucket| bucket.start)
+                .min()
+                .unwrap();
+            let prior_end = window
+                .buckets
+                .iter()
+                .filter(|bucket| bucket.period == "prior")
+                .map(|bucket| bucket.end)
+                .max()
+                .unwrap();
+            assert_eq!(prior_end - prior_start, prior_hours * HOUR_MS);
+            let current_start = window
+                .buckets
+                .iter()
+                .filter(|bucket| bucket.period == "current")
+                .map(|bucket| bucket.start)
+                .min()
+                .unwrap();
+            let current_end = window
+                .buckets
+                .iter()
+                .filter(|bucket| bucket.period == "current")
+                .map(|bucket| bucket.end)
+                .max()
+                .unwrap();
+            assert_eq!(current_end - current_start, current_hours * HOUR_MS);
+            let mut interior = window.clone();
+            interior.clamp_today_prior(current_start + 5 * HOUR_MS);
+            assert_eq!(
+                interior
+                    .buckets
+                    .iter()
+                    .filter(|bucket| bucket.period == "prior")
+                    .map(|bucket| bucket.end)
+                    .max(),
+                Some(prior_start + 5 * HOUR_MS)
+            );
+            let elapsed = if current_day.starts_with("2026-03-09") {
+                23 * HOUR_MS + HOUR_MS / 2
+            } else {
+                24 * HOUR_MS + HOUR_MS / 2
+            };
+            window.clamp_today_prior(current_start + elapsed);
+            assert_eq!(
+                window
+                    .buckets
+                    .iter()
+                    .filter(|bucket| bucket.period == "prior")
+                    .map(|bucket| bucket.end)
+                    .max(),
+                Some(prior_end)
+            );
+        }
+
+        // Explicit dates do not acquire the range=today cutoff.
+        let mut explicit = Window::parse(
+            &inputs(&[("date", "2026-12-03"), ("tz", "Asia/Shanghai")]),
+            stamp("2026-12-03T12:00:00Z"),
+        )
+        .unwrap();
+        let full_prior = explicit
+            .buckets
+            .iter()
+            .filter(|bucket| bucket.period == "prior")
+            .map(|bucket| bucket.end)
+            .max()
+            .unwrap();
+        explicit.clamp_today_prior(stamp("2026-12-03T00:15:00Z"));
+        assert_eq!(
+            explicit
+                .buckets
+                .iter()
+                .filter(|bucket| bucket.period == "prior")
+                .map(|bucket| bucket.end)
+                .max(),
+            Some(full_prior)
+        );
+        let mut week = Window::parse(
+            &inputs(&[("range", "7d"), ("tz", "Asia/Shanghai")]),
+            stamp("2026-12-03T12:00:00Z"),
+        )
+        .unwrap();
+        let week_start = week
+            .buckets
+            .iter()
+            .filter(|bucket| bucket.period == "prior")
+            .map(|bucket| bucket.start)
+            .min()
+            .unwrap();
+        let week_end = week
+            .buckets
+            .iter()
+            .filter(|bucket| bucket.period == "prior")
+            .map(|bucket| bucket.end)
+            .max()
+            .unwrap();
+        week.clamp_today_prior(stamp("2026-12-03T00:15:00Z"));
+        assert_eq!(
+            week.buckets
+                .iter()
+                .filter(|bucket| bucket.period == "prior")
+                .map(|bucket| bucket.start)
+                .min(),
+            Some(week_start)
+        );
+        assert_eq!(
+            week.buckets
+                .iter()
+                .filter(|bucket| bucket.period == "prior")
+                .map(|bucket| bucket.end)
+                .max(),
+            Some(week_end)
+        );
+        assert!(prior_end > prior_start);
     }
 }
