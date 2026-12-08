@@ -151,7 +151,7 @@ out of telemetry and service logs.
 
 ### MCP search consumer audit
 
-The current origin-local MCP `search` tool is defined in
+The former origin-local MCP `search` tool was defined in
 [`semon-cli`](../../crates/semon-cli/src/main.rs). The audit in PR #922 found
 no live external consumers. Update CLI parsing, MCP schema and dispatch, and
 affected tests and documentation together under the
@@ -159,7 +159,7 @@ affected tests and documentation together under the
 The evolved MCP tool uses `query` for plain text and rejects unknown
 properties.
 
-| Contract | Current MCP `search` | Evolved fleet MCP `search` |
+| Contract | Former origin-local MCP `search` | Fleet MCP `search` |
 | --- | --- | --- |
 | Query | Required FTS5 expression | Plain text; compiled as quoted prefix terms |
 | Filters | `repo`, `harness`, `part`, `since`, `until` | `kind`, `host`, `thread`, `repo`, `since`, `limit`, `scope` |

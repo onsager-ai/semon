@@ -5,7 +5,7 @@
 //! its JSON, and a tool's failure is a result with `isError`. Malformed
 //! messages get JSON-RPC errors.
 //!
-//! No listener and no network: it reads stdin until it closes. Nothing goes
+//! The stdio transport reads stdin until it closes. Nothing goes
 //! to stdout but protocol messages.
 
 use std::io::{self, BufRead, Write};
@@ -24,6 +24,11 @@ pub trait McpExtension {
     /// Whether an extension-owned tool only reads state.
     fn read_only(&self, _name: &str) -> bool {
         true
+    }
+
+    /// Whether successful results for this tool also carry structured content.
+    fn structured_content(&self, _name: &str) -> bool {
+        false
     }
 
     /// Handles an additional tool, returning `None` when it does not own `name`.
@@ -230,10 +235,14 @@ fn call_with_extension(
     } else {
         return Err((INVALID_PARAMS, format!("Unknown tool: {name}")));
     };
-    Ok(json!({
+    let mut result = json!({
         "content": [{"type": "text", "text": value.to_string()}],
         "isError": failed,
-    }))
+    });
+    if !failed && extension.structured_content(name) {
+        result["structuredContent"] = value;
+    }
+    Ok(result)
 }
 
 fn read_resource(extension: &impl McpExtension, params: &Value) -> Result<Value, (i64, String)> {
