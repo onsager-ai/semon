@@ -21,7 +21,7 @@ use crate::{interrupt, sd_notify::Notifier, thermal::Thermal};
 
 pub(crate) const USAGE: &str = "Usage: semon search-index --db PATH [--received-dir PATH] \
      [--exclude-machine ID]... [--local-claude-dir PATH]... [--local-codex-dir PATH]... \
-     [--memory-machine ID]... [--memory-project SLUG]... [--local-claude-memory-dir PATH]... \
+     [--memory-machine ID]... [--memory-project SLUG]... \
      [--memory-policy PATH] \
      [--local-host NAME] [--kb-dir PATH] [--owner-log-db PATH] [--batch-max-bytes N] [--poll-interval-secs N] \
      [--thermal-sensor off|auto|PATH] [--thermal-pause-c N] [--thermal-resume-c N] [--once]";
@@ -46,7 +46,6 @@ pub(crate) fn parse(mut arguments: impl Iterator<Item = String>) -> Result<Args,
     let mut once = false;
     let mut memory_machines = Vec::new();
     let mut memory_projects = Vec::new();
-    let mut local_memory_dirs = Vec::new();
     let mut memory_policy = None;
     while let Some(argument) = arguments.next() {
         if let Some(path) = argument.strip_prefix("--kb-dir=") {
@@ -79,25 +78,15 @@ pub(crate) fn parse(mut arguments: impl Iterator<Item = String>) -> Result<Args,
             memory_policy = Some(PathBuf::from(path));
             continue;
         }
-        if [
-            "--memory-machine",
-            "--memory-project",
-            "--local-claude-memory-dir",
-        ]
-        .iter()
-        .any(|flag| argument.starts_with(&format!("{flag}=")))
+        if ["--memory-machine", "--memory-project"]
+            .iter()
+            .any(|flag| argument.starts_with(&format!("{flag}=")))
         {
             let (flag, value) = argument.split_once('=').ok_or("invalid memory option")?;
             if value.is_empty() {
                 return Err(format!("{flag} requires a value"));
             }
-            add_memory_arg(
-                flag,
-                value,
-                &mut memory_machines,
-                &mut memory_projects,
-                &mut local_memory_dirs,
-            )?;
+            add_memory_arg(flag, value, &mut memory_machines, &mut memory_projects)?;
             continue;
         }
         let mut value = || {
@@ -112,19 +101,13 @@ pub(crate) fn parse(mut arguments: impl Iterator<Item = String>) -> Result<Args,
             }
             "--received-dir" => return Err("--received-dir may be specified once".into()),
             "--exclude-machine" => transcripts.exclude_machines.push(value()?),
-            "--memory-machine" | "--memory-project" | "--local-claude-memory-dir" => {
+            "--memory-machine" | "--memory-project" => {
                 let flag = argument.as_str();
                 let val = value()?;
                 if val.is_empty() {
                     return Err(format!("{flag} requires a value"));
                 }
-                add_memory_arg(
-                    flag,
-                    &val,
-                    &mut memory_machines,
-                    &mut memory_projects,
-                    &mut local_memory_dirs,
-                )?;
+                add_memory_arg(flag, &val, &mut memory_machines, &mut memory_projects)?;
             }
             "--memory-policy" => {
                 if memory_policy.is_some() {
@@ -206,8 +189,12 @@ pub(crate) fn parse(mut arguments: impl Iterator<Item = String>) -> Result<Args,
             "--memory-policy cannot be combined with --memory-machine or --memory-project".into(),
         );
     }
-    if let Some(path) = &memory_policy {
-        MemoryPolicy::load(path).map_err(|e| format!("invalid --memory-policy: {e}"))?;
+    if let Some(path) = &memory_policy
+        && let Err(error) = MemoryPolicy::load(path)
+    {
+        bush_search::memory::mark_policy_unavailable_on_startup(&database)
+            .map_err(|mark_error| format!("invalid --memory-policy: {error}; failed to mark existing index unavailable: {mark_error}"))?;
+        return Err(format!("invalid --memory-policy: {error}"));
     }
     transcripts.local_host = host
         .or_else(|| semon_sessions::observed_local_hostname(&semon_sessions::Options::default()))
@@ -217,9 +204,6 @@ pub(crate) fn parse(mut arguments: impl Iterator<Item = String>) -> Result<Args,
         received_dir: transcripts.received_dir.clone(),
         allowed_received_machines: memory_machines,
         exclude_machines: transcripts.exclude_machines.clone(),
-        local_claude_dirs: local_memory_dirs,
-        local_host: transcripts.local_host.clone(),
-        local_origin: transcripts.local_origin.clone(),
         allowed_projects: memory_projects,
     };
     Ok(Args {
@@ -348,7 +332,6 @@ fn add_memory_arg(
     value: &str,
     machines: &mut Vec<String>,
     projects: &mut Vec<String>,
-    dirs: &mut Vec<PathBuf>,
 ) -> Result<(), String> {
     match flag {
         "--memory-machine" => {
@@ -363,7 +346,6 @@ fn add_memory_arg(
             }
             projects.push(value.to_owned());
         }
-        "--local-claude-memory-dir" => dirs.push(PathBuf::from(value)),
         _ => return Err(format!("unknown memory option: {flag}")),
     }
     Ok(())

@@ -51,6 +51,13 @@ pub struct SearchRequest<'a> {
     pub limit: Option<u8>,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct MemoryPolicyExpectation {
+    pub configured: bool,
+    pub fleet_revision: Option<String>,
+    pub owner_revision: Option<String>,
+}
+
 #[derive(Debug, PartialEq, Serialize)]
 pub struct Hit {
     pub id: i64,
@@ -189,7 +196,8 @@ fn branch(corpus: Corpus, columns: &str) -> String {
            AND (?3 IS NULL OR d.host=?3)
            AND (?4 IS NULL OR d.thread=?4)
            AND (?5 IS NULL OR d.repo=?5)
-           AND (?6 IS NULL OR d.authored_at_ms>=?6)"
+           AND (?6 IS NULL OR d.authored_at_ms>=?6)
+           AND (d.kind!='memory' OR EXISTS (SELECT 1 FROM source_cursors sc WHERE sc.source_id=d.source_id AND sc.scope=d.scope AND sc.source_kind='memory' AND sc.state='ready'))"
     )
 }
 
@@ -224,6 +232,23 @@ pub fn search_with_owner_check<F>(
 where
     F: FnOnce(&Connection) -> Result<()>,
 {
+    search_with_checks(
+        conn,
+        request,
+        &MemoryPolicyExpectation::default(),
+        check_owner,
+    )
+}
+
+pub fn search_with_checks<F>(
+    conn: &Connection,
+    request: &SearchRequest<'_>,
+    expectation: &MemoryPolicyExpectation,
+    check_owner: F,
+) -> Result<SearchResponse>
+where
+    F: FnOnce(&Connection) -> Result<()>,
+{
     let limit = request.limit.unwrap_or(10);
     if !(1..=50).contains(&limit) {
         return Err(invalid("search limit must be between 1 and 50").into());
@@ -232,11 +257,32 @@ where
     // retains its client-error classification.
     let expression = compile_query(conn, request.query)?;
     let tx = conn.unchecked_transaction()?;
+    let policy_in_db: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM source_cursors WHERE source_kind='memory_policy')",
+        [],
+        |r| r.get(0),
+    )?;
+    let required = expectation.configured || policy_in_db;
+    let mut allow_memory = true;
+    if required {
+        let fleet_ok = policy_scope_ready(&tx, "fleet", expectation.fleet_revision.as_deref())?;
+        let owner_ok = if request.scope == SearchScope::FleetAndOwnerLog {
+            policy_scope_ready(&tx, "owner_log", expectation.owner_revision.as_deref())?
+        } else {
+            true
+        };
+        if !fleet_ok || !owner_ok {
+            if request.scope == SearchScope::FleetAndOwnerLog || request.kind == Some("memory") {
+                return Err(io::Error::other("memory policy is unverified or unreconciled").into());
+            }
+            allow_memory = false;
+        }
+    }
     if request.scope == SearchScope::FleetAndOwnerLog {
         check_owner(&tx)?;
         let unavailable: bool = tx.query_row(
             "SELECT NOT EXISTS (
-                 SELECT 1 FROM source_cursors WHERE scope='owner_log' AND state='ready'
+                 SELECT 1 FROM source_cursors WHERE scope='owner_log' AND state='ready' AND source_kind!='memory_policy'
              ) OR EXISTS (
                  SELECT 1 FROM source_cursors WHERE scope='owner_log' AND state!='ready'
              )",
@@ -251,7 +297,13 @@ where
             .into());
         }
     }
-    let count = with_scope(request.scope, |corpus| branch(corpus, "count(*) AS n"));
+    let count = with_scope(request.scope, |corpus| {
+        let mut sql = branch(corpus, "count(*) AS n");
+        if !allow_memory {
+            sql.push_str(" AND d.kind!='memory'");
+        }
+        sql
+    });
     let total = tx.query_row(
         &format!("SELECT sum(n) FROM ({count})"),
         params![
@@ -265,7 +317,13 @@ where
         |row| row.get(0),
     )?;
     let hits = {
-        let matches = with_scope(request.scope, hit_branch);
+        let matches = with_scope(request.scope, |corpus| {
+            let mut sql = hit_branch(corpus);
+            if !allow_memory {
+                sql.push_str(" AND d.kind!='memory'");
+            }
+            sql
+        });
         let mut stmt = tx.prepare(&format!(
             "{matches} ORDER BY score ASC, authored_at_ms DESC NULLS LAST, source_key ASC LIMIT ?7"
         ))?;
@@ -300,8 +358,9 @@ where
         let mut stmt = tx.prepare(&format!(
             "SELECT host, CASE WHEN count(*)=count(indexed_at_ms)
                THEN min(indexed_at_ms) END
-             FROM source_cursors WHERE {} GROUP BY host ORDER BY host",
+             FROM source_cursors WHERE {} AND source_kind!='memory_policy' {} GROUP BY host ORDER BY host",
             request.scope.cursor_predicate(),
+            if allow_memory { "" } else { "AND source_kind!='memory'" },
         ))?;
         stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
             .collect::<rusqlite::Result<BTreeMap<_, _>>>()?
@@ -314,14 +373,46 @@ where
     })
 }
 
+fn policy_scope_ready(
+    conn: &Connection,
+    scope: &str,
+    expected: Option<&str>,
+) -> rusqlite::Result<bool> {
+    let Some(expected) = expected else {
+        return Ok(false);
+    };
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM source_cursors p WHERE p.source_id='memory:policy' AND p.scope=?1 AND p.state='ready' AND p.indexed_cursor=?2) AND NOT EXISTS(SELECT 1 FROM source_cursors m WHERE m.source_kind='memory' AND m.scope=?1 AND m.state!='ready')",
+        params![scope, expected], |r| r.get(0))
+}
+
 pub fn query_status(conn: &Connection, scope: SearchScope) -> Result<StatusResponse> {
+    query_status_with_checks(conn, scope, &MemoryPolicyExpectation::default())
+}
+
+pub fn query_status_with_checks(
+    conn: &Connection,
+    scope: SearchScope,
+    expectation: &MemoryPolicyExpectation,
+) -> Result<StatusResponse> {
     let tx = conn.unchecked_transaction()?;
+    let policy_in_db: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM source_cursors WHERE source_kind='memory_policy')",
+        [],
+        |r| r.get(0),
+    )?;
+    let required = expectation.configured || policy_in_db;
+    let fleet_ok =
+        !required || policy_scope_ready(&tx, "fleet", expectation.fleet_revision.as_deref())?;
+    let owner_ok = scope != SearchScope::FleetAndOwnerLog
+        || !required
+        || policy_scope_ready(&tx, "owner_log", expectation.owner_revision.as_deref())?;
     let mut hosts = BTreeMap::<String, HostStatus>::new();
     {
         let mut stmt = tx.prepare(&format!(
             "SELECT host, source_id, source_kind, scope, received_cursor, received_at_ms,
                     indexed_cursor, indexed_at_ms, state
-             FROM source_cursors WHERE {} ORDER BY host, source_id, scope",
+             FROM source_cursors WHERE {} AND source_kind!='memory_policy' ORDER BY host, source_id, scope",
             scope.cursor_predicate(),
         ))?;
         let rows = stmt.query_map([], |row| {
@@ -336,23 +427,69 @@ pub fn query_status(conn: &Connection, scope: SearchScope) -> Result<StatusRespo
                 state: row.get(8)?,
                 lag_secs: None,
             };
-            source.lag_secs = lag(&source);
+            let policy_ok = match source.scope.as_str() {
+                "fleet" => fleet_ok,
+                "owner_log" => owner_ok,
+                _ => true,
+            };
+            if source.source_kind == "memory" && !policy_ok {
+                source.state = "unavailable".into();
+                source.lag_secs = None;
+            } else {
+                source.lag_secs = lag(&source);
+            }
             Ok((row.get::<_, String>(0)?, source))
         })?;
         for row in rows {
             let (name, source) = row?;
             let host = hosts.entry(name).or_default();
-            (host.index_as_of, host.lag_secs) = if host.sources.is_empty() {
-                (source.indexed_at_ms, source.lag_secs)
-            } else {
-                (
-                    host.index_as_of
-                        .zip(source.indexed_at_ms)
-                        .map(|(a, b)| a.min(b)),
-                    host.lag_secs.zip(source.lag_secs).map(|(a, b)| a.max(b)),
-                )
-            };
+            if source.state != "unavailable" {
+                let has_indexed_source = host
+                    .sources
+                    .iter()
+                    .any(|existing| existing.state != "unavailable");
+                (host.index_as_of, host.lag_secs) = if !has_indexed_source {
+                    (source.indexed_at_ms, source.lag_secs)
+                } else {
+                    (
+                        host.index_as_of
+                            .zip(source.indexed_at_ms)
+                            .map(|(a, b)| a.min(b)),
+                        host.lag_secs.zip(source.lag_secs).map(|(a, b)| a.max(b)),
+                    )
+                };
+            }
             host.sources.push(source);
+        }
+    }
+    if required && (!fleet_ok || !owner_ok) {
+        let mut scopes = vec![];
+        if !fleet_ok {
+            scopes.push("fleet");
+        }
+        if scope == SearchScope::FleetAndOwnerLog && !owner_ok {
+            scopes.push("owner_log");
+        }
+        for policy_scope in scopes {
+            let has_memory = hosts.values().any(|h| {
+                h.sources
+                    .iter()
+                    .any(|s| s.source_kind == "memory" && s.scope == policy_scope)
+            });
+            if !has_memory {
+                let host = hosts.entry("memory-policy".into()).or_default();
+                host.sources.push(SourceStatus {
+                    source_id: "memory:policy".into(),
+                    source_kind: "memory_policy".into(),
+                    scope: policy_scope.into(),
+                    received_cursor: None,
+                    received_at_ms: None,
+                    indexed_cursor: None,
+                    indexed_at_ms: None,
+                    state: "unavailable".into(),
+                    lag_secs: None,
+                });
+            }
         }
     }
     let zero_results = tx.query_row(

@@ -21,7 +21,7 @@ CREATE TABLE source_cursors (
     source_id TEXT NOT NULL,
     host TEXT NOT NULL,
     source_kind TEXT NOT NULL CHECK (source_kind IN (
-        'transcript', 'owner_log', 'wb_msg', 'memory', 'kb'
+        'transcript', 'owner_log', 'wb_msg', 'memory', 'memory_policy', 'kb'
     )),
     scope TEXT NOT NULL CHECK (scope IN ('fleet', 'owner_log')),
     received_cursor TEXT,

@@ -205,7 +205,7 @@ CREATE INDEX documents_source ON documents(source_id, scope);
 CREATE TABLE source_cursors (
     source_id TEXT NOT NULL,
     host TEXT NOT NULL,
-    source_kind TEXT NOT NULL CHECK (source_kind IN (
+    source_kind TEXT NOT NULL CHECK (source_kind IN ('memory_policy',
         'transcript', 'owner_log', 'wb_msg', 'memory', 'kb'
     )),
     scope TEXT NOT NULL CHECK (scope IN ('fleet', 'owner_log')),
@@ -323,9 +323,14 @@ from redacted index text.
   validate a receiver-owned classification rule by origin, harness and
   normalized path. Sender labels and file content cannot grant scope.
   Reconcile affected scopes before serving queries after a rule change.
-  Receiver-owned Phase 2 classification is opt-in through
-  `semon search-index --memory-policy PATH`; without it, the Phase 1 source and
-  project allowlists remain the only admission path.
+  Memory indexing reads only the versioned received store under
+  `machines/<id>/memory/`; it never scans a local home directory. Phase 2
+  classification is opt-in through `semon search-index --memory-policy PATH`;
+  keep that file in a receiver-owned `0700` configuration directory with
+  `0600` file permissions. The policy uses receiver-verified machine IDs as
+  origins. Search services can set `memory_policy` in `search.json` to verify
+  policy freshness for every request. Without a policy, the Phase 1 received
+  source and project allowlists remain the admission path.
   Codex memory is deferred in BU3 v1. Exclude `memories_1.sqlite` from
   raw push.
 - **KB and glossary.** Skip an omitted or absent `--kb-dir`. Index

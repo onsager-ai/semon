@@ -10,7 +10,10 @@ use std::{
 
 use bush_search::{
     owner_log::OwnerLogFreshness,
-    query::{SearchRequest, SearchScope, query_status, search_with_owner_check},
+    query::{
+        MemoryPolicyExpectation, SearchRequest, SearchScope, query_status_with_checks,
+        search_with_checks,
+    },
     schema,
 };
 use chrono::{DateTime, SecondsFormat};
@@ -65,6 +68,8 @@ pub(crate) fn matches(target: &str) -> bool {
 struct Config {
     db_path: PathBuf,
     #[serde(default)]
+    memory_policy: Option<PathBuf>,
+    #[serde(default)]
     owner_log_db: Option<PathBuf>,
     #[serde(default)]
     phase: Phase,
@@ -117,6 +122,7 @@ type HourlyStats = BTreeMap<(i64, bool), QueryStats>;
 
 pub(crate) struct SearchApi {
     db_path: PathBuf,
+    memory_policy: Option<PathBuf>,
     phase: Phase,
     tokens: Vec<Token>,
     buckets: Mutex<HashMap<String, Bucket>>,
@@ -145,6 +151,13 @@ impl SearchApi {
         if config.db_path.as_os_str().is_empty() {
             return Err("search config requires a database path".into());
         }
+        if config
+            .memory_policy
+            .as_ref()
+            .is_some_and(|p| p.as_os_str().is_empty())
+        {
+            return Err("search config memory policy path must not be empty".into());
+        }
         let owner_log_freshness = if config.phase == Phase::Full {
             let path = config
                 .owner_log_db
@@ -156,6 +169,7 @@ impl SearchApi {
         };
         Ok(Self {
             db_path: config.db_path,
+            memory_policy: config.memory_policy,
             phase: config.phase,
             tokens,
             buckets: Mutex::default(),
@@ -206,8 +220,20 @@ impl SearchApi {
         let request = args.request()?;
         let started = Instant::now();
         let db = schema::open_read_only(&self.db_path).map_err(|_| STORAGE)?;
+        let expectation =
+            self.memory_policy
+                .as_ref()
+                .map_or_else(MemoryPolicyExpectation::default, |path| {
+                    let revisions = bush_search::memory::verified_policy_revisions(path).ok();
+                    MemoryPolicyExpectation {
+                        configured: true,
+                        fleet_revision: revisions.as_ref().map(|r| r.0.clone()),
+                        owner_revision: revisions.map(|r| r.1),
+                    }
+                });
         let Some(request) = request else {
-            let mut status = query_status(&db, args.scope).map_err(|_| STORAGE)?;
+            let mut status =
+                query_status_with_checks(&db, args.scope, &expectation).map_err(|_| STORAGE)?;
             status.zero_results += self
                 .recent_stats(current_hour())
                 .iter()
@@ -217,7 +243,7 @@ impl SearchApi {
             return serde_json::to_value(status).map_err(|_| STORAGE);
         };
 
-        let response = search_with_owner_check(&db, &request, |index_db| {
+        let response = search_with_checks(&db, &request, &expectation, |index_db| {
             if owner {
                 let freshness = self
                     .owner_log_freshness
