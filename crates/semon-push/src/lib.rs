@@ -1047,7 +1047,7 @@ impl Client {
             replace: false,
         };
         match self.send(&append)? {
-            Answer::Ok(ack) if ack.length == bytes.len() as u64 => Ok(true),
+            Answer::Ok(ack) if ack.length == bytes => Ok(true),
             Answer::Ok(_) => Ok(false),
             Answer::Conflict(_) => Ok(false),
         }
@@ -3279,8 +3279,8 @@ mod tests {
         assert!(!empty_unchanged[0].replace);
 
         client.push_memory_projects.clear();
-        client.push_memory_files().unwrap();
         let removed_project_start = receiver.len();
+        client.push_memory_files().unwrap();
         let removed_project = receiver.from(removed_project_start);
         assert_eq!(removed_project.len(), 1);
         assert_eq!(
