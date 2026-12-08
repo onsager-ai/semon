@@ -44,8 +44,9 @@ dialog.sh-select-sheet::backdrop { background: rgb(0 0 0 / .35); }
 .sh-select-sheet .sh-select-check { left: 14px; width: 16px; height: 16px; }
 .sh-select-sheet .sh-select-empty { padding: 14px 16px calc(14px + env(safe-area-inset-bottom, 0px)); font-size: 15px; }
 
-/* Shared modal sheets: the page stays at its offset; each modal owns its scroll body. */
-html.ui-sheet-open, html.ui-sheet-open body { overflow: hidden; overscroll-behavior: none; }
+/* Lock the viewport only. Clipping the 100%-height body removes its overflowing
+   content from the document's scroll range and resets the page offset to zero. */
+html.ui-sheet-open { overflow: hidden; overscroll-behavior: none; }
 [data-ui-sheet-handle] { display: none; }
 @media (max-width: 760px) {
   [data-ui-sheet-handle] { position: absolute; top: 0; left: 50%; z-index: 1; display: flex; justify-content: center; align-items: flex-start; width: 72px; height: 44px; min-height: 44px; margin: 0 0 0 -36px; padding: 6px 0 0; border: 0; border-radius: 8px; background: transparent; color: var(--ink); touch-action: none; cursor: grab; }

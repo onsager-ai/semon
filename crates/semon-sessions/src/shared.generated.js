@@ -685,10 +685,8 @@ var __semonUIShared = (() => {
   }
 
   // src/lib/sheetDrag.ts
-  var modals = [];
-  var serial = 0;
-  var locks = 0;
-  var scroll = [0, 0];
+  var stateKey = /* @__PURE__ */ Symbol.for("semon.ui.sheetState.v1");
+  var states = globalThis[stateKey] ??= /* @__PURE__ */ new WeakMap();
   function createSheetHandle() {
     const handle = document.createElement("div");
     handle.setAttribute("data-ui-sheet-handle", "");
@@ -697,13 +695,21 @@ var __semonUIShared = (() => {
     return handle;
   }
   function holdModalSheet(dialog, body, close, draggable = true) {
+    const state = states.get(document) ?? {
+      modals: [],
+      serial: 0,
+      locks: 0,
+      scroll: [0, 0]
+    };
+    states.set(document, state);
+    const { modals } = state;
     const mobile = draggable && window.matchMedia("(max-width: 760px)").matches;
-    const geometry = mobile ? new CSSStyleSheet() : null, name = "semon-sheet-" + ++serial;
+    const geometry = mobile ? new CSSStyleSheet() : null, name = "semon-sheet-" + ++state.serial;
     if (geometry) {
       document.adoptedStyleSheets = [...document.adoptedStyleSheets, geometry];
       dialog.classList.add(name);
-      if (locks++ === 0) {
-        scroll = [window.scrollX, window.scrollY];
+      if (state.locks++ === 0) {
+        state.scroll = [window.scrollX, window.scrollY];
         document.documentElement.classList.add("ui-sheet-open");
       }
     }
@@ -823,9 +829,9 @@ var __semonUIShared = (() => {
         document.adoptedStyleSheets = document.adoptedStyleSheets.filter((item) => item !== geometry);
         dialog.classList.remove(name);
         dialog.removeAttribute("data-ui-sheet-settling");
-        if (--locks === 0) {
+        if (--state.locks === 0) {
           document.documentElement.classList.remove("ui-sheet-open");
-          window.scrollTo(...scroll);
+          window.scrollTo(...state.scroll);
         }
       }
     }
@@ -843,9 +849,9 @@ var __semonUIShared = (() => {
     "max-height",
     "max-width"
   ];
-  var serial2 = 0;
+  var serial = 0;
   function createMeasuredLayout() {
-    const sheet2 = new CSSStyleSheet(), prefix = "semon-geometry-" + ++serial2 + "-";
+    const sheet2 = new CSSStyleSheet(), prefix = "semon-geometry-" + ++serial + "-";
     const rules = /* @__PURE__ */ new Map();
     let disposed = false;
     document.adoptedStyleSheets = [...document.adoptedStyleSheets, sheet2];
@@ -902,14 +908,14 @@ var __semonUIShared = (() => {
       }
     );
   }
-  var serial3 = 0;
+  var serial2 = 0;
   var sheet = null;
   var pendingOpen = null;
   var swallow = 0;
   var installed2 = false;
   var phone = () => window.matchMedia("(max-width: 760px)").matches;
   function createSelect(config = {}) {
-    const n3 = ++serial3, listId = "sh-select-list-" + n3, labelId = "sh-select-label-" + n3, valueId = "sh-select-value-" + n3, label = config.label ?? "", searchAbove = config.searchAbove ?? 8;
+    const n3 = ++serial2, listId = "sh-select-list-" + n3, labelId = "sh-select-label-" + n3, valueId = "sh-select-value-" + n3, label = config.label ?? "", searchAbove = config.searchAbove ?? 8;
     const root = document.createElement("div");
     root.className = "sh-select";
     if (label) root.dataset.label = label;
@@ -1055,11 +1061,11 @@ var __semonUIShared = (() => {
         parts
       );
     }
-    function setActive(next, scroll2 = true) {
+    function setActive(next, scroll = true) {
       active = next;
       paintList();
       paintTrigger();
-      if (scroll2 && active !== null)
+      if (scroll && active !== null)
         document.getElementById(descendant())?.scrollIntoView({ block: "nearest" });
     }
     function settle() {
