@@ -299,9 +299,10 @@ fn digest_fallback_matches_spend_without_changing_catalog_coverage() {
     assert_eq!(actual.exact, 0.0);
     assert_eq!(actual.proxy, 4.0);
     // Subscription turns intentionally price with prompt=0, so the 100k
-    // Haiku threshold does not select the long-context digest rate.
-    let subscription_base = (10.0 * 0.10 + 4.0 * 0.50) / 1_000_000.0;
-    let subscription_long = (10.0 * 0.50 + 4.0 * 2.50) / 1_000_000.0;
+    // Haiku threshold does not select the long-context digest rate. Of the
+    // turn's 10 input tokens, 3 are cached and 7 use the fresh input rate.
+    let subscription_base = (7.0 * 0.10 + 3.0 * 0.01 + 4.0 * 0.50) / 1_000_000.0;
+    let subscription_long = (7.0 * 0.50 + 3.0 * 0.05 + 4.0 * 2.50) / 1_000_000.0;
     assert_eq!(actual.listed, subscription_base);
     assert_ne!(actual.listed, subscription_long);
     db.execute_batch(
@@ -831,6 +832,7 @@ fn thread_spend_preserves_child_units_and_root_overhead() {
     db.execute_batch(FIXTURE).unwrap();
     db.execute_batch(&format!("CREATE VIEW v_price_wide AS {V_PRICE_WIDE_SQL}"))
         .unwrap();
+    // Copy only the native step: the partial turn also has 4 fresh input tokens.
     db.execute_batch("ALTER TABLE fact_t3_run ADD COLUMN started_at TIMESTAMP;
         ALTER TABLE fact_t3_run ADD COLUMN completed_at TIMESTAMP;
         ALTER TABLE fact_t3_run ADD COLUMN status VARCHAR;
@@ -843,7 +845,7 @@ fn thread_spend_preserves_child_units_and_root_overhead() {
             FROM fact_t3_run WHERE run_id = 'new';
         INSERT INTO agg_task_usage SELECT * REPLACE ('root-native' AS native_session_id,
             20 AS input_tokens, 20 AS tokens, epoch_ms(129600001) AS attributed_at,
-            epoch_ms(129600001) AS as_of) FROM agg_task_usage WHERE input_tokens = 4;").unwrap();
+            epoch_ms(129600001) AS as_of) FROM agg_task_usage WHERE NOT is_turn AND input_tokens = 4;").unwrap();
     let request = thread_request(
         86_399_998,
         129_600_003,
