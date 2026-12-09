@@ -770,7 +770,7 @@ var __semonUIShared = (() => {
       }
       if (!gesture || gesture.source !== source || gesture.id !== id) return;
       if (end) {
-        const dismiss = !event.type.endsWith("cancel") && (distance > Math.max(140, dialog.getBoundingClientRect().height * 0.48) || distance > 60 && distance / Math.max(1, now - gesture.at) > 0.8);
+        const dismiss = !event.type.endsWith("cancel") && (distance > Math.max(60, dialog.getBoundingClientRect().height * 0.48) || distance > 60 && distance / Math.max(1, now - gesture.at) > 0.8);
         if (distance > 3 && !event.type.endsWith("cancel")) {
           suppressUntil = now + 500;
           suppressTarget = gesture.target;
@@ -1882,7 +1882,7 @@ globalThis.__semonUIShared = __semonUIShared;
       }
       if (!gesture || gesture.source !== source || gesture.id !== id) return;
       if (end) {
-        const dismiss = !event.type.endsWith("cancel") && (distance > Math.max(140, dialog.getBoundingClientRect().height * 0.48) || distance > 60 && distance / Math.max(1, now - gesture.at) > 0.8);
+        const dismiss = !event.type.endsWith("cancel") && (distance > Math.max(60, dialog.getBoundingClientRect().height * 0.48) || distance > 60 && distance / Math.max(1, now - gesture.at) > 0.8);
         if (distance > 3 && !event.type.endsWith("cancel")) {
           suppressUntil = now + 500;
           suppressTarget = gesture.target;
