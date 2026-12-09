@@ -1,3 +1,4 @@
+import { assertModalBottomSheet } from '../lib/bottom-sheet.mjs';
 import { catalogFilterCheck } from '../catalog-filter-check.mjs';
 // The Analytics and Sessions filters are the shell's Select, not native selects (feat/select-component). The four Selects sit in the
 // filters' sheet, which the Filter button opens (checks/filters.mjs covers the button, the chips and the sheet itself); here the
@@ -163,6 +164,16 @@ export default async function selectCheck(browser) {
         await page.evaluate((y) => scrollTo(0, y), scrolledTo);
       }
 
+      if (phone) {
+        await assertModalBottomSheet(page, {
+          name: 'Filters',
+          sheet: 'dialog.filters-sheet',
+          scrollBody: '.vb',
+          open: () => page.evaluate(() => document.querySelector('.facet-btn').click()),
+          close: () => page.click('.filters-sheet .fdone'),
+        });
+      }
+
       // Open the sheet, then the Repo list. The sheet doesn't move the page either.
       await filterSheet(page);
       const sheetY = await page.evaluate(() => scrollY);
@@ -299,6 +310,33 @@ export default async function selectCheck(browser) {
           " Escape didn't close the list, keep the choice and return focus: " +
           JSON.stringify({ text: s.text, focus: s.focus }),
       );
+
+      if (phone) {
+        await assertModalBottomSheet(page, {
+          name: 'Nested Repo Select',
+          sheet: 'dialog.sh-select-sheet',
+          scrollBody: '.sh-select-list',
+          backgroundScrollTarget: '.filters-sheet .vb',
+          open: async () => {
+            await page.evaluate(
+              (root) => document.querySelector(root + ' .sh-select-trigger').click(),
+              REPO,
+            );
+            await wait(page, true);
+          },
+          close: () => page.click('dialog.sh-select-sheet .sh-select-close'),
+        });
+        await page.waitForFunction(() => !history.state?.shSelect);
+        r.expect(
+          await page.evaluate(
+            () =>
+              document.querySelector('.filters-sheet')?.open &&
+              document.documentElement.classList.contains('ui-sheet-open'),
+          ),
+          key + ' nested drag dismissal released the parent modal lock',
+        );
+        r.expect((await state(page)).focus, key + ' nested drag dismissal lost trigger focus');
+      }
 
       // Choose harbor: the page filters as the native select did, once the sheet is closed.
       const before = await page.evaluate(

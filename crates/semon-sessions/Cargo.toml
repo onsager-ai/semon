@@ -9,13 +9,16 @@ description = "Read-only local Claude Code and Codex session tree."
 [dependencies]
 semon-asi = { path = "../semon-asi" }
 chrono = { version = "0.4.45", default-features = false, features = ["std"] }
+flate2 = { version = "1.1.11", default-features = false, features = ["zlib-rs"] }
 getrandom.workspace = true
 libc.workspace = true
+regex = "1.13.1"
 reqwest.workspace = true
 rusqlite = { workspace = true, features = ["cache", "functions", "hooks", "limits"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json.workspace = true
 sha2 = { workspace = true, features = ["compress"] }
+tempfile = "3.27.0"
 tiny_http.workspace = true
 zstd.workspace = true
 tokio-postgres = { version = "0.7.18", optional = true }

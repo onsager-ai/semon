@@ -1,5 +1,9 @@
 //! Pairing's user service. Commands are injected so tests never contact an init system.
-use std::{env, fs, path::PathBuf, process::Command};
+use std::{
+    env, fs,
+    path::{Path, PathBuf},
+    process::Command,
+};
 
 const UNIT: &str = "semon-push.service";
 const LABEL: &str = "ai.onsager.semon-push";
@@ -17,11 +21,12 @@ struct Service {
     config: PathBuf,
     state: Option<PathBuf>,
     native_environment: Vec<(String, String)>,
+    owner_log_targets: Option<PathBuf>,
     uid: u32,
 }
 
 impl Service {
-    fn current() -> Result<Self, String> {
+    fn current(owner_log_targets: Option<PathBuf>) -> Result<Self, String> {
         let platform = match env::consts::OS {
             "linux" => Platform::Linux,
             "macos" => Platform::Mac,
@@ -42,15 +47,22 @@ impl Service {
             state: env::var_os("XDG_STATE_HOME")
                 .filter(|v| !v.is_empty())
                 .map(PathBuf::from),
-            native_environment: ["CLAUDE_CONFIG_DIR", "CODEX_HOME", "COPILOT_HOME"]
-                .into_iter()
-                .filter_map(|key| {
-                    env::var(key)
-                        .ok()
-                        .filter(|v| !v.is_empty())
-                        .map(|value| (key.into(), value))
-                })
-                .collect(),
+            native_environment: [
+                "CLAUDE_CONFIG_DIR",
+                "CODEX_HOME",
+                "COPILOT_HOME",
+                "SEMON_MAGPIE_ROUTING_DIR",
+                "SEMON_T3_DB",
+            ]
+            .into_iter()
+            .filter_map(|key| {
+                env::var(key)
+                    .ok()
+                    .filter(|v| !v.is_empty())
+                    .map(|value| (key.into(), value))
+            })
+            .collect(),
+            owner_log_targets,
             // SAFETY: getuid has no preconditions.
             uid: unsafe { libc::getuid() },
         })
@@ -93,8 +105,17 @@ impl Service {
                         systemd_quote(&format!("{key}={value}"))
                     ));
                 }
+                let targets = self
+                    .owner_log_targets
+                    .as_ref()
+                    .map_or_else(String::new, |path| {
+                        format!(
+                            " --owner-log-targets {}",
+                            systemd_quote(&path.to_string_lossy()).replace('$', "$$")
+                        )
+                    });
                 format!(
-                    "[Unit]\nDescription=Semon background session sync\n\n[Service]\nExecStart={} push --watch\n{environment}Restart=on-failure\nRestartSec=5\n\n[Install]\nWantedBy=default.target\n",
+                    "[Unit]\nDescription=Semon background session sync\n\n[Service]\nExecStart={} push --watch{targets}\n{environment}Restart=on-failure\nRestartSec=5\n\n[Install]\nWantedBy=default.target\n",
                     systemd_quote(&binary).replace('$', "$$")
                 )
             }
@@ -118,8 +139,17 @@ impl Service {
                     ));
                 }
                 let log = xml(&self.log_path().to_string_lossy());
+                let targets = self
+                    .owner_log_targets
+                    .as_ref()
+                    .map_or_else(String::new, |path| {
+                        format!(
+                            "<string>--owner-log-targets</string><string>{}</string>",
+                            xml(&path.to_string_lossy())
+                        )
+                    });
                 format!(
-                    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict>\n<key>Label</key><string>{LABEL}</string>\n<key>ProgramArguments</key><array><string>{}</string><string>push</string><string>--watch</string></array>\n<key>EnvironmentVariables</key><dict>{environment}</dict>\n<key>RunAtLoad</key><true/>\n<key>KeepAlive</key><true/>\n<key>ThrottleInterval</key><integer>5</integer>\n<key>StandardOutPath</key><string>{log}</string>\n<key>StandardErrorPath</key><string>{log}</string>\n</dict></plist>\n",
+                    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict>\n<key>Label</key><string>{LABEL}</string>\n<key>ProgramArguments</key><array><string>{}</string><string>push</string><string>--watch</string>{targets}</array>\n<key>EnvironmentVariables</key><dict>{environment}</dict>\n<key>RunAtLoad</key><true/>\n<key>KeepAlive</key><true/>\n<key>ThrottleInterval</key><integer>5</integer>\n<key>StandardOutPath</key><string>{log}</string>\n<key>StandardErrorPath</key><string>{log}</string>\n</dict></plist>\n",
                     xml(&binary)
                 )
             }
@@ -245,21 +275,30 @@ fn start_message(
                 service.log_path().display()
             ),
         },
-        Err(error) => foreground_message(&service.binary, &error),
+        Err(error) => foreground_message(
+            &service.binary,
+            service.owner_log_targets.as_deref(),
+            &error,
+        ),
     }
 }
 
-fn foreground_message(binary: &std::path::Path, error: &str) -> String {
-    let quoted = format!("'{}'", binary.to_string_lossy().replace('\'', "'\\''"));
+fn foreground_message(binary: &Path, owner_log_targets: Option<&Path>, error: &str) -> String {
+    let quote = |path: &Path| format!("'{}'", path.to_string_lossy().replace('\'', "'\\''"));
+    let binary = quote(binary);
+    let targets = owner_log_targets.map_or_else(String::new, |path| {
+        format!(" --owner-log-targets {}", quote(path))
+    });
     let error = error.split_whitespace().collect::<Vec<_>>().join(" ");
-    format!("Background sync is not running ({error}); run: {quoted} push --watch")
+    format!("Background sync is not running ({error}); run: {binary} push --watch{targets}")
 }
 
-pub fn start() {
-    let message = match Service::current() {
+pub fn start(owner_log_targets: Option<PathBuf>) {
+    let message = match Service::current(owner_log_targets.clone()) {
         Ok(service) => start_message(&service, &mut command),
         Err(error) => foreground_message(
             &env::current_exe().unwrap_or_else(|_| PathBuf::from("semon")),
+            owner_log_targets.as_deref(),
             &error,
         ),
     };
@@ -267,7 +306,7 @@ pub fn start() {
 }
 
 pub fn stop() -> Result<(), String> {
-    Service::current()?.remove(&mut command)
+    Service::current(None)?.remove(&mut command)
 }
 
 #[cfg(test)]
@@ -282,8 +321,24 @@ mod tests {
             config: root.join("xdg-config"),
             state: Some(root.join("xdg-state")),
             native_environment: vec![("CODEX_HOME".into(), "/custom/codex".into())],
+            owner_log_targets: None,
             uid: 1001,
         }
+    }
+
+    #[test]
+    fn owner_log_path_is_passed_as_a_service_argument() {
+        let mut service = service(Path::new("/fixture"), Platform::Linux);
+        service.owner_log_targets = Some("/fixture/a & b.json".into());
+        assert!(
+            service
+                .render()
+                .contains("push --watch --owner-log-targets \"/fixture/a & b.json\"")
+        );
+        service.platform = Platform::Mac;
+        assert!(service.render().contains(
+            "<string>--owner-log-targets</string><string>/fixture/a &amp; b.json</string>"
+        ));
     }
 
     fn record(calls: &mut Vec<String>, program: &str, args: &[&str]) {

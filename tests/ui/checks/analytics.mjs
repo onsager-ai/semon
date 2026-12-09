@@ -4,6 +4,7 @@
 // outside the current observation day) counts in 7 d and 30 d and not in 24 h. Every range is shot at 390 and 1280, light and dark, into
 // out/analytics/. A request that fails (500, 409) keeps the last answer drawn under a message, asks again only every 10 s
 // while it fails, and a 304 or 200 clears it.
+import { assertModalBottomSheet } from '../lib/bottom-sheet.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { served, data, reporter, overflow, pickFilter, goto, settled, ENV } from '../lib.mjs';
@@ -146,6 +147,20 @@ export default async function analyticsCheck(browser) {
       };
     });
     await page.click('dialog.analytics-slice button[aria-label="Close"]');
+    if (size === 'phone') {
+      await assertModalBottomSheet(page, {
+        name: 'Analytics slice',
+        sheet: 'dialog.analytics-slice',
+        scrollBody: '.panel-b',
+        open: async () => {
+          await page.waitForFunction(() => !history.state?.sheet);
+          await hit.dispatchEvent('click');
+          await page.waitForSelector('dialog.analytics-slice[open]');
+        },
+        close: () => page.click('dialog.analytics-slice button[aria-label="Close"]'),
+      });
+      await page.waitForFunction(() => !history.state?.sheet);
+    }
 
     const repoRow = page.locator('.analytics-row[data-breakdown="repo"][data-key="harbor"]');
     record.repoRow = await repoRow.count();

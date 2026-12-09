@@ -1,4 +1,5 @@
 import { render } from 'preact';
+import { createSheetHandle, holdModalSheet } from './sheetDrag';
 
 export interface PanelOptions {
   title: string;
@@ -56,7 +57,8 @@ export function createPanelChrome(options: PanelOptions, host: PanelHost): Panel
   body.className = 'panel-b';
   body.tabIndex = -1;
   let disposed = false,
-    shown = false;
+    shown = false,
+    release = () => {};
   const close = () => {
     if (!disposed && dialog.open) destroy();
   };
@@ -67,23 +69,9 @@ export function createPanelChrome(options: PanelOptions, host: PanelHost): Panel
     close();
   };
   render(<PanelHeader heading={options.title} sub={options.sub} close={close} />, header);
+  if (!dialog.classList.contains('full')) dialog.append(createSheetHandle());
   dialog.append(header, body);
   document.body.append(dialog);
-  const hold = (event: Event) => {
-    if (!dialog.isConnected) {
-      destroy();
-      return;
-    }
-    if (!dialog.open) return;
-    // Nested shared select sheets own their own scroll boundary.
-    if (event.target instanceof Element && event.target.closest('dialog') !== dialog) return;
-    if (
-      !(event.target instanceof Node) ||
-      !body.contains(event.target) ||
-      body.scrollHeight <= body.clientHeight + 1
-    )
-      event.preventDefault();
-  };
   const backdrop = (event: MouseEvent) => {
     if (event.target === dialog) close();
   };
@@ -93,8 +81,7 @@ export function createPanelChrome(options: PanelOptions, host: PanelHost): Panel
     dialog.removeEventListener('click', backdrop);
     dialog.removeEventListener('cancel', cancel);
     dialog.removeEventListener('close', destroy);
-    for (const type of ['wheel', 'touchmove'])
-      document.removeEventListener(type, hold, { capture: true });
+    release();
     if (dialog.open) dialog.close();
     render(null, header);
     dialog.remove();
@@ -111,8 +98,7 @@ export function createPanelChrome(options: PanelOptions, host: PanelHost): Panel
       if (disposed || shown || !dialog.isConnected) return;
       dialog.showModal();
       shown = true;
-      for (const type of ['wheel', 'touchmove'])
-        document.addEventListener(type, hold, { capture: true, passive: false });
+      release = holdModalSheet(dialog, body, close, !dialog.classList.contains('full'));
       body.focus({ preventScroll: true });
       host.opened();
     },

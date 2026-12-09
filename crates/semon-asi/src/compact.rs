@@ -18,9 +18,15 @@
 //! Output files hold at most `level1_max_bytes`, footer included. Oversized row
 //! groups are subdivided; a single row larger than the cap is an error.
 
+use std::borrow::Cow;
+use std::cmp::Reverse;
 use std::collections::HashSet;
-use std::fs;
+use std::fs::{self, File, OpenOptions};
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use arrow::array::{BooleanArray, TimestampMillisecondArray, UInt32Array};
 use arrow::compute::{concat_batches, filter_record_batch, max, min, take_record_batch};
@@ -28,9 +34,15 @@ use arrow::datatypes::SchemaRef;
 use arrow::record_batch::RecordBatch;
 
 use crate::error::{Error, Result};
-use crate::parquet_io::{OutFile, Written, int_column, read_batches, string_column};
-use crate::schema::{GEN_COLUMN, Kind, SESSION_COLUMN, TABLES, Table};
-use crate::store::{Clock, FileEntry, Staged, Store, discard_uncommitted, sync_parents};
+use crate::parquet_io::{OutFile, Written, int_column, read_batches, string_column, visit_batches};
+use crate::schema::{
+    FACT_LABEL, GEN_COLUMN, PartitionKind, SESSION_COLUMN, TABLES, Table, UNKNOWN_DT, dt_from_ms,
+};
+use crate::store::{
+    ANALYTICS_DIR, Clock, FileEntry, LivePartition, LockGuard, Manifest, PartitionManifest,
+    RETIREMENT_DELAY_MS, Store, WriterLock, checked_path, commit_manifest, discard_uncommitted,
+    read_manifest_in, read_partition, read_partition_live, sync_dir, write_partition,
+};
 
 /// Room kept for the Parquet footer: a base, plus a share per row group.
 const FOOTER_BASE_BYTES: u64 = 64 * 1024;
@@ -40,6 +52,7 @@ const FOOTER_PER_GROUP_BYTES: u64 = 16 * 1024;
 pub struct CompactionPolicy {
     /// Merge level-0 files once a table has more than this many.
     pub level0_max_files: usize,
+    pub cold_partition_max_files: usize,
     /// No output file is larger than this, footer included (see the module docs).
     pub level1_max_bytes: u64,
     /// Rewrite a level-1 file when more than this share of its rows is dead.
@@ -53,7 +66,8 @@ pub struct CompactionPolicy {
 impl Default for CompactionPolicy {
     fn default() -> Self {
         Self {
-            level0_max_files: 32,
+            level0_max_files: 16,
+            cold_partition_max_files: 1,
             level1_max_bytes: 128 * 1024 * 1024,
             dead_row_percent: 30,
             chunk_rows: 4096,
@@ -63,223 +77,548 @@ impl Default for CompactionPolicy {
 }
 
 impl<C: Clock> Store<C> {
-    /// Compacts every table that needs it into one new generation, and returns its
-    /// number, or `None` when there was nothing to do. A run handles a bounded
-    /// amount of input; call again while it returns a generation to finish.
     pub fn compact(&mut self, policy: &CompactionPolicy) -> Result<Option<u64>> {
-        discard_uncommitted(&self.analytics, self.manifest.generation)?;
-        if self.count_unknown_dead_rows(policy)? {
-            return Ok(Some(self.manifest.generation));
-        }
-        let generation = self.manifest.generation + 1;
-        let mut dropped: HashSet<String> = HashSet::new();
-        let mut added: Vec<FileEntry> = Vec::new();
-        for table in TABLES.iter().copied().chain([&crate::provenance::TABLE]) {
-            if table.kind == Kind::Dimension {
-                continue;
-            }
-            let inputs = self.compaction_inputs(table, policy);
-            if inputs.is_empty() {
-                continue;
-            }
-            added.extend(self.merge(table, &inputs, generation, policy)?);
-            dropped.extend(inputs.into_iter().map(|file| file.path));
-        }
-        if dropped.is_empty() {
+        self.compact_with_progress(policy, || false, || {})
+    }
+
+    /// Compact from the writer's pinned snapshot. A run is bounded to one table and date.
+    pub fn compact_with_progress(
+        &mut self,
+        policy: &CompactionPolicy,
+        cancelled: impl Fn() -> bool,
+        mut on_progress: impl FnMut(),
+    ) -> Result<Option<u64>> {
+        let mut proceed = || tick(&cancelled, &mut on_progress);
+        let today = dt_from_ms(Some(self.now_ms()));
+        let Some(plan) = select(
+            &self.analytics,
+            &self.manifest,
+            self.partitions.values().cloned().map(Ok),
+            |dt| Ok(Cow::Borrowed(self.partition_live(dt))),
+            &today,
+            policy,
+            &mut proceed,
+        )?
+        else {
+            return Ok(None);
+        };
+        let staging = Staging::new(&self.analytics)?;
+        let Some(outputs) = stage_outputs(&self.analytics, &staging, &plan, policy, &mut proceed)?
+        else {
+            return Ok(None);
+        };
+        if !proceed() {
             return Ok(None);
         }
-
-        sync_parents(&self.analytics, added.iter().map(|file| file.path.as_str()))?;
-        let mut files: Vec<FileEntry> = self
-            .manifest
-            .files
-            .iter()
-            .filter(|file| !dropped.contains(&file.path))
-            .cloned()
-            .collect();
-        files.extend(added);
+        self.prepare_files()?;
         let mut manifest = self.manifest.clone();
-        manifest.generation = generation;
-        let dropped = self.dropped_paths(&files, manifest.live_map.as_deref());
-        manifest.files = files;
-        self.install(Staged {
-            manifest,
-            live: None,
-            dropped,
-        })?;
+        let (partition, dropped) =
+            install_outputs(&self.analytics, &staging, &mut manifest, plan, outputs)?;
+        let generation = manifest.generation;
+        let staged = self.compaction_stage(manifest, partition, dropped)?;
+        self.install(staged)?;
         Ok(Some(generation))
     }
+}
 
-    /// Counts dead rows of the level-1 files whose count a publication invalidated,
-    /// and records them. Files with a known count are not read.
-    fn count_unknown_dead_rows(&mut self, policy: &CompactionPolicy) -> Result<bool> {
-        let mut manifest = self.manifest.clone();
-        let mut changed = false;
+/// Read and merge one dirty table partition without writer ownership. Commit only
+/// if its partition version (or the label file list) still matches the pinned input.
+pub fn compact_off_lock(
+    root: &Path,
+    clock: &impl Clock,
+    policy: &CompactionPolicy,
+    lock_wait: Duration,
+    cancelled: impl Fn() -> bool,
+    mut on_progress: impl FnMut(),
+) -> Result<Option<u64>> {
+    let analytics = root.join(ANALYTICS_DIR);
+    let Some(snapshot) = read_manifest_in(&analytics)? else {
+        return Ok(None);
+    };
+    let today = dt_from_ms(Some(clock.now_ms()));
+    let mut proceed = || tick(&cancelled, &mut on_progress);
+    let partitions = snapshot
+        .partitions
+        .iter()
+        .map(|(dt, reference)| read_partition(&analytics, snapshot.generation, dt, reference));
+    let Some(plan) = select(
+        &analytics,
+        &snapshot,
+        partitions,
+        |dt| {
+            read_partition_live(
+                &analytics,
+                snapshot.generation,
+                dt,
+                &snapshot.partitions[dt],
+            )
+            .map(Cow::Owned)
+        },
+        &today,
+        policy,
+        &mut proceed,
+    )?
+    else {
+        return Ok(None);
+    };
+    let staging = Staging::new(&analytics)?;
+    let Some(outputs) = stage_outputs(&analytics, &staging, &plan, policy, &mut proceed)? else {
+        return Ok(None);
+    };
+    if !proceed() {
+        return Ok(None);
+    }
+    let lock = match WriterLock::acquire_with_wait_until(root, lock_wait, &cancelled) {
+        Err(Error::Io(error)) if error.kind() == ErrorKind::Interrupted && cancelled() => {
+            return Ok(None);
+        }
+        result => result?,
+    };
+    if cancelled() {
+        return Ok(None);
+    }
+    let Some(mut current) = read_manifest_in(&analytics)? else {
+        return Ok(None);
+    };
+    discard_uncommitted(&analytics, &current)?;
+    let matches = match &plan.partition {
+        Some(partition) => current
+            .partitions
+            .get(&partition.dt)
+            .is_some_and(|reference| reference == &snapshot.partitions[&partition.dt]),
+        None => snapshot
+            .files_of(FACT_LABEL.name)
+            .eq(current.files_of(FACT_LABEL.name)),
+    };
+    if !matches {
+        return Ok(None);
+    }
+    let (partition, mut dropped) =
+        install_outputs(&analytics, &staging, &mut current, plan, outputs)?;
+    if let Some(partition) = partition {
+        let previous = &current.partitions[&partition.dt];
+        let reference = write_partition(&analytics, &partition, previous.live_map.clone())?;
+        dropped.push(previous.manifest_path.clone());
+        current.partitions.insert(partition.dt, reference);
+    }
+    for path in dropped {
+        current.unpublished.entry(path).or_default();
+    }
+    commit_manifest(&analytics, &current)?;
+    if current.unpublished.values().any(Option::is_none) {
+        // Start the grace period after the replacement manifest is visible.
+        current.stamp_unpublished_at(clock.now_ms());
+        commit_manifest(&analytics, &current)?;
+    }
+    drop(lock);
+    Ok(Some(current.generation))
+}
+
+fn tick(cancelled: &impl Fn() -> bool, on_progress: &mut impl FnMut()) -> bool {
+    if cancelled() {
+        return false;
+    }
+    on_progress();
+    !cancelled()
+}
+
+struct Plan {
+    table: &'static Table,
+    partition: Option<PartitionManifest>,
+    live: Option<LivePartition>,
+    inputs: Vec<FileEntry>,
+}
+
+fn select<'a>(
+    analytics: &Path,
+    manifest: &Manifest,
+    partitions: impl Iterator<Item = Result<PartitionManifest>>,
+    load_live: impl Fn(&str) -> Result<Cow<'a, LivePartition>>,
+    today: &str,
+    policy: &CompactionPolicy,
+    proceed: &mut impl FnMut() -> bool,
+) -> Result<Option<Plan>> {
+    let inputs = choose_inputs(manifest.files_of(FACT_LABEL.name), false, policy);
+    if !inputs.is_empty() && proceed() {
+        return Ok(Some(Plan {
+            table: &FACT_LABEL,
+            partition: None,
+            live: None,
+            inputs,
+        }));
+    }
+    let mut manifests = Vec::new();
+    let mut candidates = Vec::new();
+    for partition in partitions {
+        if !proceed() {
+            return Ok(None);
+        }
+        let partition = partition?;
+        for table in TABLES
+            .iter()
+            .copied()
+            .chain([&crate::provenance::TABLE])
+            .filter(|table| table.uses_live_map())
+        {
+            let mut level0 = 0;
+            let mut present = false;
+            for file in partition
+                .files
+                .iter()
+                .filter(|file| file.table == table.name)
+            {
+                present = true;
+                level0 += usize::from(file.level == 0);
+            }
+            if present {
+                candidates.push((manifests.len(), table, level0));
+            }
+        }
+        manifests.push(partition);
+    }
+
+    // Rank from manifest metadata before reading live maps or Parquet. A
+    // recurring cold merge must yield to a table over the level-0 threshold.
+    candidates.sort_unstable_by_key(|&(index, table, level0)| {
+        (Reverse(level0), &manifests[index].dt, table.name)
+    });
+    for (index, table, level0) in candidates {
+        if !proceed() {
+            return Ok(None);
+        }
+        let partition = &mut manifests[index];
+        let cold = partition.dt != UNKNOWN_DT && partition.dt.as_str() < today;
+        let mut files: Vec<_> = partition
+            .files
+            .iter_mut()
+            .filter(|file| file.table == table.name)
+            .collect();
+        let cold_merge = cold
+            && files.len() > policy.cold_partition_max_files
+            && (level0 != 0
+                || (files.iter().map(|file| file.memory).sum::<u64>() <= policy.max_input_bytes
+                    && files.iter().map(|file| file.bytes).sum::<u64>()
+                        <= policy.level1_max_bytes));
+        let mut live = None;
+        let mut counted = false;
         let mut memory = 0u64;
-        for file in &mut manifest.files {
-            let session_table = file.table == crate::provenance::TABLE.name
-                || TABLES
-                    .iter()
-                    .any(|table| table.name == file.table && table.kind == Kind::Session);
-            if file.level == 1 && session_table && file.dead.is_none() {
-                if changed && memory.saturating_add(file.memory) > policy.max_input_bytes {
+        if !cold_merge {
+            for file in files
+                .iter_mut()
+                .filter(|file| file.level == 1 && file.dead.is_none())
+            {
+                if counted && memory.saturating_add(file.memory) > policy.max_input_bytes {
                     break;
                 }
-                file.dead = Some(self.dead_rows(file)?);
-                memory = memory.saturating_add(file.memory);
-                changed = true;
-            }
-        }
-        if changed {
-            self.install(Staged {
-                manifest,
-                live: None,
-                dropped: Vec::new(),
-            })?;
-        }
-        Ok(changed)
-    }
-
-    fn compaction_inputs(&self, table: &Table, policy: &CompactionPolicy) -> Vec<FileEntry> {
-        let mut candidates: Vec<&FileEntry> = Vec::new();
-        let mut level0: Vec<&FileEntry> = self
-            .manifest
-            .files_of(table.name)
-            .filter(|file| file.level == 0)
-            .collect();
-        if level0.len() > policy.level0_max_files {
-            level0.sort_by_key(|file| file.generation);
-            candidates.extend(level0);
-        }
-        if table.kind == Kind::Session {
-            let level1: Vec<&FileEntry> = self
-                .manifest
-                .files_of(table.name)
-                .filter(|file| file.level == 1)
-                .collect();
-            let dirty: Vec<bool> = level1
-                .iter()
-                .map(|file| dead_of(file) * 100 > file.rows * policy.dead_row_percent)
-                .collect();
-            for (index, file) in level1.iter().enumerate() {
-                let next_to_dirty = (index > 0 && dirty[index - 1])
-                    || dirty.get(index + 1).copied().unwrap_or(false);
-                if dirty[index] || (dead_of(file) > 0 && next_to_dirty) {
-                    candidates.push(file);
+                if !proceed() {
+                    return Ok(None);
                 }
-            }
-        }
-        let mut inputs: Vec<FileEntry> = Vec::new();
-        let mut memory = 0;
-        for file in candidates {
-            if !inputs.is_empty() && memory + file.memory > policy.max_input_bytes {
-                break;
-            }
-            memory += file.memory;
-            inputs.push(file.clone());
-        }
-        inputs
-    }
-
-    fn dead_rows(&self, file: &FileEntry) -> Result<u64> {
-        let path = self.analytics.join(&file.path);
-        let mut dead = 0;
-        for batch in read_batches(&path, Some(&[SESSION_COLUMN, GEN_COLUMN]))? {
-            dead += self
-                .live_flags(&batch)?
-                .iter()
-                .filter(|live| !**live)
-                .count() as u64;
-        }
-        Ok(dead)
-    }
-
-    /// Whether each row's `(session_uid, _gen)` is in the live map.
-    fn live_flags(&self, batch: &RecordBatch) -> Result<Vec<bool>> {
-        let sessions = string_column(batch, SESSION_COLUMN)?;
-        let generations = int_column(batch, GEN_COLUMN)?;
-        Ok((0..batch.num_rows())
-            .map(|row| self.live.get(sessions.value(row)) == Some(&generations.value(row)))
-            .collect())
-    }
-
-    /// Copies the live rows of `inputs` into new level-1 files, sorted by namespace
-    /// and start time.
-    fn merge(
-        &self,
-        table: &Table,
-        inputs: &[FileEntry],
-        generation: u64,
-        policy: &CompactionPolicy,
-    ) -> Result<Vec<FileEntry>> {
-        let schema: SchemaRef = Arc::new(table.file_schema());
-        let mut batches = Vec::new();
-        for file in inputs {
-            for batch in read_batches(&self.analytics.join(&file.path), None)? {
-                let batch = if table.kind == Kind::Session {
-                    let live = BooleanArray::from(self.live_flags(&batch)?);
-                    filter_record_batch(&batch, &live)?
-                } else {
-                    batch
+                if live.is_none() {
+                    live = Some(load_live(&partition.dt)?);
+                }
+                let Some(dead) = count_dead(
+                    analytics,
+                    file,
+                    table,
+                    live.as_deref().expect("loaded partition"),
+                    proceed,
+                )?
+                else {
+                    return Ok(None);
                 };
-                batches.push(batch);
+                file.dead = Some(dead);
+                counted = true;
+                memory = memory.saturating_add(file.memory);
             }
         }
-        let merged = concat_batches(&schema, &batches)?;
-        drop(batches);
-        if merged.num_rows() == 0 {
-            return Ok(Vec::new());
+        let inputs = choose_inputs(files.iter().map(|file| &**file), cold_merge, policy);
+        if !inputs.is_empty() || counted {
+            let live = if inputs.is_empty() {
+                None
+            } else {
+                Some(match live {
+                    Some(live) => live.into_owned(),
+                    None => load_live(&partition.dt)?.into_owned(),
+                })
+            };
+            return Ok(Some(Plan {
+                table,
+                partition: Some(manifests.swap_remove(index)),
+                live,
+                inputs,
+            }));
         }
-        let order = UInt32Array::from(sort_order(table, &merged)?);
-        let sorted = take_record_batch(&merged, &order)?;
-        drop(merged);
+    }
+    Ok(None)
+}
 
-        fs::create_dir_all(self.analytics.join(table.name))?;
-        let total = sorted.num_rows();
-        let step = policy.chunk_rows.max(1);
-        let mut groups: Vec<(usize, usize)> = (0..total)
-            .step_by(step)
-            .map(|offset| (offset, step.min(total - offset)))
-            .collect();
-        let mut outputs = Vec::new();
-        let mut next = 0;
-        while next < groups.len() {
-            let path = format!("{}/g{generation}-{}.parquet", table.name, outputs.len());
-            let run = WriteRun {
-                path: self.analytics.join(&path),
-                schema: &schema,
-                sorted: &sorted,
-                groups: &groups[next..],
-                cap: policy.level1_max_bytes,
+fn choose_inputs<'a>(
+    files: impl Iterator<Item = &'a FileEntry>,
+    cold_merge: bool,
+    policy: &CompactionPolicy,
+) -> Vec<FileEntry> {
+    let (mut level0, level1): (Vec<_>, Vec<_>) = files.partition(|file| file.level == 0);
+    if !cold_merge && level0.len() <= policy.level0_max_files {
+        level0.clear();
+    }
+    level0.sort_by_key(|file| file.generation);
+    let dirty = |file: &FileEntry| {
+        dead_of(file).saturating_mul(100) > file.rows.saturating_mul(policy.dead_row_percent)
+    };
+    level0.extend(level1.iter().enumerate().filter_map(|(index, &file)| {
+        let nearby = index
+            .checked_sub(1)
+            .and_then(|i| level1.get(i))
+            .is_some_and(|f| dirty(f))
+            || level1.get(index + 1).is_some_and(|f| dirty(f));
+        (cold_merge || dirty(file) || (dead_of(file) > 0 && nearby)).then_some(file)
+    }));
+    let mut inputs = Vec::new();
+    let mut memory = 0u64;
+    for file in level0 {
+        memory = memory.saturating_add(file.memory);
+        if !inputs.is_empty() && memory > policy.max_input_bytes {
+            break;
+        }
+        inputs.push(file.clone());
+    }
+    inputs
+}
+
+fn count_dead(
+    analytics: &Path,
+    file: &FileEntry,
+    table: &Table,
+    live: &LivePartition,
+    proceed: &mut impl FnMut() -> bool,
+) -> Result<Option<u64>> {
+    let mut dead = 0;
+    let mut stopped = false;
+    visit_batches(
+        &checked_path(analytics, &file.path)?,
+        Some(&[SESSION_COLUMN, GEN_COLUMN]),
+        |batch| {
+            if !proceed() {
+                stopped = true;
+            }
+            if !stopped {
+                dead += live_flags(&batch, table, live)?
+                    .into_iter()
+                    .filter(|live| !live)
+                    .count() as u64;
+            }
+            Ok(())
+        },
+    )?;
+    Ok((!stopped).then_some(dead))
+}
+
+fn live_flags(batch: &RecordBatch, table: &Table, live: &LivePartition) -> Result<Vec<bool>> {
+    let sessions = string_column(batch, SESSION_COLUMN)?;
+    let generations = int_column(batch, GEN_COLUMN)?;
+    Ok((0..batch.num_rows())
+        .map(|row| {
+            live.get(sessions.value(row))
+                .and_then(|entry| match table.partition {
+                    PartitionKind::EventTime(_) => entry.event_gen,
+                    PartitionKind::SessionGrain(_) => entry.session_gen,
+                    PartitionKind::None | PartitionKind::DerivedDt => None,
+                })
+                == Some(generations.value(row))
+        })
+        .collect())
+}
+
+fn stage_outputs(
+    analytics: &Path,
+    staging: &Staging,
+    plan: &Plan,
+    policy: &CompactionPolicy,
+    proceed: &mut impl FnMut() -> bool,
+) -> Result<Option<Vec<FileEntry>>> {
+    let schema: SchemaRef = Arc::new(plan.table.file_schema());
+    let mut batches = Vec::new();
+    for file in &plan.inputs {
+        if !proceed() {
+            return Ok(None);
+        }
+        for batch in read_batches(&checked_path(analytics, &file.path)?, None)? {
+            if !proceed() {
+                return Ok(None);
+            }
+            let batch = if let Some(live) = &plan.live {
+                let flags = BooleanArray::from(live_flags(&batch, plan.table, live)?);
+                filter_record_batch(&batch, &flags)?
+            } else {
+                batch
             };
-            let Some((written, taken, low, high)) = run.write()? else {
-                let (offset, len) = groups[next];
-                if len == 1 {
-                    return Err(Error::invalid(
-                        "a single row exceeds the compaction output cap",
-                    ));
-                }
-                let first = len / 2;
-                groups[next] = (offset, first);
-                groups.insert(next + 1, (offset + first, len - first));
-                continue;
-            };
-            next += taken;
-            outputs.push(FileEntry {
-                table: table.name.to_owned(),
+            batches.push(batch);
+        }
+    }
+    let merged = concat_batches(&schema, &batches)?;
+    drop(batches);
+    if merged.num_rows() == 0 {
+        return Ok(Some(Vec::new()));
+    }
+    let order = UInt32Array::from(sort_order(plan.table, &merged)?);
+    let sorted = take_record_batch(&merged, &order)?;
+    drop(merged);
+    let total = sorted.num_rows();
+    let step = policy.chunk_rows.max(1);
+    let mut groups: Vec<(usize, usize)> = (0..total)
+        .step_by(step)
+        .map(|offset| (offset, step.min(total - offset)))
+        .collect();
+    let mut outputs = Vec::new();
+    let mut next = 0;
+    while next < groups.len() {
+        if !proceed() {
+            return Ok(None);
+        }
+        let path = format!("{}.parquet", outputs.len());
+        let run = WriteRun {
+            path: staging.path.join(&path),
+            schema: &schema,
+            sorted: &sorted,
+            groups: &groups[next..],
+            cap: policy.level1_max_bytes,
+        };
+        let Some((written, taken, low, high)) = run.write()? else {
+            let (offset, len) = groups[next];
+            if len == 1 {
+                return Err(Error::invalid(
+                    "a single row exceeds the compaction output cap",
+                ));
+            }
+            let first = len / 2;
+            groups[next] = (offset, first);
+            groups.insert(next + 1, (offset + first, len - first));
+            continue;
+        };
+        next += taken;
+        outputs.push(FileEntry {
+            table: plan.table.name.to_owned(),
+            path,
+            level: 1,
+            generation: 0,
+            min_row_gen: low as u64,
+            max_row_gen: high as u64,
+            rows: written.rows,
+            bytes: written.bytes,
+            memory: written.memory,
+            dead: Some(0),
+        });
+    }
+    sync_dir(&staging.path)?;
+    Ok(Some(outputs))
+}
+
+fn install_outputs(
+    analytics: &Path,
+    staging: &Staging,
+    manifest: &mut Manifest,
+    mut plan: Plan,
+    outputs: Vec<FileEntry>,
+) -> Result<(Option<PartitionManifest>, Vec<String>)> {
+    let generation = manifest.generation + 1;
+    let mut directory = plan.table.name.to_owned();
+    let files = if let Some(partition) = &mut plan.partition {
+        directory.push_str(&format!("/dt={}", partition.dt));
+        partition.partition_version += 1;
+        &mut partition.files
+    } else {
+        &mut manifest.global_files
+    };
+    let dropped: HashSet<_> = plan.inputs.into_iter().map(|file| file.path).collect();
+    files.retain(|file| !dropped.contains(&file.path));
+    if !outputs.is_empty() {
+        let output_dir = analytics.join(&directory);
+        for mut output in outputs {
+            let path = format!("{directory}/g{generation}-{}", output.path);
+            fs::rename(staging.path.join(&output.path), analytics.join(&path))?;
+            output.path = path;
+            output.generation = generation;
+            files.push(output);
+        }
+        sync_dir(&output_dir)?;
+    }
+    if !dropped.is_empty() {
+        manifest.generation = generation;
+    }
+    Ok((plan.partition, dropped.into_iter().collect()))
+}
+
+const COMPACT_STAGING: &str = ".compact-staging";
+
+struct Staging {
+    path: PathBuf,
+    _lock: LockGuard,
+}
+
+impl Staging {
+    fn new(analytics: &Path) -> Result<Self> {
+        static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+        let parent = analytics.join(COMPACT_STAGING);
+        fs::create_dir_all(&parent)?;
+        loop {
+            let seq = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+            let path = parent.join(format!("pid-{}-{seq}", std::process::id()));
+            match fs::create_dir(&path) {
+                Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
+                result => result?,
+            }
+            let file = File::create(path.join(".lock"))?;
+            return Ok(Self {
                 path,
-                level: 1,
-                generation,
-                min_row_gen: low as u64,
-                max_row_gen: high as u64,
-                rows: written.rows,
-                bytes: written.bytes,
-                memory: written.memory,
-                dead: Some(0),
+                _lock: LockGuard::acquire(file, true)?,
             });
         }
-        Ok(outputs)
     }
+}
+
+impl Drop for Staging {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+pub(crate) fn retire_staging(analytics: &Path) -> Result<()> {
+    let parent = analytics.join(COMPACT_STAGING);
+    let entries = match fs::read_dir(parent) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    for entry in entries {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir()
+            || entry
+                .metadata()?
+                .modified()?
+                .elapsed()
+                .unwrap_or_default()
+                .as_millis()
+                < RETIREMENT_DELAY_MS as u128
+        {
+            continue;
+        }
+        let path = entry.path();
+        let lock = match OpenOptions::new().write(true).open(path.join(".lock")) {
+            Ok(file) => match LockGuard::acquire(file, true) {
+                Ok(lock) => Some(lock),
+                Err(Error::WriterBusy) => continue,
+                Err(error) => return Err(error),
+            },
+            Err(error) if error.kind() == ErrorKind::NotFound => None,
+            Err(error) => return Err(error.into()),
+        };
+        match fs::remove_dir_all(path) {
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            result => result?,
+        }
+        drop(lock);
+    }
+    Ok(())
 }
 
 fn dead_of(file: &FileEntry) -> u64 {
@@ -343,7 +682,7 @@ impl WriteRun<'_> {
 
 /// Row order by namespace (the first UID component), then the table's start time.
 /// Equal keys keep their input order, so a repeated merge is deterministic.
-fn sort_order(table: &Table, batch: &RecordBatch) -> Result<Vec<u32>> {
+pub(crate) fn sort_order(table: &Table, batch: &RecordBatch) -> Result<Vec<u32>> {
     let sessions = match table.column(SESSION_COLUMN) {
         Some(_) => Some(string_column(batch, SESSION_COLUMN)?),
         None => None,
@@ -392,6 +731,7 @@ mod tests {
     fn policy() -> CompactionPolicy {
         CompactionPolicy {
             level0_max_files: 2,
+            cold_partition_max_files: 1,
             level1_max_bytes: u64::MAX,
             dead_row_percent: 30,
             chunk_rows: 2,
@@ -410,7 +750,6 @@ mod tests {
 
     fn levels(store: &Store<Arc<TestClock>>, level: u8) -> Vec<FileEntry> {
         store
-            .manifest()
             .files_of(FACT_STEP.name)
             .filter(|file| file.level == level)
             .cloned()
@@ -425,7 +764,204 @@ mod tests {
     fn publish_range(store: &mut Store<Arc<TestClock>>, range: std::ops::Range<usize>, tag: &str) {
         let names: Vec<String> = range.map(session).collect();
         let sessions: Vec<(&str, usize)> = names.iter().map(|name| (name.as_str(), 1)).collect();
-        store.publish(&update_all(&sessions, tag, 0)).unwrap();
+        let mut update = update(&sessions, tag, 0);
+        update
+            .tables
+            .retain(|item| item.table.name == FACT_STEP.name);
+        store.publish(&update).unwrap();
+    }
+
+    #[test]
+    fn largest_level0_backlog_precedes_cold_merges() {
+        let partition = |dt: &str, level0: u64, level1: u64| PartitionManifest {
+            dt: dt.into(),
+            partition_version: 1,
+            files: (0..level0 + level1)
+                .map(|index| FileEntry {
+                    table: FACT_STEP.name.into(),
+                    path: format!("fact_step/dt={dt}/g{index}.parquet"),
+                    level: u8::from(index >= level0),
+                    generation: index,
+                    min_row_gen: index,
+                    max_row_gen: index,
+                    rows: 1,
+                    bytes: 1,
+                    memory: 1,
+                    dead: Some(0),
+                })
+                .collect(),
+        };
+        let select_dates = |dates: Vec<PartitionManifest>| {
+            select(
+                Path::new(""),
+                &Manifest::empty(),
+                dates.into_iter().map(Ok),
+                |_| Ok(Cow::Owned(LivePartition::new())),
+                "2026-12-06",
+                &policy(),
+                &mut || true,
+            )
+            .unwrap()
+            .unwrap()
+        };
+        let cold = partition("2026-11-30", 1, 1);
+        let plan = select_dates(vec![
+            cold.clone(),
+            partition("2026-12-04", 3, 0),
+            partition("2026-12-05", 4, 0),
+            partition("2026-12-06", 4, 0),
+        ]);
+        assert_eq!(plan.partition.unwrap().dt, "2026-12-05");
+        assert_eq!(plan.inputs.len(), 4);
+
+        let plan = select_dates(vec![
+            cold.clone(),
+            partition("2026-12-05", 3, 0),
+            partition("2026-12-06", 4, 0),
+        ]);
+        assert_eq!(plan.partition.unwrap().dt, "2026-12-06");
+        assert_eq!(plan.inputs.len(), 4);
+
+        let plan = select_dates(vec![cold, partition("2026-12-06", 2, 0)]);
+        assert_eq!(plan.partition.unwrap().dt, "2026-11-30");
+        assert_eq!(plan.inputs.len(), 2);
+    }
+
+    #[test]
+    fn cold_date_converges_without_rereading_clean_partitions() {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = TestClock::new(172_800_000);
+        let mut store = Store::open_with_clock(dir.path(), clock.clone()).unwrap();
+        for suffix in ["a", "b"] {
+            store
+                .publish(&update(&[(&format!("m1/claude/{suffix}"), 1)], suffix, 0))
+                .unwrap();
+        }
+        let uncommitted_generation = store.manifest().generation + 1;
+        let orphan = store
+            .analytics_dir()
+            .join("fact_step/dt=1970-01-01")
+            .join(format!("g{uncommitted_generation}-orphan.parquet"));
+        fs::write(&orphan, b"incomplete").unwrap();
+        drop(store);
+        while compact_off_lock(
+            dir.path(),
+            &clock,
+            &CompactionPolicy::default(),
+            Duration::ZERO,
+            || false,
+            || {},
+        )
+        .unwrap()
+        .is_some()
+        {}
+        assert!(!orphan.exists());
+        READS.with(|reads| reads.set(0));
+        assert_eq!(
+            compact_off_lock(
+                dir.path(),
+                &clock,
+                &CompactionPolicy::default(),
+                Duration::ZERO,
+                || false,
+                || {}
+            )
+            .unwrap(),
+            None
+        );
+        assert_eq!(READS.with(|reads| reads.get()), 0);
+        let store = Store::open_with_clock(dir.path(), clock).unwrap();
+        let unpublished = &store.manifest().unpublished;
+        assert!(!unpublished.is_empty());
+        assert!(unpublished.values().all(|at| *at == Some(store.now_ms())));
+        assert_eq!(levels(&store, 1).len(), 1);
+        assert!(levels(&store, 0).is_empty());
+        assert_eq!(live_steps(&store).len(), 2);
+    }
+
+    #[test]
+    fn concurrent_publish_to_the_compacted_date_defers_installation() {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = TestClock::new(172_800_000);
+        let mut store = Store::open_with_clock(dir.path(), clock.clone()).unwrap();
+        for suffix in ["a", "b"] {
+            store
+                .publish(&update(&[(&format!("m1/claude/{suffix}"), 1)], suffix, 0))
+                .unwrap();
+        }
+        let staging = store.analytics_dir().join(COMPACT_STAGING);
+        drop(store);
+        let mut published = false;
+        let result = compact_off_lock(
+            dir.path(),
+            &clock,
+            &CompactionPolicy::default(),
+            Duration::ZERO,
+            || false,
+            || {
+                if !published
+                    && staging
+                        .read_dir()
+                        .is_ok_and(|mut dirs| dirs.next().is_some())
+                {
+                    let mut writer = Store::open_with_clock(dir.path(), clock.clone()).unwrap();
+                    writer
+                        .publish(&update(&[("m1/claude/a", 2)], "concurrent", 0))
+                        .unwrap();
+                    published = true;
+                }
+            },
+        )
+        .unwrap();
+        assert!(published);
+        assert_eq!(result, None);
+        assert!(staging.read_dir().unwrap().next().is_none());
+        let store = Store::open_with_clock(dir.path(), clock).unwrap();
+        assert!(levels(&store, 1).is_empty());
+        assert_eq!(store.manifest().generation, 3);
+        assert_eq!(live_steps(&store).len(), 3);
+    }
+
+    #[test]
+    fn retirement_keeps_an_active_staging_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = open(dir.path());
+        let active = Staging::new(store.analytics_dir()).unwrap();
+        let old = std::time::SystemTime::now()
+            - Duration::from_millis(RETIREMENT_DELAY_MS as u64 + 1_000);
+        let abandoned = active.path.with_file_name("pid-abandoned");
+        fs::create_dir(&abandoned).unwrap();
+        File::create(abandoned.join(".lock")).unwrap();
+        for path in [&active.path, &abandoned] {
+            File::open(path).unwrap().set_modified(old).unwrap();
+        }
+        store.retire().unwrap();
+        assert!(active.path.is_dir());
+        assert!(!abandoned.exists());
+    }
+
+    #[test]
+    fn cancellation_during_compaction_keeps_the_published_generation() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = open(dir.path());
+        for index in 0..3 {
+            publish_range(&mut store, index..index + 1, &format!("checkpoint-{index}"));
+        }
+        let generation = store.manifest().generation;
+        let ticks = std::cell::Cell::new(0);
+        assert_eq!(
+            store
+                .compact_with_progress(
+                    &policy(),
+                    || ticks.get() >= 5,
+                    || ticks.set(ticks.get() + 1)
+                )
+                .unwrap(),
+            None
+        );
+        assert_eq!(ticks.get(), 5);
+        assert_eq!(store.manifest().generation, generation);
+        assert!(store.compact(&policy()).unwrap().is_some());
     }
 
     #[test]
@@ -446,6 +982,7 @@ mod tests {
             .unwrap();
         assert_eq!(store.compact(&CompactionPolicy::default()).unwrap(), None);
         assert_eq!(store.compact(&policy()).unwrap(), Some(4));
+        assert_eq!(store.compact(&policy()).unwrap(), Some(5));
         assert!(levels(&store, 0).is_empty());
         assert_eq!(levels(&store, 1).len(), 1);
     }
@@ -473,15 +1010,45 @@ mod tests {
         // Labels are append-only: all four publishes' labels stay.
         assert_eq!(before[5].values().sum::<usize>(), 4);
 
-        store.compact(&policy()).unwrap().expect("a generation");
+        while store.compact(&policy()).unwrap().is_some() {}
         assert_eq!(all_rows(&store, &FACT_TABLES), before);
         for table in FACT_TABLES {
-            let files: Vec<_> = store.manifest().files_of(table.name).collect();
+            let files: Vec<_> = store.files_of(table.name).collect();
             assert!(!files.is_empty());
             assert!(files.iter().all(|file| file.level == 1), "{}", table.name);
         }
         let reopened = read_manifest(dir.path()).unwrap().unwrap();
         assert_eq!(&reopened, store.manifest());
+    }
+
+    #[test]
+    fn managed_antigravity_fact_compaction_preserves_live_rows() {
+        use crate::schema::{FACT_ANTIGRAVITY_RUN, FACT_ANTIGRAVITY_TRANSCRIPT_STEP};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = open(dir.path());
+        let tables = [&FACT_ANTIGRAVITY_RUN, &FACT_ANTIGRAVITY_TRANSCRIPT_STEP];
+        let uid = "m1/antigravity/a";
+        for (tag, time) in [("first", 1), ("second", 2), ("current", 3)] {
+            let sessions = [(uid, 2)];
+            let mut update = update(&sessions, tag, time);
+            update.tables.extend(tables.iter().map(|&table| TableBatch {
+                table,
+                batch: sample(table, &sessions, tag, time),
+            }));
+            store.publish(&update).unwrap();
+        }
+        let before = all_rows(&store, &tables);
+        assert!(before.iter().all(|rows| rows.values().sum::<usize>() == 2));
+
+        while store.compact(&policy()).unwrap().is_some() {}
+
+        assert_eq!(all_rows(&store, &tables), before);
+        for table in tables {
+            let files: Vec<_> = store.files_of(table.name).collect();
+            assert_eq!(files.len(), 1, "{}", table.name);
+            assert_eq!(files[0].level, 1, "{}", table.name);
+        }
     }
 
     #[test]
@@ -494,7 +1061,8 @@ mod tests {
                 .publish(&update_all(&[(uid.as_str(), 2)], "x", index as i64))
                 .unwrap();
         }
-        let first = store.compact(&policy()).unwrap().expect("a generation");
+        while store.compact(&policy()).unwrap().is_some() {}
+        let first = store.manifest().generation;
         let manifest = store.manifest().clone();
 
         READS.with(|reads| reads.set(0));
@@ -518,7 +1086,7 @@ mod tests {
         store
             .publish(&update(&[("a/claude/c", 2)], "x", 10))
             .unwrap();
-        store.compact(&policy()).unwrap().expect("a generation");
+        while store.compact(&policy()).unwrap().is_some() {}
 
         let files = levels(&store, 1);
         let batches = read_batches(&store.analytics_dir().join(&files[0].path), None).unwrap();
@@ -543,7 +1111,7 @@ mod tests {
         publish_range(&mut store, 0..40, "x");
         publish_range(&mut store, 40..80, "x");
         publish_range(&mut store, 80..100, "x");
-        store.compact(&wide).unwrap().expect("a generation");
+        while store.compact(&wide).unwrap().is_some() {}
         let merged = levels(&store, 1);
         assert_eq!(merged.len(), 1);
         assert_eq!(merged[0].rows, 100);
@@ -552,7 +1120,7 @@ mod tests {
         publish_range(&mut store, 0..30, "y");
         let generation = store.manifest().generation;
         assert_eq!(store.compact(&wide).unwrap(), Some(generation));
-        assert_eq!(store.compact(&wide).unwrap(), None);
+        while store.compact(&wide).unwrap().is_some() {}
         assert_eq!(store.manifest().generation, generation);
         assert_eq!(levels(&store, 1)[0].path, merged[0].path);
         assert_eq!(levels(&store, 1)[0].dead, Some(30));
@@ -560,14 +1128,13 @@ mod tests {
         // 31 of 100: rewritten, with only live rows.
         publish_range(&mut store, 30..31, "y");
         let before = all_rows(&store, &FACT_TABLES);
-        store.compact(&wide).unwrap().expect("a recount");
         store.compact(&wide).unwrap().expect("a generation");
         let rewritten = levels(&store, 1);
         assert_eq!(rewritten.len(), 1);
         assert_ne!(rewritten[0].path, merged[0].path);
         assert_eq!((rewritten[0].rows, rewritten[0].dead), (69, Some(0)));
         assert_eq!(all_rows(&store, &FACT_TABLES), before);
-        assert_eq!(store.compact(&wide).unwrap(), None);
+        while store.compact(&wide).unwrap().is_some() {}
     }
 
     #[test]
@@ -578,7 +1145,7 @@ mod tests {
             publish_range(&mut store, start..start + 10, "x");
         }
         let split = one_group_per_file(10);
-        store.compact(&split).unwrap().expect("a generation");
+        while store.compact(&split).unwrap().is_some() {}
         let files = levels(&store, 1);
         assert_eq!(files.len(), 3);
 
@@ -588,7 +1155,6 @@ mod tests {
         store.publish(&update_all(&rows, "y", 0)).unwrap();
 
         let before = all_rows(&store, &FACT_TABLES);
-        store.compact(&split).unwrap().expect("a recount");
         store.compact(&split).unwrap().expect("a generation");
         let paths: Vec<String> = levels(&store, 1).into_iter().map(|f| f.path).collect();
         assert!(paths.contains(&files[2].path), "the clean file is kept");
@@ -604,12 +1170,11 @@ mod tests {
         for start in [0, 10, 20] {
             publish_range(&mut store, start..start + 10, "x");
         }
-        store.compact(&one_group_per_file(10)).unwrap();
+        let split = one_group_per_file(10);
+        while store.compact(&split).unwrap().is_some() {}
         publish_range(&mut store, 0..30, "new");
         let before = store
-            .manifest
-            .files
-            .iter()
+            .files()
             .filter(|f| f.level == 1 && f.dead.is_none())
             .count();
         assert!(before > 1);
@@ -619,9 +1184,7 @@ mod tests {
         };
         store.compact(&bounded).unwrap();
         let after = store
-            .manifest
-            .files
-            .iter()
+            .files()
             .filter(|f| f.level == 1 && f.dead.is_none())
             .count();
         assert_eq!(after, before - 1);
@@ -640,8 +1203,7 @@ mod tests {
             ..policy()
         };
 
-        // Each pass takes the oldest file of each table: 6 cycle files become 5, 4, 3
-        // and then 2, which is no longer above the threshold.
+        // Each pass takes one file from the larger step or provenance backlog.
         let mut passes = 0;
         let mut taken = Vec::new();
         while store.compact(&bounded).unwrap().is_some() {
@@ -649,8 +1211,8 @@ mod tests {
             taken.push(levels(&store, 0).len());
             assert!(passes < 10, "compaction does not converge");
         }
-        assert_eq!(passes, 4);
-        assert_eq!(taken, [5, 4, 3, 2]);
+        assert_eq!(passes, 8);
+        assert_eq!(taken, [5, 5, 4, 4, 3, 3, 2, 2]);
         assert_eq!(levels(&store, 1).len(), 4);
         assert_eq!(all_rows(&store, &FACT_TABLES), before);
 
@@ -660,7 +1222,14 @@ mod tests {
         for start in 0..6 {
             publish_range(&mut store, start..start + 1, "x");
         }
-        store.compact(&policy()).unwrap().expect("a generation");
+        store
+            .compact(&policy())
+            .unwrap()
+            .expect("a step generation");
+        store
+            .compact(&policy())
+            .unwrap()
+            .expect("a provenance generation");
         assert_eq!(store.compact(&policy()).unwrap(), None);
     }
 
@@ -752,7 +1321,7 @@ mod tests {
                 .unwrap();
         }
         let inputs = levels(&store, 0);
-        store.compact(&policy()).unwrap().expect("a generation");
+        while store.compact(&policy()).unwrap().is_some() {}
         for file in &inputs {
             assert!(store.manifest().unpublished.contains_key(&file.path));
             assert!(store.analytics_dir().join(&file.path).is_file());

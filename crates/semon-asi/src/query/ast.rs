@@ -30,7 +30,7 @@ fn syntax_error(message: &str) -> Failure {
     )
 }
 
-pub(super) fn check(db: &Connection, sql: &str) -> Result<(), Failure> {
+pub(super) fn check(db: &Connection, sql: &str) -> Result<BTreeSet<String>, Failure> {
     statement_count(sql)?;
     let json = serialize_sql(db, sql)?;
     let value: Value =
@@ -61,7 +61,9 @@ pub(super) fn check(db: &Connection, sql: &str) -> Result<(), Failure> {
     let statement = statements
         .first()
         .ok_or_else(|| Failure::new("sql_syntax", "Empty query", "query"))?;
-    walk(statement, &BTreeSet::new(), 0)
+    let mut tables = BTreeSet::new();
+    walk(statement, &Scope::default(), &mut tables, 0)?;
+    Ok(tables)
 }
 
 // This lexical pass only detects multiple statements and names an obvious
@@ -224,7 +226,7 @@ fn function(value: &Value) -> Result<(), Failure> {
     Ok(())
 }
 
-fn logical_type(value: &Value) -> Result<(), Failure> {
+fn logical_type(value: &Value, tables: &mut BTreeSet<String>) -> Result<(), Failure> {
     fields(value, &["id", "type_info"])?;
     let id = tag(value, "id")?;
     if id == "UNBOUND" {
@@ -236,7 +238,7 @@ fn logical_type(value: &Value) -> Result<(), Failure> {
         {
             return Err(Failure::denied("unbound type metadata"));
         }
-        return walk(&info["expr"], &BTreeSet::new(), 0);
+        return walk(&info["expr"], &Scope::default(), tables, 0);
     }
     if ![
         "NULL",
@@ -283,38 +285,61 @@ fn logical_type(value: &Value) -> Result<(), Failure> {
     Ok(())
 }
 
-/// Context travels down the tree, so CTE names are usable only within their
-/// lexical scope. A CTE declaration is checked just like the outer SELECT.
-fn walk(value: &Value, ctes: &BTreeSet<String>, depth: usize) -> Result<(), Failure> {
+#[derive(Clone, Default)]
+struct Scope {
+    // Keep the existing allowlist's lexical scope. DuckDB binds CTE definitions
+    // in order, so only preceding definitions shadow base tables in a CTE body.
+    allowed: BTreeSet<String>,
+    visible: BTreeSet<String>,
+}
+
+fn walk(
+    value: &Value,
+    scope: &Scope,
+    tables: &mut BTreeSet<String>,
+    depth: usize,
+) -> Result<(), Failure> {
     if depth > 128 {
         return Err(Failure::denied("AST depth"));
     }
     match value {
         Value::Array(values) => {
             for value in values {
-                walk(value, ctes, depth + 1)?;
+                walk(value, scope, tables, depth + 1)?;
             }
             return Ok(());
         }
         Value::Object(_) => (),
         _ => return Ok(()),
     }
-    let mut scope = ctes.clone();
-    if let Some(map) = value.get("cte_map") {
+    let entries = if let Some(map) = value.get("cte_map") {
         fields(map, &["map"])?;
-        if let Some(entries) = map.get("map") {
-            for entry in entries
-                .as_array()
-                .ok_or_else(|| Failure::denied("cte_map"))?
-            {
-                fields(entry, &["key", "value"])?;
-                scope.insert(tag(entry, "key")?.to_ascii_lowercase());
-            }
+        map.get("map")
+            .map(|entries| entries.as_array().ok_or_else(|| Failure::denied("cte_map")))
+            .transpose()?
+            .map_or(&[][..], Vec::as_slice)
+    } else {
+        &[]
+    };
+    let recursive = value["type"].as_str() == Some("RECURSIVE_CTE_NODE");
+    let mut node_scope;
+    let scope = if !entries.is_empty() || recursive {
+        node_scope = scope.clone();
+        for entry in entries {
+            fields(entry, &["key", "value"])?;
+            node_scope
+                .allowed
+                .insert(tag(entry, "key")?.to_ascii_lowercase());
         }
-    }
-    if value["type"].as_str() == Some("RECURSIVE_CTE_NODE") {
-        scope.insert(tag(value, "cte_name")?.to_ascii_lowercase());
-    }
+        if recursive {
+            node_scope
+                .allowed
+                .insert(tag(value, "cte_name")?.to_ascii_lowercase());
+        }
+        &node_scope
+    } else {
+        scope
+    };
     let allowed: &[&str] = if value.get("class").is_some() {
         let class = tag(value, "class")?;
         let ty = tag(value, "type")?;
@@ -471,11 +496,11 @@ fn walk(value: &Value, ctes: &BTreeSet<String>, depth: usize) -> Result<(), Fail
                     &["class", "type", "alias", "query_location", "value"],
                 )?;
                 fields(&value["value"], &["type", "is_null", "value"])?;
-                logical_type(&value["value"]["type"])?;
+                logical_type(&value["value"]["type"], tables)?;
                 return Ok(()); // literal payloads are data, never AST nodes
             }
             "CAST" => {
-                logical_type(&value["cast_type"])?;
+                logical_type(&value["cast_type"], tables)?;
                 &[
                     "class",
                     "type",
@@ -588,9 +613,12 @@ fn walk(value: &Value, ctes: &BTreeSet<String>, depth: usize) -> Result<(), Fail
                 unqualified(value, &["schema_name", "catalog_name"])?;
                 if !TABLES.iter().any(|t| t.name == name)
                     && !SEMANTIC_VIEWS.iter().any(|v| v.name == name)
-                    && !scope.contains(&name)
+                    && !scope.allowed.contains(&name)
                 {
                     return Err(Failure::denied(name));
+                }
+                if !scope.visible.contains(&name) {
+                    tables.insert(name);
                 }
                 &[
                     "type",
@@ -628,15 +656,25 @@ fn walk(value: &Value, ctes: &BTreeSet<String>, depth: usize) -> Result<(), Fail
                 "subquery",
                 "column_name_alias",
             ],
-            "TABLE_FUNCTION" => &[
-                "type",
-                "alias",
-                "sample",
-                "query_location",
-                "function",
-                "column_name_alias",
-                "with_ordinality",
-            ],
+            "TABLE_FUNCTION" => {
+                if let Some(name) = value["function"]["function_name"].as_str()
+                    && (name.eq_ignore_ascii_case("report_activity")
+                        || name.eq_ignore_ascii_case("task_usage_cost")
+                        || name.eq_ignore_ascii_case("spend_usage_cost")
+                        || name.eq_ignore_ascii_case("spend_projected_usage_cost"))
+                {
+                    tables.insert(name.to_ascii_lowercase());
+                }
+                &[
+                    "type",
+                    "alias",
+                    "sample",
+                    "query_location",
+                    "function",
+                    "column_name_alias",
+                    "with_ordinality",
+                ]
+            }
             "EXPRESSION_LIST" => &[
                 "type",
                 "alias",
@@ -671,16 +709,37 @@ fn walk(value: &Value, ctes: &BTreeSet<String>, depth: usize) -> Result<(), Fail
     {
         return Err(Failure::denied("sample/time travel"));
     }
-    for (key, child) in value.as_object().unwrap() {
-        if key == "cast_type" {
-            continue;
+    let mut child_scope;
+    let scope = if !entries.is_empty() {
+        child_scope = scope.clone();
+        for entry in entries {
+            // Match the depth of cte_map -> map -> entry in the generic walker.
+            walk(entry, &child_scope, tables, depth + 3)?;
+            child_scope
+                .visible
+                .insert(tag(entry, "key")?.to_ascii_lowercase());
         }
-        walk(child, &scope, depth + 1)?;
+        &child_scope
+    } else {
+        scope
+    };
+    for (key, child) in value.as_object().unwrap() {
+        match key.as_str() {
+            "cast_type" | "cte_map" => {}
+            "right" if recursive => {
+                let mut recursive_scope = scope.clone();
+                recursive_scope
+                    .visible
+                    .insert(tag(value, "cte_name")?.to_ascii_lowercase());
+                walk(child, &recursive_scope, tables, depth + 1)?;
+            }
+            _ => walk(child, scope, tables, depth + 1)?,
+        }
     }
     Ok(())
 }
 
 #[cfg(test)]
 pub(super) fn check_tree(value: &Value) -> Result<(), Failure> {
-    walk(value, &BTreeSet::new(), 0)
+    walk(value, &Scope::default(), &mut BTreeSet::new(), 0)
 }

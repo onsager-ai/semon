@@ -1,12 +1,18 @@
-//! Runtime-free Index admission and a full scan of committed warehouse input.
+//! Runtime-free Index admission and bounded projection of committed warehouse input.
 
-use std::{collections::BTreeSet, io, path::PathBuf, sync::Arc};
+use std::{
+    cell::RefCell,
+    collections::{BTreeMap, BTreeSet},
+    io,
+    path::{Path, PathBuf},
+};
 
-use semon_asi::historical_prices::HistoricalPrices;
+use semon_asi::{Clock, SystemClock};
 use sha2::{Digest, Sha256};
 
 use crate::{
-    IndexRecovery, Options,
+    IndexRecovery, Options, ProgressControl,
+    events::session_activity::{ActivityStepId, Usage},
     events::{self, FileIndex, Ledger, store},
     facts::{MachineFacts, RepoId},
     model::{ActivityInputs, native_copy_identity},
@@ -14,21 +20,57 @@ use crate::{
 };
 
 use super::{
-    AdmittedBatch, AnalyticsInput, Checkpoint, Connection, Cursor, InputBudget, OpenFlags,
-    OptionalExtension, ParentMethod, Reconciliation, Repo, Role, Session, SessionChange,
-    SessionEvidence, Status, UNKNOWN_REPO_KEY, decode_checkpoint, decode_prices, encode_checkpoint,
-    params, project_compactions, project_session, session_uid,
+    AdmittedBatch, AnalyticsInput, CacheReceipts, Checkpoint, Connection, Cursor, InputBudget,
+    OpenFlags, OptionalExtension, ParentMethod, Reconciliation, Repo, Role, Session, SessionChange,
+    SessionEvidence, Status, UNKNOWN_REPO_KEY, WarehouseVersions, decode_checkpoint,
+    encode_checkpoint,
+    magpie::{CacheUnknown, ReceiptPairs},
+    params, project_compactions, project_session, session_uid, warehouse_delta_cursor_in_bounds,
 };
 
 /// Admit the configured current native logs. Discovery is bounded by sources
 /// and directory entries per page, and source changes use the normal ledger CAS.
 /// A source lost during discovery remains for the next native reconciliation.
 pub fn admit_warehouse(options: &Options, cancelled: impl Fn() -> bool) -> io::Result<()> {
+    admit_warehouse_for(options, "local", cancelled)
+}
+
+/// Admit the configured native logs into the index bound to this source key.
+pub fn admit_warehouse_for(
+    options: &Options,
+    source_key: &str,
+    cancelled: impl Fn() -> bool,
+) -> io::Result<()> {
+    admit_for(options, source_key, || {
+        if cancelled() {
+            Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "Index admission cancelled",
+            ))
+        } else {
+            Ok(())
+        }
+    })
+}
+
+pub fn admit_warehouse_for_with_control(
+    options: &Options,
+    source_key: &str,
+    control: &ProgressControl,
+) -> io::Result<()> {
+    admit_for(options, source_key, || control.check())
+}
+
+fn admit_for(
+    options: &Options,
+    source_key: &str,
+    check: impl Fn() -> io::Result<()>,
+) -> io::Result<()> {
     let options = Options {
         index_recovery: IndexRecovery::Refuse,
         ..options.clone()
     };
-    let namespace = Namespace::new("local").map_err(io::Error::other)?;
+    let namespace = Namespace::new(source_key).map_err(io::Error::other)?;
     admit_namespace(
         &options,
         &namespace,
@@ -36,7 +78,7 @@ pub fn admit_warehouse(options: &Options, cancelled: impl Fn() -> bool) -> io::R
         false,
         false,
         |_, _| Ok(true),
-        cancelled,
+        check,
     )
     .map(|_| ())
 }
@@ -48,18 +90,27 @@ pub(crate) fn admit_namespace(
     include_claude_parent: bool,
     defer_sidecar_changes: bool,
     include: impl Fn(&crate::Input, &std::path::Path) -> io::Result<bool>,
-    cancelled: impl Fn() -> bool,
+    check: impl Fn() -> io::Result<()>,
 ) -> io::Result<BTreeSet<String>> {
-    let _facts_fence = options
-        .facts
-        .as_ref()
-        .map(|_| crate::source_change::SourceLock::acquire(options, "facts", false))
-        .transpose()?;
     let machine = match &options.facts {
-        Some(path) => MachineFacts::Recorded(Box::new(crate::facts::read_facts(path)?)),
+        Some(path) => {
+            let _facts_fence = crate::source_change::SourceLock::acquire(options, "facts", false)?;
+            MachineFacts::Recorded(Box::new(crate::facts::read_facts(path)?))
+        }
         None => MachineFacts::Local,
     };
-    let mut cache = sqlite::open_index(options, namespace).map_err(io::Error::other)?;
+    let mut cache = None;
+    let reader =
+        match store::AdmissionIndex::open(&events::EventCache::path(&options.cache), namespace) {
+            Ok(reader) => reader,
+            // A Viewer with recovery authority still uses the normal scoped
+            // writer path to qualify and, if necessary, recover its store.
+            Err(_) if options.index_recovery.allowed() => {
+                cache = Some(sqlite::open_index(options, namespace).map_err(io::Error::other)?);
+                None
+            }
+            Err(error) => return Err(error),
+        };
     let mut discovery = crate::inputs::Discovery::current_native();
     let projects = options.claude_home.join("projects");
     let in_window = |path: &std::path::Path| {
@@ -77,15 +128,10 @@ pub(crate) fn admit_namespace(
         events::scan_file
     };
     let mut skipped = BTreeSet::new();
+    let mut seen = BTreeSet::new();
     loop {
-        if cancelled() {
-            return Err(io::Error::new(
-                io::ErrorKind::Interrupted,
-                "Index admission cancelled",
-            ));
-        }
+        check()?;
         let page = discovery.next(options, 64, 512)?;
-        let mut seen = BTreeSet::new();
         for input in page.inputs {
             let path = input.full_path(options);
             let claude_top = input.root == crate::InputRoot::Claude
@@ -130,13 +176,39 @@ pub(crate) fn admit_namespace(
                 None
             };
             for path in std::iter::once(path).chain(parent) {
-                if seen.contains(path.to_string_lossy().as_ref()) {
+                check()?;
+                let key = path.to_string_lossy().into_owned();
+                if seen.contains(&key) {
                     continue;
                 }
-                match scan_file(&path, input.root.as_str(), &mut cache, &mut false) {
+                let harness = input.root.as_str();
+                if let Some(reader) = &reader {
+                    match reader.source_current(&path, &key, harness) {
+                        Ok(true) => {
+                            seen.insert(key);
+                            continue;
+                        }
+                        Ok(false) => {}
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                        Err(error) => return Err(error),
+                    }
+                }
+                if cache.is_none() {
+                    cache = Some(sqlite::open_index(options, namespace).map_err(io::Error::other)?);
+                }
+                let cache = cache.as_mut().expect("opened admission writer");
+                let scanned = scan_file(&path, harness, cache, &mut false);
+                check()?;
+                match scanned {
                     Ok(_) => {
                         cache.committed_rebuild_ledger(&path)?;
-                        seen.insert(path.to_string_lossy().into_owned());
+                        if options.facts.is_none() {
+                            let admitted = BTreeSet::from([key.clone()]);
+                            cache.clear_chain_admissions(&admitted);
+                            cache.archive_consumed(options, &admitted);
+                        }
+                        cache.release_published_index(&key);
+                        seen.insert(key);
                     }
                     Err(error)
                         if matches!(
@@ -150,119 +222,442 @@ pub(crate) fn admit_namespace(
                 }
             }
         }
-        if options.facts.is_none() {
-            cache.clear_chain_admissions(&seen);
-            cache.archive_consumed(options, &seen);
-        }
-        cache.release_published_indexes();
         if page.complete {
+            if reader.is_none() && cache.is_none() {
+                // An empty cold store still needs a current schema and binding.
+                sqlite::open_index(options, namespace).map_err(io::Error::other)?;
+            }
             return Ok(skipped);
         }
     }
 }
 
-/// One full inventory over a stable SQLite read snapshot. Open a fresh input
-/// for each one-shot or watch drain. An interrupted inventory may resume at
-/// a matching warehouse boundary.
+/// One inventory or delta over a stable SQLite read snapshot. Open a fresh
+/// input for each drain. A bounded drain keeps its endpoint across invocations.
 pub struct WarehouseAnalyticsInput {
+    control: ProgressControl,
     connection: Connection,
     namespace: String,
+    machine_display_name: Option<String>,
     storage_namespace: Namespace,
     incarnation: String,
     revision: i64,
+    invalidated_at: i64,
     through: i64,
-    table: Arc<crate::pricing::EffectiveTable>,
     options: Options,
     machine: MachineFacts,
-    historical_prices: Option<Arc<HistoricalPrices>>,
+    cache_unknown: CacheUnknown,
+    opened_at_ms: i64,
+    repo_cache: RefCell<BTreeMap<String, Repo>>,
+    bounded_drain: bool,
 }
+
+#[derive(Clone, Copy)]
+enum Drain {
+    Inventory {
+        snapshot: i64,
+        ceiling: i64,
+        before: Option<(i64, Option<i64>)>,
+    },
+    Delta {
+        base: i64,
+        through: i64,
+        before: Option<(i64, i64)>,
+    },
+}
+
+// Resolve the native identity before applying a page boundary. Index the
+// lookup by (harness, native_id) so ranking touches only competing owners.
+const CANONICAL_OWNER: &str = "SELECT candidate.source
+    FROM dim_session candidate INDEXED BY session_native
+    CROSS JOIN warehouse_current current ON current.source=candidate.source
+    CROSS JOIN warehouse_source origin ON origin.source=candidate.source AND origin.origin=?1
+    CROSS JOIN lineage_member member ON member.source=candidate.source
+    CROSS JOIN lineage_group family ON family.id=member.component AND family.owner=candidate.source
+    WHERE candidate.harness=d.harness AND candidate.native_id=d.native_id
+    ORDER BY coalesce(candidate.last_ts,0) DESC,candidate.source DESC LIMIT 1";
 
 impl WarehouseAnalyticsInput {
     /// Open the local Index after admission. `namespace` is the analytics
     /// producer's namespace, distinct from the local Index storage binding.
     pub fn open(options: &Options, namespace: impl Into<String>) -> rusqlite::Result<Self> {
+        Self::open_for(options, namespace, "local")
+    }
+
+    /// Open the index for this storage binding after admission.
+    pub fn open_for(
+        options: &Options,
+        namespace: impl Into<String>,
+        storage_namespace: &str,
+    ) -> rusqlite::Result<Self> {
+        Self::open_for_with_control(
+            options,
+            namespace,
+            storage_namespace,
+            None,
+            ProgressControl::default(),
+        )
+    }
+
+    pub(crate) fn open_for_with_control(
+        options: &Options,
+        namespace: impl Into<String>,
+        storage_namespace: &str,
+        receipt_file: Option<&std::path::Path>,
+        control: ProgressControl,
+    ) -> rusqlite::Result<Self> {
         let index = events::EventCache::path(&options.cache);
+        Self::open_snapshot(
+            &index,
+            options,
+            namespace,
+            storage_namespace,
+            receipt_file,
+            control,
+        )?
+        .ok_or_else(|| {
+            rusqlite::Error::InvalidParameterName("session index is not initialized".to_owned())
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn open_resume_for(
+        options: &Options,
+        namespace: &str,
+        storage_namespace: &str,
+        checkpoint: Option<&str>,
+    ) -> rusqlite::Result<Option<Self>> {
+        Self::open_resume_for_with_control(
+            options,
+            namespace,
+            storage_namespace,
+            None,
+            checkpoint,
+            ProgressControl::default(),
+        )
+    }
+
+    pub(crate) fn open_resume_for_with_control(
+        options: &Options,
+        namespace: &str,
+        storage_namespace: &str,
+        receipt_file: Option<&std::path::Path>,
+        checkpoint: Option<&str>,
+        control: ProgressControl,
+    ) -> rusqlite::Result<Option<Self>> {
+        let Some(saved) = checkpoint.map(decode_checkpoint).transpose()? else {
+            return Ok(None);
+        };
+        // A completed cursor needs fresh native admission before its next
+        // delta can be chosen. Only unfinished drains can postpone admission.
+        if !matches!(
+            saved.cursor,
+            Cursor::Inventory { .. } | Cursor::WarehouseDelta { .. }
+        ) {
+            return Ok(None);
+        }
+        let index = events::EventCache::path(&options.cache);
+        let input = match Self::open_snapshot(
+            &index,
+            options,
+            namespace,
+            storage_namespace,
+            receipt_file,
+            control,
+        ) {
+            Err(error)
+                if error.sqlite_error_code() == Some(rusqlite::ErrorCode::CannotOpen)
+                    && std::fs::symlink_metadata(&index)
+                        .is_err_and(|error| error.kind() == io::ErrorKind::NotFound) =>
+            {
+                return Ok(None);
+            }
+            result => result?,
+        };
+        let Some(input) = input else {
+            return Ok(None);
+        };
+        let input = input.with_bounded_drain(true);
+        Ok(input.resume_bounds(&saved).is_ok().then_some(input))
+    }
+
+    fn open_snapshot(
+        index: &std::path::Path,
+        options: &Options,
+        namespace: impl Into<String>,
+        storage_namespace: &str,
+        receipt_file: Option<&std::path::Path>,
+        control: ProgressControl,
+    ) -> rusqlite::Result<Option<Self>> {
+        // Facts JSON and its authority are published under one fence. Release
+        // the fence before opening the Index, as native admission does. A
+        // missing or fresh Index still takes precedence over a facts error.
+        let recorded_facts = options
+            .facts
+            .as_ref()
+            .map(|path| {
+                let _facts_fence =
+                    crate::source_change::SourceLock::acquire(options, "facts", false)?;
+                crate::facts::source_authority::CurrentSources::open(path)?.read_snapshot()
+            })
+            .transpose();
         let connection = Connection::open_with_flags(
             index,
             OpenFlags::SQLITE_OPEN_READ_ONLY
                 | OpenFlags::SQLITE_OPEN_NO_MUTEX
                 | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )?;
+        control.install_sqlite_progress(&connection)?;
+        connection.busy_timeout(store::BUSY_TIMEOUT)?;
         let storage_namespace =
-            Namespace::new("local").map_err(|_| rusqlite::Error::InvalidQuery)?;
+            Namespace::new(storage_namespace).map_err(|_| rusqlite::Error::InvalidQuery)?;
         connection.execute_batch("BEGIN DEFERRED")?;
-        store::require_current_sql(&connection)?;
+        if !store::current_or_fresh_sql(&connection)? {
+            return Ok(None);
+        }
         sqlite::qualify(&connection, &storage_namespace)
             .map_err(|_| rusqlite::Error::InvalidQuery)?;
-        let (incarnation, revision, through) = connection.query_row(
-            "SELECT (SELECT value FROM meta WHERE key='incarnation'),
-                    coalesce((SELECT max(revision) FROM warehouse_prefix),0),
-                    coalesce((SELECT max(source) FROM warehouse_current),0)",
+        // A paused cursor can still refer to the highest source after it retires.
+        let (incarnation, revision, invalidated_at, through) = connection.query_row(
+            &format!(
+                "SELECT (SELECT value FROM meta WHERE key='incarnation'),
+                        {},
+                        coalesce((SELECT CAST(value AS INTEGER) FROM meta WHERE key='warehouse_analytics_invalidated_at'),0),
+                        coalesce((SELECT max(source) FROM warehouse_source),0)",
+                store::warehouse::ANALYTICS_REVISION
+            ),
             [],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )?;
-        let machine = options
-            .facts
-            .as_ref()
-            .map(|path| crate::facts::source_authority::CurrentSources::open(path)?.read_snapshot())
-            .transpose()
+        let machine = recorded_facts
             .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?
             .map_or(MachineFacts::Local, |facts| {
                 MachineFacts::Recorded(Box::new(facts))
             });
-        Ok(Self {
+        Ok(Some(Self {
+            control,
             connection,
             namespace: namespace.into(),
+            machine_display_name: None,
             storage_namespace,
             incarnation,
             revision,
+            invalidated_at,
             through,
-            table: crate::pricing::snapshot(),
             options: options.clone(),
             machine,
-            historical_prices: None,
-        })
+            cache_unknown: CacheUnknown::for_origin(receipt_file),
+            opened_at_ms: SystemClock.now_ms(),
+            repo_cache: RefCell::new(BTreeMap::new()),
+            bounded_drain: false,
+        }))
     }
 
-    pub(crate) fn with_historical_prices(mut self, prices: Option<Arc<HistoricalPrices>>) -> Self {
-        self.historical_prices = prices;
+    pub(crate) fn with_machine_display_name(mut self, name: Option<String>) -> Self {
+        self.machine_display_name = name;
         self
     }
 
-    fn inventory(&self, after: i64, limit: i64) -> rusqlite::Result<Vec<Owner>> {
-        let mut statement = self.connection.prepare_cached(
+    pub(crate) fn with_bounded_drain(mut self, bounded: bool) -> Self {
+        self.bounded_drain = bounded;
+        self
+    }
+
+    fn versions(&self) -> WarehouseVersions {
+        WarehouseVersions {
+            schema: semon_asi::schema::ASI_SCHEMA_VERSION,
+            targets: semon_asi::Versions {
+                transform: semon_asi::ANALYTICS_TRANSFORM_VERSION,
+                rules: events::session_activity::ACTIVITY_RULES_VERSION,
+            },
+        }
+    }
+
+    fn resume_bounds(&self, saved: &Checkpoint) -> Result<Drain, &'static str> {
+        if saved.namespace != self.namespace {
+            return Err("checkpoint_namespace_mismatch");
+        }
+        if saved.incarnation != self.incarnation {
+            return Err("index_incarnation_mismatch");
+        }
+        if saved.warehouse_versions.as_ref() != Some(&self.versions()) {
+            return Err("warehouse_versions_mismatch");
+        }
+        let valid_revision = |revision| (self.invalidated_at..=self.revision).contains(&revision);
+        let can_resume_page = saved.cache_receipts.pairs().is_some()
+            || saved
+                .cache_receipts
+                .matches_fingerprint(self.cache_unknown.fingerprint());
+        match &saved.cursor {
+            Cursor::Incremental { after } if valid_revision(*after) => Ok(Drain::Delta {
+                base: *after,
+                through: self.revision,
+                before: None,
+            }),
+            Cursor::WarehouseDelta {
+                base,
+                through,
+                after_owner,
+                after_ts,
+                ..
+            } if valid_revision(*base)
+                && *through <= self.revision
+                && warehouse_delta_cursor_in_bounds(
+                    *base,
+                    *through,
+                    *after_owner,
+                    self.through,
+                ) =>
+            {
+                let before = after_ts
+                    .filter(|_| can_resume_page)
+                    .map(|ts| (ts, *after_owner));
+                Ok(Drain::Delta {
+                    base: *base,
+                    through: if before.is_some() {
+                        *through
+                    } else {
+                        self.revision
+                    },
+                    before,
+                })
+            }
+            Cursor::Inventory {
+                snapshot,
+                through,
+                after,
+                last_ts,
+            } if valid_revision(*snapshot) => {
+                if !can_resume_page {
+                    return Err("receipt_fingerprint_mismatch");
+                }
+                if !self.bounded_drain && *snapshot != self.revision {
+                    return Err("inventory_snapshot_changed");
+                }
+                let bounds = || {
+                    let ceiling = through
+                        .strip_prefix("warehouse-source-desc/")?
+                        .strip_suffix("/~")?
+                        .parse::<i64>()
+                        .ok()?;
+                    let inverted = after
+                        .strip_prefix(&inventory_key(ceiling, ""))?
+                        .parse::<i64>()
+                        .ok()?;
+                    let before = i64::MAX.checked_sub(inverted)?;
+                    (before > 0 && before <= ceiling && ceiling <= self.through)
+                        .then_some((ceiling, before))
+                };
+                let (ceiling, before) = bounds().ok_or("inventory_cursor_out_of_bounds")?;
+                Ok(Drain::Inventory {
+                    snapshot: *snapshot,
+                    ceiling,
+                    before: Some((before, *last_ts)),
+                })
+            }
+            Cursor::Replay { .. } => Err("checkpoint_cursor_mismatch"),
+            _ => Err("checkpoint_revision_or_cursor_out_of_bounds"),
+        }
+    }
+
+    fn inventory(
+        &self,
+        before: Option<i64>,
+        ceiling: i64,
+        limit: i64,
+    ) -> rusqlite::Result<Vec<Owner>> {
+        self.inventory_page(ceiling, before.map(|source| (source, None)), false, limit)
+    }
+
+    fn inventory_page(
+        &self,
+        ceiling: i64,
+        before: Option<(i64, Option<i64>)>,
+        newest_first: bool,
+        limit: i64,
+    ) -> rusqlite::Result<Vec<Owner>> {
+        let (upper, last_ts, cursor) = match before {
+            Some((source, Some(last_ts))) => (ceiling, Some(last_ts), source),
+            Some((source, None)) => (source - 1, None, 0),
+            None => (ceiling, None, 0),
+        };
+        let order = if newest_first {
+            "coalesce(d.last_ts,0) DESC,d.source DESC"
+        } else {
+            "d.source DESC"
+        };
+        let mut statement = self.connection.prepare_cached(&format!(
             "SELECT d.source,d.harness,d.native_id,d.lineage,d.parent_id,
-                    coalesce(json_extract(header.metadata,'$.guardian_review'),0)
+                    coalesce(json_extract(header.metadata,'$.guardian_review'),0),
+                    coalesce(d.last_ts,0),0
              FROM dim_session d
-             CROSS JOIN warehouse_current c ON c.source=d.source
-             CROSS JOIN warehouse_source s ON s.source=d.source AND s.origin=?1
-             CROSS JOIN lineage_member m ON m.source=d.source
-             CROSS JOIN lineage_group g ON g.id=m.component AND g.owner=d.source
              LEFT JOIN fact_session_observation header ON header.source=d.source
                  AND header.pos=-1 AND header.block=0 AND header.kind='header' AND header.occurrence=0
-             WHERE d.source>?2 AND d.source<=?3
-             ORDER BY d.source LIMIT ?4",
-        )?;
+             WHERE d.source<=?2 AND d.source=({CANONICAL_OWNER})
+                 AND (?3 IS NULL OR (coalesce(d.last_ts,0),d.source)<(?3,?4))
+             ORDER BY {order} LIMIT ?5",
+        ))?;
         statement
             .query_map(
-                params![self.storage_namespace.binding(), after, self.through, limit],
-                |row| {
-                    Ok(Owner {
-                        source: row.get(0)?,
-                        harness: row.get(1)?,
-                        native_id: row.get(2)?,
-                        lineage: row.get(3)?,
-                        parent_id: row.get(4)?,
-                        guardian: row.get(5)?,
-                    })
-                },
+                params![
+                    self.storage_namespace.binding(),
+                    upper,
+                    last_ts,
+                    cursor,
+                    limit
+                ],
+                Owner::from_row,
+            )?
+            .collect()
+    }
+
+    fn delta(
+        &self,
+        base: i64,
+        through: i64,
+        before: Option<(i64, i64)>,
+        receipt_sessions: &BTreeSet<String>,
+        limit: i64,
+    ) -> rusqlite::Result<Vec<Owner>> {
+        if base == through && receipt_sessions.is_empty() {
+            return Ok(Vec::new());
+        }
+        let receipts =
+            serde_json::to_string(receipt_sessions).map_err(|_| rusqlite::Error::InvalidQuery)?;
+        let (last_ts, source) = before.map_or((None, 0), |(ts, source)| (Some(ts), source));
+        self.connection
+            .prepare_cached(&format!(
+                include_str!("warehouse_delta.sql"),
+                canonical_owner = CANONICAL_OWNER
+            ))?
+            .query_map(
+                params![
+                    self.storage_namespace.binding(),
+                    base,
+                    through,
+                    format!("warehouse_analytics_change/{base:020}"),
+                    format!("warehouse_analytics_change/{through:020}"),
+                    last_ts,
+                    source,
+                    limit,
+                    receipts
+                ],
+                Owner::from_row,
             )?
             .collect()
     }
 }
 
+fn inventory_key(ceiling: i64, position: &str) -> String {
+    format!("warehouse-source-desc/{ceiling:020}/{position}")
+}
+
 impl AnalyticsInput for WarehouseAnalyticsInput {
     type Error = rusqlite::Error;
+
+    fn machine_display_name(&self) -> Option<&str> {
+        self.machine_display_name.as_deref()
+    }
 
     fn read_admitted(
         &mut self,
@@ -273,52 +668,102 @@ impl AnalyticsInput for WarehouseAnalyticsInput {
             return Err(rusqlite::Error::InvalidQuery);
         }
         let saved = checkpoint.map(decode_checkpoint).transpose()?;
-        if saved
+        let mut inventory_walks = saved
             .as_ref()
-            .is_some_and(|saved| saved.namespace != self.namespace)
-        {
-            return Err(rusqlite::Error::InvalidQuery);
-        }
-        let mut through = format!("warehouse-source/{:020}", self.through);
-        if let Some(prices) = &self.historical_prices {
-            // Otherwise a restarted inventory could skip already visited
-            // owners after a different custody bundle is installed.
-            through.push('/');
-            through.push_str(prices.version());
-        }
-        let start = match saved {
-            Some(Checkpoint {
-                incarnation,
-                cursor:
-                    Cursor::Inventory {
-                        snapshot,
-                        through: end,
-                        after,
-                    },
-                ..
-            }) if incarnation == self.incarnation
-                && snapshot == self.revision
-                && end == through =>
-            {
-                after
-                    .strip_prefix("warehouse-source/")
-                    .and_then(|key| key.parse::<i64>().ok())
-                    .filter(|&offset| offset > 0 && offset < self.through)
-                    .ok_or(rusqlite::Error::InvalidQuery)?
+            .filter(|saved| saved.namespace == self.namespace)
+            .map(|saved| saved.inventory_walks)
+            .unwrap_or_default();
+        let resume = saved
+            .as_ref()
+            .ok_or("checkpoint_missing")
+            .and_then(|saved| self.resume_bounds(saved).map(|drain| (saved, drain)));
+        let drain = match resume {
+            Ok((_, drain)) => drain,
+            Err(reason) => {
+                inventory_walks.started = inventory_walks.started.saturating_add(1);
+                inventory_walks.last_started_at_ms = Some(self.opened_at_ms);
+                let event = if saved.is_some() {
+                    inventory_walks.fallbacks = inventory_walks.fallbacks.saturating_add(1);
+                    inventory_walks.last_fallback_at_ms = Some(self.opened_at_ms);
+                    "full_inventory_fallback"
+                } else {
+                    "full_inventory_start"
+                };
+                eprintln!(
+                    "semon analytics materialize: {event} origin={:?} reason={reason}",
+                    self.namespace
+                );
+                Drain::Inventory {
+                    snapshot: self.revision,
+                    ceiling: self.through,
+                    before: None,
+                }
             }
-            _ => 0,
         };
+        // Project every page of an unfinished drain with the same receipts.
+        // A later snapshot diffs from those receipts once the drain commits.
+        let current_receipts = &self.cache_unknown.pairs;
+        let mut receipts = current_receipts;
+        let mut receipt_sessions = BTreeSet::new();
+        if let Ok((saved, drain)) = resume {
+            let previous = saved.cache_receipts.pairs();
+            match drain {
+                Drain::Inventory { .. }
+                | Drain::Delta {
+                    before: Some(_), ..
+                } => {
+                    receipts = previous.unwrap_or(current_receipts);
+                    if let Cursor::WarehouseDelta {
+                        receipt_sessions: sessions,
+                        ..
+                    } = &saved.cursor
+                    {
+                        receipt_sessions.clone_from(sessions);
+                    }
+                }
+                Drain::Delta { before: None, .. } => {
+                    // A fingerprint-only checkpoint has no receipt keys to
+                    // subtract. Reproject the current receipt owners once.
+                    receipt_sessions = current_receipts.changed_sessions(previous);
+                }
+            }
+        }
+        let versions = self.versions();
         let limit =
             i64::try_from(budget.max_sessions).map_err(|_| rusqlite::Error::InvalidQuery)?;
+        let page_size = limit.saturating_add(1);
+        let owners = match drain {
+            Drain::Inventory {
+                ceiling, before, ..
+            } => {
+                let newest_first = before.is_none_or(|(_, ts)| ts.is_some());
+                self.inventory_page(ceiling, before, newest_first, page_size)?
+            }
+            Drain::Delta {
+                base,
+                through,
+                before,
+            } => self.delta(base, through, before, &receipt_sessions, page_size)?,
+        };
         let mut changes = Vec::new();
-        let mut after = start;
+        let mut after_owner = None;
+        let mut visited = 0;
         let mut steps = 0usize;
-        for owner in self.inventory(after, limit)? {
+        for owner in owners.iter().take(budget.max_sessions) {
+            self.control.check_sqlite()?;
             let uid = owner.uid(&self.namespace);
-            match self.read_session(&owner, uid.clone())? {
+            if owner.missing {
+                changes.push(SessionChange::SourceMissing {
+                    session_uid: uid,
+                    retained_at_origin: false,
+                });
+                after_owner = Some(owner);
+                visited += 1;
+                continue;
+            }
+            match self.read_session(owner, uid.clone(), receipts)? {
                 Some(session) => {
-                    if after != start
-                        && session.steps.len() > budget.max_steps.saturating_sub(steps)
+                    if visited != 0 && session.steps.len() > budget.max_steps.saturating_sub(steps)
                     {
                         break;
                     }
@@ -326,47 +771,75 @@ impl AnalyticsInput for WarehouseAnalyticsInput {
                     // Retire aliases in the same publication that takes over
                     // their facts. Pending owners leave prior facts in place.
                     if owner.lineage {
-                        changes.extend(self.retired_aliases(&owner)?);
+                        changes.extend(self.retired_aliases(owner)?);
                     }
                     changes.push(SessionChange::SourceRestored { session_uid: uid });
                     changes.push(SessionChange::Admitted(Box::new(session)));
                 }
                 None => changes.push(SessionChange::Pending { session_uid: uid }),
             }
-            after = owner.source;
+            after_owner = Some(owner);
+            visited += 1;
             if steps >= budget.max_steps {
                 break;
             }
         }
-        let complete = self.inventory(after, 1)?.is_empty();
-        let (cursor, reconciliation) = if complete {
+        let finished = visited == owners.len();
+        let mut reconciliation = Reconciliation::Incremental;
+        if finished && matches!(drain, Drain::Inventory { .. }) {
             let mut session_uids = BTreeSet::new();
-            let mut next = 0;
+            let mut before = None;
             loop {
-                let owners = self.inventory(next, 64)?;
+                // Include owners added beyond the pinned ceiling. Delta
+                // publication owns changes made after the pinned revision.
+                self.control.check_sqlite()?;
+                let owners = self.inventory(before, self.through, 64)?;
                 let Some(last) = owners.last() else { break };
-                next = last.source;
+                before = Some(last.source);
                 session_uids.extend(owners.iter().map(|owner| owner.uid(&self.namespace)));
             }
-            (
-                Cursor::Incremental {
-                    after: self.revision,
-                },
-                Reconciliation::ReplaceNamespace { session_uids },
-            )
-        } else {
-            (
+            reconciliation = Reconciliation::ReplaceNamespace { session_uids };
+        }
+        let cursor = match drain {
+            Drain::Inventory { snapshot, .. } if finished => {
+                Cursor::Incremental { after: snapshot }
+            }
+            Drain::Inventory {
+                snapshot,
+                ceiling,
+                before,
+            } => {
+                let owner = after_owner.expect("unfinished inventory visited an owner");
                 Cursor::Inventory {
-                    snapshot: self.revision,
+                    snapshot,
+                    through: inventory_key(ceiling, "~"),
+                    after: inventory_key(ceiling, &format!("{:020}", i64::MAX - owner.source)),
+                    last_ts: before
+                        .is_none_or(|(_, ts)| ts.is_some())
+                        .then_some(owner.last_ts),
+                }
+            }
+            Drain::Delta { through, .. } if finished => Cursor::Incremental { after: through },
+            Drain::Delta { base, through, .. } => {
+                let owner = after_owner.expect("unfinished delta visited an owner");
+                Cursor::WarehouseDelta {
+                    base,
                     through,
-                    after: format!("warehouse-source/{after:020}"),
-                },
-                Reconciliation::Incremental,
-            )
+                    after_owner: owner.source,
+                    after_ts: Some(owner.last_ts),
+                    receipt_sessions,
+                }
+            }
         };
+        let complete = finished
+            && receipts == current_receipts
+            && matches!(cursor, Cursor::Incremental { after } if after == self.revision);
         let checkpoint = encode_checkpoint(&Checkpoint {
             namespace: self.namespace.clone(),
             incarnation: self.incarnation.clone(),
+            cache_receipts: CacheReceipts::Pairs(receipts.clone()),
+            warehouse_versions: Some(versions),
+            inventory_walks,
             cursor,
         })?;
         Ok(AdmittedBatch {
@@ -386,9 +859,24 @@ struct Owner {
     lineage: bool,
     parent_id: Option<String>,
     guardian: bool,
+    last_ts: i64,
+    missing: bool,
 }
 
 impl Owner {
+    fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            source: row.get(0)?,
+            harness: row.get(1)?,
+            native_id: row.get(2)?,
+            lineage: row.get(3)?,
+            parent_id: row.get(4)?,
+            guardian: row.get(5)?,
+            last_ts: row.get(6)?,
+            missing: row.get(7)?,
+        })
+    }
+
     fn uid(&self, namespace: &str) -> String {
         session_uid(namespace, &(self.harness.clone(), self.native_id.clone()))
     }
@@ -402,6 +890,7 @@ struct Member {
     cwd: Option<String>,
     branch: Option<String>,
     start: Option<i64>,
+    last: Option<i64>,
 }
 
 impl WarehouseAnalyticsInput {
@@ -430,7 +919,7 @@ impl WarehouseAnalyticsInput {
     fn members(&self, owner: i64) -> rusqlite::Result<Vec<Member>> {
         let mut statement = self.connection.prepare_cached(
             "SELECT d.source,d.native_id,c.path,s.ledger,p.ledger,p.pos,
-                    coalesce(a.cwd,f.cwd),coalesce(a.branch,f.branch),d.first_ts
+                    coalesce(a.cwd,f.cwd),coalesce(a.branch,f.branch),d.first_ts,d.last_ts
              FROM lineage_member root
              CROSS JOIN lineage_member m ON m.component=root.component
              CROSS JOIN dim_session d ON d.source=m.source
@@ -473,6 +962,7 @@ impl WarehouseAnalyticsInput {
                 cwd: row.get(6)?,
                 branch: row.get(7)?,
                 start: row.get(8)?,
+                last: row.get(9)?,
             });
         }
         Ok(members)
@@ -482,6 +972,7 @@ impl WarehouseAnalyticsInput {
         &self,
         owner: &Owner,
         uid: String,
+        receipts: &ReceiptPairs,
     ) -> rusqlite::Result<Option<semon_asi::input::AdmittedSession>> {
         let members = self.members(owner.source)?;
         if members.is_empty() {
@@ -489,6 +980,7 @@ impl WarehouseAnalyticsInput {
         }
         let mut files = Vec::with_capacity(members.len());
         let mut sources = Vec::with_capacity(members.len());
+        let mut session_usage = crate::UsageCoverage::None;
         for member in &members {
             let path = std::path::Path::new(&member.path);
             if crate::native_evidence::catalog_input(path, &self.options)
@@ -499,16 +991,17 @@ impl WarehouseAnalyticsInput {
                 return Ok(None);
             }
             if owner.harness == "copilot" {
-                // Copilot snapshots do not support response steps or deltas.
-                if !store::warehouse_copilot_session(
+                let Some(coverage) = store::warehouse_copilot_coverage(
                     &self.connection,
                     member.source,
                     &member.path,
                     &member.ledger,
                     &member.native_id,
-                )? {
+                )?
+                else {
                     return Ok(None);
-                }
+                };
+                session_usage = coverage;
             } else {
                 let Some(file) =
                     store::warehouse_activity_file(&self.connection, &member.path, &member.ledger)?
@@ -527,7 +1020,18 @@ impl WarehouseAnalyticsInput {
         let mut inputs = ActivityInputs::default();
         for (index, (member, file)) in members.iter().zip(&files).enumerate() {
             let copied = copied_events(index, &members, &files);
+            let first_step = inputs.usage.len();
             inputs.add(&member.path, file, |i| copied.contains(&i));
+            for step in &mut inputs.usage[first_step..] {
+                if let (ActivityStepId::Claude(message), Usage::Claude(usage)) =
+                    (&step.id, &mut step.usage)
+                    && (receipts.contains(&member.native_id, message)
+                        || (member.native_id != owner.native_id
+                            && receipts.contains(&owner.native_id, message)))
+                {
+                    usage.billing.cache_unknown = true;
+                }
+            }
             let usage = self.accepted_responses(member)?;
             // Native Codex can have a qualified response cohort without any
             // accepted response. Retain the existing source admission fence.
@@ -544,14 +1048,13 @@ impl WarehouseAnalyticsInput {
             inputs.usage.extend(usage);
         }
         let shared = self.shared(owner.source)?;
-        let projection = inputs.derive(owner.native_id.clone(), &shared, self.table.clone());
-        let price_version = projection.activity.pricing_fingerprint.clone();
-        let prices = decode_prices(&projection.pricing_snapshot, &price_version)?;
+        let projection = inputs.derive(owner.native_id.clone(), &shared, None);
         let source_generation = crate::retention::source_generation(&sources)
             .map_err(|_| rusqlite::Error::InvalidQuery)?;
         let evidence = serde_json::to_vec(&(
             &source_generation,
             &projection.activity,
+            // StepFacts billing includes receipt-derived cache_unknown.
             projection.facts.iter().collect::<Vec<_>>(),
         ))
         .map_err(|_| rusqlite::Error::InvalidQuery)?;
@@ -578,6 +1081,7 @@ impl WarehouseAnalyticsInput {
             .flatten();
         let session = Session {
             machine: self.namespace.clone(),
+            machine_display_name: self.machine_display_name.clone(),
             harness: owner.harness.clone(),
             native_session_id: owner.native_id.clone(),
             role: if owner.guardian {
@@ -604,22 +1108,17 @@ impl WarehouseAnalyticsInput {
         };
         let mut result = project_session(SessionEvidence {
             session_uid: uid,
+            last_event_at_ms: members.iter().filter_map(|member| member.last).max(),
             session,
             sources: &sources,
-            price_version,
             generation: &generation,
             steps: projection.activity.steps,
             facts: projection.facts,
             compactions,
-            prices,
+            session_usage,
         })?;
         if let Some(session) = &mut result {
             session.derivation.index_incarnation = Some(self.incarnation.clone());
-            if let Some(prices) = &self.historical_prices {
-                prices
-                    .apply(session)
-                    .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
-            }
         }
         Ok(result)
     }
@@ -694,10 +1193,16 @@ impl WarehouseAnalyticsInput {
             return self
                 .connection
                 .query_row(
-                    "SELECT d.native_id FROM dim_session d JOIN warehouse_current c USING(source)
-                 WHERE d.harness='codex' AND d.native_id=?1 AND d.source<>?2
-                 GROUP BY d.native_id HAVING count(*)=1",
-                    params![owner.parent_id, owner.source],
+                    "SELECT d.native_id FROM dim_session d
+                     JOIN warehouse_current c USING(source)
+                     JOIN warehouse_source s ON s.source=d.source AND s.origin=?1
+                     WHERE d.harness='codex' AND d.native_id=?2 AND d.native_id<>?3
+                     LIMIT 1",
+                    params![
+                        self.storage_namespace.binding(),
+                        owner.parent_id,
+                        owner.native_id
+                    ],
                     |row| row.get(0),
                 )
                 .optional();
@@ -726,16 +1231,26 @@ impl WarehouseAnalyticsInput {
     }
 
     fn repo(&self, cwd: Option<&str>) -> rusqlite::Result<Repo> {
-        let id = cwd
-            .and_then(|cwd| self.machine.recorded_repo_id(cwd))
-            .flatten();
+        let Some(cwd) = cwd else {
+            return Ok(unknown_repo());
+        };
+        if let Some(repo) = self.repo_cache.borrow().get(cwd) {
+            return Ok(repo.clone());
+        }
+        let id = self.machine.recorded_repo_id(cwd).unwrap_or_else(|| {
+            crate::repo::repo_id(cwd, crate::facts::env_home().as_deref().map(Path::new))
+        });
         if let Some(RepoId::Remote(id)) = &id {
-            return Ok(Repo {
+            let repo = Repo {
                 key: id.clone(),
                 repo_id: Some(id.clone()),
                 local_path: None,
                 display_name: "remote repository".into(),
-            });
+            };
+            self.repo_cache
+                .borrow_mut()
+                .insert(cwd.to_owned(), repo.clone());
+            return Ok(repo);
         }
         if let Some(RepoId::Path(path)) = &id
             && let Some(key) = self
@@ -747,19 +1262,31 @@ impl WarehouseAnalyticsInput {
                 )
                 .optional()?
         {
-            return Ok(Repo {
+            let repo = Repo {
                 key,
                 repo_id: None,
                 local_path: Some(path.clone()),
                 display_name: "local".into(),
-            });
+            };
+            self.repo_cache
+                .borrow_mut()
+                .insert(cwd.to_owned(), repo.clone());
+            return Ok(repo);
         }
-        Ok(Repo {
-            key: UNKNOWN_REPO_KEY.into(),
-            repo_id: None,
-            local_path: None,
-            display_name: "unknown".into(),
-        })
+        let repo = unknown_repo();
+        self.repo_cache
+            .borrow_mut()
+            .insert(cwd.to_owned(), repo.clone());
+        Ok(repo)
+    }
+}
+
+fn unknown_repo() -> Repo {
+    Repo {
+        key: UNKNOWN_REPO_KEY.into(),
+        repo_id: None,
+        local_path: None,
+        display_name: "unknown".into(),
     }
 }
 

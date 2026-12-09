@@ -1,5 +1,6 @@
 use super::super::tests::{
-    catalog_fixture_projection, catalog_native_fixture, catalog_write, opened, scratch,
+    catalog_fixture_projection, catalog_native_fixture, catalog_write, opened,
+    partition_generations, scratch,
 };
 use super::*;
 use crate::SqliteAnalyticsInput;
@@ -13,6 +14,7 @@ use arrow::{
     util::display::array_value_to_string,
 };
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+use semon_asi::schema::{GEN_COLUMN, PartitionKind, SESSION_COLUMN, SESSION_GEN_COLUMN, table};
 use semon_asi::{AnalyticsInput, Clock, InputBudget, Reconciliation, SessionChange};
 use std::{
     fs::File,
@@ -61,23 +63,39 @@ fn append_claude_step(options: &crate::Options, suffix: &str) {
 }
 
 fn live_fact_rows(root: &std::path::Path, manifest: &semon_asi::Manifest) -> Vec<String> {
-    let live = semon_asi::read_live_map(root, manifest).unwrap();
-    let mut rows = Vec::new();
-    for file in manifest
-        .files
+    let analytics = root.join("analytics");
+    let live: BTreeMap<_, _> = manifest
+        .partitions
         .iter()
-        .filter(|file| file.table.starts_with("fact_"))
+        .map(|(dt, reference)| {
+            (
+                dt.as_str(),
+                partition_generations(&analytics.join(&reference.live_map)),
+            )
+        })
+        .collect();
+    let partitions = semon_asi::store::read_partitions(root, manifest).unwrap();
+    let mut rows = Vec::new();
+    for (dt, file) in partitions
+        .iter()
+        .flat_map(|(dt, partition)| partition.files.iter().map(move |file| (dt, file)))
+        .filter(|(_, file)| file.table.starts_with("fact_"))
     {
-        let path = root.join("analytics").join(&file.path);
+        let live_column = match table(&file.table).unwrap().partition {
+            PartitionKind::EventTime(_) => GEN_COLUMN,
+            PartitionKind::SessionGrain(_) => SESSION_GEN_COLUMN,
+            PartitionKind::None | PartitionKind::DerivedDt => {
+                unreachable!("partition file without a date grain")
+            }
+        };
+        let generations_by_session = &live[dt.as_str()][live_column];
+        let path = analytics.join(&file.path);
         let builder = ParquetRecordBatchReaderBuilder::try_new(File::open(path).unwrap()).unwrap();
         for batch in builder.build().unwrap() {
             let batch = batch.unwrap();
             let schema = batch.schema();
-            let (Ok(session), Ok(generation)) =
-                (schema.index_of("session_uid"), schema.index_of("_gen"))
-            else {
-                continue;
-            };
+            let session = schema.index_of(SESSION_COLUMN).unwrap();
+            let generation = schema.index_of(GEN_COLUMN).unwrap();
             let sessions = batch
                 .column(session)
                 .as_any()
@@ -89,7 +107,8 @@ fn live_fact_rows(root: &std::path::Path, manifest: &semon_asi::Manifest) -> Vec
                 .downcast_ref::<Int64Array>()
                 .unwrap();
             for row in 0..batch.num_rows() {
-                if live.get(sessions.value(row)) != Some(&generations.value(row)) {
+                if generations_by_session.get(sessions.value(row)) != Some(&generations.value(row))
+                {
                     continue;
                 }
                 let values = (0..batch.num_columns())
@@ -144,10 +163,20 @@ fn analytics_writer_publishes_fixture_rows_once_per_debounce_interval() {
     }
     handle.wait_for_idle_wait_after(idle_wait);
     assert_eq!(handle.published(), 1);
+    append_claude_step(&options, "after-first-publish");
+    let (rows, slots) = catalog_fixture_projection(&options);
+    let (mut cache, _) = opened(&index);
+    catalog_write(&mut cache, &rows, &slots, false, CatalogWriter::Auto).unwrap();
+    drop(cache);
     clock.advance(2_000);
     handle.notify();
     handle.wait_for_publishes(2);
     handle.wait_for_idle_wait();
+    append_claude_step(&options, "before-held-publish");
+    let (rows, slots) = catalog_fixture_projection(&options);
+    let (mut cache, _) = opened(&index);
+    catalog_write(&mut cache, &rows, &slots, false, CatalogWriter::Auto).unwrap();
+    drop(cache);
     let hold = handle.hold_publish();
     clock.advance(2_000);
     handle.notify();
@@ -157,17 +186,54 @@ fn analytics_writer_publishes_fixture_rows_once_per_debounce_interval() {
     handle.wait_for_publishes(3);
     handle.wait_for_idle_wait();
     assert_eq!(handle.published(), 3);
+    append_claude_step(&options, "before-clock-publish");
+    let (rows, slots) = catalog_fixture_projection(&options);
+    let (mut cache, _) = opened(&index);
+    catalog_write(&mut cache, &rows, &slots, false, CatalogWriter::Auto).unwrap();
+    drop(cache);
     clock.advance(2_000);
     handle.wake_for_clock();
     handle.wait_for_publishes(4);
+    assert_eq!(handle.published(), 4);
     let manifest = semon_asi::read_manifest(&store_root).unwrap().unwrap();
     assert_eq!(manifest.generation, 4);
+    assert_ne!(manifest.checkpoints, first.checkpoints);
     assert!(manifest.checkpoints.contains_key("fixture-machine"));
     assert!(
         !semon_asi::read_live_map(&store_root, &manifest)
             .unwrap()
             .is_empty()
     );
+    handle.stop_and_join();
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn analytics_writer_idle_cycle_reuses_generation() {
+    let root = scratch("analytics-writer-idle-cycle");
+    let (options, rows, slots) = catalog_native_fixture(&root, 1, false);
+    let index = crate::events::EventCache::path(&options.cache);
+    let (mut cache, _) = opened(&index);
+    catalog_write(&mut cache, &rows, &slots, false, CatalogWriter::Auto).unwrap();
+    drop(cache);
+
+    let store_root = root.join("analytics-store");
+    let clock = ManualClock::new(0);
+    let handle = start_with_clock(
+        AnalyticsWriterConfig::new("fixture-machine", &index, &store_root),
+        Arc::clone(&clock),
+    );
+    handle.notify();
+    handle.wait_for_publishes(1);
+    let first = semon_asi::read_manifest(&store_root).unwrap().unwrap();
+    assert_eq!(first.generation, 1);
+
+    clock.advance(2_000);
+    handle.notify();
+    handle.wait_for_publishes(2);
+    let after = semon_asi::read_manifest(&store_root).unwrap().unwrap();
+    assert_eq!(after.generation, first.generation);
+    assert_eq!(after.checkpoints, first.checkpoints);
     handle.stop_and_join();
     fs::remove_dir_all(root).unwrap();
 }
@@ -208,10 +274,16 @@ fn analytics_writer_restart_resumes_from_the_checkpoint_with_only_the_delta() {
     let after = semon_asi::read_manifest(&store_root).unwrap().unwrap();
     assert_ne!(after.checkpoints, before.checkpoints);
     assert_eq!(after.generation, before.generation + 1);
+    let partitions = semon_asi::store::read_partitions(&store_root, &after).unwrap();
     let delta = after
-        .files
+        .global_files
         .iter()
-        .find(|file| file.generation == after.generation && file.table == "fact_session")
+        .chain(
+            partitions
+                .values()
+                .flat_map(|partition| partition.files.iter()),
+        )
+        .find(|file| file.generation == after.generation && file.table == "dim_session")
         .unwrap();
     assert_eq!(delta.rows, 1, "only the changed session is republished");
     assert_eq!(
@@ -270,18 +342,20 @@ fn analytics_writer_refuses_a_broken_existing_index_then_recovers_on_notify() {
         let _ = std::fs::remove_file(format!("{}{suffix}", index.display()));
     }
     std::fs::copy(&backup, &index).unwrap();
+    append_claude_step(&options, "after-index-restore");
+    let (rows, slots) = catalog_fixture_projection(&options);
+    let (mut cache, _) = opened(&index);
+    catalog_write(&mut cache, &rows, &slots, false, CatalogWriter::Auto).unwrap();
+    drop(cache);
+
     clock.advance(2_000);
     handle.notify();
     handle.wait_for_publishes(2);
-    handle.wait_for_input_attempts(3);
+    assert_eq!(handle.published(), 2);
     assert_eq!(handle.input_attempts(), 3);
-    assert!(
-        semon_asi::read_manifest(&store_root)
-            .unwrap()
-            .unwrap()
-            .generation
-            > before.generation
-    );
+    let after = semon_asi::read_manifest(&store_root).unwrap().unwrap();
+    assert_eq!(after.generation, before.generation + 1);
+    assert_ne!(after.checkpoints, before.checkpoints);
     handle.stop_and_join();
     std::fs::remove_dir_all(root).unwrap();
 }
@@ -365,16 +439,21 @@ fn analytics_writer_second_failed_reload_latches_after_one_notification() {
     handle.wait_for_publishes(1);
     handle.wait_for_idle_wait();
     let manifest = semon_asi::read_manifest(&store_root).unwrap().unwrap();
-    let dimension = manifest
-        .files
-        .iter()
-        .find(|file| file.table == "dim_session")
-        .unwrap();
+    // Publication reads the current global dimensions before merging new rows.
+    let dimension = manifest.files_of("dim_machine").next().unwrap();
     std::fs::write(
         store_root.join("analytics").join(&dimension.path),
         b"corrupt synthetic parquet",
     )
     .unwrap();
+
+    // An idle cycle would reuse the generation without reading the dimension.
+    append_claude_step(&options, "before-dimension-refusal");
+    let (rows, slots) = catalog_fixture_projection(&options);
+    let (mut cache, _) = opened(&index);
+    catalog_write(&mut cache, &rows, &slots, false, CatalogWriter::Auto).unwrap();
+    drop(cache);
+
     clock.advance(2_000);
     handle.notify();
     // Publication refuses on the corrupt dimension, retaining Reload(Publish).
@@ -388,6 +467,7 @@ fn analytics_writer_second_failed_reload_latches_after_one_notification() {
     handle.notify();
     handle.wait_for_store_refusal(3);
     assert_eq!(handle.input_attempts(), 2);
+    assert_eq!(handle.published(), 1);
     assert_eq!(
         std::fs::read(&manifest_path).unwrap(),
         b"corrupt synthetic manifest"
@@ -2088,7 +2168,7 @@ fn codex_anchor_requires_a_rendered_exact_call() {
         vec![],
         vec![],
         (vec![], vec![]),
-        crate::pricing::snapshot(),
+        Some(crate::pricing::snapshot()),
     );
     let tx = store.connection.transaction().unwrap();
     publish(&tx, row, &projection).unwrap();
@@ -2258,7 +2338,7 @@ fn step_facts_keep_private_tool_details_and_usage_ownership() {
                 timestamp: Some(1),
             }],
         ),
-        crate::pricing::snapshot(),
+        Some(crate::pricing::snapshot()),
     );
     let (mut store, _) = opened(&crate::events::EventCache::path(&options.cache));
     let tx = store.connection.transaction().unwrap();
@@ -2304,7 +2384,7 @@ fn step_facts_keep_private_tool_details_and_usage_ownership() {
         vec![],
         vec![],
         (vec![], vec![]),
-        crate::pricing::snapshot(),
+        Some(crate::pricing::snapshot()),
     );
     let tx = store.connection.transaction().unwrap();
     publish(&tx, row, &copied).unwrap();
@@ -2347,7 +2427,7 @@ fn activity_repricing_resumes_and_never_serves_mixed_prices() {
         Vec::new(),
         Vec::new(),
         (Vec::new(), Vec::new()),
-        old.clone(),
+        Some(old.clone()),
     );
     let path = crate::events::EventCache::path(&options.cache);
     let (mut store, _) = opened(&path);

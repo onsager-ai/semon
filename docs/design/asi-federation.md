@@ -865,7 +865,7 @@ policy, audit receipts and the integrity/availability of analytics history.
 
 **Verified current baseline, not delivered safeguards:**
 
-- [`redact.rs`](../../crates/semon-push/src/redact.rs) documents and implements
+- [`redact.rs`](../../crates/semon-sessions/src/redact.rs) documents and implements
   best-effort, length-preserving masking of known secret shapes. It is not a PII,
   proprietary-code or general secret detector; unrecognized shapes can pass.
 - The [mirror protocol](../push-protocol.md) and

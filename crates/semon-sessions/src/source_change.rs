@@ -363,55 +363,82 @@ impl SessionFactsWrite {
         let owner = sources.custody_source(source_key)?;
         #[cfg(feature = "postgres")]
         if owner.storage.is_postgres() {
-            if owner.options.facts.is_none() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "reported Facts path required",
-                ));
-            }
-            let namespace = crate::storage::Namespace::new(source_key).map_err(io::Error::other)?;
             let source_lock = SourceLock::acquire(&owner.options, "facts", true)?;
-            let revision = owner.storage.begin_facts_write(wanted)?;
-            return Ok(Self {
-                namespace,
-                options: owner.options.clone(),
-                before: crate::Facts::default(),
-                wanted: wanted.clone(),
-                push_driven: true,
-                postgres: Some((owner, revision)),
-                _lock: source_lock,
-            });
+            return Self::begin_postgres_locked(owner, source_key, wanted, source_lock);
         }
         Self::begin(&owner.options, source_key, wanted)
     }
 
-    pub fn begin(options: &Options, source_key: &str, wanted: &crate::Facts) -> io::Result<Self> {
-        Self::begin_with_source_journal(options, source_key, wanted, true)
-    }
-    // The reference receiver journals facts, but its Raw transport does not
-    // journal every mutation. Keep ordinary metadata discovery for that reader.
-    pub(crate) fn begin_observed_in(
-        sources: &crate::SessionSources,
+    #[cfg(feature = "postgres")]
+    fn begin_postgres_locked(
+        owner: std::sync::Arc<crate::native_evidence::NativeEvidence>,
         source_key: &str,
         wanted: &crate::Facts,
+        source_lock: SourceLock,
     ) -> io::Result<Self> {
-        let owner = sources.custody_source(source_key)?;
-        #[cfg(feature = "postgres")]
-        if owner.storage.is_postgres() {
-            return Self::begin_in(sources, source_key, wanted);
+        if owner.options.facts.is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "reported Facts path required",
+            ));
         }
-        Self::begin_with_source_journal(&owner.options, source_key, wanted, false)
+        let namespace = crate::storage::Namespace::new(source_key).map_err(io::Error::other)?;
+        let revision = owner.storage.begin_facts_write(wanted)?;
+        Ok(Self {
+            namespace,
+            options: owner.options.clone(),
+            before: crate::Facts::default(),
+            wanted: wanted.clone(),
+            push_driven: true,
+            postgres: Some((owner, revision)),
+            _lock: source_lock,
+        })
     }
-    fn begin_with_source_journal(
+
+    pub fn begin(options: &Options, source_key: &str, wanted: &crate::Facts) -> io::Result<Self> {
+        let namespace = crate::storage::Namespace::new(source_key).map_err(io::Error::other)?;
+        let source_lock = Self::lock_for_write(options)?;
+        Self::begin_with_source_journal(options, namespace, wanted, true, source_lock)
+    }
+
+    pub(crate) fn lock_for_write(options: &Options) -> io::Result<SourceLock> {
+        #[cfg(feature = "test-hooks")]
+        crate::test_hooks::run(options, "facts_write_wait");
+        SourceLock::acquire(options, "facts", true)
+    }
+
+    // Keep the fence used to observe incoming facts through journal completion.
+    // This receiver's Raw transport still needs ordinary metadata discovery.
+    pub(crate) fn begin_observed_locked(
         options: &Options,
         source_key: &str,
         wanted: &crate::Facts,
-        push_driven: bool,
+        source_lock: SourceLock,
     ) -> io::Result<Self> {
         let namespace = crate::storage::Namespace::new(source_key).map_err(io::Error::other)?;
-        #[cfg(feature = "test-hooks")]
-        crate::test_hooks::run(options, "facts_write_wait");
-        let source_lock = SourceLock::acquire(options, "facts", true)?;
+        Self::begin_with_source_journal(options, namespace, wanted, false, source_lock)
+    }
+
+    pub(crate) fn begin_observed_for_owner_locked(
+        owner: std::sync::Arc<crate::native_evidence::NativeEvidence>,
+        source_key: &str,
+        wanted: &crate::Facts,
+        source_lock: SourceLock,
+    ) -> io::Result<Self> {
+        #[cfg(feature = "postgres")]
+        if owner.storage.is_postgres() {
+            return Self::begin_postgres_locked(owner, source_key, wanted, source_lock);
+        }
+        Self::begin_observed_locked(&owner.options, source_key, wanted, source_lock)
+    }
+
+    fn begin_with_source_journal(
+        options: &Options,
+        namespace: crate::storage::Namespace,
+        wanted: &crate::Facts,
+        push_driven: bool,
+        source_lock: SourceLock,
+    ) -> io::Result<Self> {
         let before = options
             .facts
             .as_ref()

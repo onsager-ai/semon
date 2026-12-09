@@ -12,12 +12,11 @@
 //! A machine's directory is named as [`is_machine_name`] says; any other
 //! entry is ignored, with a warning.
 //!
-//! What the reader keeps of its own (each machine's metadata cache, and the
-//! facts it serves) goes beside the `--cache` file, under
-//! `received/<DIR's hash>/<machine-ID>/`. A machine's facts are copied there,
-//! checked: a `facts.json` that is missing, not a regular file or unreadable
-//! gives an offline machine named after its directory, with a warning, and
-//! so does a hostname that can't name a machine. Facts not rewritten for
+//! The Viewer, native queries and analytics materializer share each machine's
+//! Event Index and normalized facts beside `--cache`, under
+//! `analytics-store/received-indexes/<machine-id>/`. Missing or unreadable
+//! facts give an offline machine named after its directory. An invalid
+//! hostname falls back to the directory name. Facts not rewritten for
 //! [`STALE_AFTER`] make the machine offline since they were written.
 
 use std::{
@@ -27,10 +26,13 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use crate::{FACTS_VERSION, Facts, Options, model::fnv};
+use crate::{FACTS_VERSION, Facts, Options, SessionFactsWrite};
 
 /// The largest `facts.json` read. A larger one reads as unreadable.
 const FACTS_MAX: u64 = 16 * 1024 * 1024;
+
+pub const ANTIGRAVITY_TELEMETRY_DIR: &str = "antigravity-telemetry";
+pub const ANTIGRAVITY_TELEMETRY_DB: &str = "metadata.sqlite3";
 
 /// How old a received `facts.json` may be before its machine counts as
 /// offline. `semon push --watch` rewrites it every 10 seconds.
@@ -65,6 +67,149 @@ pub struct ReceivedMachines {
     dir: PathBuf,
     options: Options,
     state: PathBuf,
+}
+
+/// Native analytics input resolved from one enrolled receiver directory.
+pub struct ReceivedAnalyticsSource {
+    pub id: String,
+    pub owner_name: Option<String>,
+    pub hostname: Option<String>,
+    pub origin_identity: Option<semon_asi::store::OriginIdentity>,
+    pub options: Options,
+    incoming_root: PathBuf,
+    name: String,
+}
+
+impl ReceivedAnalyticsSource {
+    pub fn t3_telemetry_path(&self) -> PathBuf {
+        self.incoming_root.join("t3-telemetry.json")
+    }
+
+    /// Qualify the received ledger without following links beneath the machine.
+    pub fn antigravity_telemetry_path(&self) -> io::Result<Option<PathBuf>> {
+        let dir = self.incoming_root.join(ANTIGRAVITY_TELEMETRY_DIR);
+        match fs::symlink_metadata(&dir) {
+            Ok(metadata) if metadata.is_dir() => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+            Ok(_) => return Err(io::Error::other("Antigravity telemetry is not a directory")),
+        }
+        let path = dir.join(ANTIGRAVITY_TELEMETRY_DB);
+        match fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.is_file() && metadata.len() != 0 => Ok(Some(path)),
+            Ok(metadata) if metadata.is_file() => Ok(None),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+            Ok(_) => Err(io::Error::other(
+                "Antigravity telemetry is not a regular file",
+            )),
+        }
+    }
+
+    pub fn read_antigravity_telemetry(
+        &self,
+        path: &Path,
+        namespace: &str,
+        control: &crate::ProgressControl,
+    ) -> io::Result<semon_asi::antigravity_telemetry::Rows> {
+        use semon_asi::{
+            antigravity_telemetry::{Rows, Run, Step},
+            input::encode_component,
+        };
+
+        let Some(origin) = self
+            .origin_identity
+            .as_ref()
+            .and_then(|identity| identity.analytics_namespace.as_deref())
+        else {
+            return Ok(Rows::default());
+        };
+        let sender = format!("{}/antigravity/", encode_component(origin));
+        let receiver = format!("{}/antigravity/", encode_component(namespace));
+        let qualify_uid = |uid: &mut String| {
+            if let Some(suffix) = uid.strip_prefix(&sender) {
+                *uid = format!("{receiver}{suffix}");
+                true
+            } else {
+                false
+            }
+        };
+
+        let source_error =
+            |error| crate::t3_telemetry::source_error("received Antigravity telemetry", error);
+        let snapshot = crate::t3_telemetry::open_source(path).map_err(source_error)?;
+        control
+            .install_sqlite_progress(&snapshot)
+            .map_err(source_error)?;
+        let mut rows = Rows::default();
+        let mut runs = snapshot
+            .prepare("SELECT row FROM runs ORDER BY run_id")
+            .map_err(io::Error::other)?;
+        let mut runs = runs.query([]).map_err(io::Error::other)?;
+        while let Some(record) = runs.next().map_err(io::Error::other)? {
+            control.check()?;
+            let serialized: String = record.get(0).map_err(io::Error::other)?;
+            let mut run: Run = serde_json::from_str(&serialized)?;
+            if qualify_uid(&mut run.session_uid) {
+                if let Some(turn) = &mut run.turn_uid {
+                    qualify_uid(turn);
+                }
+                rows.runs.push(run);
+            }
+        }
+        let mut steps = snapshot
+            .prepare("SELECT row FROM steps ORDER BY session_uid, step_index")
+            .map_err(io::Error::other)?;
+        let mut steps = steps.query([]).map_err(io::Error::other)?;
+        while let Some(record) = steps.next().map_err(io::Error::other)? {
+            control.check()?;
+            let serialized: String = record.get(0).map_err(io::Error::other)?;
+            let mut step: Step = serde_json::from_str(&serialized)?;
+            if qualify_uid(&mut step.session_uid) {
+                rows.transcript_steps.push(step);
+            }
+        }
+        Ok(rows)
+    }
+
+    pub fn magpie_cache_receipts_path(&self) -> PathBuf {
+        self.incoming_root.join(crate::MAGPIE_CACHE_RECEIPTS_FILE)
+    }
+
+    /// Publish current receiver facts to the shared index's facts path.
+    /// Call while holding the analytics writer lock for this cache.
+    pub fn sync_analytics_facts(&self) -> io::Result<()> {
+        let path = self
+            .options
+            .facts
+            .as_deref()
+            .expect("received analytics facts path");
+        let lock = SessionFactsWrite::lock_for_write(&self.options)?;
+        let Ok((facts, stale_since)) = read_incoming_facts(&self.incoming_root) else {
+            return Ok(());
+        };
+        let facts = normalize_facts(facts, &self.name, stale_since);
+        // Runtime-only changes are published by the Viewer, which also
+        // journals its runtime dependencies against this shared facts copy.
+        if read_facts(path).is_ok_and(|old| {
+            old.version == facts.version
+                && old.analytics_namespace == facts.analytics_namespace
+                && old.host_id == facts.host_id
+                && old.hostname == facts.hostname
+                && old.home == facts.home
+                && old.offline_since == facts.offline_since
+                && old.repos == facts.repos
+                && old.repo_ids == facts.repo_ids
+                && old.codex_rollouts == facts.codex_rollouts
+                && old.codex_provisional_rollouts == facts.codex_provisional_rollouts
+        }) {
+            return Ok(());
+        }
+        let intent =
+            SessionFactsWrite::begin_observed_locked(&self.options, &self.id, &facts, lock)?;
+        crate::write_facts(path, &facts)?;
+        intent.complete()
+    }
 }
 
 /// A `facts.json` as one pass saw it, without reading it.
@@ -103,13 +248,12 @@ impl ReceivedMachines {
     /// cache are its own. Nothing is read until a core asks.
     pub fn new(dir: impl Into<PathBuf>, options: &Options) -> Self {
         let dir = dir.into();
-        let identity = fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
         let state = options
             .cache
             .parent()
             .unwrap_or(Path::new("."))
-            .join("received")
-            .join(format!("{:016x}", fnv(&identity.to_string_lossy())));
+            .join("analytics-store")
+            .join("received-indexes");
         Self {
             dir,
             options: options.clone(),
@@ -120,6 +264,59 @@ impl ReceivedMachines {
     /// The directory the machines are under: `<dir>/machines/`.
     pub fn dir(&self) -> &Path {
         &self.dir
+    }
+
+    /// Resolve native homes and snapshot facts without publishing a reader copy.
+    pub fn analytics_sources(&self) -> io::Result<Vec<ReceivedAnalyticsSource>> {
+        for directory in ["machines", "enrollment"] {
+            let path = self.dir.join(directory);
+            match fs::symlink_metadata(&path) {
+                Ok(metadata) if metadata.is_dir() => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+                Ok(_) => {
+                    return Err(io::Error::other(format!(
+                        "{} is not a real directory",
+                        path.display()
+                    )));
+                }
+            }
+        }
+        let mut sources = Vec::new();
+        for (name, seen) in self.scan(&mut BTreeSet::new())? {
+            let Some(seen) = seen else { continue };
+            let incoming_root = self.dir.join("machines").join(&name);
+            let observed = if matches!(seen.facts, FactsSeen::File(..)) {
+                read_facts(&incoming_root.join("facts.json"))
+                    .ok()
+                    .filter(|facts| facts.version == FACTS_VERSION)
+            } else {
+                None
+            };
+            let hostname = observed
+                .as_ref()
+                .map(|facts| facts.hostname.trim())
+                .filter(|name| is_hostname(name))
+                .map(str::to_owned);
+            let options = self.options(&name, &seen);
+            let origin_identity = observed.as_ref().and_then(|facts| {
+                semon_asi::store::MachineIdentity::new(
+                    facts.analytics_namespace.as_deref(),
+                    facts.host_id.as_deref(),
+                )
+                .map(|identity| identity.received(seen.machine.id.clone()))
+            });
+            sources.push(ReceivedAnalyticsSource {
+                id: seen.machine.id,
+                owner_name: seen.machine.owner_name,
+                hostname,
+                origin_identity,
+                options,
+                incoming_root,
+                name,
+            });
+        }
+        Ok(sources)
     }
 
     /// Read only the typed cards in current received facts. No receiver Index
@@ -282,92 +479,126 @@ impl ReceivedMachines {
         warned: &mut BTreeSet<String>,
         sources: &crate::SessionSources,
     ) {
-        let mut warn = |kind: &str, now: bool, message: &dyn Fn() -> String| {
-            let key = format!("{kind}:{name}");
-            if !now {
-                warned.remove(&key);
-            } else if warned.insert(key) {
-                eprintln!("semon: received machine {name}: {}", message());
-            }
-        };
-        let root = self.dir.join("machines").join(name);
-        let read = match seen.facts {
-            FactsSeen::Missing => Err("it has no facts.json".to_owned()),
-            FactsSeen::NotFile => Err("its facts.json is not a regular file".to_owned()),
-            FactsSeen::File(..) => read_facts(&root.join("facts.json"))
-                .map_err(|error| format!("its facts.json can't be read ({error})")),
-        };
-        warn("facts", read.is_err(), &|| {
-            format!(
-                "{}; it is shown as offline, with nothing running",
-                read.as_ref().err().cloned().unwrap_or_default()
-            )
-        });
-        let facts = match read {
-            Ok(mut facts) => {
-                let hostname = facts.hostname.trim().to_owned();
-                let valid = is_hostname(&hostname);
-                warn("hostname", !valid, &|| {
-                    format!("its hostname {hostname:?} can't name a machine; it is shown as {name}")
-                });
-                facts.hostname = if valid { hostname } else { name.to_owned() };
-                warn("local", hosts.contains(&facts.hostname), &|| {
-                    format!(
-                        "it has this machine's hostname, {}; it is served as a separate machine \
-                         (--no-local leaves this one out)",
-                        facts.hostname
-                    )
-                });
-                let stale = seen.stale && facts.offline_since.is_none();
-                warn("stale", stale, &|| {
-                    format!(
-                        "its facts are over {} seconds old; it is shown as offline since they \
-                         were written",
-                        STALE_AFTER.as_secs()
-                    )
-                });
-                if stale {
-                    facts = facts.offline(modified_ms(&root.join("facts.json")));
-                }
-                facts
-            }
-            Err(_) => Facts {
-                version: FACTS_VERSION,
-                hostname: name.to_owned(),
-                ..Facts::default()
-            }
-            .offline(modified_ms(&root)),
-        };
-        let copy = self.state.join(&seen.machine.id).join("facts.json");
-        // A heartbeat refreshes the receiver's liveness stamp, but identical
-        // normalized facts must not rewrite this copy and rebuild every model.
-        if read_facts(&copy).is_ok_and(|previous| previous == facts) {
-            return;
-        }
-        // This reader-owned copy is a producer input, unlike the receiver's
-        // incoming facts. follow() holds its discovery mutex; producers never
-        // acquire that mutex. Serialize publication under the same facts fence
-        // as hosted receivers, and retain dirty work if publication fails.
-        let publish = || -> io::Result<()> {
+        // follow() holds its discovery mutex. Producers never acquire that
+        // mutex, so the facts fence can cover observation through completion.
+        let publish = |warned: &mut BTreeSet<String>| -> io::Result<()> {
             let owner = sources.custody_source(&seen.machine.id)?;
+            let lock = SessionFactsWrite::lock_for_write(&owner.options)?;
+            let mut warn = |kind: &str, now: bool, message: &dyn Fn() -> String| {
+                let key = format!("{kind}:{name}");
+                if !now {
+                    warned.remove(&key);
+                } else if warned.insert(key) {
+                    eprintln!("semon: received machine {name}: {}", message());
+                }
+            };
+            let root = self.dir.join("machines").join(name);
+            let read = read_incoming_facts(&root);
+            let problem = read.as_ref().err().map(|error| match error.kind() {
+                io::ErrorKind::NotFound => "it has no facts.json".to_owned(),
+                io::ErrorKind::InvalidInput => "its facts.json is not a regular file".to_owned(),
+                _ => format!("its facts.json can't be read ({error})"),
+            });
+            warn("facts", problem.is_some(), &|| {
+                format!(
+                    "{}; it is shown as offline, with nothing running",
+                    problem.as_deref().unwrap_or_default()
+                )
+            });
+            let facts = match read {
+                Ok((facts, stale_since)) => {
+                    let hostname = facts.hostname.trim();
+                    warn("hostname", !is_hostname(hostname), &|| {
+                        format!(
+                            "its hostname {hostname:?} can't name a machine; it is shown as {name}"
+                        )
+                    });
+                    let stale = stale_since.is_some() && facts.offline_since.is_none();
+                    let facts = normalize_facts(facts, name, stale_since);
+                    warn("local", hosts.contains(&facts.hostname), &|| {
+                        format!(
+                            "it has this machine's hostname, {}; it is served as a separate machine \
+                         (--no-local leaves this one out)",
+                            facts.hostname
+                        )
+                    });
+                    warn("stale", stale, &|| {
+                        format!(
+                            "its facts are over {} seconds old; it is shown as offline since they \
+                         were written",
+                            STALE_AFTER.as_secs()
+                        )
+                    });
+                    facts
+                }
+                Err(_) => Facts {
+                    version: FACTS_VERSION,
+                    hostname: name.to_owned(),
+                    ..Facts::default()
+                }
+                .offline(modified_ms(&root)),
+            };
+            let copy = self.state.join(&seen.machine.id).join("facts.json");
+            // Identical normalized heartbeats need no new file or invalidation.
+            if read_facts(&copy).is_ok_and(|previous| previous == facts) {
+                return Ok(());
+            }
             if !owner.storage.is_postgres() && crate::index_rebuild::needed(&owner.options)? {
                 // A rebuilt Index has no previous Facts dependency to invalidate.
                 // Fence this independently authorized reader copy against replay.
-                let _lock =
-                    crate::source_change::SourceLock::acquire(&owner.options, "facts", true)?;
-                if crate::index_rebuild::needed(&owner.options)? {
-                    return crate::write_facts(&copy, &facts);
-                }
+                return crate::write_facts(&copy, &facts);
             }
-            let intent =
-                crate::SessionFactsWrite::begin_observed_in(sources, &seen.machine.id, &facts)?;
+            let intent = SessionFactsWrite::begin_observed_for_owner_locked(
+                owner,
+                &seen.machine.id,
+                &facts,
+                lock,
+            )?;
             crate::write_facts(&copy, &facts)?;
             intent.complete()
         };
-        if let Err(error) = publish() {
+        if let Err(error) = publish(warned) {
             eprintln!("semon: received machine {name}: can't keep its facts: {error}");
         }
     }
+}
+
+fn normalize_facts(mut facts: Facts, name: &str, stale_since: Option<i64>) -> Facts {
+    let hostname = facts.hostname.trim();
+    facts.hostname = if is_hostname(hostname) {
+        hostname
+    } else {
+        name
+    }
+    .to_owned();
+    if facts.offline_since.is_none()
+        && let Some(stale_since) = stale_since
+    {
+        return facts.offline(stale_since);
+    }
+    facts
+}
+
+fn read_incoming_facts(root: &Path) -> io::Result<(Facts, Option<i64>)> {
+    let (facts, metadata) = read_facts_with_metadata(&root.join("facts.json"))?;
+    if facts.version != FACTS_VERSION {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unsupported facts version",
+        ));
+    }
+    let stale_since = metadata
+        .modified()
+        .ok()
+        .filter(|modified| *modified + STALE_AFTER < SystemTime::now())
+        .map(|modified| {
+            modified
+                .duration_since(UNIX_EPOCH)
+                .ok()
+                .and_then(|age| i64::try_from(age.as_millis()).ok())
+                .unwrap_or(0)
+        });
+    Ok((facts, stale_since))
 }
 
 /// A file's modification time (epoch ms), or 0.
@@ -400,15 +631,20 @@ fn identity(_: &fs::Metadata) -> (u64, u64) {
 /// replaced between the check and the open is read again, up to three
 /// times.
 pub(crate) fn read_facts(path: &Path) -> io::Result<Facts> {
+    read_facts_with_metadata(path).map(|(facts, _)| facts)
+}
+
+fn read_facts_with_metadata(path: &Path) -> io::Result<(Facts, fs::Metadata)> {
     let mut attempts = 0;
-    let bytes = loop {
+    let (bytes, metadata) = loop {
         attempts += 1;
-        match crate::read_regular_at_most(path, FACTS_MAX) {
+        match crate::read_regular_at_most_with_metadata(path, FACTS_MAX) {
             Err(error) if error.kind() == io::ErrorKind::InvalidInput && attempts < 3 => {}
             read => break read?,
         }
     };
     serde_json::from_slice(&bytes)
+        .map(|facts| (facts, metadata))
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
 }
 
@@ -443,6 +679,7 @@ mod tests {
             id: format!("machine-{}", "a".repeat(16)),
             directory: "machine-aaaaaaaaaaaaaaaa".into(),
             owner_name: None,
+            active: true,
         };
         fs::create_dir_all(root.join("input/enrollment")).unwrap();
         fs::write(
@@ -496,11 +733,8 @@ mod tests {
         );
         drop(evidence);
         let revision = || {
-            let path = options.cache.with_extension("sqlite3");
-            if !path.exists() {
-                return 0_i64;
-            }
-            rusqlite::Connection::open(path)
+            let path = crate::events::EventCache::path(&options.cache);
+            rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
                 .unwrap()
                 .query_row(
                     "SELECT COALESCE((SELECT CAST(value AS INTEGER) FROM meta WHERE key='catalog_source_revision'),0)",
@@ -509,6 +743,36 @@ mod tests {
                 )
                 .unwrap()
         };
+        let analytics = receiver.analytics_sources().unwrap().pop().unwrap();
+        let facts_path = options.facts.as_ref().unwrap();
+        assert_eq!(analytics.options.facts.as_ref().unwrap(), facts_path);
+        let incoming_facts = incoming.join("facts.json");
+        let index = crate::events::EventCache::path(&options.cache);
+        let mtime = fs::metadata(&index).unwrap().modified().unwrap();
+        let mut heartbeat = facts.clone();
+        heartbeat.push_observation_id = Some("synthetic-heartbeat".into());
+        heartbeat.push_sequence = Some(2);
+        let namespace = crate::storage::Namespace::new(&metadata.id).unwrap();
+        crate::events::store::BEFORE_STORAGE_INIT.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(|| panic!("heartbeat opened an Index writer")));
+        });
+        analytics.sync_analytics_facts().unwrap();
+        crate::events::store::enqueue_facts(&options, &namespace, &facts, &heartbeat, false)
+            .unwrap();
+        heartbeat.proc_starts.insert(42, 99);
+        crate::write_facts(&incoming_facts, &heartbeat).unwrap();
+        analytics.sync_analytics_facts().unwrap();
+        assert!(crate::events::store::BEFORE_STORAGE_INIT.take().is_some());
+        assert_eq!(fs::metadata(&index).unwrap().modified().unwrap(), mtime);
+        assert_eq!(read_facts(facts_path).unwrap(), facts);
+
+        let previous = revision();
+        facts.hostname = "analytics-host".into();
+        crate::write_facts(&incoming_facts, &facts).unwrap();
+        analytics.sync_analytics_facts().unwrap();
+        assert_eq!(read_facts(facts_path).unwrap(), facts);
+        assert!(revision() > previous, "hostname change lost invalidation");
+
         let before = revision();
         facts.codex_locks.insert("selected".into(), 42);
         facts.proc_starts.insert(42, 100);
@@ -518,7 +782,6 @@ mod tests {
             changed > before,
             "received runtime bypassed durable facts invalidation"
         );
-        let facts_path = options.facts.as_ref().unwrap();
         #[cfg(unix)]
         let inode = {
             use std::os::unix::fs::MetadataExt;
@@ -577,6 +840,59 @@ mod tests {
             discovered,
             "reference Raw append lost ordinary metadata discovery"
         );
+
+        // Start both publishers with the same stale observation and a changed
+        // copy. Their exclusive facts lock serializes publication.
+        facts.hostname = " invalid hostname ".into();
+        crate::write_facts(&incoming_facts, &facts).unwrap();
+        let last_seen = SystemTime::now() - STALE_AFTER - Duration::from_secs(10);
+        fs::File::open(&incoming_facts)
+            .unwrap()
+            .set_modified(last_seen)
+            .unwrap();
+        let listing = receiver.scan(&mut warned).unwrap();
+        let seen = listing[&metadata.directory].as_ref().unwrap();
+        assert!(seen.stale);
+        let sources =
+            crate::SessionSources::with_machines(vec![(metadata.id.clone(), options.clone())]);
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                barrier.wait();
+                receiver.copy_facts(&metadata.directory, seen, &[], &mut warned, &sources);
+            });
+            barrier.wait();
+            analytics.sync_analytics_facts().unwrap();
+        });
+        let mut expected = facts.offline(modified_ms(&incoming_facts));
+        expected.hostname = metadata.directory.clone();
+        assert_eq!(read_facts(facts_path).unwrap(), expected);
+
+        // The materializer retains its source across batches. A later push
+        // and Viewer publication must survive syncing that same source again.
+        facts.hostname = "new-host".into();
+        facts.proc_starts.insert(42, 102);
+        crate::write_facts(&incoming_facts, &facts).unwrap();
+        let listing = receiver.scan(&mut warned).unwrap();
+        let seen = listing[&metadata.directory].as_ref().unwrap();
+        receiver.copy_facts(&metadata.directory, seen, &[], &mut warned, &sources);
+        assert_eq!(read_facts(facts_path).unwrap(), facts);
+        analytics.sync_analytics_facts().unwrap();
+        assert_eq!(read_facts(facts_path).unwrap(), facts);
+
+        crate::write_facts(
+            &incoming_facts,
+            &Facts {
+                version: FACTS_VERSION + 1,
+                ..facts.clone()
+            },
+        )
+        .unwrap();
+        analytics.sync_analytics_facts().unwrap();
+        assert_eq!(read_facts(facts_path).unwrap(), facts);
+        fs::remove_file(incoming_facts).unwrap();
+        analytics.sync_analytics_facts().unwrap();
+        assert_eq!(read_facts(facts_path).unwrap(), facts);
         fs::remove_dir_all(root).unwrap();
     }
 }

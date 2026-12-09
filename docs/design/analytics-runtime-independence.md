@@ -2,8 +2,8 @@
 
 Chief PM approved the design on 2026-11-24. The owner approved D11 for P4.1.
 P4.2 uses the staged adapter for one-shot and watch publication. ASI SQL and
-metadata export continue to read the published store. Infra owns the hp-code-2
-measurement and deployment.
+metadata export continue to read the published store. Infra owns measurement and deployment on
+the rollout host.
 
 ## Problem
 
@@ -124,13 +124,23 @@ P4.1 stages a runtime-free native admission entry point and a warehouse input
 adapter. Each drain opens one SQLite read snapshot after admission and pages
 whole sessions with the existing input budgets. The snapshot pins membership,
 ledgers, prefixes and facts for the whole drain. Appends or replacements that
-commit after it opens appear on the next drain. A restart takes a fresh read snapshot. It can resume an interrupted inventory
-when the existing checkpoint still matches the Index incarnation, prefix
-revision and inventory bound. The adapter has no
-persisted change feed or checkpoint format of its own.
+commit after it opens appear on the next drain. A restart takes a fresh read
+snapshot. By default it resumes an interrupted inventory when the existing
+checkpoint still matches the Index incarnation, prefix revision and inventory
+bound.
+
+A one-shot run using `--max-batches` or `--max-wall-secs` can settle successfully
+after a committed batch and its compaction. An unfinished sweep continues
+without another native admission scan. If the Index has advanced, the remaining
+owners come from the current committed snapshot up to the saved source ceiling.
+Reconciliation uses the full current owner inventory so owners beyond that
+ceiling are not marked missing. The completed checkpoint records the revision
+at which the sweep started. A fresh sweep admits native logs and picks up
+changes behind the previous cursor and beyond its ceiling. The adapter uses the
+existing manifest checkpoint envelope throughout.
 
 The scan revisits the namespace on every drain. Measure that cost against the
-roughly 3,000 sessions on the six-hour hp-code-2 timer. A long read snapshot can
+roughly 3,000 sessions on the rollout host's six-hour timer. A long read snapshot can
 also delay SQLite WAL reclamation until the drain closes. The existing Index
 producer can qualify and commit a withdrawal. A fresh warehouse inventory then
 marks the absent published identity source-missing. The runtime-free admission
@@ -145,7 +155,7 @@ existing version-5 Parquet. It preserves the namespace and durable label
 assertions. The export receipt and bundle format are unchanged. No reset is
 needed.
 
-## hp-code-2 rollout measurement
+## Rollout measurement
 
 Infra runs this procedure with a CI-built candidate that exposes the P4.2
 materialize path and ASI SQL. Use a private, freshly created scratch directory
@@ -212,17 +222,17 @@ mv -T -- "$RUN/state/analytics-store" "$RUN/analytics-before-replay" &&
 
 Stop at the first nonzero exit. The replay preserves the scratch Index and
 namespace and starts a fresh scratch Analytics Store. In the watch case, append
-one complete synthetic step after the initial `status=idle` line and poll SQL
+one complete synthetic step after the initial completed or idle pass and poll SQL
 once per second inside the same quota scope. Append-to-visible is measured from
 the end of the append to the first successful query returning `step_count=2`.
 The polling interval is part of that observed result.
 
 ```bash
 measure watch bash -eu -c '
-  "$BIN" analytics materialize --watch "$@" &
+  "$BIN" analytics materialize --watch --poll-secs 2 "$@" &
   writer=$!
   trap '\''kill -TERM "$writer" 2>/dev/null || true; wait "$writer" || true'\'' EXIT
-  until grep -q "status=idle" "$RUN/watch.log"; do
+  until grep -Eq "status=(complete|idle)" "$RUN/watch.log"; do
     kill -0 "$writer"
     sleep 1
   done

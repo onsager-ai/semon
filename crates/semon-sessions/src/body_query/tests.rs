@@ -627,7 +627,7 @@ fn a_receiver_bound_index_refuses_before_body_access() {
     let (root, index) = fixture('a');
     {
         let mut cache = EventCache::open_scoped(&index.with_extension("json")).unwrap();
-        let namespace = crate::storage::Namespace::new("received-machine").unwrap();
+        let namespace = crate::storage::Namespace::new("machine-aaaaaaaaaaaaaaaa").unwrap();
         crate::storage::sqlite::bind(&mut cache, &namespace).unwrap();
     }
     let connection = Connection::open(&index).unwrap();

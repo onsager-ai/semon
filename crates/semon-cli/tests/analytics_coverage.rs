@@ -1,4 +1,4 @@
-//! Coverage reporting over synthetic published analytics only.
+//! Coverage reporting over synthetic published analytics and local Codex files.
 
 #[path = "../../../tests/support/native_home_cli.rs"]
 mod fixture;
@@ -7,7 +7,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
-    process::Output,
+    process::{Command, Output},
 };
 
 use serde_json::Value;
@@ -18,7 +18,7 @@ fn namespace(state: &Path) -> String {
         .unwrap()
 }
 
-fn coverage(home: &fixture::Fixture, json: bool) -> Output {
+fn coverage_command(home: &fixture::Fixture, json: bool) -> Command {
     let mut command = home.command(env!("CARGO_BIN_EXE_semon"));
     command
         .args(["analytics", "coverage", "--cache"])
@@ -26,7 +26,11 @@ fn coverage(home: &fixture::Fixture, json: bool) -> Output {
     if json {
         command.arg("--json");
     }
-    command.output().unwrap()
+    command
+}
+
+fn coverage(home: &fixture::Fixture, json: bool) -> Output {
+    coverage_command(home, json).output().unwrap()
 }
 
 fn materialize(home: &fixture::Fixture) -> Output {
@@ -116,6 +120,7 @@ fn coverage_reads_the_published_live_rows_in_text_and_json() {
         String::from_utf8_lossy(&materialized.stderr)
     );
     let before_coverage = recursive_listing(&state);
+    home.write("configured-codex/archived_sessions/.jsonl.zst", b"");
 
     let text = coverage(&home, false);
     assert!(
@@ -127,6 +132,8 @@ fn coverage_reads_the_published_live_rows_in_text_and_json() {
     assert!(text.contains("PUBLISHED live-row coverage"));
     assert!(text.contains("writer TARGETS:"));
     assert!(text.contains("source-missing UIDs: 0"));
+    assert!(!text.contains(".jsonl.zst"));
+    assert!(!text.contains("Warning: local Codex rollout scan incomplete"));
     assert_eq!(recursive_listing(&state), before_coverage);
 
     let json = coverage(&home, true);
@@ -139,6 +146,17 @@ fn coverage_reads_the_published_live_rows_in_text_and_json() {
     let report: Value = serde_json::from_slice(&json.stdout).unwrap();
     assert_eq!(report["scope"], "PUBLISHED live-row coverage");
     assert_eq!(report["source_missing_uids"], 0);
+    assert!(report.get("compressed_codex_rollouts").is_none());
+    assert!(
+        report
+            .get("compressed_codex_rollout_scan_incomplete")
+            .is_none()
+    );
+    assert!(
+        report
+            .get("compressed_codex_rollout_scan_limit_reached")
+            .is_none()
+    );
     let groups = report["groups"].as_array().unwrap();
     assert_eq!(
         groups
@@ -150,6 +168,107 @@ fn coverage_reads_the_published_live_rows_in_text_and_json() {
     assert!(groups.iter().all(|group| {
         group["step_count"].as_u64().unwrap() >= group["exclusive_step_count"].as_u64().unwrap()
     }));
+}
+
+#[cfg(unix)]
+#[test]
+fn coverage_preserves_the_snapshot_when_a_codex_subdirectory_is_unreadable() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let home = fixture::Fixture::new();
+    assert!(materialize(&home).status.success());
+    let baseline_text = coverage(&home, false);
+    assert!(baseline_text.status.success());
+    let baseline_json = coverage(&home, true);
+    assert!(baseline_json.status.success());
+    let baseline: Value = serde_json::from_slice(&baseline_json.stdout).unwrap();
+
+    home.write("configured-codex/sessions/unreadable/hidden.jsonl.zst", b"");
+    home.write("configured-codex/sessions/readable/visible.jsonl.zst", b"");
+    let unreadable = home.codex.join("sessions/unreadable");
+    let permissions = fs::metadata(&unreadable).unwrap().permissions();
+    fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o000)).unwrap();
+    let access = fs::read_dir(&unreadable);
+    let text = coverage_command(&home, false).output();
+    let json = coverage_command(&home, true).output();
+    fs::set_permissions(&unreadable, permissions).unwrap();
+
+    let Err(error) = access else {
+        // A privileged test runner can read directories even with mode 000.
+        return;
+    };
+    assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+
+    let text = text.unwrap();
+    assert!(
+        text.status.success(),
+        "{}",
+        String::from_utf8_lossy(&text.stderr)
+    );
+    assert!(text.stdout.starts_with(&baseline_text.stdout));
+    let text = String::from_utf8(text.stdout).unwrap();
+    assert!(text.contains("Warning: found 1 compressed Codex rollout(s)"));
+    assert!(text.contains("Warning: local Codex rollout scan incomplete"));
+
+    let json = json.unwrap();
+    assert!(
+        json.status.success(),
+        "{}",
+        String::from_utf8_lossy(&json.stderr)
+    );
+    let mut report: Value = serde_json::from_slice(&json.stdout).unwrap();
+    let fields = report.as_object_mut().unwrap();
+    assert_eq!(
+        fields.remove("compressed_codex_rollout_scan_incomplete"),
+        Some(Value::Bool(true))
+    );
+    assert_eq!(
+        fields.remove("compressed_codex_rollouts").unwrap()["count"],
+        1
+    );
+    assert_eq!(report, baseline);
+}
+
+#[test]
+fn coverage_warns_about_local_compressed_codex_rollouts_in_text_and_json() {
+    let home = fixture::Fixture::new();
+    assert!(materialize(&home).status.success());
+    for path in [
+        "configured-codex/sessions/2026/12/rollout-active.jsonl.zst",
+        "configured-codex/archived_sessions/rollout-old.jsonl.zst",
+        "configured-codex/archived_sessions/old.jsonl.seal/part.jsonl.zst",
+    ] {
+        home.write(path, b"invalid archive contents");
+    }
+
+    let text = coverage(&home, false);
+    assert!(
+        text.status.success(),
+        "{}",
+        String::from_utf8_lossy(&text.stderr)
+    );
+    let text = String::from_utf8(text.stdout).unwrap();
+    assert!(text.contains("Warning: found 2 compressed Codex rollout(s) (.jsonl.zst)"));
+
+    let output = coverage(&home, true);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let json: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(json["compressed_codex_rollouts"]["count"], 2);
+    assert!(
+        json["compressed_codex_rollouts"]["latest_mtime_utc"]
+            .as_str()
+            .unwrap()
+            .ends_with("+00:00")
+    );
+    assert!(
+        json.get("compressed_codex_rollout_scan_limit_reached")
+            .is_none()
+    );
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("rollout-active"));
 }
 
 #[test]
@@ -173,6 +292,12 @@ fn export_copies_a_verified_snapshot_without_changing_the_store() {
     assert!(destination.join("export.json").is_file());
     assert!(destination.join("analytics/manifest.json").is_file());
     assert!(destination.join("analytics-namespace").is_file());
+    let published = semon_asi::read_manifest(&state.join("analytics-store"))
+        .unwrap()
+        .unwrap();
+    let exported = semon_asi::read_manifest(&destination).unwrap().unwrap();
+    assert_eq!(published.origin_identities.len(), 1);
+    assert_eq!(exported.origin_identities, published.origin_identities);
     assert_eq!(recursive_listing(&state), before);
 }
 

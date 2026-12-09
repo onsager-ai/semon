@@ -4,6 +4,7 @@
 //! generation store with its manifest ([`store`]) and tiered compaction
 //! ([`compact`]). It does not depend on `semon-sessions`.
 
+pub mod antigravity_telemetry;
 pub mod compact;
 pub mod coverage;
 pub mod durable;
@@ -12,23 +13,28 @@ pub mod export;
 pub mod governance;
 pub mod historical_prices;
 pub mod input;
+pub mod migrate;
 pub mod projection;
 pub mod provenance;
 pub mod publish;
 #[cfg(feature = "query-engine")]
 pub mod query;
+pub mod read_pricing;
 pub mod reference;
 pub mod schema;
 pub mod store;
 
 mod parquet_io;
+mod rollups;
+mod t3_storage;
+pub use rollups::RollupDay;
 
 #[cfg(all(test, feature = "duckdb-tests"))]
 mod duckdb_smoke;
 #[cfg(test)]
 mod testutil;
 
-pub use compact::CompactionPolicy;
+pub use compact::{CompactionPolicy, compact_off_lock};
 pub use coverage::{CoverageGroup, CoverageKey, CoverageReport, CoverageTotals};
 pub use error::{Error, Result};
 pub use export::{
@@ -49,5 +55,6 @@ pub use projection::{Cell, ProjectedSession, Row, project};
 pub use publish::{PublishError, PublishProgress, publish_cycle};
 pub use store::{
     Clock, FileEntry, Manifest, RETIREMENT_DELAY_MS, SourceMissing, Store, SystemClock, TableBatch,
-    Update, Versions, WriterLock, qualify_local_store, read_live_map, read_manifest,
+    Update, Versions, WriterLock, qualify_local_store, qualify_shared_store, read_live_map,
+    read_manifest,
 };

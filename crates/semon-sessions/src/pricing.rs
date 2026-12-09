@@ -9,8 +9,24 @@ use std::sync::OnceLock;
 
 mod history;
 pub(crate) mod runtime;
-pub(crate) use runtime::{EffectiveTable, gateway_billing_only, snapshot};
-pub use runtime::{initialize, initialize_default, start_default_refresh, start_refresh};
+pub use runtime::{
+    BackfillStats, RecordedRate, backfill_history, cache_path, current_normalized_rates,
+    initialize, initialize_default, reload_cache, start_default_refresh, start_refresh,
+    to_asi_prices,
+};
+pub(crate) use runtime::{EffectiveTable, snapshot};
+
+#[cfg(any(test, feature = "test-hooks"))]
+pub mod parity {
+    pub use super::{
+        CostBuild, StepCost,
+        runtime::{
+            EffectiveTable, RecordedRate, adapt, add_bundled_google_history,
+            normalize_recorded_rates, persist, recorded_rates, recorded_snapshot, supplement_v2,
+        },
+    };
+    pub use crate::{events::BillingUsage, managed_antigravity::turn_cost};
+}
 
 use serde::{Deserialize, Serialize};
 
@@ -109,20 +125,7 @@ fn price_data() -> &'static PriceTableData {
     })
 }
 
-pub(crate) fn normalize_model_id(model: &str) -> &str {
-    let model = model
-        .rfind('[')
-        .filter(|_| model.ends_with(']'))
-        .map_or(model, |start| &model[..start]);
-    let Some((base, date)) = model.rsplit_once('-') else {
-        return model;
-    };
-    if date.len() == 8 && date.bytes().all(|byte| byte.is_ascii_digit()) {
-        base
-    } else {
-        model
-    }
-}
+pub use semon_asi::input::normalize_model_id;
 
 #[cfg(test)]
 fn price_for(model: &str) -> Option<Price> {
@@ -260,22 +263,24 @@ pub(crate) struct ModelCostBuild {
 /// is outside the four token components, and is known only when every priced
 /// category is known.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub(crate) struct StepCost {
-    pub(crate) list: Option<f64>,
-    pub(crate) fresh_input: Option<f64>,
-    pub(crate) cache_read: Option<f64>,
-    pub(crate) cache_write: Option<f64>,
-    pub(crate) output: Option<f64>,
+pub struct StepCost {
+    pub list: Option<f64>,
+    pub fresh_input: Option<f64>,
+    pub cache_read: Option<f64>,
+    pub cache_write: Option<f64>,
+    pub output: Option<f64>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub(crate) struct CostBuild {
+pub struct CostBuild {
     #[serde(default)]
     pub(crate) pricing_fingerprint: String,
     #[serde(skip)]
     table: Option<std::sync::Arc<EffectiveTable>>,
     usd: f64,
     has_unpriced: bool,
+    #[serde(skip)]
+    cache_unknown: bool,
     #[serde(default)]
     priced_tokens: u64,
     #[serde(default)]
@@ -287,7 +292,7 @@ pub(crate) struct CostBuild {
 }
 
 impl CostBuild {
-    pub(crate) fn with_table(table: std::sync::Arc<EffectiveTable>) -> Self {
+    pub fn with_table(table: std::sync::Arc<EffectiveTable>) -> Self {
         Self {
             pricing_fingerprint: table.fingerprint.clone(),
             table: Some(table),
@@ -313,7 +318,7 @@ impl CostBuild {
         table.execution_price(provider, model, at?)
     }
 
-    pub(crate) fn observe(&mut self, provider: &str, model: Option<&str>, billing: &BillingUsage) {
+    pub fn observe(&mut self, provider: &str, model: Option<&str>, billing: &BillingUsage) {
         let model = model.unwrap_or("unknown");
         let price = self.lookup(provider, model, billing.timestamp).filter(|_| {
             provider != runtime::GOOGLE
@@ -402,6 +407,8 @@ impl CostBuild {
         split_unknown: bool,
         price: Option<Price>,
     ) {
+        self.cache_unknown |= usage.cache_unknown;
+        let price = price.filter(|_| !usage.cache_unknown);
         let prompt_long = price
             .and_then(|price| {
                 if usage.speed.as_deref() == Some("fast")
@@ -505,8 +512,7 @@ impl CostBuild {
         let mut entry_usd = 0.0;
         let has_rate = categories.iter().any(|(_, _, rate)| rate.is_some())
             || price.and_then(|p| p.web_search_per_1k).is_some();
-        let mut has_unpriced =
-            !has_rate || timestamp.is_none() || runtime::gateway_billing_only(model);
+        let mut has_unpriced = !has_rate || timestamp.is_none();
         let model_cost = self.models.entry(model.to_owned()).or_default();
         for (kind, tokens, rate) in categories {
             add_tokens(&mut model_cost.tokens, kind, tokens);
@@ -556,8 +562,12 @@ impl CostBuild {
     /// independently, before `finish` fills absent categories with zero for
     /// presentation: a missing output rate makes list cost unknown while a
     /// priced input or cache-read component stays known. A component with no
-    /// tokens is a known zero.
-    pub(crate) fn finish_step(self) -> StepCost {
+    /// tokens is a known zero. An unknown cache breakdown invalidates the
+    /// whole list-price estimate, including the component amounts.
+    pub fn finish_step(self) -> StepCost {
+        if self.cache_unknown {
+            return StepCost::default();
+        }
         let empty = ModelCostBuild::default();
         let model = self.models.values().next().unwrap_or(&empty);
         let tokens = &model.tokens;
@@ -701,6 +711,7 @@ fn calculate_cost_with(
             prompt_size: event.tokens.input + event.tokens.cache_read,
             timestamp: event.timestamp,
             split_unknown: false,
+            cache_unknown: false,
         };
         cost.add(
             &event.model,
@@ -721,8 +732,8 @@ pub(crate) fn cost_check_ok(computed: Option<f64>, reported: Option<f64>) -> Opt
 #[cfg(test)]
 mod tests {
     use super::{
-        Cost, CostBuild, FastPrice, LongContextPrice, Price, calculate_cost, calculate_cost_with,
-        cost_check_ok, normalize_model_id, price_data, runtime, table,
+        Cost, CostBuild, FastPrice, LongContextPrice, Price, calculate_cost_with, cost_check_ok,
+        normalize_model_id, price_data, runtime, table,
     };
     use crate::events::{BillingUsage, CodexUsageEvent, MessageUsage, ModelTokens};
 
@@ -753,8 +764,29 @@ mod tests {
                 prompt_size: input + cache_read + write_5m + write_1h,
                 timestamp: Some(0),
                 split_unknown: false,
+                cache_unknown: false,
             },
         }
+    }
+
+    #[test]
+    fn unknown_cache_breakdown_leaves_every_list_price_component_unknown() {
+        let rates = std::sync::Arc::new(
+            runtime::adapt(include_bytes!("pricing/fixtures/models-dev.json"), 0).unwrap(),
+        );
+        let mut message = usage("claude-opus-5-5", 100, 20, 0, 0, 0);
+        let mut known = CostBuild::with_table(rates.clone());
+        known.message(&message);
+        assert!(known.finish_step().list.is_some());
+
+        message.billing.cache_unknown = true;
+        let mut unknown = CostBuild::with_table(rates);
+        unknown.message(&message);
+        assert_eq!(unknown.clone().finish_step(), super::StepCost::default());
+        let summary = unknown.finish();
+        assert_eq!(summary.usd, None);
+        assert_eq!(summary.priced_tokens, 0);
+        assert_eq!(summary.unpriced_tokens, 120);
     }
 
     #[test]
@@ -805,10 +837,15 @@ mod tests {
     }
 
     #[test]
-    fn gateway_billing_only_models_have_unknown_list_cost() {
-        let model = "onsager/codex/gpt-6.1-sol";
+    fn unknown_gateway_models_have_unknown_list_cost() {
+        let rates = std::sync::Arc::new(
+            runtime::adapt(include_bytes!("pricing/fixtures/models-dev.json"), 0).unwrap(),
+        );
+        let model = "onsager/codex/unknown-model";
         for (input, output) in [(100, 20), (0, 0)] {
-            let cost = calculate_cost(&[usage(model, input, output, 0, 0, 0)], &[]);
+            let mut cost = CostBuild::with_table(rates.clone());
+            cost.message(&usage(model, input, output, 0, 0, 0));
+            let cost = cost.finish();
             assert_eq!(cost.usd, None);
             assert_eq!(cost.by_model[model].usd, None);
             assert_eq!(cost.unpriced_models, [model]);

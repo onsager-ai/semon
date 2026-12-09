@@ -13,23 +13,16 @@
                   "1h": 6.0,
                   "future": 99.0
                 }
-              }
-            }
-          },
-          "tiers": [
-            {
-              "tier": { "type": "context", "size": 272000 },
-              "cost": {
-                "text": {
-                  "input": {
-                    "cache": {
-                      "write": { "5m": 5.5, "1h": 8.0 }
-                    }
-                  }
+              },
+              "overrides": [
+                {
+                  "when": { "context": { "gt": 272000 } },
+                  "price": 0.5,
+                  "cache": { "read": 0.05, "write": { "5m": 5.5, "1h": 8.0 } }
                 }
-              }
+              ]
             }
-          ]
+          }
         }
       },
       "claude-new-alias": {

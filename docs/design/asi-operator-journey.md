@@ -107,8 +107,8 @@ The receiver is the machine where the person wants to see combined analytics.
 The origin is the machine that keeps native history and computes its own facts.
 The receiver may also be an origin; its own local setup is scenario A. First
 remote success means admitted analytics and an authorized online evidence read,
-not merely a connected socket or successful credential import. Receiver search
-remains unavailable under D8; local search stays available on each origin.
+not merely a connected socket or successful credential import. Fleet search
+uses its own [centralized receiver and authorization](fleet-search.md#centralized-api-and-clients).
 
 ### Historical design inventory: twelve setup tasks before reconciliation
 
@@ -471,27 +471,32 @@ With that binary installed, the current commands are:
 ```sh
 semon analytics materialize
 semon query sql 'SELECT COUNT(*) AS sessions FROM fact_session'
-semon query search 'timeout'
 semon query view FULL_ASI_UID
 semon sessions --serve
 ```
 
-`FULL_ASI_UID` is replaced with a `body_uid` returned by search, not a native
-session filename. The first command refreshes the full local Catalog and drains
+`FULL_ASI_UID` is a full origin-local body, step or turn UID.
+The first command refreshes the full local Catalog and drains
 analytics through its captured endpoint. It is one-shot; use
 `semon analytics materialize --watch` for ongoing publication in a separate process.
 Opening Viewer or MCP does not start that writer. `semon query schema` supplies
 table/column reference without requiring the user to read storage internals.
 
+`semon query search 'timeout' --url URL --token-file PATH` queries the
+[centralized fleet search receiver](fleet-search.md#centralized-api-and-clients).
+Fleet hits carry a path or link. `semon query view` continues to read focused
+origin-local data by full ASI UID.
+
 | Step | Files touched | What the person must know |
 | --- | --- | --- |
 | Install query-enabled binary | Chosen executable destination | Ordinary artifact omits the feature; this must be fixed in packaging |
-| Materialize | `$XDG_STATE_HOME/semon/` or `~/.local/state/semon/`: `sessions-index.sqlite3` and SQLite sidecars, `archive/`, `analytics-namespace`, `analytics-store/` and lock | Local only; initial full history can take time; unsupported existing state is preserved and refused |
-| SQL/search/view | Existing analytics/index snapshots and bounded worker scratch state; no author-state edits | SQL reads body-free facts; search/view read local private text; copy an exact returned UID |
+| Materialize | `$XDG_STATE_HOME/semon/` or `~/.local/state/semon/`: `sessions-index.sqlite3` and SQLite sidecars, `archive/`, `analytics-namespace`, `analytics-store/` and lock. With `--machines DIR`, the materializer and Viewer share `analytics-store/received-indexes/<machine-id>/` beside `--cache`. | Initial full history can take time. Unsupported existing state is preserved and refused. |
+| SQL and focused view | Existing analytics/index snapshots and bounded worker scratch state | SQL reads body-free facts. Focused view reads local private text by full ASI UID. |
+| Fleet search | Receiver search index and caller token file | Provide the centralized receiver URL and a private token file with the appropriate scope. |
 | Start Viewer and open its printed local launch URL | Local Catalog/index state, per-run authenticated browser session | Loopback authenticated read-only browser; local launch bootstrap is distinct from ASI API URLs, which never accept credentials |
 
 Current onboarding needs **two startup commands** (materialize and serve), then
-opening the Viewer. CLI demonstrations add three use commands. Therefore A meets
+opening the Viewer. The local CLI demonstrations add two use commands. Therefore A meets
 “one explicit materialization” but **does not meet install plus one startup command
 for an integrated analytics/search/browser experience**, and ordinary packaging
 cannot deliver ASI query at all. The `/api/asi/*` routes are delivered local APIs,
@@ -627,7 +632,7 @@ stronger classification and identify which part is merely generation.
 | `analytics reset --confirm`, `--verified-export` / `--without-export`, `--new-namespace` | Fits for exceptional maintenance | Keep exact identity and loss guards. Explain namespace as “history identity” in human guidance; no need to learn it in normal use. Guided recovery is future ergonomics, not removal of guards. |
 | `asi add` | Fits for agent/script authoring | File or stdin avoids shell body arguments; typed values and local author lock retained. Not a prerequisite for A/B. User authoring UI and simpler forms can follow separately. |
 | `asi backup` | Fits | Preserve no-overwrite, online SQLite backup, private custody. Help distinguishes durable-state backup from analytics export/native archive backup. |
-| `query sql/schema/search/view` | Fits local CLI; needs a design change for integrated onboarding | Preserve exact public verbs and JSON error codes; searchable UI/evidence links avoid manual UID copying. Remote search still refuses under D8; view must report offline/withheld/stale accurately. |
+| `query sql/schema/search/view` | Needs integrated onboarding | SQL, schema and focused view use local ASI. Search uses the centralized receiver with scoped authorization. Evidence links avoid manual UID copying. |
 | #630 cache master key | Needs a generated default | Create a separate random 32-byte key under private secret custody outside cache/backups; validate permissions, limits and exclusions. Fail closed on missing key; explicit rotation invalidates entries. Generating a key does not establish backup/swap/core-dump safety on an arbitrary host. |
 | #631 `grants.json` and audit directories | Needs a generated default | Derive exact self-grants from authenticated owner plus enrolled scope; generate separate private directories. Preserve deny-on-invalid and audit-before-release. Never derive the user from a push token. |
 | #633 strict source registry | Needs a design change | Add origin-side generation from admitted contributor identities and approved local policy/real scan output. No absent-registry fallback or default successful scan; source inclusion is not export authority. Provide local explanations of refusals. |

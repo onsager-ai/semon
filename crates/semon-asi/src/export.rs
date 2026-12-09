@@ -7,15 +7,15 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
-use arrow::array::StringArray;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::{
     Error, Manifest, Result,
-    parquet_io::visit_batches,
-    schema::SESSION_COLUMN,
-    store::{LockGuard, read_live_map, read_manifest},
+    store::{
+        FlatManifest, LockGuard, all_files, checked_path, read_live_map, read_manifest,
+        read_partitions,
+    },
 };
 
 const ANALYTICS_DIR: &str = "analytics";
@@ -95,8 +95,9 @@ pub fn export_snapshot(
         }
         let sessions = u64::try_from(read_live_map(root, &manifest)?.len())
             .map_err(|_| Error::invalid("live session count does not fit in u64"))?;
-        let file_count = u64::try_from(manifest.files.len())
-            .map_err(|_| Error::invalid("manifest file count does not fit in u64"))?;
+        let file_count =
+            u64::try_from(all_files(&manifest, &read_partitions(root, &manifest)?).count())
+                .map_err(|_| Error::invalid("manifest file count does not fit in u64"))?;
         drop(lock);
 
         let receipt = ExportReceipt {
@@ -127,7 +128,7 @@ pub fn verify_export(bundle: &Path) -> Result<ExportReceipt> {
     Ok(receipt)
 }
 
-fn read_receipt(bundle: &Path) -> Result<ExportReceipt> {
+pub(crate) fn read_receipt(bundle: &Path) -> Result<ExportReceipt> {
     require_directory(bundle, "export bundle")?;
     let receipt_path = bundle.join(RECEIPT_FILE);
     require_regular_file(&receipt_path, "export receipt")?;
@@ -147,11 +148,15 @@ pub(crate) fn verify_v5_price_export(
     bundle: &Path,
     namespace: &str,
     origin_incarnation: &str,
-) -> Result<(Manifest, String)> {
+) -> Result<(FlatManifest, String)> {
     let receipt = read_receipt(bundle)?;
     let path = checked_bundle_path(bundle, "analytics/manifest.json")?;
-    let manifest: Manifest = serde_json::from_slice(&fs::read(path)?)?;
+    let manifest: FlatManifest = serde_json::from_slice(&fs::read(path)?)?;
     if manifest.schema_version != 5
+        || manifest
+            .origin_incarnations
+            .keys()
+            .any(|key| key != namespace)
         || receipt.source_namespace != namespace
         || manifest
             .origin_incarnations
@@ -163,8 +168,25 @@ pub(crate) fn verify_v5_price_export(
             "step price custody must be an ASI v5 export of this producer",
         ));
     }
-    verify_receipt_files(bundle, &receipt, &manifest)?;
-    require_namespace_ownership(bundle, &manifest, namespace)?;
+    let analytics = canonical_directory(&bundle.join(ANALYTICS_DIR), "analytics directory")?;
+    let mut files = vec![PathBuf::from("analytics/manifest.json")];
+    if let Some(live) = &manifest.live_map {
+        files.push(flat_relative_path(&analytics, live, "live")?);
+    }
+    for entry in &manifest.files {
+        files.push(flat_relative_path(&analytics, &entry.path, &entry.table)?);
+    }
+    verify_receipt_files(
+        bundle,
+        &receipt,
+        manifest.generation,
+        &manifest.origin_incarnations,
+        files,
+    )?;
+    require_namespace_sessions(
+        namespace,
+        manifest.read_live(&analytics)?.keys().map(String::as_str),
+    )?;
     let digest = format!("{:x}", Sha256::digest(serde_json::to_vec(&receipt)?));
     Ok((manifest, digest))
 }
@@ -245,7 +267,12 @@ pub(crate) fn reset_snapshot_with<F: FnMut(ResetStage) -> Result<()>>(
         let entry = entry?;
         let name = entry.file_name();
         let relative = PathBuf::from(ANALYTICS_DIR).join(&name);
-        fs::remove_dir_all(entry.path())?;
+        let path = entry.path();
+        if entry.file_type()?.is_dir() {
+            fs::remove_dir_all(path)?;
+        } else {
+            fs::remove_file(path)?;
+        }
         removed.push(relative.to_string_lossy().into_owned());
     }
     fs::remove_dir(&analytics)?;
@@ -270,27 +297,30 @@ pub(crate) fn require_namespace_ownership(
     manifest: &Manifest,
     namespace: &str,
 ) -> Result<()> {
-    let Some(live_map) = &manifest.live_map else {
-        return Ok(());
-    };
+    if manifest
+        .origin_incarnations
+        .keys()
+        .any(|key| key != namespace)
+    {
+        return Err(Error::invalid("published store has more than one origin"));
+    }
+    require_namespace_sessions(
+        namespace,
+        read_live_map(root, manifest)?.keys().map(String::as_str),
+    )
+}
+
+fn require_namespace_sessions<'a>(
+    namespace: &str,
+    mut uids: impl Iterator<Item = &'a str>,
+) -> Result<()> {
     let prefix = format!("{namespace}/");
-    let path = root.join(ANALYTICS_DIR).join(live_map);
-    visit_batches(&path, Some(&[SESSION_COLUMN]), |batch| {
-        let uids = batch
-            .column_by_name(SESSION_COLUMN)
-            .ok_or_else(|| Error::invalid("published live map lacks session_uid"))?
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .ok_or_else(|| Error::invalid("published live session_uid is not text"))?;
-        for row in 0..batch.num_rows() {
-            if !uids.value(row).starts_with(&prefix) {
-                return Err(Error::invalid(
-                    "published live sessions do not belong to the analytics namespace",
-                ));
-            }
-        }
-        Ok(())
-    })
+    if uids.any(|uid| !uid.starts_with(&prefix)) {
+        return Err(Error::invalid(
+            "published live sessions do not belong to the analytics namespace",
+        ));
+    }
+    Ok(())
 }
 
 fn reject_overlapping_bundle(root: &Path, bundle: &Path) -> Result<()> {
@@ -440,25 +470,24 @@ pub(crate) fn validate_snapshot(root: &Path) -> Result<Manifest> {
 
 fn snapshot_files(root: &Path, manifest: &Manifest) -> Result<Vec<PathBuf>> {
     let analytics = canonical_directory(&root.join(ANALYTICS_DIR), "analytics directory")?;
+    let partitions = read_partitions(root, manifest)?;
     let mut files = BTreeSet::from([PathBuf::from(ANALYTICS_DIR).join(MANIFEST_FILE)]);
-    if let Some(live_map) = &manifest.live_map {
-        files.insert(analytics_relative_path(&analytics, live_map, "live")?);
-    }
-    for entry in &manifest.files {
-        files.insert(analytics_relative_path(
-            &analytics,
-            &entry.path,
-            &entry.table,
-        )?);
+    let paths = all_files(manifest, &partitions)
+        .map(|entry| entry.path.as_str())
+        .chain(manifest.partitions.values().flat_map(|reference| {
+            [
+                reference.live_map.as_str(),
+                reference.manifest_path.as_str(),
+            ]
+        }));
+    for relative in paths {
+        checked_path(&analytics, relative)?;
+        files.insert(PathBuf::from(ANALYTICS_DIR).join(relative));
     }
     Ok(files.into_iter().collect())
 }
 
-fn analytics_relative_path(
-    analytics: &Path,
-    relative: &str,
-    expected_parent: &str,
-) -> Result<PathBuf> {
+fn flat_relative_path(analytics: &Path, relative: &str, expected_parent: &str) -> Result<PathBuf> {
     let relative = Path::new(relative);
     let mut components = relative.components();
     let parent = components.next();
@@ -491,12 +520,25 @@ fn analytics_relative_path(
 
 fn verify_receipt(bundle: &Path, receipt: &ExportReceipt) -> Result<()> {
     let manifest = validate_snapshot(bundle)?;
-    verify_receipt_files(bundle, receipt, &manifest)
+    verify_receipt_files(
+        bundle,
+        receipt,
+        manifest.generation,
+        &manifest.origin_incarnations,
+        snapshot_files(bundle, &manifest)?,
+    )
 }
 
-fn verify_receipt_files(bundle: &Path, receipt: &ExportReceipt, manifest: &Manifest) -> Result<()> {
+fn verify_receipt_files(
+    bundle: &Path,
+    receipt: &ExportReceipt,
+    generation: u64,
+    incarnations: &BTreeMap<String, String>,
+    files: Vec<PathBuf>,
+) -> Result<()> {
+    let files_count = files.len() + 1;
     let expected: BTreeSet<String> = std::iter::once(PathBuf::from("analytics-namespace"))
-        .chain(snapshot_files(bundle, manifest)?)
+        .chain(files)
         .map(|path| path.to_string_lossy().into_owned())
         .collect();
     let recorded: BTreeSet<&str> = receipt
@@ -504,7 +546,8 @@ fn verify_receipt_files(bundle: &Path, receipt: &ExportReceipt, manifest: &Manif
         .iter()
         .map(|file| file.path.as_str())
         .collect();
-    if expected.len() != receipt.files.len()
+    if expected.len() != files_count
+        || expected.len() != receipt.files.len()
         || expected
             .iter()
             .any(|path| !recorded.contains(path.as_str()))
@@ -513,13 +556,13 @@ fn verify_receipt_files(bundle: &Path, receipt: &ExportReceipt, manifest: &Manif
             "export receipt files do not match the published snapshot",
         ));
     }
-    if receipt.manifest_generation != manifest.generation {
+    if receipt.manifest_generation != generation {
         return Err(Error::invalid(
             "export receipt generation does not match manifest",
         ));
     }
     let namespace = fs::read_to_string(bundle.join("analytics-namespace"))?;
-    require_identity(&namespace, &receipt.source_namespace, manifest)?;
+    verify_identity(&namespace, &receipt.source_namespace, incarnations)?;
     for file in &receipt.files {
         let path = checked_bundle_path(bundle, &file.path)?;
         let (bytes, sha256) = hash_file(&path)?;
@@ -546,12 +589,20 @@ pub(crate) fn require_identity(
     namespace: &str,
     manifest: &crate::Manifest,
 ) -> Result<()> {
+    verify_identity(content, namespace, &manifest.origin_incarnations)
+}
+
+fn verify_identity(
+    content: &str,
+    namespace: &str,
+    incarnations: &BTreeMap<String, String>,
+) -> Result<()> {
     let identity: ProducerIdentity = serde_json::from_str(content)?;
     if identity.format != "semon-producer-1"
         || identity.namespace != namespace
         || !identity_component(&identity.namespace)
         || !identity_component(&identity.origin_incarnation)
-        || manifest.origin_incarnations.get(namespace) != Some(&identity.origin_incarnation)
+        || incarnations.get(namespace) != Some(&identity.origin_incarnation)
     {
         return Err(Error::invalid(
             "producer identity does not match published custody",
@@ -815,5 +866,53 @@ mod tests {
         );
         assert!(root.join(LOCK_FILE).is_file());
         assert!(!root.join(ANALYTICS_DIR).exists());
+    }
+
+    #[test]
+    fn reset_removes_regular_files_inside_analytics() {
+        let temporary = tempfile::tempdir().unwrap();
+        let state = temporary.path();
+        let root = state.join("analytics-store");
+        let namespace_file = state.join("analytics-namespace");
+        let namespace = "origin-test";
+        fs::write(&namespace_file, serde_json::json!({"format":"semon-producer-1", "namespace":namespace, "origin_incarnation":"producer-test"}).to_string()).unwrap();
+        let clock = TestClock::new(0);
+        let mut store = Store::open_with_clock(&root, clock).unwrap();
+        store.bind_origin(namespace, "producer-test").unwrap();
+        store
+            .publish(&update(&[("origin-test/claude/session", 1)], "test", 0))
+            .unwrap();
+        drop(store);
+
+        let analytics = root.join(ANALYTICS_DIR);
+        for name in ["query-0.lock", "query-1.lock"] {
+            fs::write(analytics.join(name), "").unwrap();
+        }
+        let analytics_lock = root.join(LOCK_FILE);
+        let analytics_lock_contents = fs::read(&analytics_lock).unwrap();
+        let namespace_contents = fs::read(&namespace_file).unwrap();
+
+        let summary = reset_snapshot_with(
+            &root,
+            &namespace_file,
+            namespace,
+            None,
+            1,
+            false,
+            |_| Ok(()),
+        )
+        .unwrap();
+
+        assert!(!analytics.exists());
+        for name in ["query-0.lock", "query-1.lock"] {
+            assert!(
+                summary
+                    .removed
+                    .iter()
+                    .any(|path| path == &format!("{ANALYTICS_DIR}/{name}"))
+            );
+        }
+        assert_eq!(fs::read(&analytics_lock).unwrap(), analytics_lock_contents);
+        assert_eq!(fs::read(&namespace_file).unwrap(), namespace_contents);
     }
 }

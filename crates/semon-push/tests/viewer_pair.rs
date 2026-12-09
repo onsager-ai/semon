@@ -54,7 +54,7 @@ fn viewer_pairing_requires_read_auth_and_same_origin_cookie_post() {
             listen: address.to_string(),
         },
         address.port(),
-        None,
+        Vec::new(),
         Arc::new(read_token::Access(dir.clone())),
     );
     // Only the last refusal per machine is kept; status ACKs cannot clear it.

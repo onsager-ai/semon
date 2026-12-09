@@ -5,7 +5,7 @@
 `semon receive` is the reference receiver (`semon_push::receiver::Receiver`, see the README's "Receive pushes from your other machines"). It keeps each machine's copy under `DIR/machines/<machine-id>/`, and caps a request body at 6 MiB: one append's 4 MiB of file bytes as base64, plus the JSON around it. Beyond the answers below, it may answer 411 (no `Content-Length`) and **507 Insufficient Storage** when the machine's copy would pass its size cap or the receiver's filesystem runs out of space (ENOSPC). A 507 body keeps the human-readable `error` string and includes a stable `code`: `machine_storage_full` for the per-machine cap, or `receiver_storage_full` for a full receiver volume. Other storage failures remain 500. Failed writes preserve the existing rollback and accounting behavior.
 
 While any received machine's Index is rebuilding, the receiver pauses custody
-writes across all machines. Authenticated appends and facts receive
+writes across all machines. Authenticated appends, facts, T3 telemetry, Antigravity telemetry and Magpie receipts receive
 **503 Service Unavailable** with `Retry-After: 60` and a JSON body containing a
 human-readable `error` and `"code":"receiver_rebuilding"`. The receiver drains
 admitted writes before taking its inventory and accepts new writes after Index
@@ -14,7 +14,7 @@ A refused append acknowledges no bytes, so the sender retries from its saved
 cursor using the native logs it still holds.
 
 In watch mode, 507 and `receiver_rebuilding` responses use the same backoff: retry
-appends/facts after 1, 2, 4, 8, then at most every 10 minutes, reset after an
+custody writes after 1, 2, 4, 8, then at most every 10 minutes, reset after an
 acknowledged successful pass. The reason is printed once when the episode starts;
 repeated refusals stay quiet. Status heartbeats that themselves receive 507 also
 back off on this schedule; successful heartbeats do not clear append restrictions.
@@ -25,7 +25,7 @@ The receiver's authenticated Viewer exposes `GET /api/viewer/receiver-storage`:
 `time` is the last refusal in Unix seconds; `reason` is one of the 507 codes above.
 The Machines screen shows the storage reason and affected machines. The receiver
 keeps only the latest refusal per machine in memory, with no bodies or paths. An
-accepted append or facts write clears that machine's refusal; a status heartbeat
+accepted append, facts, T3 telemetry, Antigravity telemetry or Magpie receipt write clears that machine's refusal. A status heartbeat
 does not. Restarting the receiver clears these observations. The endpoint uses
 the existing Viewer read authority and `Cache-Control: no-store`.
 
@@ -169,7 +169,7 @@ append encoding are unchanged. Brotli and sealed
 storage are independent. See [native archive transport and codec measurements](native-archive-transport.md)
 for the bounded archive reader, coexistence/restart rules and upload experiment.
 
-The client retries append, facts and status requests up to three times after HTTP 502/503/504 or a connection reset/close before a response, using fresh connections and short backoff. The structured 503 `receiver_rebuilding` uses the watch backoff above. Repeat requests are safe under the receiver's offset/head reconciliation or snapshot/sequence semantics.
+The client retries append, facts, status, T3 telemetry, Antigravity telemetry and Magpie receipt requests up to three times after HTTP 502/503/504 or a connection reset/close before a response, using fresh connections and short backoff. The structured 503 `receiver_rebuilding` uses the watch backoff above. Repeat requests are safe under the receiver's offset/head reconciliation or snapshot/sequence semantics, or Antigravity row keys and versions.
 
 ### `POST <url>/v1/push/append`
 
@@ -236,6 +236,227 @@ origin-local.
 
 The answer is 200 when it is stored. A receiver that hasn't had facts for a while may treat the machine as offline: it keeps the same hostname and repositories, but no process as live and no lock as held (`Facts::offline`).
 
+### `POST <url>/v1/push/t3-telemetry`
+
+An authenticated origin can replace its T3 telemetry with a version 1 snapshot.
+
+```json
+{"version":1,"observed_at_ms":1796092680000,"snapshot":{"threads":[],"interactions":[],"waits":[],"runs":[]}}
+```
+
+`observed_at_ms` is the UTC Unix timestamp in milliseconds when the sender
+prepared the upload. The snapshot includes thread and run metadata, hourly
+interaction counts, and wait status. It can also include up to 12,000
+`wb_messages`, 12,000 `eta_extracts`, and 5,000 `prompt_triage` rows. These
+contain structured footer, forecast, and triage metadata derived at the
+origin. It carries no message, question, answer, or secret values. The three
+metadata arrays may be omitted. Unknown fields, unsupported versions, invalid
+metadata, and empty thread, request, or run IDs are rejected with **400**.
+The 6 MiB body limit, machine quota, and custody rules also apply. Success is
+**200** with `{}` after the receiver atomically replaces `DIR/machines/<machine-id>/t3-telemetry.json`.
+
+`semon push --t3-db PATH` (or `SEMON_T3_DB`) reads the native SQLite projection
+once at the end of a one-shot push or every five minutes with `--watch`. It
+saves the acknowledged snapshot digest in push state and skips an unchanged
+upload. If necessary, it trims the snapshot to fit the 6 MiB body limit,
+prioritizing open tasks, related observations, and recent rows. An older
+receiver's **404** produces one warning per sender process.
+Facts and status heartbeats carry no T3 snapshots.
+
+`semon analytics materialize --t3-db PATH --machines DIR` publishes local and
+received snapshots into the same analytics store. It uses the local hostname
+and each received machine's display name, hostname, or enrollment ID as
+`machine_key`. The receiver's facts establish machine identity so a local
+mirror is skipped. Unchanged snapshots retain their current Parquet rows.
+
+Local `semon analytics materialize --t3-db PATH` keeps a private, body-free
+`local-t3-telemetry.json` with the latest seven days of report metadata and
+open-task observations, within 4,500,000 bytes. Reports read their requested
+window from private UTC daily shards in `t3-telemetry/dt=YYYY-MM-DD.json.zst`.
+The store retains up to 185 UTC days and keeps open tasks, replies, and matching
+ETAs in `t3-telemetry/open-tasks.json.zst` regardless of age. These metadata
+files do not enter the five T3 Parquet tables or advance their checkpoint.
+
+`semon analytics eval-extractor --extractor eta --t3-db PATH --ids FILE --json`
+reports ETA predictions and missing IDs without emitting message text. Supply
+one T3 message ID per line in a regular file up to 1 MiB and 10,000 IDs. Blank
+lines and lines starting with `#` are ignored.
+
+### `POST <url>/v1/push/antigravity-telemetry`
+
+An origin can send incremental Antigravity run and transcript-step metadata
+over public HTTPS using its push Bearer token. The token selects the receiver
+machine. The request cannot supply a machine ID. All request objects require
+the named fields and reject unknown fields with **400** before staging.
+Timestamps are UTC RFC 3339 strings. Send nullable columns as explicit JSON
+`null`. The 6 MiB request limit and custody rules apply.
+
+```json
+{
+  "version": 1,
+  "watermark": "2026-01-01T12:00:00Z",
+  "runs": [{
+    "session_uid": "origin-example/antigravity/conversation",
+    "run_id": "example-run",
+    "thread_id": "example-thread",
+    "provider_instance_id": "example-provider",
+    "started_at": "2026-01-01T11:45:00Z",
+    "ended_at": null,
+    "duration_ms": null,
+    "selected_model": "example-model",
+    "turn_uid": null,
+    "executed_model": null,
+    "updated_at": "2026-01-01T11:59:00Z"
+  }],
+  "transcript_steps": [{
+    "session_uid": "origin-example/antigravity/conversation",
+    "step_index": 3,
+    "observed_at": "2026-01-01T11:55:00Z",
+    "step_kind": "planner_response",
+    "executed_model": "example-model",
+    "input_tokens": 1000,
+    "cache_read_tokens": 400,
+    "output_tokens": 60,
+    "cache_write_tokens": null,
+    "reasoning_tokens": null,
+    "provider": "google",
+    "model_alias": "example-model",
+    "speed": null,
+    "service_tier": "standard",
+    "prompt_size_tokens": 1400
+  }]
+}
+```
+
+`session_uid` carries the sender's analytics namespace and native conversation
+ID as encoded components of `<namespace>/antigravity/<conversation>`.
+`step_kind` is `planner_response` or `checkpoint`. The run and step columns
+match `fact_antigravity_run` and `fact_antigravity_transcript_step`, with
+`updated_at` used only for transport. Message text, thinking, tool arguments
+and native source files stay at the origin.
+
+The machine's run keys are `run_id`. A newer `updated_at` replaces the
+previous run. The machine's step keys are `(session_uid, step_index)`, and
+step values are immutable. Identical retries succeed. A same-version or
+older run with conflicting values, or a changed existing step, is rejected
+individually. The reference receiver stages and commits the accepted rows
+together in a SQLite transaction under `machines/<machine-id>/antigravity-telemetry/`.
+The rollback journal is released after the transaction. A **200** acknowledges
+the submitted watermark after commit and lists any rejected keys.
+
+```json
+{"watermark":"2026-01-01T12:00:00Z","rejected":[{"kind":"run","run_id":"example-run"},{"kind":"transcript_step","session_uid":"origin-example/antigravity/conversation","step_index":3}]}
+```
+
+Enable with `semon push --antigravity-conversations DIR --t3-db PATH
+--t3-provider-instance ID`. Repeat the provider option to select more
+instances. Add `--antigravity-transcript-account DIR` to include transcript
+steps, or `--t3-executed-model-writer SHA` to qualify T3 execution models.
+Use the cache of the initialized local analytics producer so push facts
+include its analytics namespace.
+
+A one-shot push sends one cycle. With `--watch`, a cycle starts every 30
+minutes and sends changes since the last acknowledged watermark and every
+unfinished run. Once per 24 hours it resends the preceding 48 hours. After a
+longer outage it starts at the saved watermark. Requests are standalone,
+fit within 6 MiB, and use `--max-rate` pacing. The sender persists progress
+only after receiving the matching **200** acknowledgement. It reports
+rejected keys to the existing push log and continues from the acknowledged
+watermark. Seed or reseed older history using the analytics store migration
+path.
+
+A commit wakes the received session materializer. `semon analytics materialize
+--watch --all --no-local --machines DIR` uses `facts.analytics_namespace` to
+qualify the sender's identity and maps the session UIDs into that origin's
+existing warehouse binding. The two fact tables retain historical rows when a
+conversation disappears. Antigravity telemetry uses the session wake counter
+and leaves the T3 snapshot cursor alone.
+
+### `POST <url>/v1/push/magpie-cache-receipts`
+
+An origin authenticated with its push Bearer token can replace its Magpie cache
+receipt snapshot. The version 1 document contains only session and response IDs
+for steps whose cache split is unknown.
+
+```json
+{"version":1,"pairs":{"session-id":["msg_response_id"]}}
+```
+
+IDs consist of ASCII letters, digits, hyphens and underscores. Each session
+has at least one response ID. The receiver rejects malformed documents, unknown
+fields, unsupported versions, invalid IDs and payloads over 4 MiB with **400**.
+Rebuilding and storage limits apply as above. A **200** with `{}` acknowledges
+atomic replacement of `DIR/machines/<machine-id>/magpie-cache-receipts.json`
+and wakes session materialization.
+
+Each push pass checks local Magpie routing file metadata and reads the receipts
+when those files change or a snapshot still needs acknowledgement. It includes
+all `.jsonl` and `.jsonl.gz` files regardless of the native log `--since`
+window and skips local receipts with invalid IDs. `SEMON_MAGPIE_ROUTING_DIR`
+overrides the default
+`$XDG_CONFIG_HOME/magpie/routing` or `$HOME/.config/magpie/routing`.
+Push saves the last acknowledged pair fingerprint and uploads only changes.
+An empty snapshot is sent if it replaces previously acknowledged pairs.
+A **404** is retried on the next pass and warns once per client. Receipt
+errors such as **400** or oversized local snapshots allow native logs, facts
+and T3 telemetry to continue. Token refusal and receiver-wide limits still apply.
+Materialization uses the stored snapshot for that received origin and
+reprojects the sessions whose receipt pairs changed.
+
+### Private owner log
+
+`semon push --t3-db PATH --owner-log-targets PATH` enables the verbatim owner
+log for the configured T3 threads. The targets file is a private regular JSON
+file with `source_env_id`, `source_host`, `threads` and optional `backfill_days`
+(default 7). Environment and thread IDs must be URL-safe path segments.
+`semon pair URL CODE --owner-log-targets PATH` can pass the file to the managed
+push service when `SEMON_T3_DB` is set.
+
+Enable the receiver with `semon receive --owner-log-config PATH`. The private
+regular JSON file contains `store_path`, `allowed_machines` and `tokens`. Use a
+dedicated SQLite path outside the received machine and analytics directories.
+Both configuration files require zero group or other permission bits on Unix.
+Each token has an `id`, a hex-encoded `sha256` digest of the bearer, and a list of
+`scopes`. The receiver opens the database in WAL mode with mode-0600 files.
+
+`POST /v1/push/owner-log` uses the paired machine's bearer. An empty
+`allowed_machines` list permits all paired machines. The version-1 push
+envelope contains `version`, `entries`, and `gaps`. Each list carries at most
+200 records and the entire request has the 6 MiB push body limit. Entries use
+the read shape without `capturedAt` or `private`. Gaps use the read shape
+without `recordedAt`. The 200 response reports `accepted_entries`,
+`duplicate_entries`, `accepted_gaps` and `duplicate_gaps`. The client checkpoints
+after the receiver acknowledges every batch. The card-answer cursor tracks the
+latest resolution time and every request ID seen at that time. Each poll also
+revisits previously pending requests, including those that resolve without a
+resolution timestamp and use their creation time.
+Duplicate pushes preserve the original data and its privacy setting.
+
+The `semon-owner-log/v1` read API uses only the configured owner-log bearer
+tokens. `owner-log:read` grants read access to unmarked entries.
+`owner-log:read-private` grants read access to all entries.
+`owner-log:mark-private` grants permission to set or clear an entry's private
+flag. The API and push routes return 404 when the feature is unconfigured.
+The API sends JSON with `Cache-Control: no-store`.
+
+- `GET /api/owner-log/entries` supports `q` (literal search terms), `since`,
+  `until`, `kind`, `ids` (up to 200 comma-separated entry IDs), `limit` (1 to
+  200, default 50), `cursor` (from `nextCursor`), and `includePrivate`. It
+  returns entries in descending authored timestamp and entry ID order, the
+  latest capture timestamp visible to the caller, and the total gap count.
+- `GET /api/owner-log/entries/:entryId` returns the requested visible entry.
+  Private entries hidden from the caller return the same 404 as missing entries
+  and are omitted from lists, searches, and ID lookups.
+- `PUT /api/owner-log/entries/:entryId/privacy` accepts `{"private":true}` or
+  `{"private":false}` and returns the flag and update time.
+- `GET /api/owner-log/gaps` supports `since`, `until` (matching gaps that
+  overlap the interval) and `limit`. Gaps report apparent missing T3 history
+  or unreadable payloads without attempting reconstruction.
+
+The verbatim bodies flow only through these routes and the dedicated SQLite
+store. T3 telemetry, native archive push, the session index, Viewer, analytics,
+and Hub exports never ingest this store.
+
 ## How the client uses it
 
 - **Complete lines only.** A `.jsonl` file is sent up to the end of its last complete line, so a line being written is held back until its newline arrives. No redaction pattern spans a newline, so redacting line by line and redacting the whole file give the same bytes.
@@ -248,7 +469,7 @@ The answer is 200 when it is stored. A receiver that hasn't had facts for a whil
 - **409.** When the receiver's copy is the client's redacted file up to a line boundary (same length prefix, same head hash), the client resumes from the receiver's length. Otherwise it sends the file again with `replace`.
 - **Deleted files** are not deleted on the receiver.
 - **Backfill window.** `--since YYYY-MM-DD` selects inputs modified at or after midnight UTC on that date. `--since 7d` or `--since 48h` selects by age, with the cutoff recalculated at the start of every `--watch` sweep. A new write can bring a skipped file into scope and resume its existing cursor. Coexisting plain and compressed representations of one input qualify when either is recent enough, and still undergo the usual prefix check. Skipped inputs are absent from status targets and make `inventory_complete` false. If the cutoff skips Codex inputs, full facts omit the authoritative Codex inventory so previously received copies remain available through the receiver's stored-file discovery.
-- **Upload rate.** `--max-rate N` paces append requests at an average of N KiB/s, where N is a positive integer. It counts the serialized request body, including base64 expansion and retries. Requests can transmit in bursts, followed by a cancellable wait that credits time spent sending. Facts and status use their existing cadence. The default is unlimited.
+- **Upload rate.** `--max-rate N` paces append and Antigravity telemetry requests at an average of N KiB/s, where N is a positive integer. It counts the serialized request body, including base64 expansion and retries. Requests can transmit in bursts, followed by a cancellable wait that credits time spent sending. Facts and status use their existing cadence. The default is unlimited.
 - **Cadence.** One complete pass and one facts post, then exit. With `--watch`, each sweep sends at most four complete redaction batches before waiting 2 s and discovering fresh targets. Recent/live batches and history retain the scheduler's three-to-one preference; a long line remains one indivisible redaction batch. Full facts are posted at most every 10 s, after a complete sweep only; a bounded partial sweep never commits a complete source inventory. Optional status heartbeats continue during backfill.
 - **Credential.** `semon pair URL CODE` atomically installs URL, token and machine ID in private pair.json. Advanced `semon push [--watch]` reads it by default and sends the Bearer only in the Authorization header. `semon unpair` revokes it and removes local pairing configuration. Old custody can still be selected explicitly with `push --receiver URL` until its removal in P3.
 
@@ -314,6 +535,13 @@ Each scheduling turn transfers one complete-line/redaction batch or one whole JS
 File identity, size and raw head are revalidated between slices; equal-length modifications trigger replacement. Every completed redaction batch and whole-file acknowledgement saves the private cursor atomically. Split-line pieces cannot persist intermediate offsets. A failed or cancelled slice leaves the preceding checkpoint and the receiver's retained bytes available for safe 409 reconciliation. Upload and facts/status workers share the existing stop and lock lifetime; a stopped worker may retain the lock until its outstanding operation ends. Full facts commits only after a completed frozen pass, using its exact selected Codex paths; rediscovery removes paths that disappeared or moved before committing the inventory. Local failures leave the previous authoritative inventory intact.
 
 Full `/facts` requests optionally carry paired `push_observation_id` and `push_sequence` fields from that same allocator. Orphan markers are invalid; local/runtime facts omit both. The sender prepares the fence only after synchronizing targets to the exact completed sweep. A receiver serializes full facts and status observations together, records the full-facts fence, clears provisional proof on full inventory commit and rejects any later-arriving status at or below that sequence in the same observation. A higher-sequence fresh status may prove subsequent source changes without replacing the committed inventory. Legacy full facts remain accepted and clear provisional proof conservatively. Receiver status and generation metadata count against the machine quota and are included on restart; admitted growth reserves bounded metadata space before invalidating an old generation proof. Refused growth retains the previous accepted proof.
+
+Full facts can carry `host_id`, a domain-separated SHA-256 hash of the OS
+machine ID, and `analytics_namespace`, the existing sender-local analytics
+namespace when present. The sender reads the namespace without initializing
+analytics and sends only the hash of the OS identifier. Analytics
+materialization uses these fields to distinguish machines across hostname
+changes and receiver enrollments.
 
 ## Raw custody
 

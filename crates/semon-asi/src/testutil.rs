@@ -15,10 +15,12 @@ use arrow::util::display::array_value_to_string;
 use crate::error::Result;
 use crate::parquet_io::{int_column, read_batches, string_column};
 use crate::schema::{
-    FACT_COMPACTION, FACT_LABEL, FACT_SESSION, FACT_STEP, FACT_TOOL_CALL, FACT_TURN, Kind,
+    DIM_SESSION, FACT_COMPACTION, FACT_LABEL, FACT_STEP, FACT_TOOL_CALL, FACT_TURN, PartitionKind,
     SESSION_COLUMN, Table, Type,
 };
-use crate::store::{Clock, Manifest, Store, TableBatch, Update};
+use crate::store::{
+    Clock, Manifest, Store, TableBatch, Update, all_files, read_partition_live, read_partitions_in,
+};
 
 pub(crate) struct TestClock(AtomicI64);
 
@@ -70,11 +72,24 @@ pub(crate) fn sample(
                 Type::Integer => Arc::new(Int64Array::from_iter_values(
                     rows.iter().map(|(_, row)| *row as i64),
                 )),
+                Type::IntegerList => Arc::new(arrow::array::ListArray::from_iter_primitive::<
+                    arrow::datatypes::Int64Type,
+                    _,
+                    _,
+                >(
+                    rows.iter().map(|_| Some(std::iter::empty::<Option<i64>>())),
+                )),
                 Type::Float => Arc::new(Float64Array::from(vec![1.5; rows.len()])),
                 Type::Boolean => Arc::new(BooleanArray::from(vec![true; rows.len()])),
                 Type::Timestamp => Arc::new(
                     TimestampMillisecondArray::from_iter(rows.iter().map(|(_, row)| {
-                        if column.nullable && row % 2 == 0 {
+                        let partition_time = match table.partition {
+                            PartitionKind::EventTime(name) | PartitionKind::SessionGrain(name) => {
+                                name == column.name
+                            }
+                            PartitionKind::None | PartitionKind::DerivedDt => false,
+                        };
+                        if column.nullable && !partition_time && row % 2 == 0 {
                             None
                         } else {
                             Some(ts_base + *row as i64)
@@ -100,7 +115,6 @@ pub(crate) fn provenance<'a>(
                 versions: crate::input::RecordedVersions {
                     transform: 1,
                     rules: 1,
-                    price: "test".into(),
                     taxonomy: None,
                     coverage: crate::input::Coverage::default(),
                 },
@@ -111,7 +125,7 @@ pub(crate) fn provenance<'a>(
     .collect()
 }
 
-/// An update that recomputes `sessions` whole: `fact_step` and `fact_session` rows.
+/// An update that recomputes `sessions` whole: `fact_step` and `dim_session` rows.
 pub(crate) fn update(sessions: &[(&str, usize)], tag: &str, ts_base: i64) -> Update {
     let summary: Vec<(&str, usize)> = sessions.iter().map(|(session, _)| (*session, 1)).collect();
     Update {
@@ -121,8 +135,8 @@ pub(crate) fn update(sessions: &[(&str, usize)], tag: &str, ts_base: i64) -> Upd
                 batch: sample(&FACT_STEP, sessions, tag, ts_base),
             },
             TableBatch {
-                table: &FACT_SESSION,
-                batch: sample(&FACT_SESSION, &summary, tag, ts_base),
+                table: &DIM_SESSION,
+                batch: sample(&DIM_SESSION, &summary, tag, ts_base),
             },
         ],
         provenance: provenance(sessions.iter().map(|(uid, _)| *uid)),
@@ -137,7 +151,15 @@ pub(crate) fn update(sessions: &[(&str, usize)], tag: &str, ts_base: i64) -> Upd
 /// The live `fact_step` rows as `(session_uid, _gen, step_uid)`.
 pub(crate) fn live_steps<C: Clock>(store: &Store<C>) -> BTreeSet<(String, i64, String)> {
     let mut rows = BTreeSet::new();
-    for file in store.manifest().files_of(FACT_STEP.name) {
+    for file in store.files_of(FACT_STEP.name) {
+        let dt = file
+            .path
+            .split('/')
+            .nth(1)
+            .unwrap()
+            .strip_prefix("dt=")
+            .unwrap();
+        let live = store.partition_live(dt);
         for batch in read_batches(&store.analytics_dir().join(&file.path), None).unwrap() {
             let sessions = string_column(&batch, SESSION_COLUMN).unwrap();
             let generations = int_column(&batch, "_gen").unwrap();
@@ -145,7 +167,7 @@ pub(crate) fn live_steps<C: Clock>(store: &Store<C>) -> BTreeSet<(String, i64, S
             for row in 0..batch.num_rows() {
                 let session = sessions.value(row);
                 let generation = generations.value(row);
-                if store.live_map().get(session) == Some(&generation) {
+                if live.get(session).and_then(|entry| entry.event_gen) == Some(generation) {
                     rows.insert((session.to_owned(), generation, steps.value(row).to_owned()));
                 }
             }
@@ -168,7 +190,7 @@ pub(crate) fn update_all(sessions: &[(&str, usize)], tag: &str, ts_base: i64) ->
             batch(&FACT_STEP, sessions),
             batch(&FACT_TOOL_CALL, sessions),
             batch(&FACT_TURN, summary.as_slice()),
-            batch(&FACT_SESSION, summary.as_slice()),
+            batch(&DIM_SESSION, summary.as_slice()),
             batch(&FACT_COMPACTION, summary.as_slice()),
             batch(&FACT_LABEL, [("label", 1)].as_slice()),
         ],
@@ -215,16 +237,43 @@ pub(crate) fn noise(rows: usize, length: usize, mut seed: u64) -> ArrayRef {
 pub(crate) fn rows_of(
     analytics: &Path,
     manifest: &Manifest,
-    live: &HashMap<String, i64>,
+    _live: &HashMap<String, i64>,
     table: &Table,
 ) -> Result<BTreeMap<String, usize>> {
+    let partitions = read_partitions_in(analytics, manifest)?;
     let mut rows = BTreeMap::new();
-    for file in manifest.files_of(table.name) {
+    let mut live_by_dt = HashMap::new();
+    for file in all_files(manifest, &partitions).filter(|file| file.table == table.name) {
+        let live = if table.uses_live_map() {
+            let dt = file
+                .path
+                .split('/')
+                .nth(1)
+                .unwrap()
+                .strip_prefix("dt=")
+                .unwrap();
+            if let std::collections::hash_map::Entry::Vacant(entry) = live_by_dt.entry(dt) {
+                entry.insert(read_partition_live(
+                    analytics,
+                    manifest.generation,
+                    dt,
+                    &manifest.partitions[dt],
+                )?);
+            }
+            live_by_dt.get(dt)
+        } else {
+            None
+        };
         for batch in read_batches(&analytics.join(&file.path), None)? {
             for row in 0..batch.num_rows() {
-                if table.kind == Kind::Session {
+                if let Some(live) = live {
                     let session = string_column(&batch, SESSION_COLUMN)?.value(row);
-                    if live.get(session) != Some(&int_column(&batch, "_gen")?.value(row)) {
+                    let expected = live.get(session).and_then(|entry| match table.partition {
+                        PartitionKind::EventTime(_) => entry.event_gen,
+                        PartitionKind::SessionGrain(_) => entry.session_gen,
+                        PartitionKind::None | PartitionKind::DerivedDt => unreachable!(),
+                    });
+                    if expected != Some(int_column(&batch, "_gen")?.value(row)) {
                         continue;
                     }
                 }
@@ -269,7 +318,7 @@ pub(crate) static FACT_TABLES: [&Table; 6] = [
     &FACT_STEP,
     &FACT_TOOL_CALL,
     &FACT_TURN,
-    &FACT_SESSION,
+    &DIM_SESSION,
     &FACT_COMPACTION,
     &FACT_LABEL,
 ];

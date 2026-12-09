@@ -66,7 +66,7 @@ type BeforeFreshWal = Box<dyn FnOnce(&Connection)>;
 #[cfg(test)]
 std::thread_local! {
     static BEFORE_FRESH_WAL: std::cell::RefCell<Option<BeforeFreshWal>> = const { std::cell::RefCell::new(None) };
-    static BEFORE_STORAGE_INIT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+    pub(crate) static BEFORE_STORAGE_INIT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
     pub(crate) static BEFORE_SOURCE_INVALIDATION: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
 }
 
@@ -270,11 +270,11 @@ fn emit_catalog_publish_attempt(
 // v61: source-relative image ranges and scalar checkpoints for selected reads.
 // v62: assistant result positions for warehouse Home metadata and hydration.
 /// v65: body UIDs identify exact origin-local projected payloads.
-pub(crate) const SCHEMA_VERSION: i64 = 65;
+pub(crate) const SCHEMA_VERSION: i64 = 66;
 
 /// How long a write waits for another process's transaction. Tests wait
 /// less, so the busy paths they drive stay quick.
-const BUSY_TIMEOUT: Duration = if cfg!(test) {
+pub(crate) const BUSY_TIMEOUT: Duration = if cfg!(test) {
     Duration::from_secs(1)
 } else {
     Duration::from_secs(5)
@@ -802,25 +802,152 @@ pub(super) fn open_scoped(path: &Path) -> Result<(Box<dyn IndexStore>, Loaded), 
     Ok((Box::new(store), loaded))
 }
 
-/// Create only the current cold native index; no source discovery or recovery.
-pub(crate) fn initialize_analytics_index(path: &Path) -> Result<String, String> {
-    drop(open_scoped(path)?);
-    analytics_index_incarnation(path).map_err(|error| error.to_string())
+fn admission_reader(path: &Path) -> io::Result<Connection> {
+    let connection = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .map_err(io::Error::other)?;
+    connection
+        .busy_timeout(BUSY_TIMEOUT)
+        .map_err(io::Error::other)?;
+    Ok(connection)
 }
 
-pub(crate) fn analytics_index_incarnation(path: &Path) -> Result<String, crate::analytics::Error> {
+/// A bulk stat lookup with exact header checks for unchanged native sources.
+pub(crate) struct AdmissionIndex {
+    connection: Connection,
+    stats: BTreeMap<String, Stat>,
+}
+
+impl AdmissionIndex {
+    pub(crate) fn open(
+        path: &Path,
+        namespace: &crate::storage::Namespace,
+    ) -> io::Result<Option<Self>> {
+        if !path.try_exists()? {
+            return Ok(None);
+        }
+        let connection = admission_reader(path)?;
+        let read = connection
+            .unchecked_transaction()
+            .map_err(io::Error::other)?;
+        match qualify_producer(&read).map_err(io::Error::other)? {
+            Init::Ready => {}
+            Init::Fresh => return Ok(None),
+            Init::Unsupported(reason) => {
+                return Err(io::Error::other(unsupported_message(&read, reason)));
+            }
+            Init::NoWal => unreachable!("qualification does not set journal mode"),
+        }
+        let mode: String = read
+            .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+            .map_err(io::Error::other)?;
+        if !mode.eq_ignore_ascii_case("wal") {
+            return Err(io::Error::other("unsupported session index: journal mode"));
+        }
+        crate::storage::sqlite::qualify(&read, namespace).map_err(io::Error::other)?;
+        if crate::storage::sqlite::binding(&read)
+            .map_err(io::Error::other)?
+            .1
+            .is_none()
+        {
+            return Ok(None);
+        }
+        let mut stats = BTreeMap::new();
+        {
+            let mut statement = read
+                .prepare("SELECT path,dev,ino,size,mtime_ns,ctime_ns FROM files")
+                .map_err(io::Error::other)?;
+            let mut rows = statement.query([]).map_err(io::Error::other)?;
+            while let Some(row) = rows.next().map_err(io::Error::other)? {
+                let path = row.get(0).map_err(io::Error::other)?;
+                match read_stat(row, 1, 5) {
+                    Ok(stat) => {
+                        stats.insert(path, stat);
+                    }
+                    // The normal scan repairs an unreadable ledger for a discovered path.
+                    Err(error) if is_data_error(&error) => {}
+                    Err(error) => return Err(io::Error::other(error)),
+                }
+            }
+        }
+        read.commit().map_err(io::Error::other)?;
+        Ok(Some(Self { connection, stats }))
+    }
+
+    pub(crate) fn source_current(&self, path: &Path, key: &str, harness: &str) -> io::Result<bool> {
+        let Some(stat) = self.stats.get(key) else {
+            return Ok(false);
+        };
+        if Stat::from_metadata(&crate::open_input(path)?.metadata()?)? != *stat {
+            return Ok(false);
+        }
+        self.headers_current(path, key, harness, stat)
+            .map_err(io::Error::other)
+    }
+
+    fn headers_current(
+        &self,
+        path: &Path,
+        key: &str,
+        harness: &str,
+        stat: &Stat,
+    ) -> rusqlite::Result<bool> {
+        // The ledger and headers must describe the same committed generation.
+        // Release this snapshot before scanning or archiving any changed file.
+        let read = self.connection.unchecked_transaction()?;
+        let ledger = match ledger_row(&read, key) {
+            Ok(Some((_, ledger))) if ledger.stat == *stat => ledger,
+            Ok(_) => return Ok(false),
+            Err(error) if is_data_error(&error) => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        let mut header = read.prepare_cached(NATIVE_METADATA_VALUE)?;
+        Ok(chunk_proofs::header_ready(&read, key, &ledger)?
+            && (harness == "copilot"
+                || (read_tree_summary_header(&mut header, key, &ledger)?.is_some()
+                    && tree_state::ready(&read, key, &ledger)?
+                    && read_parent_marker(&mut header, key, &ledger)?.is_some()))
+            && launch_calls::header_ready(&read, key, &ledger)?
+            && (harness != "codex" || read_codex_header(&mut header, key, &ledger)?.is_some())
+            && (harness != "claude"
+                || !crate::native_sidecar::agent_path(path)
+                || read_claude_sidecar(&mut header, key, &ledger)?
+                    .is_some_and(|sidecar| sidecar.current(path))))
+    }
+}
+
+/// Create only the current cold native index; no source discovery or recovery.
+pub(crate) fn initialize_analytics_index(
+    path: &Path,
+    expected_namespace: &str,
+) -> Result<String, String> {
+    drop(open_scoped(path)?);
+    analytics_index_incarnation(path, expected_namespace).map_err(|error| error.to_string())
+}
+
+pub(crate) fn analytics_index_incarnation(
+    path: &Path,
+    expected_namespace: &str,
+) -> Result<String, crate::analytics::Error> {
     use crate::analytics::{Error, ErrorKind, Stage};
     let db = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )
     .map_err(|_| Error::new(ErrorKind::InconsistentState, Stage::Index))?;
-    qualified_analytics_incarnation(&db)
+    db.busy_timeout(BUSY_TIMEOUT)
+        .map_err(|_| Error::new(ErrorKind::InconsistentState, Stage::Index))?;
+    qualified_analytics_incarnation(&db, expected_namespace)
 }
 
 /// Qualify an already-open snapshot without reopening or initializing the store.
 pub(crate) fn qualified_analytics_incarnation(
     db: &Connection,
+    expected_namespace: &str,
 ) -> Result<String, crate::analytics::Error> {
     use crate::analytics::{Error, ErrorKind, Stage};
     match qualify_producer(db) {
@@ -835,7 +962,7 @@ pub(crate) fn qualified_analytics_incarnation(
     if !crate::storage::sqlite::index_stamp_current(stamp.as_deref()) {
         return Err(Error::new(ErrorKind::UnsupportedState, Stage::Index));
     }
-    if bound.is_some_and(|bound| bound != "local") {
+    if bound.is_some_and(|bound| bound != expected_namespace) {
         return Err(Error::new(ErrorKind::BindingMismatch, Stage::Index));
     }
     let incarnation: String = db
@@ -1334,14 +1461,15 @@ fn start_catalog_recovery(tx: &Transaction<'_>, reason: &str) -> rusqlite::Resul
 pub(crate) fn push_driven(options: &crate::Options) -> io::Result<bool> {
     let store = SqliteStore::attempt_selected(&super::EventCache::path(&options.cache))
         .map_err(|error| io::Error::other(error.to_string()))?;
-    store
-        .connection
-        .query_row(
-            "SELECT COALESCE((SELECT value FROM meta WHERE key='catalog_push_driven'),'0')='1'",
-            [],
-            |row| row.get(0),
-        )
-        .map_err(io::Error::other)
+    push_driven_flag(&store.connection).map_err(io::Error::other)
+}
+
+fn push_driven_flag(connection: &Connection) -> rusqlite::Result<bool> {
+    connection.query_row(
+        "SELECT COALESCE((SELECT value FROM meta WHERE key='catalog_push_driven'),'0')='1'",
+        [],
+        |row| row.get(0),
+    )
 }
 
 /// Requeue only sources that changed during an untrusted local observation.
@@ -1490,34 +1618,9 @@ pub(crate) fn enqueue_facts(
     after: &crate::Facts,
     push_driven: bool,
 ) -> io::Result<()> {
-    let (store, _) = SqliteStore::attempt_scoped(&super::EventCache::path(&options.cache), true)
-        .map_err(|error| io::Error::other(error.to_string()))?;
-    let tx = Transaction::new_unchecked(&store.connection, TransactionBehavior::Immediate)
-        .map_err(io::Error::other)?;
-    crate::storage::sqlite::bind_connection(&tx, namespace).map_err(io::Error::other)?;
     let global = before.hostname != after.hostname
         || before.home != after.home
         || before.offline_since != after.offline_since;
-    if global {
-        // These fields are actual dependencies of every recorded observation.
-        // Queue their source paths; bounded workers still never build a cohort.
-        let paths = {
-            let mut statement=tx.prepare("SELECT source_path FROM session_catalog_sources WHERE lifecycle='current' UNION SELECT source_path FROM catalog_semantic_sources WHERE index_done=1 AND EXISTS(SELECT 1 FROM catalog_semantic_stage)").map_err(io::Error::other)?;
-            statement
-                .query_map([], |row| row.get::<_, String>(0))
-                .map_err(io::Error::other)?
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(io::Error::other)?
-        };
-        for path in paths {
-            invalidate_catalog_source(&tx, &path, "changed").map_err(io::Error::other)?;
-        }
-    }
-    for id in before.codex_locks.keys().chain(after.codex_locks.keys()) {
-        if before.codex_locks.get(id) != after.codex_locks.get(id) {
-            enqueue_native_tx(&tx, "codex", id).map_err(io::Error::other)?;
-        }
-    }
     let names = |facts: &crate::Facts| {
         facts
             .native_names
@@ -1537,45 +1640,40 @@ pub(crate) fn enqueue_facts(
     };
     let previous_names = names(before);
     let current_names = names(after);
-    for (harness, id) in previous_names.keys().chain(current_names.keys()) {
-        if previous_names.get(&(harness.clone(), id.clone()))
-            != current_names.get(&(harness.clone(), id.clone()))
-        {
-            enqueue_native_tx(&tx, harness, id).map_err(io::Error::other)?;
-        }
-    }
-    for run in before.reported_runs.iter().chain(&after.reported_runs) {
-        if before.reported_runs.contains(run) != after.reported_runs.contains(run) {
-            enqueue_native_tx(&tx, "claude", &run.last_session_id).map_err(io::Error::other)?;
-        }
-    }
-    let cwds = before
+    let changed_names = previous_names
+        .keys()
+        .chain(current_names.keys())
+        .filter(|key| previous_names.get(*key) != current_names.get(*key))
+        .collect::<std::collections::BTreeSet<_>>();
+    let changed_locks = before
+        .codex_locks
+        .keys()
+        .chain(after.codex_locks.keys())
+        .filter(|id| before.codex_locks.get(*id) != after.codex_locks.get(*id))
+        .collect::<std::collections::BTreeSet<_>>();
+    let changed_runs = if before.reported_runs == after.reported_runs {
+        std::collections::BTreeSet::new()
+    } else {
+        before
+            .reported_runs
+            .iter()
+            .chain(&after.reported_runs)
+            .filter(|run| before.reported_runs.contains(run) != after.reported_runs.contains(run))
+            .map(|run| &run.last_session_id)
+            .collect()
+    };
+    let changed_repos = before
         .repos
         .keys()
         .chain(after.repos.keys())
         .chain(before.repo_ids.keys())
         .chain(after.repo_ids.keys())
+        .filter(|cwd| {
+            before.repos.get(*cwd) != after.repos.get(*cwd)
+                || before.repo_ids.get(*cwd) != after.repo_ids.get(*cwd)
+        })
         .collect::<std::collections::BTreeSet<_>>();
-    for cwd in cwds {
-        if before.repos.get(cwd) != after.repos.get(cwd)
-            || before.repo_ids.get(cwd) != after.repo_ids.get(cwd)
-        {
-            let paths = {
-                let mut statement = tx
-                    .prepare("SELECT source_path FROM catalog_native_dependencies WHERE harness='runtime:repo' AND native_id=?1")
-                    .map_err(io::Error::other)?;
-                statement
-                    .query_map([cwd], |row| row.get::<_, String>(0))
-                    .map_err(io::Error::other)?
-                    .collect::<Result<Vec<_>, _>>()
-                    .map_err(io::Error::other)?
-            };
-            for path in paths {
-                invalidate_catalog_source(&tx, &path, "changed").map_err(io::Error::other)?;
-            }
-        }
-    }
-    for pid in before
+    let changed_pids = before
         .proc_starts
         .keys()
         .chain(after.proc_starts.keys())
@@ -1585,34 +1683,15 @@ pub(crate) fn enqueue_facts(
         .chain(after.runs.keys())
         .chain(before.process_ancestors.keys())
         .chain(after.process_ancestors.keys())
-    {
-        if before.proc_starts.get(pid) != after.proc_starts.get(pid)
-            || before.missing_claude_pids.contains(pid) != after.missing_claude_pids.contains(pid)
-            || before.runs.get(pid) != after.runs.get(pid)
-            || before.process_ancestors.get(pid) != after.process_ancestors.get(pid)
-        {
-            enqueue_dependency_tx(&tx, "runtime:pid", &pid.to_string())
-                .map_err(io::Error::other)?;
-            for (id, owner) in before.codex_locks.iter().chain(&after.codex_locks) {
-                if owner == pid {
-                    enqueue_native_tx(&tx, "codex", id).map_err(io::Error::other)?;
-                }
-            }
-        }
-    }
-    for pid in crate::model::pid_files(
-        options,
-        &crate::facts::MachineFacts::Recorded(Box::new(after.clone())),
-    ) {
-        if before.proc_starts.get(&pid.pid) != after.proc_starts.get(&pid.pid)
-            || before.missing_claude_pids.contains(&pid.pid)
-                != after.missing_claude_pids.contains(&pid.pid)
-            || before.runs.get(&pid.pid) != after.runs.get(&pid.pid)
-            || before.process_ancestors.get(&pid.pid) != after.process_ancestors.get(&pid.pid)
-        {
-            enqueue_native_tx(&tx, "claude", &pid.session).map_err(io::Error::other)?;
-        }
-    }
+        .filter(|pid| {
+            before.proc_starts.get(*pid) != after.proc_starts.get(*pid)
+                || before.missing_claude_pids.contains(*pid)
+                    != after.missing_claude_pids.contains(*pid)
+                || before.runs.get(*pid) != after.runs.get(*pid)
+                || before.process_ancestors.get(*pid) != after.process_ancestors.get(*pid)
+        })
+        .copied()
+        .collect::<std::collections::BTreeSet<_>>();
     let selected = |facts: &crate::Facts| {
         facts
             .codex_rollouts
@@ -1624,7 +1703,93 @@ pub(crate) fn enqueue_facts(
     };
     let mut previous = selected(before);
     let current = selected(after);
-    if before.codex_rollouts.is_none() && after.codex_rollouts.is_some() {
+    let restrict_rollouts = before.codex_rollouts.is_none() && after.codex_rollouts.is_some();
+    let path = super::EventCache::path(&options.cache);
+    if !global
+        && changed_locks.is_empty()
+        && changed_names.is_empty()
+        && changed_runs.is_empty()
+        && changed_repos.is_empty()
+        && changed_pids.is_empty()
+        && !restrict_rollouts
+        && previous == current
+    {
+        if path.try_exists()? {
+            let reader = admission_reader(&path)?;
+            let read = reader.unchecked_transaction().map_err(io::Error::other)?;
+            require_current_sql(&read).map_err(io::Error::other)?;
+            crate::storage::sqlite::qualify(&read, namespace).map_err(io::Error::other)?;
+            // A journaled push may still need to establish discovery authority.
+            if !push_driven || push_driven_flag(&read).map_err(io::Error::other)? {
+                return Ok(());
+            }
+        } else if !push_driven {
+            return Ok(());
+        }
+    }
+    let (store, _) = SqliteStore::attempt_scoped(&path, true)
+        .map_err(|error| io::Error::other(error.to_string()))?;
+    let tx = Transaction::new_unchecked(&store.connection, TransactionBehavior::Immediate)
+        .map_err(io::Error::other)?;
+    crate::storage::sqlite::bind_connection(&tx, namespace).map_err(io::Error::other)?;
+    if global {
+        // These fields are actual dependencies of every recorded observation.
+        // Queue their source paths; bounded workers still never build a cohort.
+        let paths = {
+            let mut statement=tx.prepare("SELECT source_path FROM session_catalog_sources WHERE lifecycle='current' UNION SELECT source_path FROM catalog_semantic_sources WHERE index_done=1 AND EXISTS(SELECT 1 FROM catalog_semantic_stage)").map_err(io::Error::other)?;
+            statement
+                .query_map([], |row| row.get::<_, String>(0))
+                .map_err(io::Error::other)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(io::Error::other)?
+        };
+        for path in paths {
+            invalidate_catalog_source(&tx, &path, "changed").map_err(io::Error::other)?;
+        }
+    }
+    for id in changed_locks {
+        enqueue_native_tx(&tx, "codex", id).map_err(io::Error::other)?;
+    }
+    for (harness, id) in changed_names {
+        enqueue_native_tx(&tx, harness, id).map_err(io::Error::other)?;
+    }
+    for id in changed_runs {
+        enqueue_native_tx(&tx, "claude", id).map_err(io::Error::other)?;
+    }
+    for cwd in changed_repos {
+        let paths = {
+            let mut statement = tx
+                    .prepare("SELECT source_path FROM catalog_native_dependencies WHERE harness='runtime:repo' AND native_id=?1")
+                    .map_err(io::Error::other)?;
+            statement
+                .query_map([cwd], |row| row.get::<_, String>(0))
+                .map_err(io::Error::other)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(io::Error::other)?
+        };
+        for path in paths {
+            invalidate_catalog_source(&tx, &path, "changed").map_err(io::Error::other)?;
+        }
+    }
+    for pid in &changed_pids {
+        enqueue_dependency_tx(&tx, "runtime:pid", &pid.to_string()).map_err(io::Error::other)?;
+        for (id, owner) in before.codex_locks.iter().chain(&after.codex_locks) {
+            if owner == pid {
+                enqueue_native_tx(&tx, "codex", id).map_err(io::Error::other)?;
+            }
+        }
+    }
+    if !changed_pids.is_empty() {
+        for pid in crate::model::pid_files(
+            options,
+            &crate::facts::MachineFacts::Recorded(Box::new(after.clone())),
+        ) {
+            if changed_pids.contains(&pid.pid) {
+                enqueue_native_tx(&tx, "claude", &pid.session).map_err(io::Error::other)?;
+            }
+        }
+    }
+    if restrict_rollouts {
         let mut statement=tx.prepare("SELECT DISTINCT source_path FROM session_catalog_sources WHERE harness='codex' AND lifecycle='current'").map_err(io::Error::other)?;
         for path in statement
             .query_map([], |row| row.get::<_, String>(0))
@@ -1686,7 +1851,8 @@ pub(crate) fn enqueue_facts(
     }
     if push_driven {
         tx.execute(
-            "INSERT OR REPLACE INTO meta(key,value) VALUES('catalog_push_driven','1')",
+            "INSERT INTO meta(key,value) VALUES('catalog_push_driven','1')
+             ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE value<>excluded.value",
             [],
         )
         .map_err(io::Error::other)?;
@@ -5125,8 +5291,19 @@ pub(crate) fn current_or_fresh(connection: &Connection) -> io::Result<bool> {
 /// before changing durable rows or proof metadata. Writers that touch archive
 /// custody validate only the selected marker at that call site.
 pub(crate) fn require_current_sql(connection: &Connection) -> rusqlite::Result<()> {
+    if current_or_fresh_sql(connection)? {
+        Ok(())
+    } else {
+        Err(rusqlite::Error::InvalidParameterName(
+            "session index is not initialized".to_owned(),
+        ))
+    }
+}
+
+pub(crate) fn current_or_fresh_sql(connection: &Connection) -> rusqlite::Result<bool> {
     match qualify_contract(connection)? {
-        Init::Ready => Ok(()),
+        Init::Ready => Ok(true),
+        Init::Fresh => Ok(false),
         Init::Unsupported(reason) => Err(rusqlite::Error::InvalidParameterName(
             unsupported_message(connection, reason),
         )),
@@ -5702,18 +5879,6 @@ fn read_tree_summary_header(
     Ok(Some(record.summary))
 }
 
-pub(crate) fn committed_codex_lifecycle(
-    connection: &Connection,
-    path: &str,
-    ledger: &Ledger,
-    native_id: &str,
-) -> rusqlite::Result<Option<crate::TurnLifecycle>> {
-    let mut statement = connection.prepare_cached(NATIVE_METADATA_VALUE)?;
-    Ok(read_tree_summary_header(&mut statement, path, ledger)?
-        .and_then(|summary| summary.codex_turn.owned(native_id))
-        .map(|turn| turn.with_generation(&ledger.prefix)))
-}
-
 fn write_tree_summary(
     transaction: &Transaction<'_>,
     path: &str,
@@ -6136,18 +6301,24 @@ fn read_ledger(row: &Row<'_>) -> rusqlite::Result<(i64, Ledger)> {
     Ok((
         row.get(0)?,
         Ledger {
-            stat: Stat {
-                dev: uint(row.get(1)?),
-                ino: uint(row.get(2)?),
-                size: uint(row.get(3)?),
-                modified_ns: u128::from_be_bytes(row.get(4)?),
-                changed_ns: row.get::<_, Option<[u8; 16]>>(8)?.map(i128::from_be_bytes),
-            },
+            stat: read_stat(row, 1, 8)?,
             offset: uint(row.get(5)?),
             prefix: row.get(6)?,
             tail: row.get(7)?,
         },
     ))
+}
+
+fn read_stat(row: &Row<'_>, dev: usize, ctime: usize) -> rusqlite::Result<Stat> {
+    Ok(Stat {
+        dev: uint(row.get(dev)?),
+        ino: uint(row.get(dev + 1)?),
+        size: uint(row.get(dev + 2)?),
+        modified_ns: u128::from_be_bytes(row.get(dev + 3)?),
+        changed_ns: row
+            .get::<_, Option<[u8; 16]>>(ctime)?
+            .map(i128::from_be_bytes),
+    })
 }
 
 /// The per-file child queries, prepared once per read.
@@ -6173,8 +6344,15 @@ impl<'c> Readers<'c> {
             signals: connection.prepare(&format!(
                 "SELECT {SIGNAL_COLUMNS} FROM signals WHERE file_id = ?1 ORDER BY seq"
             ))?,
+            // The warehouse billing payload owns native cache-unknown evidence.
             usage: connection.prepare(&format!(
-                "SELECT {USAGE_COLUMNS} FROM usage WHERE file_id = ?1"
+                "SELECT {USAGE_COLUMNS}, EXISTS (
+                    SELECT 1 FROM files f
+                    JOIN warehouse_current c ON c.path=f.path
+                    JOIN fact_usage_observation u ON u.source=c.source AND u.pos=usage.native_offset
+                    WHERE f.file_id=usage.file_id AND u.kind='per_response'
+                        AND u.message_id=usage.message_id AND json_extract(u.billing,'$.cache_unknown')=1
+                ) FROM usage WHERE file_id = ?1"
             ))?,
             codex_usage: connection.prepare(&format!(
                 "SELECT {CODEX_USAGE_COLUMNS} FROM codex_usage WHERE file_id = ?1 ORDER BY seq"
@@ -6266,26 +6444,42 @@ pub(crate) fn warehouse_has_codex_usage(
     native_usage::normalized(connection, path, ledger)
 }
 
-/// Require the native session.start identity written by qualified Copilot admission.
-pub(crate) fn warehouse_copilot_session(
+/// Verify the committed Copilot start and read the latest usage marker, if any.
+pub(crate) fn warehouse_copilot_coverage(
     connection: &Connection,
     source: i64,
     path: &str,
     expected: &Ledger,
     native_id: &str,
-) -> rusqlite::Result<bool> {
+) -> rusqlite::Result<Option<crate::UsageCoverage>> {
     if expected.offset == 0
         || ledger_row(connection, path)?.is_none_or(|(_, ledger)| &ledger != expected)
     {
-        return Ok(false);
+        return Ok(None);
     }
-    connection
+    let offset = i64::try_from(expected.offset).map_err(|_| rusqlite::Error::InvalidQuery)?;
+    let coverage: Option<String> = connection
         .prepare_cached(
-            "SELECT EXISTS(SELECT 1 FROM fact_session_observation
-         WHERE source=?1 AND kind='session-id' AND pos=0 AND block=0
-           AND native_id=?2)",
+            "SELECT coalesce((
+                 SELECT u.coverage FROM fact_usage_observation u
+                 WHERE u.source=s.source AND u.kind='cumulative_snapshot' AND u.scope='session'
+                   AND u.item=0 AND u.pos>=0 AND u.pos<?2
+                 ORDER BY u.pos DESC LIMIT 1
+             ), 'none')
+             FROM fact_session_observation s
+             WHERE s.source=?1 AND s.kind='session-id' AND s.pos=0
+               AND s.block=0 AND s.native_id=?3
+             LIMIT 1",
         )?
-        .query_row(params![source, native_id], |row| row.get(0))
+        .query_row(params![source, offset, native_id], |row| row.get(0))
+        .optional()?;
+    match coverage.as_deref() {
+        Some("snapshot") => Ok(Some(crate::UsageCoverage::Snapshot)),
+        Some("partial") => Ok(Some(crate::UsageCoverage::Partial)),
+        Some("none") => Ok(Some(crate::UsageCoverage::None)),
+        None => Ok(None),
+        Some(_) => Err(rusqlite::Error::InvalidQuery),
+    }
 }
 
 /// Activity needs normalized metadata only. Never load body rows, transcript
@@ -6642,7 +6836,7 @@ fn write_index_changes_measured(
         path,
         ledger,
         index,
-        changes.is_some(),
+        changes.and(expected),
         previous_sidecar.as_ref(),
         measurements,
     )?;
@@ -7060,6 +7254,46 @@ mod tests {
     use crate::events::{
         ASYNC, Kind, Links, PIN, RateLimitWindow, RateLimits, SENDS, STDIN, SignalKind, UNKNOWN,
     };
+
+    pub(super) type Generations = BTreeMap<&'static str, BTreeMap<String, i64>>;
+
+    pub(super) fn partition_generations(path: &Path) -> Generations {
+        use arrow::array::{Array, Int64Array, StringArray};
+        use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+        use semon_asi::schema::{GEN_COLUMN, SESSION_COLUMN, SESSION_GEN_COLUMN};
+
+        let mut live = BTreeMap::from([
+            (GEN_COLUMN, BTreeMap::new()),
+            (SESSION_GEN_COLUMN, BTreeMap::new()),
+        ]);
+        let reader = ParquetRecordBatchReaderBuilder::try_new(fs::File::open(path).unwrap())
+            .unwrap()
+            .build()
+            .unwrap();
+        for batch in reader {
+            let batch = batch.unwrap();
+            let uids = batch
+                .column_by_name(SESSION_COLUMN)
+                .unwrap()
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            for (column, generations) in &mut live {
+                let stamps = batch
+                    .column_by_name(column)
+                    .unwrap()
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap();
+                for row in 0..batch.num_rows() {
+                    if stamps.is_valid(row) {
+                        generations.insert(uids.value(row).to_owned(), stamps.value(row));
+                    }
+                }
+            }
+        }
+        live
+    }
 
     pub(super) fn scratch(name: &str) -> PathBuf {
         let root = std::env::temp_dir().join(format!(
@@ -10560,6 +10794,7 @@ mod tests {
                             prompt_size: 15,
                             timestamp: Some(16),
                             split_unknown: true,
+                            cache_unknown: false,
                         },
                     },
                 ),
@@ -10646,7 +10881,7 @@ mod tests {
         // Received machines sit under it: nothing above them.
         assert_eq!(
             tightened(
-                &state.join("received/abc/machine/sessions-index.sqlite3"),
+                &state.join("analytics-store/received-indexes/machine-aaaaaaaaaaaaaaaa/sessions-index.sqlite3"),
                 state
             ),
             None

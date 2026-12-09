@@ -1,22 +1,24 @@
 //! Read-only coverage aggregation over one published analytics snapshot.
 
 use std::collections::{BTreeMap, HashMap};
-use std::path::{Component, Path, PathBuf};
+use std::path::Path;
 
 use arrow::array::Array;
 use serde::Serialize;
 
 use crate::error::{Error, Result};
 use crate::parquet_io::{int_column, string_column, visit_batches};
-use crate::schema::{FACT_SESSION, GEN_COLUMN, SESSION_COLUMN};
-use crate::store::{Manifest, Versions, read_live_map, read_manifest};
+use crate::schema::{DIM_SESSION, GEN_COLUMN, SESSION_COLUMN};
+use crate::store::{
+    LivePartition, Manifest, Versions, checked_path, read_live_map, read_manifest,
+    read_partition_live, read_partitions,
+};
 
 const COVERAGE_COLUMNS: &[&str] = &[
     SESSION_COLUMN,
     GEN_COLUMN,
     "transform_version",
     "rules_version",
-    "price_version",
     "taxonomy_version",
     "source_status",
     "computation_status",
@@ -26,7 +28,7 @@ const COVERAGE_COLUMNS: &[&str] = &[
     "unclassified_step_count",
 ];
 
-/// Recorded versions and statuses that define one published coverage group.
+/// Recorded versions, active price version and statuses for one coverage group.
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 pub struct CoverageKey {
     pub transform_version: i64,
@@ -63,11 +65,12 @@ pub struct CoverageReport {
     pub derivation_state: &'static str,
     pub manifest_generation: u64,
     pub writer_targets: Versions,
+    pub active_price_version: Option<String>,
     pub source_missing_uids: u64,
     pub groups: Vec<CoverageGroup>,
 }
 
-/// Reads one manifest, its live map and only its named `fact_session` files.
+/// Reads one manifest, its live map and only its named `dim_session` files.
 ///
 /// `None` means no manifest has been published at `root`. This never opens the
 /// writer store or its lock and does not create files or directories.
@@ -75,21 +78,38 @@ pub fn read(root: &Path) -> Result<Option<CoverageReport>> {
     let Some(manifest) = read_manifest(root)? else {
         return Ok(None);
     };
-    validate_live_map(root, &manifest)?;
     let live = read_live_map(root, &manifest)?;
     validate_source_missing(&manifest, &live)?;
+    let price_version = manifest
+        .active_price_version
+        .as_deref()
+        .unwrap_or("unpriced");
     let mut groups = BTreeMap::new();
-    for entry in manifest.files_of(FACT_SESSION.name) {
-        let path = published_file(root, &entry.path, FACT_SESSION.name)?;
-        visit_batches(&path, Some(COVERAGE_COLUMNS), |batch| {
-            aggregate_batch(&batch, &live, &mut groups)
-        })?;
+    let analytics = root.join("analytics");
+    for (dt, partition) in read_partitions(root, &manifest)? {
+        let entries = read_partition_live(
+            &analytics,
+            manifest.generation,
+            &dt,
+            &manifest.partitions[&dt],
+        )?;
+        for entry in partition
+            .files
+            .iter()
+            .filter(|file| file.table == DIM_SESSION.name)
+        {
+            let path = checked_path(&analytics, &entry.path)?;
+            visit_batches(&path, Some(COVERAGE_COLUMNS), |batch| {
+                aggregate_batch(&batch, &entries, price_version, &mut groups)
+            })?;
+        }
     }
     Ok(Some(CoverageReport {
         scope: "PUBLISHED live-row coverage",
         derivation_state: "native pending/failed/frozen derivation state is not part of this report",
         manifest_generation: manifest.generation,
         writer_targets: manifest.versions,
+        active_price_version: manifest.active_price_version,
         source_missing_uids: u64::try_from(manifest.source_missing.len())
             .map_err(|_| Error::invalid("source-missing UID count does not fit in u64"))?,
         groups: groups
@@ -97,26 +117,6 @@ pub fn read(root: &Path) -> Result<Option<CoverageReport>> {
             .map(|(key, totals)| CoverageGroup { key, totals })
             .collect(),
     }))
-}
-
-fn validate_live_map(root: &Path, manifest: &Manifest) -> Result<()> {
-    match &manifest.live_map {
-        Some(path) => {
-            published_file(root, path, "live")?;
-        }
-        None if manifest.generation > 0
-            || manifest
-                .files
-                .iter()
-                .any(|file| file.table.starts_with("fact_")) =>
-        {
-            return Err(Error::invalid(
-                "published manifest has facts or a generation but no live-map reference",
-            ));
-        }
-        None => {}
-    }
-    Ok(())
 }
 
 fn validate_source_missing(manifest: &Manifest, live: &HashMap<String, i64>) -> Result<()> {
@@ -132,44 +132,16 @@ fn validate_source_missing(manifest: &Manifest, live: &HashMap<String, i64>) -> 
     Ok(())
 }
 
-fn published_file(root: &Path, relative: &str, table: &str) -> Result<PathBuf> {
-    let relative = Path::new(relative);
-    let mut components = relative.components();
-    let parent = components.next();
-    let file = components.next();
-    if !matches!(parent, Some(Component::Normal(parent)) if parent.to_str() == Some(table))
-        || !matches!(file, Some(Component::Normal(_)))
-        || components.next().is_some()
-        || relative
-            .extension()
-            .and_then(|extension| extension.to_str())
-            != Some("parquet")
-    {
-        return Err(Error::invalid(format!(
-            "published {table} path is invalid: {relative}",
-            relative = relative.display()
-        )));
-    }
-    let analytics = root.join("analytics").canonicalize()?;
-    let path = analytics.join(relative).canonicalize()?;
-    if !path.starts_with(&analytics) {
-        return Err(Error::invalid(format!(
-            "published {table} path escapes the analytics directory"
-        )));
-    }
-    Ok(path)
-}
-
 fn aggregate_batch(
     batch: &arrow::record_batch::RecordBatch,
-    live: &HashMap<String, i64>,
+    live: &LivePartition,
+    price_version: &str,
     groups: &mut BTreeMap<CoverageKey, CoverageTotals>,
 ) -> Result<()> {
     let session_uids = string_column(batch, SESSION_COLUMN)?;
     let generations = int_column(batch, GEN_COLUMN)?;
     let transforms = int_column(batch, "transform_version")?;
     let rules = int_column(batch, "rules_version")?;
-    let prices = string_column(batch, "price_version")?;
     let taxonomies = int_column(batch, "taxonomy_version")?;
     let sources = string_column(batch, "source_status")?;
     let computations = string_column(batch, "computation_status")?;
@@ -179,13 +151,17 @@ fn aggregate_batch(
     let unclassified_steps = int_column(batch, "unclassified_step_count")?;
 
     for row in 0..batch.num_rows() {
-        if live.get(session_uids.value(row)) != Some(&generations.value(row)) {
+        if live
+            .get(session_uids.value(row))
+            .and_then(|entry| entry.session_gen)
+            != Some(generations.value(row))
+        {
             continue;
         }
         let key = CoverageKey {
             transform_version: transforms.value(row),
             rules_version: rules.value(row),
-            price_version: prices.value(row).to_owned(),
+            price_version: price_version.to_owned(),
             taxonomy_version: (!taxonomies.is_null(row)).then(|| taxonomies.value(row)),
             source_status: sources.value(row).to_owned(),
             computation_status: computations.value(row).to_owned(),
@@ -214,14 +190,14 @@ fn aggregate_batch(
 
 fn add_value(total: u64, value: i64, column: &str) -> Result<u64> {
     let value = u64::try_from(value)
-        .map_err(|_| Error::invalid(format!("fact_session.{column} is negative")))?;
+        .map_err(|_| Error::invalid(format!("dim_session.{column} is negative")))?;
     add(total, value, column)
 }
 
 fn add(total: u64, value: u64, column: &str) -> Result<u64> {
     total
         .checked_add(value)
-        .ok_or_else(|| Error::invalid(format!("fact_session.{column} overflowed coverage")))
+        .ok_or_else(|| Error::invalid(format!("dim_session.{column} overflowed coverage")))
 }
 
 #[cfg(test)]
@@ -232,7 +208,7 @@ mod tests {
     use arrow::array::{ArrayRef, Int64Array, StringArray};
 
     use super::*;
-    use crate::schema::FACT_SESSION;
+    use crate::schema::DIM_SESSION;
     use crate::store::{SourceMissing, Store, TableBatch, Update, Versions};
     use crate::testutil::{TestClock, replace_column, sample};
 
@@ -240,7 +216,6 @@ mod tests {
         session_uid: &'a str,
         transform: i64,
         rules: i64,
-        price: &'a str,
         taxonomy: Option<i64>,
         source: &'a str,
         computation: &'a str,
@@ -252,7 +227,7 @@ mod tests {
 
     fn sessions(rows: &[Row<'_>]) -> arrow::record_batch::RecordBatch {
         let sessions: Vec<(&str, usize)> = rows.iter().map(|row| (row.session_uid, 1)).collect();
-        let mut batch = sample(&FACT_SESSION, &sessions, "coverage", 0);
+        let mut batch = sample(&DIM_SESSION, &sessions, "coverage", 0);
         let text = |values: Vec<String>| -> ArrayRef { Arc::new(StringArray::from(values)) };
         let integer = |values: Vec<Option<i64>>| -> ArrayRef { Arc::new(Int64Array::from(values)) };
         batch = replace_column(
@@ -264,11 +239,6 @@ mod tests {
             &batch,
             "rules_version",
             integer(rows.iter().map(|row| Some(row.rules)).collect()),
-        );
-        batch = replace_column(
-            &batch,
-            "price_version",
-            text(rows.iter().map(|row| row.price.to_owned()).collect()),
         );
         batch = replace_column(
             &batch,
@@ -319,7 +289,7 @@ mod tests {
     fn update(rows: &[Row<'_>], targets: Versions) -> Update {
         Update {
             tables: vec![TableBatch {
-                table: &FACT_SESSION,
+                table: &DIM_SESSION,
                 batch: sessions(rows),
             }],
             provenance: crate::testutil::provenance(rows.iter().map(|row| row.session_uid)),
@@ -341,7 +311,6 @@ mod tests {
                         session_uid: "origin/a",
                         transform: 1,
                         rules: 2,
-                        price: "price-old",
                         taxonomy: Some(3),
                         source: "complete",
                         computation: "current",
@@ -354,7 +323,6 @@ mod tests {
                         session_uid: "origin/b",
                         transform: 4,
                         rules: 5,
-                        price: "price-retained",
                         taxonomy: None,
                         source: "missing",
                         computation: "frozen",
@@ -367,7 +335,6 @@ mod tests {
                 Versions {
                     transform: 1,
                     rules: 2,
-                    price: "price-old".into(),
                 },
             ))
             .unwrap();
@@ -376,7 +343,6 @@ mod tests {
                 session_uid: "origin/a",
                 transform: 7,
                 rules: 8,
-                price: "price-new",
                 taxonomy: Some(9),
                 source: "complete",
                 computation: "pending",
@@ -388,7 +354,6 @@ mod tests {
             Versions {
                 transform: 10,
                 rules: 11,
-                price: "price-target".into(),
             },
         );
         replacement.source_missing =
@@ -406,7 +371,7 @@ mod tests {
                     key: CoverageKey {
                         transform_version: 4,
                         rules_version: 5,
-                        price_version: "price-retained".into(),
+                        price_version: "unpriced".into(),
                         taxonomy_version: None,
                         source_status: "missing".into(),
                         computation_status: "frozen".into(),
@@ -423,7 +388,7 @@ mod tests {
                     key: CoverageKey {
                         transform_version: 7,
                         rules_version: 8,
-                        price_version: "price-new".into(),
+                        price_version: "unpriced".into(),
                         taxonomy_version: Some(9),
                         source_status: "complete".into(),
                         computation_status: "pending".into(),
@@ -437,6 +402,17 @@ mod tests {
                     },
                 },
             ]
+        );
+
+        store.publish_prices("active", &[]).unwrap();
+        let report = read(directory.path()).unwrap().unwrap();
+        assert_eq!(report.active_price_version.as_deref(), Some("active"));
+        assert_eq!(report.groups.len(), 2);
+        assert!(
+            report
+                .groups
+                .iter()
+                .all(|group| group.key.price_version == "active")
         );
     }
 
@@ -467,7 +443,6 @@ mod tests {
                     session_uid: "origin/a",
                     transform: 1,
                     rules: 1,
-                    price: "price",
                     taxonomy: None,
                     source: "complete",
                     computation: "current",
@@ -480,7 +455,7 @@ mod tests {
             ))
             .unwrap();
         let mut manifest = read_manifest(directory.path()).unwrap().unwrap();
-        manifest.live_map = None;
+        manifest.partitions.values_mut().next().unwrap().live_map = "live/invalid.parquet".into();
         std::fs::write(
             directory.path().join("analytics/manifest.json"),
             serde_json::to_vec(&manifest).unwrap(),
@@ -488,7 +463,11 @@ mod tests {
         .unwrap();
 
         let error = read(directory.path()).unwrap_err();
-        assert!(error.to_string().contains("no live-map reference"));
+        assert!(
+            error
+                .to_string()
+                .contains("invalid analytics partition reference")
+        );
     }
 
     #[test]
@@ -502,7 +481,6 @@ mod tests {
                     session_uid: "origin/a",
                     transform: 1,
                     rules: 1,
-                    price: "price",
                     taxonomy: None,
                     source: "complete",
                     computation: "current",

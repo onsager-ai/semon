@@ -419,7 +419,7 @@ export async function fixtureRequest(base, token) {
   return (path) => fetch(base + path, { headers: cookie ? { cookie } : {} });
 }
 
-async function waitForFixtureRead(request, path, ready, timeout = 10_000) {
+export async function waitForFixtureRead(request, path, ready, timeout = 10_000) {
   const deadline = Date.now() + timeout;
   let last;
   do {

@@ -12,13 +12,17 @@ path = "src/main.rs"
 
 [features]
 # The worker is opt-in: ordinary CLI builds avoid bundled DuckDB's C++ build.
-asi-query = ["semon-asi/query-engine"]
+asi-query = ["semon-asi/query-engine", "dep:chrono", "dep:serde"]
 
 [dependencies]
+bush-search = { path = "../bush-search" }
+chrono = { version = "0.4.45", default-features = false, features = ["std"], optional = true }
 libc.workspace = true
+reqwest = { workspace = true }
 semon-asi = { path = "../semon-asi" }
 semon-push = { path = "../semon-push" }
 semon-sessions = { path = "../semon-sessions" }
+serde = { version = "1.0.229", features = ["derive"], optional = true }
 serde_json.workspace = true
 
 [dev-dependencies]

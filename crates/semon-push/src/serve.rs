@@ -30,7 +30,12 @@ use serde_json::{Value, json};
 mod auth;
 use auth::Authenticator;
 
-use crate::receiver::{DEFAULT_MAX_BYTES, Endpoint, MAX_BODY_BYTES, Receiver};
+use crate::{
+    owner_log_api,
+    owner_log_store::Store as OwnerLogStore,
+    receiver::{DEFAULT_MAX_BYTES, Endpoint, MAX_BODY_BYTES, Receiver, WakeWriter},
+    search_api::{self, Route as SearchRoute, SearchApi},
+};
 
 /// Where `semon receive` listens unless told otherwise.
 pub const DEFAULT_LISTEN: &str = "127.0.0.1:8735";
@@ -50,6 +55,8 @@ pub struct Limits {
     /// Connections not yet authenticated from one IP address (an IPv6
     /// address by its /64) at once (4).
     pub connections_per_ip: usize,
+    /// Authenticated search connections served at once (8).
+    pub search_connections: usize,
     /// From accepting a connection to the end of its first request's head,
     /// for a later request, from its first byte
     /// (10 s).
@@ -73,6 +80,7 @@ impl Default for Limits {
         Self {
             connections: 32,
             connections_per_ip: 4,
+            search_connections: 8,
             head: Duration::from_secs(10),
             idle: Duration::from_secs(30),
             gap: Duration::from_secs(30),
@@ -92,6 +100,7 @@ impl Limits {
         Self {
             connections: self.connections.max(1),
             connections_per_ip: self.connections_per_ip.max(1),
+            search_connections: self.search_connections.max(1),
             head: at_least(self.head),
             idle: at_least(self.idle),
             gap: at_least(self.gap),
@@ -141,15 +150,18 @@ impl ServeOptions {
 struct Admission {
     open: usize,
     viewers: usize,
+    search_connections: usize,
     per_ip: HashMap<IpAddr, usize>,
 }
 
 struct Shared {
     receiver: Receiver,
+    wake: WakeWriter,
     tokens: Authenticator,
     limits: Limits,
     admission: Mutex<Admission>,
     viewer: Option<Arc<semon_sessions::Viewer>>,
+    search: Option<SearchApi>,
 }
 
 impl Shared {
@@ -166,6 +178,7 @@ struct Slot {
     /// The address it counts against, until it authenticates.
     ip: Option<IpAddr>,
     viewer: bool,
+    search: bool,
 }
 
 fn release_ip(admission: &mut Admission, ip: IpAddr) {
@@ -193,6 +206,7 @@ impl Slot {
             shared: Arc::clone(shared),
             ip: Some(ip),
             viewer: false,
+            search: false,
         })
     }
 
@@ -208,6 +222,16 @@ impl Slot {
         if let Some(ip) = self.ip.take() {
             release_ip(&mut admission, ip);
         }
+        true
+    }
+
+    fn admit_search(&mut self) -> bool {
+        let mut admission = self.shared.admission();
+        if admission.search_connections >= self.shared.limits.search_connections {
+            return false;
+        }
+        admission.search_connections += 1;
+        self.search = true;
         true
     }
 
@@ -227,6 +251,9 @@ impl Drop for Slot {
         if self.viewer {
             admission.viewers -= 1;
         }
+        if self.search {
+            admission.search_connections -= 1;
+        }
         if let Some(ip) = self.ip.take() {
             release_ip(&mut admission, ip);
         }
@@ -241,6 +268,7 @@ pub struct Server {
     tokens: Authenticator,
     limits: Limits,
     viewer: Option<Arc<semon_sessions::Viewer>>,
+    search: Option<SearchApi>,
 }
 
 impl Server {
@@ -262,12 +290,25 @@ impl Server {
             tokens,
             limits: Limits::default(),
             viewer: None,
+            search: None,
         })
     }
 
     /// Attach the existing Viewer handler to this listener.
     pub fn with_viewer(mut self, viewer: semon_sessions::Viewer) -> Result<Self, String> {
         self.viewer = Some(Arc::new(viewer));
+        Ok(self)
+    }
+
+    /// Enables private owner-log push and API routes on this listener.
+    pub fn with_owner_log(mut self, config: &std::path::Path) -> Result<Self, String> {
+        self.receiver.owner_log = Some(OwnerLogStore::open(config)?);
+        Ok(self)
+    }
+
+    /// Enables the Bearer-authenticated search API and MCP routes on this listener.
+    pub fn with_search(mut self, config: &std::path::Path) -> Result<Self, String> {
+        self.search = Some(SearchApi::load(config)?);
         Ok(self)
     }
 
@@ -301,10 +342,12 @@ impl Server {
     pub fn run(self) -> Result<(), String> {
         let shared = Arc::new(Shared {
             receiver: self.receiver,
+            wake: WakeWriter::new(),
             tokens: self.tokens,
             limits: self.limits,
             admission: Mutex::new(Admission::default()),
             viewer: self.viewer,
+            search: self.search,
         });
         for accepted in self.listener.incoming() {
             let socket = match accepted {
@@ -381,6 +424,7 @@ impl Write for Timed {
 /// One request's head, as far as the receiver cares.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Head {
+    header_bytes: usize,
     headers: Vec<(String, String)>,
     method: String,
     target: String,
@@ -583,14 +627,17 @@ fn reason(status: u16) -> &'static str {
         204 => "No Content",
         400 => "Bad Request",
         401 => "Unauthorized",
+        403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
         408 => "Request Timeout",
         409 => "Conflict",
         411 => "Length Required",
         413 => "Content Too Large",
+        414 => "URI Too Long",
         415 => "Unsupported Media Type",
         417 => "Expectation Failed",
+        429 => "Too Many Requests",
         431 => "Request Header Fields Too Large",
         503 => "Service Unavailable",
         505 => "HTTP Version Not Supported",
@@ -633,6 +680,7 @@ fn parse_head(bytes: &[u8]) -> Result<Head, (u16, &'static str)> {
     if request.contains(['\r', '\n']) {
         return Err(MALFORMED);
     }
+    let header_bytes = bytes.len().saturating_sub(request.len() + 2);
     let mut request = request.split(' ');
     let (Some(method), Some(target), Some(version), None) = (
         request.next(),
@@ -654,6 +702,7 @@ fn parse_head(bytes: &[u8]) -> Result<Head, (u16, &'static str)> {
         _ => return Err(MALFORMED),
     };
     let mut head = Head {
+        header_bytes,
         method: method.to_owned(),
         target: target.to_owned(),
         ..Head::default()
@@ -769,6 +818,8 @@ fn serve_connection(slot: &mut Slot, socket: TcpStream, accepted: Instant) {
             && head.target != "/v1/unpair"
             && !head.target.starts_with("/v1/push/")
             && !head.target.starts_with("/v1/manage/")
+            && !owner_log_api::matches(&head.target)
+            && !search_api::matches(&head.target)
             && let Some(viewer) = &shared.viewer
         {
             if !slot.admit_viewer() {
@@ -847,8 +898,11 @@ fn log_refusal(head: &Head, status: u16) {
         "/v1/unpair" => "/v1/unpair",
         "/v1/push/append" => "/v1/push/append",
         "/v1/push/facts" => "/v1/push/facts",
+        "/v1/push/magpie-cache-receipts" => "/v1/push/magpie-cache-receipts",
+        "/v1/push/owner-log" => "/v1/push/owner-log",
         "/v1/push/status" => "/v1/push/status",
-        _ => "unknown",
+        target if owner_log_api::matches(target) => "/api/owner-log",
+        target => SearchRoute::from_target(target).map_or("unknown", SearchRoute::label),
     };
     let reason = match status {
         401 if head.authorization.is_none() => "missing_token",
@@ -1008,6 +1062,12 @@ fn answer_snapshot(
 }
 
 fn answer(shared: &Shared, slot: &mut Slot, connection: &mut Connection, head: &Head) -> Next {
+    if let Some(route) = SearchRoute::from_target(&head.target) {
+        return answer_search(shared.search.as_ref(), slot, connection, head, route);
+    }
+    if owner_log_api::matches(&head.target) {
+        return answer_owner_log(shared, slot, connection, head);
+    }
     if head.target == "/v1/pair" || head.target == "/v1/unpair" {
         return answer_pair(shared, slot, connection, head);
     }
@@ -1017,6 +1077,9 @@ fn answer(shared: &Shared, slot: &mut Slot, connection: &mut Connection, head: &
     let Some(endpoint) = Endpoint::from_path(&head.target) else {
         return Next::Refuse(404, "unknown endpoint", &[]);
     };
+    if endpoint == Endpoint::PushOwnerLog && shared.receiver.owner_log.is_none() {
+        return Next::Refuse(404, "unknown endpoint", &[]);
+    }
     if head.transfer_encoding {
         return Next::Refuse(
             411,
@@ -1034,6 +1097,15 @@ fn answer(shared: &Shared, slot: &mut Slot, connection: &mut Connection, head: &
     else {
         return authority_refusal();
     };
+    if endpoint == Endpoint::PushOwnerLog
+        && shared
+            .receiver
+            .owner_log
+            .as_ref()
+            .is_some_and(|store| !store.permits_machine(&machine))
+    {
+        return Next::Refuse(403, "owner-log push refused", &[]);
+    }
     if head.method != "POST" {
         return Next::Refuse(405, "the push protocol is POST only", &[("Allow", "POST")]);
     }
@@ -1041,6 +1113,11 @@ fn answer(shared: &Shared, slot: &mut Slot, connection: &mut Connection, head: &
         return Next::Refuse(411, "a Content-Length is required", &[]);
     };
     slot.authenticated();
+    if endpoint == Endpoint::MagpieCacheReceipts
+        && length > semon_sessions::MAGPIE_CACHE_RECEIPTS_MAX_BYTES as u64
+    {
+        return Next::Refuse(400, "Magpie cache receipts exceed the 4 MiB limit", &[]);
+    }
     if length > MAX_BODY_BYTES as u64 {
         return Next::Refuse(413, "the body is over the 6 MiB limit", &[]);
     }
@@ -1055,12 +1132,31 @@ fn answer(shared: &Shared, slot: &mut Slot, connection: &mut Connection, head: &
         Err(_) => return Next::Close,
     };
     let reply = shared.receiver.handle(&machine, endpoint, &body);
-    if let Some(viewer) = &shared.viewer {
+    if reply.status == 200 {
+        match endpoint {
+            Endpoint::Append
+            | Endpoint::Facts
+            | Endpoint::MagpieCacheReceipts
+            | Endpoint::AntigravityTelemetry => shared.wake.bump_sessions(shared.receiver.dir()),
+            Endpoint::T3Telemetry => shared.wake.bump_t3(shared.receiver.dir()),
+            Endpoint::Status | Endpoint::PushOwnerLog => {}
+        }
+    }
+    if endpoint != Endpoint::PushOwnerLog
+        && let Some(viewer) = &shared.viewer
+    {
         viewer.record_push_storage(
             &machine,
             reply.status,
             reply.body["code"].as_str(),
-            matches!(endpoint, Endpoint::Append | Endpoint::Facts),
+            matches!(
+                endpoint,
+                Endpoint::Append
+                    | Endpoint::Facts
+                    | Endpoint::T3Telemetry
+                    | Endpoint::AntigravityTelemetry
+                    | Endpoint::MagpieCacheReceipts
+            ),
         );
     }
     let rebuilding = reply.status == 503 && reply.body["code"] == crate::wire::RECEIVER_REBUILDING;
@@ -1083,9 +1179,355 @@ fn answer(shared: &Shared, slot: &mut Slot, connection: &mut Connection, head: &
     }
 }
 
+fn answer_search(
+    api: Option<&SearchApi>,
+    slot: &mut Slot,
+    connection: &mut Connection,
+    head: &Head,
+    route: SearchRoute,
+) -> Next {
+    let Some(api) = api else {
+        return Next::Refuse(404, "unknown endpoint", &[]);
+    };
+    let Some(token) = api.authenticate(head.authorization.as_deref()) else {
+        return authority_refusal();
+    };
+    slot.authenticated();
+    if !slot.admit_search() {
+        // Over-capacity callers must not hold total slots while draining a
+        // body that was never admitted.
+        connection.limits.linger = Duration::ZERO;
+        return Next::Refuse(503, "search is busy", &[("Retry-After", "1")]);
+    }
+    if !api.take_request(token) {
+        return Next::Refuse(429, "search rate limit exceeded", &[("Retry-After", "1")]);
+    }
+    if head.target.len() > search_api::TARGET_LIMIT {
+        return Next::Refuse(414, "search request target exceeds 4 KiB", &[]);
+    }
+    if head.header_bytes > search_api::HEADER_LIMIT {
+        return Next::Refuse(431, "search request headers exceed 8 KiB", &[]);
+    }
+    let response = match route {
+        SearchRoute::Search => {
+            if head.expect_other {
+                return Next::Refuse(417, "only Expect: 100-continue is understood", &[]);
+            }
+            if head.method != "GET" {
+                return Next::Refuse(405, "search requires GET", &[("Allow", "GET")]);
+            }
+            if head.transfer_encoding
+                || head.content_length.unwrap_or(0) != 0
+                || head.expect_continue
+            {
+                return Next::Refuse(400, "search GET does not accept a body", &[]);
+            }
+            match api.http_search(token, &head.target) {
+                Ok(value) => value,
+                Err((status, message)) => return Next::Refuse(status, message, &[]),
+            }
+        }
+        SearchRoute::Mcp => {
+            if head.method != "POST" {
+                return Next::Refuse(405, "MCP requires POST", &[("Allow", "POST")]);
+            }
+            let Some(length) = head.content_length.filter(|_| !head.transfer_encoding) else {
+                return Next::Refuse(411, "MCP requires a Content-Length", &[]);
+            };
+            if length > search_api::BODY_LIMIT {
+                return Next::Refuse(413, "MCP body exceeds 64 KiB", &[]);
+            }
+            if head.expect_other {
+                return Next::Refuse(417, "only Expect: 100-continue is understood", &[]);
+            }
+            if head.expect_continue && connection.send(b"HTTP/1.1 100 Continue\r\n\r\n").is_err() {
+                return Next::Close;
+            }
+            let body = match connection.read_body(length as usize) {
+                Ok(body) => body,
+                Err(error) if is_timeout(&error) => {
+                    return Next::Refuse(408, "the request took too long", &[]);
+                }
+                Err(_) => return Next::Close,
+            };
+            api.mcp(token, &body)
+        }
+    };
+    // Search connections end with their response so idle clients do not hold
+    // admission slots while waiting to send another request.
+    let _ = connection.respond(200, &response, true, &[]);
+    Next::Close
+}
+
+fn answer_owner_log(
+    shared: &Shared,
+    slot: &mut Slot,
+    connection: &mut Connection,
+    head: &Head,
+) -> Next {
+    let Some(store) = &shared.receiver.owner_log else {
+        return Next::Refuse(404, "unknown endpoint", &[]);
+    };
+    let request = match owner_log_api::Request::authorize(
+        store,
+        &head.method,
+        &head.target,
+        head.authorization.as_deref(),
+    ) {
+        Ok(request) => request,
+        Err((401, _)) => return authority_refusal(),
+        Err((status, message)) => return Next::Refuse(status, message, &[]),
+    };
+    if head.transfer_encoding {
+        return Next::Refuse(
+            411,
+            "a Content-Length is required; chunked bodies are not accepted",
+            &[],
+        );
+    }
+    if head.expect_other {
+        return Next::Refuse(417, "only Expect: 100-continue is understood", &[]);
+    }
+    let body = if request.has_body() {
+        let Some(length) = head.content_length else {
+            return Next::Refuse(411, "a Content-Length is required", &[]);
+        };
+        if length > owner_log_api::PRIVACY_BODY_LIMIT {
+            return Next::Refuse(413, "owner-log privacy body exceeds 4 KiB", &[]);
+        }
+        slot.authenticated();
+        if head.expect_continue && connection.send(b"HTTP/1.1 100 Continue\r\n\r\n").is_err() {
+            return Next::Close;
+        }
+        match connection.read_body(length as usize) {
+            Ok(body) => body,
+            Err(error) if is_timeout(&error) => {
+                return Next::Refuse(408, "the request took too long", &[]);
+            }
+            Err(_) => return Next::Close,
+        }
+    } else {
+        if head.content_length.unwrap_or(0) != 0 || head.expect_continue {
+            return Next::Refuse(400, "owner-log GET does not accept a body", &[]);
+        }
+        slot.authenticated();
+        Vec::new()
+    };
+    match request.answer(store, &body) {
+        Ok(reply) => match connection.respond(reply.status, &reply.body, head.close, &[]) {
+            Ok(()) => Next::Continue,
+            Err(_) => Next::Close,
+        },
+        Err((status, message)) => Next::Refuse(status, message, &[]),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn owner_log_rejects_public_and_symlinked_configuration() {
+        use std::{
+            fs,
+            os::unix::fs::{PermissionsExt, symlink},
+            time::SystemTime,
+        };
+
+        let nonce = SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("semon-owner-config-{}-{nonce}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("owner-log.json");
+        let config =
+            json!({"store_path":dir.join("owner-log.sqlite3"),"allowed_machines":[],"tokens":[]});
+        fs::write(&path, config.to_string()).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(OwnerLogStore::open(&path).is_err());
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o400)).unwrap();
+        let link = dir.join("link.json");
+        symlink(&path, &link).unwrap();
+        assert!(OwnerLogStore::open(&link).is_err());
+        assert!(OwnerLogStore::open(&path).is_ok());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn only_successful_pushes_advance_the_wake_file() {
+        use crate::{
+            receiver::{WAKE_FILE, WakeSignal},
+            simple_pair,
+            wire::{Append, T3_TELEMETRY_VERSION, T3TelemetryPush, base64_encode, head_sha256},
+        };
+
+        let dir = std::env::temp_dir().join(format!("semon-serve-wake-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut options = ServeOptions::new(&dir);
+        options.listen.set_port(0);
+        let server = Server::bind(&options).unwrap();
+        let now = simple_pair::now().unwrap();
+        let pair = |machine_id: &str| {
+            let (code, _) = simple_pair::issue(&dir, now).unwrap();
+            let body = serde_json::to_vec(&simple_pair::Request {
+                version: 1,
+                code: crate::pairing::display_code(&code).expose().into(),
+                machine_id: machine_id.into(),
+                hostname: "fixture".into(),
+            })
+            .unwrap();
+            simple_pair::pair(&dir, &body, now).unwrap().token
+        };
+        let first = format!("machine-{}", "a".repeat(16));
+        let second = format!("machine-{}", "b".repeat(16));
+        let token = pair(&first);
+        let second_token = pair(&second);
+        let address = server.local_addr().unwrap();
+        let shared = Arc::new(Shared {
+            receiver: server.receiver,
+            wake: WakeWriter::new(),
+            tokens: server.tokens,
+            limits: server.limits,
+            admission: Mutex::new(Admission::default()),
+            viewer: None,
+            search: None,
+        });
+        let post_as = |token: &str, route: &str, body: &str| {
+            thread::scope(|scope| {
+                scope.spawn(|| {
+                    let (socket, peer) = server.listener.accept().unwrap();
+                    let mut slot = Slot::admit(&shared, peer.ip()).unwrap();
+                    serve_connection(&mut slot, socket, Instant::now());
+                });
+                let mut stream = TcpStream::connect(address).unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(10)))
+                    .unwrap();
+                write!(
+                    stream,
+                    "POST /v1/push/{route} HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {token}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+                stream.shutdown(Shutdown::Write).unwrap();
+                let mut reply = String::new();
+                stream.read_to_string(&mut reply).unwrap();
+                reply.lines().next().unwrap().to_owned()
+            })
+        };
+        let post = |route, body| post_as(&token, route, body);
+        let wake = dir.join(WAKE_FILE);
+        let append = serde_json::to_string(&Append {
+            redactor_version: crate::redact::VERSION,
+            relocation: None,
+            root: "claude".into(),
+            path: "projects/-work/test.jsonl".into(),
+            offset: 0,
+            head_sha256: head_sha256(b"{}\n"),
+            bytes: base64_encode(b"{}\n"),
+            replace: false,
+            generation: None,
+        })
+        .unwrap();
+        let telemetry = serde_json::to_string(&T3TelemetryPush {
+            version: T3_TELEMETRY_VERSION,
+            observed_at_ms: 1,
+            snapshot: Default::default(),
+        })
+        .unwrap();
+        assert!(post("append", "{").starts_with("HTTP/1.1 400 "));
+        assert!(!wake.exists());
+        assert!(post("append", &append).starts_with("HTTP/1.1 200 "));
+        let before = std::fs::read(&wake).unwrap();
+        let initial: WakeSignal = serde_json::from_slice(&before).unwrap();
+        assert_eq!((initial.sessions, initial.t3), (1, 0));
+        assert!(post("append", &append).starts_with("HTTP/1.1 409 "));
+        assert!(post("t3-telemetry", "{").starts_with("HTTP/1.1 400 "));
+        assert_eq!(std::fs::read(&wake).unwrap(), before);
+        assert!(post("t3-telemetry", &telemetry).starts_with("HTTP/1.1 200 "));
+        let next: WakeSignal = serde_json::from_slice(&std::fs::read(&wake).unwrap()).unwrap();
+        assert_eq!(next, WakeSignal { t3: 1, ..initial });
+        assert!(post("magpie-cache-receipts", "{").starts_with("HTTP/1.1 400 "));
+        assert_eq!(
+            serde_json::from_slice::<WakeSignal>(&std::fs::read(&wake).unwrap()).unwrap(),
+            next,
+        );
+        assert!(
+            post(
+                "magpie-cache-receipts",
+                r#"{"version":1,"pairs":{"session":["response"]}}"#
+            )
+            .starts_with("HTTP/1.1 200 ")
+        );
+        let next: WakeSignal = serde_json::from_slice(&std::fs::read(&wake).unwrap()).unwrap();
+        assert_eq!(
+            next,
+            WakeSignal {
+                sessions: 2,
+                t3: 1,
+                ..initial
+            }
+        );
+
+        let route = "antigravity-telemetry";
+        let mut antigravity = crate::receiver::tests::antigravity_fixture();
+        let body = antigravity.to_string();
+        assert!(post_as("invalid-fixture-token", route, &body).starts_with("HTTP/1.1 401 "));
+        antigravity["message"] = json!("synthetic body");
+        let body = antigravity.to_string();
+        assert!(post(route, &body).starts_with("HTTP/1.1 400 "));
+        antigravity.as_object_mut().unwrap().remove("message");
+        assert_eq!(
+            serde_json::from_slice::<WakeSignal>(&std::fs::read(&wake).unwrap()).unwrap(),
+            next,
+        );
+        let body = antigravity.to_string();
+        assert!(post_as(&second_token, route, &body).starts_with("HTTP/1.1 200 "));
+        let second_db = shared
+            .receiver
+            .machine_dir(&second)
+            .join(semon_sessions::ANTIGRAVITY_TELEMETRY_DIR)
+            .join(semon_sessions::ANTIGRAVITY_TELEMETRY_DB);
+        let before = std::fs::read(&second_db).unwrap();
+        antigravity["runs"][0]["selected_model"] = json!("other-model");
+        antigravity["transcript_steps"][0]["input_tokens"] = json!(321);
+        let body = antigravity.to_string();
+        assert!(post(route, &body).starts_with("HTTP/1.1 200 "));
+        assert_eq!(std::fs::read(second_db).unwrap(), before);
+        let first_db = shared
+            .receiver
+            .machine_dir(&first)
+            .join(semon_sessions::ANTIGRAVITY_TELEMETRY_DIR)
+            .join(semon_sessions::ANTIGRAVITY_TELEMETRY_DB);
+        assert_ne!(std::fs::read(first_db).unwrap(), before);
+        let next = WakeSignal {
+            sessions: 4,
+            t3: 1,
+            ..initial
+        };
+        assert_eq!(
+            serde_json::from_slice::<WakeSignal>(&std::fs::read(&wake).unwrap()).unwrap(),
+            next,
+        );
+
+        // Failure to create the temporary wake file leaves the HTTP ack intact.
+        std::fs::create_dir(dir.join(".materialize.wake.tmp")).unwrap();
+        assert!(
+            post(
+                "facts",
+                &serde_json::to_string(&semon_sessions::Facts::default()).unwrap()
+            )
+            .starts_with("HTTP/1.1 200 ")
+        );
+        assert_eq!(
+            serde_json::from_slice::<WakeSignal>(&std::fs::read(&wake).unwrap()).unwrap(),
+            next,
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn a_head_is_parsed_strictly() {
@@ -1145,6 +1587,7 @@ mod tests {
         let zero = Limits {
             connections: 0,
             connections_per_ip: 0,
+            search_connections: 0,
             head: Duration::ZERO,
             idle: Duration::ZERO,
             gap: Duration::ZERO,
@@ -1155,6 +1598,7 @@ mod tests {
         .clamped();
         assert_eq!(zero.connections, 1);
         assert_eq!(zero.connections_per_ip, 1);
+        assert_eq!(zero.search_connections, 1);
         for duration in [zero.head, zero.idle, zero.gap, zero.body, zero.write] {
             assert!(!duration.is_zero());
         }

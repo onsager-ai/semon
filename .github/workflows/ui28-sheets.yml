@@ -1,0 +1,145 @@
+name: UI-28 mobile sheets
+
+on:
+  pull_request:
+    paths:
+      - 'crates/semon-sessions/src/shell.rs'
+      - 'crates/semon-sessions/src/viewer.rs'
+      - 'crates/semon-sessions/src/viewer.html'
+      - 'ui/**'
+      - 'crates/semon-sessions/src/*.css'
+      - 'crates/semon-sessions/src/*.generated.js'
+      - 'tests/ui/lib/bottom-sheet.mjs'
+      - 'tests/ui/ui28-sheets.mjs'
+      - 'tests/ui/lib.mjs'
+      - 'tests/ui/launch-options.mjs'
+      - 'tests/ui/fixture.mjs'
+      - 'tests/ui/fixture-data/**'
+      - 'tests/ui/shell-gallery.html'
+      - 'tests/ui/package*.json'
+      - 'tests/ui/checks/shell.mjs'
+      - 'tests/ui/checks/select.mjs'
+      - 'tests/ui/checks/panel-lifecycle.mjs'
+      - 'tests/ui/checks/analytics.mjs'
+      - 'tests/ui/checks/sidebar.mjs'
+      - '.github/workflows/ui28-sheets.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'crates/semon-sessions/src/shell.rs'
+      - 'crates/semon-sessions/src/viewer.rs'
+      - 'crates/semon-sessions/src/viewer.html'
+      - 'ui/**'
+      - 'crates/semon-sessions/src/*.css'
+      - 'crates/semon-sessions/src/*.generated.js'
+      - 'tests/ui/lib/bottom-sheet.mjs'
+      - 'tests/ui/ui28-sheets.mjs'
+      - 'tests/ui/lib.mjs'
+      - 'tests/ui/launch-options.mjs'
+      - 'tests/ui/fixture.mjs'
+      - 'tests/ui/fixture-data/**'
+      - 'tests/ui/shell-gallery.html'
+      - 'tests/ui/package*.json'
+      - 'tests/ui/checks/shell.mjs'
+      - 'tests/ui/checks/select.mjs'
+      - 'tests/ui/checks/panel-lifecycle.mjs'
+      - 'tests/ui/checks/analytics.mjs'
+      - 'tests/ui/checks/sidebar.mjs'
+      - '.github/workflows/ui28-sheets.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  SEMON_PRICING_REFRESH: "off"
+  SEMON_UI_OUT: ${{ github.workspace }}/tests/ui/out
+
+concurrency:
+  group: ui28-sheets-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  sheets:
+    name: UI-28 / Chromium and WebKit
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out the workflow commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Set up Node
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: 22.x
+          cache: npm
+          cache-dependency-path: |
+            ui/package-lock.json
+            tests/ui/package-lock.json
+      - name: Install pinned UI tooling
+        run: npm --prefix ui ci --no-audit --no-fund
+      - name: Check sheet sources and generated assets
+        run: |
+          npm --prefix ui run format:check
+          npm --prefix ui run typecheck
+          npm --prefix ui run check:architecture
+          npm --prefix ui run check:design
+          node --test ui/tests/sheet-drag.test.mjs
+          npm --prefix ui run check:bundle
+
+      # Match the main Viewer UI workflow's toolchain and cache.
+      - name: Install Rust toolchain
+        id: rust-toolchain
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: stable
+      - name: Cache cargo registry and target
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-ui-cargo-${{ steps.rust-toolchain.outputs.cachekey }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-ui-cargo-${{ steps.rust-toolchain.outputs.cachekey }}-
+      - name: Build the served fixture binary with the test clock
+        run: cargo build --locked -p semon-cli --bin semon --features semon-sessions/test-clock
+      - name: Configure Ubuntu browser dependency mirrors
+        run: |
+          printf '%s\n' 'https://archive.ubuntu.com/ubuntu' | sudo tee /etc/apt/apt-mirrors.txt >/dev/null
+          printf '%s\n' 'https://security.ubuntu.com/ubuntu' | sudo tee /etc/apt/apt-mirrors-security.txt >/dev/null
+      - name: Install Chromium and WebKit
+        run: |
+          npm --prefix tests/ui ci --no-audit --no-fund
+          npx --prefix tests/ui playwright install --with-deps chromium webkit
+      - name: Write the sample fixtures
+        run: |
+          echo "SEMON_NOW=$(node tests/ui/fixture.mjs "$RUNNER_TEMP/sample")" >> "$GITHUB_ENV"
+      - name: Serve the fixtures
+        run: |
+          serve() { # name port dir
+            SEMON_TEST_NOW="$SEMON_NOW" setsid nohup target/debug/semon sessions --serve --listen "127.0.0.1:$2" \
+              --claude-home "$3/claude" --claude-json "$3/.claude.json" --codex-home "$3/codex" --copilot-home "$3/copilot" --proc-root "$3/proc" --cache "$3/index.json" \
+              < /dev/null > "$RUNNER_TEMP/$1.log" 2>&1 &
+            for _ in $(seq 1 100); do
+              url=$(grep -m1 -o 'http://127.0.0.1:[0-9]*/?t=[0-9a-f]*' "$RUNNER_TEMP/$1.log" || true)
+              [ -n "$url" ] && break
+              sleep 0.2
+            done
+            [ -n "$url" ] || { cat "$RUNNER_TEMP/$1.log"; exit 1; }
+            echo "${url%%/?t=*} ${url##*t=}"
+          }
+          read -r base token < <(serve sample 8765 "$RUNNER_TEMP/sample")
+          [ -n "$token" ] || { cat "$RUNNER_TEMP/sample.log"; exit 1; }
+          echo "SEMON_BASE=$base" >> "$GITHUB_ENV"
+          echo "SEMON_TOKEN=$token" >> "$GITHUB_ENV"
+          curl -fsS -o /dev/null "$base/?t=$token"
+      - name: Run UI-28 mobile bottom-sheet suite (7 cases / 6 surfaces, Chromium + WebKit)
+        run: node tests/ui/ui28-sheets.mjs
+      - name: Upload sheet reports and screenshots
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: ui28-sheets
+          path: tests/ui/out/ui28-sheets
+          if-no-files-found: warn

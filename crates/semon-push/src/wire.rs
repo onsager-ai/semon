@@ -1,11 +1,29 @@
 //! The push protocol's wire forms (docs/push-protocol.md): request and
 //! response bodies, standard base64 for the bytes, and the head hash.
 
+pub use semon_sessions::owner_log::{OwnerLogGap, OwnerLogIngestEntry};
+pub use semon_sessions::received_generation::{HEAD_BYTES, head_sha256, is_generation, sha256_hex};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
-/// How many bytes of a file its head hash covers.
-pub const HEAD_BYTES: usize = 4096;
+pub const OWNER_LOG_VERSION: u32 = 1;
+pub const OWNER_LOG_BATCH_LIMIT: usize = 200;
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct OwnerLogPush<E = Vec<OwnerLogIngestEntry>, G = Vec<OwnerLogGap>> {
+    pub version: u32,
+    pub entries: E,
+    pub gaps: G,
+}
+
+#[derive(Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct OwnerLogPushResponse {
+    pub accepted_entries: usize,
+    pub duplicate_entries: usize,
+    pub accepted_gaps: usize,
+    pub duplicate_gaps: usize,
+}
 /// The most file bytes one append carries.
 pub const CHUNK_BYTES: usize = 4 * 1024 * 1024;
 
@@ -55,6 +73,64 @@ pub struct Length {
     pub head_sha256: Option<String>,
 }
 
+pub const T3_TELEMETRY_VERSION: u32 = 1;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct T3TelemetryPush {
+    pub version: u32,
+    pub observed_at_ms: i64,
+    pub snapshot: semon_asi::projection::t3::Snapshot,
+}
+
+impl T3TelemetryPush {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.version != T3_TELEMETRY_VERSION {
+            return Err("unsupported T3 telemetry version");
+        }
+        if self
+            .snapshot
+            .threads
+            .iter()
+            .any(|thread| thread.thread_id.is_empty())
+            || self.snapshot.waits.iter().any(|wait| {
+                wait.thread_id.is_empty()
+                    || wait.request_id.is_empty()
+                    || wait.run_id.as_ref().is_some_and(String::is_empty)
+            })
+            || self
+                .snapshot
+                .runs
+                .iter()
+                .any(|run| run.thread_id.is_empty() || run.run_id.is_empty())
+        {
+            return Err("T3 telemetry contains an empty thread, request, or run ID");
+        }
+        use semon_asi::projection::t3::{MAX_ETA_EXTRACTS, MAX_PROMPT_TRIAGE, MAX_WB_MESSAGES};
+
+        if self.snapshot.wb_messages.len() > MAX_WB_MESSAGES
+            || self.snapshot.wb_messages.iter().any(|row| !row.is_valid())
+        {
+            return Err("invalid or oversized T3 WB_MSG observations");
+        }
+        if self.snapshot.eta_extracts.len() > MAX_ETA_EXTRACTS
+            || self.snapshot.eta_extracts.iter().any(|row| !row.is_valid())
+        {
+            return Err("invalid or oversized T3 ETA observations");
+        }
+        if self.snapshot.prompt_triage.len() > MAX_PROMPT_TRIAGE
+            || self
+                .snapshot
+                .prompt_triage
+                .iter()
+                .any(|row| !row.is_valid())
+        {
+            return Err("invalid or oversized T3 prompt triage observations");
+        }
+        Ok(())
+    }
+}
+
 /// Optional partial-sync observation, separate from authoritative full facts.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Status {
@@ -97,23 +173,6 @@ pub(crate) fn new_generation() -> Result<String, String> {
     let mut bytes = [0; 16];
     getrandom::fill(&mut bytes).map_err(|_| "the system's random source failed".to_owned())?;
     Ok(hex::encode(bytes))
-}
-
-pub fn is_generation(text: &str) -> bool {
-    text.len() == 32
-        && text
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-}
-
-pub fn sha256_hex(bytes: &[u8]) -> String {
-    hex::encode(Sha256::digest(bytes))
-}
-
-/// The head hash of a file whose first bytes are `prefix` (only the first
-/// [`HEAD_BYTES`] count).
-pub fn head_sha256(prefix: &[u8]) -> String {
-    sha256_hex(&prefix[..prefix.len().min(HEAD_BYTES)])
 }
 
 const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -218,4 +277,46 @@ mod tests {
             assert!(base64_decode(bad).is_none(), "{bad}");
         }
     }
+}
+
+pub use semon_asi::antigravity_telemetry::{
+    Run as AntigravityRun, Step as AntigravityStep, Timestamp as AntigravityTimestamp,
+};
+
+pub const ANTIGRAVITY_TELEMETRY_VERSION: u32 = 1;
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AntigravityTelemetryPush {
+    pub version: u32,
+    pub watermark: AntigravityTimestamp,
+    pub runs: Vec<AntigravityRun>,
+    pub transcript_steps: Vec<AntigravityStep>,
+}
+
+impl AntigravityTelemetryPush {
+    pub(crate) fn is_valid(&self) -> bool {
+        self.version == ANTIGRAVITY_TELEMETRY_VERSION
+            && self.runs.iter().all(AntigravityRun::is_valid)
+            && self.transcript_steps.iter().all(AntigravityStep::is_valid)
+    }
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum RejectedAntigravityRow {
+    Run {
+        run_id: String,
+    },
+    TranscriptStep {
+        session_uid: String,
+        step_index: i64,
+    },
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AntigravityTelemetryAck {
+    pub watermark: AntigravityTimestamp,
+    pub rejected: Vec<RejectedAntigravityRow>,
 }

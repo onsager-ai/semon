@@ -9,6 +9,10 @@ use std::{
     env, fs,
     io::{self, BufRead, BufReader, Write},
     path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -24,9 +28,93 @@ pub mod analytics_writer;
 pub mod annotations;
 pub mod body_query;
 mod managed_antigravity;
+pub mod owner_log;
+mod t3_extractors;
+pub mod t3_sidecar;
+mod t3_telemetry;
+pub use t3_telemetry::read_prompt_triage;
+mod t3_wb_msg;
+
 pub use managed_antigravity::{
     AntigravityTranscriptSource, EXECUTED_MODEL_WRITER, ManagedAntigravitySources,
 };
+pub use model::observed_local_hostname;
+pub use t3_extractors::{Evaluation as T3ExtractorEvaluation, eval_extractor};
+
+/// Cancellation and watchdog callbacks for synchronous materialization work.
+#[derive(Clone, Default)]
+pub struct ProgressControl {
+    pub stop: Option<Arc<AtomicBool>>,
+    pub on_progress: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+impl std::fmt::Debug for ProgressControl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProgressControl")
+            .field("stopped", &self.is_stopped())
+            .finish_non_exhaustive()
+    }
+}
+
+impl ProgressControl {
+    pub fn is_stopped(&self) -> bool {
+        self.stop
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Relaxed))
+    }
+
+    pub fn tick(&self) {
+        if !self.is_stopped()
+            && let Some(tick) = &self.on_progress
+        {
+            tick();
+        }
+    }
+
+    pub fn check(&self) -> io::Result<()> {
+        if self.is_stopped() {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "materialization cancelled",
+            ));
+        }
+        self.tick();
+        Ok(())
+    }
+
+    pub fn install_sqlite_progress(&self, db: &rusqlite::Connection) -> rusqlite::Result<()> {
+        if self.stop.is_some() || self.on_progress.is_some() {
+            let control = self.clone();
+            db.progress_handler(
+                10_000,
+                Some(move || {
+                    control.tick();
+                    control.is_stopped()
+                }),
+            )?;
+        }
+        Ok(())
+    }
+
+    fn check_sqlite(&self) -> rusqlite::Result<()> {
+        self.check().map_err(|_| {
+            rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_INTERRUPT),
+                None,
+            )
+        })
+    }
+}
+
+/// Read the metadata-only T3 projection from one native SQLite snapshot.
+pub fn read_t3_telemetry(
+    path: &Path,
+    home: Option<&Path>,
+    use_local_git: bool,
+) -> io::Result<semon_asi::projection::t3::Snapshot> {
+    t3_telemetry::read(path, home, use_local_git)
+}
+
 pub use semon_asi::InputBudget;
 mod causal_trace;
 pub mod origin_projection;
@@ -89,7 +177,11 @@ pub fn analytics_index_path(cache: &Path) -> PathBuf {
     events::EventCache::path(cache)
 }
 pub use causal_trace::session_causal_trace;
-pub use origin_projection::{SqliteAnalyticsInput, WarehouseAnalyticsInput, admit_warehouse};
+pub use origin_projection::{
+    MAGPIE_CACHE_RECEIPTS_FILE, MAGPIE_CACHE_RECEIPTS_MAX_BYTES, MagpieRoutingFiles,
+    SqliteAnalyticsInput, WarehouseAnalyticsInput, admit_warehouse, admit_warehouse_for,
+    admit_warehouse_for_with_control, local_magpie_routing_dir, validate_magpie_cache_receipts,
+};
 pub use overview::{
     OverviewSource, overview_source_key, session_home_details_with_mode, session_overview_reply,
 };
@@ -152,8 +244,10 @@ mod native_record;
 mod native_sidecar;
 mod native_tree;
 pub mod session_route;
-pub use codex_lifecycle::{TurnLifecycle, TurnPhase};
+mod turn_lifecycle;
+pub use codex_lifecycle::TurnLifecycle;
 use native_tree::Summary;
+pub use turn_lifecycle::TurnPhase;
 mod read_capabilities;
 mod source_change;
 pub use source_change::{
@@ -165,7 +259,9 @@ pub use source_inventory::SessionSourceInventory;
 mod history_projection;
 pub mod machine_id;
 mod received;
+pub mod received_generation;
 pub mod received_registry;
+pub mod redact;
 mod refresh;
 mod repo;
 pub mod sealed;
@@ -202,23 +298,30 @@ mod union;
 mod viewer;
 pub use facts::{
     FACTS_VERSION, Facts, FactsSource, NativeName, RUN_VARIABLES, RepoId, ReportedModelUsage,
-    ReportedRunSnapshot, local_facts, local_facts_in, local_runtime_facts, read_facts, write_facts,
+    ReportedRunSnapshot, local_analytics_identity, local_facts, local_facts_in,
+    local_runtime_facts, read_facts, write_facts,
 };
 pub use harness::{HARNESS_ICONS, HARNESSES, HarnessDefinition, harness};
-pub use inputs::{Input, InputRoot, inputs, is_input_path};
+pub use inputs::{
+    CompressedCodexRolloutScan, Input, InputRoot, inputs, is_input_path,
+    scan_compressed_codex_rollouts,
+};
 pub use mcp::{McpExtension, serve_mcp, serve_mcp_with_extension};
 pub use query::{
     ACTIVITY_REFUSAL_REASONS, CatalogReaderFactory, DEFAULT_WINDOW, Query, QueryError, QueryTool,
     query_tools, validate_query_call,
 };
-pub use received::{ReceivedMachines, is_machine_name};
+pub use received::{
+    ANTIGRAVITY_TELEMETRY_DB, ANTIGRAVITY_TELEMETRY_DIR, ReceivedAnalyticsSource, ReceivedMachines,
+    is_machine_name,
+};
 pub use refresh::RefreshPool;
 pub use union::{
     AccountLink, AccountMenu, AccountWorkspace, AdminLink, Extras, LinkMethod, Refresh, ViewerCore,
 };
 pub use viewer::{
-    SECURITY_HEADERS, ServeOptions, Viewer, ViewerAccess, ViewerAsi, ViewerReply, serve,
-    serve_listener, serve_with_asi,
+    SECURITY_HEADERS, ServeOptions, Viewer, ViewerAccess, ViewerAnalytics, ViewerAsi, ViewerReply,
+    ViewerSpend, serve, serve_listener, serve_with_asi,
 };
 
 /// Which native custody the calling host may use to recover an Index.
@@ -448,6 +551,13 @@ pub(crate) fn warn_record_too_large(path: &Path) {
 /// file (the same device and inode, from the opened file's own metadata):
 /// otherwise `InvalidInput`. A larger file is `FileTooLarge`.
 pub(crate) fn read_regular_at_most(path: &Path, max: u64) -> io::Result<Vec<u8>> {
+    read_regular_at_most_with_metadata(path, max).map(|(bytes, _)| bytes)
+}
+
+pub(crate) fn read_regular_at_most_with_metadata(
+    path: &Path,
+    max: u64,
+) -> io::Result<(Vec<u8>, fs::Metadata)> {
     use std::io::Read;
     let linked = fs::symlink_metadata(path)?;
     if !linked.is_file() {
@@ -472,7 +582,7 @@ pub(crate) fn read_regular_at_most(path: &Path, max: u64) -> io::Result<Vec<u8>>
     if bytes.len() as u64 > max {
         return Err(io::ErrorKind::FileTooLarge.into());
     }
-    Ok(bytes)
+    Ok((bytes, opened))
 }
 
 fn file_list(root: &Path, output: &mut Vec<PathBuf>, suffix: &str) -> io::Result<()> {

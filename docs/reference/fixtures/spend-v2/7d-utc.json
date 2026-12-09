@@ -1,0 +1,1864 @@
+{
+  "as_of": "2026-12-03T01:30:00.000Z",
+  "evaluated_at": "2026-12-03T01:30:00.000Z",
+  "generated_at": "2026-12-03T01:30:02.000Z",
+  "manifest_generation": 1,
+  "payload": {
+    "antigravity_quota": {
+      "burn_proxy_5h_tokens": 14,
+      "burn_proxy_5h_turns": 1,
+      "burn_proxy_7d_tokens": 28,
+      "burn_proxy_as_of_utc": "2026-12-03T00:30:00.000Z",
+      "fetched_at_utc": null,
+      "groups": [],
+      "source": "unavailable",
+      "stale": false
+    },
+    "as_of": "2026-12-03T01:30:00.000Z",
+    "asi_schema_version": 10,
+    "billing_headline": {
+      "metered_cash": {
+        "prev_7d_daily_avg_usd": null,
+        "routes": [],
+        "today_usd": null
+      },
+      "subscription_list_equivalent": [
+        {
+          "kind": "point",
+          "label": "Antigravity",
+          "prev_7d_daily_avg_usd": 1.0,
+          "route": "antigravity",
+          "today_usd": 7.0
+        },
+        {
+          "kind": "point",
+          "label": "Codex",
+          "prev_7d_daily_avg_usd": 3.0,
+          "route": "codex",
+          "today_usd": 21.0
+        },
+        {
+          "kind": "point",
+          "label": "Copilot",
+          "prev_7d_daily_avg_usd": 0.0,
+          "route": "copilot",
+          "today_usd": 0.0
+        },
+        {
+          "kind": "range",
+          "label": "Kiro",
+          "prev_7d_daily_avg_usd_max": 0.5714285714285714,
+          "prev_7d_daily_avg_usd_min": 0.028571428571428574,
+          "route": "kiro",
+          "today_usd_max": 4.0,
+          "today_usd_min": 0.2
+        }
+      ],
+      "subscription_plans": [
+        {
+          "daily_amortized_usd": 8.064516129032258,
+          "label": "Google AI Ultra",
+          "monthly_usd": 250.0,
+          "provider": "google_ai_ultra",
+          "status": "recorded"
+        },
+        {
+          "daily_amortized_usd": null,
+          "label": "Copilot",
+          "monthly_usd": null,
+          "provider": "copilot",
+          "status": "price_not_recorded"
+        },
+        {
+          "daily_amortized_usd": null,
+          "label": "Kiro",
+          "monthly_usd": null,
+          "provider": "kiro",
+          "status": "price_not_recorded"
+        },
+        {
+          "daily_amortized_usd": null,
+          "label": "Codex",
+          "monthly_usd": null,
+          "provider": "codex",
+          "status": "price_not_recorded"
+        }
+      ]
+    },
+    "buckets": {
+      "daily_90d": [
+        {
+          "antigravity_list_usd": 7.0,
+          "bucket": "2026-12-02",
+          "cache_unknown_steps": 1,
+          "cache_unknown_tokens": 1000000,
+          "cache_unknown_usd_range": [
+            0.2,
+            4.0
+          ],
+          "exact_plus_proxy_usd": 28.0,
+          "exact_usd": 7.0,
+          "metered_exact_plus_proxy_usd": 21.0,
+          "metered_exact_usd": 7.0,
+          "priced_steps": 3,
+          "total_tokens": 1000414,
+          "unpriced_steps": 1,
+          "unpriced_tokens": 16
+        },
+        {
+          "antigravity_list_usd": 7.0,
+          "bucket": "2026-12-03",
+          "cache_unknown_steps": 1,
+          "cache_unknown_tokens": 1000000,
+          "cache_unknown_usd_range": [
+            0.2,
+            4.0
+          ],
+          "exact_plus_proxy_usd": 28.0,
+          "exact_usd": 7.0,
+          "metered_exact_plus_proxy_usd": 21.0,
+          "metered_exact_usd": 7.0,
+          "priced_steps": 3,
+          "total_tokens": 1000414,
+          "unpriced_steps": 1,
+          "unpriced_tokens": 16
+        }
+      ],
+      "hourly_48h": [
+        {
+          "antigravity_list_usd": 7.0,
+          "bucket": "2026-12-02T00",
+          "cache_unknown_steps": 0,
+          "cache_unknown_tokens": 0,
+          "cache_unknown_usd_range": null,
+          "exact_plus_proxy_usd": 14.0,
+          "exact_usd": 7.0,
+          "metered_exact_plus_proxy_usd": 7.0,
+          "metered_exact_usd": 7.0,
+          "priced_steps": 1,
+          "total_tokens": 142,
+          "unpriced_steps": 0,
+          "unpriced_tokens": 0
+        },
+        {
+          "antigravity_list_usd": 0.0,
+          "bucket": "2026-12-02T01",
+          "cache_unknown_steps": 1,
+          "cache_unknown_tokens": 1000000,
+          "cache_unknown_usd_range": [
+            0.2,
+            4.0
+          ],
+          "exact_plus_proxy_usd": 14.0,
+          "exact_usd": 0.0,
+          "metered_exact_plus_proxy_usd": 14.0,
+          "metered_exact_usd": 0.0,
+          "priced_steps": 2,
+          "total_tokens": 1000272,
+          "unpriced_steps": 1,
+          "unpriced_tokens": 16
+        },
+        {
+          "antigravity_list_usd": 7.0,
+          "bucket": "2026-12-03T00",
+          "cache_unknown_steps": 0,
+          "cache_unknown_tokens": 0,
+          "cache_unknown_usd_range": null,
+          "exact_plus_proxy_usd": 14.0,
+          "exact_usd": 7.0,
+          "metered_exact_plus_proxy_usd": 7.0,
+          "metered_exact_usd": 7.0,
+          "priced_steps": 1,
+          "total_tokens": 142,
+          "unpriced_steps": 0,
+          "unpriced_tokens": 0
+        },
+        {
+          "antigravity_list_usd": 0.0,
+          "bucket": "2026-12-03T01",
+          "cache_unknown_steps": 1,
+          "cache_unknown_tokens": 1000000,
+          "cache_unknown_usd_range": [
+            0.2,
+            4.0
+          ],
+          "exact_plus_proxy_usd": 14.0,
+          "exact_usd": 0.0,
+          "metered_exact_plus_proxy_usd": 14.0,
+          "metered_exact_usd": 0.0,
+          "priced_steps": 2,
+          "total_tokens": 1000272,
+          "unpriced_steps": 1,
+          "unpriced_tokens": 16
+        }
+      ]
+    },
+    "by_harness_model": [
+      {
+        "antigravity_list_usd": 7.0,
+        "cache_unknown": false,
+        "cache_unknown_steps": 0,
+        "cache_unknown_tokens": 0,
+        "cache_unknown_usd_range": null,
+        "exact_plus_proxy_usd": 7.0,
+        "exact_usd": 0.0,
+        "harness": "antigravity",
+        "metered_exact_plus_proxy_usd": 0.0,
+        "metered_exact_usd": 0.0,
+        "model": "gemini",
+        "prev_7d_daily_avg_usd": 1.0,
+        "priced_steps": 0,
+        "total_tokens": 14,
+        "unpriced_steps": 0,
+        "unpriced_tokens": 0,
+        "usd_est": 7.0,
+        "usd_range": null
+      },
+      {
+        "antigravity_list_usd": 0.0,
+        "cache_unknown": true,
+        "cache_unknown_steps": 1,
+        "cache_unknown_tokens": 1000000,
+        "cache_unknown_usd_range": [
+          0.2,
+          4.0
+        ],
+        "exact_plus_proxy_usd": 0.0,
+        "exact_usd": 0.0,
+        "harness": "claude",
+        "metered_exact_plus_proxy_usd": 0.0,
+        "metered_exact_usd": 0.0,
+        "model": "claude-opus-5-5",
+        "prev_7d_daily_avg_usd": null,
+        "priced_steps": 1,
+        "total_tokens": 1000000,
+        "unpriced_steps": 0,
+        "unpriced_tokens": 0,
+        "usd_est": null,
+        "usd_range": [
+          0.2,
+          4.0
+        ]
+      },
+      {
+        "antigravity_list_usd": 0.0,
+        "cache_unknown": false,
+        "cache_unknown_steps": 0,
+        "cache_unknown_tokens": 0,
+        "cache_unknown_usd_range": null,
+        "exact_plus_proxy_usd": 7.0,
+        "exact_usd": 7.0,
+        "harness": "codex",
+        "metered_exact_plus_proxy_usd": 7.0,
+        "metered_exact_usd": 7.0,
+        "model": "codex-model",
+        "prev_7d_daily_avg_usd": 1.0,
+        "priced_steps": 1,
+        "total_tokens": 128,
+        "unpriced_steps": 0,
+        "unpriced_tokens": 0,
+        "usd_est": 7.0,
+        "usd_range": null
+      },
+      {
+        "antigravity_list_usd": 0.0,
+        "cache_unknown": false,
+        "cache_unknown_steps": 0,
+        "cache_unknown_tokens": 0,
+        "cache_unknown_usd_range": null,
+        "exact_plus_proxy_usd": 14.0,
+        "exact_usd": 0.0,
+        "harness": "codex",
+        "metered_exact_plus_proxy_usd": 14.0,
+        "metered_exact_usd": 0.0,
+        "model": "group/auto-gpt-6.1-sol",
+        "prev_7d_daily_avg_usd": 2.0,
+        "priced_steps": 1,
+        "total_tokens": 256,
+        "unpriced_steps": 0,
+        "unpriced_tokens": 0,
+        "usd_est": 14.0,
+        "usd_range": null
+      },
+      {
+        "antigravity_list_usd": 0.0,
+        "cache_unknown": false,
+        "cache_unknown_steps": 0,
+        "cache_unknown_tokens": 0,
+        "cache_unknown_usd_range": null,
+        "exact_plus_proxy_usd": 0.0,
+        "exact_usd": 0.0,
+        "harness": "codex",
+        "metered_exact_plus_proxy_usd": 0.0,
+        "metered_exact_usd": 0.0,
+        "model": "unknown-model",
+        "prev_7d_daily_avg_usd": null,
+        "priced_steps": 0,
+        "total_tokens": 16,
+        "unpriced_steps": 1,
+        "unpriced_tokens": 16,
+        "usd_est": null,
+        "usd_range": null
+      }
+    ],
+    "by_route": [
+      {
+        "access": "unknown",
+        "by_method": {
+          "exact": {
+            "cache_unknown_steps": 0,
+            "cache_unknown_tokens": 0,
+            "cache_unknown_usd_range": null,
+            "tokens": 128,
+            "usd_est": 7.0,
+            "usd_range": null
+          },
+          "proxy:gpt-6.1-sol": {
+            "cache_unknown_steps": 0,
+            "cache_unknown_tokens": 0,
+            "cache_unknown_usd_range": null,
+            "tokens": 256,
+            "usd_est": 14.0,
+            "usd_range": null
+          },
+          "unpriced": {
+            "cache_unknown_steps": 0,
+            "cache_unknown_tokens": 0,
+            "cache_unknown_usd_range": null,
+            "tokens": 16,
+            "usd_est": null,
+            "usd_range": null
+          }
+        },
+        "cache_unknown_steps": 0,
+        "cache_unknown_tokens": 0,
+        "cache_unknown_usd_range": null,
+        "calls": 3,
+        "route": "unmatched:codex",
+        "tokens": 400,
+        "usd_est": 21.0,
+        "usd_range": null
+      },
+      {
+        "access": "subscription",
+        "by_method": {
+          "proxy:gemini": {
+            "cache_unknown_steps": 0,
+            "cache_unknown_tokens": 0,
+            "cache_unknown_usd_range": null,
+            "tokens": 14,
+            "usd_est": 7.0,
+            "usd_range": null
+          }
+        },
+        "cache_unknown_steps": 0,
+        "cache_unknown_tokens": 0,
+        "cache_unknown_usd_range": null,
+        "calls": 1,
+        "route": "google_ultra",
+        "tokens": 14,
+        "usd_est": 7.0,
+        "usd_range": null
+      },
+      {
+        "access": "unknown",
+        "by_method": {
+          "range": {
+            "cache_unknown_steps": 1,
+            "cache_unknown_tokens": 1000000,
+            "cache_unknown_usd_range": [
+              0.2,
+              4.0
+            ],
+            "tokens": 1000000,
+            "usd_est": null,
+            "usd_range": [
+              0.2,
+              4.0
+            ]
+          }
+        },
+        "cache_unknown_steps": 1,
+        "cache_unknown_tokens": 1000000,
+        "cache_unknown_usd_range": [
+          0.2,
+          4.0
+        ],
+        "calls": 1,
+        "route": "unmatched:claude",
+        "tokens": 1000000,
+        "usd_est": null,
+        "usd_range": [
+          0.2,
+          4.0
+        ]
+      }
+    ],
+    "by_scope": [
+      {
+        "antigravity_list_usd": 0.0,
+        "cache_unknown_steps": 1,
+        "cache_unknown_tokens": 1000000,
+        "cache_unknown_usd_range": [
+          0.2,
+          4.0
+        ],
+        "exact_plus_proxy_usd": 0.0,
+        "exact_usd": 0.0,
+        "host": null,
+        "metered_exact_plus_proxy_usd": 0.0,
+        "metered_exact_usd": 0.0,
+        "prev_7d_daily_avg_usd": null,
+        "priced_steps": 1,
+        "repo": "org/kiro",
+        "thread_id": null,
+        "total_tokens": 1000000,
+        "unpriced_steps": 0,
+        "unpriced_tokens": 0,
+        "usd_est": null,
+        "usd_range": [
+          0.2,
+          4.0
+        ],
+        "workspace": null,
+        "lane": null
+      },
+      {
+        "antigravity_list_usd": 7.0,
+        "cache_unknown_steps": 0,
+        "cache_unknown_tokens": 0,
+        "cache_unknown_usd_range": null,
+        "exact_plus_proxy_usd": 7.0,
+        "exact_usd": 0.0,
+        "host": null,
+        "metered_exact_plus_proxy_usd": 0.0,
+        "metered_exact_usd": 0.0,
+        "prev_7d_daily_avg_usd": 1.0,
+        "priced_steps": 0,
+        "repo": "org/managed",
+        "thread_id": null,
+        "total_tokens": 14,
+        "unpriced_steps": 0,
+        "unpriced_tokens": 0,
+        "usd_est": 7.0,
+        "usd_range": null,
+        "workspace": null,
+        "lane": null
+      },
+      {
+        "antigravity_list_usd": 0.0,
+        "cache_unknown_steps": 0,
+        "cache_unknown_tokens": 0,
+        "cache_unknown_usd_range": null,
+        "exact_plus_proxy_usd": 21.0,
+        "exact_usd": 7.0,
+        "host": null,
+        "metered_exact_plus_proxy_usd": 21.0,
+        "metered_exact_usd": 7.0,
+        "prev_7d_daily_avg_usd": 3.0,
+        "priced_steps": 2,
+        "repo": "org/repo",
+        "thread_id": null,
+        "total_tokens": 400,
+        "unpriced_steps": 1,
+        "unpriced_tokens": 16,
+        "usd_est": 21.0,
+        "usd_range": null,
+        "workspace": null,
+        "lane": null
+      }
+    ],
+    "by_scope_model": [
+      {
+        "cache_unknown_steps": 0,
+        "cache_unknown_tokens": 0,
+        "cache_unknown_usd_range": null,
+        "harness": "codex",
+        "host": null,
+        "model": "group/auto-gpt-6.1-sol",
+        "repo": "org/repo",
+        "thread_id": null,
+        "total_tokens": 256,
+        "unpriced_tokens": 0,
+        "usd_est": 14.0,
+        "usd_range": null,
+        "workspace": null
+      },
+      {
+        "cache_unknown_steps": 0,
+        "cache_unknown_tokens": 0,
+        "cache_unknown_usd_range": null,
+        "harness": "codex",
+        "host": null,
+        "model": "codex-model",
+        "repo": "org/repo",
+        "thread_id": null,
+        "total_tokens": 128,
+        "unpriced_tokens": 0,
+        "usd_est": 7.0,
+        "usd_range": null,
+        "workspace": null
+      },
+      {
+        "cache_unknown_steps": 0,
+        "cache_unknown_tokens": 0,
+        "cache_unknown_usd_range": null,
+        "harness": "antigravity",
+        "host": null,
+        "model": "gemini",
+        "repo": "org/managed",
+        "thread_id": null,
+        "total_tokens": 14,
+        "unpriced_tokens": 0,
+        "usd_est": 7.0,
+        "usd_range": null,
+        "workspace": null
+      },
+      {
+        "cache_unknown_steps": 1,
+        "cache_unknown_tokens": 1000000,
+        "cache_unknown_usd_range": [
+          0.2,
+          4.0
+        ],
+        "harness": "claude",
+        "host": null,
+        "model": "claude-opus-5-5",
+        "repo": "org/kiro",
+        "thread_id": null,
+        "total_tokens": 1000000,
+        "unpriced_tokens": 0,
+        "usd_est": null,
+        "usd_range": [
+          0.2,
+          4.0
+        ],
+        "workspace": null
+      },
+      {
+        "cache_unknown_steps": 0,
+        "cache_unknown_tokens": 0,
+        "cache_unknown_usd_range": null,
+        "harness": "codex",
+        "host": null,
+        "model": "unknown-model",
+        "repo": "org/repo",
+        "thread_id": null,
+        "total_tokens": 16,
+        "unpriced_tokens": 16,
+        "usd_est": null,
+        "usd_range": null,
+        "workspace": null
+      }
+    ],
+    "completeness": {
+      "alerts": {
+        "claude_silent_over_24h_with_t3_runs": false,
+        "kiro_silent_over_24h_with_t3_runs": false,
+        "unpriced_exceeds_5pct": false
+      },
+      "asi_schema_version": 10,
+      "by_host_provider": [
+        {
+          "host": "fallback",
+          "provider": "antigravity",
+          "semon_last_seen_utc": "2026-12-03T00:30:00.000Z",
+          "semon_sessions_24h": 1,
+          "semon_sessions_7d": 1,
+          "semon_steps_24h": 0,
+          "semon_steps_7d": 0,
+          "semon_turns_24h": 1,
+          "semon_turns_7d": 2,
+          "silent_over_24h_with_t3_runs": false,
+          "t3_last_run_utc": null,
+          "t3_runs_24h": 0,
+          "t3_runs_7d": 0
+        },
+        {
+          "host": "fallback",
+          "provider": "codex",
+          "semon_last_seen_utc": "2026-12-03T01:20:00.000Z",
+          "semon_sessions_24h": 1,
+          "semon_sessions_7d": 1,
+          "semon_steps_24h": 3,
+          "semon_steps_7d": 6,
+          "semon_turns_24h": 0,
+          "semon_turns_7d": 0,
+          "silent_over_24h_with_t3_runs": false,
+          "t3_last_run_utc": null,
+          "t3_runs_24h": 0,
+          "t3_runs_7d": 0
+        },
+        {
+          "host": "fallback",
+          "provider": "kiro",
+          "semon_last_seen_utc": "2026-12-03T01:15:00.000Z",
+          "semon_sessions_24h": 1,
+          "semon_sessions_7d": 1,
+          "semon_steps_24h": 1,
+          "semon_steps_7d": 2,
+          "semon_turns_24h": 0,
+          "semon_turns_7d": 0,
+          "silent_over_24h_with_t3_runs": false,
+          "t3_last_run_utc": null,
+          "t3_runs_24h": 0,
+          "t3_runs_7d": 0
+        }
+      ],
+      "generated_at_utc": "2026-12-03T01:30:00.000Z",
+      "pricing_24h": {
+        "priced_steps": 3,
+        "priced_tokens": 1000398,
+        "total_tokens": 1000414,
+        "unpriced_pct": 0.0015993378741201143,
+        "unpriced_steps": 1,
+        "unpriced_tokens": 16
+      },
+      "schema": "semon-analytics-completeness/v1",
+      "snapshot": "1",
+      "sources": {
+        "antigravity": {
+          "lag_minutes": 60.0,
+          "last_ingest_utc": "2026-12-03T00:30:00.000Z"
+        },
+        "claude": {
+          "lag_minutes": null,
+          "last_ingest_utc": null
+        },
+        "codex": {
+          "lag_minutes": 10.0,
+          "last_ingest_utc": "2026-12-03T01:20:00.000Z"
+        },
+        "kiro": {
+          "lag_minutes": 15.0,
+          "last_ingest_utc": "2026-12-03T01:15:00.000Z"
+        },
+        "t3": {
+          "lag_minutes": 0.0,
+          "last_ingest_utc": "2026-12-03T11:00:00.000Z"
+        }
+      },
+      "t3_sources": [
+        {
+          "coverage_start_utc": "2026-12-02T00:00:00.000Z",
+          "host": "host",
+          "latest_interaction_utc": "2026-12-03T10:00:00.000Z",
+          "latest_run_utc": "2026-12-03T10:00:00.000Z",
+          "materialized_at_utc": "2026-12-03T11:00:00.000Z"
+        }
+      ]
+    },
+    "date_utc": "2026-12-03",
+    "digest": {
+      "eod_note": "At 01:20Z (5.6% of day), steps with exact prices project to $126.00 vs $1.00/day (126.00\u00d7) \u00b7 All non-Kiro steps incl. gateway proxies $378.00 vs $3.00/day (126.00\u00d7) \u00b7 Combined non-Kiro list-equivalent $504.00.",
+      "kiro_range": {
+        "by_day": {
+          "2026-12-02": {
+            "cache_unknown_steps": 1,
+            "cache_unknown_tokens": 1000000,
+            "cache_unknown_usd_range": [
+              0.2,
+              4.0
+            ],
+            "usd_est": null,
+            "usd_range": [
+              0.2,
+              4.0
+            ]
+          },
+          "2026-12-03": {
+            "cache_unknown_steps": 1,
+            "cache_unknown_tokens": 1000000,
+            "cache_unknown_usd_range": [
+              0.2,
+              4.0
+            ],
+            "usd_est": null,
+            "usd_range": [
+              0.2,
+              4.0
+            ]
+          }
+        },
+        "excluded_from_ratio": true,
+        "prev_7d_daily_tokens": 142857.14285714287,
+        "prev_7d_daily_usd_midpoint": 0.3,
+        "prev_7d_daily_usd_range": [
+          0.028571428571428574,
+          0.5714285714285714
+        ],
+        "today_tokens": 1000000,
+        "today_usd_midpoint": 2.1,
+        "today_usd_range": [
+          0.2,
+          4.0
+        ]
+      },
+      "markdown_lines": [
+        "Today \u00b7 1000414 tokens \u00b7 100.00% priced (0.01% exact, 0.03% proxy, 99.96% range)",
+        "Previous 7 days \u00b7 1000414 tokens \u00b7 100.00% priced (0.01% exact, 0.03% proxy, 99.96% range)",
+        "Metered cash (access=api): today unavailable \u00b7 prev 7d unavailable",
+        "Subscription plan cost: Google AI Ultra $8.06/day ($250.00/mo) \u00b7 Copilot, Kiro, Codex: price not recorded",
+        "Subscription usage (list-equivalent): Antigravity $7.00 \u00b7 Codex $21.00 \u00b7 Copilot $0.00 \u00b7 Kiro $0.20\u2013$4.00",
+        "Quota headroom: unavailable",
+        "At 01:20Z (5.6% of day), steps with exact prices project to $126.00 vs $1.00/day (126.00\u00d7) \u00b7 All non-Kiro steps incl. gateway proxies $378.00 vs $3.00/day (126.00\u00d7) \u00b7 Combined non-Kiro list-equivalent $504.00.",
+        "cache_unknown cost band: today $0.20\u2013$4.00 \u00b7 prev 7d $0.03\u2013$0.57/day.",
+        "cache_unknown by day: 2026-12-02 $0.20\u2013$4.00, 2026-12-03 $0.20\u2013$4.00",
+        "Top drivers: org/repo / codex/group/auto-gpt-6.1-sol \u00b7 $14.00; org/repo / codex/codex-model \u00b7 $7.00; org/managed / antigravity/gemini \u00b7 $7.00"
+      ]
+    },
+    "evaluated_at": "2026-12-03T01:30:00.000Z",
+    "freshness": {
+      "date_utc": "2026-12-03",
+      "elapsed_day_fraction": 0.0625,
+      "generated_at_utc": "2026-12-03T01:30:00.000Z",
+      "latest_activity_utc": "2026-12-03T01:20:00.000Z",
+      "latest_step_utc": "2026-12-03T01:20:00.000Z",
+      "latest_turn_utc": "2026-12-03T00:30:00.000Z"
+    },
+    "generated_at": "2026-12-03T01:30:02.000Z",
+    "generated_at_utc": "2026-12-03T01:30:00.000Z",
+    "hourly_attribution": [
+      {
+        "bucket": "2026-12-03T00:00:00.000Z",
+        "cache_unknown_usd_range": null,
+        "combined_usd": 14.0,
+        "end": "2026-12-03T01:00:00.000Z",
+        "estimate_components": {
+          "metered_proxy_usd": 0.0,
+          "subscription_list_usd": 7.0
+        },
+        "estimate_usd": 7.0,
+        "partial": false,
+        "priced_steps": 1,
+        "start": "2026-12-03T00:00:00.000Z",
+        "top_scopes": [
+          {
+            "cache_unknown_usd_range": null,
+            "combined_usd": 7.0,
+            "estimate_components": {
+              "metered_proxy_usd": 0.0,
+              "subscription_list_usd": 0.0
+            },
+            "estimate_usd": 0.0,
+            "harness": "codex",
+            "host": null,
+            "model": "codex-model",
+            "priced_steps": 1,
+            "repo": "org/repo",
+            "thread_id": null,
+            "total_tokens": 128,
+            "unpriced_steps": 0,
+            "unpriced_tokens": 0,
+            "verified_usd": 7.0,
+            "workspace": null
+          },
+          {
+            "cache_unknown_usd_range": null,
+            "combined_usd": 7.0,
+            "estimate_components": {
+              "metered_proxy_usd": 0.0,
+              "subscription_list_usd": 7.0
+            },
+            "estimate_usd": 7.0,
+            "harness": "antigravity",
+            "host": null,
+            "model": "gemini",
+            "priced_steps": 0,
+            "repo": "org/managed",
+            "thread_id": null,
+            "total_tokens": 14,
+            "unpriced_steps": 0,
+            "unpriced_tokens": 0,
+            "verified_usd": 0.0,
+            "workspace": null
+          }
+        ],
+        "total_tokens": 142,
+        "unpriced_steps": 0,
+        "unpriced_tokens": 0,
+        "verified_usd": 7.0
+      },
+      {
+        "bucket": "2026-12-03T01:00:00.000Z",
+        "cache_unknown_usd_range": [
+          0.2,
+          4.0
+        ],
+        "combined_usd": 14.0,
+        "end": "2026-12-03T01:30:00.000Z",
+        "estimate_components": {
+          "metered_proxy_usd": 14.0,
+          "subscription_list_usd": 0.0
+        },
+        "estimate_usd": 14.0,
+        "partial": true,
+        "priced_steps": 2,
+        "start": "2026-12-03T01:00:00.000Z",
+        "top_scopes": [
+          {
+            "cache_unknown_usd_range": null,
+            "combined_usd": 14.0,
+            "estimate_components": {
+              "metered_proxy_usd": 14.0,
+              "subscription_list_usd": 0.0
+            },
+            "estimate_usd": 14.0,
+            "harness": "codex",
+            "host": null,
+            "model": "group/auto-gpt-6.1-sol",
+            "priced_steps": 1,
+            "repo": "org/repo",
+            "thread_id": null,
+            "total_tokens": 256,
+            "unpriced_steps": 0,
+            "unpriced_tokens": 0,
+            "verified_usd": 0.0,
+            "workspace": null
+          },
+          {
+            "cache_unknown_usd_range": [
+              0.2,
+              4.0
+            ],
+            "combined_usd": 0.0,
+            "estimate_components": {
+              "metered_proxy_usd": 0.0,
+              "subscription_list_usd": 0.0
+            },
+            "estimate_usd": 0.0,
+            "harness": "claude",
+            "host": null,
+            "model": "claude-opus-5-5",
+            "priced_steps": 1,
+            "repo": "org/kiro",
+            "thread_id": null,
+            "total_tokens": 1000000,
+            "unpriced_steps": 0,
+            "unpriced_tokens": 0,
+            "verified_usd": 0.0,
+            "workspace": null
+          },
+          {
+            "cache_unknown_usd_range": null,
+            "combined_usd": 0.0,
+            "estimate_components": {
+              "metered_proxy_usd": 0.0,
+              "subscription_list_usd": 0.0
+            },
+            "estimate_usd": 0.0,
+            "harness": "codex",
+            "host": null,
+            "model": "unknown-model",
+            "priced_steps": 0,
+            "repo": "org/repo",
+            "thread_id": null,
+            "total_tokens": 16,
+            "unpriced_steps": 1,
+            "unpriced_tokens": 16,
+            "verified_usd": 0.0,
+            "workspace": null
+          }
+        ],
+        "total_tokens": 1000272,
+        "unpriced_steps": 1,
+        "unpriced_tokens": 16,
+        "verified_usd": 0.0
+      }
+    ],
+    "overlay_as_of": null,
+    "overlay_reason": "unconfigured",
+    "pricing_coverage": {
+      "prev_7d": {
+        "by_method": {
+          "exact": {
+            "cache_unknown_steps": 0,
+            "cache_unknown_tokens": 0,
+            "cache_unknown_usd_range": null,
+            "tokens": 128,
+            "usd_est": 7.0,
+            "usd_range": null
+          },
+          "proxy:gemini": {
+            "cache_unknown_steps": 0,
+            "cache_unknown_tokens": 0,
+            "cache_unknown_usd_range": null,
+            "tokens": 14,
+            "usd_est": 7.0,
+            "usd_range": null
+          },
+          "proxy:gpt-6.1-sol": {
+            "cache_unknown_steps": 0,
+            "cache_unknown_tokens": 0,
+            "cache_unknown_usd_range": null,
+            "tokens": 256,
+            "usd_est": 14.0,
+            "usd_range": null
+          },
+          "range": {
+            "cache_unknown_steps": 1,
+            "cache_unknown_tokens": 1000000,
+            "cache_unknown_usd_range": [
+              0.2,
+              4.0
+            ],
+            "tokens": 1000000,
+            "usd_est": null,
+            "usd_range": [
+              0.2,
+              4.0
+            ]
+          },
+          "unpriced": {
+            "cache_unknown_steps": 0,
+            "cache_unknown_tokens": 0,
+            "cache_unknown_usd_range": null,
+            "tokens": 16,
+            "usd_est": null,
+            "usd_range": null
+          }
+        },
+        "exact_pct": 0.012794702992960915,
+        "exact_tokens": 128,
+        "priced_pct": 99.99840066212587,
+        "priced_tokens": 1000398,
+        "proxy_pct": 0.026988826625776927,
+        "proxy_tokens": 270,
+        "range_pct": 99.95861713250714,
+        "range_tokens": 1000000,
+        "total_tokens": 1000414,
+        "unpriced_by_cause": {
+          "alias": 0,
+          "antigravity_unpriced": 0,
+          "cache_unknown": 0,
+          "haiku_long_context": 0,
+          "missing_rate": 16,
+          "unmatched_gateway_id": 0
+        },
+        "unpriced_pct": 0.0015993378741201143,
+        "unpriced_tokens": 16
+      },
+      "today": {
+        "by_method": {
+          "exact": {
+            "cache_unknown_steps": 0,
+            "cache_unknown_tokens": 0,
+            "cache_unknown_usd_range": null,
+            "tokens": 128,
+            "usd_est": 7.0,
+            "usd_range": null
+          },
+          "proxy:gemini": {
+            "cache_unknown_steps": 0,
+            "cache_unknown_tokens": 0,
+            "cache_unknown_usd_range": null,
+            "tokens": 14,
+            "usd_est": 7.0,
+            "usd_range": null
+          },
+          "proxy:gpt-6.1-sol": {
+            "cache_unknown_steps": 0,
+            "cache_unknown_tokens": 0,
+            "cache_unknown_usd_range": null,
+            "tokens": 256,
+            "usd_est": 14.0,
+            "usd_range": null
+          },
+          "range": {
+            "cache_unknown_steps": 1,
+            "cache_unknown_tokens": 1000000,
+            "cache_unknown_usd_range": [
+              0.2,
+              4.0
+            ],
+            "tokens": 1000000,
+            "usd_est": null,
+            "usd_range": [
+              0.2,
+              4.0
+            ]
+          },
+          "unpriced": {
+            "cache_unknown_steps": 0,
+            "cache_unknown_tokens": 0,
+            "cache_unknown_usd_range": null,
+            "tokens": 16,
+            "usd_est": null,
+            "usd_range": null
+          }
+        },
+        "exact_pct": 0.012794702992960915,
+        "exact_tokens": 128,
+        "priced_pct": 99.99840066212587,
+        "priced_tokens": 1000398,
+        "proxy_pct": 0.026988826625776927,
+        "proxy_tokens": 270,
+        "range_pct": 99.95861713250714,
+        "range_tokens": 1000000,
+        "total_tokens": 1000414,
+        "unpriced_by_cause": {
+          "alias": 0,
+          "antigravity_unpriced": 0,
+          "cache_unknown": 0,
+          "haiku_long_context": 0,
+          "missing_rate": 16,
+          "unmatched_gateway_id": 0
+        },
+        "unpriced_pct": 0.0015993378741201143,
+        "unpriced_tokens": 16
+      }
+    },
+    "quota_headroom": [],
+    "refresh_interval_seconds": 300,
+    "schema": "semon-analytics-spend/v2",
+    "served_from": "published_snapshot",
+    "snapshot": "1",
+    "snapshot_age_seconds": 2,
+    "stale": false,
+    "stale_after_seconds": 900,
+    "totals": {
+      "24h": {
+        "antigravity_list_usd": 7.0,
+        "cache_unknown_steps": 1,
+        "cache_unknown_tokens": 1000000,
+        "cache_unknown_usd_range": [
+          0.2,
+          4.0
+        ],
+        "combined_usd": 28.0,
+        "estimate_components": {
+          "metered_proxy_usd": 14.0,
+          "subscription_list_usd": 7.0
+        },
+        "estimate_usd": 21.0,
+        "exact_plus_proxy_usd": 28.0,
+        "exact_usd": 7.0,
+        "metered_exact_plus_proxy_usd": 21.0,
+        "metered_exact_usd": 7.0,
+        "priced_steps": 3,
+        "total_tokens": 1000414,
+        "unpriced_steps": 1,
+        "unpriced_tokens": 16,
+        "verified_usd": 7.0,
+        "window": {
+          "as_of": "2026-12-03T01:30:00.000Z",
+          "end": "2026-12-03T01:30:00.000Z",
+          "kind": "rolling",
+          "start": "2026-12-02T01:30:00.000Z",
+          "tz": "UTC"
+        }
+      },
+      "30d": {
+        "antigravity_list_usd": 14.0,
+        "cache_unknown_steps": 2,
+        "cache_unknown_tokens": 2000000,
+        "cache_unknown_usd_range": [
+          0.4,
+          8.0
+        ],
+        "combined_usd": 56.0,
+        "estimate_components": {
+          "metered_proxy_usd": 28.0,
+          "subscription_list_usd": 14.0
+        },
+        "estimate_usd": 42.0,
+        "exact_plus_proxy_usd": 56.0,
+        "exact_usd": 14.0,
+        "metered_exact_plus_proxy_usd": 42.0,
+        "metered_exact_usd": 14.0,
+        "priced_steps": 6,
+        "total_tokens": 2000828,
+        "unpriced_steps": 2,
+        "unpriced_tokens": 32,
+        "verified_usd": 14.0,
+        "window": {
+          "as_of": "2026-12-03T01:30:00.000Z",
+          "end": "2026-12-03T01:30:00.000Z",
+          "kind": "rolling",
+          "start": "2026-11-03T01:30:00.000Z",
+          "tz": "UTC"
+        }
+      },
+      "7d": {
+        "antigravity_list_usd": 14.0,
+        "cache_unknown_steps": 2,
+        "cache_unknown_tokens": 2000000,
+        "cache_unknown_usd_range": [
+          0.4,
+          8.0
+        ],
+        "combined_usd": 56.0,
+        "estimate_components": {
+          "metered_proxy_usd": 28.0,
+          "subscription_list_usd": 14.0
+        },
+        "estimate_usd": 42.0,
+        "exact_plus_proxy_usd": 56.0,
+        "exact_usd": 14.0,
+        "metered_exact_plus_proxy_usd": 42.0,
+        "metered_exact_usd": 14.0,
+        "priced_steps": 6,
+        "total_tokens": 2000828,
+        "unpriced_steps": 2,
+        "unpriced_tokens": 32,
+        "verified_usd": 14.0,
+        "window": {
+          "as_of": "2026-12-03T01:30:00.000Z",
+          "end": "2026-12-03T01:30:00.000Z",
+          "kind": "rolling",
+          "start": "2026-11-26T01:30:00.000Z",
+          "tz": "UTC"
+        }
+      },
+      "eod_projection": {
+        "elapsed_day_fraction": 0.0625,
+        "exact_plus_proxy_prev_7d_daily_usd": 4.0,
+        "exact_plus_proxy_projected_eod_usd": 448.0,
+        "exact_plus_proxy_projected_vs_7d_ratio": 112.0,
+        "exact_prev_7d_daily_usd": 1.0,
+        "exact_projected_eod_usd": 112.0,
+        "exact_projected_vs_7d_ratio": 112.0
+      },
+      "prev_7d": {
+        "antigravity_list_usd": 7.0,
+        "cache_unknown_steps": 1,
+        "cache_unknown_tokens": 1000000,
+        "cache_unknown_usd_range": [
+          0.2,
+          4.0
+        ],
+        "combined_usd": 28.0,
+        "daily_avg": {
+          "combined_usd": 4.0,
+          "estimate_usd": 3.0,
+          "exact_plus_proxy_usd": 4.0,
+          "metered_exact_plus_proxy_usd": 3.0,
+          "verified_usd": 1.0
+        },
+        "days": 7,
+        "estimate_components": {
+          "metered_proxy_usd": 14.0,
+          "subscription_list_usd": 7.0
+        },
+        "estimate_usd": 21.0,
+        "exact_plus_proxy_usd": 28.0,
+        "exact_usd": 7.0,
+        "metered_exact_plus_proxy_usd": 21.0,
+        "metered_exact_usd": 7.0,
+        "priced_steps": 3,
+        "total_tokens": 1000414,
+        "unpriced_steps": 1,
+        "unpriced_tokens": 16,
+        "verified_usd": 7.0,
+        "window": {
+          "as_of": "2026-12-03T01:30:00.000Z",
+          "end": "2026-12-03T00:00:00.000Z",
+          "kind": "calendar",
+          "start": "2026-11-26T00:00:00.000Z",
+          "tz": "UTC"
+        }
+      },
+      "same_time_yesterday": {
+        "antigravity_list_usd": 7.0,
+        "cache_unknown_steps": 1,
+        "cache_unknown_tokens": 1000000,
+        "cache_unknown_usd_range": [
+          0.2,
+          4.0
+        ],
+        "combined_usd": 28.0,
+        "estimate_components": {
+          "metered_proxy_usd": 14.0,
+          "subscription_list_usd": 7.0
+        },
+        "estimate_usd": 21.0,
+        "exact_plus_proxy_usd": 28.0,
+        "exact_usd": 7.0,
+        "metered_exact_plus_proxy_usd": 21.0,
+        "metered_exact_usd": 7.0,
+        "priced_steps": 3,
+        "total_tokens": 1000414,
+        "unpriced_steps": 1,
+        "unpriced_tokens": 16,
+        "verified_usd": 7.0,
+        "window": {
+          "as_of": "2026-12-03T01:30:00.000Z",
+          "end": "2026-12-02T01:30:00.000Z",
+          "kind": "calendar",
+          "start": "2026-12-02T00:00:00.000Z",
+          "tz": "UTC"
+        }
+      },
+      "today": {
+        "antigravity_list_usd": 7.0,
+        "cache_unknown_steps": 1,
+        "cache_unknown_tokens": 1000000,
+        "cache_unknown_usd_range": [
+          0.2,
+          4.0
+        ],
+        "combined_usd": 28.0,
+        "estimate_components": {
+          "metered_proxy_usd": 14.0,
+          "subscription_list_usd": 7.0
+        },
+        "estimate_usd": 21.0,
+        "exact_plus_proxy_usd": 28.0,
+        "exact_usd": 7.0,
+        "metered_exact_plus_proxy_usd": 21.0,
+        "metered_exact_usd": 7.0,
+        "priced_steps": 3,
+        "total_tokens": 1000414,
+        "unpriced_steps": 1,
+        "unpriced_tokens": 16,
+        "verified_usd": 7.0,
+        "window": {
+          "as_of": "2026-12-03T01:30:00.000Z",
+          "end": "2026-12-03T01:30:00.000Z",
+          "kind": "calendar",
+          "start": "2026-12-03T00:00:00.000Z",
+          "tz": "UTC"
+        }
+      }
+    },
+    "window": {
+      "as_of": "2026-12-03T01:30:00.000Z",
+      "buckets": [
+        {
+          "antigravity_list_usd": 0.0,
+          "bucket": "2026-11-27",
+          "cache_unknown_steps": 0,
+          "cache_unknown_tokens": 0,
+          "cache_unknown_usd_range": null,
+          "exact_plus_proxy_usd": 0.0,
+          "exact_usd": 0.0,
+          "metered_exact_plus_proxy_usd": 0.0,
+          "partial": false,
+          "total_tokens": 0
+        },
+        {
+          "antigravity_list_usd": 0.0,
+          "bucket": "2026-11-28",
+          "cache_unknown_steps": 0,
+          "cache_unknown_tokens": 0,
+          "cache_unknown_usd_range": null,
+          "exact_plus_proxy_usd": 0.0,
+          "exact_usd": 0.0,
+          "metered_exact_plus_proxy_usd": 0.0,
+          "partial": false,
+          "total_tokens": 0
+        },
+        {
+          "antigravity_list_usd": 0.0,
+          "bucket": "2026-11-29",
+          "cache_unknown_steps": 0,
+          "cache_unknown_tokens": 0,
+          "cache_unknown_usd_range": null,
+          "exact_plus_proxy_usd": 0.0,
+          "exact_usd": 0.0,
+          "metered_exact_plus_proxy_usd": 0.0,
+          "partial": false,
+          "total_tokens": 0
+        },
+        {
+          "antigravity_list_usd": 0.0,
+          "bucket": "2026-11-30",
+          "cache_unknown_steps": 0,
+          "cache_unknown_tokens": 0,
+          "cache_unknown_usd_range": null,
+          "exact_plus_proxy_usd": 0.0,
+          "exact_usd": 0.0,
+          "metered_exact_plus_proxy_usd": 0.0,
+          "partial": false,
+          "total_tokens": 0
+        },
+        {
+          "antigravity_list_usd": 0.0,
+          "bucket": "2026-12-01",
+          "cache_unknown_steps": 0,
+          "cache_unknown_tokens": 0,
+          "cache_unknown_usd_range": null,
+          "exact_plus_proxy_usd": 0.0,
+          "exact_usd": 0.0,
+          "metered_exact_plus_proxy_usd": 0.0,
+          "partial": false,
+          "total_tokens": 0
+        },
+        {
+          "antigravity_list_usd": 7.0,
+          "bucket": "2026-12-02",
+          "cache_unknown_steps": 1,
+          "cache_unknown_tokens": 1000000,
+          "cache_unknown_usd_range": [
+            0.2,
+            4.0
+          ],
+          "exact_plus_proxy_usd": 28.0,
+          "exact_usd": 7.0,
+          "metered_exact_plus_proxy_usd": 21.0,
+          "partial": false,
+          "total_tokens": 1000414
+        },
+        {
+          "antigravity_list_usd": 7.0,
+          "bucket": "2026-12-03",
+          "cache_unknown_steps": 1,
+          "cache_unknown_tokens": 1000000,
+          "cache_unknown_usd_range": [
+            0.2,
+            4.0
+          ],
+          "exact_plus_proxy_usd": 28.0,
+          "exact_usd": 7.0,
+          "metered_exact_plus_proxy_usd": 21.0,
+          "partial": true,
+          "total_tokens": 1000414
+        }
+      ],
+      "by_harness_model": [
+        {
+          "antigravity_list_usd": 14.0,
+          "cache_unknown": false,
+          "cache_unknown_steps": 0,
+          "cache_unknown_tokens": 0,
+          "cache_unknown_usd_range": null,
+          "exact_plus_proxy_usd": 14.0,
+          "exact_usd": 0.0,
+          "harness": "antigravity",
+          "metered_exact_plus_proxy_usd": 0.0,
+          "metered_exact_usd": 0.0,
+          "model": "gemini",
+          "prev_7d_daily_avg_usd": null,
+          "priced_steps": 0,
+          "prior_exact_usd": 0.0,
+          "total_tokens": 28,
+          "unpriced_steps": 0,
+          "unpriced_tokens": 0,
+          "usd_est": 14.0,
+          "usd_range": null
+        },
+        {
+          "antigravity_list_usd": 0.0,
+          "cache_unknown": true,
+          "cache_unknown_steps": 2,
+          "cache_unknown_tokens": 2000000,
+          "cache_unknown_usd_range": [
+            0.4,
+            8.0
+          ],
+          "exact_plus_proxy_usd": 0.0,
+          "exact_usd": 0.0,
+          "harness": "claude",
+          "metered_exact_plus_proxy_usd": 0.0,
+          "metered_exact_usd": 0.0,
+          "model": "claude-opus-5-5",
+          "prev_7d_daily_avg_usd": null,
+          "priced_steps": 2,
+          "prior_exact_usd": 0.0,
+          "total_tokens": 2000000,
+          "unpriced_steps": 0,
+          "unpriced_tokens": 0,
+          "usd_est": null,
+          "usd_range": [
+            0.4,
+            8.0
+          ]
+        },
+        {
+          "antigravity_list_usd": 0.0,
+          "cache_unknown": false,
+          "cache_unknown_steps": 0,
+          "cache_unknown_tokens": 0,
+          "cache_unknown_usd_range": null,
+          "exact_plus_proxy_usd": 14.0,
+          "exact_usd": 14.0,
+          "harness": "codex",
+          "metered_exact_plus_proxy_usd": 14.0,
+          "metered_exact_usd": 14.0,
+          "model": "codex-model",
+          "prev_7d_daily_avg_usd": null,
+          "priced_steps": 2,
+          "prior_exact_usd": 0.0,
+          "total_tokens": 256,
+          "unpriced_steps": 0,
+          "unpriced_tokens": 0,
+          "usd_est": 14.0,
+          "usd_range": null
+        },
+        {
+          "antigravity_list_usd": 0.0,
+          "cache_unknown": false,
+          "cache_unknown_steps": 0,
+          "cache_unknown_tokens": 0,
+          "cache_unknown_usd_range": null,
+          "exact_plus_proxy_usd": 28.0,
+          "exact_usd": 0.0,
+          "harness": "codex",
+          "metered_exact_plus_proxy_usd": 28.0,
+          "metered_exact_usd": 0.0,
+          "model": "group/auto-gpt-6.1-sol",
+          "prev_7d_daily_avg_usd": null,
+          "priced_steps": 2,
+          "prior_exact_usd": 0.0,
+          "total_tokens": 512,
+          "unpriced_steps": 0,
+          "unpriced_tokens": 0,
+          "usd_est": 28.0,
+          "usd_range": null
+        },
+        {
+          "antigravity_list_usd": 0.0,
+          "cache_unknown": false,
+          "cache_unknown_steps": 0,
+          "cache_unknown_tokens": 0,
+          "cache_unknown_usd_range": null,
+          "exact_plus_proxy_usd": 0.0,
+          "exact_usd": 0.0,
+          "harness": "codex",
+          "metered_exact_plus_proxy_usd": 0.0,
+          "metered_exact_usd": 0.0,
+          "model": "unknown-model",
+          "prev_7d_daily_avg_usd": null,
+          "priced_steps": 0,
+          "prior_exact_usd": 0.0,
+          "total_tokens": 32,
+          "unpriced_steps": 2,
+          "unpriced_tokens": 32,
+          "usd_est": null,
+          "usd_range": null
+        }
+      ],
+      "by_scope": [
+        {
+          "antigravity_list_usd": 0.0,
+          "cache_unknown_steps": 2,
+          "cache_unknown_tokens": 2000000,
+          "cache_unknown_usd_range": [
+            0.4,
+            8.0
+          ],
+          "exact_plus_proxy_usd": 0.0,
+          "exact_usd": 0.0,
+          "host": null,
+          "metered_exact_plus_proxy_usd": 0.0,
+          "metered_exact_usd": 0.0,
+          "prev_7d_daily_avg_usd": null,
+          "priced_steps": 2,
+          "prior_exact_usd": 0.0,
+          "repo": "org/kiro",
+          "thread_id": null,
+          "total_tokens": 2000000,
+          "unpriced_steps": 0,
+          "unpriced_tokens": 0,
+          "usd_est": null,
+          "usd_range": [
+            0.4,
+            8.0
+          ],
+          "workspace": null,
+          "lane": null
+        },
+        {
+          "antigravity_list_usd": 14.0,
+          "cache_unknown_steps": 0,
+          "cache_unknown_tokens": 0,
+          "cache_unknown_usd_range": null,
+          "exact_plus_proxy_usd": 14.0,
+          "exact_usd": 0.0,
+          "host": null,
+          "metered_exact_plus_proxy_usd": 0.0,
+          "metered_exact_usd": 0.0,
+          "prev_7d_daily_avg_usd": null,
+          "priced_steps": 0,
+          "prior_exact_usd": 0.0,
+          "repo": "org/managed",
+          "thread_id": null,
+          "total_tokens": 28,
+          "unpriced_steps": 0,
+          "unpriced_tokens": 0,
+          "usd_est": 14.0,
+          "usd_range": null,
+          "workspace": null,
+          "lane": null
+        },
+        {
+          "antigravity_list_usd": 0.0,
+          "cache_unknown_steps": 0,
+          "cache_unknown_tokens": 0,
+          "cache_unknown_usd_range": null,
+          "exact_plus_proxy_usd": 42.0,
+          "exact_usd": 14.0,
+          "host": null,
+          "metered_exact_plus_proxy_usd": 42.0,
+          "metered_exact_usd": 14.0,
+          "prev_7d_daily_avg_usd": null,
+          "priced_steps": 4,
+          "prior_exact_usd": 0.0,
+          "repo": "org/repo",
+          "thread_id": null,
+          "total_tokens": 800,
+          "unpriced_steps": 2,
+          "unpriced_tokens": 32,
+          "usd_est": 42.0,
+          "usd_range": null,
+          "workspace": null,
+          "lane": null
+        }
+      ],
+      "current": {
+        "antigravity_list_usd": 14.0,
+        "cache_unknown_steps": 2,
+        "cache_unknown_tokens": 2000000,
+        "cache_unknown_usd_range": [
+          0.4,
+          8.0
+        ],
+        "exact_plus_proxy_usd": 56.0,
+        "exact_usd": 14.0,
+        "metered_exact_plus_proxy_usd": 42.0,
+        "metered_exact_usd": 14.0,
+        "priced_steps": 6,
+        "total_tokens": 2000828,
+        "unpriced_steps": 2,
+        "unpriced_tokens": 32
+      },
+      "end": "2026-12-03T01:30:00.000Z",
+      "from_date": "2026-11-27",
+      "granularity": "day",
+      "kind": "calendar",
+      "prior_comparable": {
+        "antigravity_list_usd": 0.0,
+        "cache_unknown_steps": 0,
+        "cache_unknown_tokens": 0,
+        "cache_unknown_usd_range": null,
+        "exact_plus_proxy_usd": 0.0,
+        "exact_usd": 0.0,
+        "metered_exact_plus_proxy_usd": 0.0,
+        "metered_exact_usd": 0.0,
+        "priced_steps": 0,
+        "total_tokens": 0,
+        "unpriced_steps": 0,
+        "unpriced_tokens": 0
+      },
+      "range": "7d",
+      "start": "2026-11-27T00:00:00.000Z",
+      "to_date": "2026-12-03",
+      "tz": "UTC"
+    }
+  },
+  "route_inputs": {
+    "prev_7d": [
+      {
+        "cache_unknown": false,
+        "cause": "",
+        "cost": {
+          "cache_high": null,
+          "cache_low": null,
+          "cache_steps": 0,
+          "cache_tokens": 0,
+          "calls": 1,
+          "combined": 7.0,
+          "exact_usd": null,
+          "latest_ms": 1796171400000,
+          "listed": 7.0,
+          "metered": null,
+          "priced_steps": 0,
+          "tokens": 14,
+          "unpriced": 0,
+          "unpriced_steps": 0,
+          "usd_est": 7.0
+        },
+        "harness": "antigravity",
+        "kind": "method",
+        "method": "proxy:gemini",
+        "model": "gemini",
+        "period": "week"
+      },
+      {
+        "cache_unknown": true,
+        "cause": "",
+        "cost": {
+          "cache_high": 4.0,
+          "cache_low": 0.2,
+          "cache_steps": 1,
+          "cache_tokens": 1000000,
+          "calls": 1,
+          "combined": null,
+          "exact_usd": null,
+          "latest_ms": 1796174100000,
+          "listed": null,
+          "metered": null,
+          "priced_steps": 1,
+          "tokens": 1000000,
+          "unpriced": 0,
+          "unpriced_steps": 0,
+          "usd_est": null
+        },
+        "harness": "claude",
+        "kind": "method",
+        "method": "range",
+        "model": "claude-opus-5-5",
+        "period": "week"
+      },
+      {
+        "cache_unknown": false,
+        "cause": "",
+        "cost": {
+          "cache_high": null,
+          "cache_low": null,
+          "cache_steps": 0,
+          "cache_tokens": 0,
+          "calls": 1,
+          "combined": 7.0,
+          "exact_usd": 7.0,
+          "latest_ms": 1796169600000,
+          "listed": null,
+          "metered": 7.0,
+          "priced_steps": 1,
+          "tokens": 128,
+          "unpriced": 0,
+          "unpriced_steps": 0,
+          "usd_est": 7.0
+        },
+        "harness": "codex",
+        "kind": "method",
+        "method": "exact",
+        "model": "codex-model",
+        "period": "week"
+      },
+      {
+        "cache_unknown": false,
+        "cause": "",
+        "cost": {
+          "cache_high": null,
+          "cache_low": null,
+          "cache_steps": 0,
+          "cache_tokens": 0,
+          "calls": 1,
+          "combined": 14.0,
+          "exact_usd": null,
+          "latest_ms": 1796173800000,
+          "listed": null,
+          "metered": 14.0,
+          "priced_steps": 1,
+          "tokens": 256,
+          "unpriced": 0,
+          "unpriced_steps": 0,
+          "usd_est": 14.0
+        },
+        "harness": "codex",
+        "kind": "method",
+        "method": "proxy:gpt-6.1-sol",
+        "model": "group/auto-gpt-6.1-sol",
+        "period": "week"
+      },
+      {
+        "cache_unknown": false,
+        "cause": "missing_rate",
+        "cost": {
+          "cache_high": null,
+          "cache_low": null,
+          "cache_steps": 0,
+          "cache_tokens": 0,
+          "calls": 1,
+          "combined": null,
+          "exact_usd": null,
+          "latest_ms": 1796174400000,
+          "listed": null,
+          "metered": null,
+          "priced_steps": 0,
+          "tokens": 16,
+          "unpriced": 16,
+          "unpriced_steps": 1,
+          "usd_est": null
+        },
+        "harness": "codex",
+        "kind": "method",
+        "method": "unpriced",
+        "model": "unknown-model",
+        "period": "week"
+      }
+    ],
+    "route_steps": {
+      "sessions": [
+        [
+          "kiro",
+          "claude",
+          [
+            {
+              "cache_band": [
+                0.2,
+                4.0
+              ],
+              "estimate": null,
+              "method": "range",
+              "response": "unpriced",
+              "tokens": 1000000
+            }
+          ]
+        ],
+        [
+          "native",
+          "codex",
+          [
+            {
+              "cache_band": null,
+              "estimate": 7.0,
+              "method": "exact",
+              "response": "midnight",
+              "tokens": 128
+            },
+            {
+              "cache_band": null,
+              "estimate": null,
+              "method": "unpriced",
+              "response": "missing-rate",
+              "tokens": 16
+            },
+            {
+              "cache_band": null,
+              "estimate": 14.0,
+              "method": "proxy:gpt-6.1-sol",
+              "response": "proxy",
+              "tokens": 256
+            }
+          ]
+        ]
+      ],
+      "step_count": 4
+    },
+    "today": [
+      {
+        "cache_unknown": false,
+        "cause": "",
+        "cost": {
+          "cache_high": null,
+          "cache_low": null,
+          "cache_steps": 0,
+          "cache_tokens": 0,
+          "calls": 1,
+          "combined": 7.0,
+          "exact_usd": null,
+          "latest_ms": 1796257800000,
+          "listed": 7.0,
+          "metered": null,
+          "priced_steps": 0,
+          "tokens": 14,
+          "unpriced": 0,
+          "unpriced_steps": 0,
+          "usd_est": 7.0
+        },
+        "harness": "antigravity",
+        "kind": "method",
+        "method": "proxy:gemini",
+        "model": "gemini",
+        "period": "today"
+      },
+      {
+        "cache_unknown": true,
+        "cause": "",
+        "cost": {
+          "cache_high": 4.0,
+          "cache_low": 0.2,
+          "cache_steps": 1,
+          "cache_tokens": 1000000,
+          "calls": 1,
+          "combined": null,
+          "exact_usd": null,
+          "latest_ms": 1796260500000,
+          "listed": null,
+          "metered": null,
+          "priced_steps": 1,
+          "tokens": 1000000,
+          "unpriced": 0,
+          "unpriced_steps": 0,
+          "usd_est": null
+        },
+        "harness": "claude",
+        "kind": "method",
+        "method": "range",
+        "model": "claude-opus-5-5",
+        "period": "today"
+      },
+      {
+        "cache_unknown": false,
+        "cause": "",
+        "cost": {
+          "cache_high": null,
+          "cache_low": null,
+          "cache_steps": 0,
+          "cache_tokens": 0,
+          "calls": 1,
+          "combined": 7.0,
+          "exact_usd": 7.0,
+          "latest_ms": 1796256000000,
+          "listed": null,
+          "metered": 7.0,
+          "priced_steps": 1,
+          "tokens": 128,
+          "unpriced": 0,
+          "unpriced_steps": 0,
+          "usd_est": 7.0
+        },
+        "harness": "codex",
+        "kind": "method",
+        "method": "exact",
+        "model": "codex-model",
+        "period": "today"
+      },
+      {
+        "cache_unknown": false,
+        "cause": "",
+        "cost": {
+          "cache_high": null,
+          "cache_low": null,
+          "cache_steps": 0,
+          "cache_tokens": 0,
+          "calls": 1,
+          "combined": 14.0,
+          "exact_usd": null,
+          "latest_ms": 1796260200000,
+          "listed": null,
+          "metered": 14.0,
+          "priced_steps": 1,
+          "tokens": 256,
+          "unpriced": 0,
+          "unpriced_steps": 0,
+          "usd_est": 14.0
+        },
+        "harness": "codex",
+        "kind": "method",
+        "method": "proxy:gpt-6.1-sol",
+        "model": "group/auto-gpt-6.1-sol",
+        "period": "today"
+      },
+      {
+        "cache_unknown": false,
+        "cause": "missing_rate",
+        "cost": {
+          "cache_high": null,
+          "cache_low": null,
+          "cache_steps": 0,
+          "cache_tokens": 0,
+          "calls": 1,
+          "combined": null,
+          "exact_usd": null,
+          "latest_ms": 1796260800000,
+          "listed": null,
+          "metered": null,
+          "priced_steps": 0,
+          "tokens": 16,
+          "unpriced": 16,
+          "unpriced_steps": 1,
+          "usd_est": null
+        },
+        "harness": "codex",
+        "kind": "method",
+        "method": "unpriced",
+        "model": "unknown-model",
+        "period": "today"
+      }
+    ]
+  },
+  "schema_version": 1
+}

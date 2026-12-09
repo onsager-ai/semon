@@ -150,6 +150,14 @@ guards on the next wheel/touch event. Session menu, full tool details and Analyt
 work items consume this API. Filters, child runs, image dialogs and search sheets
 have typed lifecycle controllers and independently owned body roots.
 
+Mobile partial panels, Filters, child-session and Select sheets share modal scroll
+containment and a real drag handle. Short downward drags snap back; long drags or
+downward flicks call the existing host dismissal path. Scrolled content retains
+its gesture. Nested sheets retain the parent lock and scroll owner when dismissed.
+Only numeric measured translation enters CSSOM; every modal releases its input
+listeners, geometry and scroll lock on teardown. Full panels and desktop layouts
+retain their existing presentation.
+
 The canonical reader owns validated compact overview responses, source-scoped
 catalogs and selected native ranges. `domain/relationships.ts` validates bounded
 recorded joins; `trace.ts` and `format.ts` supply pure calculations and labels.

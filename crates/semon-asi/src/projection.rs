@@ -8,22 +8,27 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{
     error::{Error, Result},
+    historical_prices::{PriceOverrideRow, step_evidence_sha256},
     input::{
-        Activity, AdmittedSession, AntigravityTranscriptKind, ContextBand, Price, PriceUnit,
-        RateKind, Step, Trigger, UNKNOWN_REPO_KEY, UsageOwner, WasteKind, encode_component,
+        Activity, AdmittedSession, ContextBand, Price, PriceUnit, RateKind, Step, StepCoverage,
+        Trigger, UNKNOWN_REPO_KEY, UsageCoverage, UsageOwner, WasteKind, encode_component,
+        native_provider, pricing_model_alias,
     },
     schema::{self, Type},
 };
 
+pub mod t3;
+
 /// One typed schema cell. `None` remains distinct from zero and an empty
 /// string, so callers cannot accidentally turn an unrecorded value into one.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
 pub enum Cell {
     Text(Option<String>),
     Integer(Option<i64>),
     Float(Option<f64>),
     Boolean(Option<bool>),
     Timestamp(Option<i64>),
+    IntegerList(Vec<i64>),
 }
 
 pub type Row = BTreeMap<&'static str, Cell>;
@@ -34,7 +39,7 @@ pub struct ProjectedSession {
     pub tables: BTreeMap<&'static str, Vec<Row>>,
 }
 
-/// Project a complete admitted session without classifying, repricing, native
+/// Project a complete admitted session without classifying, pricing, native
 /// reads, model calls, or export-policy evaluation.
 pub fn project(session: &AdmittedSession) -> Result<ProjectedSession> {
     let mut output = ProjectedSession::default();
@@ -93,33 +98,16 @@ pub fn project(session: &AdmittedSession) -> Result<ProjectedSession> {
     if let Some(managed) = &session.managed_antigravity {
         managed_turns(&mut output, session)?;
         for step in &managed.transcript_steps {
-            let kind = match step.kind {
-                AntigravityTranscriptKind::PlannerResponse => "planner_response",
-                AntigravityTranscriptKind::Checkpoint => "checkpoint",
-            };
             add(
                 &mut output,
                 "fact_antigravity_transcript_step",
-                row([
-                    ("session_uid", text(&session.session_uid)),
-                    ("step_index", int(Some(step.step_index))),
-                    ("observed_at", time(Some(step.observed_at))),
-                    ("step_kind", text(kind)),
-                    ("executed_model", text_opt(step.executed_model.as_deref())),
-                    ("input_tokens", int_opt(step.input_tokens)),
-                    ("cache_read_tokens", int_opt(step.cache_read_tokens)),
-                    ("output_tokens", int_opt(step.output_tokens)),
-                    ("cache_write_tokens", int_opt(None)),
-                    ("reasoning_tokens", int_opt(None)),
-                    ("usd_est", float(None)),
-                ]),
+                crate::antigravity_telemetry::Step::from_native(&session.session_uid, step).row(),
             )?;
         }
     } else {
         for turn in turns(session)? {
             add(&mut output, "fact_turn", turn)?;
         }
-        add(&mut output, "fact_session", session_row(session)?)?;
     }
     for compact in &session.compactions {
         add(
@@ -141,7 +129,16 @@ pub fn project(session: &AdmittedSession) -> Result<ProjectedSession> {
         "dim_machine",
         row([
             ("machine_key", text(&session.session.machine)),
-            ("display_name", text(&session.session.machine)),
+            (
+                "display_name",
+                text(
+                    session
+                        .session
+                        .machine_display_name
+                        .as_deref()
+                        .unwrap_or(&session.session.machine),
+                ),
+            ),
         ]),
     )?;
     add(
@@ -154,52 +151,50 @@ pub fn project(session: &AdmittedSession) -> Result<ProjectedSession> {
     )?;
     let managed = session.managed_antigravity.as_ref();
     let thread = managed.and_then(|metadata| metadata.current_thread.as_ref());
-    add(
-        &mut output,
-        "dim_session",
-        row([
-            ("session_uid", text(&session.session_uid)),
-            ("machine_key", text(&session.session.machine)),
-            ("harness_key", text(&session.session.harness)),
-            ("role", text(role(session.session.role))),
-            (
-                "parent_session_uid",
-                text_opt(session.session.parent_session_uid.as_deref()),
-            ),
-            (
-                "parent_method",
-                text(parent_method(session.session.parent_method)),
-            ),
-            (
-                "lane_root_uid",
-                text_opt(session.session.lane_root_uid.as_deref()),
-            ),
-            ("repo_key", text(&session.session.repo.key)),
-            ("branch", text_opt(session.session.branch.as_deref())),
-            ("status", text(status(session.session.status))),
-            ("started_at", time(session.session.started_at)),
-            ("ended_at", time(session.session.ended_at)),
-            (
-                "native_session_id",
-                text(&session.session.native_session_id),
-            ),
-            (
-                "trajectory_id",
-                text_opt(managed.map(|m| m.trajectory_id.as_str())),
-            ),
-            ("thread_id", text_opt(thread.map(|t| t.thread_id.as_str()))),
-            (
-                "provider_instance_id",
-                text_opt(thread.map(|t| t.provider_instance_id.as_str())),
-            ),
-            ("thread_created_at", time(thread.and_then(|t| t.created_at))),
-            ("thread_updated_at", time(thread.and_then(|t| t.updated_at))),
-            (
-                "thread_selected_model",
-                text_opt(thread.and_then(|t| t.selected_model.as_deref())),
-            ),
-        ]),
-    )?;
+    let mut metadata = session_metadata(session)?;
+    metadata.extend(row([
+        ("session_uid", text(&session.session_uid)),
+        ("machine_key", text(&session.session.machine)),
+        ("harness_key", text(&session.session.harness)),
+        ("role", text(role(session.session.role))),
+        (
+            "parent_session_uid",
+            text_opt(session.session.parent_session_uid.as_deref()),
+        ),
+        (
+            "parent_method",
+            text(parent_method(session.session.parent_method)),
+        ),
+        (
+            "lane_root_uid",
+            text_opt(session.session.lane_root_uid.as_deref()),
+        ),
+        ("repo_key", text(&session.session.repo.key)),
+        ("branch", text_opt(session.session.branch.as_deref())),
+        ("status", text(status(session.session.status))),
+        ("started_at", time(session.session.started_at)),
+        ("ended_at", time(session.session.ended_at)),
+        (
+            "native_session_id",
+            text(&session.session.native_session_id),
+        ),
+        (
+            "trajectory_id",
+            text_opt(managed.map(|m| m.trajectory_id.as_str())),
+        ),
+        ("thread_id", text_opt(thread.map(|t| t.thread_id.as_str()))),
+        (
+            "provider_instance_id",
+            text_opt(thread.map(|t| t.provider_instance_id.as_str())),
+        ),
+        ("thread_created_at", time(thread.and_then(|t| t.created_at))),
+        ("thread_updated_at", time(thread.and_then(|t| t.updated_at))),
+        (
+            "thread_selected_model",
+            text_opt(thread.and_then(|t| t.selected_model.as_deref())),
+        ),
+    ]));
+    add(&mut output, "dim_session", metadata)?;
     add(
         &mut output,
         "dim_repo",
@@ -213,16 +208,13 @@ pub fn project(session: &AdmittedSession) -> Result<ProjectedSession> {
     for date in date_rows {
         add(&mut output, "dim_date", date)?;
     }
-    for price in &session.prices {
-        add(&mut output, "dim_price", price_row(price)?)?;
-    }
     deduplicate_dimensions(&mut output)?;
     Ok(output)
 }
 
 pub(crate) fn step_row(session_uid: &str, repo_key: &str, step: &Step) -> Result<Row> {
     let timestamp = step.timestamp;
-    Ok(row([
+    let mut cells = row([
         ("step_uid", text(&step.step_uid)),
         ("turn_uid", text(&step.turn_uid)),
         ("session_uid", text(session_uid)),
@@ -262,37 +254,17 @@ pub(crate) fn step_row(session_uid: &str, repo_key: &str, step: &Step) -> Result
             int_u64(step.billing.prompt_size_tokens)?,
         ),
         ("split_unknown", boolean(Some(step.billing.split_unknown))),
+        ("cache_unknown", boolean(Some(step.billing.cache_unknown))),
         ("usage_owner", text(usage_owner(step.usage_owner))),
         ("context_tokens", int_u64(step.context_tokens)?),
         ("context_band", text(context_band(step.context_band))),
         ("model_ms", int_opt_u64(step.model_ms)?),
         ("tool_ms", int_opt_u64(step.tool_ms)?),
-        ("usd_est", float(step.cost.usd_est)),
         (
-            "input_usd",
-            float(step.cost.components.get("input").copied()),
+            "provider",
+            text(step.model.provider.as_deref().unwrap_or("unknown")),
         ),
-        (
-            "cache_read_usd",
-            float(step.cost.components.get("cache_read").copied()),
-        ),
-        (
-            "cache_write_usd",
-            float(step.cost.components.get("cache_write").copied()),
-        ),
-        (
-            "output_usd",
-            float(step.cost.components.get("output").copied()),
-        ),
-        (
-            "price_status",
-            text(if step.cost.usd_est.is_some() {
-                "priced"
-            } else {
-                "unpriced"
-            }),
-        ),
-        ("price_version", text(&step.cost.price_version)),
+        ("model_alias", text(&step.model.alias)),
         (
             "activity",
             text(step.activity.map(activity).unwrap_or("unknown")),
@@ -300,69 +272,31 @@ pub(crate) fn step_row(session_uid: &str, repo_key: &str, step: &Step) -> Result
         ("waste_kind", text_opt(step.waste_kind.map(waste_kind))),
         ("trigger", text_opt(step.trigger.map(trigger))),
         ("ok", boolean(step.ok)),
-    ]))
+    ]);
+    cells.insert("evidence_sha256", text(&step_evidence_sha256(&cells)?));
+    Ok(cells)
 }
 
-fn session_row(session: &AdmittedSession) -> Result<Row> {
-    let exclusive: Vec<_> = session
-        .steps
-        .iter()
-        .filter(|step| step.usage_owner == UsageOwner::Exclusive)
-        .collect();
-    let token = |select: fn(&Step) -> u64| -> Result<Cell> {
-        int_u64(sum_u64(exclusive.iter().copied().map(select))?)
-    };
-    let priced = sum_float(exclusive.iter().filter_map(|step| step.cost.usd_est));
-    // Copilot session facts have no priced step evidence. The empty sum is
-    // not an estimate of the session's cost.
-    let all_priced = (session.session.harness != "copilot" || !exclusive.is_empty())
-        && exclusive.iter().all(|step| step.cost.usd_est.is_some());
-    let model_ms = complete_sum(session.steps.iter().map(|step| step.model_ms))?;
-    let reasoning_tokens =
-        complete_sum(exclusive.iter().map(|step| step.billing.reasoning_tokens))?;
-    let failure_count = session
-        .steps
-        .iter()
-        .filter(|step| step.ok == Some(false))
-        .count();
-    let wall_ms = match (session.session.started_at, session.session.ended_at) {
-        (Some(start), Some(end)) if end >= start => Some((end - start) as u64),
-        _ => None,
-    };
+fn session_metadata(session: &AdmittedSession) -> Result<Row> {
     Ok(row([
-        ("session_uid", text(&session.session_uid)),
-        (
-            "date_key",
-            int_opt(session.session.started_at.map(date_key)),
-        ),
-        ("started_at", time(session.session.started_at)),
-        ("ended_at", time(session.session.ended_at)),
-        ("input_tokens", token(|step| step.billing.input_tokens)?),
-        ("output_tokens", token(|step| step.billing.output_tokens)?),
-        (
-            "cache_read_tokens",
-            token(|step| step.billing.cache_read_tokens)?,
-        ),
-        (
-            "cache_write_5m_tokens",
-            token(|step| step.billing.cache_write_5m_tokens)?,
-        ),
-        (
-            "cache_write_1h_tokens",
-            token(|step| step.billing.cache_write_1h_tokens)?,
-        ),
-        ("reasoning_tokens", int_opt_u64(reasoning_tokens)?),
-        (
-            "web_search_requests",
-            token(|step| step.billing.web_search_requests)?,
-        ),
-        ("usd_est", float(all_priced.then_some(priced))),
         ("reported_usd", float(session.session.reported_usd)),
-        ("wall_ms", int_opt_u64(wall_ms)?),
-        ("model_ms", int_opt_u64(model_ms)?),
         ("step_count", int_u64(session.steps.len() as u64)?),
-        ("failure_count", int_u64(failure_count as u64)?),
-        ("usage_complete", boolean(Some(session.usage_complete))),
+        (
+            "step_coverage",
+            text(match session.step_coverage {
+                StepCoverage::Response => "response",
+                StepCoverage::None => "none",
+            }),
+        ),
+        (
+            "usage_coverage",
+            text(match session.usage_coverage {
+                UsageCoverage::Response => "response",
+                UsageCoverage::Snapshot => "snapshot",
+                UsageCoverage::Partial => "partial",
+                UsageCoverage::None => "none",
+            }),
+        ),
         ("source_status", text("complete")),
         ("computation_status", text("current")),
         (
@@ -386,7 +320,6 @@ fn session_row(session: &AdmittedSession) -> Result<Row> {
             int_u64(u64::from(session.versions.transform))?,
         ),
         ("rules_version", int_u64(u64::from(session.versions.rules))?),
-        ("price_version", text(&session.versions.price)),
     ]))
 }
 
@@ -423,7 +356,11 @@ fn turns(session: &AdmittedSession) -> Result<Vec<Row>> {
                 ("cache_creation_tokens", int_opt(None)),
                 ("reasoning_tokens", int_opt(None)),
                 ("has_subagents", boolean(None)),
-                ("usd_est", float(None)),
+                ("provider", text(native_provider(&session.session.harness))),
+                ("model_alias", text_opt(None)),
+                ("speed", text_opt(None)),
+                ("service_tier", text("standard")),
+                ("prompt_size_tokens", int_opt(None)),
             ]))
         })
         .collect()
@@ -436,28 +373,11 @@ fn managed_turns(output: &mut ProjectedSession, session: &AdmittedSession) -> Re
     let uid = &session.session_uid;
     for run in &managed.runs {
         let turn_uid = |id: &str| format!("{uid}/t/{}", encode_component(id));
-        let (unique_turn_uid, unique_model) = match run.turns.as_slice() {
-            [turn] => (
-                Some(turn_uid(&turn.provider_turn_id)),
-                turn.executed_model.as_deref(),
-            ),
-            _ => (None, None),
-        };
+        use crate::antigravity_telemetry::{Run, Timestamp};
         add(
             output,
             "fact_antigravity_run",
-            row([
-                ("session_uid", text(uid)),
-                ("run_id", text(&run.run_id)),
-                ("thread_id", text(&run.thread_id)),
-                ("provider_instance_id", text(&run.provider_instance_id)),
-                ("started_at", time(run.timing.started_at)),
-                ("ended_at", time(run.timing.ended_at)),
-                ("duration_ms", int_opt(run.timing.duration_ms)),
-                ("selected_model", text_opt(run.selected_model.as_deref())),
-                ("turn_uid", text_opt(unique_turn_uid.as_deref())),
-                ("executed_model", text_opt(unique_model)),
-            ]),
+            Run::from_native(uid, run, Timestamp::from_ms(0)).row(),
         )?;
         for turn in &run.turns {
             let usage = &turn.usage;
@@ -489,7 +409,19 @@ fn managed_turns(output: &mut ProjectedSession, session: &AdmittedSession) -> Re
                     ),
                     ("reasoning_tokens", int_opt(usage.reasoning_tokens)),
                     ("has_subagents", boolean(usage.has_subagents)),
-                    ("usd_est", float(None)),
+                    ("provider", text("google")),
+                    (
+                        "model_alias",
+                        text_opt(
+                            turn.executed_model
+                                .as_deref()
+                                .or(run.selected_model.as_deref())
+                                .map(pricing_model_alias),
+                        ),
+                    ),
+                    ("speed", text_opt(None)),
+                    ("service_tier", text("standard")),
+                    ("prompt_size_tokens", int_opt(usage.input_tokens)),
                 ]),
             )?;
         }
@@ -528,7 +460,7 @@ fn dates(session: &AdmittedSession) -> Vec<Row> {
         .collect()
 }
 
-fn price_row(price: &Price) -> Result<Row> {
+pub(crate) fn price_row(price: &Price) -> Result<Row> {
     Ok(row([
         ("price_version", text(&price.price_version)),
         ("provider", text(&price.provider)),
@@ -543,7 +475,27 @@ fn price_row(price: &Price) -> Result<Row> {
         ("valid_from", time(Some(price.valid_from))),
         ("valid_to", time(price.valid_to)),
         ("learned_at", time(Some(price.learned_at))),
+        ("model_alias", text(&price.model_alias)),
+        ("is_proxy", boolean(Some(price.is_proxy))),
+        ("rate_status", text(price.rate_status)),
+        ("fast_mode", text(price.fast_mode)),
+        ("fast_multiplier", float(price.fast_multiplier)),
+        ("source", text(&price.source)),
     ]))
+}
+
+pub(crate) fn price_override_row(price: &PriceOverrideRow) -> Row {
+    row([
+        ("step_uid", text(&price.step_uid)),
+        ("evidence_sha256", text(&price.evidence_sha256)),
+        ("usd_est", float(Some(price.usd_est))),
+        ("input_usd", float(price.input_usd)),
+        ("cache_read_usd", float(price.cache_read_usd)),
+        ("cache_write_usd", float(price.cache_write_usd)),
+        ("output_usd", float(price.output_usd)),
+        ("override_version", text(&price.override_version)),
+        ("override_source", text(&price.override_source)),
+    ])
 }
 
 fn add(output: &mut ProjectedSession, table: &'static str, row: Row) -> Result<()> {
@@ -562,18 +514,17 @@ fn deduplicate_dimensions(output: &mut ProjectedSession) -> Result<()> {
         };
         let mut unique = Vec::with_capacity(rows.len());
         for row in rows.drain(..) {
-            let duplicate = if table.name == "dim_price" {
-                unique.iter().position(|old: &Row| old == &row)
-            } else {
-                let key = row
-                    .get(table.columns[0].name)
-                    .ok_or_else(|| Error::Invalid(format!("missing {} key", table.name)))?;
-                unique
-                    .iter()
-                    .position(|old: &Row| old.get(table.columns[0].name) == Some(key))
-            };
+            let key = row
+                .get(table.columns[0].name)
+                .ok_or_else(|| Error::Invalid(format!("missing {} key", table.name)))?;
+            let duplicate = unique
+                .iter()
+                .position(|old: &Row| old.get(table.columns[0].name) == Some(key));
             match duplicate {
                 Some(index) if unique[index] == row => {}
+                Some(index)
+                    if table.name == "dim_model"
+                        && collapse_model_provider(&mut unique[index], &row) => {}
                 Some(_) => {
                     return Err(Error::Invalid(format!(
                         "conflicting {} dimension",
@@ -588,7 +539,18 @@ fn deduplicate_dimensions(output: &mut ProjectedSession) -> Result<()> {
     Ok(())
 }
 
-fn validate(table_name: &str, row: &Row) -> Result<()> {
+/// A model ID shared by providers has no single provider at dimension grain.
+pub(crate) fn collapse_model_provider(existing: &mut Row, incoming: &Row) -> bool {
+    if existing.get("model") != incoming.get("model")
+        || existing.get("provider") == incoming.get("provider")
+    {
+        return false;
+    }
+    existing.insert("provider", Cell::Text(None));
+    true
+}
+
+pub(crate) fn validate(table_name: &str, row: &Row) -> Result<()> {
     let table = schema::table(table_name)
         .ok_or_else(|| Error::Invalid(format!("unknown projection table {table_name}")))?;
     if row.len() != table.columns.len() {
@@ -604,6 +566,7 @@ fn validate(table_name: &str, row: &Row) -> Result<()> {
             Cell::Float(value) => (Type::Float, value.is_none()),
             Cell::Boolean(value) => (Type::Boolean, value.is_none()),
             Cell::Timestamp(value) => (Type::Timestamp, value.is_none()),
+            Cell::IntegerList(_) => (Type::IntegerList, false),
         };
         if kind != column.data_type || (null && !column.nullable) {
             return Err(Error::Invalid(format!(
@@ -658,27 +621,6 @@ fn int_opt_u64(value: Option<u64>) -> Result<Cell> {
         .map(Cell::Integer)
 }
 
-fn sum_u64(mut values: impl Iterator<Item = u64>) -> Result<u64> {
-    values.try_fold(0_u64, |sum, value| {
-        sum.checked_add(value)
-            .ok_or_else(|| Error::Invalid("integer overflow".into()))
-    })
-}
-fn sum_float(values: impl Iterator<Item = f64>) -> f64 {
-    values.sum()
-}
-fn complete_sum(values: impl Iterator<Item = Option<u64>>) -> Result<Option<u64>> {
-    let mut sum = 0_u64;
-    for value in values {
-        let Some(value) = value else {
-            return Ok(None);
-        };
-        sum = sum
-            .checked_add(value)
-            .ok_or_else(|| Error::Invalid("integer overflow".into()))?;
-    }
-    Ok(Some(sum))
-}
 fn min_time(current: Option<i64>, value: Option<i64>) -> Option<i64> {
     current.into_iter().chain(value).min()
 }
@@ -830,17 +772,39 @@ fn price_unit(value: PriceUnit) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
-
     use super::*;
     use crate::input::{
-        AdmittedSession, BillingUsage, Coverage, Model, ParentMethod, RecordedCost,
-        RecordedVersions, Repo, Role, Session, SourceWitness, Status, Step, UsageOwner,
+        AdmittedSession, BillingUsage, Coverage, Model, ParentMethod, RecordedVersions, Repo, Role,
+        Session, SourceWitness, Status, Step, UsageOwner,
     };
 
+    #[test]
+    fn model_provider_collapse_rejects_different_model_names() {
+        let mut existing: Row = [
+            ("model", Cell::Text(Some("model-a".into()))),
+            ("provider", Cell::Text(Some("provider-a".into()))),
+        ]
+        .into_iter()
+        .collect();
+        let incoming: Row = [
+            ("model", Cell::Text(Some("model-b".into()))),
+            ("provider", Cell::Text(Some("provider-b".into()))),
+        ]
+        .into_iter()
+        .collect();
+
+        assert!(!collapse_model_provider(&mut existing, &incoming));
+        assert_eq!(
+            existing.get("provider"),
+            Some(&Cell::Text(Some("provider-a".into())))
+        );
+    }
+
     fn session(steps: Vec<Step>) -> AdmittedSession {
+        let has_steps = !steps.is_empty();
         AdmittedSession {
             session_uid: "machine/codex/session".into(),
+            last_event_at_ms: None,
             source_witness: SourceWitness {
                 generation: "complete".into(),
                 sources: Vec::new(),
@@ -849,12 +813,12 @@ mod tests {
             versions: RecordedVersions {
                 transform: 40,
                 rules: 10,
-                price: "historical-price".into(),
                 taxonomy: None,
                 coverage: Coverage::default(),
             },
             session: Session {
                 machine: "machine".into(),
+                machine_display_name: None,
                 harness: "codex".into(),
                 native_session_id: "session".into(),
                 role: Role::Solo,
@@ -876,22 +840,16 @@ mod tests {
             managed_antigravity: None,
             steps,
             compactions: Vec::new(),
-            usage_complete: true,
-            prices: vec![Price {
-                price_version: "historical-price".into(),
-                provider: "openai".into(),
-                model: "gpt-test".into(),
-                rate_kind: RateKind::Input,
-                tier: None,
-                speed: None,
-                service_tier: None,
-                threshold_tokens: None,
-                unit: PriceUnit::Mtok,
-                usd_per_unit: 1.0,
-                valid_from: 1_700_000_000_000,
-                valid_to: None,
-                learned_at: 1_700_000_000_000,
-            }],
+            step_coverage: if has_steps {
+                StepCoverage::Response
+            } else {
+                StepCoverage::None
+            },
+            usage_coverage: if has_steps {
+                UsageCoverage::Response
+            } else {
+                UsageCoverage::None
+            },
         }
     }
 
@@ -902,6 +860,7 @@ mod tests {
             model: Model {
                 key: "gpt-test".into(),
                 name: "gpt-test".into(),
+                alias: "gpt-test".into(),
                 provider: Some("openai".into()),
             },
             timestamp,
@@ -914,11 +873,6 @@ mod tests {
             context_band: ContextBand::Under50k,
             model_ms: Some(10),
             tool_ms: None,
-            cost: RecordedCost {
-                usd_est: Some(input as f64),
-                price_version: "historical-price".into(),
-                components: BTreeMap::new(),
-            },
             activity: None,
             waste_kind: None,
             trigger: None,
@@ -928,23 +882,29 @@ mod tests {
     }
 
     #[test]
-    fn projection_keeps_copied_usage_out_of_session_totals() {
+    fn projection_keeps_usage_ownership_and_session_coverage() {
         let projection = project(&session(vec![
             step(UsageOwner::Exclusive, 3, Some(1_700_000_000_000)),
             step(UsageOwner::Copied, 99, Some(1_700_000_000_100)),
         ]))
         .unwrap();
-        let aggregate = &projection.tables["fact_session"][0];
-        assert_eq!(aggregate["input_tokens"], Cell::Integer(Some(3)));
-        assert_eq!(aggregate["usd_est"], Cell::Float(Some(3.0)));
+        let metadata = &projection.tables["dim_session"][0];
+        assert_eq!(metadata["step_count"], Cell::Integer(Some(2)));
         assert_eq!(
             projection.tables["fact_step"][1]["usage_owner"],
             Cell::Text(Some("copied".into()))
         );
-        assert_eq!(
-            projection.tables["dim_price"][0]["price_version"],
-            Cell::Text(Some("historical-price".into()))
-        );
+    }
+
+    #[test]
+    fn projection_exposes_unknown_cache_breakdown() {
+        let mut step = step(UsageOwner::Exclusive, 10, Some(1_700_000_000_000));
+        step.billing.cache_unknown = true;
+        let projection = project(&session(vec![step])).unwrap();
+        let row = &projection.tables["fact_step"][0];
+        assert_eq!(row["cache_unknown"], Cell::Boolean(Some(true)));
+        assert_eq!(row["split_unknown"], Cell::Boolean(Some(false)));
+        assert_eq!(row["input_tokens"], Cell::Integer(Some(10)));
     }
 
     #[test]

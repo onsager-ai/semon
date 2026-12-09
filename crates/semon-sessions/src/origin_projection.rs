@@ -4,21 +4,32 @@
 //! rather than their backing rows.  Those readers are where current-format,
 //! source cohort, rules, and pricing admission is enforced.
 
+mod magpie;
 mod warehouse;
 mod worker_outcome;
+pub use magpie::{
+    MAGPIE_CACHE_RECEIPTS_FILE, MAGPIE_CACHE_RECEIPTS_MAX_BYTES, MagpieRoutingFiles,
+    local_magpie_routing_dir, validate_magpie_cache_receipts,
+};
 pub(crate) use warehouse::admit_namespace;
-pub use warehouse::{WarehouseAnalyticsInput, admit_warehouse};
+pub use warehouse::{
+    WarehouseAnalyticsInput, admit_warehouse, admit_warehouse_for, admit_warehouse_for_with_control,
+};
 pub use worker_outcome::worker_tasks;
 
-use std::{collections::BTreeMap, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::{Path, PathBuf},
+    sync::OnceLock,
+};
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use semon_asi::input::{
     Activity, AdmittedBatch, AdmittedSession, AnalyticsInput, BillingUsage, Compaction,
-    ContextBand, Coverage, InputBudget, Model, ParentMethod, Price, PriceUnit, RateKind,
-    Reconciliation, RecordedCost, RecordedVersions, Repo, Role, Session, SessionChange, Source,
-    SourceWitness, Status, Step, ToolCall, Trigger, UNKNOWN_REPO_KEY, UsageOwner, WasteKind,
-    encode_component,
+    ContextBand, Coverage, InputBudget, Model, ParentMethod, Reconciliation, RecordedVersions,
+    Repo, Role, Session, SessionChange, Source, SourceWitness, Status, Step, StepCoverage,
+    ToolCall, Trigger, UNKNOWN_REPO_KEY, UsageCoverage, UsageOwner, WasteKind, encode_component,
+    pricing_model_alias,
 };
 
 use crate::{
@@ -56,6 +67,8 @@ fn indexed_source_witness(sources: &[CatalogSource]) -> rusqlite::Result<SourceW
 pub struct SqliteAnalyticsInput {
     namespace: String,
     connection: Connection,
+    receipt_file: Option<PathBuf>,
+    cache_unknown: OnceLock<magpie::CacheUnknown>,
 }
 
 impl SqliteAnalyticsInput {
@@ -72,6 +85,14 @@ impl SqliteAnalyticsInput {
     }
 
     pub fn open(index: &Path, namespace: impl Into<String>) -> rusqlite::Result<Self> {
+        Self::open_with_receipts(index, namespace, None)
+    }
+
+    pub(crate) fn open_with_receipts(
+        index: &Path,
+        namespace: impl Into<String>,
+        receipt_file: Option<&Path>,
+    ) -> rusqlite::Result<Self> {
         let connection = Connection::open_with_flags(
             index,
             OpenFlags::SQLITE_OPEN_READ_ONLY
@@ -84,7 +105,32 @@ impl SqliteAnalyticsInput {
         Ok(Self {
             namespace: namespace.into(),
             connection,
+            receipt_file: receipt_file.map(Path::to_path_buf),
+            cache_unknown: OnceLock::new(),
         })
+    }
+
+    /// Look up project attribution from index metadata when a billing fact has
+    /// no T3 workspace. Multiple source files must agree on the native working
+    /// directory before it can identify a project. Warehouse source IDs and
+    /// file IDs are allocated independently. Use their current path binding
+    /// and the committed offset, as the Catalog does.
+    pub fn session_workspace(
+        &self,
+        harness: &str,
+        native_id: &str,
+    ) -> rusqlite::Result<Option<String>> {
+        self.connection
+            .prepare_cached(
+                "SELECT min(f.cwd) FROM dim_session d
+                 JOIN warehouse_current c ON c.source = d.source
+                 JOIN warehouse_source s ON s.source = c.source AND s.carrier = c.path
+                 JOIN files f ON f.path = c.path AND f.resume_at = json_extract(s.ledger, '$.offset')
+                 WHERE d.harness = ?1 AND d.native_id = ?2 AND f.cwd <> ''
+                 HAVING min(f.cwd) = max(f.cwd)",
+            )?
+            .query_row(params![harness, native_id], |row| row.get(0))
+            .optional()
     }
 }
 
@@ -107,11 +153,20 @@ impl AnalyticsInput for SqliteAnalyticsInput {
         {
             return Err(rusqlite::Error::InvalidQuery);
         }
+        // Capture receipt evidence once for the admitted read and its checkpoint.
+        let cache_unknown = self
+            .cache_unknown
+            .get_or_init(|| magpie::CacheUnknown::for_origin(self.receipt_file.as_deref()));
         crate::events::store::read_silver_snapshot(
             &mut self.connection,
             |tx, incarnation, current| {
                 let previous = match previous {
-                    Some(previous) if previous.incarnation == incarnation => {
+                    Some(previous)
+                        if previous.incarnation == incarnation
+                            && previous
+                                .cache_receipts
+                                .matches_fingerprint(cache_unknown.fingerprint()) =>
+                    {
                         Some(validate_cursor(tx, previous.cursor, current)?)
                     }
                     _ => None,
@@ -121,9 +176,13 @@ impl AnalyticsInput for SqliteAnalyticsInput {
                         snapshot,
                         after,
                         through,
+                        ..
                     }) => (Some(snapshot), Some(after), Some(through), 0, current),
                     Some(Cursor::Replay { after, through }) => (None, None, None, after, through),
                     Some(Cursor::Incremental { after }) => (None, None, None, after, current),
+                    Some(Cursor::WarehouseDelta { .. }) => {
+                        return Err(rusqlite::Error::InvalidQuery);
+                    }
                     None => (Some(current), None, maximum_inventory_key(tx)?, 0, current),
                 };
                 let limit = i64::try_from(budget.max_sessions)
@@ -145,7 +204,7 @@ impl AnalyticsInput for SqliteAnalyticsInput {
                 let mut cursor_sequence = after_sequence;
                 let mut steps = 0usize;
                 for (key, sequence, kind) in selected {
-                    let mut next = read_session(tx, &namespace, &key, &kind)?;
+                    let mut next = read_session(tx, &namespace, &key, &kind, cache_unknown)?;
                     for change in &mut next {
                         if let SessionChange::Admitted(session) = change {
                             session.derivation.index_incarnation = Some(incarnation.to_owned());
@@ -185,6 +244,7 @@ impl AnalyticsInput for SqliteAnalyticsInput {
                         snapshot,
                         through: through_key.ok_or(rusqlite::Error::InvalidQuery)?,
                         after: cursor_key.ok_or(rusqlite::Error::InvalidQuery)?,
+                        last_ts: None,
                     },
                     Some(snapshot) => replay_cursor(snapshot, endpoint),
                     None => replay_cursor(cursor_sequence, endpoint),
@@ -194,6 +254,11 @@ impl AnalyticsInput for SqliteAnalyticsInput {
                     checkpoint: encode_checkpoint(&Checkpoint {
                         namespace: namespace.clone(),
                         incarnation: incarnation.into(),
+                        cache_receipts: CacheReceipts::Fingerprint(
+                            cache_unknown.fingerprint().into(),
+                        ),
+                        warehouse_versions: None,
+                        inventory_walks: InventoryWalks::default(),
                         cursor: phase,
                     })?,
                     namespace,
@@ -295,6 +360,7 @@ fn read_session(
     namespace: &str,
     key: &str,
     kind: &str,
+    cache_unknown: &magpie::CacheUnknown,
 ) -> rusqlite::Result<Vec<SessionChange>> {
     let mut result = Vec::new();
     let identity = session_identity(tx, key)?;
@@ -346,7 +412,7 @@ fn read_session(
         result.push(SessionChange::Pending { session_uid: uid });
         return Ok(result);
     };
-    let Some(facts) =
+    let Some(mut facts) =
         crate::events::store::session_activity::step_facts(tx, &row, &header.generation)?
     else {
         result.push(SessionChange::Pending { session_uid: uid });
@@ -362,8 +428,26 @@ fn read_session(
     if steps.len() != facts.len() {
         return Err(rusqlite::Error::InvalidQuery);
     }
+    if identity.0 == "claude" {
+        let native_ids: BTreeMap<_, _> = row
+            .sources
+            .iter()
+            .map(|source| (source.path.as_path(), source.native_id.as_str()))
+            .collect();
+        for (step, (_, id, fact)) in steps.iter().zip(&mut facts) {
+            if let native_activity::ActivityStepId::Claude(message) = id
+                && (cache_unknown.contains(&identity.1, message)
+                    || native_ids
+                        .get(Path::new(&step.position.source))
+                        .is_some_and(|&native_id| {
+                            native_id != identity.1 && cache_unknown.contains(native_id, message)
+                        }))
+            {
+                fact.billing.cache_unknown = true;
+            }
+        }
+    }
     let witness = source_witness(tx, key)?;
-    let prices = prices(tx, key, &header.generation, &price.fingerprint)?;
     let Some(session) = admitted(
         tx,
         namespace,
@@ -374,7 +458,6 @@ fn read_session(
             generation: &header.generation,
             steps,
             facts,
-            prices,
         },
     )?
     else {
@@ -389,69 +472,65 @@ fn read_session(
     Ok(result)
 }
 
-fn prices(
-    tx: &rusqlite::Transaction<'_>,
-    key: &str,
-    generation: &str,
-    fingerprint: &str,
-) -> rusqlite::Result<Vec<Price>> {
-    let snapshot: String = tx.query_row(
-        "SELECT pricing_snapshot FROM session_activity_projections \
-         WHERE session_key=?1 AND generation=?2 AND pricing_fingerprint=?3",
-        params![key, generation, fingerprint],
-        |row| row.get(0),
-    )?;
-    decode_prices(&snapshot, fingerprint)
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Checkpoint<Receipts = CacheReceipts> {
+    namespace: String,
+    incarnation: String,
+    cache_receipts: Receipts,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    warehouse_versions: Option<WarehouseVersions>,
+    #[serde(default, skip_serializing_if = "InventoryWalks::is_empty")]
+    inventory_walks: InventoryWalks,
+    cursor: Cursor,
 }
 
-fn decode_prices(snapshot: &str, fingerprint: &str) -> rusqlite::Result<Vec<Price>> {
-    let rates = crate::pricing::runtime::recorded_rates(snapshot, fingerprint)
-        .map_err(|_| rusqlite::Error::InvalidQuery)?;
-    rates
-        .into_iter()
-        .map(|rate| {
-            if rate.fingerprint != fingerprint {
-                return Err(rusqlite::Error::InvalidQuery);
-            }
-            let rate_kind = match rate.kind {
-                "input" => RateKind::Input,
-                "output" => RateKind::Output,
-                "cache_read" => RateKind::CacheRead,
-                "cache_write_5m" => RateKind::CacheWrite5m,
-                "cache_write_1h" => RateKind::CacheWrite1h,
-                "web_search_request" => RateKind::WebSearchRequest,
-                _ => return Err(rusqlite::Error::InvalidQuery),
-            };
-            let unit = match rate.unit {
-                "mtok" => PriceUnit::Mtok,
-                "request" => PriceUnit::Request,
-                _ => return Err(rusqlite::Error::InvalidQuery),
-            };
-            Ok(Price {
-                price_version: rate.fingerprint,
-                provider: rate.provider,
-                model: rate.model,
-                rate_kind,
-                tier: rate.tier,
-                speed: rate.speed,
-                service_tier: rate.service_tier,
-                threshold_tokens: rate.threshold_tokens,
-                unit,
-                usd_per_unit: rate.usd_per_unit,
-                valid_from: rate.valid_from,
-                valid_to: rate.valid_to,
-                learned_at: rate.learned_at,
-            })
-        })
-        .collect()
+/// Inventory starts recorded with the origin's committed warehouse cursor.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InventoryWalks {
+    pub started: u64,
+    pub fallbacks: u64,
+    pub last_started_at_ms: Option<i64>,
+    pub last_fallback_at_ms: Option<i64>,
+}
+
+impl InventoryWalks {
+    fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+pub struct CheckpointStatus {
+    pub pending_work: bool,
+    pub inventory_walks: Option<InventoryWalks>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
+#[serde(untagged)]
+enum CacheReceipts {
+    Fingerprint(String),
+    Pairs(magpie::ReceiptPairs),
+}
+
+impl CacheReceipts {
+    fn matches_fingerprint(&self, fingerprint: &str) -> bool {
+        matches!(self, Self::Fingerprint(saved) if saved == fingerprint)
+    }
+
+    fn pairs(&self) -> Option<&magpie::ReceiptPairs> {
+        match self {
+            Self::Fingerprint(_) => None,
+            Self::Pairs(pairs) => Some(pairs),
+        }
+    }
+}
+
+#[derive(PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Checkpoint {
-    namespace: String,
-    incarnation: String,
-    cursor: Cursor,
+struct WarehouseVersions {
+    schema: u32,
+    targets: semon_asi::Versions,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -461,6 +540,8 @@ enum Cursor {
         snapshot: i64,
         through: String,
         after: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        last_ts: Option<i64>,
     },
     Incremental {
         after: i64,
@@ -468,6 +549,15 @@ enum Cursor {
     Replay {
         after: i64,
         through: i64,
+    },
+    WarehouseDelta {
+        base: i64,
+        through: i64,
+        after_owner: i64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        after_ts: Option<i64>,
+        #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+        receipt_sessions: BTreeSet<String>,
     },
 }
 
@@ -480,7 +570,22 @@ fn replay_cursor(after: i64, through: i64) -> Cursor {
 }
 
 fn decode_checkpoint(value: &str) -> rusqlite::Result<Checkpoint> {
-    let checkpoint: Checkpoint =
+    decode_checkpoint_as(value)
+}
+
+fn warehouse_delta_cursor_in_bounds(base: i64, through: i64, owner: i64, max_source: i64) -> bool {
+    // Positive keys are source IDs. Negative keys encode retirement revisions.
+    (owner > 0 && owner <= max_source)
+        || (owner < 0
+            && owner
+                .checked_neg()
+                .is_some_and(|revision| revision > base && revision <= through))
+}
+
+fn decode_checkpoint_as<Receipts: serde::de::DeserializeOwned>(
+    value: &str,
+) -> rusqlite::Result<Checkpoint<Receipts>> {
+    let checkpoint: Checkpoint<Receipts> =
         serde_json::from_str(value).map_err(|_| rusqlite::Error::InvalidQuery)?;
     if checkpoint.incarnation.len() != 32
         || !checkpoint
@@ -492,14 +597,38 @@ fn decode_checkpoint(value: &str) -> rusqlite::Result<Checkpoint> {
                 snapshot,
                 through,
                 after,
+                ..
             } => *snapshot >= 0 && after < through,
             Cursor::Incremental { after } => *after >= 0,
             Cursor::Replay { after, through } => *after >= 0 && after < through,
+            Cursor::WarehouseDelta {
+                base,
+                through,
+                after_owner,
+                receipt_sessions,
+                ..
+            } => {
+                *base >= 0
+                    && (base < through || (base == through && !receipt_sessions.is_empty()))
+                    && warehouse_delta_cursor_in_bounds(*base, *through, *after_owner, i64::MAX)
+            }
         }
     {
         return Err(rusqlite::Error::InvalidQuery);
     }
     Ok(checkpoint)
+}
+
+/// Published progress and full-walk counts for a native input cursor.
+pub fn checkpoint_status(value: &str) -> Option<CheckpointStatus> {
+    // The monitoring route needs only cursor metadata. Skip receipt contents.
+    let checkpoint = decode_checkpoint_as::<serde::de::IgnoredAny>(value).ok()?;
+    Some(CheckpointStatus {
+        pending_work: !matches!(checkpoint.cursor, Cursor::Incremental { .. }),
+        inventory_walks: checkpoint
+            .warehouse_versions
+            .map(|_| checkpoint.inventory_walks),
+    })
 }
 
 fn validate_cursor(
@@ -512,6 +641,7 @@ fn validate_cursor(
             snapshot,
             through,
             after,
+            last_ts: None,
         } => {
             for key in [after, through] {
                 let exists: bool = tx.query_row(
@@ -529,6 +659,9 @@ fn validate_cursor(
         }
         Cursor::Incremental { after } => (*after, *after),
         Cursor::Replay { after, through } => (*after, *through),
+        Cursor::WarehouseDelta { .. } | Cursor::Inventory { .. } => {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
     };
     for anchor in [sequence, endpoint] {
         if anchor > current
@@ -644,7 +777,6 @@ struct AdmittedEvidence<'a> {
         native_activity::ActivityStepId,
         native_activity::StepFacts,
     )>,
-    prices: Vec<Price>,
 }
 
 /// `None` withholds only a generation whose anchors cannot be represented.
@@ -661,7 +793,6 @@ fn admitted(
         generation,
         steps,
         facts,
-        prices,
     } = evidence;
     if row.key != witness.key || steps.len() != facts.len() {
         return Err(rusqlite::Error::InvalidQuery);
@@ -683,14 +814,14 @@ fn admitted(
     };
     let mut projected = project_session(SessionEvidence {
         session_uid: session_uid.clone(),
+        last_event_at_ms: row.last,
         session: session_input(tx, namespace, &session_uid, &row, repo)?,
         sources: &row.sources,
-        price_version,
         generation,
         steps,
         facts: facts.into_iter().map(|(_, id, fact)| (id, fact)).collect(),
         compactions,
-        prices,
+        session_usage: UsageCoverage::None,
     })?;
     if let Some(session) = &mut projected {
         session.source_witness = indexed_source_witness(&witness.sources)?;
@@ -700,27 +831,27 @@ fn admitted(
 
 struct SessionEvidence<'a> {
     session_uid: String,
+    last_event_at_ms: Option<i64>,
     session: Session,
     sources: &'a [CatalogSource],
-    price_version: String,
     generation: &'a str,
     steps: Vec<native_activity::ActivityStep>,
     facts: BTreeMap<native_activity::ActivityStepId, native_activity::StepFacts>,
     compactions: Vec<Compaction>,
-    prices: Vec<Price>,
+    session_usage: UsageCoverage,
 }
 
 fn project_session(evidence: SessionEvidence<'_>) -> rusqlite::Result<Option<AdmittedSession>> {
     let SessionEvidence {
         session_uid,
+        last_event_at_ms,
         session,
         sources,
-        price_version,
         generation,
         steps,
         facts,
         compactions,
-        prices,
+        session_usage,
     } = evidence;
     if facts.len() != steps.len() {
         return Err(rusqlite::Error::InvalidQuery);
@@ -728,7 +859,7 @@ fn project_session(evidence: SessionEvidence<'_>) -> rusqlite::Result<Option<Adm
     let mut projected_steps = Vec::with_capacity(steps.len());
     for step in &steps {
         let fact = facts.get(&step.id).ok_or(rusqlite::Error::InvalidQuery)?;
-        let Some(projected) = step_input(&session_uid, sources, step, fact, &price_version)? else {
+        let Some(projected) = step_input(&session_uid, sources, step, fact)? else {
             return Ok(None);
         };
         projected_steps.push(projected);
@@ -739,17 +870,27 @@ fn project_session(evidence: SessionEvidence<'_>) -> rusqlite::Result<Option<Adm
         .count() as u64;
     let unknown = projected_steps
         .iter()
-        .filter(|step| step.timestamp.is_none() || step.billing.split_unknown)
+        .filter(|step| {
+            step.timestamp.is_none() || step.billing.split_unknown || step.billing.cache_unknown
+        })
         .count() as u64;
     let unclassified = projected_steps
         .iter()
         .filter(|step| step.activity.is_none())
         .count() as u64;
-    let usage_complete = projected_steps
+    let (step_coverage, usage_coverage) = if projected_steps.is_empty() {
+        (StepCoverage::None, session_usage)
+    } else if projected_steps
         .iter()
-        .all(|step| !step.billing.split_unknown);
+        .any(|step| step.billing.split_unknown || step.billing.cache_unknown)
+    {
+        (StepCoverage::Response, UsageCoverage::Partial)
+    } else {
+        (StepCoverage::Response, UsageCoverage::Response)
+    };
     Ok(Some(AdmittedSession {
         session_uid,
+        last_event_at_ms,
         source_witness: indexed_source_witness(sources)?,
         derivation: semon_asi::input::Derivation {
             activity_generation: generation.to_owned(),
@@ -761,7 +902,6 @@ fn project_session(evidence: SessionEvidence<'_>) -> rusqlite::Result<Option<Adm
         versions: RecordedVersions {
             transform: semon_asi::ANALYTICS_TRANSFORM_VERSION,
             rules: native_activity::ACTIVITY_RULES_VERSION,
-            price: price_version,
             taxonomy: None,
             coverage: Coverage {
                 session_count: 1,
@@ -775,8 +915,8 @@ fn project_session(evidence: SessionEvidence<'_>) -> rusqlite::Result<Option<Adm
         managed_antigravity: None,
         steps: projected_steps,
         compactions,
-        usage_complete,
-        prices,
+        step_coverage,
+        usage_coverage,
     }))
 }
 
@@ -914,6 +1054,7 @@ fn session_input(
     };
     Ok(Session {
         machine: namespace.into(),
+        machine_display_name: None,
         harness: row.harness.clone(),
         native_session_id: native_session_identity(row)?.1,
         role: match row.kind.as_str() {
@@ -975,7 +1116,6 @@ fn step_input(
     sources: &[CatalogSource],
     step: &native_activity::ActivityStep,
     fact: &native_activity::StepFacts,
-    price_version: &str,
 ) -> rusqlite::Result<Option<Step>> {
     let step_uid = step_uid(session_uid, &step.id);
     // Preserve the native initiating turn when available. Claude's persisted
@@ -1006,7 +1146,14 @@ fn step_input(
         model: Model {
             key: step.model.clone().unwrap_or_else(|| "unknown".into()),
             name: step.model.clone().unwrap_or_else(|| "unknown".into()),
-            provider: None,
+            alias: pricing_model_alias(step.model.as_deref().unwrap_or("unknown")).into(),
+            provider: Some(
+                match step.id {
+                    native_activity::ActivityStepId::Claude(_) => "anthropic",
+                    native_activity::ActivityStepId::Codex(_) => "openai",
+                }
+                .into(),
+            ),
         },
         timestamp: step.timestamp,
         billing: BillingUsage {
@@ -1021,6 +1168,7 @@ fn step_input(
             service_tier: fact.billing.service_tier.clone(),
             prompt_size_tokens: fact.billing.prompt_size,
             split_unknown: fact.billing.split_unknown,
+            cache_unknown: fact.billing.cache_unknown,
         },
         usage_owner: match fact.usage_owner {
             native_activity::UsageOwner::Exclusive => UsageOwner::Exclusive,
@@ -1034,19 +1182,6 @@ fn step_input(
         },
         model_ms: fact.model_ms,
         tool_ms: fact.tool_ms,
-        cost: RecordedCost {
-            usd_est: step.list_cost_usd,
-            price_version: price_version.into(),
-            components: [
-                ("input", step.fresh_input_usd),
-                ("cache_read", step.cache_read_usd),
-                ("cache_write", step.cache_write_usd),
-                ("output", step.output_usd),
-            ]
-            .into_iter()
-            .filter_map(|(kind, value)| value.map(|value| (kind.into(), value)))
-            .collect(),
-        },
         activity: step.activity.map(activity),
         waste_kind: step.waste.map(waste),
         trigger: step.trigger.map(trigger),
@@ -1205,6 +1340,41 @@ mod tests {
         connection.transaction().unwrap()
     }
 
+    #[test]
+    fn workspace_lookup_leaves_magpie_receipts_unloaded() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = dir.path().join("index.sqlite");
+        crate::events::store::initialize_analytics_index(&index, "local").unwrap();
+        let receipts = dir.path().join(magpie::MAGPIE_CACHE_RECEIPTS_FILE);
+        std::fs::write(
+            &receipts,
+            br#"{"version":1,"pairs":{"session":["response"]}}"#,
+        )
+        .unwrap();
+
+        let mut input =
+            SqliteAnalyticsInput::open_with_receipts(&index, "local", Some(&receipts)).unwrap();
+        assert_eq!(input.session_workspace("kiro", "session").unwrap(), None);
+        assert!(input.cache_unknown.get().is_none());
+
+        input
+            .read_admitted(
+                None,
+                InputBudget {
+                    max_sessions: 1,
+                    max_steps: 1,
+                },
+            )
+            .unwrap();
+        assert!(
+            input
+                .cache_unknown
+                .get()
+                .unwrap()
+                .contains("session", "response")
+        );
+    }
+
     fn catalog_row(
         key: &str,
         harness: &str,
@@ -1292,52 +1462,6 @@ mod tests {
             assert_eq!(repo(&tx, &one).unwrap(), expected);
             assert_eq!(repo(&tx, &two).unwrap(), expected);
         }
-    }
-
-    #[test]
-    fn recorded_price_snapshot_is_required_to_match_the_published_header() {
-        let mut connection = Connection::open_in_memory().unwrap();
-        connection
-            .execute_batch(
-                "CREATE TABLE session_activity_projections(\
-                    session_key TEXT PRIMARY KEY, generation TEXT NOT NULL,\
-                    pricing_fingerprint TEXT NOT NULL, pricing_snapshot TEXT NOT NULL\
-                 ) STRICT;",
-            )
-            .unwrap();
-        let table =
-            crate::pricing::runtime::adapt(include_bytes!("pricing/fixtures/models-dev.json"), 100)
-                .unwrap();
-        let snapshot = crate::pricing::runtime::recorded_snapshot(&table);
-        connection
-            .execute(
-                "INSERT INTO session_activity_projections VALUES(?1,?2,?3,?4)",
-                params!["synthetic", "g1", table.fingerprint, snapshot],
-            )
-            .unwrap();
-
-        let recorded_prices = {
-            let tx = transaction(&mut connection);
-            prices(&tx, "synthetic", "g1", &table.fingerprint).unwrap()
-        };
-        assert!(!recorded_prices.is_empty());
-        assert!(
-            recorded_prices
-                .iter()
-                .all(|price| price.price_version == table.fingerprint)
-        );
-
-        connection
-            .execute(
-                "UPDATE session_activity_projections SET pricing_fingerprint='partial'",
-                [],
-            )
-            .unwrap();
-        let partial = {
-            let tx = transaction(&mut connection);
-            prices(&tx, "synthetic", "g1", "partial")
-        };
-        assert!(partial.is_err());
     }
 
     #[test]
@@ -1617,6 +1741,59 @@ mod tests {
             .unwrap()
             .is_none()
         );
+    }
+
+    #[test]
+    fn step_input_uses_the_native_harness_billing_provider() {
+        use native_activity::{
+            ActivityStep, ActivityStepId, ContextBand, Ownership, SourcePosition, StepFacts,
+        };
+
+        let mut step = ActivityStep {
+            id: ActivityStepId::Claude("message".into()),
+            position: SourcePosition {
+                source: "fixture.jsonl".into(),
+                offset: 0,
+            },
+            call_position: None,
+            ownership: Ownership::Exclusive,
+            model: Some("shared-model".into()),
+            tokens: Default::default(),
+            context_tokens: 0,
+            band: ContextBand::Under50k,
+            list_cost_usd: None,
+            fresh_input_usd: None,
+            cache_read_usd: None,
+            cache_write_usd: None,
+            output_usd: None,
+            timestamp: None,
+            elapsed_ms: None,
+            compactions: 0,
+            waste: None,
+            waste_category: None,
+            waits: Vec::new(),
+            empty_search: false,
+            verify_failure: false,
+            silent_exit: false,
+            activity: None,
+            trigger: None,
+        };
+        let fact = StepFacts {
+            turn_id: Some("turn".into()),
+            record_ordinal: None,
+            usage_owner: native_activity::UsageOwner::Exclusive,
+            billing: Default::default(),
+            model_ms: None,
+            tool_ms: None,
+            tool_calls: Vec::new(),
+        };
+        let claude = step_input("claude", &[], &step, &fact).unwrap().unwrap();
+        step.id =
+            ActivityStepId::Codex(["thread", "session", "turn", "response"].map(str::to_owned));
+        let codex = step_input("codex", &[], &step, &fact).unwrap().unwrap();
+        assert_eq!(claude.model.key, codex.model.key);
+        assert_eq!(claude.model.provider.as_deref(), Some("anthropic"));
+        assert_eq!(codex.model.provider.as_deref(), Some("openai"));
     }
 
     #[test]

@@ -1,5 +1,6 @@
 //! Durable turn evidence. The enclosing Event Index ledger owns its generation.
 //! A writer lock is deliberately not input to this reducer.
+use crate::TurnPhase;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeSet;
@@ -11,15 +12,6 @@ const MAX_TURNS: usize = 4096;
 
 fn id(value: Option<&str>) -> Option<&str> {
     value.filter(|id| !id.is_empty() && id.len() <= 256 && !id.chars().any(char::is_control))
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum TurnPhase {
-    Active,
-    Completed,
-    Aborted,
-    Errored,
 }
 
 /// Last exactly owned turn, observed at a complete native record boundary.
@@ -44,13 +36,16 @@ impl TurnLifecycle {
         self
     }
     pub(crate) fn state(&self, writer_live: bool) -> &'static str {
-        match self.phase {
-            TurnPhase::Active if writer_live => "work",
-            TurnPhase::Active => "off",
-            TurnPhase::Errored => "err",
-            TurnPhase::Completed | TurnPhase::Aborted if writer_live => "idle",
-            TurnPhase::Completed | TurnPhase::Aborted => "done",
-        }
+        use crate::turn_lifecycle::{Liveness, status};
+        let liveness = if writer_live {
+            Liveness::Running {
+                pid: None,
+                activity: None,
+            }
+        } else {
+            Liveness::Stopped
+        };
+        status(liveness, Some(&self.phase), false).unwrap_or("off")
     }
 }
 
@@ -65,6 +60,7 @@ pub(crate) struct State {
     ordinal: Option<u64>,
     seen: BTreeSet<String>,
     pub(crate) last: Option<TurnLifecycle>,
+    pub(crate) start_offset: u64,
 }
 
 impl State {
@@ -160,6 +156,7 @@ impl State {
                     return;
                 }
                 self.seen.insert(turn.into());
+                self.start_offset = offset;
                 self.last = Some(TurnLifecycle {
                     thread_id: owner.clone(),
                     turn_id: turn.into(),
@@ -694,10 +691,19 @@ mod tests {
         );
         let page: Value = serde_json::from_slice(&reply.body).unwrap();
         let retained = &page["items"][0];
-        assert_eq!(
-            retained["details"]["turn_lifecycle"],
-            observed["turn_lifecycle"]
-        );
+        let lifecycle = &retained["details"]["turn_lifecycle"];
+        for field in [
+            "thread_id",
+            "turn_id",
+            "phase",
+            "offset",
+            "source_generation",
+        ] {
+            assert_eq!(lifecycle[field], observed["turn_lifecycle"][field]);
+        }
+        assert_eq!(lifecycle["kind"], "terminal");
+        assert_eq!(lifecycle["confidence"], "recorded");
+        assert_eq!(retained["details"]["liveness"]["kind"], "unavailable");
         assert_eq!(retained["details"]["live_observation"], false);
         assert_ne!(retained["status"]["state"], "work");
         assert!(retained.get("alive").is_none());

@@ -1,6 +1,16 @@
 use super::*;
 use serde_json::json;
 
+fn derive(
+    session_key: String,
+    usage: impl IntoIterator<Item = UsageStep>,
+    shared: &Shared,
+    signals: impl IntoIterator<Item = (String, Signal)>,
+    table: std::sync::Arc<crate::pricing::EffectiveTable>,
+) -> SessionActivity {
+    super::derive(session_key, usage, shared, signals, Some(table))
+}
+
 fn table() -> Arc<pricing::EffectiveTable> {
     // Synthetic, pinned reference data; independent of pricing refresh or logs.
     table_with_input(1.0)

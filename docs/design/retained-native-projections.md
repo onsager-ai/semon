@@ -73,10 +73,11 @@ acceptance, timestamp, billing dimensions, coverage and cost provenance. The
 warehouse resolves copied ownership using authorized sources at read time.
 Selected details expose `usage` with observed, exclusive and fresh totals and
 copy evidence when available. A session snapshot supplies observed totals and
-leaves fresh usage and USD null. List-priced costs identify their price source;
-gateway-only routes remain unknown until gateway billing evidence is available,
-including observations with zero tokens. Usage evidence remains bound to the source
-generation and grants no runtime or control authority.
+leaves fresh usage and USD null. List-priced costs identify their price source.
+Gateway billing requires billing evidence. A supported Codex gateway ID can
+carry a proxy estimate from the dated OpenAI catalog in the ASI price snapshot.
+Usage evidence remains bound to the source generation and grants no runtime or
+control authority.
 
 Current list indexes are partial B-trees (`WHERE lifecycle='current'`) ordered
 by their filter and keyset keys. Retained rows do not enter those trees.
@@ -144,10 +145,18 @@ an explicit incomplete observation, rather than a claim that the whole object
 was indexed. Archive locations, credentials and tenant policy do not enter the
 public read model.
 
-Exactly owned Codex turn outcomes remain recorded observations in current and
-retained metadata. They never inherit writer liveness or archive read authority.
-Parser 29 qualifies those lifecycle facts; current-source tree repair restores
-them from verified source slices without importing retired Semon storage.
+The Event Index records turn starts and endings in one table, anchored to byte
+positions in a committed source generation. Codex requires exact turn ownership.
+Copilot pairs native turn IDs and keeps abort evidence when a terminal follows
+cancellation. Claude's prompt and assistant text supply inferred observations.
+Trace bounds Claude reply candidates and verifies their causal turn against the
+source. A copied or unanchored reply does not establish a terminal record.
+
+Current Catalog metadata reports runtime liveness separately from the last turn
+outcome. Claude PID sidecars and Codex writer locks provide runtime evidence.
+Copilot liveness is unavailable. Retained metadata keeps the turn observation
+and reports liveness as unavailable. The origin analytics admission path stays
+runtime-free.
 
 Semon reads only its current schema and parser contract. Writable producers refuse
 older, future, foreign and ambiguous stores without mutation: a recognized schema

@@ -1,0 +1,455 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Semon analytics context alerts v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "asi_schema_version",
+    "as_of",
+    "evaluated_at",
+    "generated_at",
+    "snapshot_age_seconds",
+    "stale",
+    "stale_after_seconds",
+    "refresh_interval_seconds",
+    "served_from",
+    "window",
+    "thresholds",
+    "summary",
+    "coverage",
+    "sessions",
+    "compactions"
+  ],
+  "properties": {
+    "schema": {
+      "const": "semon-analytics-context-alerts/v1"
+    },
+    "asi_schema_version": {
+      "type": "integer",
+      "minimum": 10
+    },
+    "as_of": {
+      "$ref": "#/$defs/timestamp"
+    },
+    "evaluated_at": {
+      "$ref": "#/$defs/timestamp"
+    },
+    "generated_at": {
+      "$ref": "#/$defs/timestamp"
+    },
+    "snapshot_age_seconds": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "stale": {
+      "type": "boolean"
+    },
+    "stale_after_seconds": {
+      "const": 900
+    },
+    "refresh_interval_seconds": {
+      "const": 300
+    },
+    "served_from": {
+      "enum": [
+        "published_snapshot",
+        "live_query"
+      ]
+    },
+    "window": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "tz",
+        "range",
+        "start",
+        "end"
+      ],
+      "properties": {
+        "kind": {
+          "const": "rolling"
+        },
+        "tz": {
+          "const": "UTC"
+        },
+        "range": {
+          "enum": [
+            "24h",
+            "7d"
+          ]
+        },
+        "start": {
+          "$ref": "#/$defs/timestamp"
+        },
+        "end": {
+          "$ref": "#/$defs/timestamp"
+        }
+      }
+    },
+    "thresholds": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "high_context_tokens",
+        "critical_context_tokens",
+        "storm_count",
+        "storm_window_seconds"
+      ],
+      "properties": {
+        "high_context_tokens": {
+          "const": 100000
+        },
+        "critical_context_tokens": {
+          "const": 272000
+        },
+        "storm_count": {
+          "const": 3
+        },
+        "storm_window_seconds": {
+          "const": 900
+        }
+      }
+    },
+    "summary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "alerting_sessions",
+        "high_context_sessions",
+        "critical_context_sessions",
+        "storm_sessions",
+        "early_compactions",
+        "compactions"
+      ],
+      "properties": {
+        "alerting_sessions": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "high_context_sessions": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "critical_context_sessions": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "storm_sessions": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "early_compactions": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "compactions": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "coverage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "claude",
+        "codex",
+        "antigravity",
+        "copilot"
+      ],
+      "properties": {
+        "claude": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "context_measurement",
+            "compaction_detection",
+            "observed_sessions"
+          ],
+          "properties": {
+            "context_measurement": {
+              "const": "response"
+            },
+            "compaction_detection": {
+              "const": "recorded"
+            },
+            "observed_sessions": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        },
+        "codex": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "context_measurement",
+            "compaction_detection",
+            "observed_sessions"
+          ],
+          "properties": {
+            "context_measurement": {
+              "const": "receipt_qualified_response"
+            },
+            "compaction_detection": {
+              "const": "recorded"
+            },
+            "observed_sessions": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        },
+        "antigravity": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "context_measurement",
+            "compaction_detection",
+            "observed_sessions"
+          ],
+          "properties": {
+            "context_measurement": {
+              "const": "turn_totals_only"
+            },
+            "compaction_detection": {
+              "const": "unavailable"
+            },
+            "observed_sessions": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        },
+        "copilot": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "context_measurement",
+            "compaction_detection",
+            "observed_sessions"
+          ],
+          "properties": {
+            "context_measurement": {
+              "const": "unavailable"
+            },
+            "compaction_detection": {
+              "const": "recorded"
+            },
+            "observed_sessions": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        }
+      }
+    },
+    "sessions": {
+      "type": "array",
+      "maxItems": 200,
+      "items": {
+        "$ref": "#/$defs/session"
+      }
+    },
+    "compactions": {
+      "type": "array",
+      "maxItems": 200,
+      "items": {
+        "$ref": "#/$defs/compaction"
+      }
+    }
+  },
+  "$defs": {
+    "timestamp": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "Z$"
+    },
+    "compaction": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "compaction_uid",
+        "session_uid",
+        "host",
+        "thread_id",
+        "occurred_at",
+        "trigger",
+        "pre_tokens",
+        "pre_tokens_source",
+        "post_refill_tokens",
+        "early",
+        "storm"
+      ],
+      "properties": {
+        "compaction_uid": {
+          "type": "string"
+        },
+        "session_uid": {
+          "type": "string"
+        },
+        "host": {
+          "type": "string"
+        },
+        "thread_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "occurred_at": {
+          "$ref": "#/$defs/timestamp"
+        },
+        "trigger": {
+          "enum": [
+            "auto",
+            "manual",
+            null
+          ]
+        },
+        "pre_tokens": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "pre_tokens_source": {
+          "enum": [
+            "recorded",
+            "preceding_step",
+            "unknown"
+          ]
+        },
+        "post_refill_tokens": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "early": {
+          "type": "boolean"
+        },
+        "storm": {
+          "type": "boolean"
+        }
+      }
+    },
+    "session": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "session_uid",
+        "host",
+        "harness",
+        "thread_id",
+        "latest_context_tokens",
+        "peak_context_tokens",
+        "latest_context_at",
+        "compaction_count",
+        "alert_reasons",
+        "last_compaction"
+      ],
+      "properties": {
+        "session_uid": {
+          "type": "string"
+        },
+        "host": {
+          "type": "string"
+        },
+        "harness": {
+          "enum": [
+            "claude",
+            "codex",
+            "antigravity",
+            "copilot"
+          ]
+        },
+        "thread_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "latest_context_tokens": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "peak_context_tokens": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "latest_context_at": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "compaction_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "alert_reasons": {
+          "minItems": 1,
+          "type": "array",
+          "maxItems": 3,
+          "items": {
+            "enum": [
+              "high_context",
+              "critical_context",
+              "compaction_storm",
+              "early_compaction"
+            ]
+          }
+        },
+        "last_compaction": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/compaction"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    }
+  }
+}

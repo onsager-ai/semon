@@ -20,9 +20,10 @@ Control delivery, managed runtime and SSH are also retired, with their code and
 active entry points removed. Local collection, non-SSH Push/receive, native
 identity and lineage, passive questions and approvals from logs, archive and
 unarchive, enrollment, authorization, export, and passive runtime observation
-remain supported. With the `asi-query` feature, ASI SQL, schema, origin-local
-full-text search and focused body views are available through CLI and MCP after
-analytics materialization. Remote body access remains follow-up work. Retirement
+remain supported. With the `asi-query` feature, ASI SQL, schema and focused
+body views are available through CLI and MCP after analytics materialization.
+Fleet search uses an explicitly configured receiver and is available in default
+builds. Remote focused body access remains follow-up work. Retirement
 does not delete user data, credentials, history or installed services. See the [session foundation contract](docs/design/session-foundation-retirement.md#collection-retirement-scope).
 
 ## Start with local history
@@ -36,31 +37,30 @@ semon sessions --serve
 Open the printed local launch URL to browse your history. Semon works without
 T3 Code; the Viewer is read-only and does not start or control a harness.
 
-ASI SQL, full-text search and focused views need the `asi-query` feature. The
+ASI SQL and focused views need the `asi-query` feature. The
 `release-binary.yml` workflow artifact is built with it. Prepare the local
 analytics once, then query it:
 
 ```sh
 semon analytics materialize
 semon query sql 'SELECT COUNT(*) AS sessions FROM fact_session'
-semon query search 'timeout'
 ```
 
-Use `semon query view FULL_ASI_UID` with a `body_uid` returned by search to inspect
-a hit. `semon query schema` describes the analytics tables. Materialization refreshes
+Use `semon query view FULL_ASI_UID` with a full local body, step or turn UID to
+inspect its text. `semon query schema` describes the analytics tables. Materialization refreshes
 the full local Catalog; initial preparation can take time. It publishes one
 snapshot and exits. For ongoing publication, run `semon analytics materialize
 --watch` in another process; Viewer and MCP do not start that writer automatically.
 These commands keep data local. The [centralized default contract](docs/design/asi-centralized.md)
 uses `push`/`receive` for durable redacted-log custody across one owner's machines;
-receiver ASI materialization/SQL/search and integrated startup remain implementation
+receiver ASI materialization, SQL and integrated startup remain implementation
 work. The runnable setup below still needs separate push and Viewer commands.
 
 | Goal | Current command family |
 | --- | --- |
 | Browse stored native history | `semon sessions --serve` |
 | Read analytics or local evidence | `semon query sql`, `schema`, `context_growth`, `search`, `view` (`asi-query` required) |
-| Produce and inspect analytics snapshots | `semon analytics materialize`, `coverage` |
+| Produce and inspect analytics snapshots | `semon analytics materialize`, `coverage`, `spend`, `completeness`, `tasks`, `communication` |
 | Preserve a published analytics snapshot | `semon analytics export DESTINATION` |
 | Author or back up durable labels/work records | `semon asi add`, `backup` |
 | Push native logs to another machine | `semon push` and `semon receive` |
@@ -68,6 +68,99 @@ work. The runnable setup below still needs separate push and Viewer commands.
 `analytics reset` is exceptional destructive maintenance, not a first-run or
 routine error-recovery step. Preserve unsupported state and follow the custody
 guidance below rather than deleting the state directory to start over.
+
+### Spend and completeness reports
+
+With the `asi-query` feature, `semon analytics spend --json` and
+`semon analytics completeness --json` read the published snapshot. Use
+`--cache PATH` to select the same Event Index path used for materialization.
+Use `--machines DIR` to resolve missing staged hostnames from the receiver
+that supplied the published enrollments.
+
+`semon receive --cache PATH` serves the same JSON through
+`GET /api/analytics/spend` and `GET /api/analytics/completeness`. Send the
+read token issued by `semon token --dir DIR` in the `Authorization: Bearer`
+header. Spend accepts calendar-window query parameters. A receiver started
+before materialization returns `503 capability_unavailable` until a snapshot is
+available. Responses carry `Cache-Control: no-store`. The completeness report
+lists the latest published timestamp and lag in minutes (rounded to two decimal
+places) for Claude, Codex, Antigravity, Kiro, and T3 under `sources`. Both
+fields are null when the source has no timestamp.
+The [spend API reference](docs/reference/analytics-spend.md) covers calendar
+windows, billing estimates, and quota headroom.
+
+`GET /api/analytics/owner-interactions` reports per-host T3 owner interaction
+counts from the published ASI snapshot. On `semon receive`, use a read Bearer
+token or a Viewer session cookie. On local `semon --serve`, use the Viewer
+session cookie from the same origin. The optional `host` argument selects one
+T3 machine key. The `days` argument accepts 1 through 90 and defaults to 35.
+It limits the hourly series to that many UTC calendar days, including today.
+Each host's hourly series starts at its first covered hour within that window
+and includes zero-count hours through the current UTC hour. Daily counts cover
+the full observed history. Card prompt counts use user-input and approval waits
+when present in the bucket and fall back to the issued user-input count otherwise.
+
+`GET /api/analytics/checkpoints` reports freshness by host and harness or T3
+source. It reads the published manifest and receiver metadata. It accepts the
+same receiver credentials as owner interactions. On `semon sessions --serve`,
+use a Viewer session cookie or the local Viewer token as a Bearer token. The
+endpoint accepts no URL arguments. In an unfinished origin drain,
+`pendingBacklog` is a marker of 1 for each known harness. Idle checks advance the
+ingestion timestamp at most once a minute. The response flags pending work older
+than 120 seconds and enrolled receiver heartbeats missing or older than 15
+minutes. Existing v9 stores can report `unknown` for a harness until source
+metadata becomes available. Freshness timestamps with no recorded value are null.
+
+Spend reports metered exact cost, metered cost including proxy estimates, and
+Antigravity API list-equivalent cost. Subscription cash is outside those
+amounts. It uses published `dim_price` rates for fallback estimates, measures
+same-time yesterday through yesterday's equivalent UTC clock time, and uses the
+previous seven complete UTC days as the projection baseline. The end-of-day
+projection uses the UTC clock and starts ten minutes after midnight. Hourly and
+daily buckets contain periods with observed usage. Antigravity quota uses the optional
+`SEMON_AGY_USAGE_CACHE` file (default `$XDG_STATE_HOME/semon/agy-usage-cache.json`)
+and reports observed token burn separately.
+
+### Tasks and communication reports
+
+| HTTP route | CLI | Filters |
+| --- | --- | --- |
+| `GET /api/analytics/tasks` | `semon analytics tasks` | `days` (default 30), `status` (`open`, `waiting_on_owner`, `late`, `done`), `lane`, `host`, `goalId`, `planned` (`true`, `false`, `all`) |
+| `GET /api/analytics/communication` | `semon analytics communication` | `days` (default 7), `lane`, `host` |
+
+Both reports require `asi-query` and accept rolling windows of 1 through 90
+days. On `semon receive`, authenticate with a read Bearer token or a Viewer
+session cookie. On `semon sessions --serve`, use the same-origin Viewer
+session cookie. Query credentials are refused. Use `--cache PATH` to select
+the published ASI store and `--machines DIR` to include enrolled receiver
+snapshots when running the CLI or the local Viewer.
+
+Task reporting uses AWB footer IDs to correlate exact replies and attribute
+goals. The window selects tasks by opening time. Each task's spend and
+worker time use its full lifetime through the first result or report time.
+ETA revisions and compliance use status replies through the first result.
+The report compares the final ETA with completion time for done tasks and
+with report time for open tasks. Overall, by-goal, and by-lane totals include
+`plannedCount`, `unplannedCount`, `plannedShare`, and `unplannedShare`.
+Shares are null for empty totals.
+T3 subagent runs in the task's thread family are counted once per task.
+Overlapping task windows can attribute the same usage to several tasks. The
+report flags those tasks and includes priced-token coverage for each task.
+
+Communication compares the current window with the preceding window of the
+same length. It measures request turnaround, T3 pickup time and queue
+backlog, and the share of messages delivered directly to the Chief PM that
+are uncorrelated routine status updates. `--triage-dir PATH` or
+`SEMON_PROMPT_TRIAGE_DIR` adds the optional AWB UTC-dated JSONL audit files to
+triage observations already available in T3 telemetry.
+
+The reports read body-free local and enrolled receiver T3 snapshot files.
+Use `--lane-map PATH` or `SEMON_LANE_MAP` to configure their lane map. Entries
+in `threads` use `<host>:<thread_id>` or `<thread_id>`, entries in `projects`
+use `<lowercase-host>:<workspace_root>`, and entries in `repos` use the full
+repository key or slug. Matches follow that order. Chief PM thread
+resolution checks `chief_pm.thread` in the map, `SEMON_CHIEF_PM_THREAD`,
+and then a thread attributed to the `coase` lane.
 
 ## Seeing your agent sessions
 
@@ -82,6 +175,9 @@ cargo run --locked -p semon-cli --bin semon -- sessions --serve
 ```
 
 The CLI, Viewer and Query share the native Session Event Index (`sessions-index.sqlite3`, owner-only, WAL). It records source identity, generations, indexed byte proofs, metadata and relationships. Links come from ids and markers the logs record: `toolUseId`, `msg_id`, `session_id`, `continued-in`, `bridgeSessionId`, `Semon-Parent`, `Semon-Handoff` and Codex `parent_thread_id`. When a handoff's other end is absent, its native stub remains queryable. Warm Claude/Codex trees use indexed summary and lineage evidence without decoding event or signal rows; changed sources use the incremental parser. Copilot trees still require those rows. Transcript and entry reads verify and read selected native source bytes. Retained native history keeps its original source generation and integrity proofs. Session handoffs named relay remain supported.
+
+For received machines, native readers and analytics materialization share one
+Event Index per machine, bound to that machine's canonical ID.
 
 If a host encounters an unsupported Session Event Index, it rebuilds automatically
 from the configured Claude and Codex roots and verified archive and receiver
@@ -158,13 +254,21 @@ a new code replaces the previous one. Three wrong guesses burn it, and three
 burns within an hour pause pairing for thirty minutes. Refusals reveal no details.
 
 One process and port serve pairing, push and the Viewer over received machines.
+Add `--include-local` to `semon receive` to include the receiver host's native
+sessions in that Viewer. The host appears under its hostname with the source key
+`local`, using the same native homes, index cache and archive custody as
+`semon sessions --serve`. The default Viewer includes received machines only.
+On Unix with the `asi-query` feature, set `semon receive --query-workers N`
+to limit concurrent warm analytics queries to 1–4 workers. The default is 2.
+
 Semon authenticates all three: `/v1/pair` accepts only the one-time code,
 `/v1/push/*` accepts only that machine's write token, and Viewer pages/APIs accept
 only an owner read token. Open the printed `/?t=TOKEN` URL; it sets an
 `HttpOnly; SameSite=Lax` session cookie and redirects without the token. Lax cookies are withheld on cross-site POSTs; cookie-authenticated POSTs still require the receiver's exact admitted Origin.
 HTTPS public URLs add `Secure`. API clients may send `Authorization: Bearer TOKEN`.
-Read tokens are stored only as hashes, survive restarts, and read all received
-history until revoked. `semon token --dir DIR --list` prints IDs, scopes and creation
+Read tokens are stored only as hashes, survive restarts, and grant access to all
+history served by the Viewer until revoked, including local history when opted
+in. `semon token --dir DIR --list` prints IDs, scopes and creation
 times, never secrets; `semon token --dir DIR --revoke ID` invalidates the token
 and its cookies on the next request. Creation and revocation are audited.
 
@@ -247,7 +351,12 @@ keep that directory unchanged and re-enroll into a new receiver directory.
 A received directory without a machine record is skipped with a re-enrollment warning; recorded machines remain available;
 Semon never deletes or moves retained logs.
 
-`semon receive` serves the received machines directly. For a separate local view, use `semon sessions --serve --machines DIR` ([See all your machines](#see-all-your-machines)).
+A retained loopback copy keeps its generated machine ID and remains a separate
+source. If both sources contain the same native session ID, select the source
+in the Viewer to open its transcript. A link that specifies only that native ID
+returns an ambiguity error. Enabling `--include-local` leaves the copy in place.
+For a separate local view, use `semon sessions --serve --machines DIR`
+([See all your machines](#see-all-your-machines)).
 
 ## See all your machines
 
@@ -261,7 +370,7 @@ semon sessions --json --machines ~/semon-machines               # the tree, each
 
 Every session keeps its canonical machine ID and source path; each machine answers for its own transcripts. Equal owner-set names group display only; no histories are merged or linked. The viewer follows DIR while it runs: the stat pass that already decides whether to rebuild also looks at `DIR/machines/`, so a machine received after the viewer started appears on the next poll, and one removed goes away. Only directories named with `a-z`, `0-9` and `-` (1 to 63 of them) are machines; any other entry is ignored, with a warning. A machine whose `facts.json` is missing or can't be read is still shown, offline and named after its directory, with a warning on stderr; it comes online when its facts arrive. `semon push --watch` rewrites a machine's facts every 10 seconds, so facts over two minutes old make it offline since they were written, with nothing running. A received hostname that can't name a machine (empty, over 253 bytes, or holding whitespace, a control character or `~`) gives way to the directory's name. Each origin generates `machine-<8 hex Unix seconds><8 secure random hex>` once, stored as a private single line in `$XDG_CONFIG_HOME/semon/machine-id` (fallback `~/.config/semon/machine-id`). `pair` sends that ID during pairing; malformed identity files are refused unchanged. Receiver directories and enrollment replacement use that ID. The paired hostname supplies a new record's starting display name; an existing ID retains its name. The terminal reports the paired ID/name and whether it replaced an enrollment, with an audit entry. Different IDs sharing a name remain separate sources, grouped for display. Unified session addressing and removal of the existing same-ID drop are deferred to PR1b; proven-duplicate accounting and the receiver-wide cap are PR1c. Received machines are read with the same rules as this one's homes: the model indexes every log, and the tree takes `--since` and `--all`.
 
-DIR is only read. Nothing is written there, and no symbolic link is followed out of a machine's directory: a machine directory, a home (`claude/`, `codex/` or their `projects/` and `sessions/`), a `facts.json` or a log file that is a link is ignored. What the viewer keeps for each received machine (its metadata cache and the facts it serves) goes beside `--cache`, under `received/`.
+DIR is read-only. A machine directory, a home (`claude/`, `codex/` or their `projects/` and `sessions/`), a `facts.json` or a log file that is a link is ignored. The Viewer and native CLI/MCP readers share each received machine's Event Index and normalized facts with the materializer under `analytics-store/received-indexes/<machine-id>/`, beside the `--cache` file.
 
 `--machines` changes nothing about who can reach the viewer: it listens only on `127.0.0.1`, and requires the token URL (then its cookie) and an exact local Host header. Open the printed URL on that machine.
 
@@ -280,11 +389,23 @@ The focused native tools read a window of recent logs: only the log files modifi
 | `stalls` | `idle_minutes`, `since` | sessions quiet for that long that are working, waiting on a question, or have a busy Claude PID record with an exited or unverified process, each with a `stall_reason` |
 | `sql` | `query`, `params`, `limit`, `timeout_ms` | read-only DuckDB SQL over the current local analytics snapshot (build with `--features asi-query`) |
 | `context_growth` | `session_uid`, `since`, `until`, `limit` | assistant-step context sizes and compaction markers from the local snapshot (build with `--features asi-query`) |
-| `search` | `query`, `repo`, `harness`, `part`, `since`, `until`, `limit` | origin-local FTS5 hits with untrusted snippets (build with `--features asi-query`) |
+| `search` | `query`, `kind`, `host`, `thread`, `repo`, `since`, `limit`, `scope`, or `status: true` with optional `scope` | authorized fleet hits with untrusted snippets or index status from the configured receiver |
 | `view` | `uid`, `part` | focused origin-local body, step or turn text by full ASI UID (build with `--features asi-query`) |
 | `schema` | `table` | generated ASI analytics schema reference (build with `--features asi-query`) |
 
-`sql` and `schema` read the current local analytics snapshot or generated schema rather than the native-log window; they return compact JSON by default (`--json` is accepted but redundant). `sql --format tsv` prints a tab-delimited header and rows; tabs, newlines and carriage returns in column names and values become spaces. Typed query failures print `{"error":{"code","message","detail"}}` on stdout and exit 1; successful commands exit 0. MCP exposes the generated JSON reference at `semon://asi/schema`. `search` and `view` also default to compact JSON and require materialization; their text is wrapped as untrusted data. Search time filters use inclusive UTC milliseconds (`--since` and `--until`). Remote body queries are refused.
+`sql` and `schema` read the current local analytics snapshot or generated schema rather than the native-log window; they return compact JSON by default (`--json` is accepted but redundant). `sql --format tsv` prints a tab-delimited header and rows; tabs, newlines and carriage returns in column names and values become spaces. Typed query failures print `{"error":{"code","message","detail"}}` on stdout and exit 1; successful commands exit 0. MCP exposes the generated JSON reference at `semon://asi/schema`. `view` also defaults to compact JSON and requires local materialization. Its text is wrapped as untrusted data.
+
+Fleet search uses plain text and an inclusive UTC millisecond `--since` filter.
+Give the CLI the receiver URL and a private mode `0600` Bearer token file.
+Use `--json` for the receiver response, or replace the query with `--status` to read index freshness.
+
+```sh
+semon query search 'timeout' --url https://semon.example.com --token-file /path/to/search-token
+semon mcp --remote https://semon.example.com --token-file /path/to/search-token
+```
+
+The receiver must enable `--search-config` and have a search index populated by
+`semon search-index`. See the [fleet search contract](docs/design/fleet-search.md#centralized-api-and-clients).
 
 Use `semon query context_growth SESSION_UID [--since MS] [--until MS] [--limit N]`
 with either a full ASI `session_uid` from `dim_session` or a bare native session ID. Bare IDs resolve through the analytics snapshot; unknown IDs return `unknown_session`, and IDs matching multiple sessions return `invalid_argument` with candidate UIDs. The MCP tool is also named
@@ -323,9 +444,9 @@ semon query list_sessions --since 90d --newer-than 60d   # a wider window
 semon query get_session SESSION_ID --all                 # every log file
 ```
 
-## Local analytics materialization
+## Analytics materialization
 
-`semon analytics materialize` is the explicit, local-only entry point for
+`semon analytics materialize` is the explicit entry point for
 analytics publication. It admits native logs into the Event Index and reads the
 committed warehouse without observing live runtime. It publishes Parquet under
 `<index parent>/analytics-store`. Viewer, MCP, push and receive never enable it
@@ -342,13 +463,70 @@ native admission. On contention the command reports the other writer and
 preserves the Index and namespace. Corrupt or unsupported indexes are refused
 unchanged. Admission scans the configured native homes in full. `--since` and
 `--all` do not bound analytics input.
+
+To add the enrolled machines from a receiver, run
+`semon analytics materialize --machines DIR --cache PATH`. The writer reads
+the native homes under `DIR/machines/`. Use the same state directory as the
+Viewer to reuse each Event Index and its normalized facts. The materializer
+keeps each analytics producer identity alongside that index.
+Choose a cache outside the receiver. Each received machine needs a readable
+`facts.json` with a stable host ID or sender analytics namespace. Run
+`semon push` with a current sender to refresh missing identity. When local
+materialization is enabled, a received copy sharing either identifier with the
+local machine is skipped. A published origin keeps its claim if another
+enrollment reports the same identity. If multiple unpublished enrollments
+claim the same machine, all conflicting enrollments are refused. An enrollment
+that reports a change to an already published identifier is also refused.
+Healthy machines continue to materialize. A bounded multi-machine drain
+resumes after the last origin it served when the shared budget ran out.
+
+`dim_machine.display_name` carries hostnames and receiver registry `owner_name`
+labels into the analytics warehouse and its exports. The materialize summary
+reports `skipped=N` for received machines with missing, invalid, or conflicting
+identity. `analytics-store/analytics/received-status.json` records the count
+and pairs each skipped enrollment's display label with its published origin
+keys for the digest cost readout, even when the analytics generation stays the
+same. Exclusions and benign local mirrors do not add to the count.
+`--no-local` selects received machines only, and `--exclude-machine ID_OR_NAME`
+can be repeated to match enrollment IDs, owner names or facts hostnames.
+An exclusion affects the current drain. Published origins stay in the store.
+Use a separate cache when switching between local and mirrored copies of a host
+already represented in the store. Once `--machines` has published the local
+origin, local-only materialization, including T3 telemetry and managed
+Antigravity, can use the same cache. Use `--machines` without `--no-local` to
+admit the local origin into a received-only store. Analytics export and reset
+support single-origin local stores.
+
+Each origin keeps its durable `dim_machine.machine_key`. The label uses the
+local hostname or the received machine's owner name, hostname or ID, in that
+order. Label changes can publish without replaying existing sessions.
+
 `--batch-sessions N` limits sessions per chunk (default 64),
 and `--batch-steps N` limits admitted steps (default 8192). Both limits must be
 positive integers no greater than `min(usize::MAX, i64::MAX)` for the build
 (9223372036854775807 on a 64-bit build); a session exceeding the step budget
-stays whole. One-shot runs drain chunks immediately from a single committed
-Index snapshot. Later commits appear on the next drain. Watch admits native logs
-again on each pass and uses a minimum spacing of 2 s between chunk attempts.
+stays whole. By default, one-shot runs drain chunks immediately from a single
+committed Index snapshot. Later commits appear on the next drain.
+
+For native one-shot runs, `--max-batches N` caps committed batches and
+`--max-wall-secs SECS` sets a soft wall-clock budget. Both take positive integers.
+These limits apply to the whole command, across selected machines. With
+`--max-batches`, each selected machine gets one batch per round while budget
+remains. A display name update alone uses no batch.
+Budget checks follow publication and compaction. Native admission, setup, or one
+large batch can overrun the time budget. A partial run exits successfully with
+`more_work=true`. Run the same command again to finish the saved sweep.
+New and changed sessions publish in order of most recent activity within each
+origin. A shared store drains live work from all selected origins before
+repricing. Repricing resumes from its own cursor each pass, after native
+admission and any newly detected changes. Bounded cold inventory and ordinary
+live delta continuations can resume their pinned endpoint without fresh native
+admission. `more_work=false` means the admitted snapshot and any repricing have
+finished.
+
+Materialization fails immediately if another writer holds `analytics.lock`.
+Pass `--lock-wait-secs SECS` to give it time to release the lock. This also
+applies to T3 and managed Antigravity materialization.
 
 A publication chain owns its request generation, progress and a budget of three
 operational failures across opening the store, reload barriers, chunks and
@@ -358,15 +536,60 @@ chain and three-failure budget, suspending and restoring the entire publication
 chain. Its retries can add failures to the overall wait; they neither spend nor
 reset the publication budget. Terminal refusal, NoWriter, owning-waiter
 cancellation and shutdown drop the chain. The next chain starts at zero.
-Each request waits for all required chunks and final compaction. `--watch` exits
-on admission or publication failure and cancels its wait on SIGINT/SIGTERM before
-joining the writer and re-raising the signal.
+Each request waits for the last selected chunk and its compaction.
 
 ```sh
 semon analytics materialize --all
-semon analytics materialize --all --batch-sessions 16 --batch-steps 4096
+semon analytics materialize --all --batch-sessions 16 --batch-steps 4096 --max-wall-secs 480
 semon analytics materialize --watch --since 7d
 ```
+
+In watch mode, the writer runs a bounded session pass on startup and follows up
+immediately while work remains. It polls for local or missed input changes every
+`--poll-secs` (default 300). Between passes, it checks configured Claude, Codex,
+and Copilot session files every `--local-scan-secs` (default 5). Changes to
+`.jsonl.zst` files can trigger a pass. Admitting those native compressed logs
+directly is follow-up work. `--no-local` skips these local scans.
+
+With `--machines DIR`, the writer also reads
+`DIR/materialize.wake` once per idle second. Only `semon receive` writes this
+file. It publishes an advisory JSON record with the receiver's process-start
+epoch and separate counters for successful session/facts and T3 pushes. The
+first local file change or receiver notification opens a fixed `--debounce-secs`
+window (default 60). Further changes coalesce into that window, and changes
+during a pass can open a fresh window.
+The periodic scan covers missing or unreadable wake records.
+
+Add `--t3-db PATH` to project T3 telemetry in the same process at startup and
+every `--t3-interval-secs` (default 900). A T3 wake only projects received
+snapshots. Add the managed Antigravity source flags to publish that metadata at
+startup and every `--antigravity-interval-secs` (default 1800). `--no-local`
+skips local T3 and managed Antigravity. The legs run in sequence and release
+the shared writer lock between passes.
+
+For Linux supervision, use one systemd writer service for the store. Set the
+paths for the receiver, local state and optional sources in `ExecStart`.
+
+```ini
+[Service]
+Type=notify
+ExecStart=/usr/local/bin/semon analytics materialize --watch --machines /path/to/receiver --cache /path/to/state/index.json --thermal-sensor auto
+Restart=always
+WatchdogSec=180s
+```
+
+The supervisor sends watchdog notifications from the work loop and exits
+successfully after SIGINT or SIGTERM. An admission or publication failure
+exits with an error. `--thermal-sensor` accepts a millidegree sensor path or
+`auto` for Linux package sensor discovery. With a sensor configured, the writer
+pauses work at `--thermal-pause-c` (default 75 °C) or on a read failure and
+resumes at or below `--thermal-resume-c` (default 65 °C). It continues sending
+watchdog notifications while paused.
+
+On rollback, restore the analytics store and its origin checkpoints together
+with the matching SQLite Index and Magpie receipt state for that binary.
+Mismatched checkpoints can trigger a full inventory walk. See the
+[checkpoint monitoring reference](docs/reference/analytics-checkpoints.md).
 
 `semon analytics coverage` reads one already-published analytics snapshot without
 starting the writer or taking its lock. It groups live `fact_session` rows by their
@@ -377,6 +600,19 @@ Native pending, failed and frozen derivation state is not part of this report.
 Like the writer, it refuses a symlinked state or store directory and a store without its
 `analytics-namespace`. It holds the live map in memory, as the writer does, so its memory
 grows with the number of live sessions.
+
+Coverage also checks the local Codex home (`CODEX_HOME`, default `~/.codex`,
+or `--codex-home DIR`). If it finds `.jsonl.zst` files under `sessions/` or
+`archived_sessions/`, which the local index skips, text output warns and JSON
+includes `compressed_codex_rollouts` with the count and newest available
+modification time in UTC. The scan checks up to 16,384 entries in each root
+and uses the native input depth limit of 12 path components. JSON sets
+`compressed_codex_rollout_scan_limit_reached` to `true` when the entry limit is reached.
+If the Codex home or a rollout root is a symlink or another non-directory, or a
+filesystem error prevents inspection, coverage still prints the published
+snapshot and any local matches it found. Text output warns that the scan is
+incomplete, and JSON sets `compressed_codex_rollout_scan_incomplete` to `true`.
+A missing Codex home or rollout root is treated as empty.
 
 ```sh
 semon analytics coverage

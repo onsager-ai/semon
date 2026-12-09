@@ -313,11 +313,15 @@ snapshot, show “No snapshot received.”
    log. `/manage` has no write controls.
 5. **Hosts.** Show temperature in °C, `ok` or `gated`, and observation time.
    Below the host readings, show live stalled sessions from the existing
-   owner-authorized Catalog `stalls` query. Show Catalog unavailability
-   independently of the snapshot's status. The query uses Catalog metadata and
-   leaves native question bodies unread. Display `subagent-unconfirmed` as
-   “Subagent completion unconfirmed” when the query labels a subagent whose
-   reason would otherwise be `no-output`. The query still returns the same rows.
+   owner-authorized Catalog `stalls` rule. `/api/viewer/manage` returns a
+   source-qualified `stalls` array from ready catalogs and an
+   `unready_stall_sources` array of `source_key` and `machine` labels for catalogs
+   that are warming, partial or otherwise unreadable. This includes an empty
+   `stalls` array when every mounted catalog is warming. The Viewer shows the
+   affected sources beside any available results, independently of snapshot
+   status. The query uses Catalog metadata and leaves native question bodies
+   unread. Display `subagent-unconfirmed` as “Subagent completion unconfirmed”
+   when the query labels a subagent whose reason would otherwise be `no-output`.
 
 ## V1 data boundaries
 

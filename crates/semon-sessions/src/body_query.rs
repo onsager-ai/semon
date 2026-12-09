@@ -121,7 +121,7 @@ fn open(path: &std::path::Path, deadline: Instant) -> Result<Index, Value> {
     let durable_root = crate::analytics_store_root(path).ok_or_else(unavailable)?;
     if semon_asi::read_manifest(&durable_root)
         .map_err(|_| unavailable())?
-        .is_none_or(|manifest| manifest.generation == 0 || manifest.live_map.is_none())
+        .is_none_or(|manifest| manifest.generation == 0)
     {
         return Err(error(
             "not_materialized",

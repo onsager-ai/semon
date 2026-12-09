@@ -159,11 +159,15 @@ pub(crate) enum Fact {
         tool: String,
     },
     Usage(Box<UsageObservation>),
-    CodexTurn {
+    Turn {
         thread_id: String,
         turn_id: String,
-        phase: crate::codex_lifecycle::TurnPhase,
+        interaction_id: Option<String>,
+        phase: crate::TurnPhase,
+        start_offset: u64,
+        evidence_offset: Option<u64>,
     },
+    TurnInvalidated,
     WorkerOutcome(super::worker_outcome::Outcome),
     Compact {
         time: Option<i64>,

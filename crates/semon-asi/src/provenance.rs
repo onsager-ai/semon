@@ -14,8 +14,8 @@ use crate::{
     Result,
     input::{Derivation, RecordedVersions, SourceWitness},
     parquet_io::{int_column, read_batches, string_column},
-    schema::{Class, Column, Kind, Table, Type},
-    store::{Manifest, read_live_map},
+    schema::{Class, Column, Kind, PartitionKind, Table, Type},
+    store::{FileEntry, LivePartition, Manifest, PartitionManifest, checked_path, read_partitions},
 };
 
 /// Private storage declaration, shared only by publication and compaction.
@@ -24,6 +24,7 @@ pub(crate) static TABLE: Table = Table {
     grain: "One local admitted session generation",
     kind: Kind::Session,
     sort_time: None,
+    partition: PartitionKind::SessionGrain("started_at"),
     columns: &[
         Column::new(
             "session_uid",
@@ -72,17 +73,54 @@ pub(crate) fn batch(records: &BTreeMap<String, Provenance>) -> Result<RecordBatc
 /// permitted until compaction; only exact live `(session_uid, _gen)` pairs count.
 pub(crate) fn validate(
     analytics: &Path,
-    manifest: &Manifest,
+    partitions: &BTreeMap<String, PartitionManifest>,
+    live: &BTreeMap<String, LivePartition>,
+    sessions: usize,
+) -> Result<()> {
+    validate_files(
+        analytics,
+        partitions.iter().flat_map(|(dt, partition)| {
+            partition
+                .files
+                .iter()
+                .map(move |file| (Some(dt.as_str()), file))
+        }),
+        sessions,
+        |dt, uid| {
+            live[dt.expect("v10 provenance is partitioned")]
+                .get(uid)
+                .and_then(|entry| entry.session_gen)
+        },
+    )
+}
+
+pub(crate) fn validate_flat(
+    analytics: &Path,
+    files: &[FileEntry],
     live: &HashMap<String, i64>,
 ) -> Result<()> {
+    validate_files(
+        analytics,
+        files.iter().map(|file| (None, file)),
+        live.len(),
+        |_, uid| live.get(uid).copied(),
+    )
+}
+
+fn validate_files<'a>(
+    analytics: &Path,
+    files: impl Iterator<Item = (Option<&'a str>, &'a FileEntry)>,
+    sessions: usize,
+    live_generation: impl Fn(Option<&str>, &str) -> Option<i64>,
+) -> Result<()> {
     let checked = (|| {
-        let mut seen = HashSet::with_capacity(live.len());
+        let mut seen = HashSet::with_capacity(sessions);
         let mut paths = HashSet::new();
-        for file in manifest.files_of(TABLE.name) {
+        for (dt, file) in files.filter(|(_, file)| file.table == TABLE.name) {
             if !paths.insert(&file.path) {
                 return Err(crate::Error::invalid("duplicate provenance file entry"));
             }
-            let path = analytics.join(&file.path);
+            let path = checked_path(analytics, &file.path)?;
             if std::fs::metadata(&path)?.len() != file.bytes {
                 return Err(crate::Error::invalid(
                     "provenance file size differs from manifest",
@@ -102,7 +140,8 @@ pub(crate) fn validate(
                             "provenance generation outside manifest range",
                         ));
                     }
-                    if live.get(uid) == Some(&generation) && !seen.insert(uid.to_owned()) {
+                    if live_generation(dt, uid) == Some(generation) && !seen.insert(uid.to_owned())
+                    {
                         return Err(crate::Error::invalid("duplicate live provenance record"));
                     }
                 }
@@ -114,7 +153,7 @@ pub(crate) fn validate(
                 ));
             }
         }
-        if seen.len() != live.len() {
+        if seen.len() != sessions {
             return Err(crate::Error::invalid(
                 "live session lacks generation-bound provenance",
             ));
@@ -163,30 +202,45 @@ fn integrity_error(error: impl std::fmt::Display) -> crate::Error {
 /// Read and validate the one-to-one binding to a pinned manifest's live map.
 /// This local API is not registered with the SQL engine or any egress serializer.
 pub fn read(root: &Path, manifest: &Manifest) -> Result<BTreeMap<String, (i64, Provenance)>> {
-    let live = read_live_map(root, manifest)?;
-    validate(&root.join("analytics"), manifest, &live)?;
+    let analytics = root.join("analytics");
+    let partitions = read_partitions(root, manifest)?;
+    let live = crate::store::LiveIndex::read(&analytics, manifest)?;
+    validate(
+        &analytics,
+        &partitions,
+        &live.by_dt,
+        live.session_live.len(),
+    )?;
     let mut records = BTreeMap::new();
-    for file in manifest.files_of(TABLE.name) {
-        for batch in read_batches(&root.join("analytics").join(&file.path), None)? {
-            let sessions = string_column(&batch, "session_uid")?;
-            let generations = int_column(&batch, "_gen")?;
-            let values = string_column(&batch, "record")?;
-            for row in 0..batch.num_rows() {
-                let uid = sessions.value(row);
-                let generation = generations.value(row);
-                if live.get(uid) == Some(&generation) {
-                    let record = serde_json::from_str(values.value(row))?;
-                    if records
-                        .insert(uid.to_owned(), (generation, record))
-                        .is_some()
-                    {
-                        return Err(crate::Error::invalid("duplicate live session provenance"));
+    for (dt, partition) in partitions {
+        let live = &live.by_dt[&dt];
+        for file in partition
+            .files
+            .iter()
+            .filter(|file| file.table == TABLE.name)
+        {
+            let path = checked_path(&analytics, &file.path)?;
+            for batch in read_batches(&path, None)? {
+                let sessions = string_column(&batch, "session_uid")?;
+                let generations = int_column(&batch, "_gen")?;
+                let values = string_column(&batch, "record")?;
+                for row in 0..batch.num_rows() {
+                    let uid = sessions.value(row);
+                    let generation = generations.value(row);
+                    if live.get(uid).and_then(|entry| entry.session_gen) == Some(generation) {
+                        let record = serde_json::from_str(values.value(row))?;
+                        if records
+                            .insert(uid.to_owned(), (generation, record))
+                            .is_some()
+                        {
+                            return Err(crate::Error::invalid("duplicate live session provenance"));
+                        }
                     }
                 }
             }
         }
     }
-    if records.len() != live.len() {
+    if records.len() != live.session_live.len() {
         return Err(crate::Error::invalid(
             "live session lacks generation-bound provenance",
         ));
@@ -251,7 +305,7 @@ mod tests {
         let compacted = read(root, store.manifest()).unwrap();
         assert_eq!(compacted.len(), 1);
         assert_eq!(compacted[A], current[A]);
-        for entry in store.manifest().files_of(TABLE.name) {
+        for entry in store.files_of(TABLE.name) {
             assert_eq!(entry.rows, 1);
             assert_eq!(entry.dead, Some(0));
         }
@@ -279,7 +333,8 @@ mod tests {
             let mut store = Store::open_with_clock(root, TestClock::new(0)).unwrap();
             store.publish(&update(&[(A, 1)], "a", 0)).unwrap();
             let adopted = store.manifest().clone();
-            let mut manifest = adopted.clone();
+            let (dt, reference) = adopted.partitions.first_key_value().unwrap();
+            let mut manifest = store.partitions[dt].clone();
             let file = manifest
                 .files
                 .iter_mut()
@@ -307,15 +362,12 @@ mod tests {
                     let written = crate::parquet_io::write_file(&path, &changed).unwrap();
                     file.bytes = written.bytes;
                     file.rows = written.rows;
-                    if corruption == "generation" {
-                        file.max_row_gen = 2;
-                    }
                 }
                 "size" => file.bytes += 1,
                 "rows" => file.rows += 1,
                 _ => unreachable!(),
             }
-            let manifest_path = root.join("analytics/manifest.json");
+            let manifest_path = root.join("analytics").join(&reference.manifest_path);
             let bytes = serde_json::to_vec(&manifest).unwrap();
             std::fs::write(&manifest_path, &bytes).unwrap();
             // Recovery must not delete even a clearly uncommitted leftover on refusal.
@@ -339,7 +391,10 @@ mod tests {
             );
             assert_eq!(std::fs::read(&manifest_path).unwrap(), bytes);
             assert_eq!(std::fs::read(&orphan).unwrap(), b"preserve");
-            assert!(root.join("analytics/fact_session/g1.parquet").exists());
+            assert!(
+                root.join("analytics/dim_session/dt=1970-01-01/g1.parquet")
+                    .exists()
+            );
             assert_eq!(path.exists(), corruption != "missing");
         }
     }

@@ -40,14 +40,17 @@ timestamps alone do not stale runtime summaries.
 Every receiver-owned facts file used by a producer follows `SessionFactsWrite`:
 take the exclusive facts SourceLock and persist invalidation before publication,
 then complete the intent after writing the facts and its authority projection.
-This includes the reference viewer's normalized `ReceivedMachines` copy; the
-incoming mirror file is transport input, while that copy is a producer input.
-Its observed-input mode retains metadata discovery: a facts journal does not
-qualify the reference receiver's unjournaled Raw mutations as push-driven custody.
+The Viewer, native CLI/MCP readers and materializer use the same normalized
+`ReceivedMachines` copy alongside the machine's Event Index under
+`analytics-store/received-indexes/<machine-id>/`. The incoming mirror file
+remains transport input. Observed-input mode retains metadata discovery for
+unjournaled Raw mutations.
 An identical normalized heartbeat preserves the copy and creates no new work.
 The reference viewer holds its discovery mutex before the facts lock; producers
-do not take that discovery mutex. A failed publication leaves durable dirty work
-and does not grant a successful journaled notification.
+do not take that discovery mutex. Warehouse admission releases its shared facts
+lock after reading the snapshot, before scanning native logs. A failed
+publication leaves durable dirty work and does not grant a successful journaled
+notification.
 
 Runtime recipes use per-row fingerprints of those dependencies. Local observations
 use the same native process/lock/name inputs and existing allowlisted reported-run

@@ -1,3 +1,4 @@
+import { assertModalBottomSheet } from '../lib/bottom-sheet.mjs';
 import { served, data, goto, reporter } from '../lib.mjs';
 
 // Exercise the served generated asset: native dialog close must step over its
@@ -60,6 +61,28 @@ export default async function panelLifecycle(browser) {
           await page.waitForFunction(
             () => !document.querySelector('dialog.session-menu') && !history.state?.sheet,
           );
+        }
+        if (size === 'phone') {
+          for (const reducedMotion of ['no-preference', 'reduce']) {
+            await page.emulateMedia({ reducedMotion });
+            await assertModalBottomSheet(page, {
+              name: 'Session menu/' + reducedMotion,
+              sheet: 'dialog.session-menu',
+              scrollBody: '.panel-b',
+              open: async () => {
+                await page.click('#more-btn');
+                await page.waitForSelector('dialog.session-menu[open]');
+              },
+              close: () => page.click('dialog.session-menu .panel-h .ibtn'),
+            });
+            await page.waitForFunction(() => !history.state?.sheet);
+            r.expect(
+              await page.evaluate(
+                () => document.activeElement === document.querySelector('#more-btn'),
+              ),
+              'drag dismissal lost focus',
+            );
+          }
         }
         r.expect(page.errors.length === 0, `${size}/${dark}: ${page.errors.join('; ')}`);
       } finally {

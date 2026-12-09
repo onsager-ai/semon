@@ -2,8 +2,8 @@
 
 ## Managed ACP 1.5.18
 
-A bounded metadata inspection on hp-code-2 opened one managed conversation
-database with SQLite URI `mode=ro` on its origin. `PRAGMA journal_mode`
+A bounded metadata inspection opened one managed conversation database on its
+origin with SQLite URI `mode=ro`. `PRAGMA journal_mode`
 returned `wal`. The table below is the allowlisted projection of
 `SELECT name, type, "notnull", pk FROM pragma_table_info(?)`.
 

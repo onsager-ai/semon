@@ -4,7 +4,8 @@
 //!
 //! - Only native input sources are read (`semon_sessions::inputs`), including
 //!   compressed history prepared by the bounded private archive reader.
-//! - Every byte sent is redacted first ([`redact`]).
+//! - Native log bytes are redacted first ([`redact`]). An opt-in owner log
+//!   sends verbatim text to a dedicated, private receiver endpoint.
 //! - A JSONL log is sent in complete lines only; its last, incomplete line
 //!   waits until it is complete.
 //! - Where each file stands is kept in a private state file, so an
@@ -33,9 +34,12 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use semon_sessions::{Facts, FactsSource, Input, Options};
+use semon_asi::{Clock, SystemClock};
+use semon_sessions::owner_log;
+use semon_sessions::{Facts, FactsSource, Input, MagpieRoutingFiles, Options};
 use serde::{Deserialize, Serialize};
 
+mod antigravity;
 mod archives;
 #[cfg(unix)]
 pub mod credentials;
@@ -43,11 +47,15 @@ pub mod credentials;
 pub mod enrollment;
 mod lock;
 mod manage;
+mod owner_log_api;
+mod owner_log_store;
 #[cfg(unix)]
 pub mod pairing;
 pub mod read_token;
 pub mod receiver;
-pub mod redact;
+pub use semon_sessions::redact;
+mod search_api;
+pub use search_api::search_tool_schema;
 pub mod serve;
 pub mod simple_pair;
 mod status;
@@ -59,21 +67,30 @@ use lock::Hold;
 pub use lock::StateLock;
 pub use stop::Stop;
 
-use wire::{Append, HEAD_BYTES, Length, base64_encode, head_sha256, sha256_hex};
+use wire::{
+    Append, HEAD_BYTES, Length, T3_TELEMETRY_VERSION, T3TelemetryPush, base64_encode, head_sha256,
+    sha256_hex,
+};
 
 /// A line longer than this is redacted and sent in pieces of this size.
 const LINE_CAP: usize = 64 * 1024 * 1024;
 /// Whole-file inputs (`*.json`) larger than this are skipped.
 const WHOLE_CAP: u64 = 4 * 1024 * 1024;
-/// Keep upload requests short on slow links. This is the sender's default,
-/// independent of the protocol's larger [`wire::CHUNK_BYTES`] maximum.
+/// Keep file uploads within the receiver's larger protocol chunk limit.
 const UPLOAD_CHUNK_BYTES: usize = 256 * 1024;
+/// Allow whole-file requests to finish on slow links; the receiver uses the
+/// same 120 s limit.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
+/// Bound how long the CLI waits for work left running after a stop.
+const DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 /// End a watch sweep after one foreground/history scheduling cycle so
 /// growing logs get fresh targets while old history continues backfilling.
 const WATCH_BATCHES: usize = 4;
 /// How often `--watch` looks for new lines, and sends facts.
 const PASS_EVERY: Duration = Duration::from_secs(2);
 const FACTS_EVERY: Duration = Duration::from_secs(10);
+const T3_TELEMETRY_EVERY: Duration = Duration::from_secs(300);
+const ANTIGRAVITY_TELEMETRY_EVERY: Duration = Duration::from_secs(1800);
 
 #[cfg(test)]
 thread_local! {
@@ -120,6 +137,16 @@ pub struct PushOptions {
     pub sessions: Options,
     /// Publish typed stream cards to this configured receiver.
     pub stream_cards: bool,
+    /// Native T3 projection database to publish separately from facts.
+    pub t3_db: Option<PathBuf>,
+    /// Opt-in native Antigravity metadata source.
+    pub antigravity: Option<semon_sessions::ManagedAntigravitySources>,
+    /// Private JSON file selecting the T3 threads for verbatim owner-log push.
+    pub owner_log_targets: Option<PathBuf>,
+    /// Send redacted Claude Markdown memory from explicitly selected projects.
+    pub push_memory: bool,
+    /// Project slugs eligible for memory discovery; empty means none.
+    pub push_memory_projects: std::collections::BTreeSet<String>,
     /// Restrict discovery to inputs modified at or after this cutoff.
     pub since: Option<Since>,
     /// Average serialized append body rate in KiB/s.
@@ -411,6 +438,33 @@ struct State {
     version: u32,
     url: String,
     files: BTreeMap<String, FileState>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_t3_sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    antigravity: Option<antigravity::Cursor>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_magpie_cache_receipts_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    owner_log_cursors: owner_log::Cursors,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    memory_files: BTreeMap<String, MemoryFileState>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    memory_projects: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    memory_manifest_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    memory_manifest_payload: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    memory_manifest_head_sha256: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct MemoryFileState {
+    sha256: String,
+    #[serde(default)]
+    head_sha256: String,
+    bytes: u64,
+    mtime_ms: u64,
 }
 
 /// What one pass sent.
@@ -449,6 +503,15 @@ pub struct Client {
     lock: Option<Arc<StateLock>>,
     state_path: PathBuf,
     state: State,
+    push_memory: bool,
+    push_memory_projects: BTreeSet<String>,
+    memory_complete: bool,
+    memory_projects_root: PathBuf,
+    memory_supported: bool,
+    warned_missing_t3_endpoint: bool,
+    warned_missing_magpie_endpoint: bool,
+    magpie_routing_dir: Option<PathBuf>,
+    magpie_routing_files: Option<MagpieRoutingFiles>,
     chunk: usize,
     heads: BTreeMap<String, Vec<u8>>,
     since: Option<Since>,
@@ -503,7 +566,7 @@ impl Client {
             let token = credential.token()?;
             let http = builder();
             http.redirect(reqwest::redirect::Policy::none())
-                .timeout(Duration::from_secs(120))
+                .timeout(REQUEST_TIMEOUT)
                 .user_agent(concat!("semon-push/", env!("CARGO_PKG_VERSION")))
                 .build()
                 .map(|http| (http, token))
@@ -517,6 +580,15 @@ impl Client {
                 version: 1,
                 url: url.clone(),
                 files: BTreeMap::new(),
+                last_t3_sha256: None,
+                antigravity: None,
+                last_magpie_cache_receipts_sha256: None,
+                owner_log_cursors: BTreeMap::new(),
+                memory_files: BTreeMap::new(),
+                memory_projects: BTreeSet::new(),
+                memory_manifest_sha256: None,
+                memory_manifest_payload: None,
+                memory_manifest_head_sha256: None,
             });
         Ok(Self {
             url,
@@ -525,6 +597,15 @@ impl Client {
             lock: None,
             state_path: options.state.clone(),
             state,
+            push_memory: options.push_memory,
+            push_memory_projects: options.push_memory_projects.clone(),
+            memory_complete: false,
+            memory_projects_root: options.sessions.claude_home.join("projects"),
+            memory_supported: true,
+            warned_missing_t3_endpoint: false,
+            warned_missing_magpie_endpoint: false,
+            magpie_routing_dir: semon_sessions::local_magpie_routing_dir(),
+            magpie_routing_files: None,
             chunk: UPLOAD_CHUNK_BYTES,
             heads: BTreeMap::new(),
             since: options.since,
@@ -576,7 +657,9 @@ impl Client {
     ) -> std::result::Result<(u16, String), Failure> {
         let mut retries = 0;
         let mut transient_retries = 0;
-        let rate = self.max_rate.filter(|_| route == "append");
+        let rate = self
+            .max_rate
+            .filter(|_| matches!(route, "append" | "antigravity-telemetry"));
         let body_bytes = body.len();
         loop {
             let started = rate.map(|_| Instant::now());
@@ -662,16 +745,24 @@ impl Client {
                     wait(delay);
                 }
             }
-            // Append (offset/head checked), facts (a snapshot) and status
-            // (sequenced) are safe to repeat after a proxy or connection blip.
+            // Appends are offset/head checked, status is sequenced, and facts
+            // and sidecars are snapshots. Owner-log records are deduplicated.
             let transient = |answer: &std::result::Result<(u16, String, u64), String>| {
-                matches!(route, "append" | "facts" | "status")
-                    && match answer {
-                        Ok((status, text, _)) => {
-                            matches!(status, 502..=504) && !receiver_rebuilding(*status, text)
-                        }
-                        Err(_) => true,
+                matches!(
+                    route,
+                    "append"
+                        | "facts"
+                        | "status"
+                        | "t3-telemetry"
+                        | "antigravity-telemetry"
+                        | "magpie-cache-receipts"
+                        | "owner-log"
+                ) && match answer {
+                    Ok((status, text, _)) => {
+                        matches!(status, 502..=504) && !receiver_rebuilding(*status, text)
                     }
+                    Err(_) => true,
+                }
             };
             let answer = match answer {
                 Ok(Some(Err(_) | Ok(Err(_)))) if self.stop.is_stopped() => {
@@ -709,25 +800,26 @@ impl Client {
                 continue;
             }
             return match status {
-                401 | 403 => Err(Failure::Remote(format!(
+                403 if route == "owner-log" => Ok((status, text)),
+                401 | 403 => Err(Failure::Refused(format!(
                     "{route}: the receiver refused the token ({status})"
                 ))),
-                503 if receiver_rebuilding(status, &text) => Err(Failure::Remote(
+                503 if receiver_rebuilding(status, &text) => Err(Failure::Refused(
                     "receiver is rebuilding history. Retrying with up to 10 minutes between attempts"
                         .into(),
                 )),
-                507 => Err(Failure::Remote(format!(
+                507 => Err(Failure::Refused(format!(
                     "storage is full: {}; retrying with up to 10 minutes between attempts",
                     error_kind(&text).unwrap_or_else(|| "receiver refused the push (507)".into())
                 ))),
                 413 if error_kind(&text).as_deref() == Some("storage_limit") => {
                     let value: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
-                    Err(Failure::Remote(format!(
+                    Err(Failure::Refused(format!(
                         "storage is full (used {} of {}); nothing more is sent until space is freed; nothing already sent was deleted",
                         value["used"], value["limit"]
                     )))
                 }
-                423 if error_kind(&text).as_deref() == Some("paused") => Err(Failure::Remote(
+                423 if error_kind(&text).as_deref() == Some("paused") => Err(Failure::Refused(
                     "pushes are paused by the owner; they resume when the owner resumes them"
                         .into(),
                 )),
@@ -756,6 +848,474 @@ impl Client {
         match self.post("facts", body)? {
             (200..=299, _) => Ok(()),
             (status, text) => Err(Failure::Remote(format!("facts: {status} {}", text.trim()))),
+        }
+    }
+
+    fn push_memory_files(&mut self) -> std::result::Result<(), Failure> {
+        if self.push_memory_projects.is_empty()
+            && self.state.memory_projects.is_empty()
+            && self.state.memory_manifest_payload.is_none()
+        {
+            return Ok(());
+        }
+        let projects = self.push_memory_projects.clone();
+        let mut files = BTreeMap::new();
+        for slug in &projects {
+            if !safe_memory_component(slug) {
+                return Err(Failure::Local("invalid Claude memory project slug".into()));
+            }
+            let project = self.memory_projects_root.join(slug);
+            match fs::symlink_metadata(&project) {
+                Ok(metadata) if metadata.file_type().is_dir() => (),
+                Ok(_) => {
+                    return Err(Failure::Local(
+                        "Claude project path is not a directory".into(),
+                    ));
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(local(error)),
+            };
+            let root = project.join("memory");
+            match fs::symlink_metadata(&root) {
+                Ok(metadata) if metadata.file_type().is_dir() => (),
+                Ok(_) => {
+                    return Err(Failure::Local(
+                        "Claude memory path is not a directory".into(),
+                    ));
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(local(error)),
+            };
+            let entries = fs::read_dir(&root).map_err(local)?;
+            for entry in entries {
+                let entry = entry.map_err(local)?;
+                let path = entry.path();
+                let name = entry.file_name();
+                let Some(name) = name.to_str() else { continue };
+                if !safe_memory_markdown_filename(name) {
+                    continue;
+                }
+                let metadata = match fs::symlink_metadata(&path) {
+                    Ok(metadata) if metadata.file_type().is_file() => metadata,
+                    _ => continue,
+                };
+                if metadata.len() > wire::CHUNK_BYTES as u64 {
+                    return Err(Failure::Local("Claude memory file exceeds 4 MiB".into()));
+                }
+                let mut options = fs::OpenOptions::new();
+                options.read(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    options.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+                }
+                let file = options.open(&path).map_err(local)?;
+                let opened = file.metadata().map_err(local)?;
+                if !opened.file_type().is_file() || opened.len() != metadata.len() {
+                    return Err(Failure::Local(
+                        "Claude memory file changed during discovery".into(),
+                    ));
+                }
+                let mut bytes = Vec::with_capacity(opened.len() as usize);
+                file.take(wire::CHUNK_BYTES as u64 + 1)
+                    .read_to_end(&mut bytes)
+                    .map_err(local)?;
+                if bytes.len() > wire::CHUNK_BYTES {
+                    return Err(Failure::Local("Claude memory file exceeds 4 MiB".into()));
+                }
+                std::str::from_utf8(&bytes)
+                    .map_err(|_| Failure::Local("Claude memory file is not UTF-8".into()))?;
+                redact::redact(&mut bytes);
+                let relative = format!("claude/{slug}/{name}");
+                let mtime_ms = metadata
+                    .modified()
+                    .ok()
+                    .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+                    .map(|time| time.as_millis().min(u64::MAX as u128) as u64)
+                    .unwrap_or(0);
+                let state = MemoryFileState {
+                    sha256: sha256_hex(&bytes),
+                    head_sha256: head_sha256(&bytes),
+                    bytes: bytes.len() as u64,
+                    mtime_ms,
+                };
+                let known = self.state.memory_files.get(&relative);
+                let content_changed = known.is_none_or(|old| {
+                    old.sha256 != state.sha256 || old.head_sha256 != state.head_sha256
+                });
+                let remote_matches = if !content_changed {
+                    let saved = known.expect("unchanged memory file has saved state");
+                    self.probe_memory_file(&relative, saved.bytes, &saved.head_sha256)?
+                } else {
+                    false
+                };
+                if !remote_matches {
+                    let append = Append {
+                        redactor_version: redact::VERSION,
+                        relocation: None,
+                        generation: Some(wire::new_generation().map_err(Failure::Local)?),
+                        root: "memory".into(),
+                        path: relative.clone(),
+                        offset: 0,
+                        head_sha256: state.head_sha256.clone(),
+                        bytes: base64_encode(&bytes),
+                        replace: true,
+                    };
+                    match self.send(&append)? {
+                        Answer::Ok(ack) if ack.length == bytes.len() as u64 => {}
+                        Answer::Ok(_) => {
+                            return Err(Failure::Remote("memory file ACK length disagrees".into()));
+                        }
+                        Answer::Conflict(_) => {
+                            return Err(Failure::Remote(
+                                "memory file replacement was refused".into(),
+                            ));
+                        }
+                    }
+                }
+                files.insert(relative, state);
+            }
+        }
+        #[derive(Serialize)]
+        struct Manifest<'a> {
+            version: u8,
+            generated_at: String,
+            redactor_version: u8,
+            entries: Vec<ManifestEntry<'a>>,
+        }
+        #[derive(Serialize)]
+        struct ManifestEntry<'a> {
+            path: &'a str,
+            sha256: &'a str,
+            bytes: u64,
+            mtime_ms: u64,
+        }
+        let entries = files
+            .iter()
+            .map(|(path, state)| ManifestEntry {
+                path,
+                sha256: &state.sha256,
+                bytes: state.bytes,
+                mtime_ms: state.mtime_ms,
+            })
+            .collect();
+        let manifest_state = serde_json::to_vec(&(&projects, &files))
+            .map_err(|error| Failure::Local(error.to_string()))?;
+        let manifest_sha256 = sha256_hex(&manifest_state);
+        let manifest_changed =
+            self.state.memory_manifest_sha256.as_deref() != Some(manifest_sha256.as_str());
+        let had_manifest = self.state.memory_manifest_payload.is_some();
+        let publish_manifest = if manifest_changed {
+            !files.is_empty() || had_manifest
+        } else if had_manifest {
+            let bytes = self
+                .state
+                .memory_manifest_payload
+                .as_deref()
+                .expect("saved manifest payload")
+                .as_bytes();
+            match self.state.memory_manifest_head_sha256.as_deref() {
+                Some(head) => !self.probe_memory_file("manifest.json", bytes.len() as u64, head)?,
+                None => true,
+            }
+        } else {
+            false
+        };
+        let manifest = Manifest {
+            version: 1,
+            generated_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            redactor_version: redact::VERSION as u8,
+            entries,
+        };
+        if publish_manifest {
+            let body = if manifest_changed {
+                serde_json::to_vec(&manifest).map_err(|error| Failure::Local(error.to_string()))?
+            } else {
+                match self.state.memory_manifest_payload.as_deref() {
+                    Some(payload) => payload.as_bytes().to_vec(),
+                    None => serde_json::to_vec(&manifest)
+                        .map_err(|error| Failure::Local(error.to_string()))?,
+                }
+            };
+            if body.len() > 1 << 20 {
+                return Err(Failure::Local(
+                    "Claude memory manifest exceeds 1 MiB".into(),
+                ));
+            }
+            let append = Append {
+                redactor_version: redact::VERSION,
+                relocation: None,
+                generation: Some(wire::new_generation().map_err(Failure::Local)?),
+                root: "memory".into(),
+                path: "manifest.json".into(),
+                offset: 0,
+                head_sha256: head_sha256(&body),
+                bytes: base64_encode(&body),
+                replace: true,
+            };
+            match self.send(&append)? {
+                Answer::Ok(ack) if ack.length == body.len() as u64 => {}
+                Answer::Ok(_) => {
+                    return Err(Failure::Remote(
+                        "memory manifest ACK length disagrees".into(),
+                    ));
+                }
+                Answer::Conflict(_) => {
+                    return Err(Failure::Remote(
+                        "memory manifest replacement was refused".into(),
+                    ));
+                }
+            }
+            self.state.memory_manifest_sha256 = Some(manifest_sha256);
+            self.state.memory_manifest_head_sha256 = Some(head_sha256(&body));
+            self.state.memory_manifest_payload =
+                Some(String::from_utf8(body).map_err(|error| {
+                    Failure::Local(format!("memory manifest was not UTF-8: {error}"))
+                })?);
+        }
+        self.state.memory_files = files;
+        self.state.memory_projects = projects;
+        self.save().map_err(Failure::Local)?;
+        Ok(())
+    }
+
+    fn probe_memory_file(
+        &self,
+        path: &str,
+        bytes: u64,
+        expected_head_sha256: &str,
+    ) -> std::result::Result<bool, Failure> {
+        let append = Append {
+            redactor_version: redact::VERSION,
+            relocation: None,
+            generation: None,
+            root: "memory".into(),
+            path: path.into(),
+            offset: bytes,
+            head_sha256: expected_head_sha256.into(),
+            bytes: String::new(),
+            replace: false,
+        };
+        match self.send(&append)? {
+            Answer::Ok(ack) if ack.length == bytes => Ok(true),
+            Answer::Ok(_) => Ok(false),
+            Answer::Conflict(_) => Ok(false),
+        }
+    }
+
+    fn push_t3_telemetry(&mut self, path: &Path, hold: &Hold) -> std::result::Result<(), Failure> {
+        let path = path.to_owned();
+        let lock = hold.share();
+        let read = self
+            .stop
+            .run("T3 telemetry", move || {
+                let _lock = lock;
+                let home = std::env::var_os("HOME").map(PathBuf::from);
+                semon_sessions::read_t3_telemetry(&path, home.as_deref(), true)
+            })
+            .map_err(Failure::Remote)?;
+        let snapshot = read
+            .ok_or(Failure::Stopped)?
+            .map_err(|error| Failure::Remote(error.to_string()))?;
+        // Leave space for the version and timestamp in the wire envelope.
+        let snapshot = semon_sessions::t3_sidecar::trim_snapshot_to_bytes(
+            snapshot,
+            receiver::MAX_BODY_BYTES - 128,
+        )
+        .map_err(|error| Failure::Remote(error.to_string()))?;
+        let snapshot_json =
+            serde_json::to_vec(&snapshot).map_err(|error| Failure::Remote(error.to_string()))?;
+        let digest = sha256_hex(&snapshot_json);
+        if self.state.last_t3_sha256.as_ref() == Some(&digest) {
+            return Ok(());
+        }
+        let payload = T3TelemetryPush {
+            version: T3_TELEMETRY_VERSION,
+            observed_at_ms: SystemClock.now_ms(),
+            snapshot,
+        };
+        let body =
+            serde_json::to_string(&payload).map_err(|error| Failure::Remote(error.to_string()))?;
+        if body.len() > receiver::MAX_BODY_BYTES {
+            return Err(Failure::Remote(
+                "T3 telemetry: snapshot exceeds the 6 MiB limit".into(),
+            ));
+        }
+        match self.post("t3-telemetry", body)? {
+            (200..=299, _) => {
+                let previous = self.state.last_t3_sha256.replace(digest);
+                if let Err(error) = self.save() {
+                    self.state.last_t3_sha256 = previous;
+                    return Err(Failure::Remote(error));
+                }
+                Ok(())
+            }
+            (404, _) => {
+                if !self.warned_missing_t3_endpoint {
+                    eprintln!("semon push: receiver does not support T3 telemetry");
+                    self.warned_missing_t3_endpoint = true;
+                }
+                Ok(())
+            }
+            (status, text) => Err(Failure::Remote(format!(
+                "T3 telemetry: {status} {}",
+                text.trim()
+            ))),
+        }
+    }
+
+    fn push_owner_log(
+        &mut self,
+        path: &Path,
+        targets: &Arc<owner_log::Targets>,
+        hold: &Hold,
+    ) -> std::result::Result<(), Failure> {
+        let path = path.to_owned();
+        let targets = Arc::clone(targets);
+        let lock = hold.share();
+        let mut next = self.state.owner_log_cursors.clone();
+        let (batch, next) = self
+            .stop
+            .run("T3 owner log", move || {
+                let _lock = lock;
+                owner_log::extract(&path, &targets, &mut next, SystemClock.now_ms())
+                    .map(|batch| (batch, next))
+            })
+            .map_err(Failure::Local)?
+            .ok_or(Failure::Stopped)?
+            .map_err(local)?;
+        if next == self.state.owner_log_cursors {
+            return Ok(());
+        }
+
+        let mut entries = batch.entries.as_slice();
+        let mut gaps = batch.gaps.as_slice();
+        loop {
+            let (sent_entries, sent_gaps) = self.post_owner_log_batch(entries, gaps)?;
+            entries = &entries[sent_entries..];
+            gaps = &gaps[sent_gaps..];
+            if entries.is_empty() && gaps.is_empty() {
+                break;
+            }
+        }
+        let previous = std::mem::replace(&mut self.state.owner_log_cursors, next);
+        if let Err(error) = self.save() {
+            self.state.owner_log_cursors = previous;
+            return Err(Failure::Local(error));
+        }
+        Ok(())
+    }
+
+    fn post_owner_log_batch(
+        &self,
+        entries: &[wire::OwnerLogIngestEntry],
+        gaps: &[wire::OwnerLogGap],
+    ) -> std::result::Result<(usize, usize), Failure> {
+        let mut entry_count = entries.len().min(wire::OWNER_LOG_BATCH_LIMIT);
+        let mut gap_count = gaps.len().min(wire::OWNER_LOG_BATCH_LIMIT);
+        let body = loop {
+            let body = serde_json::to_string(&wire::OwnerLogPush {
+                version: wire::OWNER_LOG_VERSION,
+                entries: &entries[..entry_count],
+                gaps: &gaps[..gap_count],
+            })
+            .map_err(|_| Failure::Local("could not encode owner log".into()))?;
+            if body.len() <= receiver::MAX_BODY_BYTES {
+                break body;
+            }
+            match (entry_count, gap_count) {
+                (2.., _) => entry_count /= 2,
+                (_, 2..) => gap_count /= 2,
+                (1, 1) => gap_count = 0,
+                _ => {
+                    return Err(Failure::Local(
+                        "an owner-log record exceeds the 6 MiB push limit".into(),
+                    ));
+                }
+            }
+        };
+
+        let (status, response) = self.post("owner-log", body)?;
+        if status != 200 {
+            return Err(Failure::Remote(format!(
+                "owner-log push refused ({status})"
+            )));
+        }
+        let ack: wire::OwnerLogPushResponse = serde_json::from_str(&response)
+            .map_err(|_| Failure::Remote("invalid owner-log acknowledgement".into()))?;
+        if ack.accepted_entries.checked_add(ack.duplicate_entries) != Some(entry_count)
+            || ack.accepted_gaps.checked_add(ack.duplicate_gaps) != Some(gap_count)
+        {
+            return Err(Failure::Remote(
+                "incomplete owner-log acknowledgement".into(),
+            ));
+        }
+        Ok((entry_count, gap_count))
+    }
+
+    fn push_magpie_cache_receipts(&mut self, hold: &Hold) -> std::result::Result<bool, Failure> {
+        let directory = self.magpie_routing_dir.clone();
+        let previous = self.magpie_routing_files.take();
+        let lock = hold.share();
+        let (files, snapshot) = self
+            .stop
+            .run("Magpie cache receipts", move || {
+                let _lock = lock;
+                let files = directory
+                    .as_deref()
+                    .map(MagpieRoutingFiles::scan)
+                    .unwrap_or_default();
+                let snapshot =
+                    (previous.as_ref() != Some(&files)).then(|| files.serialize_receipts());
+                (files, snapshot)
+            })
+            .map_err(Failure::Local)?
+            .ok_or(Failure::Stopped)?;
+        let Some(snapshot) = snapshot else {
+            self.magpie_routing_files = Some(files);
+            return Ok(false);
+        };
+        let (bytes, fingerprint, is_empty) = snapshot.map_err(Failure::Local)?;
+        let acknowledged = self.state.last_magpie_cache_receipts_sha256.as_ref();
+        if acknowledged == Some(&fingerprint) || (is_empty && acknowledged.is_none()) {
+            self.magpie_routing_files = Some(files);
+            return Ok(false);
+        }
+        let sent = self.post_magpie_cache_receipts(bytes, fingerprint)?;
+        if sent {
+            self.magpie_routing_files = Some(files);
+        }
+        Ok(sent)
+    }
+
+    fn post_magpie_cache_receipts(
+        &mut self,
+        bytes: Vec<u8>,
+        fingerprint: String,
+    ) -> std::result::Result<bool, Failure> {
+        let body = String::from_utf8(bytes).map_err(|error| Failure::Remote(error.to_string()))?;
+        match self.post("magpie-cache-receipts", body)? {
+            (200, _) => {
+                let previous = self
+                    .state
+                    .last_magpie_cache_receipts_sha256
+                    .replace(fingerprint);
+                if let Err(error) = self.save() {
+                    self.state.last_magpie_cache_receipts_sha256 = previous;
+                    return Err(Failure::Remote(error));
+                }
+                Ok(true)
+            }
+            (404, _) => {
+                if !self.warned_missing_magpie_endpoint {
+                    eprintln!("semon push: receiver does not support Magpie cache receipts");
+                    self.warned_missing_magpie_endpoint = true;
+                }
+                Ok(false)
+            }
+            (status, _) => Err(Failure::Remote(format!(
+                "Magpie cache receipts: HTTP {status}"
+            ))),
         }
     }
 
@@ -813,6 +1373,43 @@ impl Client {
 
     fn watch_pass(&mut self, sessions: &Options) -> Result<Report> {
         self.pass_limited(sessions, Some(WATCH_BATCHES))
+    }
+
+    fn push_pass(
+        &mut self,
+        sessions: &Options,
+        watch: bool,
+        hold: &Hold,
+    ) -> Result<(Report, bool)> {
+        self.memory_complete = false;
+        let report = if watch {
+            self.watch_pass(sessions)?
+        } else {
+            self.pass(sessions)?
+        };
+        if self.push_memory && self.memory_supported && self.memory_complete {
+            match self.push_memory_files() {
+                Ok(()) => {}
+                Err(Failure::Stopped) => return Ok((report, false)),
+                Err(Failure::Refused(error)) => return Err(error),
+                Err(error) => {
+                    let message = error.message();
+                    if message.contains(" 404 ") || message.contains(" 405 ") {
+                        self.memory_supported = false;
+                    }
+                    eprintln!("semon push: Claude memory push was not committed: {message}");
+                }
+            }
+        }
+        match self.push_magpie_cache_receipts(hold) {
+            Ok(acknowledged) => Ok((report, acknowledged)),
+            Err(Failure::Stopped) => Ok((report, false)),
+            Err(Failure::Refused(error)) => Err(error),
+            Err(error) => {
+                eprintln!("semon push: {}", error.message());
+                Ok((report, false))
+            }
+        }
     }
 
     fn pass_limited(&mut self, sessions: &Options, batch_limit: Option<usize>) -> Result<Report> {
@@ -957,7 +1554,7 @@ impl Client {
                     local_failure = true;
                     eprintln!("semon push: {key}: {error}");
                 }
-                Err(Failure::Remote(error)) => {
+                Err(Failure::Remote(error) | Failure::Refused(error)) => {
                     self.save()?;
                     return Err(error);
                 }
@@ -971,6 +1568,7 @@ impl Client {
         self.catchup_pending = !foreground.is_empty() || !history.is_empty();
         self.save()?;
         if complete && !local_failure && !self.stop.is_stopped() {
+            self.memory_complete = true;
             self.completed_inventory = Some(
                 selected
                     .values()
@@ -1580,8 +2178,10 @@ impl Client {
 enum Failure {
     /// Reading the local file failed: try again next pass.
     Local(String),
-    /// The receiver failed or refused.
+    /// The request or response failed.
     Remote(String),
+    /// Authentication or a receiver-wide restriction stopped the request.
+    Refused(String),
     /// The push was stopped.
     Stopped,
 }
@@ -1589,7 +2189,7 @@ enum Failure {
 impl Failure {
     fn message(self) -> String {
         match self {
-            Self::Local(message) | Self::Remote(message) => message,
+            Self::Local(message) | Self::Remote(message) | Self::Refused(message) => message,
             Self::Stopped => "stopped".to_owned(),
         }
     }
@@ -1599,6 +2199,35 @@ type Synced = std::result::Result<(u64, bool), Failure>;
 
 fn local(error: io::Error) -> Failure {
     Failure::Local(error.to_string())
+}
+
+fn safe_memory_component(value: &str) -> bool {
+    !value.is_empty()
+        && value != "."
+        && value != ".."
+        && !value.ends_with(".seal")
+        && !value.ends_with(".key")
+        && !value
+            .chars()
+            .any(|character| character == '/' || character == '\\' || character.is_control())
+}
+
+fn safe_memory_markdown_filename(value: &str) -> bool {
+    if !safe_memory_component(value) {
+        return false;
+    }
+    value.strip_suffix(".md").is_some_and(|stem| {
+        !stem.is_empty()
+            && stem != "."
+            && stem != ".."
+            && !stem.ends_with(".seal")
+            && !stem.ends_with(".key")
+    })
+}
+
+/// Whether a Claude project slug is one safe path component for memory push.
+pub fn valid_memory_project_slug(value: &str) -> bool {
+    safe_memory_component(value)
 }
 
 fn open_input(path: &Path) -> io::Result<semon_sessions::sealed::LogFile> {
@@ -1788,15 +2417,27 @@ pub fn push_until(options: &PushOptions, watch: bool, stop: &Stop) -> Result<()>
     push_locked(options, watch, stop, StateLock::acquire(&options.state)?)
 }
 
-/// Like [`push_until`], but waits for all work holding the state lock to finish.
-/// A CLI must use this before reporting it has stopped or exiting on a signal.
-/// The wait includes any in-flight request and Index collection.
+/// Like [`push_until`], but waits up to [`DRAIN_TIMEOUT`] for work holding the
+/// state lock to finish. A CLI uses this before reporting it has stopped or
+/// exiting on a signal. If the timeout expires, process exit releases the OS
+/// lock; acknowledged offsets are already durable in the state file.
 pub fn push_until_drained(options: &PushOptions, watch: bool, stop: &Stop) -> Result<()> {
+    push_until_drained_for(options, watch, stop, DRAIN_TIMEOUT)
+}
+
+/// Like [`push_until_drained`], with a caller supplied bound for the drain wait.
+pub fn push_until_drained_for(
+    options: &PushOptions,
+    watch: bool,
+    stop: &Stop,
+    timeout: Duration,
+) -> Result<()> {
     let mut lock = StateLock::acquire(&options.state)?;
     let released = lock.notify_on_release();
     let result = push_locked(options, watch, stop, lock);
-    // The last owner closes the lock file and disconnects the channel.
-    let _ = released.recv();
+    // The last owner closes the lock file and disconnects the channel. If it
+    // outlives the budget, the CLI will exit and the OS releases its flock.
+    let _ = released.recv_timeout(timeout);
     result
 }
 
@@ -1804,12 +2445,25 @@ fn push_locked(options: &PushOptions, watch: bool, stop: &Stop, lock: StateLock)
     // Declared first, so it can mark the lock as finishing if a worker
     // still holds a share after the foreground work returns.
     let hold = Hold::new(lock);
+    let owner_log = options
+        .owner_log_targets
+        .as_ref()
+        .map(|path| {
+            let db = options
+                .t3_db
+                .as_deref()
+                .ok_or("--owner-log-targets requires --t3-db")?;
+            let targets =
+                owner_log::Targets::load(path).map_err(|e| format!("owner-log targets: {e}"))?;
+            Ok::<_, String>((db, Arc::new(targets)))
+        })
+        .transpose()?;
     let mut client = Client::new(options)?
         .with_stop(stop.clone())
         .with_lock(hold.share());
     let heartbeat =
         status::Heartbeat::start(options, stop, hold.share(), Arc::clone(&client.progress))?;
-    let result = push_running(options, watch, stop, &hold, &mut client);
+    let result = push_running(options, watch, stop, &hold, &mut client, owner_log);
     if let Some(error) = heartbeat.fatal() {
         return Err(error);
     }
@@ -1822,12 +2476,9 @@ fn push_running(
     stop: &Stop,
     hold: &Hold,
     client: &mut Client,
+    owner_log: Option<(&Path, Arc<owner_log::Targets>)>,
 ) -> Result<()> {
-    let initial_pass = if watch {
-        client.watch_pass(&options.sessions)
-    } else {
-        client.pass(&options.sessions)
-    };
+    let initial_pass = client.push_pass(&options.sessions, watch, hold);
     if let Err(error) = &initial_pass
         && error.contains("refused the token")
     {
@@ -1836,7 +2487,10 @@ fn push_running(
     if !watch && let Err(error) = &initial_pass {
         return Err(error.clone());
     }
-    let report = initial_pass.as_ref().copied().unwrap_or_default();
+    let report = initial_pass
+        .as_ref()
+        .map(|&(report, _)| report)
+        .unwrap_or_default();
     if stop.is_stopped() {
         return Ok(());
     }
@@ -1866,21 +2520,45 @@ fn push_running(
             return Ok(());
         };
         let mut facts = facts?;
-        if client.completed_inventory.is_none() {
-            return Ok(());
+        if client.completed_inventory.is_some() {
+            facts.codex_rollouts = client.facts_inventory();
+            facts.codex_provisional_rollouts = None;
+            match client.post_facts(&facts) {
+                Ok(()) => {}
+                Err(Failure::Stopped) => return Ok(()),
+                Err(error) => return Err(error.message()),
+            }
         }
-        facts.codex_rollouts = client.facts_inventory();
-        facts.codex_provisional_rollouts = None;
-        return match client.post_facts(&facts) {
-            Err(Failure::Stopped) => Ok(()),
-            result => result.map_err(Failure::message),
-        };
+        let owner_result = owner_log
+            .as_ref()
+            .map(|(db, targets)| client.push_owner_log(db, targets, hold));
+        let telemetry_result = options
+            .t3_db
+            .as_ref()
+            .map(|db| client.push_t3_telemetry(db, hold));
+        let antigravity_result = options
+            .antigravity
+            .as_ref()
+            .map(|sources| client.push_antigravity_telemetry(&options.sessions, sources, hold));
+        for result in [owner_result, telemetry_result, antigravity_result]
+            .into_iter()
+            .flatten()
+        {
+            match result {
+                Ok(()) | Err(Failure::Stopped) => {}
+                Err(error) => return Err(error.message()),
+            }
+        }
+        return Ok(());
     }
 
     let mut facts = FactsWorker::start(options, hold.share())?;
     let mut backoff = WatchBackoff::default();
     let mut pass = initial_pass;
     let mut last_facts = Instant::now() - FACTS_EVERY;
+    let mut last_t3 = None;
+    let mut last_antigravity = None;
+    let mut last_owner_log_error = None;
     loop {
         if let Err(error) = &pass
             && error.contains("refused the token")
@@ -1892,7 +2570,7 @@ fn push_running(
         }
         // An idle pass made no request, so it cannot prove the receiver
         // resumed accepting appends. Keep the restriction until a real ack.
-        let idle = matches!(&pass, Ok(report) if report.files == 0);
+        let idle = matches!(&pass, Ok((report, false)) if report.files == 0);
         let catchup_pending = pass.is_ok() && client.catchup_pending;
         let messages = if idle && backoff.state.is_some() {
             Vec::new()
@@ -1923,7 +2601,7 @@ fn push_running(
                 .phase = phase;
         }
         if backoff.state.is_none()
-            && let Some(end) = after_pass(pass, stop)
+            && let Some(end) = after_pass(pass.map(|(report, _)| report), stop)
         {
             return end;
         }
@@ -1962,6 +2640,59 @@ fn push_running(
             }
             last_facts = Instant::now();
         }
+        if backoff.state.is_none()
+            && let Some(path) = &options.t3_db
+            && last_t3.is_none_or(|last: Instant| last.elapsed() >= T3_TELEMETRY_EVERY)
+        {
+            last_t3 = Some(Instant::now());
+            match client.push_t3_telemetry(path, hold) {
+                Ok(()) => {}
+                Err(Failure::Stopped) => return Ok(()),
+                Err(failure) => {
+                    let error = failure.message();
+                    if error.contains("refused the token") {
+                        return Err(error);
+                    }
+                    eprintln!("semon push: {error}");
+                }
+            }
+        }
+        if backoff.state.is_none()
+            && let Some(sources) = &options.antigravity
+            && last_antigravity
+                .is_none_or(|last: Instant| last.elapsed() >= ANTIGRAVITY_TELEMETRY_EVERY)
+        {
+            last_antigravity = Some(Instant::now());
+            match client.push_antigravity_telemetry(&options.sessions, sources, hold) {
+                Ok(()) => {}
+                Err(Failure::Stopped) => return Ok(()),
+                Err(failure) => {
+                    let error = failure.message();
+                    if error.contains("refused the token") {
+                        return Err(error);
+                    }
+                    eprintln!("semon push: {error}");
+                }
+            }
+        }
+        if backoff.state.is_none()
+            && let Some((db, targets)) = &owner_log
+        {
+            match client.push_owner_log(db, targets, hold) {
+                Ok(()) => last_owner_log_error = None,
+                Err(Failure::Stopped) => return Ok(()),
+                Err(failure) => {
+                    let error = failure.message();
+                    if error.contains("refused the token") {
+                        return Err(error);
+                    }
+                    if last_owner_log_error.as_ref() != Some(&error) {
+                        eprintln!("semon push: {error}");
+                        last_owner_log_error = Some(error);
+                    }
+                }
+            }
+        }
         let delay = if catchup_pending && backoff.state.is_none() {
             Duration::ZERO
         } else {
@@ -1977,7 +2708,7 @@ fn push_running(
                 return Ok(());
             }
         }
-        pass = client.watch_pass(&options.sessions);
+        pass = client.push_pass(&options.sessions, true, hold);
     }
 }
 
@@ -2229,6 +2960,11 @@ mod tests {
                 credential: Credential::File(self.root.join("token")),
                 sessions: self.options.clone(),
                 stream_cards: false,
+                t3_db: None,
+                antigravity: None,
+                owner_log_targets: None,
+                push_memory: false,
+                push_memory_projects: std::collections::BTreeSet::new(),
                 since: None,
                 max_rate: None,
                 state: self.root.join("state/push.json"),
@@ -2304,6 +3040,45 @@ mod tests {
             server,
             appends,
         }
+    }
+
+    fn memory_receiver(dir: &Path) -> (Receiver, Arc<crate::receiver::Receiver>) {
+        fs::create_dir_all(dir).unwrap();
+        let actual = Arc::new(crate::receiver::Receiver::new(dir).unwrap());
+        let server = Arc::new(Server::http("127.0.0.1:0").unwrap());
+        let port = server.server_addr().to_ip().unwrap().port();
+        let appends = Arc::new(Mutex::new(Vec::<Append>::new()));
+        let (worker, shared, receiver) = (
+            Arc::clone(&server),
+            Arc::clone(&appends),
+            Arc::clone(&actual),
+        );
+        thread::spawn(move || {
+            for mut request in worker.incoming_requests() {
+                let mut body = String::new();
+                let _ = request.as_reader().read_to_string(&mut body);
+                let response = match serde_json::from_str::<Append>(&body) {
+                    Ok(append) if request.url() == "/v1/push/append" => {
+                        shared.lock().unwrap().push(append.clone());
+                        let reply = receiver.append("test-machine", &append);
+                        Response::from_data(reply.body.to_string().into_bytes())
+                            .with_status_code(tiny_http::StatusCode(reply.status))
+                    }
+                    _ => {
+                        Response::from_data(Vec::new()).with_status_code(tiny_http::StatusCode(400))
+                    }
+                };
+                let _ = request.respond(response);
+            }
+        });
+        (
+            Receiver {
+                url: format!("http://127.0.0.1:{port}"),
+                server,
+                appends,
+            },
+            actual,
+        )
     }
 
     fn generation_receiver(
@@ -2435,6 +3210,254 @@ mod tests {
             append_pacing_delay(rate, bytes, started, started + Duration::from_secs(2)),
             Duration::ZERO
         );
+    }
+
+    #[test]
+    fn memory_push_replaces_changed_files_and_publishes_complete_tombstones() {
+        let fixture = Fixture::new();
+        let (receiver, persisted) = memory_receiver(&fixture.root.join("received"));
+        let memory = fixture.root.join("claude/projects/project-a/memory");
+        fs::create_dir_all(&memory).unwrap();
+        fs::write(memory.join("MEMORY.md"), "first version\n").unwrap();
+        fs::write(memory.join("notes.txt"), "ignored\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            fs::write(fixture.root.join("outside.md"), "outside content\n").unwrap();
+            symlink(fixture.root.join("outside.md"), memory.join("linked.md")).unwrap();
+        }
+
+        let disabled = fixture.push_options(&receiver.url);
+        let hold = Hold::new(StateLock::acquire(&disabled.state).unwrap());
+        let mut client = Client::new(&disabled).unwrap();
+        client.push_pass(&disabled.sessions, false, &hold).unwrap();
+        assert_eq!(receiver.len(), 0, "memory is disabled by default");
+        drop(hold);
+
+        let mut empty = fixture.push_options(&receiver.url);
+        empty.push_memory = true;
+        let hold = Hold::new(StateLock::acquire(&empty.state).unwrap());
+        let mut client = Client::new(&empty).unwrap();
+        client.push_pass(&empty.sessions, false, &hold).unwrap();
+        assert_eq!(
+            receiver.len(),
+            0,
+            "an empty project allowlist sends nothing"
+        );
+        drop(hold);
+
+        let mut options = fixture.push_options(&receiver.url);
+        options.push_memory = true;
+        options.push_memory_projects.insert("project-a".into());
+        let mut client = Client::new(&options).unwrap();
+
+        client.push_memory_files().unwrap();
+        let first = receiver.from(0);
+        assert_eq!(first.len(), 2);
+        assert_eq!(first[0].root, "memory");
+        assert_eq!(first[0].path, "claude/project-a/MEMORY.md");
+        assert!(first[0].replace);
+        assert_eq!(first[1].path, "manifest.json");
+        assert_eq!(
+            fs::read(
+                persisted
+                    .machine_dir("test-machine")
+                    .join("memory/claude/project-a/MEMORY.md")
+            )
+            .unwrap(),
+            b"first version\n"
+        );
+        let first_manifest = base64_decode(&first[1].bytes).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&first_manifest).unwrap()["entries"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            fs::read(
+                persisted
+                    .machine_dir("test-machine")
+                    .join("memory/manifest.json")
+            )
+            .unwrap(),
+            first_manifest
+        );
+        assert!(
+            client
+                .state
+                .memory_files
+                .contains_key("claude/project-a/MEMORY.md")
+        );
+
+        client.push_memory_files().unwrap();
+        let unchanged = receiver.from(first.len());
+        assert_eq!(unchanged.len(), 2, "each file and the manifest are probed");
+        assert!(unchanged.iter().all(|append| !append.replace));
+        assert!(
+            !fixture
+                .root
+                .join("received/machines/test-machine/archive")
+                .exists(),
+            "unchanged probes do not create archive entries"
+        );
+
+        fs::write(memory.join("MEMORY.md"), "updated version\n").unwrap();
+        client.push_memory_files().unwrap();
+        let updated = receiver.from(first.len() + unchanged.len());
+        assert_eq!(updated.len(), 2);
+        assert_eq!(updated[0].path, "claude/project-a/MEMORY.md");
+
+        fs::remove_file(memory.join("MEMORY.md")).unwrap();
+        client.push_memory_files().unwrap();
+        let deleted = receiver.from(first.len() + unchanged.len() + updated.len());
+        assert_eq!(deleted.len(), 1);
+        assert!(deleted[0].replace);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&base64_decode(&deleted[0].bytes).unwrap())
+                .unwrap()["entries"]
+                .as_array()
+                .unwrap()
+                .len(),
+            0
+        );
+        client.push_memory_files().unwrap();
+        let empty_unchanged =
+            receiver.from(first.len() + unchanged.len() + updated.len() + deleted.len());
+        assert_eq!(empty_unchanged.len(), 1);
+        assert!(!empty_unchanged[0].replace);
+
+        client.push_memory_projects.clear();
+        let removed_project_start = receiver.len();
+        client.push_memory_files().unwrap();
+        let removed_project = receiver.from(removed_project_start);
+        assert_eq!(removed_project.len(), 1);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(
+                &base64_decode(&removed_project[0].bytes).unwrap()
+            )
+            .unwrap()["entries"]
+                .as_array()
+                .unwrap()
+                .len(),
+            0
+        );
+        let removed_project_count = receiver.len();
+        client.push_memory_files().unwrap();
+        let empty_project_unchanged = receiver.from(removed_project_count);
+        assert_eq!(empty_project_unchanged.len(), 1);
+        assert!(!empty_project_unchanged[0].replace);
+
+        fs::remove_dir_all(fixture.root.join("received/machines/test-machine")).unwrap();
+        let reset_start = receiver.len();
+        client.push_memory_files().unwrap();
+        let repaired = receiver.from(reset_start);
+        assert_eq!(
+            repaired.len(),
+            2,
+            "reset receiver gets a probe and empty manifest"
+        );
+        assert_eq!(repaired[0].path, "manifest.json");
+        assert!(!repaired[0].replace);
+        assert!(repaired[1].replace);
+    }
+
+    #[test]
+    fn memory_push_reconciles_a_reset_receiver_before_reusing_saved_state() {
+        let fixture = Fixture::new();
+        let (receiver, persisted) = memory_receiver(&fixture.root.join("received"));
+        let memory = fixture.root.join("claude/projects/project-a/memory");
+        fs::create_dir_all(&memory).unwrap();
+        fs::write(memory.join("MEMORY.md"), "retained memory\n").unwrap();
+        let mut options = fixture.push_options(&receiver.url);
+        options.push_memory = true;
+        options.push_memory_projects.insert("project-a".into());
+
+        let mut client = Client::new(&options).unwrap();
+        client.push_memory_files().unwrap();
+        assert_eq!(receiver.len(), 2);
+        fs::remove_dir_all(fixture.root.join("received/machines/test-machine")).unwrap();
+        client.push_memory_files().unwrap();
+        let repaired = receiver.from(2);
+        assert_eq!(repaired.len(), 4);
+        assert_eq!(repaired[0].path, "claude/project-a/MEMORY.md");
+        assert!(!repaired[0].replace, "the sender probes the receiver copy");
+        assert_eq!(repaired[1].path, "claude/project-a/MEMORY.md");
+        assert!(repaired[1].replace);
+        assert_eq!(repaired[2].path, "manifest.json");
+        assert!(!repaired[2].replace);
+        assert!(repaired[3].replace);
+        let machine = persisted.machine_dir("test-machine");
+        assert_eq!(
+            fs::read(machine.join("memory/claude/project-a/MEMORY.md")).unwrap(),
+            b"retained memory\n"
+        );
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&fs::read(machine.join("memory/manifest.json")).unwrap())
+                .unwrap();
+        assert_eq!(manifest["entries"][0]["path"], "claude/project-a/MEMORY.md");
+        drop(client);
+        let mut restored = Client::new(&options).unwrap();
+        restored.push_memory_files().unwrap();
+        let after_reload = receiver.from(6);
+        assert_eq!(after_reload.len(), 2);
+        assert!(after_reload.iter().all(|append| !append.replace));
+    }
+
+    #[test]
+    fn memory_push_repairs_partial_loss_and_probes_the_first_4096_bytes() {
+        let fixture = Fixture::new();
+        let (receiver, persisted) = memory_receiver(&fixture.root.join("received"));
+        let memory = fixture.root.join("claude/projects/project-a/memory");
+        fs::create_dir_all(&memory).unwrap();
+        let large = vec![b'x'; HEAD_BYTES + 128];
+        fs::write(memory.join("MEMORY.md"), &large).unwrap();
+        fs::write(memory.join("notes.md"), b"second file\n").unwrap();
+        let mut options = fixture.push_options(&receiver.url);
+        options.push_memory = true;
+        options.push_memory_projects.insert("project-a".into());
+        let mut client = Client::new(&options).unwrap();
+        client.push_memory_files().unwrap();
+        assert_eq!(receiver.len(), 3);
+
+        fs::remove_file(
+            persisted
+                .machine_dir("test-machine")
+                .join("memory/claude/project-a/notes.md"),
+        )
+        .unwrap();
+        client.push_memory_files().unwrap();
+        let repaired = receiver.from(3);
+        assert_eq!(repaired.len(), 4);
+        assert!(repaired[0..2].iter().all(|append| !append.replace));
+        assert_eq!(repaired[2].path, "claude/project-a/notes.md");
+        assert!(repaired[2].replace);
+        assert_eq!(repaired[3].path, "manifest.json");
+        assert!(!repaired[3].replace);
+
+        fs::remove_file(
+            persisted
+                .machine_dir("test-machine")
+                .join("memory/manifest.json"),
+        )
+        .unwrap();
+        client.push_memory_files().unwrap();
+        let manifest_repaired = receiver.from(7);
+        assert_eq!(manifest_repaired.len(), 4);
+        assert!(manifest_repaired[..3].iter().all(|append| !append.replace));
+        assert_eq!(manifest_repaired[3].path, "manifest.json");
+        assert!(manifest_repaired[3].replace);
+
+        client.push_memory_files().unwrap();
+        let large_probe = receiver
+            .from(11)
+            .into_iter()
+            .find(|append| append.path == "claude/project-a/MEMORY.md")
+            .expect("large file probe");
+        assert!(!large_probe.replace);
+        assert_eq!(large_probe.head_sha256, head_sha256(&large));
+        assert_ne!(large_probe.head_sha256, sha256_hex(&large));
     }
 
     #[test]
@@ -2825,6 +3848,173 @@ mod tests {
     }
 
     #[test]
+    fn magpie_receipt_sender_remembers_only_acknowledged_fingerprints() {
+        let fixture = Fixture::new();
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let address = server.server_addr().to_ip().unwrap();
+        let options = fixture.push_options(&format!("http://{address}"));
+        let hold = Hold::new(StateLock::acquire(&options.state).unwrap());
+        let worker = thread::spawn(move || {
+            for (status, expected) in [
+                (507, "one"),
+                (503, "one"),
+                (401, "one"),
+                (403, "one"),
+                (200, "one"),
+                (200, "two"),
+                (200, ""),
+            ] {
+                let mut request = server
+                    .recv_timeout(Duration::from_secs(10))
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(request.url(), "/v1/push/magpie-cache-receipts");
+                let body: serde_json::Value = serde_json::from_reader(request.as_reader()).unwrap();
+                let pairs = if expected.is_empty() {
+                    json!({})
+                } else {
+                    json!({"session": [expected]})
+                };
+                assert_eq!(body, json!({"version": 1, "pairs": pairs}));
+                let reply = if status == 503 {
+                    json!({"code": wire::RECEIVER_REBUILDING})
+                } else {
+                    json!({})
+                };
+                request
+                    .respond(Response::from_string(reply.to_string()).with_status_code(status))
+                    .unwrap();
+            }
+        });
+        let write_receipt = |id: &str| {
+            let line = json!({"session":"session", "response_id":id, "cache_unknown":true});
+            fixture.write("routing/usage.jsonl", line.to_string().as_bytes())
+        };
+        let mut client = Client::new(&options).unwrap();
+        client.magpie_routing_dir = Some(fixture.root.join("routing"));
+        assert!(!client.push_magpie_cache_receipts(&hold).unwrap());
+        let path = write_receipt("one");
+        let mut backoff = WatchBackoff::default();
+        for expected in ["storage full", "receiver rebuilding"] {
+            let error = client
+                .push_pass(&options.sessions, true, &hold)
+                .unwrap_err();
+            backoff.observe(Some(&error));
+            assert_eq!(backoff.state, Some(expected));
+            assert!(client.state.last_magpie_cache_receipts_sha256.is_none());
+        }
+        for status in [401, 403] {
+            let error = client
+                .push_pass(&options.sessions, true, &hold)
+                .unwrap_err();
+            assert!(error.contains(&format!("refused the token ({status})")));
+        }
+        assert!(client.push_magpie_cache_receipts(&hold).unwrap());
+
+        // An in-place, same-size edit with the original mtime is invisible
+        // to the metadata check. Re-parsing here would send the new pair.
+        let modified = fs::metadata(&path).unwrap().modified().unwrap();
+        write_receipt("two");
+        let file = fs::File::open(&path).unwrap();
+        file.set_modified(modified).unwrap();
+        assert!(!client.push_magpie_cache_receipts(&hold).unwrap());
+
+        file.set_modified(UNIX_EPOCH).unwrap();
+        assert!(client.push_magpie_cache_receipts(&hold).unwrap());
+
+        let mut restarted = Client::new(&options).unwrap();
+        restarted.magpie_routing_dir = client.magpie_routing_dir;
+        assert!(!restarted.push_magpie_cache_receipts(&hold).unwrap());
+        fs::remove_file(path).unwrap();
+        assert!(restarted.push_magpie_cache_receipts(&hold).unwrap());
+        assert!(!restarted.push_magpie_cache_receipts(&hold).unwrap());
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn rejected_magpie_receipts_still_send_facts_and_t3_telemetry() {
+        let fixture = Fixture::new();
+        fixture.write(
+            "routing/usage.jsonl",
+            br#"{"session":"session","response_id":"one","cache_unknown":true}"#,
+        );
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let mut options =
+            fixture.push_options(&format!("http://{}", server.server_addr().to_ip().unwrap()));
+        let db_path = fixture.root.join("t3.sqlite");
+        rusqlite::Connection::open(&db_path)
+            .unwrap()
+            .execute_batch(include_str!(
+                "../../../tests/fixtures/compatibility/t3-telemetry.sql"
+            ))
+            .unwrap();
+        options.t3_db = Some(db_path);
+        let hold = Hold::new(StateLock::acquire(&options.state).unwrap());
+        let stop = Stop::new();
+        let mut client = Client::new(&options).unwrap().with_stop(stop.clone());
+        client.magpie_routing_dir = Some(fixture.root.join("routing"));
+        let worker = thread::spawn(move || {
+            for (route, status) in [
+                ("magpie-cache-receipts", 404),
+                ("facts", 200),
+                ("t3-telemetry", 200),
+                ("magpie-cache-receipts", 404),
+                ("facts", 200),
+                ("magpie-cache-receipts", 400),
+                ("facts", 200),
+                ("magpie-cache-receipts", 200),
+                ("facts", 200),
+            ] {
+                let mut request = server
+                    .recv_timeout(Duration::from_secs(10))
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(request.url(), format!("/v1/push/{route}"));
+                io::copy(request.as_reader(), &mut io::sink()).unwrap();
+                request
+                    .respond(Response::from_string("{}").with_status_code(status))
+                    .unwrap();
+            }
+        });
+        for _ in 0..3 {
+            push_running(&options, false, &stop, &hold, &mut client, None).unwrap();
+            assert!(client.warned_missing_magpie_endpoint);
+            assert!(client.state.last_magpie_cache_receipts_sha256.is_none());
+        }
+        assert!(client.state.last_t3_sha256.is_some());
+        push_running(&options, false, &stop, &hold, &mut client, None).unwrap();
+        assert!(client.state.last_magpie_cache_receipts_sha256.is_some());
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn oversized_magpie_receipts_preserve_watch_progress() {
+        let fixture = Fixture::new();
+        let receiver = receiver();
+        let options = fixture.push_options(&receiver.url);
+        let hold = Hold::new(StateLock::acquire(&options.state).unwrap());
+        let mut client = Client::new(&options).unwrap().with_chunk(3);
+        client.magpie_routing_dir = Some(fixture.root.join("routing"));
+        let line = json!({
+            "session":"session",
+            "response_id":"a".repeat(semon_sessions::MAGPIE_CACHE_RECEIPTS_MAX_BYTES),
+            "cache_unknown":true
+        });
+        fixture.write("routing/usage.jsonl", line.to_string().as_bytes());
+        fixture.write(
+            "claude/projects/-work/pending.jsonl",
+            &b"{}\n".repeat(WATCH_BATCHES + 1),
+        );
+
+        let (report, acknowledged) = client.push_pass(&options.sessions, true, &hold).unwrap();
+        assert_eq!(report.files, 1);
+        assert_eq!(report.bytes, (3 * WATCH_BATCHES) as u64);
+        assert!(client.catchup_pending);
+        assert!(!acknowledged);
+        assert!(client.state.last_magpie_cache_receipts_sha256.is_none());
+    }
+
+    #[test]
     fn transient_http_failures_retry_with_bounded_backoff() {
         fn run(
             responses: Vec<Option<u16>>,
@@ -3131,6 +4321,151 @@ mod tests {
     }
 
     #[test]
+    fn drained_watch_bounds_a_stalled_request_and_drains_a_fast_one() {
+        let fixture = Fixture::new();
+        fixture.write("claude/projects/-work/transcript.jsonl", b"hello\n");
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", server.server_addr());
+        let options = fixture.push_options(&url);
+        let stop = Stop::new();
+        let stopped = stop.clone();
+        let (ended, result) = mpsc::channel();
+        let drain_timeout = Duration::from_millis(200);
+        let push = thread::spawn(move || {
+            ended
+                .send(push_until_drained_for(
+                    &options,
+                    true,
+                    &stopped,
+                    drain_timeout,
+                ))
+                .unwrap();
+        });
+
+        let mut request = loop {
+            let request = server
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .expect("push request");
+            if request.method() == &tiny_http::Method::Head {
+                assert_eq!(request.url(), "/v1/push/status");
+                request.respond(Response::empty(405)).unwrap();
+                continue;
+            }
+            if request.url() == "/v1/push/append" {
+                break request;
+            }
+            panic!("unexpected request: {}", request.url());
+        };
+        let mut body = String::new();
+        request.as_reader().read_to_string(&mut body).unwrap();
+        let _: Append = serde_json::from_str(&body).unwrap();
+
+        let started = Instant::now();
+        stop.stop();
+        assert!(matches!(
+            result.recv_timeout(drain_timeout / 2),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ));
+        assert!(
+            matches!(result.recv_timeout(Duration::from_secs(2)), Ok(Ok(()))),
+            "push should return after its drain budget"
+        );
+        assert!(started.elapsed() >= drain_timeout);
+        assert!(started.elapsed() < Duration::from_secs(2));
+        let state_path = fixture.root.join("state/push.json");
+        if state_path.exists() {
+            let state: State = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
+            assert!(
+                state.files.is_empty(),
+                "an unacknowledged request must not advance the durable cursor"
+            );
+        }
+        request.respond(Response::from_string("{}")).unwrap();
+        push.join().unwrap();
+
+        let fixture = Fixture::new();
+        fixture.write("claude/projects/-work/transcript.jsonl", b"hello\n");
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", server.server_addr());
+        let options = fixture.push_options(&url);
+        let stop = Stop::new();
+        let stopped = stop.clone();
+        let (ended, result) = mpsc::channel();
+        let push = thread::spawn(move || {
+            ended
+                .send(push_until_drained_for(
+                    &options,
+                    true,
+                    &stopped,
+                    Duration::from_secs(2),
+                ))
+                .unwrap();
+        });
+        let mut request = loop {
+            let request = server
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .expect("push request");
+            if request.method() == &tiny_http::Method::Head {
+                assert_eq!(request.url(), "/v1/push/status");
+                request.respond(Response::empty(405)).unwrap();
+                continue;
+            }
+            if request.url() == "/v1/push/append" {
+                break request;
+            }
+            panic!("unexpected request: {}", request.url());
+        };
+        let mut body = String::new();
+        request.as_reader().read_to_string(&mut body).unwrap();
+        let append: Append = serde_json::from_str(&body).unwrap();
+        stop.stop();
+        let response_started = Instant::now();
+        let receiver_dir = fixture.root.join("receiver");
+        fs::create_dir_all(&receiver_dir).unwrap();
+        let answer = receiver::Receiver::new(receiver_dir)
+            .unwrap()
+            .append("fixture", &append);
+        request
+            .respond(Response::from_string(answer.body.to_string()).with_status_code(answer.status))
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            match result.recv_timeout(Duration::from_millis(10)) {
+                Ok(Ok(())) => break,
+                Ok(Err(error)) => panic!("push failed: {error}"),
+                Err(mpsc::RecvTimeoutError::Disconnected) => panic!("push result channel closed"),
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if let Some(heartbeat) = server.recv_timeout(Duration::from_millis(10)).unwrap()
+                    {
+                        assert_eq!(heartbeat.method(), &tiny_http::Method::Head);
+                        assert_eq!(heartbeat.url(), "/v1/push/status");
+                        heartbeat.respond(Response::empty(405)).unwrap();
+                    }
+                    assert!(
+                        Instant::now() < deadline,
+                        "push should return after its drain budget"
+                    );
+                }
+            }
+        }
+        assert!(response_started.elapsed() < Duration::from_secs(1));
+        push.join().unwrap();
+        let state: State =
+            serde_json::from_slice(&fs::read(fixture.root.join("state/push.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            state
+                .files
+                .get("claude/projects/-work/transcript.jsonl")
+                .map(|file| file.sent),
+            Some(b"hello\n".len() as u64),
+            "an acknowledged append must advance the durable cursor"
+        );
+    }
+
+    #[test]
     fn watch_limit_backoff_logs_only_transitions_and_recovers() {
         let mut state = WatchBackoff::default();
         let full = "storage is full (used 12 of 20)";
@@ -3430,6 +4765,11 @@ mod sync_status_tests {
                 ..Options::default()
             },
             stream_cards: false,
+            t3_db: None,
+            antigravity: None,
+            owner_log_targets: None,
+            push_memory: false,
+            push_memory_projects: std::collections::BTreeSet::new(),
             since: None,
             max_rate: None,
             state: root.join("push.json"),
@@ -3520,6 +4860,11 @@ mod sync_status_tests {
                 ..Options::default()
             },
             stream_cards: false,
+            t3_db: None,
+            antigravity: None,
+            owner_log_targets: None,
+            push_memory: false,
+            push_memory_projects: std::collections::BTreeSet::new(),
             since: None,
             max_rate: None,
             state: root.join("push.json"),
@@ -3589,6 +4934,11 @@ mod sync_status_tests {
                 ..Options::default()
             },
             stream_cards: false,
+            t3_db: None,
+            antigravity: None,
+            owner_log_targets: None,
+            push_memory: false,
+            push_memory_projects: std::collections::BTreeSet::new(),
             since: None,
             max_rate: None,
             state: root.join("push.json"),
@@ -3622,6 +4972,11 @@ mod sync_status_tests {
             credential: Credential::Memory(Token::new("test-status-token").unwrap()),
             sessions: Options::default(),
             stream_cards: false,
+            t3_db: None,
+            antigravity: None,
+            owner_log_targets: None,
+            push_memory: false,
+            push_memory_projects: std::collections::BTreeSet::new(),
             since: None,
             max_rate: None,
             state: std::env::temp_dir().join("semon-phase-unwritten.json"),

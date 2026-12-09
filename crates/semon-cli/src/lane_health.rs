@@ -17,7 +17,8 @@ const SQL: &str = concat!(
     ), steps AS (
         SELECT s.* FROM fact_step s JOIN family f USING (session_uid)
     ), compactions AS (
-        SELECT c.session_uid, c.compaction_uid, epoch_ms(c.ts) AS ts_ms, c.trigger, c.pre_tokens
+        SELECT c.session_uid, c.compaction_uid, epoch_ms(c.ts) AS ts_ms, c.trigger, c.pre_tokens,
+               false AS infer_pre_tokens
         FROM fact_compaction c JOIN family f USING (session_uid)
     ),\n",
     include_str!("compaction_context.sql"),
@@ -60,6 +61,7 @@ pub(super) fn report(
         .ok_or_else(|| asi_error("store_unavailable", "Analytics unavailable", "store"))?;
     let mut request = Request::new(SQL);
     request.params.push(json!(uid));
+    request.timeout_ms = 5_000;
     let result = query::run(&extension.executable, &store, &request)
         .map_err(|failure| serde_json::to_value(failure).expect("query failure serializes"))?;
     if result.truncated {

@@ -42,42 +42,96 @@ pub(super) fn stall_response(
     let threshold = idle_minutes.saturating_mul(60_000);
     let mut rows: Vec<_> = rows
         .into_iter()
-        .filter_map(|(mut row, recorded_status)| {
-            let last = row["last_activity"].as_i64()?;
-            if since.is_some_and(|since| last < since) || now.saturating_sub(last) < threshold {
-                return None;
-            }
-            let reason = if row["alive"] == false && recorded_status.as_deref() == Some("busy") {
-                StallReason::ProcessGone
-            } else {
-                match row["state"].as_str() {
-                    Some("waiting-question") => StallReason::WaitingQuestion,
-                    Some("working") => StallReason::NoOutput,
-                    Some("ended") => return None,
-                    _ if row["alive"].is_null() && recorded_status.as_deref() == Some("busy") => {
-                        StallReason::NoOutput
-                    }
-                    _ => return None,
-                }
-            };
-            let reason = if reason == StallReason::NoOutput && row["kind"] == "subagent" {
-                StallReason::SubagentUnconfirmed
-            } else {
-                reason
-            };
-            row["stall_reason"] = json!(reason.name());
-            row["idle_ms"] = json!(now.saturating_sub(last));
-            Some(row)
-        })
+        .filter_map(|(row, status)| stalled_row(row, status.as_deref(), since, threshold, now))
         .collect();
+    sort_stalls(&mut rows);
+    json!({"now":now,"idle_minutes":idle_minutes,"rule":STALL_RULE,"stalls":rows})
+}
+
+fn stalled_row(
+    mut row: Value,
+    recorded_status: Option<&str>,
+    since: Option<i64>,
+    threshold: i64,
+    now: i64,
+) -> Option<Value> {
+    let last = row["last_activity"].as_i64()?;
+    if since.is_some_and(|since| last < since) || now.saturating_sub(last) < threshold {
+        return None;
+    }
+    let reason = if row["alive"] == false && recorded_status == Some("busy") {
+        StallReason::ProcessGone
+    } else {
+        match row["state"].as_str() {
+            Some("waiting-question") => StallReason::WaitingQuestion,
+            Some("working") => StallReason::NoOutput,
+            Some("ended") => return None,
+            _ if row["alive"].is_null() && recorded_status == Some("busy") => StallReason::NoOutput,
+            _ => return None,
+        }
+    };
+    let reason = if reason == StallReason::NoOutput && row["kind"] == "subagent" {
+        StallReason::SubagentUnconfirmed
+    } else {
+        reason
+    };
+    row["stall_reason"] = json!(reason.name());
+    row["idle_ms"] = json!(now.saturating_sub(last));
+    Some(row)
+}
+
+pub(crate) fn sort_stalls(rows: &mut [Value]) {
     rows.sort_by(|a, b| {
         a["last_activity"]
             .as_i64()
             .cmp(&b["last_activity"].as_i64())
             .then_with(|| a["id"].as_str().cmp(&b["id"].as_str()))
     });
-    json!({"now":now,"idle_minutes":idle_minutes,"rule":STALL_RULE,"stalls":rows})
 }
+
+/// Read one published source for Manage without hydrating native question bodies.
+pub(crate) fn management_stall_rows(
+    source: &crate::native_evidence::NativeEvidence,
+    key: &str,
+    label: Option<&str>,
+    now: i64,
+) -> Result<Vec<Value>, QueryError> {
+    const IDLE_THRESHOLD_MS: i64 = 60 * 60_000;
+    if source.options.scan_window {
+        return Err(QueryError::invalid(
+            "Catalog summaries require a complete native output window",
+        ));
+    }
+    let mut bytes_left = CATALOG_QUERY_BYTES;
+    let part = source.storage.catalog_query_part(now, &mut bytes_left)?;
+    let rows = part
+        .rows
+        .values()
+        .filter_map(|saved| {
+            let status = saved["recorded_status"].as_str();
+            let mut summary = saved["summary"].clone();
+            qualify_summary_state(&mut summary, status == Some("busy"));
+            let row = stalled_row(summary, status, None, IDLE_THRESHOLD_MS, now)?;
+            Some(json!({
+                "id": row["id"],
+                "source_key": key,
+                "machine": label.map_or_else(|| row["machine"].clone(), |label| json!(label)),
+                "stall_reason": row["stall_reason"],
+                "last_activity": row["last_activity"],
+            }))
+        })
+        .collect();
+    if crate::native_evidence::query_runtime_generation(&source.options)
+        .map_err(|error| QueryError::io(&error))?
+        != part.runtime
+    {
+        return Err(unavailable("Native Catalog changed during the query"));
+    }
+    source.storage.recheck_catalog_query(&part)?;
+    Ok(rows)
+}
+
+const CATALOG_QUERY_BYTES: usize = 8 * 1024 * 1024;
 
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -115,13 +169,19 @@ pub(crate) struct Part {
 fn unavailable(error: impl std::fmt::Display) -> QueryError {
     QueryError::new("unavailable", error.to_string())
 }
-fn generation(db: &Connection) -> Result<String, QueryError> {
-    db.query_row(
-        "SELECT value FROM meta WHERE key='catalog_generation'",
-        [],
-        |row| row.get(0),
-    )
-    .map_err(unavailable)
+fn ready_generation(db: &Connection) -> Result<String, QueryError> {
+    let generation: String = db
+        .query_row(
+            "SELECT value FROM meta WHERE key='catalog_generation'",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(unavailable)?;
+    let ready: bool = db.query_row("SELECT (SELECT value FROM meta WHERE key='catalog_version')=?1 AND COALESCE((SELECT value FROM meta WHERE key='catalog_completeness'),'complete')='complete' AND (SELECT value FROM meta WHERE key='slot_projection_catalog_generation')=?2 AND NOT EXISTS(SELECT 1 FROM session_catalog_invalidations)",rusqlite::params![crate::model::summary::CATALOG_VERSION.to_string(),generation],|row|row.get::<_, Option<bool>>(0)).map_err(unavailable)?.unwrap_or(false);
+    if !ready {
+        return Err(unavailable("Native Catalog publication is incomplete"));
+    }
+    Ok(generation)
 }
 fn open(options: &Options) -> Result<Connection, QueryError> {
     let db = Connection::open_with_flags(
@@ -142,11 +202,7 @@ pub(crate) fn sqlite_read(
     let db = open(options)?;
     db.execute_batch("BEGIN").map_err(unavailable)?;
     crate::events::store::require_current(&db).map_err(unavailable)?;
-    let generation = generation(&db)?;
-    let ready: bool = db.query_row("SELECT (SELECT value FROM meta WHERE key='catalog_version')=?1 AND COALESCE((SELECT value FROM meta WHERE key='catalog_completeness'),'complete')='complete' AND (SELECT value FROM meta WHERE key='slot_projection_catalog_generation')=?2 AND NOT EXISTS(SELECT 1 FROM session_catalog_invalidations)",rusqlite::params![crate::model::summary::CATALOG_VERSION.to_string(),generation],|row|row.get(0)).map_err(unavailable)?;
-    if !ready {
-        return Err(unavailable("Native Catalog publication is incomplete"));
-    }
+    let generation = ready_generation(&db)?;
     let runtime = crate::native_evidence::query_runtime_generation(options)
         .map_err(|error| QueryError::io(&error))?;
     let runtime_observations = crate::native_evidence::RuntimeObservations::new(options);
@@ -382,7 +438,8 @@ pub(crate) fn sqlite_read(
 }
 pub(crate) fn sqlite_recheck(options: &Options, part: &Part) -> Result<(), QueryError> {
     let db = open(options)?;
-    if generation(&db)? != part.generation {
+    db.execute_batch("BEGIN").map_err(unavailable)?;
+    if ready_generation(&db)? != part.generation {
         return Err(unavailable("Native Catalog changed during the query"));
     }
     for (key, expected) in &part.witnesses {
@@ -425,25 +482,7 @@ impl Query {
         now: i64,
     ) -> Result<Value, QueryError> {
         validate_query_call(tool, args)?;
-        self.execute_catalog_at(tool, args, provider, mode, now, true)
-    }
-
-    /// The stalled-session rule over Catalog metadata, without question body hydration.
-    pub(crate) fn catalog_stalls_metadata(
-        &mut self,
-        idle_minutes: u32,
-        now: i64,
-    ) -> Result<Value, QueryError> {
-        let args = json!({"idle_minutes": idle_minutes});
-        validate_query_call("stalls", &args)?;
-        self.execute_catalog_at(
-            "stalls",
-            &args,
-            None,
-            crate::SessionSourceReadMode::LocalThenProvider,
-            now,
-            false,
-        )
+        self.execute_catalog_at(tool, args, provider, mode, now)
     }
 
     fn execute_catalog_at(
@@ -453,7 +492,6 @@ impl Query {
         provider: Option<&CatalogReaderFactory>,
         mode: crate::SessionSourceReadMode,
         now: i64,
-        hydrate_questions: bool,
     ) -> Result<Value, QueryError> {
         #[cfg(test)]
         WORK.with(|work| work.set(Work::default()));
@@ -488,7 +526,7 @@ impl Query {
             .collect::<Result<_, _>>()?;
         let labels = self.source_labels();
         let mut parts = Vec::new();
-        let mut bytes_left = 8 * 1024 * 1024;
+        let mut bytes_left = CATALOG_QUERY_BYTES;
         let mut rows = BTreeMap::new();
         let mut owner = BTreeMap::new();
         let mut edge_ids = BTreeSet::new();
@@ -597,7 +635,6 @@ impl Query {
             .as_array_mut()
             .expect("native answer")
             .iter_mut()
-            .filter(|_| hydrate_questions)
         {
             let Some(question) = row["open_question"]["handoff"].as_str().map(str::to_owned) else {
                 continue;

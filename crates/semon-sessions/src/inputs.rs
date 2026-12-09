@@ -13,7 +13,10 @@
 
 #[cfg(test)]
 thread_local! { pub(crate) static DISCOVERY_ENTRIES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) }; }
-use std::{fs, io, path::PathBuf};
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+};
 
 use crate::Options;
 
@@ -145,6 +148,91 @@ pub(crate) fn codex_rollout_dirs(options: &Options) -> [PathBuf; 2] {
         options.codex_home.join("sessions"),
         options.codex_home.join("archived_sessions"),
     ]
+}
+
+const CODEX_ROLLOUT_SCAN_ENTRIES_PER_ROOT: usize = 16_384;
+
+/// Local filesystem evidence, independent of the published analytics snapshot.
+#[derive(Debug, Default)]
+pub struct CompressedCodexRolloutScan {
+    pub count: usize,
+    pub latest_mtime: Option<chrono::DateTime<chrono::Utc>>,
+    pub limit_reached: bool,
+    /// A directory was refused or a filesystem error prevented inspection.
+    pub incomplete: bool,
+}
+
+/// Check the two Codex rollout roots without opening any rollout files.
+pub fn scan_compressed_codex_rollouts(options: &Options) -> CompressedCodexRolloutScan {
+    let mut scan = CompressedCodexRolloutScan::default();
+    // Ignore trailing separators so metadata checks the home itself.
+    if !inspect_rollout_dir(options.codex_home.components().as_path(), &mut scan) {
+        return scan;
+    }
+    for root in codex_rollout_dirs(options) {
+        let mut remaining = CODEX_ROLLOUT_SCAN_ENTRIES_PER_ROOT;
+        scan_compressed_rollout_dir(&root, 1, &mut remaining, &mut scan);
+        scan.limit_reached |= remaining == 0;
+    }
+    scan
+}
+
+fn inspect_rollout_dir(dir: &Path, scan: &mut CompressedCodexRolloutScan) -> bool {
+    match fs::symlink_metadata(dir) {
+        Ok(metadata) if metadata.is_dir() => true,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+        _ => {
+            scan.incomplete = true;
+            false
+        }
+    }
+}
+
+fn scan_compressed_rollout_dir(
+    dir: &Path,
+    depth: usize,
+    remaining: &mut usize,
+    scan: &mut CompressedCodexRolloutScan,
+) {
+    if !inspect_rollout_dir(dir, scan) {
+        return;
+    }
+    let mut entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(_) => {
+            scan.incomplete = true;
+            return;
+        }
+    };
+    while *remaining > 0 {
+        let Some(entry) = entries.next() else {
+            break;
+        };
+        *remaining -= 1;
+        let Ok((kind, entry)) = entry.and_then(|entry| Ok((entry.file_type()?, entry))) else {
+            scan.incomplete = true;
+            continue;
+        };
+        let name = entry.file_name();
+        if kind.is_dir()
+            && depth + 1 < MAX_DEPTH
+            && *remaining > 0
+            && !crate::sealed::is_seal_dir_name(&name.to_string_lossy())
+        {
+            scan_compressed_rollout_dir(&entry.path(), depth + 1, remaining, scan);
+        } else if kind.is_file()
+            && name
+                .as_encoded_bytes()
+                .strip_suffix(b".jsonl.zst")
+                .is_some_and(|stem| !stem.is_empty())
+        {
+            scan.count += 1;
+            match entry.metadata().and_then(|metadata| metadata.modified()) {
+                Ok(modified) => scan.latest_mtime = scan.latest_mtime.max(Some(modified.into())),
+                Err(_) => scan.incomplete = true,
+            }
+        }
+    }
 }
 
 /// A traversal cursor owned by the native producer. Each step bounds both
@@ -413,6 +501,100 @@ mod discovery_tests {
             fs::remove_dir_all(&self.root).unwrap();
         }
     }
+
+    #[test]
+    fn compressed_codex_rollout_scan_is_quiet_for_missing_or_unrelated_sources() {
+        let fixture = Fixture::new();
+        let missing = scan_compressed_codex_rollouts(&fixture.options);
+        assert_eq!(missing.count, 0);
+        assert_eq!(missing.latest_mtime, None);
+        assert!(!missing.limit_reached);
+        assert!(!missing.incomplete);
+
+        for path in [
+            "codex/sessions/2026/12/rollout.jsonl",
+            "codex/archived_sessions/other.json.zst",
+            "codex/archived_sessions/other.jsonl.zst.tmp",
+            "codex/archived_sessions/.jsonl.zst",
+            "codex/archived_sessions/old.jsonl.seal/part.jsonl.zst",
+            "codex/other.jsonl.zst",
+            "claude/projects/log.jsonl.zst",
+        ] {
+            fixture.write(path);
+        }
+        let scan = scan_compressed_codex_rollouts(&fixture.options);
+        assert_eq!(scan.count, 0);
+        assert_eq!(scan.latest_mtime, None);
+        assert!(!scan.limit_reached);
+        assert!(!scan.incomplete);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn compressed_codex_rollout_scan_refuses_a_symlinked_home() {
+        let mut fixture = Fixture::new();
+        fixture.write("outside/sessions/rollout.jsonl.zst");
+        std::os::unix::fs::symlink(fixture.root.join("outside"), &fixture.options.codex_home)
+            .unwrap();
+
+        for home in ["codex", "codex/"] {
+            fixture.options.codex_home = fixture.root.join(home);
+            let scan = scan_compressed_codex_rollouts(&fixture.options);
+            assert_eq!(scan.count, 0);
+            assert_eq!(scan.latest_mtime, None);
+            assert!(scan.incomplete);
+            assert!(!scan.limit_reached);
+        }
+    }
+
+    #[test]
+    fn compressed_codex_rollout_scan_counts_both_roots_and_reports_newest_mtime() {
+        let fixture = Fixture::new();
+        for (path, timestamp) in [
+            (
+                "codex/sessions/2026/12/rollout-active.jsonl.zst",
+                1_800_000_000,
+            ),
+            (
+                "codex/archived_sessions/rollout-old.jsonl.zst",
+                1_700_000_000,
+            ),
+        ] {
+            fixture.write(path);
+            fs::File::open(fixture.root.join(path))
+                .unwrap()
+                .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(timestamp))
+                .unwrap();
+        }
+        let scan = scan_compressed_codex_rollouts(&fixture.options);
+        assert_eq!(scan.count, 2);
+        assert_eq!(scan.latest_mtime.unwrap().timestamp(), 1_800_000_000);
+        assert!(!scan.limit_reached);
+        assert!(!scan.incomplete);
+    }
+
+    #[test]
+    fn compressed_codex_rollout_scan_bounds_entries_and_depth() {
+        let fixture = Fixture::new();
+        fixture.write("codex/sessions/a.jsonl.zst");
+        fixture.write("codex/sessions/b.jsonl.zst");
+        fixture.write(&format!(
+            "codex/sessions/{}too-deep.jsonl.zst",
+            "nested/".repeat(MAX_DEPTH)
+        ));
+        let root = fixture.options.codex_home.join("sessions");
+        let mut scan = CompressedCodexRolloutScan::default();
+        let mut remaining = 100;
+        scan_compressed_rollout_dir(&root, 1, &mut remaining, &mut scan);
+        assert_eq!(scan.count, 2);
+
+        let mut scan = CompressedCodexRolloutScan::default();
+        let mut remaining = 1;
+        scan_compressed_rollout_dir(&root, 1, &mut remaining, &mut scan);
+        assert_eq!(remaining, 0);
+        assert!(scan.count <= 1);
+    }
+
     #[test]
     fn transport_discovers_compressed_native_logs_without_broadening_mirror_targets() {
         let fixture = Fixture::new();

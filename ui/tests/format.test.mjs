@@ -1,4 +1,5 @@
 import { test } from 'node:test';
+import { authored } from '../format.mjs';
 import assert from 'node:assert/strict';
 import { mkdtemp, mkdir, copyFile, symlink, writeFile, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -108,4 +109,9 @@ test('staged checks preserve partial staging, spaces, renames/deletions and exis
   } finally {
     await rm(root, { recursive: true, force: true });
   }
+});
+
+test('the pinned sheet checker stays outside authored formatting', () => {
+  assert.equal(authored('tests/ui/lib/bottom-sheet.mjs'), false);
+  assert.equal(authored('tests/ui/checks/panel-lifecycle.mjs'), true);
 });

@@ -29,17 +29,32 @@ pub fn read_analytics_namespace(state_dir: &Path) -> Result<Option<String>, Stri
 }
 
 pub(crate) fn read_identity(state_dir: &Path) -> Result<Option<Identity>, Error> {
+    let identity = read_file(state_dir)?;
+    if let Some(manifest) = semon_asi::read_manifest(&state_dir.join("analytics-store"))
+        .map_err(|error| Error::store(error, Stage::Identity))?
+        && identity.as_ref().is_none_or(|identity| {
+            manifest.origin_incarnations.get(&identity.namespace)
+                != Some(&identity.origin_incarnation)
+        })
+    {
+        return Err(Error::new(
+            if identity.is_none() {
+                ErrorKind::InconsistentState
+            } else {
+                ErrorKind::BindingMismatch
+            },
+            Stage::Identity,
+        ));
+    }
+    Ok(identity)
+}
+
+/// Read a producer file independently of the store it publishes to.
+pub(crate) fn read_file(state_dir: &Path) -> Result<Option<Identity>, Error> {
     let path = state_dir.join(ANALYTICS_NAMESPACE_FILE);
     let metadata = match fs::symlink_metadata(&path) {
         Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            if fs::symlink_metadata(state_dir.join("analytics-store/analytics/manifest.json"))
-                .is_ok()
-            {
-                return Err(Error::new(ErrorKind::InconsistentState, Stage::Identity));
-            }
-            return Ok(None);
-        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(_) => return Err(Error::new(ErrorKind::Io, Stage::Identity)),
     };
     if !metadata.is_file() || metadata.len() > 512 {
@@ -67,13 +82,6 @@ pub(crate) fn read_identity(state_dir: &Path) -> Result<Option<Identity>, Error>
     }
     if !valid(&identity.namespace, "origin-") || !valid(&identity.origin_incarnation, "producer-") {
         return Err(Error::new(ErrorKind::InconsistentState, Stage::Identity));
-    }
-    if let Some(manifest) = semon_asi::read_manifest(&state_dir.join("analytics-store"))
-        .map_err(|error| Error::store(error, Stage::Identity))?
-        && manifest.origin_incarnations.get(&identity.namespace)
-            != Some(&identity.origin_incarnation)
-    {
-        return Err(Error::new(ErrorKind::BindingMismatch, Stage::Identity));
     }
     Ok(Some(identity))
 }
@@ -140,9 +148,5 @@ fn random_id(prefix: &str) -> Result<String, Error> {
 }
 
 fn valid(id: &str, prefix: &str) -> bool {
-    id.len() == prefix.len() + 64
-        && id.starts_with(prefix)
-        && id[prefix.len()..]
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
+    semon_asi::store::valid_identity(id, prefix)
 }

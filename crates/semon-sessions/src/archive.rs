@@ -69,6 +69,75 @@ const BUFFER: usize = 1 << 20;
 const MAX_PREFIX_READERS: usize = 16;
 const MAX_PREFIX_DIGESTS: usize = 256;
 
+/// Stored bytes for receiver archive sources whose key belongs to memory.
+/// The source journal maps caller keys to opaque directory names; only those
+/// recorded mappings are followed, and symlinks are never counted.
+pub fn memory_storage_size(dir: &Path) -> u64 {
+    memory_storage_size_for(dir, None)
+}
+
+/// Stored bytes for one memory source, including orphaned files in its
+/// recorded archive directory after an interrupted preservation.
+pub fn memory_source_storage_size(dir: &Path, source: &str) -> u64 {
+    memory_storage_size_for(dir, Some(source))
+}
+
+fn memory_storage_size_for(dir: &Path, source: Option<&str>) -> u64 {
+    if !fs::symlink_metadata(dir).is_ok_and(|meta| meta.is_dir()) {
+        return 0;
+    }
+    let Ok(mut file) = crate::open_input(&dir.join(SOURCES)) else {
+        return 0;
+    };
+    let mut journal = Vec::new();
+    if file.read_to_end(&mut journal).is_err() {
+        return 0;
+    }
+    let mut total = 0u64;
+    let mut seen = std::collections::HashSet::new();
+    for line in journal
+        .split(|byte| *byte == b'\n')
+        .filter(|line| !line.is_empty())
+    {
+        let Ok(record) = serde_json::from_slice::<Record>(line) else {
+            continue;
+        };
+        if !record.source.starts_with("memory/")
+            || source.is_some_and(|source| record.source != source)
+            || record.id.len() != 32
+            || !record
+                .id
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+            || !seen.insert(record.id.clone())
+        {
+            continue;
+        }
+        total = total.saturating_add(storage_tree_size(&dir.join(record.id), 0));
+    }
+    total
+}
+
+fn storage_tree_size(path: &Path, depth: usize) -> u64 {
+    if depth > 32 {
+        return 0;
+    }
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return 0;
+    };
+    if meta.is_file() {
+        return meta.len();
+    }
+    if !meta.is_dir() {
+        return 0;
+    }
+    fs::read_dir(path).map_or(0, |entries| {
+        entries.flatten().fold(0u64, |sum, entry| {
+            sum.saturating_add(storage_tree_size(&entry.path(), depth + 1))
+        })
+    })
+}
+
 /// The standalone archive beside the index cache at `cache`, in the Semon
 /// state directory.
 pub fn standalone_dir(cache: &Path) -> PathBuf {

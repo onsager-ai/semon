@@ -28,6 +28,7 @@ pub struct CopilotUsage {
 pub(crate) struct Index {
     /// Next physical record ordinal for a qualified session-state log.
     pub(crate) next_ordinal: Option<u64>,
+    pub(crate) turn: Option<Turn>,
     pub version: String,
     pub session_id: String,
     pub seen: BTreeSet<String>,
@@ -37,6 +38,100 @@ pub(crate) struct Index {
     pub lifecycle: Option<String>,
     pub first: Option<String>,
     pub last: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct Turn {
+    id: String,
+    interaction: Option<String>,
+    start: u64,
+    abort: Option<u64>,
+    reply: Option<u64>,
+}
+
+impl Index {
+    pub(crate) fn observe_turn(
+        &mut self,
+        record: &Value,
+        offset: u64,
+    ) -> Option<crate::events::warehouse::Fact> {
+        use crate::{TurnPhase, events::warehouse::Fact};
+        let data = &record["data"];
+        let id = field(data, "turnId")
+            .filter(|id| !id.is_empty() && id.len() <= 256 && !id.chars().any(char::is_control));
+        let interaction = field(data, "interactionId");
+        let kind = field(record, "type")?;
+        if kind == "assistant.turn_start" {
+            let Some(id) = id else {
+                return self.turn.take().map(|_| Fact::TurnInvalidated);
+            };
+            let turn = Turn {
+                id: id.to_owned(),
+                interaction: interaction.map(str::to_owned),
+                start: offset,
+                abort: None,
+                reply: None,
+            };
+            let fact = turn.fact(&self.session_id, TurnPhase::Active, None);
+            self.turn = Some(turn);
+            return Some(fact);
+        }
+        let turn = self.turn.as_mut()?;
+        if matches!(
+            kind,
+            "session.start" | "session.resume" | "session.shutdown"
+        ) || (kind == "user.message" && field(data, "content").is_some())
+        {
+            self.turn = None;
+            return Some(Fact::TurnInvalidated);
+        }
+        if interaction.is_some_and(|id| turn.interaction.as_deref() != Some(id)) {
+            return None;
+        }
+        let matches_turn = id == Some(turn.id.as_str());
+        match kind {
+            "abort" if data.get("turnId").is_none() || matches_turn => {
+                turn.abort = Some(offset);
+            }
+            "assistant.message" if matches_turn => {
+                if field(data, "content").is_some_and(|text| !text.trim().is_empty()) {
+                    turn.reply = Some(offset);
+                }
+            }
+            "assistant.turn_end" if matches_turn => {
+                // Copilot can emit turn_end after cancellation. Preserve the
+                // abort and its anchor even when a partial reply precedes it.
+                let (phase, reply) = turn
+                    .abort
+                    .map_or((TurnPhase::Completed, turn.reply), |abort| {
+                        (TurnPhase::Aborted, Some(abort))
+                    });
+                let fact = turn.fact(&self.session_id, phase, reply);
+                self.turn = None;
+                return Some(fact);
+            }
+            _ => {}
+        }
+        None
+    }
+}
+
+impl Turn {
+    fn fact(
+        &self,
+        thread_id: &str,
+        phase: crate::TurnPhase,
+        evidence_offset: Option<u64>,
+    ) -> crate::events::warehouse::Fact {
+        crate::events::warehouse::Fact::Turn {
+            thread_id: thread_id.to_owned(),
+            turn_id: self.id.clone(),
+            interaction_id: self.interaction.clone(),
+            phase,
+            start_offset: self.start,
+            evidence_offset,
+        }
+    }
 }
 
 /// Identity and source location of a persisted usage observation.

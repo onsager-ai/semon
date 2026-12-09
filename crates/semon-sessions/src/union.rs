@@ -396,6 +396,12 @@ impl Extras {
 /// The machines a core serves, each with its key, in order.
 type Views = Vec<(String, Arc<MachineView>)>;
 
+#[derive(Default)]
+pub(crate) struct ManagementStalls {
+    pub(crate) stalls: Option<Vec<Value>>,
+    pub(crate) unready_stall_sources: Vec<Value>,
+}
+
 /// The received machines a core follows, served after its fixed ones.
 struct Received {
     /// How many of the core's views, from the front, are its fixed machines.
@@ -778,10 +784,15 @@ impl ViewerCore {
 
     /// Reuse the receiver's current Catalog owners and return only the fields
     /// needed by the authorized management page.
-    pub(crate) fn management_stalls(&self, now: i64) -> Option<Vec<Value>> {
-        const STALLED_SESSION_IDLE_MINUTES: u32 = 60;
-        let _entered = self.open.enter()?;
-        self.follow().ok()?;
+    pub(crate) fn management_stalls(&self, now: i64) -> ManagementStalls {
+        use crate::query::catalog::{management_stall_rows, sort_stalls};
+
+        let Some(_entered) = self.open.enter() else {
+            return ManagementStalls::default();
+        };
+        if self.follow().is_err() {
+            return ManagementStalls::default();
+        }
         let views = self.views();
         let sources = crate::SessionSources::from_evidence(
             views
@@ -789,27 +800,27 @@ impl ViewerCore {
                 .map(|(key, view)| (key.clone(), view.evidence.clone()))
                 .collect(),
         );
-        let result = crate::query::Query::from_sources(Arc::new(sources))
-            .catalog_stalls_metadata(STALLED_SESSION_IDLE_MINUTES, now);
-        if result.is_err() {
-            for (_, view) in views.iter() {
-                let _ = view.note_catalog_interest();
+        let labels = crate::query::Query::from_sources(Arc::new(sources)).source_labels();
+        let mut stalls = Vec::new();
+        let mut unready_stall_sources = Vec::new();
+        // Catalog keys are source-local, so matching session IDs on different
+        // machines can each contribute a row with their own session address.
+        for ((key, view), (_, label)) in views.iter().zip(labels) {
+            let key = if key.is_empty() { "local" } else { key };
+            let stall_label = (views.len() > 1).then_some(label.as_str());
+            match management_stall_rows(&view.evidence, key, stall_label, now) {
+                Ok(rows) => stalls.extend(rows),
+                Err(_) => {
+                    unready_stall_sources.push(json!({"source_key": key, "machine": label}));
+                    let _ = view.note_catalog_interest();
+                }
             }
         }
-        Some(
-            result.ok()?["stalls"]
-                .as_array()?
-                .iter()
-                .map(|row| {
-                    json!({
-                        "id": row["id"],
-                        "machine": row["machine"],
-                        "stall_reason": row["stall_reason"],
-                        "last_activity": row["last_activity"],
-                    })
-                })
-                .collect(),
-        )
+        sort_stalls(&mut stalls);
+        ManagementStalls {
+            stalls: Some(stalls),
+            unready_stall_sources,
+        }
     }
 
     /// The machines served now.

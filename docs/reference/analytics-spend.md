@@ -1,0 +1,263 @@
+# Analytics spend
+
+`GET /api/analytics/spend` on `semon receive` reports costs from one published
+ASI snapshot. It requires a read bearer in the `Authorization` header.
+Credential query parameters return HTTP 403.
+
+```sh
+semon analytics spend --range 7d --tz Asia/Shanghai --format json
+semon analytics spend --format markdown
+```
+
+With no arguments, the response uses today's UTC calendar date and hourly
+buckets. The response schema is `semon-analytics-spend/v2`.
+
+Canonical UTC requests read snapshots written by the materializer. The
+receiver serves them before the DuckDB worker is ready.
+
+| Request | Snapshot |
+| --- | --- |
+| Bare request or `range=today` with hourly buckets | [today-utc.json](fixtures/spend-v2/today-utc.json) |
+| `range=7d` with daily buckets | [7d-utc.json](fixtures/spend-v2/7d-utc.json) |
+| `range=30d` with daily buckets | [30d-utc.json](fixtures/spend-v2/30d-utc.json) |
+
+Omit `tz` or set it to `UTC`. Omit `granularity` or set it to the default
+shown in the table. Canonical responses send `Cache-Control: max-age=300`,
+`served_from: "published_snapshot"`, and `refresh_interval_seconds: 300`.
+The receiver returns HTTP 503 with `snapshot_uninitialized` when a file has
+yet to be seeded. If a file becomes unreadable or invalid, the receiver serves
+its last good cached copy. Without a good copy it returns HTTP 500 with
+`code: "internal_error"` and `detail: "snapshot_corrupt"`.
+
+Explicit dates, date spans, other timezones, `range=90d`, and nondefault
+granularities use DuckDB and report `served_from: "live_query"`. The receiver
+runs one live spend request at a time and returns HTTP 503 with `store_busy`
+for a competing live spend request. The spend detail and route queries each
+have a 20-second deadline.
+
+`as_of` records the last complete materialization cutoff for the report's
+manifest generation and equals `generated_at_utc`. A live request uses its
+evaluation time when the generation has no matching watermark.
+`evaluated_at` anchors calendar windows and `generated_at` records render
+completion. A published response keeps these values and its windows and
+projections fixed. At serve time `snapshot_age_seconds` counts elapsed whole
+seconds since `as_of` and `stale` becomes true above `stale_after_seconds` (900).
+`overlay_as_of` and `overlay_reason` report external gateway freshness
+independently of materialization.
+
+A clean `semon analytics materialize` pass writes
+`analytics/materialize-watermark.json` alongside the ASI manifest. Quiet
+passes advance that record without replacing Parquet files. With an
+`asi-query` build, `semon analytics materialize --watch` writes the three files
+under `analytics/published/spend/` at startup once the watermark matches, then
+every 300 seconds and at UTC hour rollover. For standalone seeding,
+run one unbounded `semon analytics materialize
+--publish-spend` with the same cache and machine-selection arguments as the
+watch service. Spend publication uses the receiver's local quota cache.
+
+For a binary cutover, run `scripts/deploy_verify.py --seed-first` with the
+analytics store and a verified rollback pin. The verifier waits for the
+materializer to publish all three snapshots before restarting the receiver.
+After restart, it polls `/api/analytics/checkpoints` until
+`queryWorkerReady` is `true`; only then does it make the single cold canonical
+`/api/analytics/spend` request, run the receive-route verification, and take
+five dedicated repeat reads. This keeps the cold disk read separate from
+DuckDB query-worker startup inside the shared receiver cgroup. The default
+acceptance limits are a cold read below 250 ms
+(`--spend-cold-budget-ms 250`), a warm median below 10 ms
+(`--spend-warm-p50-budget-ms 10`), and cold CPU at most 20 ms
+(`--spend-cold-cpu-budget-ms 20`). Missing CPU measurement fails with this
+default CPU budget. For untimed backfill or cursor-migration rollouts,
+`--no-spend-budgets` disables all three thresholds while still measuring and
+reporting cold and repeat reads; it requires `--seed-first` and conflicts with
+individual spend budget options. CPU time comes from `cpu.stat` for the whole
+receiver cgroup, so it includes other receiver work during the measurement;
+it is reported on success and failure. All measured cold and repeat-read fields
+remain in the failure report after rollback.
+With `--no-spend-budgets`, the cold read uses `--probe-timeout` instead of
+`--cold-spend-timeout`.
+
+A canonical read arriving during roughly the first four seconds after a
+receiver restart can take about 200 ms while the DuckDB query worker boots
+inside the shared cgroup CPU quota. This is a known startup cost, not a defect.
+The verifier waits for `queryWorkerReady` before measuring its cold read to
+keep that startup cost out of the cold disk-read measurement.
+
+Releases that bump persisted cursor versions, such as a `CURSOR_VERSION` change
+that triggers a one-time telemetry backfill, need a longer seed deadline. Set
+`--seed-timeout-secs 600` for those releases.
+
+The verifier reports the cold timing, the minimum, median, and maximum of five
+repeat reads, the publication log entry, and the installed SHA-256. Set
+`CANDIDATE_SHA256` and
+`ROLLBACK_SHA256` to the verified digests before running the command.
+
+```sh
+python3 scripts/deploy_verify.py \
+  --base-url https://example.org --token-file /srv/semon/read.token \
+  --binary /srv/semon/bin/semon --candidate /srv/semon/bin/semon-candidate \
+  --rollback /srv/semon/bin/semon-rollback \
+  --expected-candidate-sha256 "$CANDIDATE_SHA256" \
+  --expected-rollback-sha256 "$ROLLBACK_SHA256" \
+  --seed-first --analytics-store /srv/semon/analytics-store \
+  --exclude-machine machine-0000000000000001
+```
+
+Repeat `--exclude-machine` to omit additional received machine enrollments
+from materialization without deleting their files. The seed service must
+already use `--machines`. The default seed unit is
+`semon-materialize-daemon.service`. Use `--seed-unit` for a different user
+service or `--seed-timeout-secs` to change the 360-second deadline. With
+exclusions or environment settings, the verifier updates the seed unit's
+`70-spend-snapshots.conf` user drop-in as needed. If cutover fails, it restores
+the drop-in and binary and restarts both units.
+
+The linked golden envelopes use synthetic usage for a complete and a partial
+UTC hour. Their `payload` conforms to the
+[v2 additions JSON Schema](schemas/analytics-spend-v2-additions.schema.json).
+See the [publication design](../design/published-spend-snapshots.md) for file
+layout and rollout verification.
+
+| Query parameter | Accepted values |
+| --- | --- |
+| `range` | `today`, `7d`, `30d`, or `90d`. The final date is today in the requested timezone. |
+| `date` | One calendar date in `YYYY-MM-DD` format. |
+| `from`, `to` | An inclusive span of 1 to 90 calendar dates in `YYYY-MM-DD` format. Supply both. |
+| `granularity` | `hour` or `day`. Defaults to hourly for spans up to two days. Hourly spans can cover up to seven days. |
+| `tz` | `UTC`, an IANA timezone such as `Asia/Shanghai`, or a signed offset in `HH:MM` format. Encode a leading plus as `%2B` in an HTTP query. |
+
+Use one of `range`, `date`, or `from` and `to`. Invalid or repeated parameters
+return HTTP 400 with `invalid_argument`. Named timezones use the host IANA
+database and `zdump`. Hour labels include their UTC offset so the two hours
+during a fall transition have distinct labels.
+
+The `window` contains the requested calendar interval and the immediately
+preceding interval of the same number of calendar dates. Both include ASI
+estimates and token counts. `window.buckets` lists elapsed buckets in
+chronological order and marks the in-progress bucket `partial`.
+`window.by_scope` and `window.by_harness_model` include
+`prior_exact_usd` for comparisons across the two intervals. For `range=today`,
+`window.prior_comparable` and `prior_exact_usd` cover yesterday from local
+midnight through the same elapsed time since local midnight as `as_of`, capped
+at today's local midnight across daylight-saving transitions. Multi-day ranges and explicit
+dates compare full prior calendar intervals. Daily averages on window rows use
+the seven calendar dates immediately before the requested interval.
+
+The top-level totals, hourly and daily history, completeness, and Antigravity
+quota retain their UTC definitions. Top-level scope, model, route, coverage,
+billing, and digest rows use UTC today and the preceding seven completed UTC
+dates.
+
+Each spend total declares its `window` with `kind`, `tz`, `start`, `end`, and
+`as_of`. The three rolling windows (`24h`, `7d`, and `30d`) end at `as_of`.
+The calendar totals are `today`, `same_time_yesterday`, and `prev_7d`. The
+last covers the seven completed UTC dates and reports `days: 7` and a
+`daily_avg` calculated across all seven days, including days with no usage.
+The top-level calendar window resolves its start and end in the requested
+timezone and clips the end to `as_of`. Bounds are rendered as UTC timestamps.
+
+`verified_usd` sums exact metered spend. `estimate_usd` sums the metered proxy
+and subscription list-price parts of `estimate_components`. `combined_usd`
+adds the verified and estimated amounts. The cache-unknown range is separate.
+Some estimates come from digest rates when catalog pricing is absent. Counts
+for unpriced steps and tokens still use catalog and override pricing.
+`pricing_coverage.*.by_method.exact` also includes catalog-priced subscription
+turns. Use `verified_usd` for the verified metered amount.
+
+`hourly_attribution` lists every elapsed UTC hour of today, independent of the
+requested calendar window. Empty hours have zero costs and counts. The
+in-progress hour ends at `as_of` and has `partial: true`. Each hour includes
+up to five observed scope and model rows ordered by combined point spend, the
+upper cache-unknown bound, and token count, all descending. Scope keys,
+harness, and model break ties in ascending order.
+
+Spend totals and buckets expose three fields for usage with an unknown cache split.
+`cache_unknown_usd_range` is a two-value USD band from cached to uncached input
+pricing. Its endpoints are rounded to 12 decimal places. The range is null
+when no matching usage has rates for both endpoints. The endpoints cover only
+usage with those rates. `cache_unknown_tokens` and `cache_unknown_steps` count
+all cache-unknown usage, including rows without rates, and are zero when absent.
+These fields also appear on scope, scope/model, harness/model, and route rows.
+
+`metered_exact_plus_proxy_usd` includes exact metered spend and point proxies
+for usage with a known cache split. `exact_plus_proxy_usd` also includes
+`antigravity_list_usd`. Both omit the 50/50 cache-unknown midpoint. On
+breakdown and route rows, `usd_est` also retains point estimates for usage
+with a known cache split and is null for cache-unknown-only usage. The
+`usd_range` field on those rows is an alias of `cache_unknown_usd_range`.
+
+`by_scope` and `window.by_scope` group spend by observed facts. Each key is a
+string or null when the fact is unavailable.
+
+| Key | Value |
+| --- | --- |
+| `host` | Lowercase observed hostname from the origin-to-host map. |
+| `workspace` | Matched T3 root thread's workspace, then the matched thread's workspace, then the native session's working directory from its origin index. |
+| `repo` | Lowercase canonical ASI repository key, for example `github.com/owner/repo` or an opaque `local-…` key. Semon preserves the host and path components of remote keys. The native session or usage fact takes precedence over a matched T3 thread's key. An empty or unknown key is null. |
+| `thread_id` | Recorded root T3 thread ID when the session or turn matches a thread on the unique observed host. When the source has no resolved root, Semon uses the matched thread ID. Standalone sessions have null. |
+
+Each scope row includes `lane` (the configured `LaneMap` result, or null when
+unattributed), `exact_usd`, `metered_exact_usd`,
+`metered_exact_plus_proxy_usd`, `antigravity_list_usd`, `exact_plus_proxy_usd`,
+`total_tokens`, `unpriced_tokens`, `priced_steps`, `unpriced_steps`, `usd_est`,
+`usd_range`, and `prev_7d_daily_avg_usd`. Scopes with usage only in a comparison
+period are included with zero current counts and null current estimates. Scope
+totals sum to UTC today for `by_scope` and to the requested interval for
+`window.by_scope`.
+
+`by_scope_model` groups UTC today's usage by the four scope keys plus `harness`
+and `model`. The root thread ID in all three breakdowns lets Ostrom's roster attribute delegated worker spend to its owning Manager thread. Each row includes `total_tokens`, `unpriced_tokens`, `usd_est`, and
+`usd_range`. Rows are ordered by descending estimate with nulls last, then by
+descending band upper endpoint, descending token count, and ascending scope,
+harness, and model. Scope and harness/model breakdowns retain their key order.
+
+For spend, task and communication analytics, set `SEMON_PEERS_FILE` to the absolute
+path of an operator-managed peer registry before starting `semon receive`.
+An explicitly configured lane map takes precedence. The pricing digest script
+also accepts `SEMON_PEERS_FILE`, with `--peers-file` taking precedence.
+
+`billing_headline` separates metered harness API costs, recorded monthly plans,
+and subscription usage valued at list rates. Cache-unknown usage stays outside
+the digest projection ratio. `digest.markdown_lines` shows its cost band in a
+separate line in the CLI's Markdown output. Its top drivers are the three
+highest-ranked `by_scope_model` rows, labelled with the observed repository,
+workspace, or host when available, followed by the harness and model.
+
+Magpie usage and quotas share a 60-second cache. The receiver starts a
+background fetch on the first lookup for a snapshot's UTC day and serves
+the ASI report while the fetch runs. An expired same-day lookup uses the last
+gateway sample while refreshing. The spend CLI waits for its first fetch.
+Set `SEMON_NO_MAGPIE=1` to
+disable the lookup. `SEMON_MAGPIE_URL` and `SEMON_MAGPIE_QUOTAS_URL` override the
+HTTPS endpoints. The quota endpoint must share the usage endpoint's origin. The
+default read-header file is `~/.config/magpie/semon-read.hdr`. An alternate usage
+origin requires `SEMON_MAGPIE_HEADER_FILE`. ASI totals and subscription estimates
+remain available during a Magpie outage. Missing metered cash stays null and
+unavailable quota headroom is an empty array. Set `SEMON_ANTIGRAVITY_PLAN_USD`
+on the materializer and receiver to override the recorded monthly Google AI
+Ultra price for both published and live reports.
+
+The root `overlay_as_of` reports when the applied gateway sample was fetched.
+`overlay_reason` is null for a complete sample and otherwise reports
+`refreshing`, `unavailable`, or `unconfigured` with a null timestamp.
+
+## v2 changelog
+
+- Fixed `window.prior_comparable` and `prior_exact_usd` for `range=today`, which
+  previously covered the full 24-hour calendar day of yesterday by mistake.
+  They now cover yesterday from local midnight through the same elapsed time
+  since local midnight as `as_of`, capped at today's local midnight across DST
+  transitions. The `semon-analytics-spend/v2` schema is unchanged.
+- Spend periods and buckets use half-open `[start, end)` membership. An event
+  exactly at the start is included, and an event exactly at the end is
+  excluded. At an exact hour boundary, the next zero-length bucket is omitted.
+- Added declared windows, the seven-day baseline, verified and estimated
+  amounts, UTC-hour attribution, and freshness metadata. Priced gateway alias
+  rows are counted as proxies in pricing coverage.
+
+- Canonical UTC routes serve materialized snapshots with fixed report clocks.
+  Freshness age and gateway overlay state are evaluated when the receiver
+  serves the report.
+
+Thread-level separated spend and diagnostic task windows are documented in
+[Analytics tasks](analytics-tasks.md).

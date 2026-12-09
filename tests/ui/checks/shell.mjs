@@ -1,6 +1,7 @@
 // The gallery is inserted into a document loaded from the viewer's origin so its absolute asset paths, CSP, and fonts
 // are exercised exactly as they are for an ordinary page served beside the viewer.
 import fs from 'node:fs';
+import { assertModalBottomSheet } from '../lib/bottom-sheet.mjs';
 import path from 'node:path';
 import { ENV, reporter, served, contrastOf } from '../lib.mjs';
 
@@ -1170,6 +1171,35 @@ export default async function shellCheck(browser) {
               JSON.stringify(shortDetailsTargets),
           );
           await page.click('#details-sheet [data-close]');
+          await assertModalBottomSheet(page, {
+            name: 'Embedding shell details',
+            sheet: 'dialog#details-sheet',
+            open: () =>
+              page.evaluate(() => document.querySelector('[data-open="details-sheet"]').click()),
+            close: () => page.click('#details-sheet [data-close]'),
+          });
+          for (const dismissal of ['native', 'escape', 'cancel']) {
+            await page.click('[data-open="details-sheet"]');
+            if (dismissal === 'escape') await page.keyboard.press('Escape');
+            else
+              await page.evaluate((dismissal) => {
+                const dialog = document.getElementById('details-sheet');
+                if (dismissal === 'native') dialog.close();
+                else dialog.dispatchEvent(new Event('cancel', { cancelable: true }));
+              }, dismissal);
+            await page.waitForFunction(
+              () =>
+                !document.getElementById('details-sheet').open &&
+                !document.documentElement.classList.contains('ui-sheet-open') &&
+                !document.querySelector('#details-sheet [data-ui-sheet-handle]'),
+            );
+            r.expect(
+              await page
+                .locator('[data-open="details-sheet"]')
+                .evaluate((node) => document.activeElement === node),
+              key + ' ' + dismissal + ' sheet dismissal lost trigger focus',
+            );
+          }
 
           await page.click('[data-copy]');
           await page.waitForFunction(() =>

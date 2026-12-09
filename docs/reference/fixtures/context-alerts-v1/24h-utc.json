@@ -1,0 +1,185 @@
+{
+  "schema_version": 1,
+  "manifest_generation": 1,
+  "as_of": "2026-01-02T12:00:00.000Z",
+  "evaluated_at": "2026-01-02T12:00:05.000Z",
+  "generated_at": "2026-01-02T12:00:06.000Z",
+  "payload": {
+    "schema": "semon-analytics-context-alerts/v1",
+    "asi_schema_version": 10,
+    "as_of": "2026-01-02T12:00:00.000Z",
+    "evaluated_at": "2026-01-02T12:00:05.000Z",
+    "generated_at": "2026-01-02T12:00:06.000Z",
+    "snapshot_age_seconds": 6,
+    "stale": false,
+    "stale_after_seconds": 900,
+    "refresh_interval_seconds": 300,
+    "served_from": "published_snapshot",
+    "window": {
+      "kind": "rolling",
+      "tz": "UTC",
+      "range": "24h",
+      "start": "2026-01-01T12:00:00.000Z",
+      "end": "2026-01-02T12:00:00.000Z"
+    },
+    "thresholds": {
+      "high_context_tokens": 100000,
+      "critical_context_tokens": 272000,
+      "storm_count": 3,
+      "storm_window_seconds": 900
+    },
+    "summary": {
+      "alerting_sessions": 2,
+      "high_context_sessions": 1,
+      "critical_context_sessions": 1,
+      "storm_sessions": 1,
+      "early_compactions": 2,
+      "compactions": 5
+    },
+    "coverage": {
+      "claude": {
+        "context_measurement": "response",
+        "compaction_detection": "recorded",
+        "observed_sessions": 1
+      },
+      "codex": {
+        "context_measurement": "receipt_qualified_response",
+        "compaction_detection": "recorded",
+        "observed_sessions": 1
+      },
+      "antigravity": {
+        "context_measurement": "turn_totals_only",
+        "compaction_detection": "unavailable",
+        "observed_sessions": 1
+      },
+      "copilot": {
+        "context_measurement": "unavailable",
+        "compaction_detection": "recorded",
+        "observed_sessions": 1
+      }
+    },
+    "sessions": [
+      {
+        "session_uid": "example-codex",
+        "host": "example-override",
+        "harness": "codex",
+        "thread_id": "Example-Child",
+        "latest_context_tokens": 272000,
+        "peak_context_tokens": 272000,
+        "latest_context_at": "2026-01-02T11:30:00.000Z",
+        "alert_reasons": [
+          "critical_context"
+        ],
+        "compaction_count": 1,
+        "last_compaction": {
+          "compaction_uid": "c-codex",
+          "session_uid": "example-codex",
+          "host": "example-override",
+          "thread_id": "Example-Child",
+          "occurred_at": "2026-01-02T11:15:00.000Z",
+          "trigger": null,
+          "pre_tokens": 200000,
+          "pre_tokens_source": "preceding_step",
+          "post_refill_tokens": 272000,
+          "early": false,
+          "storm": false
+        }
+      },
+      {
+        "session_uid": "example-claude",
+        "host": "example-host",
+        "harness": "claude",
+        "thread_id": "claude-thread",
+        "latest_context_tokens": 100000,
+        "peak_context_tokens": 240000,
+        "latest_context_at": "2026-01-02T11:58:00.000Z",
+        "alert_reasons": [
+          "high_context",
+          "compaction_storm",
+          "early_compaction"
+        ],
+        "compaction_count": 3,
+        "last_compaction": {
+          "compaction_uid": "c-c",
+          "session_uid": "example-claude",
+          "host": "example-host",
+          "thread_id": "claude-thread",
+          "occurred_at": "2026-01-02T11:55:00.000Z",
+          "trigger": "auto",
+          "pre_tokens": 90000,
+          "pre_tokens_source": "recorded",
+          "post_refill_tokens": 130000,
+          "early": true,
+          "storm": true
+        }
+      }
+    ],
+    "compactions": [
+      {
+        "compaction_uid": "c-c",
+        "session_uid": "example-claude",
+        "host": "example-host",
+        "thread_id": "claude-thread",
+        "occurred_at": "2026-01-02T11:55:00.000Z",
+        "trigger": "auto",
+        "pre_tokens": 90000,
+        "pre_tokens_source": "recorded",
+        "post_refill_tokens": 130000,
+        "early": true,
+        "storm": true
+      },
+      {
+        "compaction_uid": "c-b",
+        "session_uid": "example-claude",
+        "host": "example-host",
+        "thread_id": "claude-thread",
+        "occurred_at": "2026-01-02T11:45:00.000Z",
+        "trigger": "auto",
+        "pre_tokens": 110000,
+        "pre_tokens_source": "recorded",
+        "post_refill_tokens": 130000,
+        "early": true,
+        "storm": true
+      },
+      {
+        "compaction_uid": "c-a",
+        "session_uid": "example-claude",
+        "host": "example-host",
+        "thread_id": "claude-thread",
+        "occurred_at": "2026-01-02T11:40:00.000Z",
+        "trigger": "auto",
+        "pre_tokens": 120000,
+        "pre_tokens_source": "recorded",
+        "post_refill_tokens": 130000,
+        "early": false,
+        "storm": true
+      },
+      {
+        "compaction_uid": "c-codex",
+        "session_uid": "example-codex",
+        "host": "example-override",
+        "thread_id": "Example-Child",
+        "occurred_at": "2026-01-02T11:15:00.000Z",
+        "trigger": null,
+        "pre_tokens": 200000,
+        "pre_tokens_source": "preceding_step",
+        "post_refill_tokens": 272000,
+        "early": false,
+        "storm": false
+      },
+      {
+        "compaction_uid": "c-copilot",
+        "session_uid": "example-copilot",
+        "host": "example-host",
+        "thread_id": null,
+        "occurred_at": "2026-01-02T11:15:00.000Z",
+        "trigger": "manual",
+        "pre_tokens": null,
+        "pre_tokens_source": "unknown",
+        "post_refill_tokens": null,
+        "early": false,
+        "storm": false
+      }
+    ]
+  }
+}

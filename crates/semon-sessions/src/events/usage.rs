@@ -42,18 +42,20 @@ pub(crate) struct MessageUsage {
 
 /// Per-message facts used only for price calculation.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub(crate) struct BillingUsage {
-    pub(crate) input: u64,
-    pub(crate) output: u64,
-    pub(crate) cache_read: u64,
-    pub(crate) cache_write_5m: u64,
-    pub(crate) cache_write_1h: u64,
-    pub(crate) web_search_requests: u64,
-    pub(crate) speed: Option<String>,
-    pub(crate) service_tier: Option<String>,
-    pub(crate) prompt_size: u64,
-    pub(crate) timestamp: Option<i64>,
-    pub(crate) split_unknown: bool,
+pub struct BillingUsage {
+    pub input: u64,
+    pub output: u64,
+    pub cache_read: u64,
+    pub cache_write_5m: u64,
+    pub cache_write_1h: u64,
+    pub web_search_requests: u64,
+    pub speed: Option<String>,
+    pub service_tier: Option<String>,
+    pub prompt_size: u64,
+    pub timestamp: Option<i64>,
+    pub split_unknown: bool,
+    #[serde(default)]
+    pub cache_unknown: bool,
 }
 
 /// One Codex cumulative `token_count` event converted to the delta since the

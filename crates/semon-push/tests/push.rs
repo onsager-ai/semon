@@ -275,6 +275,8 @@ struct Received {
     discover_source: Option<(PathBuf, String)>,
     move_source: Option<(String, PathBuf, PathBuf)>,
     facts: Option<Facts>,
+    t3_supported: bool,
+    t3_bodies: Vec<String>,
     hang_facts: bool,
     prepared_facts: Option<Facts>,
     appends: u64,
@@ -391,6 +393,11 @@ fn receiver() -> Receiver {
             } else if url == "/v1/push/facts" {
                 shared.lock().unwrap().facts = serde_json::from_str(&body).ok();
                 json_response(200, json!({}))
+            } else if url == "/v1/push/t3-telemetry" {
+                let mut received = shared.lock().unwrap();
+                received.t3_bodies.push(body.clone());
+                let status = if received.t3_supported { 200 } else { 404 };
+                json_response(status, json!({}))
             } else if url == "/v1/push/status" && shared.lock().unwrap().status_cookie_gate {
                 json_response(401, json!({"error":"session_required"}))
             } else if url == "/v1/push/status" && shared.lock().unwrap().status_supported {
@@ -613,6 +620,11 @@ impl Home {
             credential: Credential::File(self.root.join("token")),
             sessions: self.options.clone(),
             stream_cards: false,
+            t3_db: None,
+            antigravity: None,
+            owner_log_targets: None,
+            push_memory: false,
+            push_memory_projects: std::collections::BTreeSet::new(),
             since: None,
             max_rate: None,
             state: self.root.join("state/push.json"),
@@ -625,6 +637,58 @@ impl Home {
 }
 
 const LOG: &str = "claude/projects/-work/lane.jsonl";
+
+#[test]
+fn push_t3_telemetry_retries_after_receiver_upgrade_and_skips_unchanged_snapshots() {
+    use semon_push::wire::{T3_TELEMETRY_VERSION, T3TelemetryPush};
+
+    let home = Home::new();
+    let receiver = receiver();
+    let path = home.root.join("t3.sqlite");
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch(include_str!(
+        "../../../tests/fixtures/compatibility/t3-telemetry.sql"
+    ))
+    .unwrap();
+    let options = PushOptions {
+        t3_db: Some(path),
+        ..home.push_options(&receiver.url)
+    };
+
+    semon_push::push(&options, false).unwrap();
+    {
+        let mut received = receiver.state.lock().unwrap();
+        assert_eq!(received.t3_bodies.len(), 1, "old receiver returned 404");
+        assert!(received.facts.is_some());
+        received.t3_supported = true;
+    }
+    semon_push::push(&options, false).unwrap();
+    semon_push::push(&options, false).unwrap();
+    {
+        let received = receiver.state.lock().unwrap();
+        assert_eq!(
+            received.t3_bodies.len(),
+            2,
+            "the next process reused the saved digest"
+        );
+        for body in &received.t3_bodies {
+            assert!(!body.contains("PRIVATE_FIXTURE_BODY"));
+            let payload: T3TelemetryPush = serde_json::from_str(body).unwrap();
+            assert_eq!(payload.version, T3_TELEMETRY_VERSION);
+            assert!(payload.observed_at_ms > 0);
+            assert_eq!(payload.snapshot.interactions.len(), 4);
+            assert_eq!(payload.snapshot.waits.len(), 8);
+            assert_eq!(payload.snapshot.runs.len(), 15);
+        }
+    }
+    db.execute(
+        "DELETE FROM orchestration_v2_projection_messages WHERE message_id = 'web'",
+        [],
+    )
+    .unwrap();
+    semon_push::push(&options, false).unwrap();
+    assert_eq!(receiver.state.lock().unwrap().t3_bodies.len(), 3);
+}
 
 fn line(text: &str) -> String {
     json!({"type":"user","timestamp":"2026-09-24T00:00:00Z","sessionId":"lane","message":{"role":"user","content":text}}).to_string() + "\n"

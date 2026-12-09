@@ -7,6 +7,7 @@ import * as prettier from 'prettier';
 const root = fileURLToPath(new URL('..', import.meta.url));
 // Byte-contract fixture JSON, generated assets, docs and vendored sources are outside this scope.
 export function authored(path) {
+  if (path === 'tests/ui/lib/bottom-sheet.mjs') return false; // Pinned upstream bytes.
   return /^(ui\/(src\/.*\.tsx?|tests\/.*\.mjs|[^/]+\.(mjs|json))|tests\/ui\/.*\.mjs)$/.test(path);
 }
 export async function checkFiles(staged = false, write = false) {

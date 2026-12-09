@@ -71,7 +71,7 @@ for (const width of [390, 1280])
             ? contract.outputFiles[0].text
             : route.request().url().endsWith('/production.js')
               ? production
-              : '<!doctype html><button id="lead-btn">Drawer</button><aside id="sidebar"><button id="drawer-close">Close</button></aside><div id="scrim"></div><div id="main"></div><div id="topbar"></div><code id="source">literal &lt;img&gt;</code><button data-copy="source">Copy</button><form data-confirm="confirm"><button type="submit">Submit</button></form><dialog id="confirm"><button value="cancel">Cancel</button><button value="confirm">Confirm</button></dialog><span data-poll="/ready"></span><script src="/contract.js"></script>',
+              : '<!doctype html><button id="lead-btn">Drawer</button><aside id="sidebar"><button id="drawer-close">Close</button></aside><div id="scrim"></div><div id="main"></div><div id="topbar"></div><code id="source">literal &lt;img&gt;</code><button data-copy="source">Copy</button><form data-confirm="confirm"><button type="submit">Submit</button></form><dialog class="sheet" id="confirm"><button value="cancel">Cancel</button><button value="confirm">Confirm</button></dialog><span data-poll="/ready"></span><script src="/contract.js"></script>',
         }),
       );
       await page.goto('http://native.test/');
@@ -81,11 +81,20 @@ for (const width of [390, 1280])
       const result = await page.evaluate(async (width) => {
         const base = resources();
         const outcomes = [];
+        const sheetState = (open) => {
+          if (
+            document.documentElement.classList.contains('ui-sheet-open') !== (open && width < 760)
+          )
+            throw new Error('native sheet scroll lock mismatch');
+          if (document.querySelectorAll('[data-ui-sheet-handle]').length !== Number(open))
+            throw new Error('native sheet handle lifecycle mismatch');
+        };
         for (const remount of [false, true]) {
           let owner = NativeShell.mountNativeShell();
           const form = document.querySelector('form');
           const dialog = document.getElementById('confirm');
           form.requestSubmit();
+          sheetState(true);
           // Deliver the real queued close after reopening, before clicking Cancel.
           await new Promise((resolve, reject) => {
             const closed = () => {
@@ -93,6 +102,7 @@ for (const width of [390, 1280])
               try {
                 if (!dialog.open) throw new Error('confirmation was not reopened');
                 document.querySelector('[value="cancel"]').click();
+                sheetState(false);
                 if (dialog.open) throw new Error('queued close detached the reopened confirmation');
                 resolve();
               } catch (error) {
@@ -105,6 +115,7 @@ for (const width of [390, 1280])
             form.requestSubmit();
           });
           owner.destroy();
+          sheetState(false);
           outcomes.push(resources());
         }
         for (let i = 0; i < 3; i++) {
@@ -122,17 +133,23 @@ for (const width of [390, 1280])
           form.requestSubmit();
           if (!document.getElementById('confirm').open)
             throw new Error('confirmation did not open');
+          sheetState(true);
           document.querySelector('[value="confirm"]').click();
+          sheetState(false);
           if (submissions !== 2 || document.getElementById('confirm').open)
             throw new Error('confirm did not resubmit the original form');
           form.requestSubmit();
           document.querySelector('[value="cancel"]').click();
+          sheetState(false);
           if (submissions !== 3 || document.getElementById('confirm').open)
             throw new Error('cancel did not close without resubmitting');
           form.removeEventListener('submit', submitted);
           document.getElementById('topbar').classList.add('scrolled');
+          form.requestSubmit();
+          sheetState(true);
           owner.destroy();
           owner.destroy();
+          sheetState(false);
           if (document.getElementById('topbar').classList.contains('scrolled'))
             throw new Error('stale scroll chrome survived destroy');
           document.getElementById('lead-btn').click();

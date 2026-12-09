@@ -5683,6 +5683,8 @@ fn recorded_facts_decide_liveness_hostname_home_and_repos() {
     let facts = crate::Facts {
         version: crate::FACTS_VERSION,
         hostname: "laptop".into(),
+        analytics_namespace: None,
+        host_id: None,
         home: Some("/home/fake-user".into()),
         proc_starts: BTreeMap::from([(40, 777)]),
         missing_claude_pids: BTreeSet::new(),

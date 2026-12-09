@@ -1,0 +1,122 @@
+[
+  {
+    "provider": "google",
+    "model": "gemini-4-argon",
+    "selector": {"fast": false, "threshold": null, "kind": "input"},
+    "valid_from": 1791908288000,
+    "valid_to": 1796083200000,
+    "effective_date_source": "https://github.com/anomalyco/models.dev/blob/0da444719383739ca9d06adbcd429b508eac80d3/providers/google/models/gemini-4-argon.toml@2026-10-13T16:18:08Z",
+    "amount": 2,
+    "source": "models_dev"
+  },
+  {
+    "provider": "google",
+    "model": "gemini-4-argon",
+    "selector": {"fast": false, "threshold": null, "kind": "cache_read"},
+    "valid_from": 1791908288000,
+    "valid_to": 1796083200000,
+    "effective_date_source": "https://github.com/anomalyco/models.dev/blob/0da444719383739ca9d06adbcd429b508eac80d3/providers/google/models/gemini-4-argon.toml@2026-10-13T16:18:08Z",
+    "amount": 0.1,
+    "source": "models_dev"
+  },
+  {
+    "provider": "google",
+    "model": "gemini-4-argon",
+    "selector": {"fast": false, "threshold": null, "kind": "output"},
+    "valid_from": 1791908288000,
+    "valid_to": 1796083200000,
+    "effective_date_source": "https://github.com/anomalyco/models.dev/blob/0da444719383739ca9d06adbcd429b508eac80d3/providers/google/models/gemini-4-argon.toml@2026-10-13T16:18:08Z",
+    "amount": 10,
+    "source": "models_dev"
+  },
+  {
+    "provider": "google",
+    "model": "gemini-4-argon",
+    "selector": {"fast": false, "threshold": null, "kind": "input"},
+    "valid_from": 1796083200000,
+    "valid_to": 9223372036854775807,
+    "effective_date_source": "https://github.com/anomalyco/models.dev/blob/413bf5f0046388c007ec969f0a3e2c623153e5ce/providers/google/models/gemini-4-argon.toml@2026-12-01T16:41:44Z",
+    "amount": 4,
+    "source": "models_dev"
+  },
+  {
+    "provider": "google",
+    "model": "gemini-4-argon",
+    "selector": {"fast": false, "threshold": null, "kind": "cache_read"},
+    "valid_from": 1796083200000,
+    "valid_to": 9223372036854775807,
+    "effective_date_source": "https://github.com/anomalyco/models.dev/blob/413bf5f0046388c007ec969f0a3e2c623153e5ce/providers/google/models/gemini-4-argon.toml@2026-12-01T16:41:44Z",
+    "amount": 0.2,
+    "source": "models_dev"
+  },
+  {
+    "provider": "google",
+    "model": "gemini-4-argon",
+    "selector": {"fast": false, "threshold": null, "kind": "output"},
+    "valid_from": 1796083200000,
+    "valid_to": 9223372036854775807,
+    "effective_date_source": "https://github.com/anomalyco/models.dev/blob/413bf5f0046388c007ec969f0a3e2c623153e5ce/providers/google/models/gemini-4-argon.toml@2026-12-01T16:41:44Z",
+    "amount": 20,
+    "source": "models_dev"
+  },
+  {
+    "provider": "google",
+    "model": "gemini-4-hydrogen",
+    "selector": {"fast": false, "threshold": null, "kind": "input"},
+    "valid_from": 1794507818000,
+    "valid_to": 9223372036854775807,
+    "effective_date_source": "https://github.com/anomalyco/models.dev/blob/736acb896c605c1fbafb31f17d40c9dae8c93ebf/providers/google/models/gemini-4-hydrogen.toml@2026-11-12T18:23:38Z",
+    "amount": 1.5,
+    "source": "models_dev"
+  },
+  {
+    "provider": "google",
+    "model": "gemini-4-hydrogen",
+    "selector": {"fast": false, "threshold": null, "kind": "cache_read"},
+    "valid_from": 1794507818000,
+    "valid_to": 9223372036854775807,
+    "effective_date_source": "https://github.com/anomalyco/models.dev/blob/736acb896c605c1fbafb31f17d40c9dae8c93ebf/providers/google/models/gemini-4-hydrogen.toml@2026-11-12T18:23:38Z",
+    "amount": 0.075,
+    "source": "models_dev"
+  },
+  {
+    "provider": "google",
+    "model": "gemini-4-hydrogen",
+    "selector": {"fast": false, "threshold": null, "kind": "output"},
+    "valid_from": 1794507818000,
+    "valid_to": 9223372036854775807,
+    "effective_date_source": "https://github.com/anomalyco/models.dev/blob/736acb896c605c1fbafb31f17d40c9dae8c93ebf/providers/google/models/gemini-4-hydrogen.toml@2026-11-12T18:23:38Z",
+    "amount": 7.5,
+    "source": "models_dev"
+  },
+  {
+    "provider": "google",
+    "model": "gemini-4-neon",
+    "selector": {"fast": false, "threshold": null, "kind": "input"},
+    "valid_from": 1795039606000,
+    "valid_to": 9223372036854775807,
+    "effective_date_source": "https://github.com/anomalyco/models.dev/blob/af07617a53ad7356cb355ce5a4fcc7e30efffb92/providers/google/models/gemini-4-neon.toml@2026-11-18T22:06:46Z",
+    "amount": 3,
+    "source": "models_dev"
+  },
+  {
+    "provider": "google",
+    "model": "gemini-4-neon",
+    "selector": {"fast": false, "threshold": null, "kind": "cache_read"},
+    "valid_from": 1795039606000,
+    "valid_to": 9223372036854775807,
+    "effective_date_source": "https://github.com/anomalyco/models.dev/blob/af07617a53ad7356cb355ce5a4fcc7e30efffb92/providers/google/models/gemini-4-neon.toml@2026-11-18T22:06:46Z",
+    "amount": 0.15,
+    "source": "models_dev"
+  },
+  {
+    "provider": "google",
+    "model": "gemini-4-neon",
+    "selector": {"fast": false, "threshold": null, "kind": "output"},
+    "valid_from": 1795039606000,
+    "valid_to": 9223372036854775807,
+    "effective_date_source": "https://github.com/anomalyco/models.dev/blob/af07617a53ad7356cb355ce5a4fcc7e30efffb92/providers/google/models/gemini-4-neon.toml@2026-11-18T22:06:46Z",
+    "amount": 15,
+    "source": "models_dev"
+  }
+]

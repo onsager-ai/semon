@@ -1,5 +1,6 @@
 // Recent sessions use compact source-qualified Home rows and the shared tree/sheet.
 import assert from 'node:assert/strict';
+import { assertModalBottomSheet } from '../lib/bottom-sheet.mjs';
 import { served, data, goto, closePage, overflow } from '../lib.mjs';
 
 export default async function sidebarCheck(browser) {
@@ -55,6 +56,20 @@ export default async function sidebarCheck(browser) {
           await page.goBack();
           await sheet.waitFor({ state: 'detached' });
           assert.equal(page.url(), before);
+          assert.equal(await all.evaluate((node) => document.activeElement === node), true);
+          await assertModalBottomSheet(page, {
+            name: 'Child sessions',
+            sheet: 'dialog.kids-sheet',
+            scrollBody: '.vb',
+            backgroundScrollTarget: '#side-list',
+            open: async () => {
+              await page.waitForFunction(() => !history.state?.sheet);
+              await all.dispatchEvent('click');
+              await sheet.waitFor();
+            },
+            close: () => sheet.getByRole('button', { name: 'Close', exact: true }).click(),
+          });
+          await page.waitForFunction(() => !history.state?.sheet);
           assert.equal(await all.evaluate((node) => document.activeElement === node), true);
           await all.click();
           await sheet.waitFor();

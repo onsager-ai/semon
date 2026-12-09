@@ -5370,6 +5370,132 @@ fn published_catalog_tools_match_native_facts_without_decoding_history() {
     );
 }
 
+fn manage_catalog(key: &str, home: &Home, activity_hour: i64) {
+    home.top(
+        "shared",
+        &[
+            human("shared", ts(activity_hour, 0), "Private fixture prompt"),
+            assistant(
+                "shared",
+                ts(activity_hour, 1),
+                vec![tool("b1", "Bash", json!({"command": "echo fixture"}))],
+            ),
+        ],
+    );
+    home.process(42, 123);
+    home.pid_file(42, "shared", "busy", 123);
+    let sources = Arc::new(SessionSources::with_machines(vec![(
+        key.to_owned(),
+        home.options.clone(),
+    )]));
+    Query::from_sources(sources.clone())
+        .call_at("list_sessions", &json!({}), NOW)
+        .unwrap();
+    sources.close();
+}
+
+fn manage_stall(source: &str, machine: &str, activity_hour: i64) -> Value {
+    json!({
+        "id": "shared",
+        "source_key": source,
+        "machine": machine,
+        "stall_reason": "no-output",
+        "last_activity": at(activity_hour, 1),
+    })
+}
+
+#[test]
+fn manage_stalls_keep_ready_rows_with_pending_catalog_invalidations() {
+    let local = Home::new("local-host");
+    let mirror = Home::new("mirror-host");
+    let empty = Home::new("empty-host");
+    manage_catalog("", &local, 1);
+    manage_catalog("mirror", &mirror, 2);
+    let db =
+        rusqlite::Connection::open(crate::events::EventCache::path(&mirror.options.cache)).unwrap();
+    assert_eq!(
+        db.execute(
+            "INSERT INTO session_catalog_invalidations SELECT source_path, 1, 'changed', ?1 FROM session_catalog_sources WHERE session_key='shared' LIMIT 1",
+            [NOW],
+        )
+        .unwrap(),
+        1
+    );
+    drop(db);
+    let core = ViewerCore::with_machines(vec![
+        ("mirror".into(), mirror.options.clone()),
+        ("empty".into(), empty.options.clone()),
+        (String::new(), local.options.clone()),
+    ]);
+    let result = core.management_stalls(NOW);
+    assert_eq!(
+        result.stalls,
+        Some(vec![manage_stall("local", "local-host", 1)])
+    );
+    assert_eq!(
+        result.unready_stall_sources,
+        vec![
+            json!({"source_key": "mirror", "machine": "mirror-host"}),
+            json!({"source_key": "empty", "machine": "empty-host"}),
+        ]
+    );
+    core.close();
+}
+
+#[test]
+fn manage_stalls_report_unpublished_empty_and_partial_catalogs() {
+    let local = Home::new("local-host");
+    let empty = Home::new("empty-host");
+    manage_catalog("", &local, 1);
+    let db =
+        rusqlite::Connection::open(crate::events::EventCache::path(&local.options.cache)).unwrap();
+    assert_eq!(
+        db.execute(
+            "UPDATE meta SET value='partial' WHERE key='catalog_completeness'",
+            [],
+        )
+        .unwrap(),
+        1
+    );
+    drop(db);
+    let core = ViewerCore::with_machines(vec![
+        (String::new(), local.options.clone()),
+        ("empty".into(), empty.options.clone()),
+    ]);
+    let result = core.management_stalls(NOW);
+    assert_eq!(result.stalls, Some(vec![]));
+    assert_eq!(
+        result.unready_stall_sources,
+        vec![
+            json!({"source_key": "local", "machine": "local-host"}),
+            json!({"source_key": "empty", "machine": "empty-host"}),
+        ]
+    );
+    core.close();
+}
+
+#[test]
+fn manage_stalls_keep_duplicate_session_ids_qualified_across_ready_catalogs() {
+    let local = Home::new("same-host");
+    let mirror = Home::new("same-host");
+    manage_catalog("", &local, 2);
+    manage_catalog("mirror", &mirror, 1);
+    let core = ViewerCore::with_machines(vec![
+        (String::new(), local.options.clone()),
+        ("mirror".into(), mirror.options.clone()),
+    ]);
+    let result = core.management_stalls(NOW);
+    assert_eq!(
+        result.stalls,
+        Some(vec![
+            manage_stall("mirror", "same-host~mirror", 1),
+            manage_stall("local", "same-host", 2),
+        ])
+    );
+    assert!(result.unready_stall_sources.is_empty());
+    core.close();
+}
+
 #[test]
 fn published_catalog_tools_preserve_output_window_and_relationship_closure() {
     for hours in [1, 6, 24] {
@@ -6664,14 +6790,14 @@ fn activity_family_deduplicates_exact_shared_keys_without_inventing_ownership() 
         vec![usage("parent")],
         &copied,
         vec![],
-        crate::pricing::snapshot(),
+        Some(crate::pricing::snapshot()),
     );
     let child = activity::derive(
         "child".into(),
         vec![usage("child")],
         &copied,
         vec![],
-        crate::pricing::snapshot(),
+        Some(crate::pricing::snapshot()),
     );
     let families = activity::analytics::families(
         [

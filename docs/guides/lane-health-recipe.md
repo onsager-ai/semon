@@ -1,6 +1,6 @@
 # Lane health pilot
 
-Use this recipe on `hp-code-2` to report on one Manager root session and the
+Use this recipe on the origin host to report on one Manager root session and the
 Workers whose sessions you can identify. The SQL reads one origin's published
 analytics snapshot. It uses metadata and counters only. Message and tool body
 text stays out of analytics and the Hub. Keep PR, branch head, and CI state in
@@ -14,8 +14,8 @@ binary with `semon query --help` and look for `sql`, `schema`,
 `context_growth`, and `lane_health` in the usage output. The shell examples use `jq` to build
 JSON parameters and select fields from responses.
 
-On `hp-code-2`, every materialization must run under a systemd `CPUQuota` of
-25–30%, including watch mode if used. An uncapped run took the host from 33 to
+For the pilot, run every materialization under a systemd `CPUQuota` of
+25–30%, including watch mode. An uncapped run took the pilot host from 33 to
 85 °C in 41 seconds. Run as the account that owns the native logs and cache.
 The example uses the default cache. If you use `--cache PATH`, pass the same
 value to the materializer, coverage, and queries. Configure the same cache and
@@ -213,27 +213,37 @@ ORDER BY calls DESC, tool_key, command_tag
 
 Aggregate at model-step grain and keep only `exclusive` usage. This excludes
 copied usage and avoids multiplying it by tool-call rows. This query combines
-all supplied sessions. USD sums the recorded estimates for priced steps and
+all supplied sessions. USD sums the read-time estimates for priced steps and
 stays null if there are none. Report both coverage counts alongside it. Token
 sums include the recorded counters from both priced and unpriced exclusive
 steps. Cache-write buckets can be incomplete when `unknown_cache_split_steps`
-is nonzero. For reasoning, use the subtotal alongside `steps_with_reasoning`.
+is nonzero. `cache_unknown_steps` counts steps whose reported input has an
+unknown cache breakdown. `cache_hit_rate` divides cache reads by total prompt
+tokens on steps with a known breakdown. The rate stays null if those steps
+have no prompt tokens. For reasoning, use the subtotal alongside
+`steps_with_reasoning`.
 
 ```sh
 semon query sql "
 SELECT count(*) AS exclusive_steps,
-       count(*) FILTER (WHERE price_status = 'priced') AS priced_steps,
-       count(*) FILTER (WHERE price_status = 'unpriced') AS unpriced_steps,
-       sum(usd_est) FILTER (WHERE price_status = 'priced') AS priced_usd_est,
+       count(*) FILTER (WHERE usd_est IS NOT NULL) AS priced_steps,
+       count(*) FILTER (WHERE usd_est IS NULL) AS unpriced_steps,
+       sum(usd_est) FILTER (WHERE usd_est IS NOT NULL) AS priced_usd_est,
        sum(input_tokens) AS input_tokens,
        sum(output_tokens) AS output_tokens,
        sum(cache_read_tokens) AS cache_read_tokens,
        sum(cache_write_5m_tokens) AS cache_write_5m_tokens,
        sum(cache_write_1h_tokens) AS cache_write_1h_tokens,
        count(*) FILTER (WHERE split_unknown) AS unknown_cache_split_steps,
+       count(*) FILTER (WHERE cache_unknown) AS cache_unknown_steps,
+       CASE
+           WHEN sum(context_tokens) FILTER (WHERE NOT cache_unknown) > 0
+           THEN sum(cache_read_tokens) FILTER (WHERE NOT cache_unknown)
+               / sum(context_tokens) FILTER (WHERE NOT cache_unknown)
+       END AS cache_hit_rate,
        sum(reasoning_tokens) AS known_reasoning_tokens,
        count(reasoning_tokens) AS steps_with_reasoning
-FROM fact_step
+FROM v_step_cost
 WHERE usage_owner = 'exclusive' AND session_uid IN (?, ?)
 " --params "$lane_params"
 ```

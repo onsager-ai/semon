@@ -9,15 +9,20 @@ use std::{
 };
 
 use chrono::{DateTime, FixedOffset};
-use rusqlite::{Connection, OpenFlags, Params};
+use rusqlite::{Connection, Params};
 use semon_asi::input::{
     AdmittedSession, AntigravityTranscriptStep, Coverage, Derivation, ManagedAntigravity,
     ManagedRun, ManagedThread, ManagedTiming, ManagedTurn, ManagedUsage, ParentMethod,
-    RecordedVersions, Repo, Role, Session, SourceWitness, Status, UNKNOWN_REPO_KEY,
-    encode_component,
+    RecordedVersions, Repo, Role, Session, SourceWitness, Status, StepCoverage, UNKNOWN_REPO_KEY,
+    UsageCoverage, encode_component,
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+
+use crate::{
+    ProgressControl,
+    t3_telemetry::{open_source, source_error},
+};
 
 pub const EXECUTED_MODEL_WRITER: &str = "5d94090ed031fd37d27cca847f571ab5ce2da26c";
 
@@ -26,6 +31,7 @@ pub use transcript::AntigravityTranscriptSource;
 
 /// One locally authorized cohort. An execution writer pin is an attestation
 /// about the selected observations, not a claim based on an installed version.
+#[derive(Clone, Debug)]
 pub struct ManagedAntigravitySources {
     pub conversations: PathBuf,
     pub t3_db: PathBuf,
@@ -50,50 +56,133 @@ struct Owner {
 }
 
 impl ManagedAntigravitySources {
-    pub(crate) fn read(&self, origin: &str) -> io::Result<Vec<AdmittedSession>> {
-        let mut native = read_native(&self.conversations)?;
-        let t3 = read_only(&self.t3_db).map_err(|e| source_error("T3 projections", e))?;
-        self.link(&t3, &mut native)
+    pub(crate) fn read_with_control(
+        &self,
+        origin: &str,
+        control: &ProgressControl,
+    ) -> io::Result<Vec<AdmittedSession>> {
+        self.read_sessions(origin, control, false)
+    }
+
+    /// Read only the metadata carried by the incremental push protocol.
+    pub fn read_telemetry(
+        &self,
+        origin: &str,
+        control: &ProgressControl,
+    ) -> io::Result<semon_asi::antigravity_telemetry::Rows> {
+        use semon_asi::antigravity_telemetry::{Rows, Run, Step, Timestamp};
+
+        let mut rows = Rows::default();
+        for session in self.read_sessions(origin, control, true)? {
+            control.check()?;
+            let Some(managed) = session.managed_antigravity else {
+                continue;
+            };
+            rows.runs.extend(managed.runs.iter().map(|run| {
+                let last_event = [run.timing.started_at, run.timing.ended_at]
+                    .into_iter()
+                    .chain(
+                        run.turns
+                            .iter()
+                            .flat_map(|turn| [turn.timing.started_at, turn.timing.ended_at]),
+                    )
+                    .flatten()
+                    .max()
+                    .unwrap_or(0);
+                Run::from_native(&session.session_uid, run, Timestamp::from_ms(last_event))
+            }));
+            rows.transcript_steps.extend(
+                managed
+                    .transcript_steps
+                    .iter()
+                    .map(|step| Step::from_native(&session.session_uid, step)),
+            );
+        }
+        Ok(rows)
+    }
+
+    fn read_sessions(
+        &self,
+        origin: &str,
+        control: &ProgressControl,
+        include_live: bool,
+    ) -> io::Result<Vec<AdmittedSession>> {
+        control.check()?;
+        let mut native = read_native(&self.conversations, control)?;
+        let t3 = open_source(&self.t3_db).map_err(|e| source_error("T3 projections", e))?;
+        control
+            .install_sqlite_progress(&t3)
+            .map_err(|error| source_error("T3 projections", error))?;
+        self.link(&t3, &mut native, control, include_live)
             .map_err(|e| source_error("T3 projections", e))?;
         if let Some(source) = &self.transcript {
-            let session = native.get_mut(&source.conversation_id).ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "transcript lacks a matching ACP conversation",
-                )
-            })?;
-            // Check for competing references even outside the selected instance.
-            // Neither current nor historical T3 IDs are attributed to the steps.
-            let references = t3.query_row(
-                "SELECT count(*) FROM (
-                    SELECT DISTINCT provider_thread_id FROM orchestration_v2_projection_provider_threads
-                    WHERE driver = 'antigravity' AND payload_json ->> '$.nativeThreadRef.nativeId' = ?1
-                    LIMIT 2
-                )",
-                [&source.conversation_id],
-                |row| row.get::<_, u32>(0),
-            ).map_err(|error| source_error("T3 transcript binding", error))?;
-            if session.current.len() != 1 || references != 1 {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "transcript requires one strong binding to the authorized Antigravity provider instance",
-                ));
+            source.validate_account_root()?;
+            let selected: Vec<String> = match &source.conversation_id {
+                Some(id) => vec![id.clone()],
+                None => native
+                    .iter()
+                    .filter_map(|(id, session)| (!session.current.is_empty()).then_some(id.clone()))
+                    .collect(),
+            };
+            for id in selected {
+                control.check()?;
+                let Some(session) = native.get_mut(&id) else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "transcript lacks a matching ACP conversation",
+                    ));
+                };
+                // Check for competing references even outside the selected instance.
+                // Neither current nor historical T3 IDs are attributed to the steps.
+                let references = t3.query_row(
+                    "SELECT count(*) FROM (
+                        SELECT DISTINCT provider_thread_id FROM orchestration_v2_projection_provider_threads
+                        WHERE driver = 'antigravity' AND payload_json ->> '$.nativeThreadRef.nativeId' = ?1
+                        LIMIT 2
+                    )",
+                    [&id],
+                    |row| row.get::<_, u32>(0),
+                ).map_err(|error| source_error("T3 transcript binding", error))?;
+                if session.current.len() != 1 || references != 1 {
+                    if source.conversation_id.is_none() {
+                        continue;
+                    }
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "transcript requires one strong binding to the authorized Antigravity provider instance",
+                    ));
+                }
+                match source.read_with_control(&id, control) {
+                    Ok(steps) => session.transcript_steps = steps,
+                    Err(error)
+                        if source.conversation_id.is_none()
+                            && error.kind() == io::ErrorKind::NotFound =>
+                    {
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                }
             }
-            session.transcript_steps = source.read()?;
         }
-        Ok(native
+        native
             .into_iter()
-            .map(|(cascade, evidence)| self.session(origin, cascade, evidence))
-            .collect())
+            .map(|(cascade, evidence)| {
+                control.check()?;
+                Ok(self.session(origin, cascade, evidence))
+            })
+            .collect()
     }
 
     fn link(
         &self,
         db: &Connection,
         native: &mut BTreeMap<String, NativeSession>,
+        control: &ProgressControl,
+        include_live: bool,
     ) -> rusqlite::Result<()> {
         let mut providers = BTreeSet::new();
         for instance in &self.provider_instances {
+            control.check_sqlite()?;
             providers.extend(read(
                 db,
                 "SELECT DISTINCT provider_thread_id FROM orchestration_v2_projection_provider_threads
@@ -103,6 +192,7 @@ impl ManagedAntigravitySources {
             )?);
         }
         for provider in providers {
+            control.check_sqlite()?;
             let rows = read(
                 db,
                 "SELECT thread_id, provider_thread_id, provider_instance_id, driver,
@@ -168,7 +258,7 @@ impl ManagedAntigravitySources {
                     selected_model: agreed(threads.iter().map(|row| row.2.clone())).flatten(),
                 });
             }
-            self.link_runs(db, owner, native)?;
+            self.link_runs(db, owner, native, control, include_live)?;
         }
         Ok(())
     }
@@ -178,15 +268,18 @@ impl ManagedAntigravitySources {
         db: &Connection,
         provider: &Owner,
         native: &mut BTreeMap<String, NativeSession>,
+        control: &ProgressControl,
+        include_live: bool,
     ) -> rusqlite::Result<()> {
         let run_ids = read(
             db,
             "SELECT DISTINCT run_id FROM orchestration_v2_projection_runs
-             WHERE provider_thread_id = ?1 AND status = 'completed' ORDER BY run_id",
-            [&provider.provider],
+             WHERE provider_thread_id = ?1 AND (?2 OR status = 'completed') ORDER BY run_id",
+            rusqlite::params![provider.provider, include_live],
             |row| row.get::<_, String>(0),
         )?;
         for run_id in run_ids {
+            control.check_sqlite()?;
             let runs = read(
                 db,
                 "SELECT thread_id, provider_thread_id, provider_instance_id, status,
@@ -204,13 +297,16 @@ impl ManagedAntigravitySources {
                     ))
                 },
             )?;
-            if !runs
-                .iter()
-                .all(|run| run.0.as_ref() == Some(provider) && run.1 == "completed")
+            let Some(status) = agreed(runs.iter().map(|run| run.1.as_str())) else {
+                continue;
+            };
+            if (!include_live && status != "completed")
+                || !runs.iter().all(|run| run.0.as_ref() == Some(provider))
             {
                 continue;
             }
-            let attempts = completed_attempts(db, provider, &run_id)?;
+            let attempts =
+                run_attempts(db, provider, &run_id, include_live && status != "completed")?;
             let Some(cascade) = agreed(attempts.iter().map(|attempt| attempt.cascade.as_str()))
             else {
                 continue;
@@ -320,8 +416,30 @@ impl ManagedAntigravitySources {
         } else {
             "execution-unqualified"
         };
+        let last_event_at_ms = managed_antigravity
+            .current_thread
+            .iter()
+            .flat_map(|thread| [thread.created_at, thread.updated_at])
+            .chain(managed_antigravity.runs.iter().flat_map(|run| {
+                [run.timing.started_at, run.timing.ended_at]
+                    .into_iter()
+                    .chain(
+                        run.turns
+                            .iter()
+                            .flat_map(|turn| [turn.timing.started_at, turn.timing.ended_at]),
+                    )
+            }))
+            .chain(
+                managed_antigravity
+                    .transcript_steps
+                    .iter()
+                    .map(|step| Some(step.observed_at)),
+            )
+            .flatten()
+            .max();
         AdmittedSession {
             session_uid,
+            last_event_at_ms,
             source_witness: SourceWitness {
                 generation: generation.clone(),
                 sources: Vec::new(),
@@ -336,7 +454,6 @@ impl ManagedAntigravitySources {
             versions: RecordedVersions {
                 transform: semon_asi::ANALYTICS_TRANSFORM_VERSION,
                 rules: 0,
-                price: "unpriced".into(),
                 taxonomy: None,
                 coverage: Coverage {
                     session_count: 1,
@@ -345,6 +462,7 @@ impl ManagedAntigravitySources {
             },
             session: Session {
                 machine: origin.to_owned(),
+                machine_display_name: None,
                 harness: "antigravity".into(),
                 native_session_id: cascade,
                 role: Role::Unknown,
@@ -366,10 +484,42 @@ impl ManagedAntigravitySources {
             managed_antigravity: Some(managed_antigravity),
             steps: Vec::new(),
             compactions: Vec::new(),
-            usage_complete: false,
-            prices: Vec::new(),
+            step_coverage: StepCoverage::None,
+            usage_coverage: UsageCoverage::None,
         }
     }
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn turn_cost(
+    table: &crate::pricing::EffectiveTable,
+    model: &str,
+    at: i64,
+    usage: &ManagedUsage,
+) -> Option<f64> {
+    let id = model.strip_prefix("google/").unwrap_or(model);
+    if !matches!(
+        id,
+        "gemini-4-neon" | "gemini-4-hydrogen" | "gemini-4-argon" | "gemini-4-carbon"
+    ) || usage.status != Some("complete")
+        || usage.cache_creation_tokens.unwrap_or(0) != 0
+    {
+        return None;
+    }
+    let input = usage.input_tokens?;
+    let cached = usage.cached_input_tokens?;
+    let output = usage.output_tokens?;
+    if input < cached || output < usage.reasoning_tokens.unwrap_or(0) {
+        return None;
+    }
+    let rate = table.execution_price("google", id, at)?;
+    // The reported output already includes reasoning.
+    Some(
+        ((input - cached) as f64 * rate.input?
+            + cached as f64 * rate.cache_read?
+            + output as f64 * rate.output?)
+            / 1_000_000.0,
+    )
 }
 
 struct Attempt {
@@ -378,16 +528,17 @@ struct Attempt {
     forward: BTreeSet<String>,
 }
 
-fn completed_attempts(
+fn run_attempts(
     db: &Connection,
     provider: &Owner,
     run: &str,
+    include_live: bool,
 ) -> rusqlite::Result<Vec<Attempt>> {
     let ids = read(
         db,
         "SELECT DISTINCT attempt_id FROM orchestration_v2_projection_run_attempts
-         WHERE run_id = ?1 AND status = 'completed' ORDER BY attempt_id",
-        [run],
+         WHERE run_id = ?1 AND (?2 OR status = 'completed') ORDER BY attempt_id",
+        rusqlite::params![run, include_live],
         |row| row.get::<_, String>(0),
     )?;
     let mut attempts = Vec::new();
@@ -402,7 +553,7 @@ fn completed_attempts(
                 Ok((
                     owner(row)?.as_ref() == Some(provider)
                         && row.get::<_, String>(3)? == run
-                        && row.get::<_, String>(4)? == "completed"
+                        && (include_live || row.get::<_, String>(4)? == "completed")
                         && row.get::<_, i64>(5)? > 0,
                     json_string(row, 6)?,
                     row.get::<_, Option<String>>(7)?,
@@ -424,9 +575,13 @@ fn completed_attempts(
     Ok(attempts)
 }
 
-fn read_native(directory: &Path) -> io::Result<BTreeMap<String, NativeSession>> {
+fn read_native(
+    directory: &Path,
+    control: &ProgressControl,
+) -> io::Result<BTreeMap<String, NativeSession>> {
     let mut sessions = BTreeMap::new();
     for entry in fs::read_dir(directory)? {
+        control.check()?;
         let entry = entry?;
         let path = entry.path();
         if path.extension().and_then(|ext| ext.to_str()) != Some("db")
@@ -443,7 +598,7 @@ fn read_native(directory: &Path) -> io::Result<BTreeMap<String, NativeSession>> 
                     "invalid Antigravity cascade filename",
                 )
             })?;
-        let db = read_only(&path).map_err(|e| source_error("ACP conversation", e))?;
+        let db = open_source(&path).map_err(|e| source_error("ACP conversation", e))?;
         let rows = read(
             &db,
             "SELECT trajectory_id, cascade_id FROM trajectory_meta LIMIT 2",
@@ -477,24 +632,6 @@ fn read_native(directory: &Path) -> io::Result<BTreeMap<String, NativeSession>> 
         }
     }
     Ok(sessions)
-}
-
-fn read_only(path: &Path) -> rusqlite::Result<Connection> {
-    let db = Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY
-            | OpenFlags::SQLITE_OPEN_NO_MUTEX
-            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    )?;
-    db.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA query_only=ON; BEGIN DEFERRED")?;
-    Ok(db)
-}
-
-fn source_error(source: &str, error: rusqlite::Error) -> io::Error {
-    // SQLite statement errors can quote payload-derived data and source paths.
-    // Expose only the stage and SQLite error code.
-    let code = error.sqlite_error_code();
-    io::Error::other(format!("{source} read refused ({code:?})"))
 }
 
 fn read<T>(
@@ -611,5 +748,104 @@ fn timing(rows: impl Iterator<Item = (Option<Instant>, Option<Instant>)> + Clone
         started_at: start.map(utc_ms),
         ended_at: end.map(utc_ms),
         duration_ms,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stopped_progress_refuses_before_opening_sources() {
+        let sources = ManagedAntigravitySources {
+            conversations: PathBuf::new(),
+            t3_db: PathBuf::new(),
+            provider_instances: BTreeSet::new(),
+            executed_model_writer: false,
+            transcript: None,
+        };
+        let control = ProgressControl {
+            stop: Some(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
+                true,
+            ))),
+            on_progress: None,
+        };
+        assert_eq!(
+            sources
+                .read_with_control("fixture", &control)
+                .err()
+                .unwrap()
+                .kind(),
+            io::ErrorKind::Interrupted
+        );
+    }
+
+    fn complete_usage() -> ManagedUsage {
+        ManagedUsage {
+            status: Some("complete"),
+            input_tokens: Some(12),
+            cached_input_tokens: Some(3),
+            output_tokens: Some(4),
+            reasoning_tokens: Some(2),
+            ..ManagedUsage::default()
+        }
+    }
+
+    #[test]
+    fn turn_cost_uses_dated_gemini_rates_and_inclusive_counters() {
+        let table = crate::pricing::snapshot();
+        let usage = complete_usage();
+        for (model, at, usd_per_million) in [
+            ("google/gemini-4-neon", "2026-11-18T22:06:46Z", 87.45),
+            ("gemini-4-hydrogen", "2026-11-12T18:23:38Z", 43.725),
+            ("gemini-4-argon", "2026-11-30T23:59:59.999Z", 58.3),
+            ("gemini-4-argon", "2026-12-01T00:00:00Z", 116.6),
+        ] {
+            let at = utc_ms(parse_time(Some(at)).unwrap());
+            let cost = turn_cost(&table, model, at, &usage).unwrap();
+            assert!((cost - usd_per_million / 1_000_000.0).abs() < 1e-15);
+        }
+    }
+
+    #[test]
+    fn turn_cost_requires_complete_consistent_usage_and_a_covering_rate() {
+        let table = crate::pricing::snapshot();
+        let usage = complete_usage();
+        let model = "gemini-4-neon";
+        let start = utc_ms(parse_time(Some("2026-11-18T22:06:46Z")).unwrap());
+        for unsupported in [
+            ManagedUsage {
+                status: Some("partial"),
+                ..usage.clone()
+            },
+            ManagedUsage {
+                input_tokens: None,
+                ..usage.clone()
+            },
+            ManagedUsage {
+                cached_input_tokens: None,
+                ..usage.clone()
+            },
+            ManagedUsage {
+                output_tokens: None,
+                ..usage.clone()
+            },
+            ManagedUsage {
+                cached_input_tokens: Some(13),
+                ..usage.clone()
+            },
+            ManagedUsage {
+                reasoning_tokens: Some(5),
+                ..usage.clone()
+            },
+            ManagedUsage {
+                cache_creation_tokens: Some(1),
+                ..usage.clone()
+            },
+        ] {
+            assert_eq!(turn_cost(&table, model, start, &unsupported), None);
+        }
+        assert_eq!(turn_cost(&table, model, start - 1, &usage), None);
+        assert_eq!(turn_cost(&table, "gemini-unknown", start, &usage), None);
     }
 }

@@ -190,7 +190,7 @@ pub(super) fn reuse(
     measurements: &mut crate::native_timing::Measurements,
 ) -> Result<Option<String>, StoreError> {
     let started = measurements.start();
-    let (candidates, steps) =
+    let (mut candidates, steps) =
         candidate_paths(&store.connection, native_id, path, started.is_some()).map_err(failure)?;
     measurements.record("relocation_candidate", started, 1);
     if let Some(steps) = steps {
@@ -199,6 +199,28 @@ pub(super) fn reuse(
         if report_candidate_plan(store, native_id, path, steps) {
             measurements.record("relocation_plan_diagnostics", started, 1);
         }
+    }
+    if candidates.is_empty() && cfg!(unix) {
+        // A warehouse-only scan can commit the native prefix before a
+        // Catalog publication. Qualify that path with the same move checks.
+        let mut statement = store
+            .connection
+            .prepare_cached(
+                "SELECT c.path FROM dim_session d INDEXED BY session_native
+                 CROSS JOIN warehouse_current c ON c.source=d.source
+                 CROSS JOIN files f ON f.path=c.path
+                 WHERE d.harness='codex' AND d.native_id=?1 AND c.path<>?2
+                   AND f.dev=?3 AND f.ino=?4 LIMIT 2",
+            )
+            .map_err(failure)?;
+        candidates = statement
+            .query_map(
+                params![native_id, path, int(stat.dev), int(stat.ino)],
+                |row| row.get(0),
+            )
+            .map_err(failure)?
+            .collect::<rusqlite::Result<_>>()
+            .map_err(failure)?;
     }
     let [old] = candidates.as_slice() else {
         return Ok(None);

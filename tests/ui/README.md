@@ -9,6 +9,19 @@ each suite its own servers, fixture directories and `viewer-ui-<suite>` report
 artifact. Infrastructure regressions run in the foundation job before the browser
 fan-out. Touch hit-testing runs once in the Chromium interaction suite.
 
+The path-filtered `ui28-sheets.yml` workflow runs on pull requests and pushes to
+`main` (and by manual dispatch). Its standalone `node tests/ui/ui28-sheets.mjs`
+runner applies the pinned, unmodified UI-28 contract to the embedding shell sheet,
+gallery Select, session menu, Analytics slice, Filters and sidebar child sessions.
+The seven cases cover those six surfaces, with Filters additionally opening and
+dismissing a nested Select and verifying the parent stays open and locked. Each
+case runs in Chromium and WebKit at 360×800 and 390×844 with mobile/touch contexts.
+The runner uses the sample fixture server and has no dependency on the full
+navigation, catalog, tooltip or cost checks.
+Reports and open/failure screenshots are in the `ui28-sheets` artifact. Generated
+assets must still be current; use the main workflow's `ui-generated-review` patch
+to regenerate them in CI on hosts that prohibit local builds.
+
 Functional groups live in `suite-plan.mjs`. `checks/run.mjs` verifies that every
 registered check belongs to exactly one group before running anything. Adding a
 check requires assigning it to a group; missing coverage fails rather than silently

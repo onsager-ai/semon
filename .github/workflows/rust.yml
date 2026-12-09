@@ -39,6 +39,12 @@ jobs:
         run: python3 .github/scripts/should-run-expensive-ci.py
       - name: Test change classifier
         run: python3 .github/scripts/test-should-run-expensive-ci.py
+      - name: Test requested-route pilot arithmetic
+        run: python3 -m unittest discover -s scripts/pricing -p test_requested_route_pilot.py -v
+      - name: Test digest cost readout
+        run: python3 -m unittest -v scripts/pricing/test_digest_cost_readout.py
+      - name: Test live deploy verification
+        run: python3 -m unittest -v scripts/test_deploy_verify.py
 
   test:
     name: Rust checks

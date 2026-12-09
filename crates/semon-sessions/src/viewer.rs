@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeMap,
     fs,
     io::{self, Read},
     net::{IpAddr, Ipv4Addr, SocketAddr},
@@ -154,6 +155,8 @@ struct LiveState {
     read_at: Option<Instant>,
     /// When the last rebuild of either started, as of the last check.
     built_at: Option<Instant>,
+    /// A worker has checked the Catalog. Demand alone can be passive interest.
+    catalog_checked: bool,
     /// Each kind's last refresh error, printed once; `None` after a
     /// refresh of it that worked. A failing tree never fails the model.
     error: [Option<String>; 2],
@@ -236,8 +239,9 @@ pub struct Viewer {
     token: String,
     port: u16,
     asi: Option<Arc<dyn ViewerAsi>>,
+    analytics: Option<Arc<dyn ViewerAnalytics>>,
     receive: Option<Arc<dyn ViewerAccess>>,
-    public_origin: Option<String>,
+    public_origins: Vec<String>,
     // Latest storage refusal per authenticated machine; never written to the full volume.
     storage_refusals: Mutex<std::collections::BTreeMap<String, (u64, String)>>,
 }
@@ -258,7 +262,7 @@ impl Viewer {
     pub fn received(
         options: ServeOptions,
         port: u16,
-        public_origin: Option<String>,
+        public_origins: Vec<String>,
         access: Arc<dyn ViewerAccess>,
     ) -> Self {
         let mut core = ViewerCore::with_received(
@@ -272,10 +276,16 @@ impl Viewer {
             token: String::new(),
             port,
             asi: None,
+            analytics: None,
             receive: Some(access),
-            public_origin,
+            public_origins,
             storage_refusals: Mutex::default(),
         }
+    }
+
+    pub fn with_analytics(mut self, analytics: Arc<dyn ViewerAnalytics>) -> Self {
+        self.analytics = Some(analytics);
+        self
     }
 
     fn receive_auth(&self, request: &Request, query: &str) -> Option<Option<String>> {
@@ -293,11 +303,11 @@ impl Viewer {
         let host = request_header(request, "Host")?;
         let local = host == format!("127.0.0.1:{}", self.port)
             || host == format!("localhost:{}", self.port);
-        let public = self
-            .public_origin
-            .as_deref()
-            .is_some_and(|origin| origin.split_once("://").map(|(_, h)| h) == Some(host));
-        if !local && !public {
+        let matched_public = self
+            .public_origins
+            .iter()
+            .find(|origin| origin.split_once("://").map(|(_, h)| h) == Some(host));
+        if !local && matched_public.is_none() {
             return None;
         }
         if !request.url().starts_with('/')
@@ -306,8 +316,8 @@ impl Viewer {
         {
             return None;
         }
-        let origin = if public {
-            self.public_origin.clone()?
+        let origin = if let Some(public) = matched_public {
+            public.clone()
         } else {
             format!("http://{host}")
         };
@@ -316,7 +326,7 @@ impl Viewer {
         }
         let credentials: Vec<_> = query
             .split('&')
-            .filter(|part| decoded(part.split('=').next().unwrap_or("")).as_deref() == Some("t"))
+            .filter(|part| credential_parameter(part))
             .collect();
         if !credentials.is_empty() {
             if request.method() != &Method::Get || credentials.len() != 1 {
@@ -388,11 +398,29 @@ pub trait ViewerAsi: Send + Sync {
     fn call(&self, tool: &str, arguments: &Value) -> Result<Value, Value>;
 }
 
+/// Serialized spend report and its cache policy.
+pub struct ViewerSpend {
+    pub body: Vec<u8>,
+    pub published: bool,
+}
+
+/// Curated analytics reports supplied by the HTTP host.
+pub trait ViewerAnalytics: Send + Sync {
+    fn spend(&self, params: &BTreeMap<String, String>) -> Result<ViewerSpend, Value>;
+    fn context_alerts(&self, params: &BTreeMap<String, String>) -> Result<Value, Value>;
+    fn completeness(&self) -> Result<Value, Value>;
+    fn checkpoints(&self) -> Result<Value, Value>;
+    fn owner_interactions(&self, days: u32, host: Option<&str>) -> Result<Value, Value>;
+    fn tasks(&self, params: &BTreeMap<String, String>) -> Result<Value, Value>;
+    fn communication(&self, params: &BTreeMap<String, String>) -> Result<Value, Value>;
+}
+
 /// Headers the viewer sends on every response, whatever its status. A server
 /// embedding [`ViewerCore`] sends them too: the page relies on this CSP (no
-/// inline script or style), nothing it serves may be cached or framed, and
-/// every body is exactly the type it is sent as. An attachment's image is
-/// the one exception, as [`ViewerReply::headers`] says.
+/// inline script or style), nothing it serves may be framed, and every body
+/// is exactly the type it is sent as. Responses use `no-store` by default.
+/// Attachment images and authenticated analytics snapshots specify their own
+/// cache policy.
 pub const SECURITY_HEADERS: [(&str, &str); 5] = [
     ("Cache-Control", "no-store"),
     (
@@ -506,14 +534,18 @@ fn random_token() -> io::Result<String> {
 pub fn serve(options: ServeOptions) -> io::Result<()> {
     let address = listen_addr(&options.listen)?;
     let server = Server::http(address).map_err(io::Error::other)?;
-    serve_server(options, server, None)
+    serve_server(options, server, None, None)
 }
 
-/// Serves the loopback Viewer with a host-bound ASI worker surface.
-pub fn serve_with_asi(options: ServeOptions, asi: Arc<dyn ViewerAsi>) -> io::Result<()> {
+/// Serves the loopback Viewer with host-bound ASI queries and analytics reports.
+pub fn serve_with_asi(
+    options: ServeOptions,
+    asi: Arc<dyn ViewerAsi>,
+    analytics: Arc<dyn ViewerAnalytics>,
+) -> io::Result<()> {
     let address = listen_addr(&options.listen)?;
     let server = Server::http(address).map_err(io::Error::other)?;
-    serve_server(options, server, Some(asi))
+    serve_server(options, server, Some(asi), Some(analytics))
 }
 
 /// Serves on an already bound loopback listener. Binding to port zero lets
@@ -523,13 +555,14 @@ pub fn serve_listener(options: ServeOptions, listener: std::net::TcpListener) ->
         return Err(invalid_input("the viewer listener must be loopback"));
     }
     let server = Server::from_listener(listener, None).map_err(io::Error::other)?;
-    serve_server(options, server, None)
+    serve_server(options, server, None, None)
 }
 
 fn serve_server(
     options: ServeOptions,
     server: Server,
     asi: Option<Arc<dyn ViewerAsi>>,
+    analytics: Option<Arc<dyn ViewerAnalytics>>,
 ) -> io::Result<()> {
     let port = server
         .server_addr()
@@ -550,8 +583,9 @@ fn serve_server(
         token,
         port,
         asi,
+        analytics,
         receive: None,
-        public_origin: None,
+        public_origins: Vec::new(),
         storage_refusals: Mutex::default(),
     });
     let server = Arc::new(server);
@@ -606,7 +640,13 @@ fn respond(request: Request, reply: ViewerReply, cookie: Option<&str>) {
     }
     response.add_header(header("Content-Type", reply.content_type));
     for (name, value) in headers {
-        response.add_header(header(name, value));
+        if !reply
+            .extra_headers
+            .iter()
+            .any(|(extra, _)| extra.eq_ignore_ascii_case(name))
+        {
+            response.add_header(header(name, value));
+        }
     }
     for (name, value) in &reply.extra_headers {
         response.add_header(header(name, value));
@@ -670,6 +710,33 @@ pub(crate) fn decoded(value: &str) -> Option<String> {
     String::from_utf8(result).ok()
 }
 
+fn analytics_params(query: &str) -> Result<BTreeMap<String, String>, Value> {
+    let invalid = || {
+        asi_error(
+            "invalid_argument",
+            "Invalid or duplicate URL parameter",
+            "request",
+        )
+    };
+    let mut params = BTreeMap::new();
+    if !query.is_empty() {
+        for part in query.split('&') {
+            let (name, value) = part.split_once('=').ok_or_else(invalid)?;
+            let name = decoded(name).ok_or_else(invalid)?;
+            let value = decoded(value).ok_or_else(invalid)?;
+            if params.insert(name, value).is_some() {
+                return Err(invalid());
+            }
+        }
+    }
+    Ok(params)
+}
+
+fn credential_parameter(part: &str) -> bool {
+    let name = part.split_once('=').map_or(part, |(name, _)| name);
+    decoded(name).as_deref() == Some("t")
+}
+
 pub(crate) fn query_value<'a>(query: &'a str, key: &str) -> Option<&'a str> {
     query.split('&').find_map(|part| {
         let (name, value) = part.split_once('=')?;
@@ -677,7 +744,7 @@ pub(crate) fn query_value<'a>(query: &'a str, key: &str) -> Option<&'a str> {
     })
 }
 
-fn authorized(request: &Request, query: &str, token: &str, port: u16) -> Option<bool> {
+fn local_host(request: &Request, port: u16) -> Option<&str> {
     if request
         .headers()
         .iter()
@@ -688,9 +755,11 @@ fn authorized(request: &Request, query: &str, token: &str, port: u16) -> Option<
         return None;
     }
     let host = request_header(request, "Host")?;
-    if host != format!("127.0.0.1:{port}") && host != format!("localhost:{port}") {
-        return None;
-    }
+    (host == format!("127.0.0.1:{port}") || host == format!("localhost:{port}")).then_some(host)
+}
+
+fn authorized(request: &Request, query: &str, token: &str, port: u16) -> Option<bool> {
+    local_host(request, port)?;
     if request.method() != &Method::Get {
         return None;
     }
@@ -704,10 +773,14 @@ fn authorized(request: &Request, query: &str, token: &str, port: u16) -> Option<
 }
 
 fn json_reply(status: u16, value: Value) -> ViewerReply {
+    json_bytes(status, value.to_string().into_bytes())
+}
+
+fn json_bytes(status: u16, body: Vec<u8>) -> ViewerReply {
     ViewerReply {
         status,
         content_type: "application/json; charset=utf-8",
-        body: value.to_string().into_bytes(),
+        body,
         etag: None,
         extra_headers: Vec::new(),
     }
@@ -722,16 +795,30 @@ fn post_authorized(request: &Request, token: &str, port: u16) -> bool {
         && post_cookie_authorized(request, token, port)
 }
 
-fn asi_schema_authorized(request: &Request, token: &str, port: u16) -> bool {
+fn get_cookie_authorized(request: &Request, token: &str, port: u16) -> bool {
+    request.method() == &Method::Get && local_analytics_authorized(request, token, port, false)
+}
+
+fn local_analytics_authorized(request: &Request, token: &str, port: u16, bearer: bool) -> bool {
+    let Some(host) = local_host(request, port) else {
+        return false;
+    };
     let headers = request.headers();
-    // Reuse the existing cookie/Host GET admission without its URL bootstrap.
-    // A browser's same-origin GET normally has no Origin header.
-    authorized(request, "", token, port).is_some()
-        && headers.iter().filter(|h| h.field.equiv("Cookie")).count() == 1
-        && headers.iter().filter(|h| h.field.equiv("Origin")).count() <= 1
-        && request_header(request, "Origin").is_none_or(|origin| {
-            request_header(request, "Host").is_some_and(|host| origin == format!("http://{host}"))
-        })
+    if headers.iter().filter(|h| h.field.equiv("Origin")).count() > 1
+        || request_header(request, "Origin")
+            .is_some_and(|origin| origin != format!("http://{host}"))
+    {
+        return false;
+    }
+    if bearer && let Some(value) = request_header(request, "Authorization") {
+        return headers
+            .iter()
+            .filter(|h| h.field.equiv("Authorization"))
+            .count()
+            == 1
+            && value.strip_prefix("Bearer ") == Some(token);
+    }
+    headers.iter().filter(|h| h.field.equiv("Cookie")).count() == 1
         && request_header(request, "Cookie").is_some_and(|cookies| {
             cookies
                 .split(';')
@@ -768,9 +855,22 @@ fn asi_error(code: &str, message: &str, detail: &str) -> Value {
     serde_json::json!({"error": {"code": code, "message": message, "detail": detail}})
 }
 
+fn analytics_json(body: Vec<u8>, published: bool) -> ViewerReply {
+    let mut reply = json_bytes(200, body);
+    if published {
+        reply
+            .extra_headers
+            .push(("Cache-Control", "max-age=300".into()));
+    }
+    reply
+}
+
 fn asi_reply(result: Result<Value, Value>) -> ViewerReply {
     match result {
-        Ok(value) => json_reply(200, value),
+        Ok(value) => {
+            let published = value["served_from"] == "published_snapshot";
+            analytics_json(value.to_string().into_bytes(), published)
+        }
         Err(value) => {
             let status = match value["error"]["code"].as_str().unwrap_or("") {
                 "capability_unavailable"
@@ -779,6 +879,7 @@ fn asi_reply(result: Result<Value, Value>) -> ViewerReply {
                 | "not_materialized"
                 | "schema_mismatch"
                 | "body_unavailable" => 503,
+                "internal_error" => 500,
                 "not_found" => 404,
                 _ => 400,
             };
@@ -788,6 +889,35 @@ fn asi_reply(result: Result<Value, Value>) -> ViewerReply {
 }
 
 const ASI_BODY_LIMIT: usize = 512 * 1024;
+const OWNER_INTERACTIONS_PATH: &str = "/api/analytics/owner-interactions";
+const CHECKPOINTS_PATH: &str = "/api/analytics/checkpoints";
+const CONTEXT_ALERTS_PATH: &str = "/api/analytics/context-alerts";
+const TASKS_PATH: &str = "/api/analytics/tasks";
+const COMMUNICATION_PATH: &str = "/api/analytics/communication";
+
+fn owner_interaction_params(query: &str) -> Option<(u32, Option<String>)> {
+    let mut days = None;
+    let mut host = None;
+    if !query.is_empty() {
+        for part in query.split('&') {
+            let (key, value) = part.split_once('=')?;
+            let value = decoded(value)?;
+            match decoded(key)?.as_str() {
+                "days" if days.is_none() && value.bytes().all(|byte| byte.is_ascii_digit()) => {
+                    days = Some(
+                        value
+                            .parse::<u32>()
+                            .ok()
+                            .filter(|days| (1..=90).contains(days))?,
+                    );
+                }
+                "host" if host.is_none() && !value.is_empty() => host = Some(value),
+                _ => return None,
+            }
+        }
+    }
+    Some((days.unwrap_or(35), host))
+}
 
 fn asi_body_length(request: &Request) -> Option<usize> {
     if request
@@ -818,7 +948,7 @@ impl Viewer {
             true
         } else if schema && request.method() == &Method::Get {
             // GET reuses cookie/Host admission, with an optional same-origin Origin.
-            asi_schema_authorized(&request, &self.token, self.port)
+            get_cookie_authorized(&request, &self.token, self.port)
         } else {
             request.method() == &Method::Post && post_authorized(&request, &self.token, self.port)
         };
@@ -901,11 +1031,98 @@ impl Viewer {
         respond(request, reply, None);
     }
 
+    fn handle_analytics(&self, request: Request, path: &str, query: &str) {
+        let reply = if request.method() != &Method::Get {
+            json_reply(
+                405,
+                asi_error("not_allowed", "Method not allowed", "method"),
+            )
+        } else {
+            self.analytics_report(path, query)
+                .unwrap_or_else(|error| asi_reply(Err(error)))
+        };
+        respond(request, reply, None);
+    }
+
+    fn analytics_report(&self, path: &str, query: &str) -> Result<ViewerReply, Value> {
+        let unavailable = || {
+            asi_error(
+                "capability_unavailable",
+                "Analytics worker unavailable",
+                "asi-query",
+            )
+        };
+        if path == OWNER_INTERACTIONS_PATH {
+            let (days, host) = owner_interaction_params(query).ok_or_else(|| {
+                asi_error(
+                    "invalid_argument",
+                    "Invalid owner interaction arguments",
+                    "request",
+                )
+            })?;
+            return self
+                .analytics
+                .as_ref()
+                .ok_or_else(unavailable)?
+                .owner_interactions(days, host.as_deref())
+                .map(|value| asi_reply(Ok(value)));
+        }
+        if matches!(
+            path,
+            "/api/analytics/spend" | CONTEXT_ALERTS_PATH | TASKS_PATH | COMMUNICATION_PATH
+        ) {
+            let params = analytics_params(query)?;
+            let analytics = self.analytics.as_ref().ok_or_else(unavailable)?;
+            return match path {
+                "/api/analytics/spend" => {
+                    let spend = analytics.spend(&params)?;
+                    return Ok(analytics_json(spend.body, spend.published));
+                }
+                CONTEXT_ALERTS_PATH => analytics.context_alerts(&params),
+                TASKS_PATH => analytics.tasks(&params),
+                COMMUNICATION_PATH => analytics.communication(&params),
+                _ => unreachable!(),
+            }
+            .map(|value| asi_reply(Ok(value)));
+        }
+        if !query.is_empty() {
+            return Err(asi_error(
+                "invalid_argument",
+                "URL arguments are not accepted",
+                "request",
+            ));
+        }
+        let analytics = self.analytics.as_ref().ok_or_else(unavailable)?;
+        match path {
+            CHECKPOINTS_PATH => analytics.checkpoints(),
+            _ => analytics.completeness(),
+        }
+        .map(|value| asi_reply(Ok(value)))
+    }
+
     fn handle(&self, mut request: Request) {
         let url = request.url().to_owned();
         let (path, query) = url.split_once('?').unwrap_or((&url, ""));
         let native_redirect = path.starts_with("/session/by-native/");
         if self.receive.is_some() {
+            let analytics = path.starts_with("/api/analytics/");
+            if analytics
+                && (query.split('&').any(credential_parameter)
+                    || (!matches!(
+                        path,
+                        OWNER_INTERACTIONS_PATH
+                            | CHECKPOINTS_PATH
+                            | TASKS_PATH
+                            | COMMUNICATION_PATH
+                    ) && request_header(&request, "Authorization").is_none()))
+            {
+                respond(
+                    request,
+                    json_reply(403, asi_error("not_allowed", "Forbidden", "authorization")),
+                    None,
+                );
+                return;
+            }
             match self.receive_auth(&request, query) {
                 None => {
                     respond(
@@ -923,10 +1140,12 @@ impl Viewer {
                         .join("&");
                     let location =
                         format!("{path}{}{}", if clean.is_empty() { "" } else { "?" }, clean);
-                    let secure = self
-                        .public_origin
-                        .as_deref()
-                        .is_some_and(|o| o.starts_with("https://"));
+                    let secure = request_header(&request, "Host").is_some_and(|host| {
+                        self.public_origins.iter().any(|origin| {
+                            origin.split_once("://").map(|(_, authority)| authority) == Some(host)
+                                && origin.starts_with("https://")
+                        })
+                    });
                     let mut response = Response::empty(303);
                     response.add_header(header("Location", &location));
                     response.add_header(header(
@@ -944,19 +1163,54 @@ impl Viewer {
                 }
                 Some(None) => {}
             }
+            if matches!(
+                path,
+                "/api/analytics/spend"
+                    | "/api/analytics/completeness"
+                    | CONTEXT_ALERTS_PATH
+                    | OWNER_INTERACTIONS_PATH
+                    | CHECKPOINTS_PATH
+                    | TASKS_PATH
+                    | COMMUNICATION_PATH
+            ) {
+                self.handle_analytics(request, path, query);
+                return;
+            }
+        } else if matches!(
+            path,
+            OWNER_INTERACTIONS_PATH | CHECKPOINTS_PATH | TASKS_PATH | COMMUNICATION_PATH
+        ) {
+            if query.split('&').any(credential_parameter)
+                || if path == CHECKPOINTS_PATH {
+                    !local_analytics_authorized(&request, &self.token, self.port, true)
+                } else {
+                    !get_cookie_authorized(&request, &self.token, self.port)
+                }
+            {
+                respond(
+                    request,
+                    json_reply(403, asi_error("not_allowed", "Forbidden", "authorization")),
+                    None,
+                );
+            } else {
+                self.handle_analytics(request, path, query);
+            }
+            return;
         }
         if let Some(access) = &self.receive {
             if path == "/api/viewer/manage" {
                 let reply = if request.method() == &Method::Get {
                     let now = crate::model::now_ms();
                     let snapshot = access.management_snapshot();
+                    let stalls = self.core.management_stalls(now);
                     json_reply(
                         200,
                         json!({
                             "now": now,
                             "snapshot_unavailable": snapshot.is_err(),
                             "snapshot": snapshot.ok().flatten(),
-                            "stalls": self.core.management_stalls(now),
+                            "stalls": stalls.stalls,
+                            "unready_stall_sources": stalls.unready_stall_sources,
                         }),
                     )
                 } else {
@@ -1029,10 +1283,7 @@ impl Viewer {
         // Credentials are transport-only; reject duplicate or invalid URL tokens.
         let credentials: Vec<_> = query
             .split('&')
-            .filter(|part| {
-                let name = part.split_once('=').map_or(*part, |(name, _)| name);
-                decoded(name).as_deref() == Some("t")
-            })
+            .filter(|part| credential_parameter(part))
             .collect();
         if self.receive.is_none()
             && !credentials.is_empty()
@@ -1157,6 +1408,7 @@ impl MachineView {
                     invalidated: false,
                     read_at: None,
                     built_at: None,
+                    catalog_checked: false,
                     error: [None, None],
                     failing_since: [None; 2],
                     unconfirmed: [false; 2],
@@ -1332,12 +1584,8 @@ impl MachineView {
     /// long, a read answers "rebuilds stalled" (500) at once. A closed view
     /// answers from what it has.
     fn note_read(&self, kind: Kind) -> io::Result<()> {
-        self.note_read_with(kind, true)
-    }
-
-    fn note_read_with(&self, kind: Kind, prepare: bool) -> io::Result<()> {
         let mut state = lock(&self.live.state);
-        self.note_read_state(&mut state, kind, prepare, Instant::now())
+        self.note_read_state(&mut state, kind, true, Instant::now())
     }
 
     fn note_read_state(
@@ -1397,21 +1645,37 @@ impl MachineView {
     /// all event indices just because this process has no shown model yet.
     pub(crate) fn note_catalog_read(&self) -> io::Result<()> {
         self.evidence.validate_configuration()?;
-        self.evidence.catalog_demand.store(true, Ordering::Relaxed);
-        self.note_read(Kind::Catalog)
+        let mut state = lock(&self.live.state);
+        self.demand_catalog_state(&mut state, true, Instant::now())
     }
 
     /// An already qualified persisted read needs updates after invalidation,
     /// without starting a cold producer merely because this owner is new.
     pub(crate) fn note_catalog_interest(&self) -> io::Result<()> {
         self.evidence.validate_configuration()?;
-        self.evidence.catalog_demand.store(true, Ordering::Relaxed);
         let pending = if self.evidence.storage.is_postgres() {
             true
         } else {
             crate::events::store::catalog_work_pending(&self.evidence.options)?
         };
-        self.note_read_with(Kind::Catalog, pending)
+        let mut state = lock(&self.live.state);
+        self.demand_catalog_state(&mut state, pending, Instant::now())
+    }
+
+    fn demand_catalog_state(
+        &self,
+        state: &mut LiveState,
+        prepare: bool,
+        now: Instant,
+    ) -> io::Result<()> {
+        self.evidence.catalog_demand.store(true, Ordering::Release);
+        if prepare && !state.catalog_checked && matches!(state.slot, Slot::Queued(_)) {
+            let at = state
+                .built_at
+                .map_or(now, |built| now.max(built + REBUILD_SPACING));
+            self.queue(state, at, false);
+        }
+        self.note_read_state(state, Kind::Catalog, prepare, now)
     }
 
     /// Wait for the first readable persisted Catalog publication, using the
@@ -1478,8 +1742,7 @@ impl MachineView {
                 {
                     self.set_pool_state(&mut state, pool);
                 }
-                self.evidence.catalog_demand.store(true, Ordering::Relaxed);
-                self.note_read_state(&mut state, Kind::Catalog, true, now)?;
+                self.demand_catalog_state(&mut state, true, now)?;
                 demanded = true;
             }
             let wait = deadline.saturating_duration_since(now);
@@ -1525,7 +1788,9 @@ impl MachineView {
             state.read_at = Some(Instant::now());
             let failing = others.as_ref().is_some_and(Result::is_err);
             let due = self.next_due(&state, started, built_at, failing);
-            self.queue(&mut state, due, true);
+            // Keep an earlier check if Catalog demand arrived during the tree build.
+            let exact = state.catalog_checked || !self.native_catalog_only();
+            self.queue(&mut state, due, exact);
         } else {
             state.invalidated |= invalidated;
         }
@@ -1683,12 +1948,11 @@ impl MachineView {
         }
         // Logs invalidated before this check starts, it sees.
         lock(&self.live.state).invalidated = false;
+        let had_catalog_demand = self.evidence.catalog_demand.load(Ordering::Acquire);
         let results: Vec<_> = [Kind::Catalog, Kind::Tree]
             .into_iter()
             .filter(|kind| {
-                self.is_shown(*kind)
-                    || (matches!(kind, Kind::Catalog)
-                        && self.evidence.catalog_demand.load(Ordering::Relaxed))
+                self.is_shown(*kind) || (matches!(kind, Kind::Catalog) && had_catalog_demand)
             })
             .map(|kind| {
                 let result = if matches!(kind, Kind::Catalog) && !self.is_shown(kind) {
@@ -1704,14 +1968,20 @@ impl MachineView {
         let built_at = work.built_at;
         drop(work);
         let mut state = lock(&self.live.state);
+        // Catalog demand and the next slot are committed under the same lock.
+        let newly_demanded =
+            !had_catalog_demand && self.evidence.catalog_demand.load(Ordering::Acquire);
         state.built_at = built_at;
         for (kind, result) in &results {
             state.record(*kind, result);
+            state.catalog_checked |= *kind == Kind::Catalog;
         }
         let failing = results.iter().any(|(_, result)| result.is_err());
         state.invalidated |= pending;
         let due = if pending && !failing {
             Instant::now()
+        } else if newly_demanded && !failing {
+            next_check(started, built_at)
         } else {
             self.next_due(&state, started, built_at, failing)
         };
@@ -1947,6 +2217,33 @@ mod tests {
 
     static NEXT: AtomicU64 = AtomicU64::new(0);
 
+    #[test]
+    fn owner_interaction_arguments_are_bounded_and_unique() {
+        assert_eq!(owner_interaction_params(""), Some((35, None)));
+        assert_eq!(owner_interaction_params("days=1"), Some((1, None)));
+        assert_eq!(
+            owner_interaction_params("host=host%2Da&days=90"),
+            Some((90, Some("host-a".to_owned())))
+        );
+        for query in [
+            "days=0",
+            "days=91",
+            "days=-1",
+            "days=%2B1",
+            "days=1.5",
+            "days=999999999999",
+            "days",
+            "host=",
+            "host=%ZZ",
+            "extra=1",
+            "days=1&%64ays=2",
+            "host=one&host=two",
+            "days=1&",
+        ] {
+            assert_eq!(owner_interaction_params(query), None, "{query}");
+        }
+    }
+
     /// A view's test hooks, seen from any thread (a background rebuild runs
     /// on a refresh pool's).
     #[derive(Default)]
@@ -2098,9 +2395,11 @@ mod tests {
     }
 
     struct TestAccess;
+    const TEST_RECEIVER_TOKEN: &str = "0123456789abcdef0123456789abcdef";
+
     impl ViewerAccess for TestAccess {
         fn resolve(&self, secret: &str) -> Option<String> {
-            (secret == "0123456789abcdef0123456789abcdef").then(|| "test-id".to_owned())
+            (secret == TEST_RECEIVER_TOKEN).then(|| "test-id".to_owned())
         }
         fn issue_pairing_code(&self) -> Result<Value, String> {
             Ok(json!({"code":"test","expires":1}))
@@ -2115,22 +2414,29 @@ mod tests {
             token: "0123456789abcdef0123456789abcdef".into(),
             port,
             receive: Some(Arc::new(TestAccess)),
-            public_origin: None,
+            public_origins: Vec::new(),
             asi: None,
+            analytics: None,
             storage_refusals: Mutex::default(),
         };
-        let request = request.replace("PORT", &port.to_string());
-        let worker = thread::spawn(move || {
-            viewer.handle(server.recv().unwrap());
-            viewer.core.close();
-        });
-        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
-        stream.write_all(request.as_bytes()).unwrap();
-        stream.shutdown(std::net::Shutdown::Write).unwrap();
-        let mut response = Vec::new();
-        stream.read_to_end(&mut response).unwrap();
-        worker.join().unwrap();
-        String::from_utf8_lossy(&response).into_owned()
+        let response = receiver_http(&server, &viewer, request);
+        viewer.core.close();
+        response
+    }
+
+    fn receiver_http(server: &Server, viewer: &Viewer, request: &str) -> String {
+        let deadline = Duration::from_secs(20);
+        let request = request.replace("PORT", &viewer.port.to_string());
+        thread::scope(|scope| {
+            scope.spawn(|| viewer.handle_received(server.recv_timeout(deadline).unwrap().unwrap()));
+            let mut stream = TcpStream::connect(("127.0.0.1", viewer.port)).unwrap();
+            stream.set_read_timeout(Some(deadline)).unwrap();
+            stream.write_all(request.as_bytes()).unwrap();
+            stream.shutdown(std::net::Shutdown::Write).unwrap();
+            let mut response = String::new();
+            stream.read_to_string(&mut response).unwrap();
+            response
+        })
     }
 
     fn http_with_publication(
@@ -2146,8 +2452,9 @@ mod tests {
             token: "0123456789abcdef0123456789abcdef".into(),
             port,
             asi: None,
+            analytics: None,
             receive: None,
-            public_origin: None,
+            public_origins: Vec::new(),
             storage_refusals: Mutex::default(),
         };
         if let Some(expected_session) = expected_session {
@@ -2288,8 +2595,9 @@ mod tests {
             token: token.into(),
             port,
             receive: Some(Arc::new(TestAccess)),
-            public_origin: None,
+            public_origins: Vec::new(),
             asi: None,
+            analytics: None,
             storage_refusals: Mutex::default(),
         };
         let admit = || {
@@ -2419,8 +2727,9 @@ mod tests {
             token: "0123456789abcdef0123456789abcdef".into(),
             port: server.server_addr().to_ip().unwrap().port(),
             receive: Some(Arc::new(TestAccess)),
-            public_origin: None,
+            public_origins: Vec::new(),
             asi: None,
+            analytics: None,
             storage_refusals: Mutex::default(),
         };
         let sources = [(&alpha, "a"), (&bravo, "b")].map(|(fixture, key)| crate::OverviewSource {
@@ -2576,8 +2885,9 @@ mod tests {
             token: token.into(),
             port,
             receive: Some(Arc::new(TestAccess)),
-            public_origin: None,
+            public_origins: Vec::new(),
             asi: None,
+            analytics: None,
             storage_refusals: Mutex::default(),
         };
         let (warmed, warm_ready) = mpsc::channel();
@@ -6189,6 +6499,7 @@ mod tests {
             "stale",
             "twin",
             "unrecorded",
+            "mirror",
         ]
         .iter()
         .position(|candidate| *candidate == name)
@@ -6211,6 +6522,7 @@ mod tests {
                 id: id.clone(),
                 directory: id.clone(),
                 owner_name: None,
+                active: true,
             });
         }
         assert!(crate::received_registry::validate_machines(&machines));
@@ -6321,6 +6633,202 @@ mod tests {
             .find(|machine| machine["key"] == source)?["label"]
             .as_str()
             .map(str::to_owned)
+    }
+
+    #[test]
+    fn receiver_viewer_serves_local_and_received_sources_under_read_auth() {
+        let mut local = machine("home", "shared-session");
+        local.options.index_recovery = crate::IndexRecovery::Local;
+        let receiver = Fixture::new();
+        let dir = receiver.root.join("received");
+        let mirror = receive(&dir, "mirror", Some("home"), "shared-session");
+        let custody = Arc::new(crate::ReceivedCustody::default());
+        let received = received(
+            &receiver,
+            &Options {
+                index_recovery: crate::IndexRecovery::Received {
+                    root: dir,
+                    custody: custody.clone(),
+                },
+                ..local.options.clone()
+            },
+        );
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let port = server.server_addr().to_ip().unwrap().port();
+        let viewer = Viewer::received(
+            ServeOptions {
+                sessions: local.options.clone(),
+                machines: vec![(String::new(), local.options.clone())],
+                received: Some(received),
+                listen: format!("127.0.0.1:{port}"),
+            },
+            port,
+            vec!["https://viewer.example".into()],
+            Arc::new(TestAccess),
+        );
+        let views = viewer.core.machine_views();
+        let [local_view, received_view] = views.as_slice() else {
+            panic!("expected the local source and its received copy");
+        };
+        assert_eq!(local_view.options().cache, local.options.cache);
+        assert_eq!(local_view.options().claude_home, local.options.claude_home);
+        assert!(matches!(
+            local_view.options().index_recovery,
+            crate::IndexRecovery::Local
+        ));
+        assert_eq!(received_view.options().claude_home, mirror.join("claude"));
+        assert!(
+            received_view
+                .options()
+                .cache
+                .starts_with(receiver.root.join("state"))
+        );
+        let crate::IndexRecovery::Received {
+            root,
+            custody: observed_custody,
+        } = &received_view.options().index_recovery
+        else {
+            panic!("expected received custody for the copy");
+        };
+        assert_eq!(root, &mirror);
+        assert!(Arc::ptr_eq(observed_custody, &custody));
+        publish_core_native(&viewer.core);
+
+        let get = |path: &str, headers: &str| {
+            receiver_http(
+                &server,
+                &viewer,
+                &format!(
+                    "GET {path} HTTP/1.0\r\nHost: viewer.example\r\n{headers}Connection: close\r\n\r\n"
+                ),
+            )
+        };
+        let bearer = format!("Authorization: Bearer {TEST_RECEIVER_TOKEN}\r\n");
+        let cookie = format!("Cookie: semon_session=test-id.{TEST_RECEIVER_TOKEN}\r\n");
+        let inventory = "/api/session-sources";
+        let response = get(inventory, &bearer);
+        assert!(response.starts_with("HTTP/1.0 200"), "{response}");
+        let source_list: Value =
+            serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap();
+        let mirror_id = machine_id("mirror");
+        assert_eq!(
+            source_list["items"],
+            json!([
+                {"source_key":"local", "label":"home"},
+                {"source_key":mirror_id, "label":format!("home~{mirror_id}")}
+            ])
+        );
+        for (source, text) in [
+            ("local", "done on home"),
+            (mirror_id.as_str(), "done on mirror"),
+        ] {
+            let catalog = format!("/api/sessions?machine={source}&sid=shared-session");
+            let transcript = format!("/api/session-transcript?machine={source}&sid=shared-session");
+            for path in [catalog.as_str(), transcript.as_str()] {
+                for headers in ["", "Authorization: Bearer invalid\r\n"] {
+                    let rejected = get(path, headers);
+                    assert!(rejected.starts_with("HTTP/1.0 403"), "{rejected}");
+                    assert!(!rejected.contains(text), "{rejected}");
+                }
+            }
+            let response = get(&catalog, &bearer);
+            assert!(response.starts_with("HTTP/1.0 200"), "{response}");
+            let catalog: Value =
+                serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap();
+            assert_eq!(catalog["items"][0]["key"], "shared-session");
+            let search = get(
+                &format!("/api/sessions?machine={source}&q=shared-session"),
+                &bearer,
+            );
+            assert!(search.starts_with("HTTP/1.0 200"), "{search}");
+            let result: Value =
+                serde_json::from_str(search.split_once("\r\n\r\n").unwrap().1).unwrap();
+            assert_eq!(result["items"][0]["key"], "shared-session");
+            let response = get(&transcript, &cookie);
+            assert!(response.starts_with("HTTP/1.0 200"), "{response}");
+            assert!(response.contains(text), "{response}");
+        }
+        let wrong_origin = get(
+            inventory,
+            &format!("{bearer}Origin: https://other.example\r\n"),
+        );
+        assert!(wrong_origin.starts_with("HTTP/1.0 403"), "{wrong_origin}");
+        let duplicate = get("/session/by-native/claude/shared-session", &bearer);
+        assert!(duplicate.starts_with("HTTP/1.0 409"), "{duplicate}");
+        viewer.core.close();
+    }
+
+    #[test]
+    fn receiver_management_stalls_survive_a_retained_loopback_copy() {
+        let mut local = machine("home", "shared-session");
+        local.options.index_recovery = crate::IndexRecovery::Local;
+        let last = crate::model::now_ms() - 90 * MINUTE;
+        local.claude(
+            "stalled-session",
+            &[json!({"type":"user","timestamp":iso(last),"sessionId":"stalled-session",
+                "origin":{"kind":"human"},"message":{"role":"user","content":"work on the unrelated session"}})],
+        );
+        local.write(
+            "claude/sessions/42.json",
+            &json!({"pid":42,"sessionId":"stalled-session","procStart":123,"status":"busy",
+                "startedAt":last,"statusUpdatedAt":last,"updatedAt":last + 10 * MINUTE})
+            .to_string(),
+        );
+        let receiver = Fixture::new();
+        let dir = receiver.root.join("received");
+        receive(&dir, "mirror", Some("home"), "shared-session");
+        let received = received(
+            &receiver,
+            &Options {
+                index_recovery: crate::IndexRecovery::Received {
+                    root: dir,
+                    custody: Arc::new(crate::ReceivedCustody::default()),
+                },
+                ..local.options.clone()
+            },
+        );
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let port = server.server_addr().to_ip().unwrap().port();
+        let viewer = Viewer::received(
+            ServeOptions {
+                sessions: local.options.clone(),
+                machines: vec![(String::new(), local.options.clone())],
+                received: Some(received),
+                listen: format!("127.0.0.1:{port}"),
+            },
+            port,
+            Vec::new(),
+            Arc::new(TestAccess),
+        );
+        publish_core_native(&viewer.core);
+
+        let get = |path: &str| {
+            let response = receiver_http(
+                &server,
+                &viewer,
+                &format!(
+                    "GET {path} HTTP/1.0\r\nHost: localhost:{port}\r\nCookie: semon_session=test-id.{TEST_RECEIVER_TOKEN}\r\nConnection: close\r\n\r\n"
+                ),
+            );
+            assert!(response.starts_with("HTTP/1.0 200"), "{response}");
+            response.split_once("\r\n\r\n").unwrap().1.to_owned()
+        };
+        let management: Value = serde_json::from_str(&get("/api/viewer/manage")).unwrap();
+        assert_eq!(management["snapshot_unavailable"], false);
+        let stalls = management["stalls"].as_array().unwrap();
+        assert_eq!(stalls.len(), 1, "{management}");
+        let stall = &stalls[0];
+        assert_eq!(stall["id"], "stalled-session");
+        assert_eq!(stall["source_key"], "local");
+        assert_eq!(stall["last_activity"], last);
+        let source = stall["source_key"].as_str().unwrap();
+        let id = stall["id"].as_str().unwrap();
+        get(&crate::session_route::session_path(source, id));
+        let transcript = get(&format!(
+            "/api/session-transcript?machine={source}&sid={id}"
+        ));
+        assert!(transcript.contains("work on the unrelated session"));
+        viewer.core.close();
     }
 
     #[test]
@@ -7643,6 +8151,30 @@ mod tests {
         assert!(pool.threads() <= 1);
         assert!(pool.entries_for(&view) <= 1);
         view.close();
+    }
+
+    #[test]
+    fn initial_catalog_demand_pulls_forward_a_queued_tree_check() {
+        for prior_interest in [false, true] {
+            let fixture = lane_fixture();
+            let pool = RefreshPool::new(1);
+            let view = pooled(&fixture, Refresh::OnInvalidate, &pool);
+            lock(&view.live.state).safety_every = Duration::from_secs(60);
+            if prior_interest {
+                view.note_catalog_interest().unwrap();
+                assert_eq!(lock(&view.live.state).slot, Slot::Idle);
+            }
+            view.served_tree().unwrap();
+            assert!(matches!(
+                lock(&view.live.state).slot,
+                Slot::Queued(key) if key.0 > Instant::now() + Duration::from_secs(10)
+            ));
+            view.note_catalog_read().unwrap();
+            eventually("initial Catalog after serving the tree", || {
+                native_complete_publication(&view)
+            });
+            view.close();
+        }
     }
 
     #[test]

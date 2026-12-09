@@ -32,9 +32,9 @@ pub(crate) mod warehouse;
 mod worker_outcome;
 pub(crate) use store::open_regular;
 pub(crate) use store::{archive_index_retained, retain_archive_index};
-pub use usage::ModelTokens;
+pub use usage::{BillingUsage, ModelTokens};
 pub(crate) use usage::{
-    BillingUsage, CodexNativeUsage, CodexUsageEvent, MessageUsage, RateLimitWindow, RateLimits,
+    CodexNativeUsage, CodexUsageEvent, MessageUsage, RateLimitWindow, RateLimits,
 };
 use warehouse::Fact;
 
@@ -103,7 +103,8 @@ pub(crate) fn set_claude_sidecar_hook(hook: impl FnOnce() + 'static) {
 /// v39: activity steps retain exact Codex call provenance for transcript anchors.
 /// v41: usage and compaction signals retain physical record ordinals for ASI anchors.
 /// v42: retain the next physical record ordinal for qualified Copilot sources.
-pub(crate) const CACHE_VERSION: u32 = 42;
+/// v43: publish anchored turn lifecycle facts across native harnesses.
+pub(crate) const CACHE_VERSION: u32 = 43;
 
 pub(crate) type FileRevision = (u64, u64, u64, [u8; 32], [u8; 32], Option<i128>);
 
@@ -855,8 +856,18 @@ impl Ledger {
         self.stat.dev == stat.dev
             && self.stat.ino == stat.ino
             && self.offset <= stat.size
-            && consumed_hashes(file, self.offset)
-                .is_ok_and(|(prefix, tail)| prefix == self.prefix && tail == self.tail)
+            && self.matches_consumed_bytes(file)
+    }
+
+    fn matches_consumed_bytes(&self, file: &mut LogFile) -> bool {
+        consumed_hashes(file, self.offset)
+            .is_ok_and(|(prefix, tail)| prefix == self.prefix && tail == self.tail)
+    }
+
+    pub(super) fn can_rebind_stat(&self, stat: &Stat) -> bool {
+        (self.stat.dev, self.stat.ino) != (stat.dev, stat.ino)
+            && self.offset == self.stat.size
+            && self.offset == stat.size
     }
 }
 
@@ -2292,6 +2303,17 @@ impl EventCache {
         }
     }
 
+    pub(crate) fn release_published_index(&mut self, path: &str) {
+        if self.scoped
+            && self.store.is_some()
+            && !self.busy
+            && !self.unpersisted.contains(path)
+            && let Some(file) = self.files.get_mut(path)
+        {
+            file.index = None;
+        }
+    }
+
     /// Time spent cloning cached file indexes in the current scan.
     pub(crate) fn index_clone_duration(&self) -> Duration {
         self.index_clone
@@ -3427,7 +3449,13 @@ fn scan_file_inner(
                     .as_ref()
                     .and_then(|store| store.append_evidence(&key).ok().flatten())
                     .is_some_and(|evidence| evidence.qualifies(&ledger.stat, &stat));
-            if ledger.stat == stat || evidence || ledger.resumes(&stat, &mut file) {
+            // Receive may install the same complete log at a new inode.
+            // A partial final line has native semantics outside this proof.
+            if ledger.stat == stat
+                || evidence
+                || ledger.resumes(&stat, &mut file)
+                || (ledger.can_rebind_stat(&stat) && ledger.matches_consumed_bytes(&mut file))
+            {
                 match cache.base(&key, ledger)? {
                     Base::Found(index) => {
                         cache.require_usage_store(&index)?;
@@ -3982,7 +4010,14 @@ fn parse(
             if harness == "codex"
                 && let Ok(record) = &record
             {
+                let had_turn = summary.codex_turn.last.is_some();
                 summary.codex_turn.observe(record, line_offset);
+                if let Some(batch) = &mut index.warehouse_observations
+                    && had_turn
+                    && summary.codex_turn.last.is_none()
+                {
+                    batch.push(line_offset, 0, Fact::TurnInvalidated);
+                }
                 if let Some(batch) = &mut index.warehouse_observations
                     && let Some(turn) = &summary.codex_turn.last
                     && turn.offset == line_offset
@@ -3990,13 +4025,16 @@ fn parse(
                     batch.push(
                         line_offset,
                         0,
-                        Fact::CodexTurn {
+                        Fact::Turn {
                             thread_id: turn.thread_id.clone(),
                             turn_id: turn.turn_id.clone(),
-                            phase: turn.phase.clone(),
+                            interaction_id: None,
+                            phase: turn.phase,
+                            start_offset: summary.codex_turn.start_offset,
+                            evidence_offset: None,
                         },
                     );
-                    if turn.phase == crate::codex_lifecycle::TurnPhase::Completed
+                    if turn.phase == crate::TurnPhase::Completed
                         && let Some(outcome) = field(&record["payload"], "last_agent_message")
                             .and_then(worker_outcome::Outcome::parse)
                     {
@@ -4108,6 +4146,7 @@ fn parse(
             }
             _ => {
                 index.warehouse_fact(line_offset, 0, || Fact::Gap);
+                invalidate_copilot_turn(index, line_offset);
                 gap(index, line_offset);
                 if let Some(event) = index
                     .events
@@ -6522,6 +6561,10 @@ fn claude_events(summary: &mut FileIndex, record: &Value, offset: u64) {
                     .saturating_add(cache_write_1h),
                 timestamp,
                 split_unknown,
+                cache_unknown: usage
+                    .get("cache_unknown")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
             },
         };
         summary.warehouse_fact(offset, 0, || {
@@ -7467,10 +7510,22 @@ pub(crate) fn codex(summary: &mut FileIndex, record: &Value, offset: u64) -> boo
     false
 }
 
+fn invalidate_copilot_turn(summary: &mut FileIndex, offset: u64) {
+    if summary
+        .copilot
+        .as_mut()
+        .and_then(|index| index.turn.take())
+        .is_some()
+    {
+        summary.warehouse_fact(offset, 0, || Fact::TurnInvalidated);
+    }
+}
+
 /// Native Copilot records preserve exact physical event and call identities.
 pub(crate) fn copilot(summary: &mut FileIndex, record: &Value, offset: u64) {
     let Some(identity) = field(record, "id").filter(|id| !id.is_empty()) else {
         summary.warehouse_fact(offset, 0, || Fact::Gap);
+        invalidate_copilot_turn(summary, offset);
         gap(summary, offset);
         return;
     };
@@ -7493,7 +7548,16 @@ pub(crate) fn copilot(summary: &mut FileIndex, record: &Value, offset: u64) {
         .insert(identity.to_owned())
     {
         summary.warehouse_fact(offset, 0, || Fact::Gap);
+        invalidate_copilot_turn(summary, offset);
         return;
+    }
+    if let Some(fact) = summary
+        .copilot
+        .as_mut()
+        .expect("initialized")
+        .observe_turn(record, offset)
+    {
+        summary.warehouse_fact(offset, 0, || fact);
     }
     let time = record_time(record);
     summary.warehouse_fact(offset, 0, || Fact::Record {
@@ -8945,6 +9009,22 @@ mod tests {
         assert_eq!(fact.billing.cache_write_5m, 9);
         assert_eq!(fact.billing.cache_write_1h, 0);
         assert!(fact.billing.split_unknown);
+    }
+
+    #[test]
+    fn claude_reads_unknown_cache_breakdown_from_native_usage() {
+        let mut index = FileIndex::default();
+        let mut record = serde_json::json!({
+            "type": "assistant",
+            "message": {"id": "response", "usage": {"input_tokens": 10, "cache_unknown": true}}
+        });
+        claude(&mut index, &record, 0);
+        assert!(index.usage()["response"].billing.cache_unknown);
+        assert_eq!(index.usage()["response"].billing.input, 10);
+
+        record["message"]["usage"]["cache_unknown"] = serde_json::json!("true");
+        claude(&mut index, &record, 1);
+        assert!(!index.usage()["response"].billing.cache_unknown);
     }
 
     #[test]

@@ -1,7 +1,7 @@
 # A release build of the `semon` binary for Linux x86_64, uploaded as a workflow artifact, so that the binary can be used
 # without building it on a machine that can't take a long compile. Fetch the latest one with
 #   gh run download -R onsager-ai/semon -n semon-linux-x86_64 $(gh run list -R onsager-ai/semon -w release-binary.yml -b main -s success -L 1 --json databaseId -q '.[0].databaseId')
-# It runs on every push to main, on demand, and on pull requests that change this file.
+# It runs on every push to main, on demand, and on pull requests that affect /manage.
 name: Release binary
 
 on:
@@ -10,15 +10,100 @@ on:
       - main
   pull_request:
     paths:
+      # Keep in sync with the /manage inputs in should-run-expensive-ci.py.
+      - 'ui/**'
+      - 'crates/semon-push/**'
+      - 'crates/semon-sessions/**'
+      - 'vendor/tiny_http/**'
+      - crates/semon-cli/src/main.rs
+      - crates/semon-cli/Cargo.toml
+      - Cargo.toml
+      - Cargo.lock
+      - tests/ui/manage-dashboard.mjs
+      - tests/ui/lib.mjs
+      - tests/ui/fixture.mjs
+      - tests/ui/launch-options.mjs
+      - tests/ui/fontconfig.conf
+      - tests/ui/fixtures/manage-snapshot.json
+      - tests/ui/package.json
+      - tests/ui/package-lock.json
+      - .github/manage-deploy.yml
+      - .github/scripts/verify-manage-deploy.sh
+      - .github/scripts/should-run-expensive-ci.py
       - .github/workflows/release-binary.yml
+      - '!ui/**/*.md'
+      - '!crates/**/*.md'
+      - '!vendor/tiny_http/**/*.md'
   workflow_dispatch:
+
+concurrency:
+  group: release-binary-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
 
 jobs:
+  classify:
+    name: Classify /manage changes
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      run_manage: ${{ steps.classify.outputs.run_manage }}
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Classify changed paths
+        id: classify
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          GITHUB_TOKEN: ${{ github.event_name == 'push' && github.token || '' }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_API_URL: ${{ github.api_url }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+          MANAGE_WORKFLOW_FILE: release-binary.yml
+          MANAGE_VERIFY_JOB: Verify /manage with Duhem
+        run: python3 .github/scripts/should-run-expensive-ci.py
+      - name: Test the classifier
+        run: python3 .github/scripts/test-should-run-expensive-ci.py
+
+  ui-gate:
+    name: Fast UI and /manage checks
+    needs: classify
+    if: github.event_name == 'pull_request' && needs.classify.outputs.run_manage == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Node
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: 22.x
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+      - name: Install pinned UI tooling
+        run: npm --prefix ui ci --no-audit --no-fund
+      - name: Check UI types and native navigation
+        run: |
+          npm --prefix ui run typecheck
+          node --test ui/tests/native-navigation.test.mjs
+
   build:
     name: semon release build
+    needs: [classify, ui-gate]
+    if: >-
+      !cancelled() && (github.event_name != 'pull_request' ||
+      (needs.classify.result == 'success' &&
+      (needs.ui-gate.result == 'success' ||
+      (needs.classify.outputs.run_manage == 'false' && needs.ui-gate.result == 'skipped'))))
     runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
@@ -52,7 +137,87 @@ jobs:
           ./target/release/semon sessions --help 2>&1 | grep -q -- --serve
           ./target/release/semon query 2>&1 | grep -q context_growth
 
-      - name: Upload the binary
+      - name: Upload the staged binary
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: semon-linux-x86_64-staged
+          path: target/release/semon
+          if-no-files-found: error
+          retention-days: 1
+
+  verify-manage:
+    name: Verify /manage with Duhem
+    needs: [classify, build]
+    if: >-
+      !cancelled() && needs.classify.result == 'success' &&
+      needs.build.result == 'success' &&
+      needs.classify.outputs.run_manage == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Node
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: 22.x
+          cache: npm
+          cache-dependency-path: tests/ui/package-lock.json
+      - name: Download the staged binary
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        with:
+          name: semon-linux-x86_64-staged
+          path: target/release
+      - name: Restore executable permissions
+        run: chmod +x target/release/semon
+      # Match ui.yml's mirrors for the signed Ubuntu browser dependencies.
+      - name: Configure Ubuntu browser dependency mirrors
+        run: |
+          printf '%s\n' 'https://archive.ubuntu.com/ubuntu' | sudo tee /etc/apt/apt-mirrors.txt >/dev/null
+          printf '%s\n' 'https://security.ubuntu.com/ubuntu' | sudo tee /etc/apt/apt-mirrors-security.txt >/dev/null
+      - name: Install the browser test tooling and Chromium
+        working-directory: tests/ui
+        run: |
+          npm ci --no-audit --no-fund
+          npx playwright install --with-deps chromium
+      - name: Download and verify Duhem v0.9.7
+        run: |
+          archive="$RUNNER_TEMP/duhem-0.9.7-linux-x64.tar.gz"
+          curl --fail --silent --show-error --location --output "$archive" \
+            https://github.com/onsager-ai/duhem/releases/download/v0.9.7/duhem-0.9.7-linux-x64.tar.gz
+          printf '%s  %s\n' '17917df93f0a7eccdba393de32e9114a44a854851f7ae0c0b735c4d41b21095a' "$archive" | sha256sum --check
+          tar -xzf "$archive" -C "$RUNNER_TEMP" ./duhem
+      - name: Verify the staged receiver with Duhem
+        run: |
+          "$RUNNER_TEMP/duhem" validate .github/manage-deploy.yml
+          "$RUNNER_TEMP/duhem" run .github/manage-deploy.yml
+      - name: Upload browser output on failure
+        if: failure()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: manage-deploy-output
+          path: tests/ui/out/manage-deploy
+          if-no-files-found: ignore
+
+  publish:
+    name: Publish release binary
+    needs: [classify, build, verify-manage]
+    # A failed classifier can also skip verification. Require an explicit false to publish on a skip.
+    if: >-
+      github.event_name != 'pull_request' && !cancelled() &&
+      needs.classify.result == 'success' && needs.build.result == 'success' &&
+      (needs.verify-manage.result == 'success' ||
+      (needs.classify.outputs.run_manage == 'false' && needs.verify-manage.result == 'skipped'))
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download the staged binary
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        with:
+          name: semon-linux-x86_64-staged
+          path: target/release
+      - name: Upload the deployable binary
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: semon-linux-x86_64

@@ -446,10 +446,17 @@ fn project_row(
     if table.name == "fact_antigravity_transcript_step" {
         return Err(GovernanceError::Denied);
     }
-    // The schema describes fact_label's categorical intent, but #592 does not
-    // yet own a versioned taxonomy registry. Refuse this export until that L1
-    // contract can prove field/value/labeller membership.
-    if table.name == "fact_label" {
+    // Label assertions require taxonomy admission (#592). Custody valuations
+    // and the local report rollups stay within the origin.
+    if matches!(
+        table.name,
+        "fact_label"
+            | "dim_price_override"
+            | "agg_usage_daily"
+            | "agg_activity_daily"
+            | "agg_session_activity"
+            | "agg_task_usage"
+    ) {
         return Err(GovernanceError::Denied);
     }
 
@@ -632,10 +639,17 @@ fn valid_source(source: &Source, scope: &Scope) -> bool {
 fn known_export_field(name: &str) -> bool {
     !origin_local_identifier(name)
         && schema::TABLES.iter().any(|table| {
-            table.name != "fact_label"
-                && table
-                    .column(name)
-                    .is_some_and(|column| column.class != Class::Body)
+            !matches!(
+                table.name,
+                "fact_label"
+                    | "dim_price_override"
+                    | "agg_usage_daily"
+                    | "agg_activity_daily"
+                    | "agg_session_activity"
+                    | "agg_task_usage"
+            ) && table
+                .column(name)
+                .is_some_and(|column| column.class != Class::Body)
         })
 }
 
@@ -645,7 +659,11 @@ fn origin_local_identifier(name: &str) -> bool {
         "native_session_id"
             | "trajectory_id"
             | "thread_id"
+            | "project_id"
+            | "parent_thread_id"
+            | "root_thread_id"
             | "provider_instance_id"
+            | "request_id"
             | "run_id"
             | "provider_turn_id"
     )
@@ -706,6 +724,9 @@ fn validate_value(
             .as_str()
             .is_some_and(|text| text.len() <= 4096 && !text.as_bytes().contains(&0)),
         Type::Integer | Type::Timestamp => value.as_i64().is_some(),
+        Type::IntegerList => value
+            .as_array()
+            .is_some_and(|items| items.iter().all(|item| item.as_i64().is_some())),
         Type::Float => value.as_f64().is_some_and(f64::is_finite),
         Type::Boolean => value.as_bool().is_some(),
     };
@@ -726,6 +747,9 @@ fn valid_key(field: &str, value: &str) -> bool {
         "session_uid" | "parent_session_uid" | "lane_root_uid" => valid_uid(value, "", 3),
         "turn_uid" => valid_uid(value, "t", 5),
         "step_uid" => valid_step_uid(value),
+        "evidence_sha256" => {
+            value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+        }
         "compaction_uid" => valid_uid(value, "c", 5),
         "repo_key" => valid_repository_key(value),
         "machine_key" | "harness_key" | "tool_key" | "model_key" | "price_version" => {
@@ -742,6 +766,7 @@ fn valid_name(field: &str, value: &str) -> bool {
         "display_name" => valid_display_name(value),
         "branch" => valid_branch(value),
         "model"
+        | "model_alias"
         | "thread_selected_model"
         | "selected_model"
         | "executed_model"
@@ -1209,6 +1234,33 @@ mod tests {
     }
 
     #[test]
+    fn daily_rollups_are_denied_at_export_boundaries() {
+        for destination in [Destination::Receiver, Destination::Hub] {
+            let grant = authority(destination, &["machine_key"]);
+            let row = object(serde_json::json!({"machine_key": "box"}));
+            for table in [
+                "agg_usage_daily",
+                "agg_activity_daily",
+                "agg_session_activity",
+                "agg_task_usage",
+            ] {
+                assert!(matches!(
+                    project_row(&grant, table, &row),
+                    Err(GovernanceError::Denied)
+                ));
+            }
+        }
+        for field in [
+            "override_usd",
+            "has_override",
+            "last_ingest",
+            "attributed_at",
+        ] {
+            assert!(!known_export_field(field), "{field}");
+        }
+    }
+
+    #[test]
     fn strict_content_bound_policy_and_unsupported_l1_are_refused() {
         let json = r#"{"format":1,"sensitivity":"internal","principals":["alice"],"groups":[],"scopes":[{"destination":"receiver","namespace":"ns","machine":"box"}],"analytics_fields":["session_uid"],"allow_row_existence":true,"allow_coverage":true,"body_read":false,"provider_egress":[],"max_ttl_seconds":0,"max_bytes":0,"max_requests_per_minute":0}"#;
         let parsed = Policy::from_json(json).unwrap();
@@ -1345,56 +1397,6 @@ mod tests {
             .is_ok()
         );
 
-        let session_fields = [
-            "session_uid",
-            "date_key",
-            "started_at",
-            "ended_at",
-            "input_tokens",
-            "output_tokens",
-            "cache_read_tokens",
-            "cache_write_5m_tokens",
-            "cache_write_1h_tokens",
-            "reasoning_tokens",
-            "web_search_requests",
-            "usd_est",
-            "reported_usd",
-            "wall_ms",
-            "model_ms",
-            "step_count",
-            "failure_count",
-            "usage_complete",
-            "source_status",
-            "computation_status",
-            "exclusive_step_count",
-            "unknown_step_count",
-            "unclassified_step_count",
-            "taxonomy_version",
-            "transform_version",
-            "rules_version",
-            "price_version",
-        ];
-        let session = object(serde_json::json!({
-            "session_uid": session_uid(), "date_key": 20261109, "started_at": 0_i64,
-            "ended_at": null, "input_tokens": 0, "output_tokens": 0,
-            "cache_read_tokens": 0, "cache_write_5m_tokens": 0,
-            "cache_write_1h_tokens": 0, "reasoning_tokens": 0,
-            "web_search_requests": 0, "usd_est": null, "reported_usd": null,
-            "wall_ms": 0, "model_ms": 0, "step_count": 1, "failure_count": 0,
-            "usage_complete": true, "source_status": "complete", "computation_status": "current",
-            "exclusive_step_count": 1, "unknown_step_count": 0, "unclassified_step_count": 0,
-            "taxonomy_version": null, "transform_version": 1, "rules_version": 1,
-            "price_version": "pricing:v1",
-        }));
-        assert!(
-            project_derived_row(
-                &authority(Destination::Receiver, &session_fields),
-                "fact_session",
-                &session,
-            )
-            .is_ok()
-        );
-
         let step_fields = [
             "step_uid",
             "turn_uid",
@@ -1414,18 +1416,15 @@ mod tests {
             "service_tier",
             "prompt_size_tokens",
             "split_unknown",
+            "cache_unknown",
             "usage_owner",
             "context_tokens",
             "context_band",
             "model_ms",
             "tool_ms",
-            "usd_est",
-            "input_usd",
-            "cache_read_usd",
-            "cache_write_usd",
-            "output_usd",
-            "price_status",
-            "price_version",
+            "provider",
+            "model_alias",
+            "evidence_sha256",
             "activity",
             "waste_kind",
             "trigger",
@@ -1439,21 +1438,33 @@ mod tests {
             "cache_read_tokens": 0, "cache_write_5m_tokens": 0,
             "cache_write_1h_tokens": 0, "reasoning_tokens": 0,
             "web_search_requests": 0, "speed": null, "service_tier": null,
-            "prompt_size_tokens": 0, "split_unknown": false, "usage_owner": "exclusive",
+            "prompt_size_tokens": 0, "split_unknown": false, "cache_unknown": false, "usage_owner": "exclusive",
             "context_tokens": 0, "context_band": "under_50k", "model_ms": null,
-            "tool_ms": null, "usd_est": null, "input_usd": null, "cache_read_usd": null,
-            "cache_write_usd": null, "output_usd": null, "price_status": "unpriced",
-            "price_version": "pricing:v1", "activity": "implement", "waste_kind": null,
+            "tool_ms": null, "provider": "anthropic", "model_alias": "claude-sonnet-4-6",
+            "evidence_sha256": "a".repeat(64), "activity": "implement", "waste_kind": null,
             "trigger": null, "ok": true,
         }));
-        assert!(
-            project_derived_row(
-                &authority(Destination::Receiver, &step_fields),
-                "fact_step",
-                &step,
-            )
-            .is_ok()
-        );
+        for (destination, fixture) in [
+            (
+                Destination::Receiver,
+                include_str!("../tests/fixtures/governance-receiver-row.json"),
+            ),
+            (
+                Destination::Hub,
+                include_str!("../tests/fixtures/governance-hub-row.json"),
+            ),
+        ] {
+            let grant = authority(destination, &step_fields);
+            let projected = project_derived_row(&grant, "fact_step", &step).unwrap();
+            let expected: Value = serde_json::from_str(fixture).unwrap();
+            let serialized: Value =
+                serde_json::from_str(&serialize_governed_row(&projected).unwrap()).unwrap();
+            assert_eq!(serialized, expected["step"]);
+            assert!(matches!(
+                project_derived_row(&grant, "dim_price_override", &step),
+                Err(GovernanceError::Denied)
+            ));
+        }
 
         let session_dimension_fields = [
             "session_uid",
@@ -1468,6 +1479,16 @@ mod tests {
             "status",
             "started_at",
             "ended_at",
+            "step_count",
+            "step_coverage",
+            "usage_coverage",
+            "source_status",
+            "computation_status",
+            "exclusive_step_count",
+            "unknown_step_count",
+            "unclassified_step_count",
+            "transform_version",
+            "rules_version",
         ];
         let mut session_dimension = object(serde_json::json!({
             "session_uid": session_uid(), "machine_key": "laptop", "harness_key": "codex",
@@ -1475,6 +1496,10 @@ mod tests {
             "parent_method": "native", "lane_root_uid": "laptop/codex/root%2Fsession",
             "repo_key": "example.test:8443/team/app", "branch": "feature/governance",
             "status": "active", "started_at": 0_i64, "ended_at": null,
+            "step_count": 0, "step_coverage": "none", "usage_coverage": "none",
+            "source_status": "complete", "computation_status": "current",
+            "exclusive_step_count": 0, "unknown_step_count": 0, "unclassified_step_count": 0,
+            "transform_version": 2, "rules_version": 1,
         }));
         let grant = authority(Destination::Receiver, &session_dimension_fields);
         let projected = project_derived_row(&grant, "dim_session", &session_dimension)
@@ -1496,6 +1521,17 @@ mod tests {
             ("dim_session", "provider_instance_id"),
             ("fact_antigravity_run", "run_id"),
             ("fact_turn", "provider_turn_id"),
+            ("fact_t3_wait", "request_id"),
+            ("fact_t3_wait", "thread_id"),
+            ("fact_t3_wait", "run_id"),
+            ("fact_t3_run", "run_id"),
+            ("fact_t3_run", "thread_id"),
+            ("fact_t3_run", "provider_instance_id"),
+            ("fact_t3_run", "native_session_id"),
+            ("dim_t3_thread", "thread_id"),
+            ("dim_t3_thread", "project_id"),
+            ("dim_t3_thread", "parent_thread_id"),
+            ("dim_t3_thread", "root_thread_id"),
         ];
         for (table, field) in dimensions {
             assert_eq!(
@@ -1503,13 +1539,63 @@ mod tests {
                 Err(GovernanceError::InvalidPolicy),
                 "{field} cannot be added to an export policy"
             );
-            let mut row = object(serde_json::json!({"session_uid": session_uid()}));
-            row.insert(field.into(), Value::String("origin-local-id".into()));
+            let row = Map::from_iter([(field.into(), Value::String("origin-local-id".into()))]);
             for destination in [Destination::Receiver, Destination::Hub] {
                 assert!(matches!(
                     project_derived_row(&authority(destination, &["session_uid"]), table, &row),
                     Err(GovernanceError::Denied)
                 ));
+            }
+        }
+    }
+
+    #[test]
+    fn t3_metadata_can_pass_governance_without_local_ids() {
+        for (table, row) in [
+            (
+                "fact_t3_wait",
+                object(serde_json::json!({
+                    "machine_key": "host-b", "kind": "approval", "status": "resolved",
+                    "has_answers": false, "issued_at": 1000, "resolved_at": 2000, "duration_ms": 1000,
+                })),
+            ),
+            (
+                "fact_t3_run",
+                object(serde_json::json!({
+                    "machine_key": "host-b", "ordinal": 1, "provider": "codex", "status": "failed",
+                    "requested_at": 1000, "failed": true, "selected_model": "example/model",
+                })),
+            ),
+            (
+                "dim_t3_thread",
+                object(serde_json::json!({
+                    "machine_key": "host-b", "repo_key": "unknown", "thread_role": "subagent",
+                    "created_at": 1000, "updated_at": 2000,
+                })),
+            ),
+        ] {
+            let fields: Vec<_> = row.keys().map(String::as_str).collect();
+            for destination in [Destination::Receiver, Destination::Hub] {
+                let grant = authority(destination, &fields);
+                let projected = project_derived_row(&grant, table, &row).unwrap();
+                assert_eq!(projected.fields, row);
+                let mut with_storage_date = row.clone();
+                with_storage_date.insert("dt".into(), "2026-12-05".into());
+                assert!(matches!(
+                    project_derived_row(&grant, table, &with_storage_date),
+                    Err(GovernanceError::InvalidRow)
+                ));
+                let wire = serialize_governed_row(&projected).unwrap();
+                for id in [
+                    "request_id",
+                    "thread_id",
+                    "run_id",
+                    "provider_instance_id",
+                    "native_session_id",
+                    "project_id",
+                ] {
+                    assert!(!wire.contains(id));
+                }
             }
         }
     }
@@ -1525,6 +1611,10 @@ mod tests {
                     "session_uid": session, "machine_key": "laptop", "harness_key": "antigravity",
                     "role": "unknown", "parent_method": "none", "repo_key": "unknown", "status": "unknown",
                     "thread_selected_model": "fixture-neon",
+                    "step_count": 0, "step_coverage": "none", "usage_coverage": "none",
+                    "source_status": "complete", "computation_status": "current",
+                    "exclusive_step_count": 0, "unknown_step_count": 0, "unclassified_step_count": 0,
+                    "transform_version": 2, "rules_version": 0,
                 })),
                 &["thread_selected_model"][..],
             ),
@@ -1600,8 +1690,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            serialize_governed_row(&row).unwrap(),
-            include_str!("../tests/fixtures/governance-receiver-row.json").trim()
+            serde_json::from_str::<Value>(&serialize_governed_row(&row).unwrap()).unwrap(),
+            serde_json::from_str::<Value>(include_str!(
+                "../tests/fixtures/governance-receiver-row.json"
+            ))
+            .unwrap()["repo"]
         );
         assert_eq!(format!("{grant:?}"), "ExportAuthority { private }");
     }
@@ -1654,8 +1747,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            serialize_governed_row(&row).unwrap(),
-            include_str!("../tests/fixtures/governance-hub-row.json").trim()
+            serde_json::from_str::<Value>(&serialize_governed_row(&row).unwrap()).unwrap(),
+            serde_json::from_str::<Value>(include_str!(
+                "../tests/fixtures/governance-hub-row.json"
+            ))
+            .unwrap()["repo"]
         );
     }
 

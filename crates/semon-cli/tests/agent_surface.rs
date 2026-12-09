@@ -807,7 +807,32 @@ fn semon_mcp_speaks_the_protocol_and_serves_every_tool() {
             name != "asi_add",
             "{name}"
         );
-        check_schema(name, &tool["inputSchema"]);
+        let schema = &tool["inputSchema"];
+        if name == "search" {
+            assert_eq!(schema["additionalProperties"], false);
+            let mut properties = schema["properties"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>();
+            properties.sort_unstable();
+            assert_eq!(
+                properties,
+                [
+                    "host", "kind", "limit", "query", "repo", "scope", "since", "status", "thread"
+                ]
+            );
+            assert_eq!(
+                schema["properties"]["limit"],
+                json!({
+                    "type": "integer", "minimum": 1, "maximum": 50, "default": 10
+                })
+            );
+            assert_eq!(schema["properties"]["status"]["type"], "boolean");
+        } else {
+            check_schema(name, schema);
+        }
     }
     // Every active tool answers as `semon query` does.
     for (id, (tool, arguments, _, answer)) in (10..).zip(expected(&model)) {
@@ -1120,6 +1145,7 @@ fn lane_health_reports_published_agent_lineage_in_cli_and_mcp() {
     child_copy["sessionId"] = json!("lane-child");
     let mut child_reply = reply("lane-child", 4, spawn("grandchild-call"));
     child_reply["message"]["usage"]["input_tokens"] = json!(20000);
+    child_reply["message"]["usage"]["cache_unknown"] = json!(true);
     child_reply["message"]["model"] = json!("unknown-fixture-model");
     let agents = "claude/projects/-work-proj/manager/subagents";
     home.lines(
@@ -1208,6 +1234,8 @@ fn lane_health_reports_published_agent_lineage_in_cli_and_mcp() {
     assert_eq!(bucket("exclusive")["steps"], 4);
     assert_eq!(bucket("exclusive")["priced_steps"], 0);
     assert_eq!(bucket("exclusive")["unpriced_steps"], 4);
+    assert_eq!(bucket("exclusive")["cache_unknown_steps"], 1);
+    assert_eq!(bucket("exclusive")["cache_hit_rate"], json!(2.0 / 3.0));
     assert_eq!(bucket("copied")["steps"], 2);
     assert!(report["runtime"]["observed_at"].is_number(), "{report}");
     assert!(

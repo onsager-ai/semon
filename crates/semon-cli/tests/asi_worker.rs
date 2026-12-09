@@ -170,10 +170,23 @@ fn worker_dies_with_runner() {
     }
     // Zombies have exited and hold no FDs; PID 1 may reap them asynchronously.
     cleanup.1 = None;
-    assert_eq!(
-        unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
-        0
-    );
+    let lock_released = Instant::now();
+    loop {
+        match unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } {
+            0 => break,
+            -1 => {
+                let errno = std::io::Error::last_os_error().raw_os_error();
+                if !matches!(errno, Some(libc::EWOULDBLOCK | libc::EINTR)) {
+                    panic!("flock failed after worker exit with errno {errno:?}");
+                }
+                if lock_released.elapsed() >= Duration::from_secs(5) {
+                    panic!("worker exit did not release flock within 5 seconds (errno {errno:?})");
+                }
+                std::thread::park_timeout(Duration::from_millis(10));
+            }
+            result => panic!("flock returned unexpected result {result} after worker exit"),
+        }
+    }
 }
 
 #[test]

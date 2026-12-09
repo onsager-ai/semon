@@ -19,6 +19,8 @@ pub(super) enum Kind {
 }
 
 impl Kind {
+    // Field path segment for pricing provenance, distinct from the serialized
+    // selector kind (for example, cache_write_5m versus cache_write5m).
     pub(super) fn key(self) -> &'static str {
         match self {
             Self::Input => "input",
@@ -94,6 +96,13 @@ impl Interval {
     }
 }
 
+pub(super) fn interval_at(series: &Series, at: i64) -> Option<&Interval> {
+    let n = series.intervals.partition_point(|i| i.valid_from <= at);
+    n.checked_sub(1)
+        .map(|n| &series.intervals[n])
+        .filter(|i| i.valid_to.is_none_or(|end| at < end))
+}
+
 pub(super) fn price_at(series: &[Series], at: i64) -> Option<Price> {
     let mut standard = FastRates::default();
     let mut fast = FastRates::default();
@@ -101,12 +110,7 @@ pub(super) fn price_at(series: &[Series], at: i64) -> Option<Price> {
     let mut has_price = false;
     let mut web = None;
     for s in series {
-        let n = s.intervals.partition_point(|i| i.valid_from <= at);
-        let Some(i) = n
-            .checked_sub(1)
-            .map(|n| &s.intervals[n])
-            .filter(|i| i.valid_to.is_none_or(|end| at < end))
-        else {
+        let Some(i) = interval_at(s, at) else {
             continue;
         };
         let selector = s.selector;

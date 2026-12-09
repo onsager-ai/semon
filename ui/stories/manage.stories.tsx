@@ -63,11 +63,13 @@ const example: ManageData = {
   stalls: [
     {
       id: 'session-fixture',
+      source_key: 'local',
       machine: 'build-1',
       last_activity: Date.parse('2026-01-01T16:00:00Z'),
       stall_reason: 'no-output',
     },
   ],
+  unready_stall_sources: [],
 };
 function renderDashboard(data: ManageData) {
   const element = document.createElement('div');
@@ -78,3 +80,13 @@ export default { title: 'Viewer/Management dashboard', render: renderDashboard }
 export const Aging = { args: example };
 export const CatalogUnavailable = { args: { ...example, stalls: null } };
 export const Empty = { args: { ...example, snapshot: null, stalls: [] } };
+export const AllSourcesUnready = {
+  args: {
+    ...example,
+    stalls: [],
+    unready_stall_sources: [
+      { source_key: 'host-b', machine: 'host-b' },
+      { source_key: 'host-a', machine: 'host-a' },
+    ],
+  },
+};

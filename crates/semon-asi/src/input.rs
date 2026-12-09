@@ -6,13 +6,11 @@
 //! a change and its evidence never come from different SQLite snapshots.
 //! Only a completed inventory may reconcile absent namespace identities.
 
-use std::collections::BTreeMap;
-
 use serde::{Deserialize, Serialize};
 
 /// Version of the pure ASI projection. It is independent of the native Event
 /// Index parser/cache version.
-pub const ANALYTICS_TRANSFORM_VERSION: u32 = 1;
+pub const ANALYTICS_TRANSFORM_VERSION: u32 = 2;
 
 /// Shared repository key when no remote or origin-owned local identity is known.
 pub const UNKNOWN_REPO_KEY: &str = "unknown";
@@ -64,6 +62,10 @@ impl Default for InputBudget {
 /// complete UID set.
 pub trait AnalyticsInput {
     type Error;
+
+    fn machine_display_name(&self) -> Option<&str> {
+        None
+    }
 
     fn read_admitted(
         &mut self,
@@ -125,6 +127,8 @@ pub enum SessionChange {
 #[derive(Clone, Debug, PartialEq)]
 pub struct AdmittedSession {
     pub session_uid: String,
+    /// Latest native record timestamp, including activity outside the projected steps.
+    pub last_event_at_ms: Option<i64>,
     pub source_witness: SourceWitness,
     pub derivation: Derivation,
     pub versions: RecordedVersions,
@@ -132,11 +136,10 @@ pub struct AdmittedSession {
     pub managed_antigravity: Option<ManagedAntigravity>,
     pub steps: Vec<Step>,
     pub compactions: Vec<Compaction>,
-    /// Every projected step carried a complete StepFacts usage observation.
-    pub usage_complete: bool,
-    /// The exact historical price rows referenced by `steps`. It is empty only
-    /// when every step is unpriced; callers must not fill it from current rates.
-    pub prices: Vec<Price>,
+    /// Availability of normalized response steps.
+    pub step_coverage: StepCoverage,
+    /// Grain and completeness of the usage evidence admitted for this session.
+    pub usage_coverage: UsageCoverage,
 }
 
 /// Qualified, origin-local ACP/T3 and transcript metadata. Each source keeps
@@ -212,6 +215,21 @@ pub struct ManagedUsage {
     pub has_subagents: Option<bool>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StepCoverage {
+    Response,
+    None,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UsageCoverage {
+    Response,
+    Snapshot,
+    Partial,
+    None,
+}
+
 /// Producer evidence recorded in the admitted SQLite snapshot. Unknown derivation
 /// times remain absent; native event timestamps are not computation timestamps.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -245,7 +263,6 @@ pub struct Source {
 pub struct RecordedVersions {
     pub transform: u32,
     pub rules: u32,
-    pub price: String,
     pub taxonomy: Option<u32>,
     pub coverage: Coverage,
 }
@@ -262,6 +279,7 @@ pub struct Coverage {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Session {
     pub machine: String,
+    pub machine_display_name: Option<String>,
     pub harness: String,
     pub native_session_id: String,
     pub role: Role,
@@ -321,7 +339,6 @@ pub struct Step {
     pub context_band: ContextBand,
     pub model_ms: Option<u64>,
     pub tool_ms: Option<u64>,
-    pub cost: RecordedCost,
     pub activity: Option<Activity>,
     pub waste_kind: Option<WasteKind>,
     pub trigger: Option<Trigger>,
@@ -329,9 +346,43 @@ pub struct Step {
     pub tool_calls: Vec<ToolCall>,
 }
 
+pub fn normalize_model_id(model: &str) -> &str {
+    let model = model
+        .rfind('[')
+        .filter(|_| model.ends_with(']'))
+        .map_or(model, |start| &model[..start]);
+    let Some((base, date)) = model.rsplit_once('-') else {
+        return model;
+    };
+    if date.len() == 8 && date.bytes().all(|byte| byte.is_ascii_digit()) {
+        base
+    } else {
+        model
+    }
+}
+
+/// An execution alias excludes route qualifiers, including group auto routing.
+pub fn pricing_model_alias(model: &str) -> &str {
+    let native_id = model
+        .strip_prefix("group/auto-")
+        .unwrap_or_else(|| model.rsplit_once('/').map_or(model, |(_, id)| id));
+    normalize_model_id(native_id)
+}
+
+/// Native provider used to price a harness's execution IDs.
+pub fn native_provider(harness: &str) -> &str {
+    match harness {
+        "claude" => "anthropic",
+        "codex" => "openai",
+        "antigravity" => "google",
+        _ => harness,
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Model {
     pub key: String,
+    pub alias: String,
     pub name: String,
     pub provider: Option<String>,
 }
@@ -349,6 +400,7 @@ pub struct BillingUsage {
     pub service_tier: Option<String>,
     pub prompt_size_tokens: u64,
     pub split_unknown: bool,
+    pub cache_unknown: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -362,16 +414,6 @@ pub enum ContextBand {
     Under50k,
     From50kTo150k,
     Over150k,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct RecordedCost {
-    pub usd_est: Option<f64>,
-    pub price_version: String,
-    /// Components are recorded independently by the source producer.  The
-    /// schema currently exposes their total, but retaining them here prevents
-    /// a later projection from recalculating or losing their provenance.
-    pub components: BTreeMap<String, f64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -431,12 +473,18 @@ pub struct Compaction {
     pub pre_tokens: Option<u64>,
 }
 
-/// One immutable rate in the exact table used by an admitted generation.
+/// One dated rate in the warehouse price catalog.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Price {
     pub price_version: String,
     pub provider: String,
     pub model: String,
+    pub model_alias: String,
+    pub is_proxy: bool,
+    pub rate_status: &'static str,
+    pub fast_mode: &'static str,
+    pub fast_multiplier: Option<f64>,
+    pub source: String,
     pub rate_kind: RateKind,
     pub tier: Option<String>,
     pub speed: Option<String>,
@@ -449,7 +497,7 @@ pub struct Price {
     pub learned_at: i64,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum RateKind {
     Input,
     Output,

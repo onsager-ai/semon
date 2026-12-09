@@ -1,6 +1,6 @@
 //! One atomic origin publication cycle.
 //!
-//! The input has already admitted and priced a complete session generation. This
+//! The input has already admitted a complete session generation. This
 //! module only projects that evidence, retains frozen rows, and hands one
 //! [`crate::store::Update`] to the generation store.
 
@@ -8,18 +8,30 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use arrow::array::{
-    Array, ArrayRef, BooleanArray, Float64Array, Int64Array, StringArray, TimestampMillisecondArray,
+    Array, ArrayRef, BooleanArray, Float64Array, Int64Array, ListArray, StringArray,
+    TimestampMillisecondArray,
 };
+use arrow::datatypes::Int64Type;
 use arrow::record_batch::RecordBatch;
+use sha2::{Digest, Sha256};
 
 use crate::error::Error;
 use crate::input::{
-    ANALYTICS_TRANSFORM_VERSION, AnalyticsInput, InputBudget, SessionChange, encode_component,
+    ANALYTICS_TRANSFORM_VERSION, AdmittedBatch, AnalyticsInput, InputBudget, SessionChange,
+    encode_component,
 };
 use crate::parquet_io::read_batches;
 use crate::projection::{Cell, Row, project};
-use crate::schema::{Kind, TABLES, Table, Type};
-use crate::store::{Clock, SourceMissing, Store, TableBatch, Update, Versions};
+use crate::schema::{Column, Kind, TABLES, Table, Type};
+use crate::store::{
+    Clock, SourceCheckpoints, SourceMissing, SourceState, Store, T3SnapshotCheckpoint, TableBatch,
+    Update, Versions,
+};
+
+mod antigravity;
+pub use antigravity::publish_received_antigravity;
+
+const IDLE_CHECKPOINT_INTERVAL_MS: i64 = 60_000;
 
 /// The error from reading an input or writing its projected generation.
 #[derive(Debug)]
@@ -52,6 +64,7 @@ impl<E: std::error::Error + 'static> std::error::Error for PublishError<E> {
 pub struct PublishProgress {
     pub generation: u64,
     pub complete: bool,
+    pub committed_batch: bool,
 }
 
 /// Publishes one coherent input batch as one store generation.
@@ -60,8 +73,9 @@ pub struct PublishProgress {
 /// not a claim that every retained session has those recorded versions. The
 /// transform target is always the current pure projection version. A
 /// `ReplaceNamespace` batch marks prior live sessions absent from its complete
-/// namespace UID inventory source-missing; it retains their facts. Each call
-/// publishes one chunk. The caller controls draining/yielding and the 2 s cadence.
+/// namespace UID inventory source-missing; it retains their facts. A complete,
+/// unchanged chunk reuses the current generation when the durable outbox is idle.
+/// The caller controls draining/yielding and the 2 s cadence.
 pub fn publish_cycle<C: Clock, I: AnalyticsInput>(
     store: &mut Store<C>,
     input: &mut I,
@@ -84,13 +98,165 @@ pub fn publish_cycle<C: Clock, I: AnalyticsInput>(
         )));
     }
     let complete = batch.complete;
-    let generation = update_for_batch(store, batch, versions, false)
-        .and_then(|update| store.publish(&update))
+    let incremental = matches!(
+        batch.reconciliation,
+        crate::input::Reconciliation::Incremental
+    );
+    let committed_batch = !batch.changes.is_empty() || !incremental;
+    let unchanged = complete
+        && !committed_batch
+        && checkpoint == Some(batch.checkpoint.as_str())
+        && versions == store.manifest().versions;
+    let generation = if unchanged {
+        // Native input can be idle while the durable outbox still has labels.
+        let mut tables = Vec::new();
+        append_machine_rename(store, namespace, input.machine_display_name(), &mut tables)
+            .map_err(PublishError::Store)?;
+        let durable_revision =
+            crate::durable::append_export(store, &mut tables).map_err(PublishError::Store)?;
+        let source_checkpoints = session_checkpoints(store, &batch, false);
+        if tables.is_empty()
+            && durable_revision == store.manifest().durable_revision
+            && !store.origin_identity_changed()
+        {
+            store
+                .refresh_source_checkpoints(source_checkpoints)
+                .map_err(PublishError::Store)?;
+            store.sync_rollups().map_err(PublishError::Store)?
+        } else {
+            store
+                .publish(&Update {
+                    tables,
+                    durable_revision,
+                    versions,
+                    source_checkpoints,
+                    ..Update::default()
+                })
+                .map_err(PublishError::Store)?
+        }
+    } else {
+        let mut update =
+            update_for_batch(store, batch, versions, false).map_err(PublishError::Store)?;
+        append_machine_rename(
+            store,
+            namespace,
+            input.machine_display_name(),
+            &mut update.tables,
+        )
         .map_err(PublishError::Store)?;
+        store.publish(&update).map_err(PublishError::Store)?
+    };
     Ok(PublishProgress {
         generation,
         complete,
+        committed_batch,
     })
+}
+
+fn session_checkpoints<C: Clock>(
+    store: &Store<C>,
+    batch: &AdmittedBatch,
+    managed_antigravity: bool,
+) -> SourceCheckpoints {
+    let now = store.now_ms();
+    let mut updates = BTreeMap::<String, Option<i64>>::new();
+    for change in &batch.changes {
+        let (source, event_at) = match change {
+            SessionChange::Admitted(session) => {
+                let event_at = [
+                    session.last_event_at_ms,
+                    session.session.started_at,
+                    session.session.ended_at,
+                ]
+                .into_iter()
+                .chain(session.steps.iter().map(|step| step.timestamp))
+                .chain(session.compactions.iter().map(|item| item.timestamp))
+                .flatten()
+                .max();
+                (session.session.harness.as_str(), event_at)
+            }
+            SessionChange::Pending { session_uid }
+            | SessionChange::SourceMissing { session_uid, .. }
+            | SessionChange::SourceRestored { session_uid }
+            | SessionChange::Removed { session_uid } => {
+                let Some(source) = uid_source(session_uid) else {
+                    continue;
+                };
+                (source, None)
+            }
+        };
+        let entry = updates.entry(source.to_ascii_lowercase()).or_default();
+        *entry = (*entry).max(event_at);
+    }
+    let namespace = &batch.namespace;
+    let previous = store.manifest().source_checkpoints.get(namespace);
+    let mut sources = BTreeMap::new();
+    if !managed_antigravity {
+        if let Some(previous) = previous {
+            sources.extend(
+                previous
+                    .iter()
+                    .filter(|(source, _)| source.as_str() != "t3")
+                    .map(|(source, checkpoint)| (source.clone(), checkpoint.clone())),
+            );
+        }
+        if previous.is_none() && store.manifest().checkpoints.contains_key(namespace) {
+            // An idle first pass on an existing v9 store can recover harness
+            // keys from the already open live map, even without a new batch.
+            for uid in store.live_map().keys() {
+                if uid.split_once('/').is_some_and(|(key, _)| key == namespace)
+                    && let Some(source) = uid_source(uid)
+                {
+                    sources.entry(source.to_owned()).or_default();
+                }
+            }
+        }
+    }
+    let pending = u64::from(!batch.complete);
+    for (source, event_at) in &updates {
+        let checkpoint = sources.entry(source.clone()).or_insert_with(|| {
+            previous
+                .and_then(|sources| sources.get(source))
+                .cloned()
+                .unwrap_or_default()
+        });
+        if managed_antigravity {
+            let state = checkpoint.state;
+            checkpoint.observe(*event_at, now, checkpoint.pending_backlog);
+            checkpoint.state = state;
+        } else {
+            checkpoint.observe(*event_at, now, pending);
+        }
+    }
+    // The cursor covers the whole origin. Until it drains, any known harness
+    // may still have work. Idle checks refresh on a one-minute cadence.
+    for (source, checkpoint) in &mut sources {
+        if updates.contains_key(source) {
+            continue;
+        }
+        if batch.complete
+            && (checkpoint.pending_backlog > 0
+                || checkpoint.state != SourceState::Healthy
+                || checkpoint
+                    .last_ingested_at_ms
+                    .is_none_or(|stamp| now.saturating_sub(stamp) >= IDLE_CHECKPOINT_INTERVAL_MS))
+        {
+            checkpoint.observe(None, now, 0);
+        } else {
+            checkpoint.pending_backlog = pending;
+        }
+    }
+    if sources.is_empty() {
+        BTreeMap::new()
+    } else {
+        BTreeMap::from([(namespace.clone(), sources)])
+    }
+}
+
+fn uid_source(uid: &str) -> Option<&str> {
+    let (_, source_and_session) = uid.split_once('/')?;
+    let (source, _) = source_and_session.split_once('/')?;
+    Some(source)
 }
 
 /// Publish the complete origin-local managed Antigravity snapshot under the
@@ -130,12 +296,123 @@ pub fn publish_managed_antigravity<C: Clock>(
     store.publish(&update)
 }
 
+/// Replace one machine's T3 observations in a single generation. An empty
+/// snapshot still records source coverage and clears that machine's old facts.
+pub fn publish_t3_snapshot<C: Clock>(
+    store: &mut Store<C>,
+    machine: &str,
+    enrollment_id: Option<&str>,
+    snapshot: crate::projection::t3::Snapshot,
+    mut versions: Versions,
+) -> crate::Result<u64> {
+    versions.transform = ANALYTICS_TRANSFORM_VERSION;
+    // Preserve the pre-extraction checkpoint bytes for the four source slices
+    // that produce the existing five tables.
+    use crate::projection::t3::{InteractionHour, Run, Thread, Wait};
+
+    #[derive(serde::Serialize)]
+    struct Projected<'a> {
+        threads: &'a [Thread],
+        interactions: &'a [InteractionHour],
+        waits: &'a [Wait],
+        runs: &'a [Run],
+    }
+
+    let projected = Projected {
+        threads: &snapshot.threads,
+        interactions: &snapshot.interactions,
+        waits: &snapshot.waits,
+        runs: &snapshot.runs,
+    };
+    let checkpoint = T3SnapshotCheckpoint {
+        enrollment_id: enrollment_id.map(str::to_owned),
+        sha256: hex::encode(Sha256::digest(serde_json::to_vec(&projected)?)),
+    };
+    let now = store.now_ms();
+    let event_at = snapshot
+        .threads
+        .iter()
+        .map(|thread| thread.created_at.max(thread.updated_at))
+        .chain(snapshot.interactions.iter().map(|hour| hour.latest_at))
+        .chain(snapshot.waits.iter().flat_map(|wait| {
+            [Some(wait.issued_at), wait.resolved_at]
+                .into_iter()
+                .flatten()
+        }))
+        .chain(snapshot.runs.iter().flat_map(|run| {
+            [Some(run.requested_at), run.started_at, run.completed_at]
+                .into_iter()
+                .flatten()
+        }))
+        .chain(
+            snapshot
+                .wb_messages
+                .iter()
+                .map(|message| message.observed_at),
+        )
+        .chain(
+            snapshot
+                .eta_extracts
+                .iter()
+                .map(|extract| extract.observed_at),
+        )
+        .chain(snapshot.prompt_triage.iter().map(|entry| entry.observed_at))
+        .max();
+    let unchanged = if let Some(previous) = store.manifest().t3_snapshots.get(machine) {
+        if previous.enrollment_id != checkpoint.enrollment_id {
+            return Err(Error::invalid(format!(
+                "T3 machine key {machine} belongs to another source"
+            )));
+        }
+        previous == &checkpoint && !store.origin_identity_changed()
+    } else {
+        false
+    };
+    if crate::t3_storage::needs_upgrade(store.manifest()) {
+        store.sync_rollups()?;
+    }
+    let mut source = store
+        .manifest()
+        .source_checkpoints
+        .get(machine)
+        .and_then(|sources| sources.get("t3"))
+        .cloned()
+        .unwrap_or_default();
+    if unchanged
+        && event_at <= source.last_event_at_ms
+        && source.pending_backlog == 0
+        && source.state == SourceState::Healthy
+        && source
+            .last_ingested_at_ms
+            .is_some_and(|stamp| now.saturating_sub(stamp) < IDLE_CHECKPOINT_INTERVAL_MS)
+    {
+        return Ok(store.manifest().generation);
+    }
+    source.observe(event_at, now, 0);
+    let source_checkpoints = BTreeMap::from([(
+        machine.to_owned(),
+        BTreeMap::from([("t3".to_owned(), source)]),
+    )]);
+    if unchanged {
+        store.refresh_source_checkpoints(source_checkpoints)?;
+        return Ok(store.manifest().generation);
+    }
+    store.publish_t3(
+        machine,
+        checkpoint,
+        crate::projection::t3::project(machine, snapshot, now),
+        source_checkpoints,
+        versions,
+    )
+}
+
 fn update_for_batch<C: Clock>(
     store: &Store<C>,
     batch: crate::input::AdmittedBatch,
     versions: Versions,
     managed_antigravity: bool,
 ) -> crate::Result<Update> {
+    let source_checkpoints = session_checkpoints(store, &batch, managed_antigravity);
     let mut facts = BTreeMap::<&'static str, Vec<Row>>::new();
     let mut dimensions = BTreeMap::<&'static str, Vec<Row>>::new();
     let mut provenance = BTreeMap::new();
@@ -170,7 +447,7 @@ fn update_for_batch<C: Clock>(
                     match table.kind {
                         Kind::Session => facts.entry(name).or_default().extend(rows),
                         Kind::Dimension => dimensions.entry(name).or_default().extend(rows),
-                        Kind::Append => {}
+                        Kind::Append | Kind::OriginSnapshot => {}
                     }
                 }
             }
@@ -226,7 +503,7 @@ fn update_for_batch<C: Clock>(
         }
     }
 
-    let mut tables = dimension_updates(store, &dimensions, &touched, &removed)?;
+    let mut tables = dimension_updates(store, &dimensions)?;
     for table in TABLES {
         if table.kind == Kind::Session
             && let Some(rows) = facts.remove(table.name)
@@ -250,6 +527,7 @@ fn update_for_batch<C: Clock>(
         source_missing,
         source_restored: source_restored.into_iter().collect(),
         checkpoints,
+        source_checkpoints,
         durable_revision,
         versions,
     })
@@ -278,25 +556,14 @@ fn mark_source_missing<C: Clock>(
 fn dimension_updates<C: Clock>(
     store: &Store<C>,
     additions: &BTreeMap<&'static str, Vec<Row>>,
-    touched: &BTreeSet<String>,
-    removed: &BTreeSet<String>,
 ) -> crate::Result<Vec<TableBatch>> {
     let mut updates = Vec::new();
-    for table in TABLES {
-        if table.kind != Kind::Dimension {
+    for table in TABLES.iter().filter(|table| table.kind == Kind::Dimension) {
+        let Some(additions) = additions.get(table.name) else {
             continue;
-        }
-        let current = dimension_rows(store, table)?;
-        let retained = if table.name == "dim_session" {
-            without_sessions(current.clone(), touched, removed)?
-        } else {
-            current.clone()
         };
-        let complete = merge_dimension_rows(
-            table,
-            retained,
-            additions.get(table.name).cloned().unwrap_or_default(),
-        )?;
+        let current = stored_rows(store, table)?;
+        let complete = merge_dimension_rows(table, current.clone(), additions.clone())?;
         if complete != current {
             updates.push(TableBatch {
                 table,
@@ -307,7 +574,36 @@ fn dimension_updates<C: Clock>(
     Ok(updates)
 }
 
-fn dimension_rows<C: Clock>(store: &Store<C>, table: &'static Table) -> crate::Result<Vec<Row>> {
+// A host label can change while every admitted session stays current.
+fn append_machine_rename<C: Clock>(
+    store: &Store<C>,
+    namespace: &str,
+    name: Option<&str>,
+    tables: &mut Vec<TableBatch>,
+) -> crate::Result<()> {
+    let Some(name) = name else { return Ok(()) };
+    let table = &crate::schema::DIM_MACHINE;
+    if tables.iter().any(|batch| batch.table.name == table.name) {
+        return Ok(());
+    }
+    let mut rows = stored_rows(store, table)?;
+    let key = Cell::Text(Some(namespace.to_owned()));
+    let display_name = Cell::Text(Some(name.to_owned()));
+    if let Some(row) = rows
+        .iter_mut()
+        .find(|row| row.get("machine_key") == Some(&key))
+        && row.get("display_name") != Some(&display_name)
+    {
+        row.insert("display_name", display_name);
+        tables.push(TableBatch {
+            table,
+            batch: rows_to_batch(table, &rows)?,
+        });
+    }
+    Ok(())
+}
+
+fn stored_rows<C: Clock>(store: &Store<C>, table: &'static Table) -> crate::Result<Vec<Row>> {
     let mut rows = Vec::new();
     for file in store.manifest().files_of(table.name) {
         for batch in read_batches(&store.analytics_dir().join(&file.path), None)? {
@@ -317,34 +613,17 @@ fn dimension_rows<C: Clock>(store: &Store<C>, table: &'static Table) -> crate::R
     Ok(rows)
 }
 
-fn without_sessions(
-    rows: Vec<Row>,
-    touched: &BTreeSet<String>,
-    removed: &BTreeSet<String>,
-) -> crate::Result<Vec<Row>> {
-    Ok(rows
-        .into_iter()
-        .filter(|row| {
-            let Some(Cell::Text(Some(session))) = row.get("session_uid") else {
-                return true;
-            };
-            !touched.contains(session) && !removed.contains(session)
-        })
-        .collect::<Vec<_>>())
-}
-
 fn merge_dimension_rows(
     table: &Table,
     mut rows: Vec<Row>,
     additions: Vec<Row>,
 ) -> crate::Result<Vec<Row>> {
-    if table.name == "dim_price" {
-        rows.extend(additions);
-        return deduplicate_dimension_rows(table, rows);
-    }
     for row in deduplicate_dimension_rows(table, additions)? {
         match dimension_row_position(table, &rows, &row)? {
             Some(index) if rows[index] == row => {}
+            Some(index)
+                if table.name == "dim_model"
+                    && crate::projection::collapse_model_provider(&mut rows[index], &row) => {}
             Some(index) => rows[index] = row,
             None => rows.push(row),
         }
@@ -357,9 +636,9 @@ fn deduplicate_dimension_rows(table: &Table, rows: Vec<Row>) -> crate::Result<Ve
     for row in rows {
         match dimension_row_position(table, &unique, &row)? {
             Some(index) if unique[index] == row => {}
-            Some(index) if table.name == "dim_price" => {
-                merge_price_observation(&mut unique[index], &row)?;
-            }
+            Some(index)
+                if table.name == "dim_model"
+                    && crate::projection::collapse_model_provider(&mut unique[index], &row) => {}
             Some(_) => {
                 return Err(Error::invalid(format!(
                     "conflicting {} dimension rows in one input batch",
@@ -377,28 +656,6 @@ fn dimension_row_position(
     rows: &[Row],
     candidate: &Row,
 ) -> crate::Result<Option<usize>> {
-    if table.name == "dim_price" {
-        const KEY: [&str; 10] = [
-            "price_version",
-            "provider",
-            "model",
-            "rate_kind",
-            "tier",
-            "speed",
-            "service_tier",
-            "threshold_tokens",
-            "unit",
-            "valid_from",
-        ];
-        for key in KEY {
-            if !candidate.contains_key(key) {
-                return Err(Error::invalid(format!("missing dim_price key {key}")));
-            }
-        }
-        return Ok(rows
-            .iter()
-            .position(|row| KEY.iter().all(|key| row.get(key) == candidate.get(key))));
-    }
     let key = candidate
         .get(table.columns[0].name)
         .ok_or_else(|| Error::invalid(format!("missing {} key", table.name)))?;
@@ -407,43 +664,78 @@ fn dimension_row_position(
         .position(|row| row.get(table.columns[0].name) == Some(key)))
 }
 
-// The selector and valid_from identify an interval within a snapshot. Once closed, an
-// interval cannot be reopened by an observation that still considers it current.
-fn merge_price_observation(current: &mut Row, observation: &Row) -> crate::Result<()> {
-    if current.get("usd_per_unit") != observation.get("usd_per_unit")
-        || current.get("unit") != observation.get("unit")
-    {
-        return Err(Error::invalid(
-            "conflicting dim_price rates for one logical key",
-        ));
+/// Align independently dated selectors before DuckDB pivots the catalog.
+pub(crate) fn price_batch(
+    version: &str,
+    rates: &[crate::input::Price],
+) -> crate::Result<RecordBatch> {
+    use crate::input::Price;
+    use crate::schema::DIM_PRICE;
+    if version.is_empty() {
+        return Err(Error::invalid("empty price version"));
     }
-    let (learned_at, _, valid_to) = price_observation_timestamps(current)?;
-    let (other_learned_at, _, other_valid_to) = price_observation_timestamps(observation)?;
-    let valid_to = match (valid_to, other_valid_to) {
-        (Some(left), Some(right)) => Some(left.min(right)),
-        (left, right) => left.or(right),
-    };
-    current.insert(
-        "learned_at",
-        Cell::Timestamp(Some(learned_at.min(other_learned_at))),
-    );
-    current.insert("valid_to", Cell::Timestamp(valid_to));
-    Ok(())
+    let mut models = BTreeMap::<_, Vec<&Price>>::new();
+    for rate in rates {
+        if rate.price_version != version
+            || rate.valid_to.is_some_and(|end| end <= rate.valid_from)
+            || !rate.usd_per_unit.is_finite()
+            || rate.usd_per_unit < 0.0
+        {
+            return Err(Error::invalid(
+                "invalid price catalog version, interval, or amount",
+            ));
+        }
+        models
+            .entry((&rate.provider, &rate.model, &rate.service_tier))
+            .or_default()
+            .push(rate);
+    }
+    let mut rows = Vec::new();
+    for rates in models.values() {
+        let endpoints: BTreeSet<_> = rates
+            .iter()
+            .flat_map(|rate| std::iter::once(rate.valid_from).chain(rate.valid_to))
+            .collect();
+        let mut endpoints = endpoints.into_iter().peekable();
+        while let Some(from) = endpoints.next() {
+            let mut selectors = std::collections::HashSet::new();
+            for rate in rates.iter().copied().filter(|rate| {
+                rate.valid_from <= from && rate.valid_to.is_none_or(|end| from < end)
+            }) {
+                if !selectors.insert((
+                    rate.rate_kind,
+                    &rate.tier,
+                    &rate.speed,
+                    rate.threshold_tokens,
+                )) {
+                    return Err(Error::invalid("overlapping rates for one price selector"));
+                }
+                let mut row = crate::projection::price_row(rate)?;
+                row.insert("valid_from", Cell::Timestamp(Some(from)));
+                row.insert("valid_to", Cell::Timestamp(endpoints.peek().copied()));
+                crate::projection::validate(DIM_PRICE.name, &row)?;
+                rows.push(row);
+            }
+        }
+    }
+    rows_to_batch(&DIM_PRICE, &rows)
 }
 
-fn price_observation_timestamps(row: &Row) -> crate::Result<(i64, i64, Option<i64>)> {
-    match (
-        row.get("learned_at"),
-        row.get("valid_from"),
-        row.get("valid_to"),
-    ) {
-        (
-            Some(Cell::Timestamp(Some(learned_at))),
-            Some(Cell::Timestamp(Some(valid_from))),
-            Some(Cell::Timestamp(valid_to)),
-        ) => Ok((*learned_at, *valid_from, *valid_to)),
-        _ => Err(Error::invalid("invalid dim_price observation timestamps")),
+pub(crate) fn override_batch(
+    overrides: &[crate::historical_prices::PriceOverrideRow],
+) -> crate::Result<RecordBatch> {
+    use crate::schema::DIM_PRICE_OVERRIDE;
+    let mut keys = std::collections::HashSet::new();
+    let mut rows = Vec::with_capacity(overrides.len());
+    for entry in overrides {
+        if !keys.insert((&entry.step_uid, &entry.evidence_sha256)) {
+            return Err(Error::invalid("duplicate custody price override"));
+        }
+        let row = crate::projection::price_override_row(entry);
+        crate::projection::validate(DIM_PRICE_OVERRIDE.name, &row)?;
+        rows.push(row);
     }
+    rows_to_batch(&DIM_PRICE_OVERRIDE, &rows)
 }
 
 pub(crate) fn rows_to_batch(table: &'static Table, rows: &[Row]) -> crate::Result<RecordBatch> {
@@ -506,6 +798,15 @@ fn cells_to_array(data_type: Type, cells: Vec<&Cell>) -> crate::Result<ArrayRef>
                 })
                 .collect::<crate::Result<Vec<_>>>()?,
         ))),
+        Type::IntegerList => Ok(Arc::new(ListArray::from_iter_primitive::<Int64Type, _, _>(
+            cells
+                .into_iter()
+                .map(|cell| match cell {
+                    Cell::IntegerList(values) => Ok(Some(values.iter().copied().map(Some))),
+                    _ => Err(Error::invalid("projection cell has the wrong type")),
+                })
+                .collect::<crate::Result<Vec<_>>>()?,
+        ))),
         Type::Timestamp => Ok(Arc::new(
             TimestampMillisecondArray::from(
                 cells
@@ -522,13 +823,21 @@ fn cells_to_array(data_type: Type, cells: Vec<&Cell>) -> crate::Result<ArrayRef>
 }
 
 pub(crate) fn batch_to_rows(table: &'static Table, batch: &RecordBatch) -> crate::Result<Vec<Row>> {
+    batch_columns_to_rows(table.name, table.columns.iter(), batch)
+}
+
+pub(crate) fn batch_columns_to_rows<'a>(
+    table_name: &str,
+    columns: impl Iterator<Item = &'a Column> + Clone,
+    batch: &RecordBatch,
+) -> crate::Result<Vec<Row>> {
     let mut rows = Vec::with_capacity(batch.num_rows());
     for index in 0..batch.num_rows() {
         let mut row = Row::new();
-        for column in table.columns {
+        for column in columns.clone() {
             let array = batch
                 .column_by_name(column.name)
-                .ok_or_else(|| Error::invalid(format!("missing {}.{}", table.name, column.name)))?;
+                .ok_or_else(|| Error::invalid(format!("missing {table_name}.{}", column.name)))?;
             let value = match column.data_type {
                 Type::Text => array.as_any().downcast_ref::<StringArray>().map(|array| {
                     Cell::Text((!array.is_null(index)).then(|| array.value(index).to_owned()))
@@ -543,6 +852,14 @@ pub(crate) fn batch_to_rows(table: &'static Table, batch: &RecordBatch) -> crate
                 Type::Boolean => array.as_any().downcast_ref::<BooleanArray>().map(|array| {
                     Cell::Boolean((!array.is_null(index)).then(|| array.value(index)))
                 }),
+                Type::IntegerList => array
+                    .as_any()
+                    .downcast_ref::<ListArray>()
+                    .and_then(|array| {
+                        let values = array.value(index);
+                        let values = values.as_any().downcast_ref::<Int64Array>()?;
+                        Some(Cell::IntegerList(values.values().to_vec()))
+                    }),
                 Type::Timestamp => array
                     .as_any()
                     .downcast_ref::<TimestampMillisecondArray>()
@@ -550,9 +867,7 @@ pub(crate) fn batch_to_rows(table: &'static Table, batch: &RecordBatch) -> crate
                         Cell::Timestamp((!array.is_null(index)).then(|| array.value(index)))
                     }),
             }
-            .ok_or_else(|| {
-                Error::invalid(format!("invalid {}.{} type", table.name, column.name))
-            })?;
+            .ok_or_else(|| Error::invalid(format!("invalid {table_name}.{} type", column.name)))?;
             row.insert(column.name, value);
         }
         rows.push(row);
@@ -569,11 +884,12 @@ mod tests {
     use super::*;
     use crate::input::{
         AdmittedBatch, AdmittedSession, BillingUsage, ContextBand, Coverage, Model, ParentMethod,
-        Price, PriceUnit, RateKind, Reconciliation, RecordedCost, RecordedVersions, Repo, Role,
-        Session, SourceWitness, Status, Step, ToolCall, UNKNOWN_REPO_KEY, UsageOwner,
+        Price, PriceUnit, RateKind, Reconciliation, RecordedVersions, Repo, Role, Session,
+        SourceWitness, Status, Step, ToolCall, UNKNOWN_REPO_KEY, UsageOwner,
     };
     use crate::schema::{
-        DIM_PRICE, DIM_REPO, DIM_TOOL, FACT_SESSION, FACT_STEP, FACT_TOOL_CALL, Kind,
+        AGG_ACTIVITY_DAILY, AGG_SESSION_ACTIVITY, AGG_TASK_USAGE, AGG_USAGE_DAILY, DIM_PRICE,
+        DIM_REPO, DIM_TOOL, FACT_STEP, FACT_TOOL_CALL, Kind,
     };
     use crate::store::{Fault, Store, read_live_map, read_manifest};
     use crate::testutil::{FACT_TABLES, TestClock, all_rows, live_steps, update};
@@ -632,7 +948,6 @@ mod tests {
         Versions {
             transform: 999,
             rules: 7,
-            price: "writer-price".into(),
         }
     }
 
@@ -661,20 +976,20 @@ mod tests {
 
     fn session(id: &str, step: Option<&str>, tool: &str) -> AdmittedSession {
         let uid = format!("{NAMESPACE}/codex/{id}");
-        let price_version = format!("price-{id}");
         AdmittedSession {
             session_uid: uid.clone(),
+            last_event_at_ms: None,
             source_witness: SourceWitness::default(),
             derivation: crate::input::Derivation::default(),
             versions: RecordedVersions {
                 transform: 3,
                 rules: 4,
-                price: price_version.clone(),
                 taxonomy: None,
                 coverage: Coverage::default(),
             },
             session: Session {
                 machine: NAMESPACE.into(),
+                machine_display_name: None,
                 harness: "codex".into(),
                 native_session_id: id.into(),
                 role: Role::Solo,
@@ -702,6 +1017,7 @@ mod tests {
                     model: Model {
                         key: "model".into(),
                         name: "test".into(),
+                        alias: "model".into(),
                         provider: Some("openai".into()),
                     },
                     timestamp: Some(1_700_000_000_100),
@@ -711,11 +1027,6 @@ mod tests {
                     context_band: ContextBand::Under50k,
                     model_ms: None,
                     tool_ms: None,
-                    cost: RecordedCost {
-                        usd_est: None,
-                        price_version: price_version.clone(),
-                        components: BTreeMap::new(),
-                    },
                     activity: None,
                     waste_kind: None,
                     trigger: None,
@@ -732,25 +1043,15 @@ mod tests {
                 })
                 .collect(),
             compactions: Vec::new(),
-            usage_complete: true,
-            prices: if step.is_some() {
-                vec![Price {
-                    price_version,
-                    provider: "openai".into(),
-                    model: "test".into(),
-                    rate_kind: RateKind::Input,
-                    tier: None,
-                    speed: None,
-                    service_tier: None,
-                    threshold_tokens: None,
-                    unit: PriceUnit::Mtok,
-                    usd_per_unit: 1.0,
-                    valid_from: 1_700_000_000_000,
-                    valid_to: None,
-                    learned_at: 1_700_000_000_000,
-                }]
+            step_coverage: if step.is_some() {
+                crate::input::StepCoverage::Response
             } else {
-                Vec::new()
+                crate::input::StepCoverage::None
+            },
+            usage_coverage: if step.is_some() {
+                crate::input::UsageCoverage::Response
+            } else {
+                crate::input::UsageCoverage::None
             },
         }
     }
@@ -762,6 +1063,7 @@ mod tests {
     fn export_v5_pricing_fixture(
         bundle: &std::path::Path,
         sessions: impl IntoIterator<Item = AdmittedSession>,
+        estimates: impl Fn(u64, usize) -> Option<f64>,
     ) -> crate::ExportReceipt {
         use sha2::{Digest, Sha256};
         use std::fs;
@@ -788,17 +1090,97 @@ mod tests {
         crate::export_snapshot(&root, &identity, NAMESPACE, bundle).unwrap();
         let mut receipt = crate::verify_export(bundle).unwrap();
         let manifest_path = "analytics/manifest.json";
-        let mut manifest = crate::read_manifest(bundle).unwrap().unwrap();
-        manifest.schema_version = 5;
-        let manifest = serde_json::to_vec(&manifest).unwrap();
-        fs::write(bundle.join(manifest_path), &manifest).unwrap();
-        let file = receipt
+        let manifest = crate::read_manifest(bundle).unwrap().unwrap();
+        let live = crate::read_live_map(bundle, &manifest).unwrap();
+        let partitions = crate::store::read_partitions(bundle, &manifest).unwrap();
+        let mut files: Vec<_> = crate::store::all_files(&manifest, &partitions)
+            .filter(|file| file.table == FACT_STEP.name)
+            .cloned()
+            .collect();
+        receipt
             .files
-            .iter_mut()
-            .find(|file| file.path == manifest_path)
+            .retain(|file| file.path == "analytics-namespace");
+        for (index, file) in files.iter_mut().enumerate() {
+            let path = format!("fact_step/g{}-{index}.parquet", file.generation);
+            let input = bundle.join("analytics").join(&file.path);
+            let live_batch = read_batches(&input, None).unwrap().remove(0);
+            let data = (0..live_batch.num_rows())
+                .map(|row| estimates(file.generation, row))
+                .collect::<Vec<_>>();
+            let schema = crate::migrate::v9_file_schema(&FACT_STEP);
+            let columns = schema
+                .fields()
+                .iter()
+                .filter(|field| field.name() != "cache_unknown")
+                .map(|field| -> (&str, ArrayRef, bool) {
+                    let name = field.name().as_str();
+                    let values = match name {
+                        "usd_est" | "input_usd" => {
+                            Arc::new(Float64Array::from(data.clone())) as ArrayRef
+                        }
+                        "cache_read_usd" | "cache_write_usd" | "output_usd" => {
+                            Arc::new(Float64Array::from(vec![None; data.len()]))
+                        }
+                        "price_status" => {
+                            Arc::new(StringArray::from_iter_values(data.iter().map(|amount| {
+                                if amount.is_some() {
+                                    "priced"
+                                } else {
+                                    "unpriced"
+                                }
+                            })))
+                        }
+                        "price_version" => Arc::new(StringArray::from(vec!["v5"; data.len()])),
+                        _ => Arc::clone(live_batch.column_by_name(name).unwrap()),
+                    };
+                    (name, values, field.is_nullable())
+                });
+            let batch = RecordBatch::try_from_iter_with_nullable(columns).unwrap();
+            let written =
+                crate::parquet_io::write_file(&bundle.join("analytics").join(&path), &batch)
+                    .unwrap();
+            if input != bundle.join("analytics").join(&path) {
+                fs::remove_file(input).unwrap();
+            }
+            file.bytes = written.bytes;
+            file.memory = written.memory;
+            file.path = path;
+        }
+        let live_path = format!("live/g{}.parquet", manifest.generation);
+        let live_batch = RecordBatch::try_from_iter([
+            (
+                "session_uid",
+                Arc::new(StringArray::from_iter_values(live.keys())) as ArrayRef,
+            ),
+            (
+                "_gen",
+                Arc::new(Int64Array::from_iter_values(live.values().copied())),
+            ),
+        ])
+        .unwrap();
+        crate::parquet_io::write_file(&bundle.join("analytics").join(&live_path), &live_batch)
             .unwrap();
-        file.bytes = manifest.len() as u64;
-        file.sha256 = format!("{:x}", Sha256::digest(manifest));
+        let mut flat = serde_json::to_value(&manifest).unwrap();
+        flat["schema_version"] = 5.into();
+        flat["files"] = serde_json::to_value(&files).unwrap();
+        flat["live_map"] = live_path.clone().into();
+        fs::write(
+            bundle.join(manifest_path),
+            serde_json::to_vec(&flat).unwrap(),
+        )
+        .unwrap();
+        for path in std::iter::once(manifest_path.to_owned()).chain(
+            std::iter::once(live_path)
+                .chain(files.into_iter().map(|file| file.path))
+                .map(|file| format!("analytics/{file}")),
+        ) {
+            let bytes = fs::read(bundle.join(&path)).unwrap();
+            receipt.files.push(crate::export::ExportFile {
+                path,
+                bytes: bytes.len() as u64,
+                sha256: format!("{:x}", Sha256::digest(bytes)),
+            });
+        }
         fs::write(
             bundle.join("export.json"),
             serde_json::to_vec(&receipt).unwrap(),
@@ -808,7 +1190,40 @@ mod tests {
     }
 
     #[test]
-    fn historical_prices_restore_only_matching_live_v5_costs() {
+    fn model_dimension_collapses_cross_harness_provider_collisions() {
+        let table = crate::schema::table("dim_model").unwrap();
+        let dimension = |provider: &str| {
+            Row::from([
+                ("model_key", Cell::Text(Some("shared-model".into()))),
+                ("model", Cell::Text(Some("shared-model".into()))),
+                ("provider", Cell::Text(Some(provider.into()))),
+            ])
+        };
+        let claude = dimension("anthropic");
+        let codex = dimension("openai");
+        let mut expected = codex.clone();
+        expected.insert("provider", Cell::Text(None));
+        let batch = deduplicate_dimension_rows(table, vec![claude.clone(), codex.clone()]).unwrap();
+        assert_eq!(batch, vec![expected.clone()]);
+        let merged = merge_dimension_rows(table, vec![codex.clone()], vec![claude]).unwrap();
+        assert_eq!(merged, vec![expected.clone()]);
+        assert_eq!(
+            merge_dimension_rows(table, merged, vec![codex]).unwrap(),
+            vec![expected]
+        );
+
+        let mut projected = session("shared", Some("one"), "shell");
+        let mut second = projected.steps[0].clone();
+        second.step_uid.push_str("-other");
+        second.model.provider = Some("anthropic".into());
+        projected.steps.push(second);
+        let rows = project(&projected).unwrap().tables;
+        assert_eq!(rows["dim_model"].len(), 1);
+        assert_eq!(rows["dim_model"][0]["provider"], Cell::Text(None));
+    }
+
+    #[test]
+    fn historical_prices_read_only_live_v5_costs() {
         use crate::historical_prices::HistoricalPrices;
         use std::fs;
 
@@ -816,61 +1231,49 @@ mod tests {
         let bundle = temporary.path().join("bundle");
         let mut old = session("historical", Some("priced"), "shell");
         old.steps[0].billing.input_tokens = 123;
-        old.steps[0].cost.usd_est = Some(0.125);
-        old.steps[0].cost.components.insert("input".into(), 0.125);
         let mut unpriced = old.steps[0].clone();
         unpriced.step_uid = format!("{}/s/unpriced", old.session_uid);
-        unpriced.cost.usd_est = None;
-        unpriced.cost.components.clear();
         old.steps.push(unpriced);
         let mut dead = old.clone();
-        dead.steps[0].cost.usd_est = Some(10.0);
-        let receipt = export_v5_pricing_fixture(&bundle, [dead, old.clone()]);
+        // V10 reuses identical event rows across session generations. Change an
+        // event field outside the billing evidence so both generations are written.
+        dead.steps[0].ok = Some(false);
+        let receipt = export_v5_pricing_fixture(&bundle, [dead, old.clone()], |generation, row| {
+            (row == 0).then_some(if generation == 1 { 10.0 } else { 0.125 })
+        });
 
         assert!(crate::verify_export(&bundle).is_err());
         assert!(HistoricalPrices::read(&bundle, NAMESPACE, "foreign").is_err());
         let restored = HistoricalPrices::read(&bundle, NAMESPACE, "producer").unwrap();
-        let mut current = old.clone();
-        current.versions.price = "observed".into();
-        for step in &mut current.steps {
-            step.cost.usd_est = None;
-            step.cost.price_version = "observed".into();
-            step.cost.components.clear();
-        }
-        let mut changed = current.clone();
-        changed.steps[0].billing.input_tokens -= 1;
-        restored.apply(&mut changed).unwrap();
-        assert_eq!(changed.steps[0].cost.usd_est, None);
-        assert_eq!(changed.versions.price, "observed");
-        let mut repriced = current.clone();
-        repriced.steps[0].cost.usd_est = Some(1.0);
-        restored.apply(&mut repriced).unwrap();
-        assert_eq!(repriced.steps[0].cost.usd_est, Some(1.0));
-        let mut replay = current.clone();
-        restored.apply(&mut current).unwrap();
-        HistoricalPrices::read(&bundle, NAMESPACE, "producer")
+        let overrides = restored.override_rows();
+        assert_eq!(overrides.len(), 1);
+        assert_eq!(overrides[0].step_uid, old.steps[0].step_uid);
+        assert_eq!(overrides[0].input_usd, Some(0.125));
+        assert_eq!(overrides[0].usd_est, 0.125);
+        assert_eq!(overrides[0].output_usd, None);
+        assert_eq!(overrides[0].override_source, "custody_v5");
+        assert_eq!(
+            overrides[0].evidence_sha256,
+            crate::historical_prices::step_evidence_sha256(
+                &project(&old).unwrap().tables["fact_step"][0]
+            )
             .unwrap()
-            .apply(&mut replay)
-            .unwrap();
-        let rows = project(&current).unwrap().tables;
-        assert_eq!(rows, project(&replay).unwrap().tables);
-        assert_eq!(rows["fact_step"][0]["usd_est"], Cell::Float(Some(0.125)));
-        assert_eq!(rows["fact_step"][0]["input_usd"], Cell::Float(Some(0.125)));
-        assert_eq!(rows["fact_step"][1]["usd_est"], Cell::Float(None));
-        assert!(
-            current.steps[0]
-                .cost
-                .price_version
-                .starts_with("custody-v5:")
         );
-        assert_eq!(current.prices, old.prices);
-        assert_eq!(current.source_witness, old.source_witness);
+        let mut changed = old.clone();
+        changed.steps[0].billing.input_tokens -= 1;
+        let rows = project(&changed).unwrap().tables;
+        assert_ne!(
+            rows["fact_step"][0]["evidence_sha256"],
+            Cell::Text(Some(overrides[0].evidence_sha256.clone())),
+        );
+        assert!(overrides[0].override_version.starts_with("custody-v5:"));
 
-        let step_file = receipt
+        let mut step_files = receipt
             .files
             .iter()
-            .find(|file| file.path.starts_with("analytics/fact_step/"))
-            .unwrap();
+            .filter(|file| file.path.starts_with("analytics/fact_step/"));
+        let step_file = step_files.next().unwrap();
+        assert_eq!(step_files.count(), 1);
         fs::write(bundle.join(&step_file.path), b"changed").unwrap();
         assert!(HistoricalPrices::read(&bundle, NAMESPACE, "producer").is_err());
     }
@@ -887,10 +1290,7 @@ mod tests {
             ("unpriced-first", [None, Some(0.125)]),
         ] {
             let bundle = temporary.path().join(bundle_name);
-            for (step, estimate) in old.steps.iter_mut().zip(estimates) {
-                step.cost.usd_est = estimate;
-            }
-            export_v5_pricing_fixture(&bundle, [old.clone()]);
+            export_v5_pricing_fixture(&bundle, [old.clone()], |_, row| estimates[row]);
             assert!(matches!(
                 HistoricalPrices::read(&bundle, NAMESPACE, "producer"),
                 Err(Error::Invalid(message)) if message == "duplicate live v5 step UID"
@@ -918,52 +1318,139 @@ mod tests {
         admitted
     }
 
-    fn priced_session(id: &str, learned_at: i64, rate: f64) -> AdmittedSession {
-        let mut admitted = session(id, Some("step"), "shell");
-        admitted.versions.price = "same-version".into();
-        admitted.steps[0].cost.price_version = "same-version".into();
-        let price = &mut admitted.prices[0];
-        price.price_version = "same-version".into();
-        price.learned_at = learned_at;
-        price.valid_from = 100;
-        price.usd_per_unit = rate;
-        admitted
+    fn price(version: &str, rate_kind: RateKind, from: i64) -> Price {
+        Price {
+            price_version: version.into(),
+            provider: "openai".into(),
+            model: "model".into(),
+            model_alias: "model".into(),
+            rate_kind,
+            tier: None,
+            speed: None,
+            service_tier: None,
+            threshold_tokens: None,
+            unit: PriceUnit::Mtok,
+            usd_per_unit: 1.0,
+            valid_from: from,
+            valid_to: None,
+            learned_at: from,
+            is_proxy: false,
+            rate_status: "available",
+            fast_mode: "standard",
+            fast_multiplier: None,
+            source: "models_dev".into(),
+        }
     }
 
-    fn publish_price_observations(observations: &[AdmittedSession], per_cycle: usize) -> Vec<Row> {
+    #[test]
+    fn idle_incremental_input_publishes_only_when_labels_are_pending() {
+        use crate::durable::{Value, Writer};
+
         let dir = tempfile::tempdir().unwrap();
+        let unchanged_batch = batch("inc:1", Reconciliation::Incremental, Vec::new());
+        let mut input = QueuedInput::new([
+            unchanged_batch.clone(),
+            unchanged_batch.clone(),
+            unchanged_batch,
+        ]);
         let mut store = open(dir.path());
-        let mut input = QueuedInput::new(observations.chunks(per_cycle).enumerate().map(
-            |(index, observations)| {
-                batch(
-                    &format!("inc:{index}"),
-                    Reconciliation::Incremental,
-                    observations
-                        .iter()
-                        .cloned()
-                        .map(|session| SessionChange::Admitted(Box::new(session)))
-                        .collect(),
-                )
-            },
-        ));
-        while !input.batches.is_empty() {
-            let before_rows = dimension_rows(&store, &DIM_PRICE).unwrap();
-            let before_files: Vec<_> = store.manifest().files_of("dim_price").cloned().collect();
+        let initial_generation =
             publish_cycle(&mut store, &mut input, NAMESPACE, versions()).unwrap();
-            if dimension_rows(&store, &DIM_PRICE).unwrap() == before_rows {
-                assert_eq!(
-                    store
-                        .manifest()
-                        .files_of("dim_price")
-                        .cloned()
-                        .collect::<Vec<_>>(),
-                    before_files,
-                    "unchanged price state must not publish a dimension batch",
-                );
-            }
-        }
-        assert_eq!(store.live_map().len(), observations.len());
-        dimension_rows(&store, &DIM_PRICE).unwrap()
+        assert_eq!(store.manifest().durable_revision, 0);
+        drop(store);
+
+        let mut writer = Writer::open(dir.path()).unwrap();
+        let revision = writer
+            .insert(
+                "label",
+                "label-1",
+                BTreeMap::from([
+                    ("target_type".into(), Value::Text("lane".into())),
+                    ("target_uid".into(), Value::Text("lane/test".into())),
+                    ("field".into(), Value::Text("activity".into())),
+                    ("value".into(), Value::Text("coding".into())),
+                    ("evidence_step_ids".into(), Value::Text("[]".into())),
+                    ("labeler".into(), Value::Text("model:test".into())),
+                    ("taxonomy_version".into(), Value::Integer(1)),
+                    ("created_at".into(), Value::Integer(1)),
+                ]),
+            )
+            .unwrap();
+        assert_eq!(revision, 1);
+        drop(writer);
+
+        let mut store = open(dir.path());
+        let generation = publish_cycle(&mut store, &mut input, NAMESPACE, versions()).unwrap();
+        assert_eq!(generation, initial_generation + 1);
+        assert_eq!(store.manifest().generation, generation);
+        assert_eq!(store.manifest().durable_revision, revision);
+        assert_eq!(store.manifest().checkpoints[NAMESPACE], "inc:1");
+        assert_eq!(store.manifest().files_of("fact_label").count(), 1);
+
+        let before = store.manifest().clone();
+        let idle_generation = publish_cycle(&mut store, &mut input, NAMESPACE, versions()).unwrap();
+        assert_eq!(idle_generation, generation);
+        assert_eq!(store.manifest(), &before);
+    }
+
+    #[test]
+    fn t3_checkpoint_throttles_idle_ingest_and_records_new_message_time() {
+        use crate::projection::t3::{Snapshot, WbMessage};
+
+        let dir = tempfile::tempdir().unwrap();
+        let clock = TestClock::new(100);
+        let mut store = Store::open_with_clock(dir.path(), clock.clone()).unwrap();
+        let mut snapshot = Snapshot::default();
+        let generation =
+            publish_t3_snapshot(&mut store, "machine", None, snapshot.clone(), versions()).unwrap();
+        let initial = store.manifest().clone();
+        assert_eq!(
+            initial.source_checkpoints["machine"]["t3"].last_ingested_at_ms,
+            Some(100)
+        );
+
+        clock.advance(IDLE_CHECKPOINT_INTERVAL_MS - 1);
+        assert_eq!(
+            publish_t3_snapshot(&mut store, "machine", None, snapshot.clone(), versions()).unwrap(),
+            generation
+        );
+        assert_eq!(store.manifest(), &initial);
+
+        clock.advance(1);
+        assert_eq!(
+            publish_t3_snapshot(&mut store, "machine", None, snapshot.clone(), versions()).unwrap(),
+            generation
+        );
+        let published = read_manifest(dir.path()).unwrap().unwrap();
+        assert_eq!(
+            published.source_checkpoints["machine"]["t3"].last_ingested_at_ms,
+            Some(clock.now_ms())
+        );
+
+        clock.advance(1);
+        snapshot.wb_messages.push(WbMessage {
+            message_id: "message".into(),
+            thread_id: "thread".into(),
+            observed_at: clock.now_ms(),
+            kind: "handoff".into(),
+            wb_id: None,
+            re: None,
+            from_env: None,
+            from_thread: None,
+            sender_thread_id: None,
+            footer_sent_at: None,
+            eta_at: None,
+            goal_id: None,
+        });
+        assert_eq!(
+            publish_t3_snapshot(&mut store, "machine", None, snapshot, versions()).unwrap(),
+            generation
+        );
+        let published = read_manifest(dir.path()).unwrap().unwrap();
+        assert_eq!(
+            published.source_checkpoints["machine"]["t3"].last_event_at_ms,
+            Some(clock.now_ms())
+        );
     }
 
     #[test]
@@ -983,14 +1470,12 @@ mod tests {
         );
         seed.checkpoints.insert("origin".into(), "origin:1".into());
         store.publish(&seed).unwrap();
+        let mut recent = session("one", Some("new"), "shell");
+        recent.last_event_at_ms = Some(1_700_000_003_000);
         let mut first = batch(
             "inventory:1",
             Reconciliation::Incremental,
-            vec![SessionChange::Admitted(Box::new(session(
-                "one",
-                Some("new"),
-                "shell",
-            )))],
+            vec![SessionChange::Admitted(Box::new(recent))],
         );
         first.complete = false;
         let last = batch(
@@ -1015,11 +1500,15 @@ mod tests {
             first,
             PublishProgress {
                 generation: 2,
-                complete: false
+                complete: false,
+                committed_batch: true,
             }
         );
         assert!(store.manifest().source_missing.is_empty());
         assert_eq!(store.manifest().checkpoints[NAMESPACE], "inventory:1");
+        let freshness = &store.manifest().source_checkpoints[NAMESPACE]["codex"];
+        assert_eq!(freshness.pending_backlog, 1);
+        assert_eq!(freshness.last_ingested_at_ms, Some(100));
         clock.advance(200);
         let last =
             super::publish_cycle(&mut store, &mut input, NAMESPACE, versions(), budget).unwrap();
@@ -1027,10 +1516,15 @@ mod tests {
             last,
             PublishProgress {
                 generation: 3,
-                complete: true
+                complete: true,
+                committed_batch: true,
             }
         );
         assert_eq!(input.budgets, vec![budget, budget]);
+        let freshness = &store.manifest().source_checkpoints[NAMESPACE]["codex"];
+        assert_eq!(freshness.pending_backlog, 0);
+        assert_eq!(freshness.last_ingested_at_ms, Some(300));
+        assert_eq!(freshness.last_event_at_ms, Some(1_700_000_003_000));
         assert_eq!(input.checkpoints, vec![None, Some("inventory:1".into())]);
         assert_eq!(store.manifest().source_missing.len(), 1);
         assert_eq!(
@@ -1411,7 +1905,7 @@ mod tests {
             if separate_cycles {
                 publish_cycle(&mut store, &mut input, NAMESPACE, versions()).unwrap();
             }
-            let repos = dimension_rows(&store, &DIM_REPO).unwrap();
+            let repos = stored_rows(&store, &DIM_REPO).unwrap();
             assert_eq!(repos.len(), 1);
             assert_eq!(
                 repos[0]["repo_key"],
@@ -1467,7 +1961,7 @@ mod tests {
             if separate_cycles {
                 publish_cycle(&mut store, &mut input, NAMESPACE, versions()).unwrap();
             }
-            let repos = dimension_rows(&store, &DIM_REPO).unwrap();
+            let repos = stored_rows(&store, &DIM_REPO).unwrap();
             assert_eq!(repos.len(), 1);
             assert_eq!(repos[0]["repo_key"], Cell::Text(Some("local-base".into())));
             assert_eq!(
@@ -1490,229 +1984,75 @@ mod tests {
     }
 
     #[test]
-    fn unchanged_price_rates_keep_the_first_observation_in_either_order() {
-        for separate_cycles in [false, true] {
-            for reverse in [false, true] {
-                let dir = tempfile::tempdir().unwrap();
-                let mut store = open(dir.path());
-                let mut early = priced_session("early", 100, 1.0);
-                early.prices[0].valid_to = Some(150);
-                let expected = project(&early).unwrap().tables["dim_price"].clone();
-                let late = priced_session("late", 200, 1.0);
-                let mut changes = vec![
-                    SessionChange::Admitted(Box::new(early)),
-                    SessionChange::Admitted(Box::new(late)),
-                ];
-                if reverse {
-                    changes.reverse();
-                }
-                let batches = if separate_cycles {
-                    changes
-                        .into_iter()
-                        .enumerate()
-                        .map(|(index, change)| {
-                            batch(
-                                &format!("inc:{index}"),
-                                Reconciliation::Incremental,
-                                vec![change],
-                            )
-                        })
-                        .collect()
-                } else {
-                    vec![batch("inc:1", full_reconciliation(), changes)]
-                };
-                let mut input = QueuedInput::new(batches);
-                publish_cycle(&mut store, &mut input, NAMESPACE, versions()).unwrap();
-                let first_price_files: Vec<_> =
-                    store.manifest().files_of("dim_price").cloned().collect();
-                if separate_cycles {
-                    publish_cycle(&mut store, &mut input, NAMESPACE, versions()).unwrap();
-                    if !reverse {
-                        assert_eq!(
-                            store
-                                .manifest()
-                                .files_of("dim_price")
-                                .cloned()
-                                .collect::<Vec<_>>(),
-                            first_price_files,
-                        );
-                    }
-                }
-                assert_eq!(dimension_rows(&store, &DIM_PRICE).unwrap(), expected);
-            }
-        }
-    }
+    fn rate_publication_replaces_the_catalog_and_preserves_the_session_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = open(dir.path());
+        let mut input = QueuedInput::new([batch(
+            "native:1",
+            full_reconciliation(),
+            vec![SessionChange::Admitted(Box::new(session(
+                "one",
+                Some("step"),
+                "tool",
+            )))],
+        )]);
+        publish_cycle(&mut store, &mut input, NAMESPACE, versions()).unwrap();
+        let before = store.manifest().clone();
+        let live = store.live_map().clone();
 
-    #[test]
-    fn conflicting_price_rates_refuse_the_entire_cycle() {
-        for separate_cycles in [false, true] {
-            let dir = tempfile::tempdir().unwrap();
-            let mut store = open(dir.path());
-            let mut seed = QueuedInput::new([batch(
-                "seed:1",
-                full_reconciliation(),
-                vec![SessionChange::Admitted(Box::new(session(
-                    "seed", None, "shell",
-                )))],
-            )]);
-            publish_cycle(&mut store, &mut seed, NAMESPACE, versions()).unwrap();
-            let one = SessionChange::Admitted(Box::new(priced_session("one", 100, 1.0)));
-            let two = SessionChange::Admitted(Box::new(priced_session("two", 200, 2.0)));
-            let batches = if separate_cycles {
-                vec![
-                    batch("inc:1", Reconciliation::Incremental, vec![one]),
-                    batch("inc:2", Reconciliation::Incremental, vec![two]),
-                ]
-            } else {
-                vec![batch("inc:1", Reconciliation::Incremental, vec![one, two])]
-            };
-            let mut input = QueuedInput::new(batches);
-            if separate_cycles {
-                publish_cycle(&mut store, &mut input, NAMESPACE, versions()).unwrap();
-            }
-            let before = store.manifest().clone();
-            let before_live = store.live_map().clone();
-            let before_rows = all_rows(&store, &FACT_TABLES);
-            assert!(matches!(
-                publish_cycle(&mut store, &mut input, NAMESPACE, versions()),
-                Err(PublishError::Store(Error::Invalid(message))) if message.contains("conflicting dim_price")
-            ));
-            assert_eq!(store.manifest(), &before);
-            assert_eq!(store.live_map(), &before_live);
-            assert_eq!(all_rows(&store, &FACT_TABLES), before_rows);
-            assert_eq!(read_manifest(dir.path()).unwrap().unwrap(), before);
-        }
-    }
-
-    #[test]
-    fn price_identity_includes_every_logical_rate_selector() {
-        let admitted = priced_session("one", 100, 1.0);
-        let original = project(&admitted).unwrap().tables["dim_price"][0].clone();
-        for (key, value) in [
-            ("price_version", Cell::Text(Some("another-version".into()))),
-            ("provider", Cell::Text(Some("another-provider".into()))),
-            ("model", Cell::Text(Some("another-model".into()))),
-            ("rate_kind", Cell::Text(Some("output".into()))),
-            ("tier", Cell::Text(Some("long".into()))),
-            ("speed", Cell::Text(Some("fast".into()))),
-            ("service_tier", Cell::Text(Some("priority".into()))),
-            ("threshold_tokens", Cell::Integer(Some(200_000))),
-            ("unit", Cell::Text(Some("request".into()))),
-            ("valid_from", Cell::Timestamp(Some(200))),
-        ] {
-            let mut other = original.clone();
-            other.insert(key, value);
-            other.insert("usd_per_unit", Cell::Float(Some(2.0)));
-            assert_eq!(
-                merge_dimension_rows(&DIM_PRICE, vec![original.clone()], vec![other.clone()])
-                    .unwrap(),
-                vec![original.clone(), other],
-                "selector {key}",
-            );
-        }
-    }
-
-    #[test]
-    fn price_intervals_stay_closed_with_older_or_tied_open_observations() {
-        for open_learned_at in [50, 100, 150] {
-            let mut closed = priced_session("closed", 100, 1.0);
-            closed.prices[0].valid_to = Some(200);
-            let mut open = priced_session("open", open_learned_at, 1.0);
-            open.prices[0].valid_from = 100;
-            let mut expected = project(&closed).unwrap().tables["dim_price"][0].clone();
-            expected.insert(
-                "learned_at",
-                Cell::Timestamp(Some(open_learned_at.min(100))),
-            );
-            for observations in [[closed.clone(), open.clone()], [open, closed]] {
-                for per_cycle in [1, 2] {
-                    assert_eq!(
-                        publish_price_observations(&observations, per_cycle),
-                        vec![expected.clone()],
-                    );
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn price_closures_keep_the_earlier_end_in_either_order() {
-        let mut earlier_end = priced_session("earlier-end", 200, 1.0);
-        earlier_end.prices[0].valid_from = 100;
-        earlier_end.prices[0].valid_to = Some(250);
-        let mut later_end = priced_session("later-end", 100, 1.0);
-        later_end.prices[0].valid_to = Some(300);
-        let mut expected = project(&later_end).unwrap().tables["dim_price"][0].clone();
-        expected.insert("valid_to", Cell::Timestamp(Some(250)));
-        for observations in [
-            [earlier_end.clone(), later_end.clone()],
-            [later_end, earlier_end],
-        ] {
-            for per_cycle in [1, 2] {
-                assert_eq!(
-                    publish_price_observations(&observations, per_cycle),
-                    vec![expected.clone()],
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn price_intervals_remain_open_when_every_observation_is_open() {
-        let mut early_learned = priced_session("early-learned", 50, 1.0);
-        early_learned.prices[0].valid_from = 100;
-        let early_validity = priced_session("early-validity", 100, 1.0);
-        let mut expected = project(&early_validity).unwrap().tables["dim_price"][0].clone();
-        expected.insert("learned_at", Cell::Timestamp(Some(50)));
-        for observations in [
-            [early_learned.clone(), early_validity.clone()],
-            [early_validity, early_learned],
-        ] {
-            for per_cycle in [1, 2] {
-                assert_eq!(
-                    publish_price_observations(&observations, per_cycle),
-                    vec![expected.clone()],
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn price_observation_permutations_agree_within_and_across_cycles() {
-        let mut first = priced_session("first", 200, 1.0);
-        first.prices[0].valid_from = 100;
-        first.prices[0].valid_to = Some(300);
-        let mut second = priced_session("second", 50, 1.0);
-        second.prices[0].valid_from = 100;
-        let mut third = priced_session("third", 150, 1.0);
-        third.prices[0].valid_from = 100;
-        third.prices[0].valid_to = Some(250);
-        let observations = [first, second, third];
-        let mut expected = project(&observations[0]).unwrap().tables["dim_price"][0].clone();
-        expected.insert("learned_at", Cell::Timestamp(Some(50)));
-        expected.insert("valid_from", Cell::Timestamp(Some(100)));
-        expected.insert("valid_to", Cell::Timestamp(Some(250)));
-        for order in [
-            [0, 1, 2],
-            [0, 2, 1],
-            [1, 0, 2],
-            [1, 2, 0],
-            [2, 0, 1],
-            [2, 1, 0],
-        ] {
-            let ordered = order.map(|index| observations[index].clone());
-            for per_cycle in [1, 2, 3] {
-                assert_eq!(
-                    publish_price_observations(&ordered, per_cycle),
-                    vec![expected.clone()],
-                );
-            }
-        }
+        store
+            .publish_prices("A", &[price("A", RateKind::Input, 100)])
+            .unwrap();
+        let a_file = store
+            .manifest()
+            .files_of("dim_price")
+            .next()
+            .unwrap()
+            .path
+            .clone();
+        let rates = [
+            price("B", RateKind::Input, 100),
+            price("B", RateKind::Output, 200),
+        ];
+        let start = std::time::Instant::now();
+        store.publish_prices("B", &rates).unwrap();
+        let elapsed = start.elapsed();
+        assert!(elapsed < std::time::Duration::from_secs(1), "{elapsed:?}");
+        let after = store.manifest().clone();
+        assert_eq!(after.active_price_version.as_deref(), Some("B"));
+        assert_eq!(after.generation, before.generation + 2);
+        assert_eq!(after.partitions, before.partitions);
+        assert_eq!(after.checkpoints, before.checkpoints);
+        assert_eq!(after.durable_revision, before.durable_revision);
+        assert_eq!(&live, store.live_map());
+        assert!(after.unpublished.contains_key(&a_file));
         assert_eq!(
-            deduplicate_dimension_rows(&DIM_PRICE, vec![expected.clone(), expected.clone()])
-                .unwrap(),
-            vec![expected],
+            stored_rows(&store, &DIM_PRICE)
+                .unwrap()
+                .iter()
+                .map(|row| (row["valid_from"].clone(), row["valid_to"].clone()))
+                .collect::<Vec<_>>(),
+            vec![
+                (Cell::Timestamp(Some(100)), Cell::Timestamp(Some(200))),
+                (Cell::Timestamp(Some(200)), Cell::Timestamp(None)),
+                (Cell::Timestamp(Some(200)), Cell::Timestamp(None)),
+            ],
         );
+
+        assert_eq!(store.publish_prices("B", &[]).unwrap(), after.generation);
+        assert_eq!(store.manifest(), &after);
+        let conflict = [
+            price("C", RateKind::Input, 100),
+            price("C", RateKind::Input, 200),
+        ];
+        assert!(store.publish_prices("C", &conflict).is_err());
+        for usd_per_unit in [f64::NAN, f64::INFINITY] {
+            let mut rate = price("C", RateKind::Input, 100);
+            rate.usd_per_unit = usd_per_unit;
+            assert!(store.publish_prices("C", &[rate]).is_err());
+        }
+        assert_eq!(store.manifest(), &after);
+        assert_eq!(read_manifest(dir.path()).unwrap().unwrap(), after);
     }
 
     #[test]
@@ -1790,9 +2130,17 @@ mod tests {
 
     #[test]
     fn unchanged_complete_dimension_state_is_not_republished() {
+        let authored_dimension = |file: &&crate::store::FileEntry| {
+            file.table != AGG_USAGE_DAILY.name
+                && file.table != AGG_ACTIVITY_DAILY.name
+                && file.table != AGG_TASK_USAGE.name
+                && file.table != AGG_SESSION_ACTIVITY.name
+                && crate::schema::table(&file.table)
+                    .is_some_and(|table| table.kind == Kind::Dimension)
+        };
         let dir = tempfile::tempdir().unwrap();
         let mut store = open(dir.path());
-        let admitted = priced_session("one", 100, 1.0);
+        let admitted = session("one", Some("step"), "tool");
         let mut input = QueuedInput::new([
             batch(
                 "inc:1",
@@ -1808,26 +2156,74 @@ mod tests {
         publish_cycle(&mut store, &mut input, NAMESPACE, versions()).unwrap();
         let before: Vec<_> = store
             .manifest()
-            .files
+            .global_files
             .iter()
-            .filter(|file| {
-                crate::schema::table(&file.table).is_some_and(|table| table.kind == Kind::Dimension)
-            })
+            .filter(authored_dimension)
             .cloned()
             .collect();
         assert!(!before.is_empty());
         publish_cycle(&mut store, &mut input, NAMESPACE, versions()).unwrap();
         let after: Vec<_> = store
             .manifest()
-            .files
+            .global_files
             .iter()
-            .filter(|file| {
-                crate::schema::table(&file.table).is_some_and(|table| table.kind == Kind::Dimension)
-            })
+            .filter(authored_dimension)
             .cloned()
             .collect();
         assert_eq!(after, before);
         assert_eq!(store.manifest().checkpoints[NAMESPACE], "inc:2");
+    }
+
+    #[test]
+    fn sync_rollups_rebuilds_usage_for_a_new_catalog_threshold() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = open(dir.path());
+        let mut input = QueuedInput::new([batch(
+            "inc:1",
+            full_reconciliation(),
+            vec![SessionChange::Admitted(Box::new(session(
+                "one",
+                Some("step"),
+                "tool",
+            )))],
+        )]);
+        publish_cycle(&mut store, &mut input, NAMESPACE, versions()).unwrap();
+        let before = store.manifest().clone();
+        let dt = "2023-11-14";
+        let mut rate = price("tiered", RateKind::Input, 0);
+        rate.threshold_tokens = Some(100_000);
+        let published = store.publish_prices("tiered", &[rate]).unwrap();
+        let manifest = store.manifest();
+        assert_eq!(
+            manifest.price_prompt_thresholds.as_deref(),
+            Some(&[100_000][..])
+        );
+        assert_eq!(manifest.rollup_days[dt], before.rollup_days[dt]);
+        assert_eq!(
+            manifest.files_of(AGG_USAGE_DAILY.name).next(),
+            before.files_of(AGG_USAGE_DAILY.name).next(),
+        );
+        assert!(manifest.rollups_current());
+        assert!(!manifest.rollup_pricing_safe(dt, &manifest.rollup_days[dt]));
+
+        let generation = store.sync_rollups().unwrap();
+        assert_eq!(generation, published + 1);
+        let manifest = store.manifest();
+        assert_eq!(
+            manifest.rollup_days[dt].rollup_prompt_thresholds,
+            vec![100_000]
+        );
+        assert!(manifest.rollup_pricing_safe(dt, &manifest.rollup_days[dt]));
+        assert_ne!(
+            manifest.files_of(AGG_USAGE_DAILY.name).next(),
+            before.files_of(AGG_USAGE_DAILY.name).next(),
+        );
+        assert_eq!(
+            manifest.files_of(AGG_ACTIVITY_DAILY.name).next(),
+            before.files_of(AGG_ACTIVITY_DAILY.name).next(),
+        );
+        assert_eq!(manifest.partitions, before.partitions);
+        assert_eq!(store.sync_rollups().unwrap(), generation);
     }
 
     #[test]
@@ -1844,7 +2240,7 @@ mod tests {
         )]);
 
         publish_cycle(&mut store, &mut input, NAMESPACE, versions()).unwrap();
-        let repos = dimension_rows(&store, &DIM_REPO).unwrap();
+        let repos = stored_rows(&store, &DIM_REPO).unwrap();
         assert_eq!(repos.len(), 1);
         assert_eq!(repos[0]["repo_path"], Cell::Text(None));
     }
@@ -1874,7 +2270,7 @@ mod tests {
 
         publish_cycle(&mut store, &mut input, NAMESPACE, versions()).unwrap();
         publish_cycle(&mut store, &mut input, NAMESPACE, versions()).unwrap();
-        assert_eq!(dimension_rows(&store, &DIM_REPO).unwrap().len(), 1);
+        assert_eq!(stored_rows(&store, &DIM_REPO).unwrap().len(), 1);
     }
 
     #[test]
@@ -1903,7 +2299,7 @@ mod tests {
 
         publish_cycle(&mut store, &mut input, NAMESPACE, versions()).unwrap();
         publish_cycle(&mut store, &mut input, NAMESPACE, versions()).unwrap();
-        let tools = dimension_rows(&store, &DIM_TOOL).unwrap();
+        let tools = stored_rows(&store, &DIM_TOOL).unwrap();
         assert!(
             tools
                 .iter()
@@ -1935,9 +2331,7 @@ mod tests {
 
         publish_cycle(&mut store, &mut input, NAMESPACE, versions()).unwrap();
         let fact_files: Vec<_> = store
-            .manifest()
-            .files
-            .iter()
+            .files()
             .filter(|file| {
                 crate::schema::table(&file.table).is_some_and(|table| table.kind == Kind::Session)
             })
@@ -2071,22 +2465,9 @@ mod tests {
     fn referenced_dimension_rows(
         store: &Store<Arc<TestClock>>,
     ) -> BTreeMap<&'static str, Vec<Row>> {
-        let sessions: Vec<Row> = dimension_rows(
-            store,
-            crate::schema::table("dim_session").unwrap(),
-        )
-        .unwrap()
-        .into_iter()
-        .filter(|row| {
-            matches!(
-                row.get("session_uid"),
-                Some(Cell::Text(Some(session_uid))) if store.live_map().contains_key(session_uid)
-            )
-        })
-        .collect();
+        let sessions = live_rows(store, &crate::schema::DIM_SESSION);
         let steps = live_rows(store, &FACT_STEP);
         let tools = live_rows(store, &FACT_TOOL_CALL);
-        let session_facts = live_rows(store, &FACT_SESSION);
         let mut dimensions = BTreeMap::new();
         dimensions.insert("dim_session", sessions.clone());
         dimensions.insert(
@@ -2110,14 +2491,8 @@ mod tests {
             dimensions_for_keys(store, "dim_model", &steps, "model_key"),
         );
         dimensions.insert(
-            "dim_price",
-            dimensions_for_keys(store, "dim_price", &steps, "price_version"),
-        );
-        let mut dated = steps;
-        dated.extend(session_facts);
-        dimensions.insert(
             "dim_date",
-            dimensions_for_keys(store, "dim_date", &dated, "date_key"),
+            dimensions_for_keys(store, "dim_date", &steps, "date_key"),
         );
         dimensions
     }
@@ -2133,7 +2508,7 @@ mod tests {
             .filter_map(|row| row.get(key))
             .filter(|cell| !matches!(cell, Cell::Integer(None)))
             .collect();
-        dimension_rows(store, crate::schema::table(dimension).unwrap())
+        stored_rows(store, crate::schema::table(dimension).unwrap())
             .unwrap()
             .into_iter()
             .filter(|row| row.get(key).is_some_and(|value| keys.contains(&value)))
@@ -2142,7 +2517,15 @@ mod tests {
 
     fn live_rows(store: &Store<Arc<TestClock>>, table: &'static Table) -> Vec<Row> {
         let mut rows = Vec::new();
-        for file in store.manifest().files_of(table.name) {
+        for file in store.files_of(table.name) {
+            let dt = file
+                .path
+                .split('/')
+                .nth(1)
+                .unwrap()
+                .strip_prefix("dt=")
+                .unwrap();
+            let live = store.partition_live(dt);
             for batch in read_batches(&store.analytics_dir().join(&file.path), None).unwrap() {
                 let sessions = crate::parquet_io::string_column(&batch, "session_uid").unwrap();
                 let generations = crate::parquet_io::int_column(&batch, "_gen").unwrap();
@@ -2152,9 +2535,17 @@ mod tests {
                         .into_iter()
                         .enumerate()
                         .filter_map(|(index, row)| {
-                            (store.live_map().get(sessions.value(index))
-                                == Some(&generations.value(index)))
-                            .then_some(row)
+                            let generation = live.get(sessions.value(index)).and_then(|entry| {
+                                match table.partition {
+                                    crate::schema::PartitionKind::EventTime(_) => entry.event_gen,
+                                    crate::schema::PartitionKind::SessionGrain(_) => {
+                                        entry.session_gen
+                                    }
+                                    crate::schema::PartitionKind::None
+                                    | crate::schema::PartitionKind::DerivedDt => unreachable!(),
+                                }
+                            });
+                            (generation == Some(generations.value(index))).then_some(row)
                         }),
                 );
             }

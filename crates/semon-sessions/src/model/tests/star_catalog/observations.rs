@@ -571,7 +571,7 @@ fn assert_codex_facts(database: &Connection, batch: &crate::events::warehouse::B
 
 #[test]
 fn codex_observations_match_prototype_at_admission() {
-    use crate::codex_lifecycle::TurnPhase;
+    use crate::TurnPhase;
     use crate::events::warehouse::Batch;
 
     let mut body = codex_spawn_fixture();
@@ -707,7 +707,7 @@ fn codex_observations_match_prototype_at_admission() {
         .observations
         .iter()
         .filter_map(|o| match &o.fact {
-            Fact::CodexTurn { phase, .. } => Some(phase.clone()),
+            Fact::Turn { phase, .. } => Some(*phase),
             _ => None,
         })
         .collect::<Vec<_>>();

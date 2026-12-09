@@ -891,7 +891,7 @@ impl ActivityInputs {
         self,
         key: String,
         shared: &crate::claude_usage::Shared,
-        table: Arc<crate::pricing::EffectiveTable>,
+        table: Option<Arc<crate::pricing::EffectiveTable>>,
     ) -> events::store::session_activity::Projection {
         events::store::session_activity::Projection::derive(
             key,
@@ -953,12 +953,16 @@ pub(crate) fn native_copy_identity(event: &Event) -> Option<String> {
 
 /// This machine's hostname, as `/proc` (or `/etc/hostname`) gives it.
 pub(crate) fn local_hostname(options: &Options) -> String {
+    observed_local_hostname(options).unwrap_or_else(|| "localhost".into())
+}
+
+/// The local hostname when available from the host's files.
+pub fn observed_local_hostname(options: &Options) -> Option<String> {
     fs::read_to_string(options.proc_root.join("sys/kernel/hostname"))
         .or_else(|_| fs::read_to_string("/etc/hostname"))
         .ok()
         .map(|name| name.trim().to_owned())
         .filter(|name| !name.is_empty())
-        .unwrap_or_else(|| "localhost".into())
 }
 
 // ---- Scan: every file's metadata summary --------------------------------------------------
@@ -1100,13 +1104,14 @@ impl PidFile {
         self.status.as_deref() == Some("waiting") || self.waiting_for.is_some()
     }
 
-    pub(crate) fn observed_state(&self) -> &'static str {
+    pub(crate) fn observed_activity(&self) -> crate::turn_lifecycle::Activity {
+        use crate::turn_lifecycle::Activity;
         if self.waiting() {
-            "wait"
+            Activity::Waiting
         } else if self.busy() {
-            "work"
+            Activity::Working
         } else {
-            "idle"
+            Activity::Idle
         }
     }
 }
@@ -2709,7 +2714,7 @@ impl<'a> Builder<'a> {
         Ok(Some(inputs.derive(
             session.key.clone(),
             &shared,
-            crate::pricing::snapshot(),
+            Some(crate::pricing::snapshot()),
         )))
     }
 

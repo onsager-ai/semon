@@ -1,4 +1,5 @@
 import { render } from 'preact';
+import { sessionPath } from '../lib/sessionRoute';
 import type { ViewerHost } from '../viewer-host';
 
 type Health = 'green' | 'amber' | 'red';
@@ -43,11 +44,13 @@ export type ManageData = {
   stalls:
     | {
         id: string;
+        source_key: string;
         machine: string | null;
         last_activity: number;
         stall_reason: 'waiting-question' | 'no-output' | 'subagent-unconfirmed' | 'process-gone';
       }[]
     | null;
+  unready_stall_sources: { source_key: string; machine: string }[];
 };
 
 const minute = 60_000;
@@ -236,7 +239,7 @@ function BudgetRow({ budget }: { budget: Budget }) {
 const overviewLimit = 3;
 
 export function ManageDashboard({ data }: { data: ManageData }) {
-  const { now, snapshot, stalls } = data;
+  const { now, snapshot, stalls, unready_stall_sources } = data;
   const generated = snapshot ? Date.parse(snapshot.generated_at) : NaN;
   const age = Number.isFinite(generated) ? Math.floor(Math.max(0, now - generated) / minute) : null;
   const color = age === null || age >= 180 ? 'red' : age >= 90 ? 'amber' : 'green';
@@ -388,21 +391,30 @@ export function ManageDashboard({ data }: { data: ManageData }) {
               <p>Catalog unavailable.</p>
             ) : stalls.length ? (
               <ul class="manage-rows">
-                {stalls.map((stall) => (
-                  <li key={stall.id}>
-                    <p>
-                      <strong>{stall.id}</strong>
-                      {stall.machine ? ` · ${stall.machine}` : ''}
-                    </p>
-                    <p class="manage-muted">
-                      {stallReasons[stall.stall_reason]} · Last activity{' '}
-                      {when(new Date(stall.last_activity).toISOString())}
-                    </p>
-                  </li>
-                ))}
+                {stalls.map((stall) => {
+                  const href = sessionPath(stall.source_key, stall.id);
+                  return (
+                    <li key={href}>
+                      <p>
+                        <a href={href}>{stall.id}</a>
+                        {stall.machine ? ` · ${stall.machine}` : ''}
+                      </p>
+                      <p class="manage-muted">
+                        {stallReasons[stall.stall_reason]} · Last activity{' '}
+                        {when(new Date(stall.last_activity).toISOString())}
+                      </p>
+                    </li>
+                  );
+                })}
               </ul>
-            ) : (
+            ) : unready_stall_sources.length === 0 ? (
               <p class="manage-muted">No stalled sessions.</p>
+            ) : null}
+            {unready_stall_sources.length > 0 && (
+              <p class="manage-muted">
+                Catalog warming or unavailable for{' '}
+                {unready_stall_sources.map(({ machine }) => machine).join(', ')}.
+              </p>
             )}
           </section>
         </div>

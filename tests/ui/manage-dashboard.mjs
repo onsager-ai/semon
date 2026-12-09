@@ -39,16 +39,37 @@ try {
   assert.equal(response.status(), 200);
   const confirmed = await response.json();
   assert.deepEqual(confirmed.snapshot, fixture);
+  assert.ok(Array.isArray(confirmed.stalls));
+  assert.ok(Array.isArray(confirmed.unready_stall_sources));
 
   // Keep the actual authenticated response and its live Catalog result. Move
   // only receiver time to exercise exact status thresholds in one browser run.
   let age = 89;
   let invalidDate = false;
   let overflow = false;
+  let linkedStalls = false;
+  let allUnready = false;
   await page.route(ENV.base + api, async (route) => {
     const payload = structuredClone(confirmed);
     payload.now = Date.parse(fixture.generated_at) + age * 60_000;
     if (invalidDate) payload.snapshot.hosts[0].observed_at = '2016-12-31T23:59:60Z';
+    if (linkedStalls) {
+      payload.stalls = ['local', 'mirror'].map((source_key) => ({
+        id: 'shared-session',
+        source_key,
+        machine: source_key,
+        last_activity: payload.now - 90 * 60_000,
+        stall_reason: 'no-output',
+      }));
+      payload.unready_stall_sources = [{ source_key: 'warming', machine: 'Warming host' }];
+    }
+    if (allUnready) {
+      payload.stalls = [];
+      payload.unready_stall_sources.push(
+        { source_key: 'local', machine: 'Local host' },
+        { source_key: 'mirror', machine: 'Mirror host' },
+      );
+    }
     if (overflow) {
       const [lane] = payload.snapshot.lanes;
       lane.alerts = ['Alert one', 'Alert two', 'Alert three', 'Alert four'];
@@ -120,9 +141,27 @@ try {
     );
   }
   invalidDate = true;
+  linkedStalls = true;
   await page.reload();
   await page.locator('.manage-metrics summary').click();
   await page.getByText('2016-12-31T23:59:60Z', { exact: false }).waitFor();
+  const stallLinks = page.getByRole('link', { name: 'shared-session' });
+  assert.deepEqual(
+    await stallLinks.evaluateAll((links) => links.map((link) => link.getAttribute('href'))),
+    ['/session/local/shared-session', '/session/mirror/shared-session'],
+  );
+  await page.getByText('Catalog warming or unavailable for Warming host.').waitFor();
+  await page.screenshot({ path: `${ENV.out}/manage-stalls-mixed-360.png`, fullPage: true });
+  allUnready = true;
+  await page.reload();
+  await page.locator('.manage-metrics summary').click();
+  await page
+    .getByText('Catalog warming or unavailable for Warming host, Local host, Mirror host.')
+    .waitFor();
+  assert.equal(await stallLinks.count(), 0);
+  assert.equal(await page.getByText('No stalled sessions.').count(), 0);
+  await page.screenshot({ path: `${ENV.out}/manage-stalls-unready-360.png`, fullPage: true });
+  allUnready = false;
 
   overflow = true;
   await page.reload();

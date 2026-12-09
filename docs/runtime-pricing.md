@@ -1,8 +1,9 @@
 # Runtime model pricing
 
 Long-running `semon sessions --serve`, `semon sessions --watch`, `semon mcp`,
-and the Hub server refresh public model reference prices in a background thread
-at startup and every **six hours**. A failed fetch retries after 30 minutes.
+`semon receive` (server mode), `semon analytics materialize --watch`, and the
+Hub server refresh public model reference prices in a background thread at
+startup and every **six hours**. A failed fetch retries after 30 minutes.
 Foreground reads use an immutable in-memory snapshot and never wait for HTTP.
 One-shot commands load local reference data without starting network requests.
 
@@ -15,8 +16,10 @@ The public endpoint is <https://models.dev/api.json>; its
 [API documentation](https://github.com/anomalyco/models.dev#api) describes a
 community-maintained catalog. Prices are estimates, not provider invoices.
 The local cache is `models-dev-rate-history.json` in Semon's existing XDG state
-directory, or Hub's configured data root. Startup prefers a validated cache,
-then an empty valuation history. The bundled `pricing.json` supplies reference metadata for normalization. Corruption, network errors, invalid prices or
+directory, or Hub's configured data root. Startup loads the validated observation
+cache and adds the bundled, dated Google rates to the effective history. The
+bundled `pricing.json` supplies reference metadata for normalization.
+Corruption, network errors, invalid prices or
 persistence failures retain the previous effective table. Fetches have a
 10-second connection timeout, a 30-second total timeout, no redirects and a
 16 MiB streaming response limit. A normalized cache is fsynced and atomically
@@ -24,9 +27,11 @@ renamed in its directory before it becomes active.
 
 Native `anthropic` and `openai` catalogs are required, with at least two
 explicitly priced models per provider. For plain IDs, Claude usage selects
-Anthropic and Codex selects OpenAI. Their routed IDs use the final segment and
-accept exact IDs and the existing dated/bracketed aliases. The match must
-belong to exactly one provider. Newly listed IDs do not require a release.
+Anthropic and Codex selects OpenAI. Routed IDs normally use the final segment
+and accept exact IDs and the existing dated/bracketed aliases. The match must
+belong to exactly one provider. An `onsager/codex/<model>` route requires the
+exact bare OpenAI ID and a sourced interval covering the step. It uses that
+rate as a proxy. Newly listed IDs do not require a release.
 Nonnumeric, negative or
 nonfinite values in mapped fields and invalid context boundaries reject the
 entire v1 update with provider/model/field context. Unknown cost keys and
@@ -39,9 +44,13 @@ service tier. The exact catalog ID can also be written as `google/<id>`.
 Google lookup has no aliases or cross-provider routing. Use fresh input for the
 input category, and count reasoning in output only when the source establishes
 that its output counter includes it. Missing billing evidence leaves the total
-unknown. Gemini 4 Neon’s public standard rates are $3 input, $0.15 cache read
-and $15 output per million tokens. Observed rates enter the interval history at
-refresh time. [models.dev source](https://github.com/anomalyco/models.dev/blob/eac1d4ff8250e894f107cdb27c057f639c288d16/providers/google/models/gemini-4-neon.toml)
+unknown. Managed Antigravity turns use those standard API list rates as an
+estimate for Gemini 4 Neon, Hydrogen and Argon. The bundled history records the
+published rates, including Argon's change from introductory to regular rates at
+00:00 UTC on December 1, 2026. The latest published rate for each category stays
+effective until a subsequent runtime observation begins. The observation cache
+keeps its original evidence.
+[Google Gemini API pricing](https://ai.google.dev/gemini-api/docs/pricing)
 
 For each category, precedence is valid explicit v1, valid exact-ID Anthropic v2
 TTL supplement, same-model bundled value, then unknown. Explicit v1 categories
@@ -113,11 +122,13 @@ Only amounts attributed to models.dev enter valuation history. Bundled
 fallbacks, model release dates, log ingestion times and the latest fetch date
 cannot establish a price for an earlier execution. An earlier effective start
 requires evidence for that exact rate and a recorded source for the date. The
-HTTP importer currently uses first observations exclusively. Without execution
+HTTP refresher uses first observations exclusively. Without execution
 time or a covering interval the list cost is unknown, including for a zero-token
 step. Its unused components still cost zero. Known component amounts
-and token coverage remain available for partially priced steps. Gateway-only
-identities retain their separate billing semantics.
+and token coverage remain available for partially priced steps. When
+`cache_unknown` is true, the step estimate and all its cost components are
+unknown. The digest can display a range from all-cached and all-uncached
+bounds using the known token counts.
 
 The cache is independent of the Index. Refresh holds a cross-process file lock
 from cache read through atomic publication. A corrupt history blocks refresh
@@ -126,6 +137,68 @@ same durable history without adding observations. A previous current-price
 cache supplies no interval history. An ASI pricing snapshot records the
 valuation fingerprint and projects the individual intervals into `dim_price`;
 `valid_from` distinguishes separate intervals of the same rate selector.
+For `onsager/codex/<model>`, `dim_price` also publishes the mapped interval
+with the full gateway ID and `provider = 'proxy:openai'`. `fact_step` retains
+the gateway ID and the valuation fingerprint. The digest counts the recorded
+amount as a proxy. A change to the lookup rules advances the valuation
+fingerprint independently of the cache checksum. Repricing republishes
+eligible retained steps and price intervals through normal materialization.
+
+### Backfill rates with dated models.dev evidence
+
+Build a seed with Python 3.11+ from a complete local checkout of the
+models.dev catalog branch. Use the commit that put the exact rate on that
+branch. Each seed row records a pinned GitHub blob URL, the model TOML path and
+the UTC committer timestamp, which also determines the interval start. A change
+or removal ends the interval. Unchanged rates keep their original citation.
+The cutoff is exclusive. Use `--model provider/model` repeatedly to target the
+IDs being verified.
+
+```bash
+python3 scripts/pricing/backfill_models_dev_history.py \
+  --models-dev-repo "$models_dev_repo" \
+  --until "$observation_cutoff_utc" \
+  --model openai/gpt-6.2-sol \
+  > "$seed"
+```
+
+The source builder follows the catalog's v1 projection for text token rates,
+context thresholds and fast-mode prices. It also reads explicit Anthropic v2
+5-minute and 1-hour cache-write rates. A generic cache-write price supplies
+neither TTL. When dated evidence for a category starts later than the execution,
+that category remains unpriced.
+
+Copy a verified `models-dev-rate-history.json` into the `semon` subdirectory of
+an isolated XDG state directory. Review the seed against the pinned commits
+before importing it. The importer checks the citation's shape, path and date
+offline. Under the refresh lock, it caps each interval at that selector's first
+live observation, or at the cache's last refresh for a selector with no live
+observations. It rejects intervals starting at or after the cap and conflicting
+overlaps. A seed with the same source citation and rate can extend a previously
+backfilled interval into a gap before that cap. The extended interval records
+when the later evidence was imported. Live observations keep their original
+values and dates.
+
+```bash
+XDG_STATE_HOME="$stage_xdg_state" "$semon" pricing backfill-history --input "$seed" --dry-run
+XDG_STATE_HOME="$stage_xdg_state" "$semon" pricing backfill-history --input "$seed"
+```
+
+Both commands print JSON with counts of intervals added or extended, selectors touched and
+preserved live observations, plus the old and proposed or applied valuation
+fingerprints. Dry run leaves the history bytes intact. The fingerprint includes
+when Semon learns the intervals, so applying later can produce a different
+fingerprint from dry run. Reapplying the same seed makes no changes.
+
+Before promoting the staged history, run materialization with an isolated
+Index and native inputs, with `XDG_STATE_HOME` pointing at the staged state and
+`SEMON_PRICING_REFRESH=off`. Compare `dim_price` and `usd_est` against a
+baseline built from the same inputs. Check that execution dates outside the
+admitted intervals retain their previous estimates and that `reported_usd`
+matches the baseline, including nulls. Reported USD still requires native or
+receipt evidence of actual usage. Backfilled rates affect list estimates and
+their price dimension only. Existing unverified-route and `group/auto-*`
+provenance rules still apply.
 
 ### Restore recorded ASI v5 step estimates
 
@@ -164,7 +237,7 @@ to `analytics/live/*.parquet` on `(session_uid, _gen)` to select live rows.
 Left join all priced v5 rows to the v6 rows on `(session_uid, step_uid)`. Check
 that there are no missing or duplicate matches and that every USD estimate and
 each of the four component columns match, using null-safe equality. For the
-hp-code-2 recovery this must retain 50,490 priced rows totaling $7,593.67 rounded
+measured recovery this must retain 50,490 priced rows totaling $7,593.67 rounded
 to cents. Compare unmatched v6 steps with an isolated run without the bundle
 to verify that their prices and nulls are identical. Materialize again with
 the same staged inputs to verify that the estimates survive replay.

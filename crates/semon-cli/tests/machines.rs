@@ -276,7 +276,12 @@ fn machines_shows_this_machine_and_every_received_one_and_only_reads_dir() {
 
     // DIR is only read: the reader's own files go beside the cache.
     assert_eq!(root.received(), before);
-    assert!(root.0.join("state/received").is_dir());
+    assert!(
+        root.0
+            .join("state/analytics-store/received-indexes")
+            .is_dir()
+    );
+    assert!(!root.0.join("state/received").exists());
 }
 
 #[test]

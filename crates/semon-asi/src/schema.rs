@@ -5,17 +5,43 @@
 //! Timestamps are UTC milliseconds and enums are closed sets. Analytics holds no
 //! `body` column; the class exists so that no table can gain one unnoticed.
 
+use std::sync::Arc;
+
 use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
 
 /// Bumped on any change to a table, column, type, class or enum set. A store whose
 /// manifest carries another version is refused (asi-store.md, Version bumps).
-pub const ASI_SCHEMA_VERSION: u32 = 6;
+pub const ASI_SCHEMA_VERSION: u32 = 10;
 
 /// Name of the generation column the writer appends to every file.
 pub const GEN_COLUMN: &str = "_gen";
 
 /// Name of the column that scopes a row to a session, and is looked up in the live map.
 pub const SESSION_COLUMN: &str = "session_uid";
+
+pub const DT_COLUMN: &str = "dt";
+pub const UNKNOWN_DT: &str = "unknown";
+pub const SESSION_GEN_COLUMN: &str = "session_gen";
+pub const EVENT_DIGEST_COLUMN: &str = "event_sha256";
+
+pub fn dt_from_ms(ms: Option<i64>) -> String {
+    let Some(date) = ms.and_then(chrono::DateTime::from_timestamp_millis) else {
+        return UNKNOWN_DT.to_owned();
+    };
+    let date = date.format("%Y-%m-%d").to_string();
+    if date.len() == 10 && date.as_bytes()[0].is_ascii_digit() {
+        date
+    } else {
+        UNKNOWN_DT.to_owned()
+    }
+}
+
+pub fn is_valid_dt(dt: &str) -> bool {
+    dt == UNKNOWN_DT
+        || (dt.len() == 10
+            && chrono::NaiveDate::parse_from_str(dt, "%Y-%m-%d")
+                .is_ok_and(|date| date.format("%Y-%m-%d").to_string() == dt))
+}
 
 /// What a column is for. Every column declares one; `Column::new` takes it as an
 /// argument, so a missing class does not compile.
@@ -45,6 +71,7 @@ pub enum Type {
     Boolean,
     /// UTC milliseconds.
     Timestamp,
+    IntegerList,
 }
 
 impl Type {
@@ -55,6 +82,9 @@ impl Type {
             Self::Float => DataType::Float64,
             Self::Boolean => DataType::Boolean,
             Self::Timestamp => DataType::Timestamp(TimeUnit::Millisecond, Some("UTC".into())),
+            Self::IntegerList => {
+                DataType::List(Arc::new(Field::new("item", DataType::Int64, true)))
+            }
         }
     }
 }
@@ -102,6 +132,17 @@ pub enum Kind {
     Append,
     /// Rewritten whole by every publish that touches it.
     Dimension,
+    /// A complete machine snapshot published as independent file slices.
+    OriginSnapshot,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PartitionKind {
+    None,
+    EventTime(&'static str),
+    SessionGrain(&'static str),
+    /// Live-resolved, date-partitioned output referenced by the root manifest.
+    DerivedDt,
 }
 
 #[derive(Debug)]
@@ -111,10 +152,34 @@ pub struct Table {
     pub kind: Kind,
     /// The `Time` column that orders level-1 files after the namespace.
     pub sort_time: Option<&'static str>,
+    pub partition: PartitionKind,
     pub columns: &'static [Column],
 }
 
 impl Table {
+    /// UTC date column for dated origin snapshot slices. Source coverage is
+    /// sliced by machine only. These keys do not add Hive columns to SQL.
+    pub(crate) fn snapshot_date_column(&self) -> Option<&'static str> {
+        match self.name {
+            "dim_t3_thread" => Some("created_at"),
+            "fact_t3_owner_interaction_hour" => Some("hour_start"),
+            "fact_t3_wait" => Some("issued_at"),
+            "fact_t3_run" => Some("requested_at"),
+            _ => None,
+        }
+    }
+
+    pub fn is_partitioned(&self) -> bool {
+        self.partition != PartitionKind::None
+    }
+
+    pub fn uses_live_map(&self) -> bool {
+        matches!(
+            self.partition,
+            PartitionKind::EventTime(_) | PartitionKind::SessionGrain(_)
+        )
+    }
+
     pub fn column(&self, name: &str) -> Option<&Column> {
         self.columns.iter().find(|column| column.name == name)
     }
@@ -139,11 +204,13 @@ impl Table {
     }
 }
 
-/// Schema of `analytics/live/g{generation}.parquet`.
+/// Schema of `analytics/live/dt={dt}/g{generation}.parquet`.
 pub fn live_map_schema() -> Schema {
     Schema::new(vec![
         Field::new(SESSION_COLUMN, DataType::Utf8, false),
-        Field::new(GEN_COLUMN, DataType::Int64, false),
+        Field::new(GEN_COLUMN, DataType::Int64, true),
+        Field::new(SESSION_GEN_COLUMN, DataType::Int64, true),
+        Field::new(EVENT_DIGEST_COLUMN, DataType::Utf8, true),
     ])
 }
 
@@ -238,8 +305,13 @@ const fn path_opt(name: &'static str, doc: &'static str) -> Column {
 }
 
 pub(crate) const USAGE_OWNER: &[&str] = &["exclusive", "copied"];
+pub(crate) const STEP_COVERAGE: &[&str] = &["response", "none"];
+pub(crate) const USAGE_COVERAGE: &[&str] = &["response", "snapshot", "partial", "none"];
 pub(crate) const CONTEXT_BAND: &[&str] = &["under_50k", "50k_to_150k", "over_150k"];
-pub(crate) const PRICE_STATUS: &[&str] = &["priced", "unpriced"];
+pub(crate) const RATE_STATUS: &[&str] = &["available", "missing"];
+pub(crate) const FAST_MODE: &[&str] = &["standard", "fast_rates", "fast_multiplier"];
+pub(crate) const PRICE_SOURCE: &[&str] =
+    &["models_dev", "models_dev_v2", "bundled_google", "proxy"];
 pub(crate) const ACTIVITY: &[&str] = &[
     "coordinate",
     "wait",
@@ -279,6 +351,23 @@ pub(crate) const TARGET_TYPE: &[&str] =
 pub(crate) const ROLE: &[&str] = &["manager", "worker", "reviewer", "solo", "unknown"];
 pub(crate) const PARENT_METHOD: &[&str] = &["native", "workspace", "none"];
 pub(crate) const STATUS: &[&str] = &["active", "ended", "unknown"];
+pub(crate) const T3_THREAD_ROLE: &[&str] = &["top_level", "subagent"];
+pub(crate) const T3_WAIT_KIND: &[&str] = &["user_input", "approval", "unknown"];
+pub(crate) const T3_WAIT_STATUS: &[&str] =
+    &["pending", "resolved", "expired", "cancelled", "unknown"];
+pub(crate) const T3_RUN_STATUS: &[&str] = &[
+    "preparing",
+    "queued",
+    "starting",
+    "running",
+    "waiting",
+    "completed",
+    "interrupted",
+    "failed",
+    "cancelled",
+    "rolled_back",
+    "unknown",
+];
 pub(crate) const SOURCE_STATUS: &[&str] = &["complete", "missing"];
 pub(crate) const COMPUTATION_STATUS: &[&str] = &["current", "pending", "failed", "frozen"];
 pub(crate) const RATE_KIND: &[&str] = &[
@@ -297,6 +386,7 @@ pub static FACT_STEP: Table = Table {
     grain: "One model invocation.",
     kind: Kind::Session,
     sort_time: Some("ts"),
+    partition: PartitionKind::EventTime("ts"),
     columns: &[
         key("step_uid", "Step UID."),
         key("turn_uid", "Turn UID."),
@@ -355,6 +445,10 @@ pub static FACT_STEP: Table = Table {
             "split_unknown",
             "True when the cache-write TTL split was not reported.",
         ),
+        flag(
+            "cache_unknown",
+            "True when the split between cached and uncached input was not reported.",
+        ),
         en(
             "usage_owner",
             USAGE_OWNER,
@@ -376,33 +470,15 @@ pub static FACT_STEP: Table = Table {
             "ms",
             "Time in the tool calls this step requested.",
         ),
-        real_opt(
-            "usd_est",
-            "usd",
-            "Estimate under price_version; null when unpriced.",
+        label("provider", "Native billing provider."),
+        label(
+            "model_alias",
+            "Normalized execution model used for pricing.",
         ),
-        real_opt(
-            "input_usd",
-            "usd",
-            "Recorded uncached-input cost component.",
+        key(
+            "evidence_sha256",
+            "Digest of the billing evidence used to verify a custody override.",
         ),
-        real_opt(
-            "cache_read_usd",
-            "usd",
-            "Recorded cache-read cost component.",
-        ),
-        real_opt(
-            "cache_write_usd",
-            "usd",
-            "Recorded cache-write cost component.",
-        ),
-        real_opt("output_usd", "usd", "Recorded output cost component."),
-        en(
-            "price_status",
-            PRICE_STATUS,
-            "`unpriced` is never summed as zero.",
-        ),
-        key("price_version", "Price version used for usd_est."),
         en(
             "activity",
             ACTIVITY,
@@ -430,6 +506,7 @@ pub static FACT_TOOL_CALL: Table = Table {
     grain: "One tool call.",
     kind: Kind::Session,
     sort_time: Some("ts"),
+    partition: PartitionKind::EventTime("ts"),
     columns: &[
         key("session_uid", "Session UID."),
         key("step_uid", "Step UID of the requesting step."),
@@ -449,6 +526,7 @@ pub static FACT_TURN: Table = Table {
     grain: "One turn.",
     kind: Kind::Session,
     sort_time: Some("started_at"),
+    partition: PartitionKind::EventTime("started_at"),
     columns: &[
         key("turn_uid", "Turn UID."),
         key("session_uid", "Session UID."),
@@ -515,10 +593,14 @@ pub static FACT_TURN: Table = Table {
             "has_subagents",
             "Reported child presence; supplies no child usage.",
         ),
-        real_opt(
-            "usd_est",
-            "usd",
-            "Estimated turn cost when execution and exact rates qualify.",
+        label_opt("provider", "Native billing provider."),
+        label_opt("model_alias", "Execution model used for pricing."),
+        label_opt("speed", "Reported pricing speed mode."),
+        label_opt("service_tier", "Reported pricing service tier."),
+        num_opt(
+            "prompt_size_tokens",
+            "tokens",
+            "Prompt size used to select the context tier.",
         ),
     ],
 };
@@ -528,6 +610,7 @@ pub static FACT_ANTIGRAVITY_RUN: Table = Table {
     grain: "One attributed completed T3 run.",
     kind: Kind::Session,
     sort_time: Some("started_at"),
+    partition: PartitionKind::EventTime("started_at"),
     columns: &[
         key("session_uid", "Historical native session UID."),
         key("run_id", "Origin-local T3 run ID."),
@@ -557,6 +640,7 @@ pub static FACT_ANTIGRAVITY_TRANSCRIPT_STEP: Table = Table {
     grain: "One completed native Antigravity planner response or checkpoint.",
     kind: Kind::Session,
     sort_time: Some("observed_at"),
+    partition: PartitionKind::EventTime("observed_at"),
     columns: &[
         key("session_uid", "Qualified native session UID."),
         int_key("step_index", "Native step index within the session."),
@@ -580,45 +664,64 @@ pub static FACT_ANTIGRAVITY_TRANSCRIPT_STEP: Table = Table {
             "tokens",
             "Reasoning when separately reported.",
         ),
-        real_opt(
-            "usd_est",
-            "usd",
-            "Estimate when billing evidence qualifies.",
+        label("provider", "Native billing provider."),
+        label_opt("model_alias", "Execution model used for pricing."),
+        label_opt("speed", "Reported pricing speed mode."),
+        label_opt("service_tier", "Reported pricing service tier."),
+        num_opt(
+            "prompt_size_tokens",
+            "tokens",
+            "Prompt size used to select the context tier.",
         ),
     ],
 };
 
-pub static FACT_SESSION: Table = Table {
+pub(crate) const LEGACY_STEP_COST: &[Column] = &[
+    real_opt("usd_est", "usd", "Recorded estimate."),
+    real_opt("input_usd", "usd", "Recorded uncached-input cost."),
+    real_opt("cache_read_usd", "usd", "Recorded cache-read cost."),
+    real_opt("cache_write_usd", "usd", "Recorded cache-write cost."),
+    real_opt("output_usd", "usd", "Recorded output cost."),
+    en(
+        "price_status",
+        &["priced", "unpriced"],
+        "Recorded pricing status.",
+    ),
+    key("price_version", "Recorded price version."),
+];
+
+pub(crate) static V9_FACT_SESSION: Table = Table {
     name: "fact_session",
     grain: "One session (aggregate grain).",
     kind: Kind::Session,
     sort_time: Some("started_at"),
+    partition: PartitionKind::SessionGrain("started_at"),
     columns: &[
         key("session_uid", "Session UID."),
         int_key_opt("date_key", "UTC start date as yyyymmdd; key into dim_date."),
         ts_opt("started_at", "Start of the session, when known."),
         ts_opt("ended_at", "End of the session; null while it runs."),
-        num(
+        num_opt(
             "input_tokens",
             "tokens",
             "Uncached input tokens over exclusive usage.",
         ),
-        num(
+        num_opt(
             "output_tokens",
             "tokens",
             "Output tokens over exclusive usage.",
         ),
-        num(
+        num_opt(
             "cache_read_tokens",
             "tokens",
             "Cache-read tokens over exclusive usage.",
         ),
-        num(
+        num_opt(
             "cache_write_5m_tokens",
             "tokens",
             "5-minute cache-write tokens, exclusive usage.",
         ),
-        num(
+        num_opt(
             "cache_write_1h_tokens",
             "tokens",
             "1-hour cache-write tokens, exclusive usage.",
@@ -628,7 +731,7 @@ pub static FACT_SESSION: Table = Table {
             "tokens",
             "Reasoning tokens over exclusive usage, when complete.",
         ),
-        num(
+        num_opt(
             "web_search_requests",
             "requests",
             "Web-search requests over exclusive usage.",
@@ -647,11 +750,20 @@ pub static FACT_SESSION: Table = Table {
         num_opt(
             "model_ms",
             "ms",
-            "Summed model time when every step reports it.",
+            "Summed model time when response steps are available and every step reports it.",
         ),
         num("step_count", "steps", "Steps in the session."),
         num("failure_count", "steps", "Steps with ok = false."),
-        flag("usage_complete", "True when every step reported its usage."),
+        en(
+            "step_coverage",
+            STEP_COVERAGE,
+            "Whether response steps are available.",
+        ),
+        en(
+            "usage_coverage",
+            USAGE_COVERAGE,
+            "Grain and completeness of observed usage.",
+        ),
         en(
             "source_status",
             SOURCE_STATUS,
@@ -697,6 +809,7 @@ pub static FACT_COMPACTION: Table = Table {
     grain: "One compaction.",
     kind: Kind::Session,
     sort_time: Some("ts"),
+    partition: PartitionKind::EventTime("ts"),
     columns: &[
         key("compaction_uid", "Compaction UID."),
         key("session_uid", "Session UID."),
@@ -723,6 +836,7 @@ pub static FACT_LABEL: Table = Table {
     grain: "One label assertion.",
     kind: Kind::Append,
     sort_time: Some("created_at"),
+    partition: PartitionKind::None,
     columns: &[
         key("label_id", "Durable label ID."),
         en("target_type", TARGET_TYPE, "Kind of the labelled target."),
@@ -742,6 +856,7 @@ pub static DIM_MACHINE: Table = Table {
     grain: "One machine namespace.",
     kind: Kind::Dimension,
     sort_time: None,
+    partition: PartitionKind::None,
     columns: &[
         key("machine_key", "Namespace; the machine's configured name."),
         label("display_name", "Display name."),
@@ -753,6 +868,7 @@ pub static DIM_HARNESS: Table = Table {
     grain: "One harness.",
     kind: Kind::Dimension,
     sort_time: None,
+    partition: PartitionKind::None,
     columns: &[
         key("harness_key", "Harness identifier."),
         label("display_name", "Display name."),
@@ -764,6 +880,7 @@ pub static DIM_TOOL: Table = Table {
     grain: "One tool name.",
     kind: Kind::Dimension,
     sort_time: None,
+    partition: PartitionKind::None,
     columns: &[
         key("tool_key", "Tool name as the harness reports it."),
         label("display_name", "Display name."),
@@ -775,6 +892,7 @@ pub static DIM_DATE: Table = Table {
     grain: "One UTC calendar day.",
     kind: Kind::Dimension,
     sort_time: None,
+    partition: PartitionKind::None,
     columns: &[
         int_key("date_key", "yyyymmdd."),
         ts("day_start", "Start of the day."),
@@ -789,8 +907,9 @@ pub static DIM_DATE: Table = Table {
 pub static DIM_SESSION: Table = Table {
     name: "dim_session",
     grain: "One session.",
-    kind: Kind::Dimension,
-    sort_time: None,
+    kind: Kind::Session,
+    sort_time: Some("started_at"),
+    partition: PartitionKind::SessionGrain("started_at"),
     columns: &[
         key("session_uid", "Session UID."),
         key("machine_key", "Key into dim_machine."),
@@ -839,6 +958,58 @@ pub static DIM_SESSION: Table = Table {
             "thread_selected_model",
             "Current model selection of the bound T3 app thread.",
         ),
+        real_opt(
+            "reported_usd",
+            "usd",
+            "Spend the harness reported itself, when it does.",
+        ),
+        num("step_count", "steps", "Steps in the session."),
+        en(
+            "step_coverage",
+            STEP_COVERAGE,
+            "Whether response steps are available.",
+        ),
+        en(
+            "usage_coverage",
+            USAGE_COVERAGE,
+            "Grain and completeness of observed usage.",
+        ),
+        en(
+            "source_status",
+            SOURCE_STATUS,
+            "Source cohort status at publication.",
+        ),
+        en(
+            "computation_status",
+            COMPUTATION_STATUS,
+            "Recorded computation status at publication.",
+        ),
+        num(
+            "exclusive_step_count",
+            "steps",
+            "Exclusive steps represented by this row.",
+        ),
+        num(
+            "unknown_step_count",
+            "steps",
+            "Steps with unknown recorded values.",
+        ),
+        num(
+            "unclassified_step_count",
+            "steps",
+            "Steps with no deterministic activity label.",
+        ),
+        num_opt(
+            "taxonomy_version",
+            "",
+            "Taxonomy version when categorical labels were admitted.",
+        ),
+        num(
+            "transform_version",
+            "",
+            "Transform version that produced the row.",
+        ),
+        num("rules_version", "", "Rules version that produced the row."),
     ],
 };
 
@@ -847,6 +1018,7 @@ pub static DIM_REPO: Table = Table {
     grain: "One repository identity.",
     kind: Kind::Dimension,
     sort_time: None,
+    partition: PartitionKind::None,
     columns: &[
         key(
             "repo_key",
@@ -869,6 +1041,7 @@ pub static DIM_MODEL: Table = Table {
     grain: "One immutable model identity.",
     kind: Kind::Dimension,
     sort_time: None,
+    partition: PartitionKind::None,
     columns: &[
         key("model_key", "Model identifier as the harness reports it."),
         label("model", "Model name."),
@@ -881,6 +1054,7 @@ pub static DIM_PRICE: Table = Table {
     grain: "One rate of one price version (SCD2).",
     kind: Kind::Dimension,
     sort_time: None,
+    partition: PartitionKind::None,
     columns: &[
         key("price_version", "Price version."),
         label("provider", "Provider name."),
@@ -906,17 +1080,470 @@ pub static DIM_PRICE: Table = Table {
         ts("valid_from", "Start of validity."),
         ts_opt("valid_to", "End of validity; null while current."),
         ts("learned_at", "When Semon learned the rate."),
+        label("model_alias", "Normalized model identifier."),
+        flag("is_proxy", "True for a gateway proxy rate."),
+        en("rate_status", RATE_STATUS, "Availability of this rate."),
+        en(
+            "fast_mode",
+            FAST_MODE,
+            "How the rate applies to fast execution.",
+        ),
+        real_opt(
+            "fast_multiplier",
+            "",
+            "Multiplier on standard rates for fast execution.",
+        ),
+        en("source", PRICE_SOURCE, "Source of this rate."),
     ],
 };
 
 /// Every analytics table, facts first.
-pub static TABLES: [&Table; 16] = [
+pub static DIM_T3_SOURCE: Table = Table {
+    name: "dim_t3_source",
+    grain: "One materialized T3 SQLite origin per machine key.",
+    kind: Kind::OriginSnapshot,
+    sort_time: None,
+    partition: PartitionKind::None,
+    columns: &[
+        key("machine_key", "Hostname of the T3 SQLite origin."),
+        ts_opt(
+            "coverage_start_at",
+            "Earliest observed interaction, wait issue, or run request.",
+        ),
+        ts_opt(
+            "latest_interaction_at",
+            "Latest observed owner interaction.",
+        ),
+        ts_opt("latest_run_at", "Latest observed run request."),
+        ts(
+            "materialized_at",
+            "Time this origin snapshot was materialized.",
+        ),
+    ],
+};
+
+pub static DIM_T3_THREAD: Table = Table {
+    name: "dim_t3_thread",
+    grain: "One T3 thread per machine key and thread ID.",
+    kind: Kind::OriginSnapshot,
+    sort_time: None,
+    partition: PartitionKind::None,
+    columns: &[
+        key("machine_key", "Hostname of the T3 SQLite origin."),
+        key("thread_id", "Origin-local T3 app thread ID."),
+        key("project_id", "Origin-local T3 project ID."),
+        key_opt(
+            "parent_thread_id",
+            "Origin-local parent thread ID recorded by T3.",
+        ),
+        key_opt(
+            "root_thread_id",
+            "Own thread ID for top-level threads, otherwise the root reached through subagent parents. Null for a broken chain or cycle.",
+        ),
+        label_opt(
+            "relationship_to_parent",
+            "Recorded T3 lineage relationship.",
+        ),
+        en(
+            "thread_role",
+            T3_THREAD_ROLE,
+            "Subagent if T3 records the subagent relationship or a parent without a relationship. Otherwise top level.",
+        ),
+        key(
+            "repo_key",
+            "Canonical remote Git origin resolved from the workspace root during local materialization. Unknown when unavailable or using recorded facts.",
+        ),
+        label_opt(
+            "project_title",
+            "T3 project title, null when the project is missing.",
+        ),
+        path_opt(
+            "workspace_root",
+            "T3 project workspace root, null when the project is missing.",
+        ),
+        ts("created_at", "Time T3 created the thread."),
+        ts("updated_at", "Time T3 last updated the thread."),
+    ],
+};
+
+pub static FACT_T3_OWNER_INTERACTION_HOUR: Table = Table {
+    name: "fact_t3_owner_interaction_hour",
+    grain: "One machine and UTC hour with observed owner interactions.",
+    kind: Kind::OriginSnapshot,
+    sort_time: None,
+    partition: PartitionKind::None,
+    columns: &[
+        key("machine_key", "Hostname of the T3 SQLite origin."),
+        ts("hour_start", "Start of the UTC hour."),
+        int_key("date_key", "UTC date key in YYYYMMDD form."),
+        num(
+            "typed_messages",
+            "count",
+            "Owner-typed web, mobile, and desktop messages without notifications.",
+        ),
+        num(
+            "user_input_issued",
+            "count",
+            "User-input requests issued in the hour.",
+        ),
+        num(
+            "user_input_answered",
+            "count",
+            "User-input requests resolved with an answers object in the hour.",
+        ),
+        num(
+            "secret_prompts",
+            "count",
+            "Secret requests started in the hour.",
+        ),
+        num(
+            "secret_saved",
+            "count",
+            "Secret requests completed as saved in the hour.",
+        ),
+    ],
+};
+
+pub static FACT_T3_WAIT: Table = Table {
+    name: "fact_t3_wait",
+    grain: "One runtime request per machine key and request ID.",
+    kind: Kind::OriginSnapshot,
+    sort_time: None,
+    partition: PartitionKind::None,
+    columns: &[
+        key("machine_key", "Hostname of the T3 SQLite origin."),
+        key("request_id", "Origin-local T3 runtime request ID."),
+        key("thread_id", "Origin-local T3 app thread ID."),
+        key_opt(
+            "run_id",
+            "Origin-local T3 run ID from the request's provider turn and attempt.",
+        ),
+        en("kind", T3_WAIT_KIND, "Runtime request category."),
+        en("status", T3_WAIT_STATUS, "Recorded runtime request state."),
+        flag("has_answers", "Whether T3 recorded an answers object."),
+        ts("issued_at", "Time T3 created the runtime request."),
+        ts_opt("resolved_at", "Time T3 resolved the runtime request."),
+        num_opt(
+            "duration_ms",
+            "ms",
+            "Elapsed time from issue to resolution for a valid pair.",
+        ),
+    ],
+};
+
+pub static FACT_T3_RUN: Table = Table {
+    name: "fact_t3_run",
+    grain: "One historical T3 run per machine key and run ID.",
+    kind: Kind::OriginSnapshot,
+    sort_time: None,
+    partition: PartitionKind::None,
+    columns: &[
+        key("machine_key", "Hostname of the T3 SQLite origin."),
+        key("run_id", "Origin-local T3 run ID."),
+        key("thread_id", "Origin-local T3 app thread ID."),
+        int_key("ordinal", "Run ordinal within the T3 app thread."),
+        label(
+            "provider",
+            "T3 provider driver, or unknown when unqualified.",
+        ),
+        key_opt(
+            "provider_instance_id",
+            "Origin-local T3 provider instance ID.",
+        ),
+        key_opt(
+            "native_session_id",
+            "Origin-local native session identifier from a strong Codex or Claude Code \
+             provider-thread reference.",
+        ),
+        en("status", T3_RUN_STATUS, "Recorded T3 run state."),
+        label_opt("selected_model", "Model selected on this T3 run."),
+        label_opt(
+            "executed_model",
+            "Reported execution model of the run's unique attributed provider turn.",
+        ),
+        ts("requested_at", "Time T3 accepted the run request."),
+        ts_opt("started_at", "Recorded run start."),
+        ts_opt("completed_at", "Recorded run completion."),
+        num_opt(
+            "duration_ms",
+            "ms",
+            "Elapsed time from start to completion for a valid pair.",
+        ),
+        flag("failed", "Whether T3 marked the run failed."),
+    ],
+};
+
+pub static DIM_PRICE_OVERRIDE: Table = Table {
+    name: "dim_price_override",
+    grain: "One verified custody price override per step and evidence digest",
+    kind: Kind::Dimension,
+    sort_time: None,
+    partition: PartitionKind::None,
+    columns: &[
+        key("step_uid", "Stable analytics step identity"),
+        key("evidence_sha256", "SHA-256 of the typed step evidence"),
+        real("usd_est", "usd", "Verified total cost"),
+        real_opt("input_usd", "usd", "Verified input cost"),
+        real_opt("cache_read_usd", "usd", "Verified cache read cost"),
+        real_opt("cache_write_usd", "usd", "Verified cache write cost"),
+        real_opt("output_usd", "usd", "Verified output cost"),
+        key(
+            "override_version",
+            "Version of the verified custody override",
+        ),
+        label("override_source", "Source of the verified custody override"),
+    ],
+};
+
+pub static AGG_USAGE_DAILY: Table = Table {
+    name: "agg_usage_daily",
+    grain: "One UTC day, machine, harness and billing selector bucket.",
+    kind: Kind::Dimension,
+    sort_time: None,
+    partition: PartitionKind::None,
+    columns: &[
+        key("dt", "UTC fact date."),
+        key_opt("machine_key", "Machine owning the native session."),
+        key("harness_key", "Native harness."),
+        key("model_key", "Execution model used for reporting."),
+        label_opt(
+            "model_alias",
+            "Execution model alias used for step pricing.",
+        ),
+        label_opt("provider", "Native billing provider."),
+        label_opt("speed", "Reported pricing speed."),
+        label_opt("service_tier", "Reported service tier."),
+        flag("split_unknown", "Cache write TTL split is unknown."),
+        flag("cache_unknown", "Cached input split is unknown."),
+        flag(
+            "usage_known",
+            "The source row qualifies for catalog pricing.",
+        ),
+        flag("is_turn", "Managed turn rather than exclusive step."),
+        num_opt(
+            "min_prompt_tokens",
+            "tokens",
+            "Smallest prompt in this threshold bucket.",
+        ),
+        num_opt(
+            "max_prompt_tokens",
+            "tokens",
+            "Largest prompt in this threshold bucket.",
+        ),
+        ts(
+            "as_of",
+            "Catalog lookup time. Same-day pricing uses UTC midnight unless the date has sub-day rates.",
+        ),
+        label_opt(
+            "eligible_google_id",
+            "Google model ID for a turn eligible for list pricing.",
+        ),
+        num(
+            "input_tokens",
+            "tokens",
+            "Input quantity for pricing before the cache proxy split.",
+        ),
+        num("output_tokens", "tokens", "Output quantity for pricing."),
+        num(
+            "cache_read_tokens",
+            "tokens",
+            "Cache read quantity for pricing.",
+        ),
+        num(
+            "cache_write_5m_tokens",
+            "tokens",
+            "Five-minute cache write quantity.",
+        ),
+        num(
+            "cache_write_1h_tokens",
+            "tokens",
+            "One-hour cache write quantity.",
+        ),
+        num("web_search_requests", "requests", "Billed web searches."),
+        num("tokens", "tokens", "Total tokens attributed to the report."),
+        num(
+            "row_count",
+            "rows",
+            "Number of source facts in this bucket.",
+        ),
+        flag(
+            "has_override",
+            "Verified custody override is available on every row in this bucket.",
+        ),
+        real_opt(
+            "override_usd",
+            "usd",
+            "Sum of verified custody costs, used only if catalog pricing is unavailable.",
+        ),
+    ],
+};
+
+pub static AGG_ACTIVITY_DAILY: Table = Table {
+    name: "agg_activity_daily",
+    grain: "One UTC day, machine, harness and activity provider.",
+    kind: Kind::Dimension,
+    sort_time: None,
+    partition: PartitionKind::None,
+    columns: &[
+        key("dt", "UTC fact date."),
+        key("machine_key", "Machine owning the native session."),
+        key("harness_key", "Native harness."),
+        key(
+            "provider",
+            "Report provider, including Kiro inferred from Claude usage.",
+        ),
+        ts_opt("last_step", "Latest exclusive step included in activity."),
+        ts_opt(
+            "last_turn",
+            "Latest managed Antigravity turn included in activity.",
+        ),
+        ts_opt(
+            "last_ingest",
+            "Latest source observation included in the report's ingest signal.",
+        ),
+        num("steps", "rows", "Exclusive steps included in activity."),
+        num(
+            "turns",
+            "rows",
+            "Managed Antigravity turns included in activity.",
+        ),
+    ],
+};
+
+pub static AGG_SESSION_ACTIVITY: Table = Table {
+    name: "agg_session_activity",
+    grain: "One UTC day, machine, harness, activity provider and native session.",
+    kind: Kind::Dimension,
+    sort_time: None,
+    partition: PartitionKind::None,
+    columns: &[
+        key("dt", "UTC fact date."),
+        key("machine_key", "Machine owning the native session."),
+        key("harness_key", "Native harness."),
+        key(
+            "provider",
+            "Report provider, including Kiro inferred from Claude usage.",
+        ),
+        key("session_uid", "Qualified native session UID."),
+        ts_opt("min_ts", "Oldest activity in this session slice."),
+        ts_opt("max_ts", "Latest activity in this session slice."),
+        ts_opt(
+            "last_ingest",
+            "Latest source observation, including nonexclusive usage.",
+        ),
+        flag("has_step", "Includes exclusive non-Antigravity activity."),
+        flag("has_turn", "Includes managed Antigravity activity."),
+        flag(
+            "has_cache_unknown",
+            "Includes a step with an unknown cache split.",
+        ),
+        num(
+            "exclusive_non_ag_step_count",
+            "rows",
+            "Exclusive non-Antigravity steps.",
+        ),
+        num("turn_count", "rows", "Managed Antigravity turns."),
+        col(
+            "event_ms",
+            Type::IntegerList,
+            false,
+            Class::Time,
+            "Activity timestamps in UTC milliseconds for exact partial-day counts and freshness.",
+        ),
+    ],
+};
+
+pub static AGG_TASK_USAGE: Table = Table {
+    name: "agg_task_usage",
+    grain: "One live exclusive step or managed Google turn for task attribution.",
+    kind: Kind::Dimension,
+    sort_time: None,
+    partition: PartitionKind::DerivedDt,
+    columns: &[
+        key("session_uid", "Qualified native session UID."),
+        key_opt("machine_key", "Machine owning the linked native session."),
+        key_opt("harness_key", "Harness of the linked native session."),
+        key_opt(
+            "native_session_id",
+            "Origin-local native session identifier, when linked.",
+        ),
+        key_opt("thread_id", "T3 thread bound to the managed turn."),
+        key_opt(
+            "repo_key",
+            "Step repository, or the native session repository for a managed turn.",
+        ),
+        ts(
+            "attributed_at",
+            "Exact attribution time, from the step or turn start.",
+        ),
+        ts(
+            "as_of",
+            "Exact catalog lookup time, from the step start or turn end when available.",
+        ),
+        flag("is_turn", "True for managed Google turns."),
+        key_opt(
+            "eligible_google_id",
+            "Google model ID for a turn eligible for catalog pricing.",
+        ),
+        key_opt(
+            "model_key",
+            "Execution model used for reporting and pricing.",
+        ),
+        label_opt(
+            "model_alias",
+            "Execution model alias used for step pricing.",
+        ),
+        label("provider", "Native billing provider."),
+        label_opt("speed", "Reported pricing speed."),
+        label_opt("service_tier", "Reported service tier."),
+        flag("split_unknown", "Cache write TTL split is unknown."),
+        flag("cache_unknown", "Cached input split is unknown."),
+        num_opt(
+            "prompt_size_tokens",
+            "tokens",
+            "Exact prompt size used to select a context tier.",
+        ),
+        num(
+            "input_tokens",
+            "tokens",
+            "Uncached input before the cache proxy split.",
+        ),
+        num("output_tokens", "tokens", "Output quantity for pricing."),
+        num(
+            "cache_read_tokens",
+            "tokens",
+            "Cache read quantity for pricing.",
+        ),
+        num(
+            "cache_write_5m_tokens",
+            "tokens",
+            "Five-minute cache write quantity.",
+        ),
+        num(
+            "cache_write_1h_tokens",
+            "tokens",
+            "One-hour cache write quantity.",
+        ),
+        num("web_search_requests", "requests", "Billed web searches."),
+        num(
+            "tokens",
+            "tokens",
+            "Total tokens for task attribution, including unpriced usage.",
+        ),
+        real_opt(
+            "override_usd",
+            "usd",
+            "Verified custody cost, used only if catalog pricing is unavailable.",
+        ),
+    ],
+};
+
+pub static TABLES: [&Table; 25] = [
     &FACT_STEP,
     &FACT_TOOL_CALL,
     &FACT_TURN,
     &FACT_ANTIGRAVITY_RUN,
     &FACT_ANTIGRAVITY_TRANSCRIPT_STEP,
-    &FACT_SESSION,
     &FACT_COMPACTION,
     &FACT_LABEL,
     &DIM_MACHINE,
@@ -927,6 +1554,16 @@ pub static TABLES: [&Table; 16] = [
     &DIM_REPO,
     &DIM_MODEL,
     &DIM_PRICE,
+    &DIM_PRICE_OVERRIDE,
+    &DIM_T3_SOURCE,
+    &DIM_T3_THREAD,
+    &FACT_T3_OWNER_INTERACTION_HOUR,
+    &FACT_T3_WAIT,
+    &FACT_T3_RUN,
+    &AGG_USAGE_DAILY,
+    &AGG_ACTIVITY_DAILY,
+    &AGG_SESSION_ACTIVITY,
+    &AGG_TASK_USAGE,
 ];
 
 pub fn table(name: &str) -> Option<&'static Table> {
@@ -948,7 +1585,6 @@ mod tests {
             "fact_turn",
             "fact_antigravity_run",
             "fact_antigravity_transcript_step",
-            "fact_session",
             "fact_compaction",
             "fact_label",
             "dim_machine",
@@ -959,6 +1595,16 @@ mod tests {
             "dim_repo",
             "dim_model",
             "dim_price",
+            "dim_price_override",
+            "dim_t3_source",
+            "dim_t3_thread",
+            "fact_t3_owner_interaction_hour",
+            "fact_t3_wait",
+            "fact_t3_run",
+            "agg_usage_daily",
+            "agg_activity_daily",
+            "agg_session_activity",
+            "agg_task_usage",
         ] {
             assert!(names.contains(expected), "missing {expected}");
         }
@@ -1007,7 +1653,10 @@ mod tests {
                     );
                 }
                 match column.class {
-                    Class::Time => assert_eq!(column.data_type, Type::Timestamp, "{id}"),
+                    Class::Time => assert!(
+                        matches!(column.data_type, Type::Timestamp | Type::IntegerList),
+                        "{id}"
+                    ),
                     Class::Number => assert!(
                         matches!(column.data_type, Type::Integer | Type::Float),
                         "{id}"
@@ -1039,7 +1688,11 @@ mod tests {
                     let column = table.column(name).expect("sort column exists");
                     assert_eq!(column.class, Class::Time, "{}", table.name);
                 }
-                None => assert_eq!(table.kind, Kind::Dimension, "{}", table.name),
+                None => assert!(
+                    matches!(table.kind, Kind::Dimension | Kind::OriginSnapshot),
+                    "{}",
+                    table.name
+                ),
             }
         }
     }
@@ -1071,6 +1724,7 @@ mod tests {
             "service_tier",
             "prompt_size_tokens",
             "split_unknown",
+            "cache_unknown",
         ] {
             assert!(step.column(name).is_some(), "fact_step lacks {name}");
         }
@@ -1089,6 +1743,9 @@ mod tests {
         assert_eq!(repo.column("repo_path").unwrap().class, Class::Path);
         assert!(repo.column("repo_path").unwrap().nullable);
         assert_eq!(repo.column("repo_key").unwrap().class, Class::Key);
+        let thread = table("dim_t3_thread").unwrap();
+        assert_eq!(thread.column("workspace_root").unwrap().class, Class::Path);
+        assert!(thread.column("title").is_none());
         for table in TABLES {
             for column in table.columns {
                 if column.name.contains("path") {
