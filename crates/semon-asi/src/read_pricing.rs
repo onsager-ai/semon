@@ -441,6 +441,7 @@ FROM charges
 );
 
 /// Insert pricing for the report's materialized `matched_usage` CTE.
+/// Inputs exclude synthetic rows alongside their date filters, before materialization.
 pub fn task_usage_query(template: &str) -> String {
     template.replace("/* task pricing */", TASK_USAGE_PRICE_CTES)
 }
@@ -550,6 +551,7 @@ CREATE MACRO task_usage_cost(from_dt, to_dt, from_ms, to_ms, dates) AS TABLE (
         SELECT u.*
         FROM agg_task_usage u
         WHERE u.dt BETWEEN from_dt AND to_dt AND list_contains(dates, u.dt)
+          AND u.model_key IS DISTINCT FROM '<synthetic>'
           AND epoch_ms(u.attributed_at) BETWEEN CAST(from_ms AS BIGINT) AND CAST(to_ms AS BIGINT)
     )
     /* task pricing */
@@ -693,7 +695,6 @@ const TASK_USAGE_PRICE_CTES: &str = concat!(
     LEFT JOIN catalog_ranges c ON f.as_of >= c.rate_at AND (c.catalog_end IS NULL OR f.as_of < c.catalog_end)
     LEFT JOIN prompt_ranges t ON f.prompt_size_tokens > t.floor
                              AND (t.prompt_ceiling IS NULL OR f.prompt_size_tokens <= t.prompt_ceiling)
-    WHERE f.model_key IS DISTINCT FROM '<synthetic>'
 ), bucketed_usage AS MATERIALIZED (
     SELECT *, dense_rank() OVER (ORDER BY is_turn, eligible_google_id, model_key, model_alias,
         provider, speed, service_tier, split_unknown, cache_unknown, rate_at, floor) AS selector_id
