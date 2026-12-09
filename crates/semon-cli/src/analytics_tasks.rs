@@ -923,6 +923,7 @@ struct ThreadReport {
 
 // SQL transport pages are independent of the public 500-thread page.
 const THREAD_SQL_BATCH: usize = 4000;
+const THREAD_FAMILY_BATCH: usize = 500;
 
 type ThreadKey = (String, String);
 type ThreadMetadata = [Value; 7];
@@ -983,6 +984,16 @@ fn thread_sql(query: String, params: Vec<Value>) -> Request {
     }
 }
 
+fn thread_families_request(after: &(String, String), since: i64, now: i64) -> Request {
+    Request {
+        query: include_str!("analytics_thread_families.sql").into(),
+        params: vec![json!(after.0), json!(after.1), json!(since), json!(now)],
+        limit: THREAD_FAMILY_BATCH,
+        timeout_ms: 8_000,
+        max_bytes: semon_asi::query::MAX_RESPONSE_BYTES - 1024,
+    }
+}
+
 fn thread_day_request(start: i64, end: i64, hosts: &str, after: Option<&[Value]>) -> Request {
     thread_sql(
         semon_asi::read_pricing::task_spend_query(include_str!("analytics_thread_day.sql")),
@@ -1027,7 +1038,7 @@ fn thread_day(
     loop {
         let result = query(&thread_day_request(start, end, hosts, after.as_deref()))?;
         if result.truncated {
-            return Err(unavailable("thread_spend"));
+            return Err(ReportError::Unavailable(unavailable("thread_spend")));
         }
         let size = result.rows.len();
         for row in result.rows {
@@ -1107,12 +1118,9 @@ fn thread_totals(
     let mut families = BTreeMap::new();
     let mut after = (String::new(), String::new());
     loop {
-        let result = query(&thread_sql(
-            include_str!("analytics_thread_families.sql").into(),
-            vec![json!(after.0), json!(after.1), json!(since), json!(now)],
-        ))?;
+        let result = query(&thread_families_request(&after, since, now))?;
         if result.truncated {
-            return Err(unavailable("thread_spend"));
+            return Err(ReportError::Unavailable(unavailable("thread_spend")));
         }
         let size = result.rows.len();
         for row in result.rows {
@@ -1141,7 +1149,7 @@ fn thread_totals(
                 [root, parent, role, workspace, repo, linked, active],
             );
         }
-        if size < THREAD_SQL_BATCH {
+        if size < THREAD_FAMILY_BATCH {
             break;
         }
     }
@@ -1158,7 +1166,7 @@ fn thread_totals(
             ],
         ))?;
         if result.truncated {
-            return Err(unavailable("thread_spend"));
+            return Err(ReportError::Unavailable(unavailable("thread_spend")));
         }
         let size = result.rows.len();
         for row in result.rows {

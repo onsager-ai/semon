@@ -31,4 +31,4 @@ SELECT f.host, f.thread_id, f.family, f.parent_thread_id, f.thread_role,
        EXISTS (SELECT 1 FROM active_runs r WHERE r.host = f.host AND r.thread_id = f.thread_id)
 FROM families f LEFT JOIN families root ON root.host = f.host AND root.thread_id = f.family
 WHERE f.host > $1::VARCHAR OR (f.host = $1::VARCHAR AND f.thread_id > $2::VARCHAR)
-ORDER BY f.host, f.thread_id LIMIT 4000
+ORDER BY f.host, f.thread_id LIMIT 500

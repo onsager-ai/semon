@@ -555,8 +555,8 @@ impl WarmEngine {
     }
 }
 
-#[cfg(test)]
-pub(super) fn execute_snapshot(
+#[doc(hidden)]
+pub fn execute_snapshot(
     db: &Connection,
     manifest: &Manifest,
     request: &Request,

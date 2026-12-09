@@ -1416,10 +1416,14 @@ fn thread_internal_keysets_cross_worker_batches_without_losing_public_cursors() 
         DAY_MS,
         hosts,
         |request| {
-            assert_eq!(request.limit, THREAD_SQL_BATCH + 1);
+            if request.query.contains("FROM families f LEFT JOIN") {
+                assert_eq!(request.limit, THREAD_FAMILY_BATCH);
+            } else {
+                assert_eq!(request.limit, THREAD_SQL_BATCH + 1);
+            }
             assert!(request.max_bytes < semon_asi::query::MAX_RESPONSE_BYTES);
             let result = thread_query(&db, request);
-            assert!(result.rows.len() <= THREAD_SQL_BATCH);
+            assert!(result.rows.len() <= request.limit);
             requests.borrow_mut().push(result.rows.len());
             Ok(result)
         },
@@ -1441,6 +1445,67 @@ fn thread_internal_keysets_cross_worker_batches_without_losing_public_cursors() 
         4001
     );
     assert_thread_parity(&actual, &direct_threads(&db, 0, DAY_MS, hosts));
+}
+
+#[test]
+fn thread_families_long_paths_fit_worker_wire_budget_across_pages() {
+    let db = thread_fixture();
+    db.execute_batch(
+        "INSERT INTO dim_t3_thread
+         SELECT t.* REPLACE (
+             'bulk-' || lpad(i::VARCHAR, 5, '0') AS thread_id,
+             'bulk-' || lpad(i::VARCHAR, 5, '0') AS root_thread_id,
+             repeat('x', 1100) AS workspace_root,
+             'top_level' AS thread_role)
+         FROM dim_t3_thread t CROSS JOIN range(4100) r(i)
+         WHERE t.thread_id = 'agy' AND t.machine_key = 'host-a';",
+    )
+    .unwrap();
+
+    let requests = std::cell::Cell::new(0);
+    let rows = std::cell::Cell::new(0);
+    let families = thread_totals(
+        &TaskCache::default(),
+        &Manifest::empty(),
+        0,
+        DAY_MS,
+        "[]",
+        |request| {
+            let result = semon_asi::query::execute_snapshot(
+                &db,
+                &Manifest::empty(),
+                request,
+                std::time::Instant::now(),
+            )
+            .map_err(|failure| ReportError::Unavailable(unavailable(&failure.error.code)))?;
+            if request.query.contains("FROM families f LEFT JOIN") {
+                assert_eq!(request.limit, 500);
+                assert!(!result.truncated);
+                assert!(result.rows.len() <= request.limit);
+                let bytes = serde_json::to_vec(&result).unwrap().len();
+                assert!(
+                    bytes <= request.max_bytes,
+                    "worker response used {bytes} bytes"
+                );
+                requests.set(requests.get() + 1);
+                rows.set(rows.get() + result.rows.len());
+                Ok(result)
+            } else {
+                Ok(result)
+            }
+        },
+    )
+    .unwrap();
+
+    assert_eq!(requests.get(), 9);
+    assert_eq!(rows.get(), 4106);
+    assert_eq!(
+        families
+            .keys()
+            .filter(|(_, id)| id.starts_with("bulk-"))
+            .count(),
+        4100
+    );
 }
 
 #[test]
