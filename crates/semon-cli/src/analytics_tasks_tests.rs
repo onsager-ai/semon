@@ -443,6 +443,32 @@ fn continuation_keeps_the_501st_thread_when_wall_clock_advances() {
         ))
         .is_empty()
     );
+    db.execute_batch(
+        "INSERT INTO dim_t3_thread VALUES
+            ('host-0', 'z', NULL, epoch_ms(0), '/work/project', 'org/project', NULL, 'top_level'),
+            ('host-b', 'a', NULL, epoch_ms(0), '/work/project', 'org/project', NULL, 'top_level');
+         INSERT INTO fact_t3_run
+         SELECT machine_key, 'codex', NULL, thread_id, thread_id, 0, epoch_ms(0), epoch_ms(0),
+             epoch_ms(1), 'completed' FROM dim_t3_thread WHERE machine_key <> 'host-a';",
+    )
+    .unwrap();
+    let across_hosts = query_rows(
+        &db,
+        &thread_request(0, first_now, "[]", ("host-a", "thread-499")),
+        |row| {
+            (
+                row.get::<_, String>(0).unwrap(),
+                row.get::<_, String>(1).unwrap(),
+            )
+        },
+    );
+    assert_eq!(
+        across_hosts,
+        [
+            ("host-a".to_owned(), "thread-500".to_owned()),
+            ("host-b".to_owned(), "a".to_owned())
+        ]
+    );
     assert!(
         evaluation_time(
             &BTreeMap::from([("afterTaskId".into(), "task".into())]),
@@ -976,7 +1002,7 @@ fn thread_sql_and_response_pages_have_independent_bounds() {
     assert!(
         request
             .query
-            .contains("u.attributed_ms >= since_ms AND u.attributed_ms < now_ms")
+            .contains("u.at_ms >= since_ms AND u.at_ms < now_ms")
     );
     assert_eq!(request.params[2], "1970-01-02");
     assert_eq!(request.params[3], "1970-01-03");

@@ -1,12 +1,23 @@
-/* digest rates */, model_catalog AS (
+/* digest rates */, model_keys AS (
     SELECT model_key,
-           /* digest native model */ AS stripped,
-           regexp_full_match(stripped, '[A-Za-z0-9_][A-Za-z0-9_.:-]*') OR model_key = '<synthetic>' AS valid,
+           /* digest native model */ AS stripped
+    FROM (SELECT DISTINCT model_key FROM usage_rows)
+), model_names AS (
+    SELECT model_key, stripped,
+           -- Match the digest's ASCII model grammar without a regex function.
+           (length(stripped) > 0 AND NOT EXISTS (
+               SELECT 1 FROM unnest(range(1, length(stripped) + 1)) AS chars(pos)
+               WHERE NOT contains('ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.:-', substr(stripped, pos, 1))
+                  OR (pos = 1 AND contains('.:-', substr(stripped, pos, 1)))
+           )) OR model_key = '<synthetic>' AS valid
+    FROM model_keys
+), model_catalog AS (
+    SELECT model_key,
            IF(valid, model_key, 'unknown') AS model,
            IF(valid, stripped, 'unknown') AS native_model,
            starts_with(model, 'onsager/codex/') AS gateway,
            /* digest OpenAI family */ AS is_openai_family
-    FROM (SELECT DISTINCT model_key FROM usage_rows)
+    FROM model_names
 ), spend_labels AS (
     /* spend labels */
 ), estimates AS (

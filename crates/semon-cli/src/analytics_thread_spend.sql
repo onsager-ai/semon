@@ -1,7 +1,6 @@
 -- Aggregate usage in DuckDB before returning a bounded page of thread rows.
 WITH args AS (
     SELECT CAST($1 AS BIGINT) AS since_ms,
-           CAST($2 AS STRUCT(machine_key VARCHAR, host VARCHAR)[]) AS hosts,
            CAST($5 AS BIGINT) AS now_ms
 ), families AS (
     SELECT lower(ltrim(rtrim(th.machine_key))) AS host, th.thread_id,
@@ -28,14 +27,15 @@ WITH args AS (
     UNION ALL
     SELECT th.host, NULL, th.thread_id, th.family, th.thread_id, true FROM families th
 ), explicit_hosts AS (
-    SELECT h.machine_key, h.host FROM (SELECT unnest(hosts) AS h FROM args)
+    SELECT json_extract_string(h, 'machine_key') AS machine_key, json_extract_string(h, 'host') AS host
+    FROM unnest(json_extract(CAST($2 AS VARCHAR), '$[*]')) AS expanded(h)
 ), known_hosts AS (
     -- Resolve hostnames at machine grain before visiting the usage rows.
     SELECT coalesce(h.machine_key, m.machine_key) AS machine_key,
            lower(ltrim(rtrim(coalesce(h.host, m.display_name, m.machine_key)))) AS host
     FROM dim_machine m FULL JOIN explicit_hosts h ON h.machine_key = m.machine_key
 ), usage_hosts AS (
-    SELECT u.*, epoch_ms(u.attributed_at) AS attributed_ms,
+    SELECT u.*, epoch_ms(u.attributed_at) AS at_ms,
            coalesce(m.host, lower(ltrim(rtrim(u.machine_key)))) AS host
     FROM agg_task_usage u LEFT JOIN known_hosts m ON m.machine_key = u.machine_key
     WHERE u.dt BETWEEN $3::VARCHAR AND $4::VARCHAR
@@ -54,21 +54,22 @@ WITH args AS (
     SELECT f.* FROM families f CROSS JOIN args
     WHERE (EXISTS (SELECT 1 FROM active_runs r WHERE r.host = f.host AND r.thread_id = f.thread_id)
        OR EXISTS (SELECT 1 FROM linked_usage u WHERE u.host = f.host AND u.thread_id = f.thread_id
-                   AND u.attributed_ms >= since_ms AND u.attributed_ms < now_ms))
-      AND (f.host, f.thread_id) > (CAST($6 AS VARCHAR), CAST($7 AS VARCHAR))
+                   AND u.at_ms >= since_ms AND u.at_ms < now_ms))
+      AND (f.host > CAST($6 AS VARCHAR)
+           OR (f.host = CAST($6 AS VARCHAR) AND f.thread_id > CAST($7 AS VARCHAR)))
     ORDER BY f.host, f.thread_id LIMIT 500
 ), matched_usage AS MATERIALIZED (
     SELECT u.* FROM linked_usage u CROSS JOIN args
     SEMI JOIN page_threads p ON p.host = u.host AND p.thread_id = u.thread_id
-    WHERE u.attributed_ms >= since_ms AND u.attributed_ms < now_ms
+    WHERE u.at_ms >= since_ms AND u.at_ms < now_ms
 )
 /* task pricing */
 , usage_rows AS (
-    SELECT p.* EXCLUDE (gateway), epoch_ms(attributed_ms) AS ts,
-           CASE WHEN is_turn THEN 0 ELSE prompt_size_tokens END AS prompt,
+    SELECT p.* EXCLUDE (gateway),
+           IF(is_turn, 0, prompt_size_tokens) AS prompt,
            input_tokens AS inputs, output_tokens AS outputs,
            cache_read_tokens AS reads, cache_write_5m_tokens AS writes_5m,
-           cache_write_1h_tokens AS writes_1h, true AS executed
+           cache_write_1h_tokens AS writes_1h
     FROM priced_usage p
 ), /* spend estimates */
 , thread_spend AS (

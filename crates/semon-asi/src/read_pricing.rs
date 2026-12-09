@@ -672,16 +672,16 @@ pub fn spend_projected_usage_cost_macro() -> String {
 // equivalence classes. Only selectors take part in catalog resolution.
 const TASK_USAGE_PRICE_CTES: &str = concat!(
     r#"
-, task_catalog AS MATERIALIZED (
+, catalog AS MATERIALIZED (
     SELECT * FROM v_price_wide
 ), catalog_boundaries AS (
-    SELECT valid_from AS catalog_start FROM task_catalog
+    SELECT valid_from AS catalog_start FROM catalog
     UNION
-    SELECT valid_to FROM task_catalog WHERE valid_to IS NOT NULL
+    SELECT valid_to FROM catalog WHERE valid_to IS NOT NULL
 ), prompt_thresholds AS (
-    SELECT std_threshold AS prompt_floor FROM task_catalog WHERE std_threshold IS NOT NULL
+    SELECT std_threshold AS prompt_floor FROM catalog WHERE std_threshold IS NOT NULL
     UNION
-    SELECT fast_threshold FROM task_catalog WHERE fast_threshold IS NOT NULL
+    SELECT fast_threshold FROM catalog WHERE fast_threshold IS NOT NULL
 ), catalog_ranges AS (
     SELECT catalog_start, lead(catalog_start) OVER (ORDER BY catalog_start) AS catalog_end FROM catalog_boundaries
 ), prompt_ranges AS (
@@ -696,17 +696,17 @@ const TASK_USAGE_PRICE_CTES: &str = concat!(
     SELECT *, dense_rank() OVER (ORDER BY is_turn, eligible_google_id, model_key, model_alias,
         provider, speed, service_tier, split_unknown, cache_unknown, catalog_start, prompt_floor) AS selector_id
     FROM usage_buckets
-), task_selectors AS MATERIALIZED (
+), selectors AS MATERIALIZED (
     SELECT DISTINCT selector_id, is_turn, eligible_google_id, model_key, model_alias, provider, speed,
         service_tier, split_unknown, cache_unknown, catalog_start, prompt_floor
     FROM bucketed_usage
-), task_models AS (
+), models AS (
     SELECT f.*,
     "#,
     step_selector_models!(),
     r#"
-    FROM task_selectors f
-), task_lookup AS (
+    FROM selectors f
+), lookup AS (
     -- Expand the OR on model names into hash keys. The catalog key can be
     -- either a model ID or an alias. Suppress duplicate routes to the same rate.
     SELECT f.*, k.kind = 2 AS lookup_alias,
@@ -720,12 +720,12 @@ const TASK_USAGE_PRICE_CTES: &str = concat!(
                  AND (k.kind = 2 OR f.model_alias IS DISTINCT FROM f.native_id)
             THEN f.model_alias
         END AS lookup_key
-    FROM task_models f CROSS JOIN (VALUES (0), (1), (2)) k(kind)
+    FROM models f CROSS JOIN (VALUES (0), (1), (2)) k(kind)
 ), catalog_lookup AS (
     SELECT p.*, k.is_alias AS lookup_alias,
         CASE WHEN k.is_alias THEN p.model_alias ELSE p.model END AS lookup_key
-    FROM task_catalog p CROSS JOIN (VALUES (false), (true)) k(is_alias)
-), task_candidates AS (
+    FROM catalog p CROSS JOIN (VALUES (false), (true)) k(is_alias)
+), candidates AS (
     SELECT f.selector_id, f.is_turn, f.speed, p.provider AS rate_provider,
         "#,
     step_preference!(),
@@ -734,7 +734,7 @@ const TASK_USAGE_PRICE_CTES: &str = concat!(
             THEN coalesce(p.fast_threshold, p.std_threshold) ELSE p.std_threshold END AS prompt_long,
         p.* EXCLUDE (provider, model, model_alias, is_proxy, service_tier,
                      valid_from, valid_to, lookup_alias, lookup_key)
-    FROM task_lookup f JOIN catalog_lookup p
+    FROM lookup f JOIN catalog_lookup p
       ON p.lookup_alias = f.lookup_alias AND p.lookup_key = f.lookup_key
      AND p.valid_from <= f.catalog_start AND (p.valid_to IS NULL OR f.catalog_start < p.valid_to)
      AND (NOT f.lookup_alias OR (p.model IS DISTINCT FROM f.native_id
@@ -748,15 +748,15 @@ const TASK_USAGE_PRICE_CTES: &str = concat!(
     step_catalog_match!(),
     r#"
      END
-), task_preferred AS (
-    SELECT * FROM task_candidates
+), preferred AS (
+    SELECT * FROM candidates
     QUALIFY is_turn OR preference = min(preference) OVER (PARTITION BY selector_id, rate_provider)
-), task_resolved AS (
+), resolved AS (
     SELECT * EXCLUDE (is_turn, preference, rate_provider),
         NOT is_turn AND count(*) OVER (PARTITION BY selector_id) > 1 AS ambiguous
-    FROM task_preferred
+    FROM preferred
     QUALIFY is_turn OR row_number() OVER (PARTITION BY selector_id ORDER BY rate_provider) = 1
-), task_selected_rates AS (
+), selected_rates AS (
     -- Select the rate family once for all five token components.
     SELECT selector_id, std_input, std_cache_read, std_output,
         CASE WHEN ambiguous THEN NULL
@@ -765,19 +765,19 @@ const TASK_USAGE_PRICE_CTES: &str = concat!(
                       ELSE [fast_input, fast_output, fast_cache_read, fast_cache_write_5m, fast_cache_write_1h] END
              WHEN speed = 'fast' AND fast_mode IS DISTINCT FROM 'fast_multiplier' THEN NULL
              WHEN prompt_long THEN [std_long_input, std_long_output, std_long_cache_read, std_long_cache_write_5m, std_long_cache_write_1h]
-             ELSE [std_input, std_output, std_cache_read, std_cache_write_5m, std_cache_write_1h] END AS rate_components,
-        CASE WHEN speed = 'fast' AND fast_mode = 'fast_multiplier' THEN fast_multiplier ELSE 1 END AS rate_multiplier,
+             ELSE [std_input, std_output, std_cache_read, std_cache_write_5m, std_cache_write_1h] END AS rates,
+        CASE WHEN speed = 'fast' AND fast_mode = 'fast_multiplier' THEN fast_multiplier ELSE 1 END AS factor,
         CASE WHEN ambiguous THEN NULL ELSE r_web_search END AS r_web
-    FROM task_resolved
-), task_rated_usage AS (
+    FROM resolved
+), rated_usage AS (
     SELECT f.*, p.* EXCLUDE (selector_id),
-        rate_components[1] * rate_multiplier AS r_input,
-        rate_components[2] * rate_multiplier AS r_output,
-        rate_components[3] * rate_multiplier AS r_cache_read,
-        rate_components[4] * rate_multiplier AS r_cache_write_5m,
-        rate_components[5] * rate_multiplier AS r_cache_write_1h
-    FROM bucketed_usage f LEFT JOIN task_selected_rates p ON f.selector_id = p.selector_id
-), task_rates AS (
+        rates[1] * factor AS r_input,
+        rates[2] * factor AS r_output,
+        rates[3] * factor AS r_cache_read,
+        rates[4] * factor AS r_cache_write_5m,
+        rates[5] * factor AS r_cache_write_1h
+    FROM bucketed_usage f LEFT JOIN selected_rates p ON f.selector_id = p.selector_id
+), rates AS (
     SELECT f.*,
         true AS usage_known,
         "#,
@@ -789,14 +789,14 @@ const TASK_USAGE_PRICE_CTES: &str = concat!(
         f.input_tokens * f.std_input AS turn_fresh,
         f.cache_read_tokens * f.std_cache_read AS turn_cached,
         f.output_tokens * f.std_output AS turn_generated
-    FROM task_rated_usage f
-), task_components AS (
+    FROM rated_usage f
+), components AS (
     SELECT *,
         "#,
     step_components!(),
     r#"
-    FROM task_rates
-), task_list_cost AS (
+    FROM rates
+), list_cost AS (
     SELECT *,
         CASE WHEN is_turn THEN "#,
     turn_cost!("turn_fresh", "turn_cached", "turn_generated"),
@@ -804,13 +804,13 @@ const TASK_USAGE_PRICE_CTES: &str = concat!(
              ELSE "#,
     step_list_usd!(),
     r#" END AS list_usd
-    FROM task_components
+    FROM components
 ), priced_usage AS (
     SELECT *,
         CASE WHEN NOT is_turn AND NOT cache_unknown AND NOT gateway
              THEN coalesce(list_usd, override_usd) END AS exact,
         coalesce(list_usd, override_usd) AS usd
-    FROM task_list_cost
+    FROM list_cost
 )
 "#
 );

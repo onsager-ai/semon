@@ -1,12 +1,12 @@
 -- The host mapping is the same as analytics_report_common.sql. T3 thread families are
 -- host-scoped; sessions reach them through native run links or T3 turn IDs.
-WITH args AS (
-    SELECT CAST($1 AS STRUCT(task_index BIGINT, host VARCHAR, family VARCHAR,
-                            opened BIGINT, ended BIGINT, moving BOOLEAN)[]) AS windows,
-           CAST($2 AS STRUCT(machine_key VARCHAR, host VARCHAR)[]) AS hosts
-), windows AS (
-    SELECT w.task_index, w.host, w.family, w.opened, w.ended, w.moving
-    FROM (SELECT unnest(windows) AS w FROM args) AS expanded
+WITH windows AS (
+    SELECT json_extract(w, 'task_index')::BIGINT AS task_index,
+           json_extract_string(w, 'host') AS host, json_extract_string(w, 'family') AS family,
+           json_extract(w, 'opened')::BIGINT AS opened,
+           json_extract(w, 'ended')::BIGINT AS ended,
+           json_extract(w, 'moving')::BOOLEAN AS moving
+    FROM unnest(json_extract(CAST($1 AS VARCHAR), '$[*]')) AS expanded(w)
 ), families AS (
     SELECT lower(ltrim(rtrim(th.machine_key))) AS host, th.thread_id,
            coalesce(th.root_thread_id, th.thread_id) AS family, th.machine_key, th.parent_thread_id, th.updated_at,
@@ -49,14 +49,15 @@ WITH args AS (
     UNION ALL
     SELECT th.host, NULL, th.thread_id, th.family, true FROM families th
 ), explicit_hosts AS (
-    SELECT h.machine_key, h.host FROM (SELECT unnest(hosts) AS h FROM args)
+    SELECT json_extract_string(h, 'machine_key') AS machine_key, json_extract_string(h, 'host') AS host
+    FROM unnest(json_extract(CAST($2 AS VARCHAR), '$[*]')) AS expanded(h)
 ), known_hosts AS (
     -- Resolve hostnames at machine grain before visiting the usage rows.
     SELECT coalesce(h.machine_key, m.machine_key) AS machine_key,
            lower(ltrim(rtrim(coalesce(h.host, m.display_name, m.machine_key)))) AS host
     FROM dim_machine m FULL JOIN explicit_hosts h ON h.machine_key = m.machine_key
 ), usage_hosts AS (
-    SELECT u.*, epoch_ms(u.attributed_at) AS attributed_ms,
+    SELECT u.*, epoch_ms(u.attributed_at) AS at_ms,
            coalesce(m.host, lower(ltrim(rtrim(u.machine_key)))) AS host
     FROM agg_task_usage u LEFT JOIN known_hosts m ON m.machine_key = u.machine_key
     WHERE u.dt BETWEEN $3::VARCHAR AND $4::VARCHAR
@@ -68,40 +69,40 @@ WITH args AS (
 ), matched_usage AS MATERIALIZED (
     -- Price each fact once even when several task windows share it.
     SELECT u.* FROM linked_usage u SEMI JOIN windows w
-      ON w.host = u.host AND w.family = u.family AND u.attributed_ms BETWEEN w.opened AND w.ended
+      ON w.host = u.host AND w.family = u.family AND u.at_ms BETWEEN w.opened AND w.ended
 ), watermarks AS (
-    SELECT w.task_index, min(u.attributed_ms) AS next_eligible_ms
+    SELECT w.task_index, min(u.at_ms) AS next_eligible_ms
     FROM windows w JOIN linked_usage u ON w.host = u.host AND w.family = u.family
-      AND u.attributed_ms > w.ended AND u.attributed_ms >= w.opened
+      AND u.at_ms > w.ended AND u.at_ms >= w.opened
     WHERE w.moving
     GROUP BY w.task_index
 )
 /* task pricing */
 , usage_rows AS (
-    SELECT p.* EXCLUDE (gateway), epoch_ms(attributed_ms) AS ts,
-           CASE WHEN is_turn THEN 0 ELSE prompt_size_tokens END AS prompt,
+    SELECT p.* EXCLUDE (gateway),
+           IF(is_turn, 0, prompt_size_tokens) AS prompt,
            input_tokens AS inputs, output_tokens AS outputs,
            cache_read_tokens AS reads, cache_write_5m_tokens AS writes_5m,
-           cache_write_1h_tokens AS writes_1h, true AS executed
+           cache_write_1h_tokens AS writes_1h
     FROM priced_usage p
 ), /* spend estimates */
 SELECT w.task_index, coalesce(sum(p.tokens), 0) AS tokens,
        coalesce(sum(p.exact), 0.0) AS metered_exact_usd, coalesce(sum(p.estimate) FILTER (WHERE NOT p.is_turn AND NOT p.cache_unknown AND p.exact IS NULL), 0.0) AS metered_proxy_usd,
        coalesce(sum(p.tokens) FILTER (WHERE p.usd IS NOT NULL), 0) AS priced_tokens,
-       count(p.attributed_ms) AS attributed_usage_rows,
+       count(p.at_ms) AS attributed_usage_rows,
        max(m.next_eligible_ms) AS next_eligible_ms,
        coalesce(sum(p.estimate) FILTER (WHERE p.is_turn AND NOT p.cache_unknown), 0.0) AS subscription_list_usd,
        coalesce(sum(p.tokens) FILTER (WHERE p.cache_unknown), 0) AS cache_unknown_tokens,
        coalesce(sum(p.tokens) FILTER (WHERE p.usd IS NULL), 0) AS unpriced_tokens,
-       count(p.attributed_ms) FILTER (WHERE NOT p.is_turn) AS metered_usage_rows,
-       count(p.attributed_ms) FILTER (WHERE p.is_turn) AS subscription_usage_rows,
+       count(p.at_ms) FILTER (WHERE NOT p.is_turn) AS metered_usage_rows,
+       count(p.at_ms) FILTER (WHERE p.is_turn) AS subscription_usage_rows,
        CASE WHEN w.task_index = min(w.task_index) OVER (PARTITION BY w.host, w.family)
        THEN coalesce(first(f.refs), '[]') ELSE '[]' END AS thread_refs,
        EXISTS (SELECT 1 FROM families f JOIN native_links n ON n.host = f.host AND n.thread_id = f.thread_id
                WHERE f.host = w.host AND f.family = w.family) AS native_linked,
        coalesce(first(f.ref_count), 0) AS thread_ref_count
 FROM windows w LEFT JOIN estimates p ON p.host = w.host AND p.family = w.family
-                                       AND p.attributed_ms BETWEEN w.opened AND w.ended
+                                       AND p.at_ms BETWEEN w.opened AND w.ended
 LEFT JOIN watermarks m USING (task_index)
 LEFT JOIN bounded_refs f ON f.host = w.host AND f.family = w.family
 GROUP BY w.task_index, w.host, w.family ORDER BY w.task_index
