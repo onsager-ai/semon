@@ -151,10 +151,12 @@ remain identity. The sender explicitly advertises `Accept-Encoding: gzip` on
 status POSTs. The receiver emits gzip only when that coding is accepted, the
 JSON body is at least 1 KiB, and compression makes it smaller; it then sends
 `Content-Encoding: gzip` and `Vary: Accept-Encoding`. A missing advertisement
-or `gzip;q=0` gets the identity body. Both encoded and decoded response bodies
-are bounded by the existing 6 MiB response limit. Senders reject unexpected
-codings and treat malformed, truncated, checksum-invalid, or oversized gzip as
-a failed status observation; it cannot produce a successful or empty ACK.
+or `gzip;q=0` gets the identity body. Both encoded and decoded status ACKs
+are bounded by the 6 MiB response limit. Senders validate the full gzip stream,
+including every member, and require a nonempty successful status body.
+An unreadable ACK uses the existing transport retry policy. If the receiver
+already stored the observation, it answers the identical retry with
+`409 stale_observation`. A later heartbeat submits a fresh sequence.
 This optimization is scoped to authenticated status traffic over the existing
 tailnet deployment. The observed status ACK size is a single confirmed example;
 it assumes no intermediary changes the status body and does not establish a

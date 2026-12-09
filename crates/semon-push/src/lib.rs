@@ -101,21 +101,20 @@ thread_local! {
 pub type Result<T> = std::result::Result<T, String>;
 
 fn decode_response_body(
-    route: &str,
+    successful_status_ack: bool,
     coding: &str,
     encoded: Vec<u8>,
-) -> std::result::Result<String, String> {
+) -> Result<String> {
     if encoded.len() > receiver::MAX_BODY_BYTES {
         return Err("response exceeds the 6 MiB limit".into());
     }
     let decoded = match coding.to_ascii_lowercase().as_str() {
         "identity" => encoded,
-        "gzip" if route == "status" => {
-            use flate2::read::GzDecoder;
-            let mut decoder = GzDecoder::new(encoded.as_slice());
+        "gzip" if successful_status_ack => {
+            // Read through every member and its trailer before accepting the ACK.
+            let decoder = flate2::bufread::MultiGzDecoder::new(encoded.as_slice());
             let mut decoded = Vec::new();
             decoder
-                .by_ref()
                 .take((receiver::MAX_BODY_BYTES + 1) as u64)
                 .read_to_end(&mut decoded)
                 .map_err(|error| error.to_string())?;
@@ -126,6 +125,9 @@ fn decode_response_body(
         }
         _ => return Err(format!("unexpected response coding: {coding}")),
     };
+    if successful_status_ack && decoded.is_empty() {
+        return Err("empty status acknowledgment".into());
+    }
     String::from_utf8(decoded).map_err(|error| error.to_string())
 }
 
@@ -566,6 +568,7 @@ impl Client {
             let token = credential.token()?;
             let http = builder();
             http.redirect(reqwest::redirect::Policy::none())
+                .no_gzip()
                 .timeout(REQUEST_TIMEOUT)
                 .user_agent(concat!("semon-push/", env!("CARGO_PKG_VERSION")))
                 .build()
@@ -661,6 +664,7 @@ impl Client {
             .max_rate
             .filter(|_| matches!(route, "append" | "antigravity-telemetry"));
         let body_bytes = body.len();
+        let advertise_gzip = route == "status";
         loop {
             let started = rate.map(|_| Instant::now());
             let factory = Arc::clone(&self.http);
@@ -688,14 +692,14 @@ impl Client {
                         },
                         body.len() as u64,
                     ));
-                if route == "status" {
+                if advertise_gzip {
                     request = request.header(reqwest::header::ACCEPT_ENCODING, "gzip");
                 }
                 // The outer error is a local refusal; the inner one is a
                 // transport failure, which an idempotent route may retry.
                 let result =
-                    Ok::<_, String>(request.send().map_err(|error| error.to_string()).map(
-                        |mut response| {
+                    Ok::<_, String>(request.send().map_err(|error| error.to_string()).and_then(
+                        |response| {
                             let status = response.status().as_u16();
                             let retry = response
                                 .headers()
@@ -711,25 +715,30 @@ impl Client {
                                     })
                                 })
                                 .unwrap_or(2);
-                            let codings: Vec<_> = response
+                            let mut codings = response
                                 .headers()
                                 .get_all(reqwest::header::CONTENT_ENCODING)
-                                .iter()
-                                .collect();
-                            let coding = match codings.as_slice() {
-                                [] => "identity",
-                                [value] => value.to_str().map_err(|error| error.to_string())?,
+                                .iter();
+                            let coding = match (codings.next(), codings.next()) {
+                                (None, _) => "identity",
+                                (Some(value), None) => {
+                                    value.to_str().map_err(|error| error.to_string())?
+                                }
                                 _ => return Err("multiple response codings are unsupported".into()),
                             };
+                            let successful_status_ack = advertise_gzip && status == 200;
+                            if !successful_status_ack && coding.eq_ignore_ascii_case("identity") {
+                                return Ok((status, response.text().unwrap_or_default(), retry));
+                            }
+                            let coding = coding.to_owned();
                             let mut encoded = Vec::new();
-                            let read = response
-                                .by_ref()
+                            response
                                 .take((receiver::MAX_BODY_BYTES + 1) as u64)
                                 .read_to_end(&mut encoded)
-                                .map_err(|error| error.to_string());
+                                .map_err(|error| error.to_string())?;
                             let body =
-                                read.and_then(|_| decode_response_body(route, coding, encoded));
-                            body.map(|body| (status, body, retry))
+                                decode_response_body(successful_status_ack, &coding, encoded)?;
+                            Ok((status, body, retry))
                         },
                     ));
                 drop(http);
@@ -4101,6 +4110,203 @@ mod tests {
                 Duration::from_secs(2)
             ]
         );
+    }
+
+    fn gzip(body: &[u8]) -> Vec<u8> {
+        use flate2::{Compression, write::GzEncoder};
+        use std::io::Write;
+
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+        encoder.write_all(body).unwrap();
+        encoder.finish().unwrap()
+    }
+
+    #[test]
+    fn response_decoding_requires_an_advertised_success_and_checks_both_caps() {
+        let ack = r#"{"confirmed":[]}"#;
+        let mut encoded = gzip(ack.as_bytes());
+        encoded.extend(gzip(b""));
+        assert_eq!(
+            decode_response_body(true, "gzip", encoded.clone()).unwrap(),
+            ack
+        );
+        assert!(decode_response_body(false, "gzip", encoded.clone()).is_err());
+        assert_eq!(
+            decode_response_body(false, "identity", ack.as_bytes().to_vec()).unwrap(),
+            ack
+        );
+        assert!(decode_response_body(true, "br", ack.as_bytes().to_vec()).is_err());
+        assert!(decode_response_body(true, "gzip", gzip(b"")).is_err());
+        assert!(decode_response_body(true, "identity", Vec::new()).is_err());
+        encoded.extend(b"trailing garbage");
+        assert!(decode_response_body(true, "gzip", encoded).is_err());
+
+        let cap = receiver::MAX_BODY_BYTES;
+        let oversized = vec![b' '; cap + 1];
+        let encoded = gzip(&oversized);
+        assert!(encoded.len() < cap);
+        assert!(
+            decode_response_body(true, "gzip", encoded)
+                .unwrap_err()
+                .contains("decoded response exceeds")
+        );
+        assert_eq!(
+            decode_response_body(true, "gzip", gzip(&oversized[..cap]))
+                .unwrap()
+                .len(),
+            cap
+        );
+        assert!(
+            decode_response_body(true, "gzip", oversized)
+                .unwrap_err()
+                .starts_with("response exceeds")
+        );
+    }
+
+    #[test]
+    fn damaged_gzip_status_acks_retry_the_same_stored_observation() {
+        const PATH: &str = "projects/-work/status.jsonl";
+        const BYTES: &[u8] = b"{}\n";
+        for damage in ["invalid header", "truncated", "truncated second member"] {
+            let fixture = Fixture::new();
+            fixture.write(&format!("claude/{PATH}"), BYTES);
+            let server = Server::http("127.0.0.1:0").unwrap();
+            let options = fixture.push_options(&format!("http://{}", server.server_addr()));
+            let receive_dir = fixture.root.join("receiver");
+            fs::create_dir(&receive_dir).unwrap();
+            let receiver = receiver::Receiver::new(&receive_dir).unwrap();
+            let worker = thread::spawn(move || {
+                let next_request = || {
+                    server
+                        .recv_timeout(Duration::from_secs(10))
+                        .unwrap()
+                        .unwrap()
+                };
+                let mut request = next_request();
+                assert_eq!(request.url(), "/v1/push/append");
+                assert!(!request.headers().iter().any(|header| {
+                    header.field.equiv("Accept-Encoding") || header.field.equiv("Content-Encoding")
+                }));
+                let mut body = Vec::new();
+                request.as_reader().read_to_end(&mut body).unwrap();
+                let append: Append = serde_json::from_slice(&body).unwrap();
+                let expected = Append {
+                    generation: append.generation.clone(),
+                    relocation: None,
+                    root: "claude".into(),
+                    path: PATH.into(),
+                    redactor_version: redact::VERSION,
+                    offset: 0,
+                    head_sha256: head_sha256(BYTES),
+                    bytes: base64_encode(BYTES),
+                    replace: false,
+                };
+                assert_eq!(body, serde_json::to_vec(&expected).unwrap());
+                let appended = receiver.append("fixture", &append);
+                assert_eq!(appended.status, 200);
+                request
+                    .respond(Response::from_string(appended.body.to_string()))
+                    .unwrap();
+
+                let mut receive_status = || {
+                    let mut request = next_request();
+                    assert_eq!(request.url(), "/v1/push/status");
+                    assert!(request.headers().iter().any(|header| {
+                        header.field.equiv("Accept-Encoding") && header.value.as_str() == "gzip"
+                    }));
+                    body.clear();
+                    request.as_reader().read_to_end(&mut body).unwrap();
+                    let reply = receiver.handle("fixture", receiver::Endpoint::Status, &body);
+                    (request, body.clone(), reply)
+                };
+                let (request, first_body, stored) = receive_status();
+                assert_eq!(stored.status, 200);
+                assert_eq!(stored.body["confirmed"].as_array().unwrap().len(), 1);
+                assert_eq!(stored.body["confirmed"][0]["path"], PATH);
+                let ack = stored.body.to_string();
+                let mut encoded = gzip(ack.as_bytes());
+                match damage {
+                    "invalid header" => encoded[0] = 0,
+                    "truncated" => encoded.truncate(encoded.len() - 4),
+                    _ => {
+                        let mut trailing = gzip(b"");
+                        trailing.truncate(trailing.len() - 4);
+                        encoded.extend(trailing);
+                    }
+                }
+                request
+                    .respond(
+                        Response::from_data(encoded)
+                            .with_header(Header::from_bytes("Content-Encoding", "gzip").unwrap()),
+                    )
+                    .unwrap();
+
+                let (request, retry_body, conflict) = receive_status();
+                assert_eq!(retry_body, first_body);
+                assert_eq!(conflict.status, 409);
+                request
+                    .respond(Response::from_string(conflict.body.to_string()).with_status_code(409))
+                    .unwrap();
+            });
+
+            let mut client = Client::new(&options).unwrap();
+            assert_eq!(
+                client.pass(&fixture.options).unwrap().bytes,
+                BYTES.len() as u64
+            );
+            let persisted = fs::read(&options.state).unwrap();
+            let key = format!("claude/{PATH}");
+            let checkpoint = &client.state.files[&key];
+            assert_eq!(checkpoint.sent, BYTES.len() as u64);
+            assert!(wire::is_generation(&checkpoint.generation));
+            assert!(checkpoint.confirmed);
+            let generation = checkpoint.generation.clone();
+            let observation = {
+                let mut progress = client.progress.lock().unwrap();
+                progress.sequence += 1;
+                wire::Status {
+                    version: 1,
+                    observation_id: progress.observation_id.clone(),
+                    sequence: progress.sequence,
+                    observed_at_ms: std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap()
+                        .as_millis() as i64,
+                    phase: progress.phase,
+                    runtime: Facts {
+                        version: semon_sessions::FACTS_VERSION,
+                        ..Facts::default()
+                    },
+                    inventory_complete: progress.inventory_complete,
+                    targets: progress.ordered_targets(),
+                }
+            };
+            let mut waits = Vec::new();
+            let result = client.post_wait(
+                "status",
+                serde_json::to_string(&observation).unwrap(),
+                |delay| {
+                    waits.push(delay);
+                    false
+                },
+            );
+            assert_eq!(
+                result.unwrap(),
+                (409, r#"{"error":"stale_observation"}"#.into()),
+                "{damage}"
+            );
+            assert_eq!(waits, [Duration::from_millis(500)], "{damage}");
+            assert_eq!(fs::read(&options.state).unwrap(), persisted);
+            let checkpoint = &client.state.files[&key];
+            assert_eq!(checkpoint.sent, BYTES.len() as u64);
+            assert_eq!(checkpoint.generation, generation);
+            assert!(checkpoint.confirmed);
+            let progress = client.progress.lock().unwrap();
+            assert_eq!(progress.sequence, observation.sequence);
+            assert_eq!(progress.observation_id, observation.observation_id);
+            assert_eq!(progress.ordered_targets(), observation.targets);
+            worker.join().unwrap();
+        }
     }
 
     #[test]

@@ -265,48 +265,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn gzip_status_ack_decode_failure_does_not_change_sender_progress() {
-        use flate2::{Compression, write::GzEncoder};
-        use std::io::Write;
-
-        let mut progress = Progress::new("a".repeat(32));
-        progress.sequence = 7;
-        let before = (
-            progress.sequence,
-            progress.observation_id.clone(),
-            progress.targets.clone(),
-        );
-        let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
-        encoder
-            .write_all(br#"{"confirmed":[{"root":"codex"}]}"#)
-            .unwrap();
-        let mut truncated = encoder.finish().unwrap();
-        truncated.truncate(truncated.len() - 4);
-        assert!(crate::decode_response_body("status", "gzip", truncated).is_err());
-        assert_eq!(
-            (
-                progress.sequence,
-                progress.observation_id.clone(),
-                progress.targets.clone()
-            ),
-            before
-        );
-    }
-
-    #[test]
-    fn response_coding_is_status_only_and_identity_keeps_wire_body() {
-        let body = br#"{"confirmed":[]}"#.to_vec();
-        assert_eq!(
-            crate::decode_response_body("status", "identity", body.clone())
-                .unwrap()
-                .as_bytes(),
-            body
-        );
-        assert!(crate::decode_response_body("append", "gzip", body).is_err());
-        assert!(crate::decode_response_body("status", "br", b"{}".to_vec()).is_err());
-    }
-
-    #[test]
     fn byte_trimming_preserves_the_ranked_latest_prefix_and_index_bookkeeping() {
         let mut progress = Progress::new("a".repeat(32));
         let cold = TargetRank {

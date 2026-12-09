@@ -551,6 +551,16 @@ impl Connection {
         body: &Value,
         close: bool,
         headers: &[(&str, &str)],
+    ) -> io::Result<()> {
+        self.respond_with_compression(status, body, close, headers, false)
+    }
+
+    fn respond_with_compression(
+        &mut self,
+        status: u16,
+        body: &Value,
+        close: bool,
+        headers: &[(&str, &str)],
         gzip_status: bool,
     ) -> io::Result<()> {
         let body = body.to_string();
@@ -588,7 +598,7 @@ impl Connection {
 
     /// Answers `status` and closes the connection.
     fn refuse(mut self, status: u16, message: &str, headers: &[(&str, &str)]) {
-        let _ = self.respond(status, &json!({"error": message}), true, headers, false);
+        let _ = self.respond(status, &json!({"error": message}), true, headers);
         self.close();
     }
 
@@ -955,7 +965,7 @@ fn answer_pair(shared: &Shared, slot: &mut Slot, connection: &mut Connection, he
         json!({"version": 1})
     };
     slot.authenticated();
-    match connection.respond(200, &reply, head.close, &[], false) {
+    match connection.respond(200, &reply, head.close, &[]) {
         Ok(()) => Next::Continue,
         Err(_) => Next::Close,
     }
@@ -1173,7 +1183,8 @@ fn answer(shared: &Shared, slot: &mut Slot, connection: &mut Connection, head: &
     let gzip = endpoint == Endpoint::Status
         && reply.status == 200
         && accepts_gzip(head.accept_encoding.as_deref());
-    match connection.respond(reply.status, &reply.body, head.close, headers, gzip) {
+    match connection.respond_with_compression(reply.status, &reply.body, head.close, headers, gzip)
+    {
         Ok(()) => Next::Continue,
         Err(_) => Next::Close,
     }
