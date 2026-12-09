@@ -411,7 +411,7 @@ pub trait ViewerAnalytics: Send + Sync {
     fn completeness(&self) -> Result<Value, Value>;
     fn checkpoints(&self) -> Result<Value, Value>;
     fn owner_interactions(&self, days: u32, host: Option<&str>) -> Result<Value, Value>;
-    fn tasks(&self, params: &BTreeMap<String, String>) -> Result<Value, Value>;
+    fn tasks(&self, params: &BTreeMap<String, String>) -> Result<Vec<u8>, Value>;
     fn communication(&self, params: &BTreeMap<String, String>) -> Result<Value, Value>;
 }
 
@@ -783,16 +783,52 @@ fn write_viewer_response(
     }
 }
 
-fn respond(request: Request, reply: ViewerReply, cookie: Option<&str>) {
-    respond_with_accounting(request, reply, cookie, None);
-}
-
 fn respond_with_accounting(
     request: Request,
     reply: ViewerReply,
     cookie: Option<&str>,
     accounting: Option<ResponseAccounting>,
 ) {
+    respond_with_accounting_emit(request, reply, cookie, accounting, |line| {
+        eprintln!("{line}")
+    });
+}
+
+fn respond_with_accounting_emit(
+    request: Request,
+    mut reply: ViewerReply,
+    cookie: Option<&str>,
+    accounting: Option<ResponseAccounting>,
+    emit: impl FnOnce(std::fmt::Arguments<'_>),
+) {
+    let compressible = reply.content_type.starts_with("text/")
+        || reply.content_type.starts_with("application/json")
+        || reply.content_type.starts_with("application/javascript");
+    if compressible {
+        reply.extra_headers.push(("Vary", "Accept-Encoding".into()));
+        if reply.status != 204
+            && reply.status != 304
+            && reply.body.len() >= 1024
+            && !reply
+                .extra_headers
+                .iter()
+                .any(|(name, _)| name.eq_ignore_ascii_case("Content-Encoding"))
+            && crate::accepts_gzip(
+                request
+                    .headers()
+                    .iter()
+                    .filter(|header| header.field.equiv("Accept-Encoding"))
+                    .map(|header| header.value.as_str()),
+            )
+            && let Ok(compressed) = crate::gzip_bytes(&reply.body)
+            && compressed.len() < reply.body.len()
+        {
+            reply.body = compressed;
+            reply
+                .extra_headers
+                .push(("Content-Encoding", "gzip".into()));
+        }
+    }
     let headers = reply.headers();
     let mut response = Response::from_data(reply.body).with_status_code(StatusCode(reply.status));
     if let Some(etag) = reply.etag.as_deref() {
@@ -817,7 +853,11 @@ fn respond_with_accounting(
             &format!("semon_session={token}; HttpOnly; SameSite=Strict; Path=/"),
         ));
     }
-    write_viewer_response(request, response, accounting, |line| eprintln!("{line}"));
+    write_viewer_response(request, response, accounting, emit);
+}
+
+fn respond(request: Request, reply: ViewerReply, cookie: Option<&str>) {
+    respond_with_accounting(request, reply, cookie, None);
 }
 
 fn receiver_page(mut reply: ViewerReply) -> ViewerReply {
@@ -1240,7 +1280,7 @@ impl Viewer {
                     return Ok(analytics_json(spend.body, spend.published));
                 }
                 CONTEXT_ALERTS_PATH => analytics.context_alerts(&params),
-                TASKS_PATH => analytics.tasks(&params),
+                TASKS_PATH => return analytics.tasks(&params).map(|body| json_bytes(200, body)),
                 COMMUNICATION_PATH => analytics.communication(&params),
                 _ => unreachable!(),
             }
@@ -2606,6 +2646,46 @@ mod tests {
     }
 
     #[test]
+    fn response_accounting_measures_negotiated_gzip_viewer_body() {
+        let body = b"private response content".repeat(64);
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        encoder.write_all(&body).unwrap();
+        let encoded = encoder.finish().unwrap();
+        let (request, output) =
+            accounting_test_request(Method::Get, vec![header("Accept-Encoding", "gzip")], None);
+        let reply = ViewerReply {
+            status: 200,
+            content_type: "application/json",
+            body,
+            etag: None,
+            extra_headers: Vec::new(),
+        };
+        let mut lines = Vec::new();
+        respond_with_accounting_emit(
+            request,
+            reply,
+            None,
+            response_accounting(true, "/api/analytics/spend", ""),
+            |line| lines.push(line.to_string()),
+        );
+        let output = output.lock().unwrap();
+        let header_end = output
+            .bytes
+            .windows(4)
+            .position(|bytes| bytes == b"\r\n\r\n")
+            .unwrap()
+            + 4;
+        let headers = std::str::from_utf8(&output.bytes[..header_end]).unwrap();
+        assert!(headers.contains("Content-Encoding: gzip\r\n"));
+        assert_eq!(&output.bytes[header_end..], encoded);
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].ends_with(&format!(
+            " responses=1 emitted_body_bytes={}",
+            encoded.len()
+        )));
+    }
+
+    #[test]
     fn owner_interaction_arguments_are_bounded_and_unique() {
         assert_eq!(owner_interaction_params(""), Some((35, None)));
         assert_eq!(owner_interaction_params("days=1"), Some((1, None)));
@@ -2776,6 +2856,67 @@ mod tests {
 
     fn claude_record(id: &str, blocks: Vec<Value>) -> Value {
         json!({"type":"assistant","timestamp":"2026-09-24T00:00:00Z","sessionId":id,"message":{"content":blocks}})
+    }
+
+    fn encoded_response(method: &str, reply: ViewerReply) -> (String, Vec<u8>) {
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let address = server.server_addr().to_ip().unwrap();
+        thread::scope(|scope| {
+            scope.spawn(|| respond(server.recv().unwrap(), reply, None));
+            let mut stream = TcpStream::connect(address).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            write!(stream, "{method} / HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: gzip\r\nConnection: close\r\n\r\n").unwrap();
+            stream.shutdown(std::net::Shutdown::Write).unwrap();
+            let mut response = Vec::new();
+            stream.read_to_end(&mut response).unwrap();
+            let split = response
+                .windows(4)
+                .position(|bytes| bytes == b"\r\n\r\n")
+                .unwrap();
+            (
+                String::from_utf8(response[..split].to_vec())
+                    .unwrap()
+                    .to_ascii_lowercase(),
+                response[split + 4..].to_vec(),
+            )
+        })
+    }
+
+    #[test]
+    fn http_gzip_preserves_errors_head_binary_and_bodyless_replies() {
+        let bytes = serde_json::to_vec(&json!({"error": "repeated ".repeat(1024)})).unwrap();
+        let (headers, body) = encoded_response("GET", json_bytes(500, bytes.clone()));
+        assert!(headers.starts_with("http/1.1 500"));
+        assert!(headers.contains("content-encoding: gzip"));
+        let mut decoded = Vec::new();
+        flate2::read::GzDecoder::new(body.as_slice())
+            .read_to_end(&mut decoded)
+            .unwrap();
+        assert_eq!(decoded, bytes);
+        let (headers, body) = encoded_response("HEAD", json_bytes(200, bytes.clone()));
+        assert!(headers.contains("content-encoding: gzip"));
+        assert!(body.is_empty());
+        let (headers, body) = encoded_response("GET", json_bytes(304, Vec::new()));
+        assert!(!headers.contains("content-encoding:"));
+        assert!(body.is_empty());
+        let (headers, body) = encoded_response("GET", json_bytes(200, b"{}".to_vec()));
+        assert!(!headers.contains("content-encoding:"));
+        assert_eq!(body, b"{}");
+        let mut binary = json_bytes(200, bytes.clone());
+        binary.content_type = "application/octet-stream";
+        let (headers, body) = encoded_response("GET", binary);
+        assert!(!headers.contains("content-encoding:"));
+        assert_eq!(body, bytes);
+        let mut encoded = json_bytes(200, bytes.clone());
+        encoded
+            .extra_headers
+            .push(("Content-Encoding", "custom".into()));
+        let (headers, body) = encoded_response("GET", encoded);
+        assert!(headers.contains("content-encoding: custom"));
+        assert!(!headers.contains("content-encoding: gzip"));
+        assert_eq!(body, bytes);
     }
 
     fn http(fixture: &Fixture, request: &str) -> String {

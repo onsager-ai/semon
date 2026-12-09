@@ -453,6 +453,7 @@ enum NoHead {
 struct Connection {
     stream: Timed,
     head_only: bool,
+    accepts_gzip: bool,
     /// Bytes read and not yet used.
     buffer: Vec<u8>,
     limits: Limits,
@@ -551,12 +552,34 @@ impl Connection {
         close: bool,
         headers: &[(&str, &str)],
     ) -> io::Result<()> {
-        let body = body.to_string();
+        let mut body = body.to_string().into_bytes();
+        let encoded = if self.accepts_gzip
+            && body.len() >= 1024
+            && status != 204
+            && status != 304
+            && !headers
+                .iter()
+                .any(|(name, _)| name.eq_ignore_ascii_case("Content-Encoding"))
+        {
+            semon_sessions::gzip_bytes(&body)
+                .ok()
+                .filter(|bytes| bytes.len() < body.len())
+        } else {
+            None
+        };
+        let compressed = encoded.is_some();
+        if let Some(encoded) = encoded {
+            body = encoded;
+        }
         let mut out = format!(
             "HTTP/1.1 {status} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nCache-Control: no-store\r\n",
             reason(status),
             body.len()
         );
+        out.push_str("Vary: Accept-Encoding\r\n");
+        if compressed {
+            out.push_str("Content-Encoding: gzip\r\n");
+        }
         for (name, value) in headers {
             out.push_str(&format!("{name}: {value}\r\n"));
         }
@@ -564,10 +587,11 @@ impl Connection {
             out.push_str("Connection: close\r\n");
         }
         out.push_str("\r\n");
-        if !self.head_only {
-            out.push_str(&body);
+        let mut out = out.into_bytes();
+        if !self.head_only && status != 204 && status != 304 {
+            out.extend_from_slice(&body);
         }
-        self.send(out.as_bytes())
+        self.send(&out)
     }
 
     /// Answers `status` and closes the connection.
@@ -759,6 +783,7 @@ fn serve_connection(slot: &mut Slot, socket: TcpStream, accepted: Instant) {
     let mut connection = Connection {
         stream: timed,
         head_only: false,
+        accepts_gzip: false,
         buffer: Vec::new(),
         limits,
     };
@@ -790,6 +815,12 @@ fn serve_connection(slot: &mut Slot, socket: TcpStream, accepted: Instant) {
             return serve_viewer(viewer, connection, head);
         }
         connection.head_only = head.method == "HEAD";
+        connection.accepts_gzip = semon_sessions::accepts_gzip(
+            head.headers
+                .iter()
+                .filter(|(name, _)| name.eq_ignore_ascii_case("Accept-Encoding"))
+                .map(|(_, value)| value.as_str()),
+        );
         match answer(shared, slot, &mut connection, &head) {
             Next::Continue if !head.close => {}
             Next::Continue | Next::Close => return connection.close(),

@@ -1,7 +1,8 @@
 //! Fold AWB task lifecycles and attribute activity within their T3 windows.
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
-    sync::{Arc, Mutex},
+    sync::{Arc, Condvar, Mutex, PoisonError, Weak},
+    time::Instant,
 };
 
 use semon_asi::{
@@ -12,10 +13,10 @@ use semon_asi::{
 use serde_json::{Value, json};
 
 use crate::{
-    analytics_api::{ReportError, Reports, unavailable},
+    analytics_api::{FileStamp, ReportError, Reports, unavailable},
     analytics_t3_snapshots::{
-        DAY_MS, Evidence, Filters, Snapshots, Threads, evidence, evidence_request, invalid, median,
-        messages, minutes, timestamp,
+        DAY_MS, Evidence, Filters, LaneMap, Snapshots, Threads, evidence, evidence_request,
+        invalid, median, messages, minutes, timestamp,
     },
 };
 
@@ -262,8 +263,160 @@ struct CachedEvidence {
     results: Arc<QueryResult>,
 }
 
+const RESPONSE_MAX_ENTRIES: usize = 8;
+const RESPONSE_MAX_BYTES: usize = 16 * 1024 * 1024;
+const RESPONSE_TTL_MS: i64 = 60_000;
+
+#[derive(Clone)]
+struct ResponseKey {
+    params: BTreeMap<String, String>,
+    generation: u64,
+    schema_version: u32,
+    config: Vec<Option<FileStamp>>,
+    // SnapshotCache already validates file stamps. Weak identities detect a
+    // reload without pinning old decoded telemetry outside its memory budget.
+    snapshots: Vec<(String, Weak<semon_asi::projection::t3::Snapshot>)>,
+    day: i64,
+}
+
+impl PartialEq for ResponseKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.params == other.params
+            && self.generation == other.generation
+            && self.schema_version == other.schema_version
+            && self.config == other.config
+            && self.day == other.day
+            && self.snapshots.len() == other.snapshots.len()
+            && self.snapshots.iter().zip(&other.snapshots).all(
+                |((host, snapshot), (other_host, other_snapshot))| {
+                    host == other_host && snapshot.ptr_eq(other_snapshot)
+                },
+            )
+    }
+}
+
+struct CachedResponse {
+    key: ResponseKey,
+    body: Vec<u8>,
+    evaluated_at: i64,
+    inserted: Instant,
+}
+
+struct ResponseFlight {
+    key: ResponseKey,
+    done: Mutex<bool>,
+    ready: Condvar,
+}
+
+#[derive(Default)]
+struct ResponseCache {
+    entries: VecDeque<CachedResponse>,
+    flights: Vec<Arc<ResponseFlight>>,
+}
+
+impl ResponseCache {
+    fn load(
+        cache: &Mutex<Self>,
+        key: ResponseKey,
+        now: i64,
+        render: impl FnOnce() -> Result<Value, ReportError>,
+    ) -> Result<Vec<u8>, ReportError> {
+        let _leader = loop {
+            let mut cache_guard = cache.lock().map_err(|_| unavailable("tasks_cache"))?;
+            cache_guard.entries.retain(|entry| {
+                entry.key.day == key.day
+                    && now >= entry.evaluated_at
+                    && now - entry.evaluated_at < RESPONSE_TTL_MS
+                    && entry.inserted.elapsed().as_millis() < RESPONSE_TTL_MS as u128
+            });
+            if let Some(index) = cache_guard
+                .entries
+                .iter()
+                .position(|entry| entry.key == key)
+            {
+                let entry = cache_guard
+                    .entries
+                    .remove(index)
+                    .expect("cached response exists");
+                let body = entry.body.clone();
+                cache_guard.entries.push_back(entry);
+                return Ok(body);
+            }
+            if let Some(flight) = cache_guard.flights.iter().find(|flight| flight.key == key) {
+                let flight = Arc::clone(flight);
+                drop(cache_guard);
+                let done = flight.done.lock().map_err(|_| unavailable("tasks_cache"))?;
+                drop(
+                    flight
+                        .ready
+                        .wait_while(done, |done| !*done)
+                        .map_err(|_| unavailable("tasks_cache"))?,
+                );
+                continue;
+            }
+            let flight = Arc::new(ResponseFlight {
+                key: key.clone(),
+                done: Mutex::new(false),
+                ready: Condvar::new(),
+            });
+            cache_guard.flights.push(Arc::clone(&flight));
+            break ResponseLeader { cache, flight };
+        };
+
+        let body = serde_json::to_vec(&render()?).map_err(|_| unavailable("tasks_json"))?;
+        if body.len() <= RESPONSE_MAX_BYTES {
+            let mut cache_guard = cache.lock().map_err(|_| unavailable("tasks_cache"))?;
+            let mut bytes: usize = cache_guard
+                .entries
+                .iter()
+                .map(|entry| entry.body.len())
+                .sum();
+            while cache_guard.entries.len() >= RESPONSE_MAX_ENTRIES
+                || bytes + body.len() > RESPONSE_MAX_BYTES
+            {
+                bytes -= cache_guard
+                    .entries
+                    .pop_front()
+                    .expect("cache has entries to evict")
+                    .body
+                    .len();
+            }
+            cache_guard.entries.push_back(CachedResponse {
+                key,
+                body: body.clone(),
+                evaluated_at: now,
+                inserted: Instant::now(),
+            });
+        }
+        Ok(body)
+    }
+}
+
+struct ResponseLeader<'a> {
+    cache: &'a Mutex<ResponseCache>,
+    flight: Arc<ResponseFlight>,
+}
+
+impl Drop for ResponseLeader<'_> {
+    fn drop(&mut self) {
+        {
+            let mut cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
+            cache
+                .flights
+                .retain(|flight| !Arc::ptr_eq(flight, &self.flight));
+            *self
+                .flight
+                .done
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = true;
+        }
+        self.flight.ready.notify_all();
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct TaskCache {
+    responses: Mutex<ResponseCache>,
     spend: Mutex<SpendCache>,
     evidence: Mutex<VecDeque<CachedEvidence>>,
     thread_days: Mutex<VecDeque<CachedThreadDay>>,
@@ -1414,7 +1567,7 @@ pub(crate) fn report(
     backend: &Reports,
     params: &BTreeMap<String, String>,
     now: i64,
-) -> Result<Value, Value> {
+) -> Result<Vec<u8>, Value> {
     let filters = Filters::parse(
         params,
         30,
@@ -1468,8 +1621,51 @@ pub(crate) fn report(
         after_thread: (after_host.unwrap_or(""), after_thread.unwrap_or("")),
         after_task: key("afterTaskId")?,
     };
-    backend
-        .with_snapshot(|manifest| report_at(backend, manifest, &filters, &selection, evaluated_at))
+    // Validate arguments and admit current sources even on a response-cache hit.
+    let mut normalized = params.clone();
+    normalized.insert("days".into(), filters.days.to_string());
+    if let Some(host) = &filters.host {
+        normalized.insert("host".into(), host.clone());
+    }
+    if planned.is_none() {
+        normalized.remove("planned");
+    }
+    if params.contains_key("asOfMs") {
+        normalized.insert("asOfMs".into(), evaluated_at.to_string());
+    }
+    backend.with_snapshot(|manifest| {
+        let snapshots = backend.t3_snapshots_window(
+            manifest,
+            evaluated_at - (filters.days + 7) * DAY_MS,
+            evaluated_at,
+        )?;
+        let config = backend.task_config_stamps()?;
+        let lanes = backend.lanes()?;
+        let key = ResponseKey {
+            params: normalized.clone(),
+            generation: manifest.generation,
+            schema_version: manifest.schema_version,
+            config,
+            snapshots: snapshots
+                .iter()
+                .map(|(host, snapshot)| (host.clone(), Arc::downgrade(snapshot)))
+                .collect(),
+            day: now.div_euclid(DAY_MS),
+        };
+        // A single tasks miss owns the loader. Other requests wait and recheck,
+        // sharing both SQL execution and JSON serialization for identical inputs.
+        ResponseCache::load(&backend.task_cache.responses, key, now, || {
+            report_at(
+                backend,
+                manifest,
+                &filters,
+                &selection,
+                evaluated_at,
+                &snapshots,
+                &lanes,
+            )
+        })
+    })
 }
 
 // Keep rolling windows, lifecycle state and spend fixed across continuation requests.
@@ -1504,6 +1700,8 @@ fn report_at(
     filters: &Filters<'_>,
     selection: &TaskSelection<'_>,
     now: i64,
+    snapshots: &Snapshots,
+    lanes: &LaneMap,
 ) -> Result<Value, ReportError> {
     let TaskSelection {
         status,
@@ -1513,11 +1711,9 @@ fn report_at(
         after_task,
     } = *selection;
     let since = now - filters.days * DAY_MS;
-    let snapshots = backend.t3_snapshots_window(manifest, since - 7 * DAY_MS, now)?;
-    let lanes = backend.lanes()?;
     let mut openings = BTreeMap::new();
     let mut replies = Replies::new();
-    for (host, row) in messages(&snapshots)
+    for (host, row) in messages(snapshots)
         .into_iter()
         .filter(|(_, row)| row.observed_at <= now)
     {
@@ -1539,7 +1735,7 @@ fn report_at(
     });
     let explicit_chief = chief_needed.then(|| lanes.explicit_chief()).flatten();
     let all_threads = chief_needed && explicit_chief.is_none();
-    let mut threads = Threads::from_snapshots(&snapshots);
+    let mut threads = Threads::from_snapshots(snapshots);
     let parents = openings
         .values()
         .map(|(host, row)| {
@@ -1586,7 +1782,7 @@ fn report_at(
             .push(run);
     }
     let chief = explicit_chief.or_else(|| all_threads.then(|| lanes.chief(&threads)).flatten());
-    let extracts = extracts(&snapshots);
+    let extracts = extracts(snapshots);
     let evidence = TaskEvidence {
         replies: &replies,
         extracts: &extracts,
@@ -1666,7 +1862,7 @@ fn report_at(
         backend,
         manifest,
         filters,
-        &lanes,
+        lanes,
         &json!(hosts).to_string(),
         now,
         after_thread,
