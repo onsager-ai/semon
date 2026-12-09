@@ -37,33 +37,54 @@ export function holdModalSheet(
   };
   states.set(document, state);
   const { modals } = state;
-  const mobile = draggable && window.matchMedia('(max-width: 760px)').matches;
-  const geometry = mobile ? new CSSStyleSheet() : null,
-    name = 'semon-sheet-' + ++state.serial;
-  if (geometry) {
-    document.adoptedStyleSheets = [...document.adoptedStyleSheets, geometry];
-    dialog.classList.add(name);
-    if (state.locks++ === 0) {
-      state.scroll = [window.scrollX, window.scrollY];
-      document.documentElement.classList.add('ui-sheet-open');
-    }
-  }
+  const phone = window.matchMedia('(max-width: 760px)');
+  let mobile = false;
+  let geometry: CSSStyleSheet | null = null;
+  const name = 'semon-sheet-' + ++state.serial;
   modals.push(dialog);
   let gesture: {
     source: string;
     id: number;
     start: number;
+    x: number;
+    handle: boolean;
     y: number;
     at: number;
     body: boolean;
     eligible: boolean;
-    target: Element | null;
   } | null = null;
   let distance = 0,
     suppressUntil = 0,
     touchAt = -Infinity,
     disposed = false;
-  let suppressTarget: Element | null = null;
+  function unlock() {
+    if (!geometry) return;
+    document.adoptedStyleSheets = document.adoptedStyleSheets.filter((item) => item !== geometry);
+    geometry = null;
+    dialog.classList.remove(name);
+    if (--state.locks === 0) {
+      document.documentElement.classList.remove('ui-sheet-open');
+      window.scrollTo(...state.scroll);
+    }
+  }
+  function resize() {
+    gesture = null;
+    distance = suppressUntil = 0;
+    dialog.removeAttribute('data-ui-sheet-settling');
+    mobile = draggable && phone.matches;
+    if (mobile && !geometry) {
+      geometry = new CSSStyleSheet();
+      document.adoptedStyleSheets = [...document.adoptedStyleSheets, geometry];
+      dialog.classList.add(name);
+      if (state.locks++ === 0) {
+        state.scroll = [window.scrollX, window.scrollY];
+        document.documentElement.classList.add('ui-sheet-open');
+      }
+    } else if (!mobile) unlock();
+    translate(0);
+  }
+  resize();
+  phone.addEventListener?.('change', resize);
   function translate(y: number) {
     distance = Number.isFinite(y) ? Math.max(0, Math.min(y, 1e5)) : 0;
     geometry?.replaceSync('.' + name + '{transform:translateY(' + distance + 'px)}');
@@ -76,21 +97,25 @@ export function holdModalSheet(
     }
     return modals.at(-1) === dialog;
   }
-  function boundary(event: Event, delta: number, inside: boolean) {
-    const room = body.scrollHeight - body.clientHeight;
-    if (
-      !inside ||
-      room <= 1 ||
-      (delta < 0 && body.scrollTop <= 0) ||
-      (delta > 0 && body.scrollTop >= room - 1)
-    )
-      event.preventDefault();
+  function canScroll(target: Element | null, delta: number) {
+    if (!target || !body.contains(target)) return false;
+    for (let node: Element | null = target; node; node = node.parentElement) {
+      if (node === body || /^(auto|scroll|overlay)$/.test(getComputedStyle(node).overflowY)) {
+        const room = node.scrollHeight - node.clientHeight;
+        if (room > 1 && (delta < 0 ? node.scrollTop > 0 : node.scrollTop < room - 1)) return true;
+      }
+      if (node === body) break;
+    }
+    return false;
+  }
+  function boundary(event: Event, delta: number, target: Element | null) {
+    if (!canScroll(target, delta) && event.cancelable) event.preventDefault();
   }
   function input(event: Event) {
     if (!current()) return;
     const target = event.target instanceof Element ? event.target : null;
     if (event.type === 'wheel') {
-      boundary(event, (event as WheelEvent).deltaY, !!target && body.contains(target));
+      boundary(event, (event as WheelEvent).deltaY, target);
       return;
     }
     const touch = event.type.startsWith('touch'),
@@ -118,16 +143,18 @@ export function holdModalSheet(
       if (!touch && (event as MouseEvent).button !== 0) return;
       if (source === 'mouse' && (gesture || now - touchAt < 500)) return;
       if (pointer && gesture?.source === 'touch') return;
+      suppressUntil = 0;
       const handle = target?.closest('[data-ui-sheet-handle]');
       const inside = !!target && body.contains(target);
       gesture = {
         source,
         id,
         start: point.clientY,
+        x: point.clientX,
+        handle: !!handle,
         y: point.clientY,
         at: now,
         body: inside,
-        target,
         eligible:
           mobile &&
           !!target &&
@@ -135,6 +162,7 @@ export function holdModalSheet(
           dialog.contains(target) &&
           (!!handle ||
             (body.scrollTop <= 0 &&
+              !canScroll(target, -1) &&
               !target.closest('button, input, textarea, select, a, [contenteditable]'))),
       };
       dialog.removeAttribute('data-ui-sheet-settling');
@@ -150,7 +178,6 @@ export function holdModalSheet(
           (distance > 60 && distance / Math.max(1, now - gesture.at) > 0.8));
       if (distance > 3 && !event.type.endsWith('cancel')) {
         suppressUntil = now + 500;
-        suppressTarget = gesture.target;
       }
       gesture = null;
       if (!window.matchMedia('(prefers-reduced-motion: reduce)').matches)
@@ -163,20 +190,27 @@ export function holdModalSheet(
     gesture.y = point.clientY;
     if (gesture.eligible && (!gesture.body || distance > 0 || body.scrollTop <= 0)) {
       const dy = point.clientY - gesture.start;
-      if (dy > 0 || distance > 0) {
-        event.preventDefault();
+      const dx = point.clientX - gesture.x;
+      if (
+        distance > 0 ||
+        (dy > 0 &&
+          (gesture.handle || (dy >= 6 && Math.abs(dy) > Math.abs(dx) && !canScroll(target, delta))))
+      ) {
+        if (event.cancelable) event.preventDefault();
         translate(dy);
         return;
       }
     }
-    boundary(event, delta, gesture.body);
+    if (
+      !gesture.handle &&
+      (Math.abs(point.clientY - gesture.start) < 6 ||
+        Math.abs(point.clientY - gesture.start) <= Math.abs(point.clientX - gesture.x))
+    )
+      return;
+    boundary(event, delta, target);
   }
   function click(event: Event) {
-    if (
-      performance.now() < suppressUntil &&
-      event.target instanceof Element &&
-      suppressTarget?.contains(event.target)
-    ) {
+    if (performance.now() < suppressUntil && (event as MouseEvent).detail !== 0) {
       event.preventDefault();
       event.stopImmediatePropagation();
       suppressUntil = 0;
@@ -206,15 +240,9 @@ export function holdModalSheet(
     dialog.removeEventListener('click', click, true);
     modals.splice(modals.indexOf(dialog), 1);
     gesture = null;
-    if (geometry) {
-      document.adoptedStyleSheets = document.adoptedStyleSheets.filter((item) => item !== geometry);
-      dialog.classList.remove(name);
-      dialog.removeAttribute('data-ui-sheet-settling');
-      if (--state.locks === 0) {
-        document.documentElement.classList.remove('ui-sheet-open');
-        window.scrollTo(...state.scroll);
-      }
-    }
+    phone.removeEventListener?.('change', resize);
+    dialog.removeAttribute('data-ui-sheet-settling');
+    unlock();
   }
   return release;
 }

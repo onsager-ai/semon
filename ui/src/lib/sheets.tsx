@@ -83,7 +83,7 @@ export function createNativeSheet(options: NativeSheetOptions, host: NativeSheet
   );
   const slot = body as HTMLDivElement | null;
   if (!slot) throw new Error('Missing sheet content slot');
-  if (dialog.matches('.kids-sheet, .analytics-slice')) dialog.prepend(createSheetHandle());
+  if (dialog.matches('.kids-sheet')) dialog.prepend(createSheetHandle());
   dialog.addEventListener('close', finish);
   dialog.addEventListener('click', backdrop);
   return {
@@ -97,7 +97,7 @@ export function createNativeSheet(options: NativeSheetOptions, host: NativeSheet
       shown = true;
       document.body.append(dialog);
       dialog.showModal();
-      if (dialog.matches('.kids-sheet, .analytics-slice'))
+      if (dialog.matches('.kids-sheet'))
         release = holdModalSheet(dialog, slot, () => dialog.close());
       close?.focus({ preventScroll: true, focusVisible: false } as FocusOptions);
       host.opened(dialog);

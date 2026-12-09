@@ -1,6 +1,7 @@
 import { EffectScope } from './effects';
 import { mountComposers } from '../lib/composer';
 import { createStatusNote } from '../lib';
+import { createSheetHandle, holdModalSheet } from '../lib/sheetDrag';
 let current: { destroy(): void } | null = null;
 /** Native Rust pages keep their forms and fallback markup; this owner only adds enhancements. */
 export interface NativeShellOptions {
@@ -148,6 +149,30 @@ export function mountNativeShell(options: NativeShellOptions = {}) {
     if (!disposed && button.isConnected) copied(button);
   });
 
+  const sheets = new Map<HTMLDialogElement, () => void>();
+  function openDialog(dialog: HTMLDialogElement) {
+    // A queued close event may arrive after this dialog has been reopened.
+    const trigger = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    sheets.get(dialog)?.();
+    dialogs.add(dialog);
+    dialog.showModal();
+    if (!dialog.matches('.sheet')) return;
+    const handle = createSheetHandle();
+    dialog.prepend(handle);
+    // Native sheets already scroll the dialog itself, including footer actions.
+    const release = holdModalSheet(dialog, dialog, () => closeDialog(dialog));
+    sheets.set(dialog, () => {
+      release();
+      handle.remove();
+      sheets.delete(dialog);
+      trigger?.focus({ preventScroll: true });
+    });
+    dialog.querySelector<HTMLElement>('[data-close]')?.focus({ preventScroll: true });
+  }
+  function closeDialog(dialog: HTMLDialogElement) {
+    if (dialog.open) dialog.close();
+    sheets.get(dialog)?.();
+  }
   const waitingForms = new WeakMap<HTMLDialogElement, HTMLFormElement>();
   let submittingConfirmed: HTMLFormElement | null = null;
   effects.listen(document, 'submit', (event) => {
@@ -159,8 +184,7 @@ export function mountNativeShell(options: NativeShellOptions = {}) {
     event.preventDefault();
     waitingForms.set(dialog, form);
     if (!dialog.open) {
-      dialogs.add(dialog);
-      dialog.showModal();
+      openDialog(dialog);
     }
   });
 
@@ -181,15 +205,15 @@ export function mountNativeShell(options: NativeShellOptions = {}) {
     if (openButton) {
       const dialog = document.getElementById(openButton.dataset.open ?? '');
       if (dialog instanceof HTMLDialogElement && !dialog.open) {
-        dialogs.add(dialog);
-        dialog.showModal?.();
+        openDialog(dialog);
       }
       return;
     }
 
     const closeButton = target?.closest?.('[data-close]');
     if (closeButton) {
-      closeButton.closest('dialog')?.close();
+      const dialog = closeButton.closest('dialog');
+      if (dialog) closeDialog(dialog);
       return;
     }
 
@@ -203,7 +227,7 @@ export function mountNativeShell(options: NativeShellOptions = {}) {
         event.clientY < box.top ||
         event.clientY > box.bottom
       )
-        dialog.close();
+        closeDialog(dialog);
       return;
     }
 
@@ -216,12 +240,26 @@ export function mountNativeShell(options: NativeShellOptions = {}) {
     if (button.value === 'confirm') {
       event.preventDefault();
       parentDialog.close('confirm');
+      sheets.get(parentDialog)?.();
       if (form) submitConfirmed(form);
     } else {
       event.preventDefault();
       parentDialog.close('cancel');
+      sheets.get(parentDialog)?.();
     }
   });
+
+  effects.listen(
+    document,
+    'cancel',
+    (event) => {
+      if (event.target instanceof HTMLDialogElement && sheets.has(event.target)) {
+        event.preventDefault();
+        closeDialog(event.target);
+      }
+    },
+    true,
+  );
 
   effects.listen(
     document,
@@ -231,6 +269,7 @@ export function mountNativeShell(options: NativeShellOptions = {}) {
       if (event.target instanceof HTMLDialogElement && !event.target.open) {
         waitingForms.delete(event.target);
         dialogs.delete(event.target);
+        sheets.get(event.target)?.();
       }
     },
     true,
@@ -337,7 +376,7 @@ export function mountNativeShell(options: NativeShellOptions = {}) {
       releaseChrome();
       for (const dialog of dialogs) {
         waitingForms.delete(dialog);
-        if (dialog.open) dialog.close();
+        closeDialog(dialog);
       }
       dialogs.clear();
       if (current === controller) current = null;

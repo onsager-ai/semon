@@ -37,6 +37,9 @@ function fixture(
       this.isConnected = true;
       this.open = true;
     }
+    get parentElement() {
+      return this.parent;
+    }
     setAttribute(name, value) {
       this.attributes.set(name, value);
     }
@@ -65,10 +68,23 @@ function fixture(
   document.adoptedStyleSheets = [];
   let now = 1000,
     closed = 0;
+  const phone = new EventTarget();
+  phone.matches = mobile;
+  const mediaListeners = new Set();
+  const addMedia = phone.addEventListener.bind(phone);
+  const removeMedia = phone.removeEventListener.bind(phone);
+  phone.addEventListener = (type, listener) => {
+    mediaListeners.add(listener);
+    addMedia(type, listener);
+  };
+  phone.removeEventListener = (type, listener) => {
+    mediaListeners.delete(listener);
+    removeMedia(type, listener);
+  };
   const window = {
     scrollX: 7,
     scrollY: 140,
-    matchMedia: (query) => ({ matches: query.includes('max-width') ? mobile : reduced }),
+    matchMedia: (query) => (query.includes('max-width') ? phone : { matches: reduced }),
     scrollTo(x, y) {
       this.scrollX = x;
       this.scrollY = y;
@@ -79,6 +95,7 @@ function fixture(
     window,
     Element,
     CSSStyleSheet: Sheet,
+    getComputedStyle: (node) => ({ overflowY: node.overflowY ?? 'visible' }),
     performance: { now: () => now },
   };
   const originals = new Map();
@@ -105,10 +122,11 @@ function fixture(
   function emit(type, target, y = 100, extra = {}) {
     now += eventMs;
     const event = new Event(type, { bubbles: true, cancelable: true });
-    const point = { identifier: 1, clientY: y };
+    const point = { identifier: 1, clientY: y, clientX: extra.clientX ?? 100 };
     Object.defineProperties(event, {
       target: { value: target },
       clientY: { value: y },
+      clientX: { value: 100 },
       button: { value: 0 },
       pointerId: { value: 1 },
       pointerType: { value: 'touch' },
@@ -116,7 +134,8 @@ function fixture(
       changedTouches: { value: [point] },
       ...Object.fromEntries(Object.entries(extra).map(([key, value]) => [key, { value }])),
     });
-    document.dispatchEvent(event);
+    if (type === 'click') dialog.dispatchEvent(event);
+    else document.dispatchEvent(event);
     return event.defaultPrevented;
   }
   const translation = () =>
@@ -124,6 +143,8 @@ function fixture(
   return {
     document,
     window,
+    phone,
+    mediaListeners,
     dialog,
     body,
     handle,
@@ -349,4 +370,88 @@ test('vendored UI-28 checker retains the pinned bytes', async () => {
     createHash('sha256').update(bytes).digest('hex'),
     'd7d3d0ff773aed1fb4a63e1b48acba25f55ecf145d1709f82fd772528437d45c',
   );
+});
+
+test('snap-back from option text suppresses a synthesized parent click but keeps keyboard clicks', (t) => {
+  const f = fixture(t);
+  const option = new globalThis.Element('div role=option');
+  const span = new globalThis.Element('span');
+  option.parent = f.body;
+  span.parent = option;
+  f.emit('pointerdown', span);
+  f.emit('pointermove', span, 128);
+  f.emit('pointerup', option, 128);
+  assert.equal(f.translation(), 0);
+  assert.equal(f.closed(), 0);
+  assert.equal(f.emit('click', option, 128, { detail: 0 }), false);
+  assert.equal(f.emit('click', option, 128, { detail: 1 }), true);
+  assert.equal(f.emit('click', option, 128, { detail: 1 }), false);
+  f.emit('pointerdown', span);
+  f.emit('pointermove', span, 128);
+  f.emit('pointerup', option, 128);
+  f.emit('pointerdown', option);
+  assert.equal(f.emit('click', option, 100, { detail: 1 }), false);
+});
+
+test('live breakpoint changes acquire and release geometry and scroll locks', (t) => {
+  const f = fixture(t, { mobile: false });
+  assert.equal(f.mediaListeners.size, 1);
+  f.phone.matches = true;
+  f.phone.dispatchEvent(new Event('change'));
+  assert.equal(f.document.adoptedStyleSheets.length, 1);
+  assert.equal(f.document.documentElement.classList.contains('ui-sheet-open'), true);
+  f.emit('pointerdown', f.handle);
+  f.emit('pointermove', f.handle, 128);
+  assert.equal(f.translation(), 28);
+  f.phone.matches = false;
+  f.phone.dispatchEvent(new Event('change'));
+  assert.equal(f.document.adoptedStyleSheets.length, 0);
+  assert.equal(f.document.documentElement.classList.contains('ui-sheet-open'), false);
+  f.phone.matches = true;
+  f.phone.dispatchEvent(new Event('change'));
+  f.emit('pointerup', f.handle, 310);
+  assert.equal(f.closed(), 0, 'a resize must discard the active gesture');
+  assert.equal(f.translation(), 0);
+  assert.equal(f.document.adoptedStyleSheets.length, 1);
+  f.release();
+  assert.equal(f.mediaListeners.size, 0);
+  f.phone.dispatchEvent(new Event('change'));
+  assert.equal(f.document.adoptedStyleSheets.length, 0);
+});
+
+test('inner scrollable descendants retain wheel and touch scrolling in both directions', (t) => {
+  const f = fixture(t);
+  const inner = new globalThis.Element();
+  inner.parent = f.body;
+  inner.overflowY = 'auto';
+  inner.scrollTop = 80;
+  f.body.scrollTop = 500;
+  assert.equal(f.emit('wheel', inner, 100, { deltaY: 96 }), false);
+  f.body.scrollTop = 0;
+  assert.equal(f.emit('wheel', inner, 100, { deltaY: -96 }), false);
+  f.emit('touchstart', inner);
+  assert.equal(f.emit('touchmove', inner, 124), false);
+  assert.equal(f.translation(), 0);
+  f.emit('touchend', inner, 124);
+  inner.scrollTop = 0;
+  assert.equal(f.emit('wheel', inner, 100, { deltaY: -96 }), true);
+  f.emit('touchstart', f.dialog);
+  assert.equal(f.emit('touchmove', f.dialog, 124, { cancelable: false }), false);
+});
+
+test('body gestures need vertical intent and a deadzone; handles respond immediately', (t) => {
+  const f = fixture(t);
+  f.emit('pointerdown', f.body);
+  assert.equal(f.emit('pointermove', f.body, 103), false);
+  assert.equal(f.translation(), 0);
+  assert.equal(f.emit('pointermove', f.body, 108, { clientX: 150 }), false);
+  assert.equal(f.translation(), 0);
+  f.emit('pointerup', f.body, 108);
+  f.emit('pointerdown', f.body);
+  f.emit('pointermove', f.body, 106, { clientX: 101 });
+  assert.equal(f.translation(), 6);
+  f.emit('pointerup', f.body, 106);
+  f.emit('pointerdown', f.handle);
+  f.emit('pointermove', f.handle, 101, { clientX: 150 });
+  assert.equal(f.translation(), 1);
 });
