@@ -18,6 +18,26 @@ This is tiny_http 0.12.0 as published on crates.io (sha256 `389915df6413a2e74fb1
 
 plus a comment above it.
 
+`src/request.rs`, additive `Request::respond_counted`:
+
+The additive method uses the shared response serializer with a writer that
+observes errors through the final flush. It fires the existing
+`notify_when_responded` sender once, just like `respond`. The ordinary method
+and `Drop` retain the existing client-close error normalization.
+
+## Why the response result is preserved
+
+The receiver's Viewer response accounting needs a return value that separates
+completed writes from failed or aborted writes. Upstream normalizes
+`BrokenPipe`, `ConnectionAborted`, `ConnectionRefused` and `ConnectionReset`
+to success in `Request::respond`, which must remain unchanged for existing
+callers and `Drop`. The additive `respond_counted` path preserves those errors
+for measured responses. The writer also captures failures when the chunked
+encoder sends its final buffered chunk or end marker in `Drop`, even if the
+outer flush succeeds. The serializer and `chunked_transfer` framing are shared
+by both methods. Failed body byte totals remain unknown because `raw_print`
+does not expose partial write counts.
+
 ## Why
 
 The server's accept thread hands each new connection to `spawn`. A connection's task runs for as long as the client keeps the connection alive. Upstream queues the task whenever `waiting_tasks > 0`. A worker registers in `waiting_tasks` while it holds the queue lock, and it leaves only after it has been woken and has taken the lock again. When connections arrive in a burst, `spawn` runs again before the woken workers get the lock back, so it still counts them as idle. It queues the connection, `notify_one` has nobody left to wake, and no thread is added. The connection is read only when some other connection closes, which a browser may put off for about 10 s. That was the viewer's stalled page load in CI (onsager-ai/semon#68, #74).

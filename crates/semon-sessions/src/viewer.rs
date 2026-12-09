@@ -4,8 +4,8 @@ use std::{
     io::{self, Read},
     net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::{
-        Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard,
-        Weak,
+        Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, RwLockReadGuard,
+        RwLockWriteGuard, Weak,
         atomic::{AtomicU8, Ordering},
     },
     thread,
@@ -632,7 +632,175 @@ fn header(name: &str, value: &str) -> Header {
     Header::from_bytes(name, value).expect("static HTTP header")
 }
 
-fn respond(request: Request, mut reply: ViewerReply, cookie: Option<&str>) {
+#[derive(Clone, Copy)]
+struct ResponseAccounting {
+    route: &'static str,
+    query: &'static str,
+    timezone: &'static str,
+}
+
+fn configured_response_accounting(path: &str, query: &str) -> Option<ResponseAccounting> {
+    // Read the opt-in before choosing the response writer.
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    let enabled = *ENABLED.get_or_init(|| {
+        std::env::var_os("SEMON_RESPONSE_ACCOUNTING")
+            .is_some_and(|value| value == std::ffi::OsStr::new("1"))
+    });
+    response_accounting(enabled, path, query)
+}
+
+fn response_accounting(enabled: bool, path: &str, query: &str) -> Option<ResponseAccounting> {
+    if !enabled {
+        return None;
+    }
+    let route = match path {
+        "/api/analytics/spend" => "spend",
+        TASKS_PATH => "tasks",
+        OWNER_INTERACTIONS_PATH
+        | CHECKPOINTS_PATH
+        | CONTEXT_ALERTS_PATH
+        | COMMUNICATION_PATH
+        | "/api/analytics/completeness" => "other_analytics",
+        path if path.starts_with("/api/analytics/") => "other_analytics",
+        _ => return None,
+    };
+
+    let mut range = None;
+    let mut granularity = None;
+    let mut timezone = "utc";
+    let mut timezone_seen = false;
+    let mut valid = true;
+    for part in query.split('&') {
+        if part.is_empty() {
+            if query.is_empty() {
+                continue;
+            }
+            valid = false;
+            break;
+        }
+        let Some((name, value)) = part.split_once('=') else {
+            valid = false;
+            break;
+        };
+        match name {
+            "range" if range.is_none() => range = Some(value),
+            "granularity" if granularity.is_none() => granularity = Some(value),
+            "tz" if !timezone_seen => {
+                timezone_seen = true;
+                if value != "UTC" {
+                    timezone = "other";
+                }
+            }
+            _ => {
+                valid = false;
+                break;
+            }
+        }
+    }
+
+    let query_shape = if valid && route == "spend" {
+        match (range.unwrap_or("today"), granularity) {
+            ("today", None | Some("hour")) => "spend_today_hour",
+            ("7d", None | Some("day")) => "spend_7d_day",
+            ("30d", None | Some("day")) => "spend_30d_day",
+            _ => "unrecognized",
+        }
+    } else {
+        "unrecognized"
+    };
+
+    Some(ResponseAccounting {
+        route,
+        query: query_shape,
+        timezone: if route == "spend" { timezone } else { "na" },
+    })
+}
+
+fn response_encoding(headers: &[Header]) -> &'static str {
+    let value = headers
+        .iter()
+        .find(|header| header.field.equiv("Content-Encoding"))
+        .map(|header| header.value.as_str())
+        .unwrap_or("identity");
+    if value.eq_ignore_ascii_case("identity") {
+        "identity"
+    } else if value.eq_ignore_ascii_case("gzip") {
+        "gzip"
+    } else if value.eq_ignore_ascii_case("br") {
+        "br"
+    } else if value.eq_ignore_ascii_case("deflate") {
+        "deflate"
+    } else {
+        "other"
+    }
+}
+
+fn write_viewer_response(
+    request: Request,
+    response: Response<impl Read>,
+    accounting: Option<ResponseAccounting>,
+    emit: impl FnOnce(std::fmt::Arguments<'_>),
+) {
+    let Some(accounting) = accounting else {
+        let _ = request.respond(response);
+        return;
+    };
+    let status = response.status_code().0;
+    let body_bytes = if request.method() == &Method::Head || matches!(status, 100..=199 | 204 | 304)
+    {
+        0
+    } else {
+        response.data_length().expect("Viewer response body length")
+    };
+    let encoding = response_encoding(response.headers());
+    let completed = request.respond_counted(response).is_ok();
+    let utc_window_start_s = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+        / 3600
+        * 3600;
+    if completed {
+        emit(format_args!(
+            "semon receive: response_accounting outcome=complete route={} query={} timezone={} status={} encoding={} utc_window_start_s={} responses=1 emitted_body_bytes={body_bytes}",
+            accounting.route,
+            accounting.query,
+            accounting.timezone,
+            status,
+            encoding,
+            utc_window_start_s
+        ));
+    } else {
+        emit(format_args!(
+            "semon receive: response_accounting outcome=failed route={} query={} timezone={} status={} encoding={} utc_window_start_s={} failures=1 emitted_body_bytes=unknown",
+            accounting.route,
+            accounting.query,
+            accounting.timezone,
+            status,
+            encoding,
+            utc_window_start_s
+        ));
+    }
+}
+
+fn respond_with_accounting(
+    request: Request,
+    reply: ViewerReply,
+    cookie: Option<&str>,
+    accounting: Option<ResponseAccounting>,
+) {
+    respond_with_accounting_emit(request, reply, cookie, accounting, |line| {
+        eprintln!("{line}")
+    });
+}
+
+fn respond_with_accounting_emit(
+    request: Request,
+    mut reply: ViewerReply,
+    cookie: Option<&str>,
+    accounting: Option<ResponseAccounting>,
+    emit: impl FnOnce(std::fmt::Arguments<'_>),
+) {
     let compressible = reply.content_type.starts_with("text/")
         || reply.content_type.starts_with("application/json")
         || reply.content_type.starts_with("application/javascript");
@@ -685,7 +853,11 @@ fn respond(request: Request, mut reply: ViewerReply, cookie: Option<&str>) {
             &format!("semon_session={token}; HttpOnly; SameSite=Strict; Path=/"),
         ));
     }
-    let _ = request.respond(response);
+    write_viewer_response(request, response, accounting, emit);
+}
+
+fn respond(request: Request, reply: ViewerReply, cookie: Option<&str>) {
+    respond_with_accounting(request, reply, cookie, None);
 }
 
 fn receiver_page(mut reply: ViewerReply) -> ViewerReply {
@@ -1060,6 +1232,7 @@ impl Viewer {
     }
 
     fn handle_analytics(&self, request: Request, path: &str, query: &str) {
+        let accounting = configured_response_accounting(path, query);
         let reply = if request.method() != &Method::Get {
             json_reply(
                 405,
@@ -1069,7 +1242,7 @@ impl Viewer {
             self.analytics_report(path, query)
                 .unwrap_or_else(|error| asi_reply(Err(error)))
         };
-        respond(request, reply, None);
+        respond_with_accounting(request, reply, None, accounting);
     }
 
     fn analytics_report(&self, path: &str, query: &str) -> Result<ViewerReply, Value> {
@@ -1144,19 +1317,21 @@ impl Viewer {
                             | COMMUNICATION_PATH
                     ) && request_header(&request, "Authorization").is_none()))
             {
-                respond(
+                respond_with_accounting(
                     request,
                     json_reply(403, asi_error("not_allowed", "Forbidden", "authorization")),
                     None,
+                    configured_response_accounting(path, query),
                 );
                 return;
             }
             match self.receive_auth(&request, query) {
                 None => {
-                    respond(
+                    respond_with_accounting(
                         request,
                         json_reply(403, serde_json::json!({"error":"Forbidden"})),
                         None,
+                        configured_response_accounting(path, query),
                     );
                     return;
                 }
@@ -1186,7 +1361,10 @@ impl Viewer {
                     for (name, value) in SECURITY_HEADERS {
                         response.add_header(header(name, value));
                     }
-                    let _ = request.respond(response);
+                    let accounting = configured_response_accounting(path, query);
+                    write_viewer_response(request, response, accounting, |line| {
+                        eprintln!("{line}")
+                    });
                     return;
                 }
                 Some(None) => {}
@@ -2227,7 +2405,7 @@ pub(crate) fn percent_encode(value: &str) -> String {
 mod tests {
     use std::{
         collections::{BTreeMap, BTreeSet},
-        io::{Read, Write},
+        io::{Cursor, Read, Write},
         net::TcpStream,
         path::{Path, PathBuf},
         sync::{
@@ -2244,6 +2422,268 @@ mod tests {
     use crate::{events::EventCache, native_evidence::Stamp, tx};
 
     static NEXT: AtomicU64 = AtomicU64::new(0);
+
+    #[test]
+    fn response_accounting_uses_only_fixed_analytics_labels() {
+        let today = response_accounting(true, "/api/analytics/spend", "").unwrap();
+        assert_eq!(today.route, "spend");
+        assert_eq!(today.query, "spend_today_hour");
+        assert_eq!(today.timezone, "utc");
+
+        let week = response_accounting(
+            true,
+            "/api/analytics/spend",
+            "range=7d&granularity=day&tz=UTC",
+        )
+        .unwrap();
+        assert_eq!(week.query, "spend_7d_day");
+        assert_eq!(week.timezone, "utc");
+
+        let other_timezone =
+            response_accounting(true, "/api/analytics/spend", "range=30d&tz=Asia%2FShanghai")
+                .unwrap();
+        assert_eq!(other_timezone.route, "spend");
+        assert_eq!(other_timezone.query, "spend_30d_day");
+        assert_eq!(other_timezone.timezone, "other");
+
+        let task = response_accounting(true, TASKS_PATH, "days=7&goal=private-value").unwrap();
+        assert_eq!(task.route, "tasks");
+        assert_eq!(task.query, "unrecognized");
+        assert_eq!(task.timezone, "na");
+        assert!(response_accounting(true, "/private/path", "token=secret").is_none());
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum ResponseWriteFailure {
+        Header,
+        FinalChunk,
+        EndMarker,
+        Flush,
+    }
+
+    #[derive(Default)]
+    struct ResponseOutput {
+        bytes: Vec<u8>,
+        flushes: usize,
+        failed: bool,
+    }
+
+    struct ResponseTestWriter {
+        output: Arc<Mutex<ResponseOutput>>,
+        failure: Option<ResponseWriteFailure>,
+    }
+
+    impl Write for ResponseTestWriter {
+        fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+            use ResponseWriteFailure::*;
+            let fail = match self.failure {
+                Some(Header) => true,
+                Some(FinalChunk) => buffer == b"4\r\nbody\r\n",
+                Some(EndMarker) => buffer == b"0\r\n\r\n",
+                _ => false,
+            };
+            let mut output = self.output.lock().unwrap();
+            if fail {
+                output.failed = true;
+                return Err(io::ErrorKind::BrokenPipe.into());
+            }
+            output.bytes.write(buffer)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            let mut output = self.output.lock().unwrap();
+            output.flushes += 1;
+            if self.failure == Some(ResponseWriteFailure::Flush) {
+                output.failed = true;
+                return Err(io::ErrorKind::BrokenPipe.into());
+            }
+            Ok(())
+        }
+    }
+
+    fn accounting_test_request(
+        method: Method,
+        headers: Vec<Header>,
+        failure: Option<ResponseWriteFailure>,
+    ) -> (Request, Arc<Mutex<ResponseOutput>>) {
+        let output = Arc::new(Mutex::new(ResponseOutput::default()));
+        let request = tiny_http::new_request(
+            false,
+            method,
+            "/api/analytics/spend".into(),
+            tiny_http::HTTPVersion(1, 1),
+            headers,
+            None,
+            Cursor::new(Vec::<u8>::new()),
+            ResponseTestWriter {
+                output: Arc::clone(&output),
+                failure,
+            },
+        )
+        .unwrap();
+        (request, output)
+    }
+
+    #[test]
+    fn response_accounting_opt_in_selects_the_writer_for_replies_and_redirects() {
+        for enabled in [false, true] {
+            for status in [200, 303] {
+                let (request, output) = accounting_test_request(
+                    Method::Get,
+                    Vec::new(),
+                    Some(ResponseWriteFailure::Header),
+                );
+                let accounting = response_accounting(enabled, "/api/analytics/spend", "");
+                let mut lines = Vec::new();
+                let emit = |line: std::fmt::Arguments<'_>| lines.push(line.to_string());
+                if status == 303 {
+                    write_viewer_response(request, Response::empty(303), accounting, emit);
+                } else {
+                    write_viewer_response(
+                        request,
+                        Response::from_data(b"body".to_vec()),
+                        accounting,
+                        emit,
+                    );
+                }
+                let output = output.lock().unwrap();
+                assert!(output.failed);
+                // The ordinary writer normalizes BrokenPipe and proceeds to flush.
+                assert_eq!(output.flushes, usize::from(!enabled));
+                assert_eq!(lines.len(), usize::from(enabled));
+                if enabled {
+                    assert!(lines[0].contains("outcome=failed"));
+                    assert!(lines[0].contains(&format!("status={status} encoding=identity ")));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn response_accounting_detects_chunk_finalization_and_outer_flush_errors() {
+        use ResponseWriteFailure::*;
+        for failure in [None, Some(FinalChunk), Some(EndMarker), Some(Flush)] {
+            for enabled in [false, true] {
+                let (request, output) =
+                    accounting_test_request(Method::Get, vec![header("TE", "chunked")], failure);
+                let accounting = response_accounting(enabled, "/api/analytics/spend", "");
+                let mut lines = Vec::new();
+                write_viewer_response(
+                    request,
+                    Response::from_data(b"body".to_vec()),
+                    accounting,
+                    |line| lines.push(line.to_string()),
+                );
+                let output = output.lock().unwrap();
+                assert_eq!(output.failed, failure.is_some(), "{failure:?}");
+                assert_eq!(output.flushes, 1, "{failure:?}");
+                assert_eq!(lines.len(), usize::from(enabled), "{failure:?}");
+                if failure.is_none() {
+                    assert!(output.bytes.ends_with(b"\r\n\r\n4\r\nbody\r\n0\r\n\r\n"));
+                    if enabled {
+                        assert!(lines[0].contains("outcome=complete"));
+                        assert!(lines[0].ends_with("responses=1 emitted_body_bytes=4"));
+                    }
+                } else if enabled {
+                    assert!(lines[0].contains("outcome=failed"), "{failure:?}");
+                    assert!(
+                        lines[0].ends_with("failures=1 emitted_body_bytes=unknown"),
+                        "{failure:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn response_accounting_reports_final_status_and_encoded_body_bytes() {
+        let content = b"private response content".repeat(64);
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(&content).unwrap();
+        let encoded = encoder.finish().unwrap();
+        assert!(encoded.len() < content.len());
+
+        for (method, status, expected_body) in [
+            (Method::Get, 202, encoded.as_slice()),
+            (Method::Head, 202, &[]),
+            (Method::Get, 204, &[]),
+            (Method::Get, 304, &[]),
+        ] {
+            let (request, output) = accounting_test_request(method, Vec::new(), None);
+            let response = Response::from_data(encoded.clone())
+                .with_status_code(StatusCode(status))
+                .with_header(header("Content-Encoding", "GZip"));
+            let accounting =
+                response_accounting(true, "/api/analytics/private-route", "goal=private-query");
+            let mut lines = Vec::new();
+            write_viewer_response(request, response, accounting, |line| {
+                lines.push(line.to_string())
+            });
+            let output = output.lock().unwrap();
+            let header_end = output
+                .bytes
+                .windows(4)
+                .position(|bytes| bytes == b"\r\n\r\n")
+                .unwrap()
+                + 4;
+            let headers = std::str::from_utf8(&output.bytes[..header_end]).unwrap();
+            assert!(headers.starts_with(&format!("HTTP/1.1 {status} ")));
+            assert!(headers.contains("Content-Encoding: GZip\r\n"));
+            assert_eq!(&output.bytes[header_end..], expected_body);
+            assert_eq!(output.flushes, 1);
+
+            assert_eq!(lines.len(), 1);
+            let line = &lines[0];
+            assert!(line.starts_with(&format!(
+                "semon receive: response_accounting outcome=complete route=other_analytics query=unrecognized timezone=na status={status} encoding=gzip utc_window_start_s="
+            )));
+            assert!(line.ends_with(&format!(
+                " responses=1 emitted_body_bytes={}",
+                expected_body.len()
+            )));
+            assert!(!line.contains("private"));
+        }
+    }
+
+    #[test]
+    fn response_accounting_measures_negotiated_gzip_viewer_body() {
+        let body = b"private response content".repeat(64);
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        encoder.write_all(&body).unwrap();
+        let encoded = encoder.finish().unwrap();
+        let (request, output) =
+            accounting_test_request(Method::Get, vec![header("Accept-Encoding", "gzip")], None);
+        let reply = ViewerReply {
+            status: 200,
+            content_type: "application/json",
+            body,
+            etag: None,
+            extra_headers: Vec::new(),
+        };
+        let mut lines = Vec::new();
+        respond_with_accounting_emit(
+            request,
+            reply,
+            None,
+            response_accounting(true, "/api/analytics/spend", ""),
+            |line| lines.push(line.to_string()),
+        );
+        let output = output.lock().unwrap();
+        let header_end = output
+            .bytes
+            .windows(4)
+            .position(|bytes| bytes == b"\r\n\r\n")
+            .unwrap()
+            + 4;
+        let headers = std::str::from_utf8(&output.bytes[..header_end]).unwrap();
+        assert!(headers.contains("Content-Encoding: gzip\r\n"));
+        assert_eq!(&output.bytes[header_end..], encoded);
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].ends_with(&format!(
+            " responses=1 emitted_body_bytes={}",
+            encoded.len()
+        )));
+    }
 
     #[test]
     fn owner_interaction_arguments_are_bounded_and_unique() {
