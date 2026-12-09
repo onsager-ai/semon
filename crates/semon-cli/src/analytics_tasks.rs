@@ -994,55 +994,99 @@ fn thread_families_request(after: &(String, String), since: i64, now: i64) -> Re
     }
 }
 
-fn thread_day_request(start: i64, end: i64, hosts: &str, after: Option<&[Value]>) -> Request {
+fn thread_days_request(
+    start: i64,
+    end: i64,
+    hosts: &str,
+    dates: &[String],
+    after: Option<&[Value]>,
+) -> Request {
     thread_sql(
         semon_asi::read_pricing::task_spend_query(include_str!("analytics_thread_day.sql")),
         vec![
             json!(start),
             json!(hosts),
-            json!(semon_asi::schema::dt_from_ms(Some(start))),
+            json!(json!(dates).to_string()),
             json!(end),
             json!(i64::from(after.is_none())),
             after.map_or(json!(""), |key| key[0].clone()),
-            after.map_or(json!("false"), |key| json!(key[1].to_string())),
-            after.map_or(json!(""), |key| key[2].clone()),
-            after.map_or(Value::Null, |key| key[3].clone()),
+            after.map_or(json!(""), |key| key[1].clone()),
+            after.map_or(json!("false"), |key| json!(key[2].to_string())),
+            after.map_or(json!(""), |key| key[3].clone()),
+            after.map_or(Value::Null, |key| key[4].clone()),
         ],
     )
 }
 
-fn thread_day(
-    cache: &TaskCache,
+fn has_thread_usage(manifest: &Manifest, dt: &str) -> bool {
+    let prefix = format!("agg_task_usage/dt={dt}/");
+    // Empty manifests also serve direct queries over in-memory test tables.
+    manifest.files_of("agg_task_usage").next().is_none()
+        || manifest
+            .files_of("agg_task_usage")
+            .any(|file| file.path.starts_with(&prefix))
+}
+
+impl TaskCache {
+    fn thread_day(&self, key: &ThreadDayKey) -> Result<Option<Arc<Vec<UsageSpend>>>, ReportError> {
+        let mut entries = self
+            .thread_days
+            .lock()
+            .map_err(|_| unavailable("thread_spend"))?;
+        let Some(index) = entries.iter().position(|entry| &entry.key == key) else {
+            return Ok(None);
+        };
+        let entry = entries.remove(index).expect("entry exists");
+        let rows = Arc::clone(&entry.rows);
+        entries.push_back(entry);
+        Ok(Some(rows))
+    }
+
+    fn insert_thread_day(
+        &self,
+        key: ThreadDayKey,
+        rows: Arc<Vec<UsageSpend>>,
+    ) -> Result<(), ReportError> {
+        let mut entries = self
+            .thread_days
+            .lock()
+            .map_err(|_| unavailable("thread_spend"))?;
+        // Replace stale generations of a day rather than retaining both.
+        entries.retain(|entry| entry.key.dt != key.dt || entry.key.hosts != key.hosts);
+        entries.push_back(CachedThreadDay { key, rows });
+        while entries.len() > 128 {
+            entries.pop_front();
+        }
+        Ok(())
+    }
+}
+
+fn thread_usage_days(
     manifest: &Manifest,
     start: i64,
     end: i64,
     hosts: &str,
-    closed: bool,
+    dates: &[String],
     query: &impl Fn(&Request) -> Result<QueryResult, ReportError>,
-) -> Result<Arc<Vec<UsageSpend>>, ReportError> {
-    let key = ThreadDayKey::new(manifest, semon_asi::schema::dt_from_ms(Some(start)), hosts);
-    if closed {
-        let mut entries = cache
-            .thread_days
-            .lock()
-            .map_err(|_| unavailable("thread_spend"))?;
-        if let Some(index) = entries.iter().position(|entry| entry.key == key) {
-            let entry = entries.remove(index).expect("entry exists");
-            let rows = Arc::clone(&entry.rows);
-            entries.push_back(entry);
-            return Ok(rows);
-        }
-    }
-    let mut rows = Vec::new();
+) -> Result<BTreeMap<String, Vec<UsageSpend>>, ReportError> {
+    // Retain queried dates with no rows so empty results are cached too.
+    let mut days: BTreeMap<_, Vec<_>> = dates.iter().map(|dt| (dt.clone(), Vec::new())).collect();
     let mut after: Option<Vec<Value>> = None;
     loop {
-        let result = query(&thread_day_request(start, end, hosts, after.as_deref()))?;
+        let result = query(&thread_days_request(
+            start,
+            end,
+            hosts,
+            dates,
+            after.as_deref(),
+        ))?;
         if result.truncated {
             return Err(ReportError::Unavailable(unavailable("thread_spend")));
         }
         let size = result.rows.len();
         for row in result.rows {
             let [
+                dt,
                 host,
                 is_turn,
                 link_id,
@@ -1056,8 +1100,9 @@ fn thread_day(
                 listed,
                 metered_rows,
                 subscription_rows,
-            ]: [Value; 13] = row.try_into().map_err(|_| unavailable("thread_spend"))?;
+            ]: [Value; 14] = row.try_into().map_err(|_| unavailable("thread_spend"))?;
             after = Some(vec![
+                dt.clone(),
                 host.clone(),
                 is_turn.clone(),
                 link_id.clone(),
@@ -1069,6 +1114,9 @@ fn thread_day(
                 "meteredUsageRows": metered_rows, "subscriptionUsageRows": subscription_rows,
                 "pricingCatalogVersion": manifest.active_price_version}))
             .map_err(|_| unavailable("thread_spend"))?;
+            let rows = days
+                .get_mut(dt.as_str().ok_or_else(|| unavailable("thread_spend"))?)
+                .ok_or_else(|| unavailable("thread_spend"))?;
             rows.push(UsageSpend {
                 host: host
                     .as_str()
@@ -1088,21 +1136,37 @@ fn thread_day(
             break;
         }
     }
-    let rows = Arc::new(rows);
+    Ok(days)
+}
+
+fn thread_day(
+    cache: &TaskCache,
+    manifest: &Manifest,
+    start: i64,
+    end: i64,
+    hosts: &str,
+    closed: bool,
+    query: &impl Fn(&Request) -> Result<QueryResult, ReportError>,
+) -> Result<Arc<Vec<UsageSpend>>, ReportError> {
+    let dt = semon_asi::schema::dt_from_ms(Some(start));
+    if !has_thread_usage(manifest, &dt) {
+        return Ok(Arc::default());
+    }
+    let key = ThreadDayKey::new(manifest, dt.clone(), hosts);
+    if closed && let Some(rows) = cache.thread_day(&key)? {
+        return Ok(rows);
+    }
+    let mut days = thread_usage_days(
+        manifest,
+        start,
+        end,
+        hosts,
+        std::slice::from_ref(&dt),
+        query,
+    )?;
+    let rows = Arc::new(days.remove(&dt).expect("requested day exists"));
     if closed {
-        let mut entries = cache
-            .thread_days
-            .lock()
-            .map_err(|_| unavailable("thread_spend"))?;
-        // Replace stale generations of a day rather than retaining both.
-        entries.retain(|entry| entry.key.dt != key.dt || entry.key.hosts != key.hosts);
-        entries.push_back(CachedThreadDay {
-            key,
-            rows: Arc::clone(&rows),
-        });
-        while entries.len() > 128 {
-            entries.pop_front();
-        }
+        cache.insert_thread_day(key, Arc::clone(&rows))?;
     }
     Ok(rows)
 }
@@ -1210,12 +1274,41 @@ fn thread_totals(
             )
         })
         .collect();
+    let mut slices = Vec::new();
+    let mut missing = Vec::new();
     let mut start = since;
     while start < now {
         let next_day = (start.div_euclid(DAY_MS) + 1) * DAY_MS;
         let end = next_day.min(now);
-        let closed = start.rem_euclid(DAY_MS) == 0 && end == next_day;
-        for row in thread_day(cache, manifest, start, end, hosts, closed, &query)?.iter() {
+        let dt = semon_asi::schema::dt_from_ms(Some(start));
+        if has_thread_usage(manifest, &dt) {
+            let closed = start.rem_euclid(DAY_MS) == 0 && end == next_day;
+            if closed {
+                let key = ThreadDayKey::new(manifest, dt, hosts);
+                if let Some(rows) = cache.thread_day(&key)? {
+                    slices.push(rows);
+                } else {
+                    missing.push(key);
+                }
+            } else {
+                slices.push(thread_day(
+                    cache, manifest, start, end, hosts, false, &query,
+                )?);
+            }
+        }
+        start = end;
+    }
+    if !missing.is_empty() {
+        let dates: Vec<_> = missing.iter().map(|key| key.dt.clone()).collect();
+        let mut days = thread_usage_days(manifest, since, now, hosts, &dates, &query)?;
+        for key in missing {
+            let rows = Arc::new(days.remove(&key.dt).expect("requested day exists"));
+            cache.insert_thread_day(key, Arc::clone(&rows))?;
+            slices.push(rows);
+        }
+    }
+    for rows in slices {
+        for row in rows.iter() {
             let Some(link) = row.link_id.as_ref() else {
                 continue;
             };
@@ -1236,7 +1329,6 @@ fn thread_totals(
                 .1
                 .add(&row.spend);
         }
-        start = end;
     }
     Ok(totals)
 }

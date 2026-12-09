@@ -1133,18 +1133,19 @@ fn thread_query(db: &Connection, request: &Request) -> QueryResult {
         } else {
             vec![
                 string(0),
-                json!(row.get::<_, bool>(1).unwrap()),
-                string(2),
+                string(1),
+                json!(row.get::<_, bool>(2).unwrap()),
                 string(3),
-                number(4),
+                string(4),
                 number(5),
                 number(6),
                 number(7),
-                json!(row.get::<_, f64>(8).unwrap()),
+                number(8),
                 json!(row.get::<_, f64>(9).unwrap()),
                 json!(row.get::<_, f64>(10).unwrap()),
-                number(11),
+                json!(row.get::<_, f64>(11).unwrap()),
                 number(12),
+                number(13),
             ]
         }
     });
@@ -1296,7 +1297,9 @@ fn closed_usage_survives_lineage_ticks_and_reflects_latest_metadata_and_links() 
             3 * DAY_MS + DAY_MS / 2,
             hosts,
             |request| {
-                if request.query.contains("FROM grouped") && request.params[0] == DAY_MS {
+                if request.query.contains("FROM grouped")
+                    && request.params[2].as_str().unwrap().contains("1970-01-02")
+                {
                     calls.set(calls.get() + 1);
                 }
                 Ok(thread_query(&db, request))
@@ -1404,7 +1407,11 @@ fn thread_internal_keysets_cross_worker_batches_without_losing_public_cursors() 
         INSERT INTO agg_task_usage
         SELECT u.* REPLACE ('bulk-' || lpad(i::VARCHAR, 5, '0') AS native_session_id)
         FROM agg_task_usage u CROSS JOIN range(4001) r(i)
-        WHERE NOT u.is_turn AND u.input_tokens = 4 AND u.dt = '1970-01-01';",
+        WHERE NOT u.is_turn AND u.input_tokens = 4 AND u.dt = '1970-01-01';
+        INSERT INTO agg_task_usage SELECT * REPLACE (
+            attributed_at + INTERVAL 1 DAY AS attributed_at,
+            as_of + INTERVAL 1 DAY AS as_of, '1970-01-02' AS dt)
+        FROM agg_task_usage WHERE dt = '1970-01-01' AND native_session_id LIKE 'bulk-%';",
     )
     .unwrap();
     let hosts = r#"[{"machine_key":"origin-a","host":"host-a"}]"#;
@@ -1413,7 +1420,7 @@ fn thread_internal_keysets_cross_worker_batches_without_losing_public_cursors() 
         &TaskCache::default(),
         &Manifest::empty(),
         0,
-        DAY_MS,
+        2 * DAY_MS,
         hosts,
         |request| {
             if request.query.contains("FROM families f LEFT JOIN") {
@@ -1452,7 +1459,7 @@ fn thread_internal_keysets_cross_worker_batches_without_losing_public_cursors() 
             .count(),
         4001
     );
-    assert_thread_parity(&actual, &direct_threads(&db, 0, DAY_MS, hosts));
+    assert_thread_parity(&actual, &direct_threads(&db, 0, 2 * DAY_MS, hosts));
 }
 
 #[test]
@@ -1565,4 +1572,137 @@ fn thread_day_cache_bounds_empty_days_and_keeps_partial_boundaries_live() {
     }
     assert_eq!(calls.get(), 132);
     assert_eq!(cache.thread_days.lock().unwrap().len(), 128);
+}
+
+#[test]
+fn published_usage_skips_absent_closed_and_partial_days_without_queries() {
+    let cache = TaskCache::default();
+    let mut manifest = Manifest::empty();
+    manifest.global_files.push(day_file(
+        "agg_task_usage",
+        "agg_task_usage/dt=1970-02-01/g1.parquet",
+    ));
+    for (start, end, closed) in [
+        (0, DAY_MS, true),
+        (DAY_MS / 2, DAY_MS, false),
+        (DAY_MS, DAY_MS + DAY_MS / 2, false),
+    ] {
+        let rows = thread_day(&cache, &manifest, start, end, "[]", closed, &|_| {
+            panic!("absent partitions must not query DuckDB");
+        })
+        .unwrap();
+        assert!(rows.is_empty());
+    }
+    assert!(cache.thread_days.lock().unwrap().is_empty());
+    let db = thread_fixture();
+    let calls = std::cell::Cell::new(0);
+    thread_totals(
+        &cache,
+        &manifest,
+        DAY_MS / 2,
+        30 * DAY_MS + DAY_MS / 2,
+        "[]",
+        |request| {
+            assert!(!request.query.contains("FROM grouped"));
+            calls.set(calls.get() + 1);
+            Ok(thread_query(&db, request))
+        },
+    )
+    .unwrap();
+    // Family and native-link queries remain, but none of the 31 dates query usage.
+    assert_eq!(calls.get(), 2);
+}
+
+#[test]
+fn missing_closed_days_batch_and_cache_individually_across_windows() {
+    let db = thread_fixture();
+    let cache = TaskCache::default();
+    let manifest = Manifest::empty();
+    let hosts = "[]";
+    let run = |since, now, expected: Vec<Vec<&str>>| {
+        let requested = std::cell::RefCell::new(Vec::new());
+        let actual = thread_totals(&cache, &manifest, since, now, hosts, |request| {
+            if request.query.contains("FROM grouped") {
+                requested.borrow_mut().push(
+                    serde_json::from_str::<Vec<String>>(request.params[2].as_str().unwrap())
+                        .unwrap(),
+                );
+            }
+            Ok(thread_query(&db, request))
+        })
+        .unwrap();
+        assert_eq!(*requested.borrow(), expected);
+        assert_thread_parity(&actual, &direct_threads(&db, since, now, hosts));
+    };
+    run(
+        0,
+        5 * DAY_MS,
+        vec![vec![
+            "1970-01-01",
+            "1970-01-02",
+            "1970-01-03",
+            "1970-01-04",
+            "1970-01-05",
+        ]],
+    );
+    {
+        let entries = cache.thread_days.lock().unwrap();
+        assert_eq!(entries.len(), 5);
+        assert!(
+            entries
+                .iter()
+                .find(|entry| entry.key.dt == "1970-01-05")
+                .unwrap()
+                .rows
+                .is_empty()
+        );
+    }
+    run(0, 5 * DAY_MS + DAY_MS / 2, vec![vec!["1970-01-06"]]);
+    run(0, 5 * DAY_MS + DAY_MS / 2 + 1, vec![vec!["1970-01-06"]]);
+    run(DAY_MS, 5 * DAY_MS, vec![]);
+    assert_eq!(cache.thread_days.lock().unwrap().len(), 5);
+}
+
+#[test]
+fn batched_closed_days_exclude_absent_partitions_and_refresh_one_changed_day() {
+    let db = thread_fixture();
+    // Match the published manifest: boundary dates have no usage files.
+    db.execute_batch("DELETE FROM agg_task_usage WHERE dt NOT IN ('1970-01-02', '1970-01-03');")
+        .unwrap();
+    let cache = TaskCache::default();
+    let mut manifest = Manifest::empty();
+    manifest.global_files = vec![
+        day_file("agg_task_usage", "agg_task_usage/dt=1970-01-02/g1.parquet"),
+        day_file("agg_task_usage", "agg_task_usage/dt=1970-01-03/g1.parquet"),
+    ];
+    let run = |manifest: &Manifest, expected: Vec<Vec<&str>>| {
+        let requested = std::cell::RefCell::new(Vec::new());
+        let actual = thread_totals(
+            &cache,
+            manifest,
+            DAY_MS / 2,
+            3 * DAY_MS + DAY_MS / 2,
+            "[]",
+            |request| {
+                if request.query.contains("FROM grouped") {
+                    requested.borrow_mut().push(
+                        serde_json::from_str::<Vec<String>>(request.params[2].as_str().unwrap())
+                            .unwrap(),
+                    );
+                }
+                Ok(thread_query(&db, request))
+            },
+        )
+        .unwrap();
+        assert_eq!(*requested.borrow(), expected);
+        assert_thread_parity(
+            &actual,
+            &direct_threads(&db, DAY_MS / 2, 3 * DAY_MS + DAY_MS / 2, "[]"),
+        );
+    };
+    run(&manifest, vec![vec!["1970-01-02", "1970-01-03"]]);
+    run(&manifest, vec![]);
+    manifest.global_files[1].generation += 1;
+    run(&manifest, vec![vec!["1970-01-03"]]);
+    assert_eq!(cache.thread_days.lock().unwrap().len(), 2);
 }

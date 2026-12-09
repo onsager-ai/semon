@@ -10,7 +10,10 @@ WITH explicit_hosts AS (
     SELECT u.*, epoch_ms(u.attributed_at) AS at_ms,
            coalesce(m.host, lower(ltrim(rtrim(u.machine_key)))) AS host
     FROM agg_task_usage u LEFT JOIN known_hosts m ON m.machine_key = u.machine_key
-    WHERE u.dt = $3::VARCHAR
+    WHERE u.dt IN (
+        SELECT json_extract_string(d, '$')
+        FROM unnest(json_extract(CAST($3 AS VARCHAR), '$[*]')) AS dates(d)
+    )
 ), matched_usage AS MATERIALIZED (
     SELECT * FROM usage_hosts WHERE at_ms >= $1::BIGINT AND at_ms < $4::BIGINT
 )
@@ -26,7 +29,7 @@ WITH explicit_hosts AS (
     FROM priced_usage p
 ), /* spend estimates */
 , grouped AS (
-    SELECT host, is_turn, link_id, harness_key,
+    SELECT dt, host, is_turn, link_id, harness_key,
            coalesce(sum(tokens), 0) AS tokens,
            coalesce(sum(tokens) FILTER (WHERE usd IS NOT NULL), 0) AS priced_tokens,
            coalesce(sum(tokens) FILTER (WHERE cache_unknown), 0) AS cache_unknown_tokens,
@@ -36,12 +39,13 @@ WITH explicit_hosts AS (
            coalesce(sum(estimate) FILTER (WHERE is_turn AND NOT cache_unknown), 0.0) AS subscription_list_usd,
            count(*) FILTER (WHERE NOT is_turn) AS metered_usage_rows,
            count(*) FILTER (WHERE is_turn) AS subscription_usage_rows
-    FROM estimates WHERE link_id IS NOT NULL GROUP BY host, is_turn, link_id, harness_key
+    FROM estimates WHERE link_id IS NOT NULL GROUP BY dt, host, is_turn, link_id, harness_key
 )
 SELECT * FROM grouped
-WHERE $5::BIGINT = 1 OR host > $6::VARCHAR
-   OR (host = $6::VARCHAR AND (is_turn > $7::BOOLEAN
-       OR (is_turn = $7::BOOLEAN AND (link_id > $8::VARCHAR
-           OR (link_id = $8::VARCHAR AND (($9::VARCHAR IS NULL AND harness_key IS NOT NULL)
-               OR harness_key > $9::VARCHAR))))))
-ORDER BY host, is_turn, link_id, harness_key NULLS FIRST LIMIT 4000
+WHERE $5::BIGINT = 1 OR dt > $6::VARCHAR
+   OR (dt = $6::VARCHAR AND (host > $7::VARCHAR
+       OR (host = $7::VARCHAR AND (is_turn > $8::BOOLEAN
+           OR (is_turn = $8::BOOLEAN AND (link_id > $9::VARCHAR
+               OR (link_id = $9::VARCHAR AND (($10::VARCHAR IS NULL AND harness_key IS NOT NULL)
+                   OR harness_key > $10::VARCHAR))))))))
+ORDER BY dt, host, is_turn, link_id, harness_key NULLS FIRST LIMIT 4000
