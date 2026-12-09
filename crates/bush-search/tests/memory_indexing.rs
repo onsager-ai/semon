@@ -2,7 +2,10 @@ use std::{fs, path::Path};
 
 use bush_search::{
     memory::{MemoryOptions, index_memory},
-    query::{MemoryPolicyExpectation, SearchRequest, SearchScope, search, search_with_checks},
+    query::{
+        MemoryPolicyExpectation, SearchRequest, SearchScope, query_status_with_checks, search,
+        search_with_checks,
+    },
     schema,
 };
 use serde_json::json;
@@ -244,6 +247,20 @@ fn live_policy_verification_gates_memory_queries_until_reindex() {
         fleet_revision: None,
         owner_revision: None,
     };
+    let status =
+        query_status_with_checks(&db, SearchScope::Fleet, &fleet_failed, |_| Ok(())).unwrap();
+    let source = status
+        .hosts
+        .values()
+        .flat_map(|host| &host.sources)
+        .find(|source| source.source_kind == "memory" && source.scope == "fleet")
+        .unwrap();
+    assert_eq!(source.state, "unavailable");
+    assert_eq!(source.lag_secs, None);
+    assert_eq!(source.received_cursor, None);
+    assert_eq!(source.received_at_ms, None);
+    assert_eq!(source.indexed_cursor, None);
+    assert_eq!(source.indexed_at_ms, None);
     assert_eq!(
         search_with_checks(
             &db,

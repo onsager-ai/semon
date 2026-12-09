@@ -43,23 +43,24 @@ CREATE TABLE IF NOT EXISTS owner_log_gaps (
 );
 CREATE TABLE IF NOT EXISTS owner_log_meta (
     id INTEGER PRIMARY KEY CHECK(id = 1),
+    -- Store rebuild epoch; ordinary entry writes advance changelog.seq instead.
     revision INTEGER NOT NULL DEFAULT 0,
     instance_id TEXT NOT NULL DEFAULT (lower(hex(randomblob(16))))
 );
 INSERT OR IGNORE INTO owner_log_meta (id, revision, instance_id)
 VALUES (1, 0, lower(hex(randomblob(16))));
 CREATE TABLE IF NOT EXISTS owner_log_changelog (seq INTEGER PRIMARY KEY AUTOINCREMENT, entry_id TEXT NOT NULL);
-CREATE TRIGGER IF NOT EXISTS owner_log_meta_insert AFTER INSERT ON owner_log_entries BEGIN
-    UPDATE owner_log_meta SET revision = revision + 1 WHERE id = 1;
+DROP TRIGGER IF EXISTS owner_log_meta_insert;
+DROP TRIGGER IF EXISTS owner_log_meta_update;
+DROP TRIGGER IF EXISTS owner_log_meta_delete;
+CREATE TRIGGER owner_log_meta_insert AFTER INSERT ON owner_log_entries BEGIN
     INSERT INTO owner_log_changelog(entry_id) VALUES (new.entry_id);
 END;
-CREATE TRIGGER IF NOT EXISTS owner_log_meta_update AFTER UPDATE ON owner_log_entries BEGIN
-    UPDATE owner_log_meta SET revision = revision + 1 WHERE id = 1;
+CREATE TRIGGER owner_log_meta_update AFTER UPDATE ON owner_log_entries BEGIN
     INSERT INTO owner_log_changelog(entry_id) VALUES (new.entry_id);
     INSERT INTO owner_log_changelog(entry_id) SELECT old.entry_id WHERE old.entry_id != new.entry_id;
 END;
-CREATE TRIGGER IF NOT EXISTS owner_log_meta_delete AFTER DELETE ON owner_log_entries BEGIN
-    UPDATE owner_log_meta SET revision = revision + 1 WHERE id = 1;
+CREATE TRIGGER owner_log_meta_delete AFTER DELETE ON owner_log_entries BEGIN
     INSERT INTO owner_log_changelog(entry_id) VALUES (old.entry_id);
 END;
 "#;

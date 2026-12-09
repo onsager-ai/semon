@@ -340,7 +340,11 @@ from redacted index text.
   `0600` file permissions. The policy uses receiver-verified machine IDs as
   origins. Search services can set `memory_policy` in `search.json` to verify
   policy freshness for every request. Without a policy, the Phase 1 received
-  source and project allowlists remain the admission path.
+  source and project allowlists remain the admission path. A bad, corrupt or
+  unavailable snapshot, including Phase 1 non-privileged memory, intentionally
+  purges previously indexed memory for the affected scope and clears its
+  watermark (`state=unavailable`) rather than serving stale snapshots. A later
+  valid snapshot rebuilds that scope cleanly.
   Codex memory is deferred in BU3 v1. Exclude `memories_1.sqlite` from
   raw push.
 - **KB and glossary.** Skip an omitted or absent `--kb-dir`. Index
@@ -367,6 +371,13 @@ committed snapshots during pauses and expose backlog through cursor status.
 Index only durable qualified inputs. Report unavailable coverage for missing
 sources and rebuild derived state from authorized retained inputs. Rebuilds
 reset aggregate search telemetry.
+
+For owner-log indexing, `owner_log_meta.revision` is a store rebuild epoch.
+Any mismatch with the indexed revision forces a full rebuild without changelog
+reconciliation; `owner_log_changelog.seq` drives incremental replay. Streaming
+backfill reads at most one entry body past `--batch-max-bytes` before stopping
+the batch, and always admits at least one entry for forward progress when an
+entry exceeds the byte limit.
 
 Search ships inside `semon` through the existing
 [`release-binary.yml`](../../.github/workflows/release-binary.yml) packaging
