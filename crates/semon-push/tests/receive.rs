@@ -109,6 +109,10 @@ fn parse(raw: &[u8]) -> Answer {
 
 /// Sends `request` as is and reads the answer until the server closes.
 fn exchange(address: SocketAddr, request: &[u8]) -> Answer {
+    parse(&exchange_raw(address, request))
+}
+
+fn exchange_raw(address: SocketAddr, request: &[u8]) -> Vec<u8> {
     let mut stream = TcpStream::connect(address).unwrap();
     stream
         .set_read_timeout(Some(Duration::from_secs(20)))
@@ -116,7 +120,7 @@ fn exchange(address: SocketAddr, request: &[u8]) -> Answer {
     stream.write_all(request).unwrap();
     let mut raw = Vec::new();
     let _ = stream.read_to_end(&mut raw);
-    parse(&raw)
+    raw
 }
 
 fn post(address: SocketAddr, route: &str, token: Option<&str>, body: &[u8]) -> Answer {
@@ -239,6 +243,110 @@ fn an_append_is_answered_over_http() {
         .join("machines/machine-6754a9c100000001/claude")
         .join(LOG);
     assert_eq!(fs::read(copy).unwrap(), b"one\n");
+}
+
+#[test]
+fn large_status_acknowledgment_is_gzipped_and_decodes_to_identity_bytes() {
+    use flate2::read::GzDecoder;
+    use semon_push::wire::{Status, SyncPhase, SyncTarget};
+
+    let (receiving, tokens) = receiving(&["machine-6754a9c100000001"]);
+    let mut targets = Vec::new();
+    for index in 0..24 {
+        let path = format!("projects/-work/status-{index:02}.jsonl");
+        let bytes = format!("{{\"index\":{index}}}\n").into_bytes();
+        let generation = format!("{index:032x}");
+        let append = serde_json::to_vec(&Append {
+            redactor_version: semon_push::redact::VERSION,
+            relocation: None,
+            root: "claude".into(),
+            path: path.clone(),
+            offset: 0,
+            head_sha256: head_sha256(&bytes),
+            bytes: base64_encode(&bytes),
+            replace: true,
+            generation: Some(generation.clone()),
+        })
+        .unwrap();
+        assert_eq!(
+            post(receiving.address, APPEND, Some(&tokens[0]), &append).status,
+            200
+        );
+        targets.push(SyncTarget {
+            root: "claude".into(),
+            path,
+            generation,
+            target_bytes: bytes.len() as u64,
+            acked_bytes: bytes.len() as u64,
+            head_sha256: head_sha256(&bytes),
+        });
+    }
+
+    let now = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64
+    };
+    let observation_id = "a".repeat(32);
+    let status = |sequence, observed_at_ms| Status {
+        version: 1,
+        observation_id: observation_id.clone(),
+        sequence,
+        observed_at_ms,
+        phase: SyncPhase::Syncing,
+        runtime: semon_sessions::Facts {
+            version: semon_sessions::FACTS_VERSION,
+            ..Default::default()
+        },
+        inventory_complete: true,
+        targets: targets.clone(),
+    };
+    let request = |status: &Status, encoding: &str| {
+        let body = serde_json::to_vec(status).unwrap();
+        let mut head = format!(
+            "POST /v1/push/status HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nAccept-Encoding: {encoding}\r\nAuthorization: Bearer {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            receiving.address,
+            tokens[0],
+            body.len()
+        )
+        .into_bytes();
+        head.extend_from_slice(&body);
+        head
+    };
+
+    let first = status(1, now());
+    let identity_raw = exchange_raw(receiving.address, &request(&first, "identity"));
+    let identity_head_end = identity_raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .unwrap();
+    let identity_head = String::from_utf8_lossy(&identity_raw[..identity_head_end]);
+    assert!(identity_head.starts_with("HTTP/1.1 200"), "{identity_head}");
+    assert!(
+        !identity_head
+            .to_ascii_lowercase()
+            .contains("content-encoding: gzip")
+    );
+    let identity_body = &identity_raw[identity_head_end + 4..];
+    let expected = serde_json::to_vec(&json!({"confirmed": targets.clone()})).unwrap();
+    assert_eq!(identity_body, expected);
+
+    let second = status(2, first.observed_at_ms + 1);
+    let gzip_raw = exchange_raw(receiving.address, &request(&second, "gzip"));
+    let gzip_head_end = gzip_raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+    let gzip_head = String::from_utf8_lossy(&gzip_raw[..gzip_head_end]);
+    assert!(gzip_head.starts_with("HTTP/1.1 200"), "{gzip_head}");
+    assert!(
+        gzip_head
+            .to_ascii_lowercase()
+            .contains("content-encoding: gzip")
+    );
+    let mut decoded = Vec::new();
+    GzDecoder::new(&gzip_raw[gzip_head_end + 4..])
+        .read_to_end(&mut decoded)
+        .unwrap();
+    assert_eq!(decoded, expected);
 }
 
 #[test]
