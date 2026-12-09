@@ -1268,6 +1268,45 @@ fn codex_rate_limits_keep_the_latest_windows_and_support_both_reset_forms() {
 }
 
 #[test]
+fn codex_quota_reads_sibling_payload_and_retains_windows_independently() {
+    let home = Home::new();
+    let window = json!({
+        "primary":{"used_percent":38.5,"window_minutes":300,"resets_in_seconds":1800}
+    });
+    for (id, rate_limits) in [
+        ("quota-missing", window.clone()),
+        (
+            "quota-null",
+            json!({"primary":window["primary"],"secondary":null}),
+        ),
+    ] {
+        home.codex(
+            id,
+            json!({}),
+            &[
+                codex_line(ts(12, 0), "turn_context", json!({"model":"gpt-6-luna"})),
+                codex_line(
+                    ts(12, 34),
+                    "event_msg",
+                    json!({"type":"token_count","rate_limits":rate_limits,
+                        "info":{"total_token_usage":{"input_tokens":0,"cached_input_tokens":0,"output_tokens":0,"total_tokens":0}}}),
+                ),
+            ],
+        );
+    }
+    let built = home.build_query();
+    for id in ["quota-missing", "quota-null"] {
+        let limits = built.sessions[id].rate_limits.as_ref().unwrap();
+        assert_eq!(limits.recorded_at, at(12, 34));
+        assert_eq!(limits.windows.len(), 1);
+        assert_eq!(limits.windows[0].name, "primary");
+        assert_eq!(limits.windows[0].minutes, 300);
+        assert_eq!(limits.windows[0].used_percent, 38.5);
+        assert!(!limits.windows[0].malformed);
+    }
+}
+
+#[test]
 fn unknown_models_keep_usage_but_have_no_price_row() {
     let home = Home::new();
     home.codex(

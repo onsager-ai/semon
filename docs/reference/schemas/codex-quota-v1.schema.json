@@ -1,0 +1,43 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://semon.dev/schemas/codex-quota-v1.schema.json",
+  "title": "Semon Codex quota response v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "provider", "source_key", "account", "observed_at_ms", "primary", "secondary"],
+  "properties": {
+    "schema": {"const": "semon.codex_quota/v1"},
+    "provider": {"const": "codex"},
+    "source_key": {"type": "string", "minLength": 1},
+    "account": {"const": "unknown"},
+    "observed_at_ms": {"type": ["integer", "null"]},
+    "primary": {"$ref": "#/$defs/window"},
+    "secondary": {"$ref": "#/$defs/window"}
+  },
+  "$defs": {
+    "window": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["state", "window_minutes", "used_percent", "resets_at"],
+          "properties": {
+            "state": {"const": "available"},
+            "window_minutes": {"type": "integer", "minimum": 1},
+            "used_percent": {"type": "number", "minimum": 0, "maximum": 100},
+            "resets_at": {"type": "integer"}
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["state", "reason"],
+          "properties": {
+            "state": {"const": "unknown"},
+            "reason": {"enum": ["no_snapshot", "window_missing", "malformed", "stale", "reset_elapsed"]}
+          }
+        }
+      ]
+    }
+  }
+}

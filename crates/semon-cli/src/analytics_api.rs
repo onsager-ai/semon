@@ -1673,6 +1673,103 @@ impl ViewerAnalytics for Reports {
             semon_asi::Clock::now_ms(&semon_asi::SystemClock),
         )
     }
+
+    fn codex_quota(&self, source_key: &str) -> Result<Value, Value> {
+        let Some(receiver_dir) = &self.machines else {
+            return Err(crate::asi_error(
+                "not_found",
+                "Configured source not found",
+                "source_key",
+            ));
+        };
+        let options = semon_sessions::Options {
+            cache: self.index_path.clone(),
+            ..semon_sessions::Options::default()
+        };
+        let sources = semon_sessions::ReceivedMachines::new(receiver_dir, &options)
+            .analytics_index_for_source(source_key)
+            .map_err(|_| unavailable("source"))?;
+        let Some(index_path) = sources else {
+            return Err(crate::asi_error(
+                "not_found",
+                "Configured source not found",
+                "source_key",
+            ));
+        };
+        let snapshot = semon_sessions::read_codex_quota_snapshot(&index_path)
+            .map_err(|_| unavailable("index"))?;
+        Ok(codex_quota_reply(
+            source_key,
+            snapshot,
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis()
+                .min(i64::MAX as u128) as i64,
+        ))
+    }
+}
+
+fn codex_quota_reply(source_key: &str, snapshot: Option<Value>, now_ms: i64) -> Value {
+    const FRESH_MS: i64 = 60 * 60 * 1000;
+    let observed_at = snapshot
+        .as_ref()
+        .and_then(|value| value.get("recorded_at"))
+        .and_then(Value::as_i64);
+    let global_reason = match (&snapshot, observed_at) {
+        (None, _) => Some("no_snapshot"),
+        (Some(_), None) => Some("malformed"),
+        (Some(_), Some(observed)) if observed > now_ms => Some("malformed"),
+        (Some(_), Some(observed)) if now_ms.saturating_sub(observed) > FRESH_MS => Some("stale"),
+        _ => None,
+    };
+    let window = |name: &str| {
+        if let Some(reason) = global_reason {
+            return json!({"state":"unknown","reason":reason});
+        }
+        let value = snapshot.as_ref().expect("checked snapshot");
+        let found = value
+            .get("windows")
+            .and_then(Value::as_array)
+            .and_then(|windows| {
+                windows
+                    .iter()
+                    .find(|item| item.get("name").and_then(Value::as_str) == Some(name))
+            });
+        let Some(found) = found else {
+            return json!({"state":"unknown","reason":"window_missing"});
+        };
+        let minutes = found.get("minutes").and_then(Value::as_u64);
+        let used = found.get("used_percent").and_then(Value::as_f64);
+        let resets = found.get("resets_at").and_then(Value::as_i64);
+        let observed = observed_at.expect("checked observation");
+        let malformed = found.get("malformed").and_then(Value::as_bool) == Some(true)
+            || minutes.is_none_or(|value| value == 0)
+            || used.is_none_or(|value| !value.is_finite() || !(0.0..=100.0).contains(&value))
+            || resets.is_none_or(|value| value <= observed);
+        if malformed {
+            return json!({"state":"unknown","reason":"malformed"});
+        }
+        let resets_at = resets.expect("validated reset");
+        if resets_at <= now_ms {
+            return json!({"state":"unknown","reason":"reset_elapsed"});
+        }
+        json!({
+            "state":"available",
+            "window_minutes":minutes,
+            "used_percent":used,
+            "resets_at":resets_at
+        })
+    };
+    json!({
+        "schema":"semon.codex_quota/v1",
+        "provider":"codex",
+        "source_key":source_key,
+        "account":"unknown",
+        "observed_at_ms":observed_at,
+        "primary":window("primary"),
+        "secondary":window("secondary")
+    })
 }
 
 pub(crate) fn unavailable(detail: &str) -> Value {
@@ -2449,6 +2546,38 @@ mod tests {
                 "kiro_silent_over_24h_with_t3_runs": true,
                 "unpriced_exceeds_5pct": true,
             })
+        );
+    }
+
+    #[test]
+    fn codex_quota_reports_each_window_and_distinguishes_freshness_from_reset() {
+        let observed = 1_000_000;
+        let snapshot = json!({"recorded_at":observed,"windows":[
+            {"name":"primary","minutes":300,"used_percent":42.0,"resets_at":observed+600_000,"malformed":false}
+        ]});
+        let fresh = codex_quota_reply("source-a", Some(snapshot.clone()), observed + 1);
+        assert_eq!(fresh["schema"], "semon.codex_quota/v1");
+        assert_eq!(fresh["account"], "unknown");
+        assert_eq!(fresh["primary"]["state"], "available");
+        assert_eq!(fresh["primary"]["used_percent"], 42.0);
+        assert_eq!(fresh["secondary"]["reason"], "window_missing");
+
+        let reset = codex_quota_reply("source-a", Some(snapshot.clone()), observed + 700_000);
+        assert_eq!(reset["primary"]["reason"], "reset_elapsed");
+
+        let stale = codex_quota_reply("source-a", Some(snapshot), observed + 60 * 60 * 1000 + 1);
+        assert_eq!(stale["primary"]["reason"], "stale");
+        let malformed = codex_quota_reply(
+            "source-a",
+            Some(json!({"recorded_at":observed,"windows":[
+                {"name":"primary","minutes":300,"used_percent":101.0,"resets_at":observed+600_000,"malformed":false}
+            ]})),
+            observed + 1,
+        );
+        assert_eq!(malformed["primary"]["reason"], "malformed");
+        assert_eq!(
+            codex_quota_reply("source-a", None, observed)["primary"]["reason"],
+            "no_snapshot"
         );
     }
 

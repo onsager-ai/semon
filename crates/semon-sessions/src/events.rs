@@ -104,7 +104,8 @@ pub(crate) fn set_claude_sidecar_hook(hook: impl FnOnce() + 'static) {
 /// v41: usage and compaction signals retain physical record ordinals for ASI anchors.
 /// v42: retain the next physical record ordinal for qualified Copilot sources.
 /// v43: publish anchored turn lifecycle facts across native harnesses.
-pub(crate) const CACHE_VERSION: u32 = 43;
+/// v44: retain independently observed Codex quota windows and native sibling data.
+pub(crate) const CACHE_VERSION: u32 = 44;
 
 pub(crate) type FileRevision = (u64, u64, u64, [u8; 32], [u8; 32], Option<i128>);
 
@@ -4595,38 +4596,49 @@ fn absolute_reset_ms(value: &Value) -> Option<i64> {
     value.as_str().and_then(parse_ms)
 }
 
-fn rate_limits(info: &Value, recorded_at: i64) -> Option<RateLimits> {
-    let data = info.get("rate_limits")?;
-    let mut by_minutes = BTreeMap::new();
-    for name in ["primary", "secondary"] {
-        let window = data.get(name)?;
-        let minutes = window.get("window_minutes")?.as_u64()?;
-        let used_percent = window.get("used_percent")?.as_f64()?;
-        let resets_at = if let Some(seconds) = window.get("resets_in_seconds") {
-            let seconds = seconds.as_f64()?;
-            if !seconds.is_finite() {
-                continue;
-            }
-            let millis = seconds * 1000.0;
-            if millis < i64::MIN as f64 || millis > i64::MAX as f64 {
-                continue;
-            }
-            recorded_at.checked_add(millis.round() as i64)?
-        } else {
-            absolute_reset_ms(window.get("resets_at")?)?
-        };
-        by_minutes.insert(
-            minutes,
-            RateLimitWindow {
-                minutes,
-                used_percent,
-                resets_at,
-            },
-        );
+fn rate_limits(data: &Value, recorded_at: i64) -> Option<RateLimits> {
+    if data.is_null() {
+        return None;
     }
-    (!by_minutes.is_empty()).then_some(RateLimits {
+    let mut windows = Vec::new();
+    for name in ["primary", "secondary"] {
+        let Some(window) = data.get(name).filter(|value| !value.is_null()) else {
+            if !data.is_object() {
+                windows.push(RateLimitWindow {
+                    name: name.to_owned(),
+                    minutes: 0,
+                    used_percent: 0.0,
+                    resets_at: 0,
+                    malformed: true,
+                });
+            }
+            continue;
+        };
+        let minutes = window.get("window_minutes").and_then(Value::as_u64);
+        let used_percent = window.get("used_percent").and_then(Value::as_f64);
+        let reset = if let Some(seconds) = window.get("resets_in_seconds") {
+            seconds.as_f64().and_then(|seconds| {
+                let millis = seconds * 1000.0;
+                (seconds.is_finite() && millis >= i64::MIN as f64 && millis <= i64::MAX as f64)
+                    .then(|| recorded_at.checked_add(millis.round() as i64))
+                    .flatten()
+            })
+        } else {
+            window.get("resets_at").and_then(absolute_reset_ms)
+        };
+        let malformed = minutes.is_none() || used_percent.is_none() || reset.is_none();
+        windows.push(RateLimitWindow {
+            name: name.to_owned(),
+            minutes: minutes.unwrap_or_default(),
+            used_percent: used_percent.unwrap_or_default(),
+            resets_at: reset.unwrap_or_default(),
+            malformed,
+        });
+    }
+    windows.sort_by_key(|window| window.minutes);
+    Some(RateLimits {
         recorded_at,
-        windows: by_minutes.into_values().collect(),
+        windows,
     })
 }
 
@@ -7077,15 +7089,19 @@ pub(crate) fn codex(summary: &mut FileIndex, record: &Value, offset: u64) -> boo
                     }
                     summary.codex_tokens = current;
                 }
-                if let Some(time) = time
-                    && let Some(latest) = rate_limits(info, time)
-                    && summary
-                        .rate_limits
-                        .as_ref()
-                        .is_none_or(|previous| latest.recorded_at >= previous.recorded_at)
-                {
-                    summary.rate_limits = Some(latest);
-                }
+            }
+            let native_limits = payload
+                .get("rate_limits")
+                .filter(|value| !value.is_null())
+                .or_else(|| payload.get("info").and_then(|info| info.get("rate_limits")));
+            if let Some(time) = time
+                && let Some(latest) = native_limits.and_then(|data| rate_limits(data, time))
+                && summary
+                    .rate_limits
+                    .as_ref()
+                    .is_none_or(|previous| latest.recorded_at >= previous.recorded_at)
+            {
+                summary.rate_limits = Some(latest);
             }
         }
         Some("token_usage_record") => {

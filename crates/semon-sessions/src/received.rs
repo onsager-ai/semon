@@ -319,6 +319,15 @@ impl ReceivedMachines {
         Ok(sources)
     }
 
+    /// Resolve one receiver-verified source key to its own Event Index.
+    pub fn analytics_index_for_source(&self, source_key: &str) -> io::Result<Option<PathBuf>> {
+        Ok(self
+            .analytics_sources()?
+            .into_iter()
+            .find(|source| source.id == source_key)
+            .map(|source| crate::analytics_index_path(&source.options.cache)))
+    }
+
     /// Read only the typed cards in current received facts. No receiver Index
     /// or mirrored native log is opened by this projection.
     pub(crate) fn stream_cards(&self) -> io::Result<Vec<serde_json::Value>> {
