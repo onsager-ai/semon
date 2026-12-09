@@ -18,10 +18,11 @@ import { assertModalBottomSheet } from './lib/bottom-sheet.mjs';
 const output = path.join(ENV.out, 'ui28-sheets');
 await fs.mkdir(output, { recursive: true });
 const results = [];
+const failures = [];
 
 // Resolve only the selected session's native source; no transcript census or cost assertions.
-async function sessionPath() {
-  const request = await fixtureRequest(ENV.base, ENV.token);
+async function sessionPath(key = 'harbor', base = ENV.base, token = ENV.token) {
+  const request = await fixtureRequest(base, token);
   await waitForFixtureHome(request);
   const sources = await (await request('/api/session-sources')).json();
   for (const source of sources.items) {
@@ -35,10 +36,10 @@ async function sessionPath() {
       '/api/sessions?' + query,
       (value) => value.completeness?.state === 'complete',
     );
-    if (page.items.some((item) => item.key === 'harbor'))
-      return '/session/' + encodeURIComponent(source.source_key) + '/harbor';
+    if (page.items.some((item) => item.key === key))
+      return '/session/' + encodeURIComponent(source.source_key) + '/' + encodeURIComponent(key);
   }
-  throw new Error('Sample session harbor is missing');
+  throw new Error('Sample session ' + key + ' is missing');
 }
 
 async function gallery(browser, viewport) {
@@ -108,130 +109,163 @@ async function surface(page, tag, options) {
 }
 
 const selectedSession = await sessionPath();
+const childSessions = await sessionPath('atlas-ingest', ENV.extraBase, ENV.extraToken);
 for (const [engine, launcher] of Object.entries({ chromium, webkit })) {
-  const browser = await launcher.launch(engine === 'chromium' ? launchOptions() : {});
+  let browser;
   try {
+    browser = await launcher.launch(engine === 'chromium' ? launchOptions() : {});
     for (const viewport of [
       { width: 360, height: 800 },
       { width: 390, height: 844 },
     ]) {
       const prefix = engine + '-' + viewport.width + 'x' + viewport.height;
-      const shell = await gallery(browser, viewport);
       try {
-        await surface(shell, prefix + '-shell', {
-          sheet: 'dialog#details-sheet',
-          open: () => shell.locator('[data-open="details-sheet"]').dispatchEvent('click'),
-          close: () => shell.click('#details-sheet [data-close]'),
-        });
-        await surface(shell, prefix + '-select', {
-          sheet: 'dialog.sh-select-sheet',
-          scrollBody: '.sh-select-list',
-          open: () =>
-            shell
-              .locator('.sh-select[data-label="Room"] .sh-select-trigger')
-              .dispatchEvent('click'),
-          close: () => shell.click('dialog.sh-select-sheet .sh-select-close'),
-        });
-      } finally {
-        await shell.context().close();
-      }
+        const shell = await gallery(browser, viewport);
+        try {
+          await surface(shell, prefix + '-shell', {
+            sheet: 'dialog#details-sheet',
+            open: () => shell.locator('[data-open="details-sheet"]').dispatchEvent('click'),
+            close: () => shell.click('#details-sheet [data-close]'),
+          });
+          await surface(shell, prefix + '-select', {
+            sheet: 'dialog.sh-select-sheet',
+            scrollBody: '.sh-select-list',
+            open: () =>
+              shell
+                .locator('.sh-select[data-label="Room"] .sh-select-trigger')
+                .dispatchEvent('click'),
+            close: () => shell.click('dialog.sh-select-sheet .sh-select-close'),
+          });
+        } finally {
+          await shell.context().close();
+        }
 
-      const viewer = await served(browser, { viewport, timeout: 10000, path: selectedSession });
-      try {
-        await surface(viewer, prefix + '-session-menu', {
-          sheet: 'dialog.panel.session-menu:not(.full)',
-          scrollBody: '.panel-b',
-          open: async () => {
+        const viewer = await served(browser, { viewport, timeout: 10000, path: selectedSession });
+        try {
+          await surface(viewer, prefix + '-session-menu', {
+            sheet: 'dialog.panel.session-menu:not(.full)',
+            scrollBody: '.panel-b',
+            open: async () => {
+              await viewer.waitForFunction(() => !history.state?.sheet);
+              await viewer.locator('#more-btn').dispatchEvent('click');
+            },
+            close: () => viewer.click('dialog.session-menu .panel-h .ibtn'),
+          });
+          await viewer.waitForFunction(() => !history.state?.sheet);
+          await viewer.goto(ENV.base + '/analytics');
+          await settled(viewer);
+          await viewer.locator('.analytics-panel .chart-hit[role=button]').first().waitFor();
+          await surface(viewer, prefix + '-analytics-slice', {
+            sheet: 'dialog.panel.analytics-slice:not(.full)',
+            scrollBody: '.panel-b',
+            open: async () => {
+              await viewer.waitForFunction(() => !history.state?.sheet);
+              await viewer
+                .locator('.analytics-panel .chart-hit[role=button]')
+                .first()
+                .dispatchEvent('click');
+            },
+            close: () => viewer.click('dialog.analytics-slice button[aria-label="Close"]'),
+          });
+          await viewer.waitForFunction(() => !history.state?.sheet);
+          await viewer.goto(ENV.base + '/sessions');
+          await settled(viewer);
+          const openFilters = async () => {
             await viewer.waitForFunction(() => !history.state?.sheet);
-            await viewer.locator('#more-btn').dispatchEvent('click');
-          },
-          close: () => viewer.click('dialog.session-menu .panel-h .ibtn'),
-        });
-        await viewer.waitForFunction(() => !history.state?.sheet);
-        await viewer.goto(ENV.base + '/analytics');
-        await settled(viewer);
-        await viewer.locator('.analytics-panel .chart-hit[role=button]').first().waitFor();
-        await surface(viewer, prefix + '-analytics-slice', {
-          sheet: 'dialog.panel.analytics-slice:not(.full)',
-          scrollBody: '.panel-b',
-          open: async () => {
-            await viewer.waitForFunction(() => !history.state?.sheet);
-            await viewer
-              .locator('.analytics-panel .chart-hit[role=button]')
-              .first()
-              .dispatchEvent('click');
-          },
-          close: () => viewer.click('dialog.analytics-slice button[aria-label="Close"]'),
-        });
-        await viewer.waitForFunction(() => !history.state?.sheet);
-        await viewer.goto(ENV.base + '/sessions');
-        await settled(viewer);
-        const openFilters = () =>
-          viewer.locator('.facet-filters .facet-btn').dispatchEvent('click');
-        await surface(viewer, prefix + '-filters', {
-          sheet: 'dialog.filters-sheet',
-          scrollBody: '.vb',
-          open: openFilters,
-          close: () => viewer.click('dialog.filters-sheet .fdone'),
-        });
-        await openFilters();
-        await viewer.locator('dialog.filters-sheet[open]').waitFor();
-        await surface(viewer, prefix + '-filters-nested-select', {
-          sheet: 'dialog.sh-select-sheet',
-          scrollBody: '.sh-select-list',
-          backgroundScrollTarget: '.filters-sheet .vb',
-          open: () =>
-            viewer
-              .locator('.filters-sheet .sh-select[data-label="Repo"] .sh-select-trigger')
-              .dispatchEvent('click'),
-          close: () => viewer.click('dialog.sh-select-sheet .sh-select-close'),
-        });
-        await viewer.waitForFunction(() => !history.state?.shSelect);
-        assert.ok(
-          await viewer.evaluate(
-            () =>
-              document.querySelector('dialog.filters-sheet')?.open &&
-              document.documentElement.classList.contains('ui-sheet-open'),
-          ),
-          'nested Select dismissal must preserve the Filters scroll lock',
-        );
-        await viewer.click('.filters-sheet .fdone');
-        await viewer.waitForFunction(
-          () => !document.documentElement.classList.contains('ui-sheet-open'),
-        );
-      } finally {
-        await viewer.context().close();
-      }
+            await viewer.locator('.facet-filters .facet-btn').dispatchEvent('click');
+          };
+          await surface(viewer, prefix + '-filters', {
+            sheet: 'dialog.filters-sheet',
+            scrollBody: '.vb',
+            open: openFilters,
+            close: () => viewer.click('dialog.filters-sheet .fdone'),
+          });
+          await openFilters();
+          await viewer.locator('dialog.filters-sheet[open]').waitFor();
+          await surface(viewer, prefix + '-filters-nested-select', {
+            sheet: 'dialog.sh-select-sheet',
+            scrollBody: '.sh-select-list',
+            backgroundScrollTarget: '.filters-sheet .vb',
+            open: () =>
+              viewer
+                .locator('.filters-sheet .sh-select[data-label="Repo"] .sh-select-trigger')
+                .dispatchEvent('click'),
+            close: () => viewer.click('dialog.sh-select-sheet .sh-select-close'),
+          });
+          await viewer.waitForFunction(() => !history.state?.shSelect);
+          assert.ok(
+            await viewer.evaluate(
+              () =>
+                document.querySelector('dialog.filters-sheet')?.open &&
+                document.documentElement.classList.contains('ui-sheet-open'),
+            ),
+            'nested Select dismissal must preserve the Filters scroll lock',
+          );
+          await viewer.click('.filters-sheet .fdone');
+          await viewer.waitForFunction(
+            () => !document.documentElement.classList.contains('ui-sheet-open'),
+          );
+        } finally {
+          await viewer.context().close();
+        }
 
-      const extras = await served(browser, { extras: true, viewport, timeout: 10000 });
-      try {
-        await extras.locator('#lanes .treeitem').first().waitFor({ state: 'attached' });
-        await extras.getByRole('button', { name: 'Open menu', exact: true }).click();
-        const root = extras.locator('#lanes > .treeitem').filter({
-          has: extras.locator(':scope > .tree-row > .srow .nm', { hasText: /^atlas ingest$/ }),
+        // The extras Home's eight Recent roots need not include atlas ingest.
+        // Select its source-qualified session so its ancestor path is retained.
+        const extras = await served(browser, {
+          extras: true,
+          viewport,
+          timeout: 10000,
+          path: childSessions,
         });
-        assert.equal(await root.count(), 1);
-        if ((await root.getAttribute('aria-expanded')) !== 'true')
-          await root.locator(':scope > .tree-row .tree-toggle').click();
-        const all = root.locator(':scope > .tree-group > .tree-all');
-        await all.waitFor();
-        await surface(extras, prefix + '-child-sessions', {
-          sheet: 'dialog.kids-sheet',
-          scrollBody: '.vb',
-          backgroundScrollTarget: '#side-list',
-          open: async () => {
-            await extras.waitForFunction(() => !history.state?.sheet);
-            await all.dispatchEvent('click');
-          },
-          close: () => extras.click('dialog.kids-sheet .vclose'),
-        });
-      } finally {
-        await extras.context().close();
+        try {
+          await extras.locator('#lanes .treeitem').first().waitFor({ state: 'attached' });
+          await extras.getByRole('button', { name: 'Open menu', exact: true }).click();
+          const root = extras.locator('#lanes > .treeitem').filter({
+            has: extras.locator(':scope > .tree-row > .srow .nm', { hasText: /^atlas ingest$/ }),
+          });
+          await root.waitFor({ state: 'visible' });
+          assert.equal(await root.count(), 1);
+          if ((await root.getAttribute('aria-expanded')) !== 'true')
+            await root.locator(':scope > .tree-row .tree-toggle').click();
+          const all = root.locator(':scope > .tree-group > .tree-all');
+          await all.waitFor();
+          await surface(extras, prefix + '-child-sessions', {
+            sheet: 'dialog.kids-sheet',
+            scrollBody: '.vb',
+            backgroundScrollTarget: '#side-list',
+            open: async () => {
+              await extras.waitForFunction(() => !history.state?.sheet);
+              await all.dispatchEvent('click');
+            },
+            close: () => extras.click('dialog.kids-sheet .vclose'),
+          });
+        } finally {
+          await extras.context().close();
+        }
+      } catch (error) {
+        const record = results.find((result) => result.name.startsWith(prefix) && !result.pass) ?? {
+          name: prefix + '-setup',
+          pass: false,
+          error: error.stack,
+        };
+        if (!results.includes(record)) results.push(record);
+        failures.push(record.name);
+        console.error('FAIL ' + record.name + '\n' + error.stack);
+        await fs.writeFile(
+          path.join(output, 'report.json'),
+          JSON.stringify(results, null, 2) + '\n',
+        );
       }
     }
+  } catch (error) {
+    failures.push(engine + '-launch');
+    results.push({ name: engine + '-launch', pass: false, error: error.stack });
+    console.error('FAIL ' + engine + '-launch\n' + error.stack);
+    await fs.writeFile(path.join(output, 'report.json'), JSON.stringify(results, null, 2) + '\n');
   } finally {
-    await browser.close();
+    await browser?.close();
   }
 }
+assert.deepEqual(failures, [], 'UI-28 failures across the browser/viewport matrix');
 assert.equal(results.length, 28, 'six surfaces plus nested Select in all four configurations');
 assert.ok(results.every((result) => result.pass));
