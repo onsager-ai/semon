@@ -1706,3 +1706,128 @@ fn batched_closed_days_exclude_absent_partitions_and_refresh_one_changed_day() {
     run(&manifest, vec![vec!["1970-01-03"]]);
     assert_eq!(cache.thread_days.lock().unwrap().len(), 2);
 }
+
+fn response_key(generation: u64) -> ResponseKey {
+    ResponseKey {
+        params: BTreeMap::from([("days".into(), "7".into())]),
+        generation,
+        schema_version: semon_asi::schema::ASI_SCHEMA_VERSION,
+        config: vec![None, None],
+        snapshots: Vec::new(),
+        day: 0,
+    }
+}
+
+#[test]
+fn response_cache_hits_and_invalidates_inputs() {
+    let mut cache = ResponseCache::default();
+    let body = cache
+        .load(response_key(1), 0, || Ok(json!({"asOfMs": 0})))
+        .unwrap();
+    assert_eq!(
+        cache
+            .load(response_key(1), 1, || panic!("cache miss"))
+            .unwrap(),
+        body
+    );
+    let mut changed = response_key(2);
+    assert_eq!(
+        cache.load(response_key(2), 2, || Ok(json!(2))).unwrap(),
+        b"2"
+    );
+    changed.params.insert("status".into(), "open".into());
+    assert_eq!(cache.load(changed, 3, || Ok(json!(3))).unwrap(), b"3");
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("lanes.json");
+    std::fs::write(&path, b"{}").unwrap();
+    let mut changed = response_key(1);
+    changed.config[0] = Some(FileStamp::regular(&std::fs::metadata(&path).unwrap()).unwrap());
+    assert_eq!(cache.load(changed, 4, || Ok(json!(4))).unwrap(), b"4");
+    let mut changed = response_key(1);
+    changed.schema_version += 1;
+    assert_eq!(cache.load(changed, 5, || Ok(json!(5))).unwrap(), b"5");
+    let snapshot = Arc::new(semon_asi::projection::t3::Snapshot::default());
+    let mut changed = response_key(1);
+    changed
+        .snapshots
+        .push(("host-a".into(), Arc::downgrade(&snapshot)));
+    assert_eq!(cache.load(changed, 6, || Ok(json!(6))).unwrap(), b"6");
+    assert_eq!(
+        cache
+            .load(response_key(1), RESPONSE_TTL_MS, || Ok(json!(7)))
+            .unwrap(),
+        b"7"
+    );
+    let mut midnight = response_key(1);
+    midnight.day = 1;
+    assert_eq!(cache.load(midnight, DAY_MS, || Ok(json!(8))).unwrap(), b"8");
+    assert_eq!(cache.0.len(), 1);
+}
+
+#[test]
+fn response_cache_evicts_by_entry_and_byte_limits_and_skips_errors() {
+    let mut cache = ResponseCache::default();
+    for generation in 0..=RESPONSE_MAX_ENTRIES as u64 {
+        cache
+            .load(response_key(generation), 0, || Ok(json!(generation)))
+            .unwrap();
+    }
+    assert_eq!(cache.0.len(), RESPONSE_MAX_ENTRIES);
+    assert!(cache.0.iter().all(|entry| entry.key.generation != 0));
+    cache
+        .load(response_key(100), 0, || {
+            Ok(json!("x".repeat(RESPONSE_MAX_BYTES / 2)))
+        })
+        .unwrap();
+    cache
+        .load(response_key(101), 0, || {
+            Ok(json!("x".repeat(RESPONSE_MAX_BYTES / 2)))
+        })
+        .unwrap();
+    assert_eq!(cache.0.len(), 1);
+    assert!(cache.0.iter().map(|entry| entry.body.len()).sum::<usize>() <= RESPONSE_MAX_BYTES);
+    cache
+        .load(response_key(102), 0, || {
+            Ok(json!("x".repeat(RESPONSE_MAX_BYTES)))
+        })
+        .unwrap();
+    assert_eq!(cache.0.len(), 1, "oversized bodies are not retained");
+    assert!(
+        cache
+            .load(response_key(103), 0, || Err(ReportError::SnapshotDrift))
+            .is_err()
+    );
+    assert!(cache.0.iter().all(|entry| entry.key.generation != 103));
+}
+
+#[test]
+fn response_cache_coalesces_concurrent_loaders() {
+    use std::sync::{
+        Barrier,
+        atomic::{AtomicUsize, Ordering},
+    };
+    let cache = Mutex::new(ResponseCache::default());
+    let calls = AtomicUsize::new(0);
+    let barrier = Barrier::new(4);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                scope.spawn(|| {
+                    barrier.wait();
+                    cache
+                        .lock()
+                        .unwrap()
+                        .load(response_key(1), 0, || {
+                            calls.fetch_add(1, Ordering::SeqCst);
+                            Ok(json!({"asOfMs": 0}))
+                        })
+                        .unwrap()
+                })
+            })
+            .collect();
+        for handle in handles {
+            assert_eq!(handle.join().unwrap(), br#"{"asOfMs":0}"#);
+        }
+    });
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}

@@ -1,7 +1,8 @@
 //! Fold AWB task lifecycles and attribute activity within their T3 windows.
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, Weak},
+    time::Instant,
 };
 
 use semon_asi::{
@@ -12,10 +13,10 @@ use semon_asi::{
 use serde_json::{Value, json};
 
 use crate::{
-    analytics_api::{ReportError, Reports, unavailable},
+    analytics_api::{FileStamp, ReportError, Reports, unavailable},
     analytics_t3_snapshots::{
-        DAY_MS, Evidence, Filters, Snapshots, Threads, evidence, evidence_request, invalid, median,
-        messages, minutes, timestamp,
+        DAY_MS, Evidence, Filters, LaneMap, Snapshots, Threads, evidence, evidence_request,
+        invalid, median, messages, minutes, timestamp,
     },
 };
 
@@ -262,8 +263,92 @@ struct CachedEvidence {
     results: Arc<QueryResult>,
 }
 
+const RESPONSE_MAX_ENTRIES: usize = 8;
+const RESPONSE_MAX_BYTES: usize = 16 * 1024 * 1024;
+const RESPONSE_TTL_MS: i64 = 60_000;
+
+struct ResponseKey {
+    params: BTreeMap<String, String>,
+    generation: u64,
+    schema_version: u32,
+    config: Vec<Option<FileStamp>>,
+    // SnapshotCache already validates file stamps. Weak identities detect a
+    // reload without pinning old decoded telemetry outside its memory budget.
+    snapshots: Vec<(String, Weak<semon_asi::projection::t3::Snapshot>)>,
+    day: i64,
+}
+
+impl PartialEq for ResponseKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.params == other.params
+            && self.generation == other.generation
+            && self.schema_version == other.schema_version
+            && self.config == other.config
+            && self.day == other.day
+            && self.snapshots.len() == other.snapshots.len()
+            && self.snapshots.iter().zip(&other.snapshots).all(
+                |((host, snapshot), (other_host, other_snapshot))| {
+                    host == other_host && snapshot.ptr_eq(other_snapshot)
+                },
+            )
+    }
+}
+
+struct CachedResponse {
+    key: ResponseKey,
+    body: Vec<u8>,
+    evaluated_at: i64,
+    inserted: Instant,
+}
+
+#[derive(Default)]
+struct ResponseCache(VecDeque<CachedResponse>);
+
+impl ResponseCache {
+    fn load(
+        &mut self,
+        key: ResponseKey,
+        now: i64,
+        render: impl FnOnce() -> Result<Value, ReportError>,
+    ) -> Result<Vec<u8>, ReportError> {
+        self.0.retain(|entry| {
+            entry.key.day == key.day
+                && now >= entry.evaluated_at
+                && now - entry.evaluated_at < RESPONSE_TTL_MS
+                && entry.inserted.elapsed().as_millis() < RESPONSE_TTL_MS as u128
+        });
+        if let Some(index) = self.0.iter().position(|entry| entry.key == key) {
+            let entry = self.0.remove(index).expect("cached response exists");
+            let body = entry.body.clone();
+            self.0.push_back(entry);
+            return Ok(body);
+        }
+        let inserted = Instant::now();
+        let body = serde_json::to_vec(&render()?).map_err(|_| unavailable("tasks_json"))?;
+        if body.len() <= RESPONSE_MAX_BYTES {
+            let mut bytes: usize = self.0.iter().map(|entry| entry.body.len()).sum();
+            while self.0.len() >= RESPONSE_MAX_ENTRIES || bytes + body.len() > RESPONSE_MAX_BYTES {
+                bytes -= self
+                    .0
+                    .pop_front()
+                    .expect("cache has entries to evict")
+                    .body
+                    .len();
+            }
+            self.0.push_back(CachedResponse {
+                key,
+                body: body.clone(),
+                evaluated_at: now,
+                inserted,
+            });
+        }
+        Ok(body)
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct TaskCache {
+    responses: Mutex<ResponseCache>,
     spend: Mutex<SpendCache>,
     evidence: Mutex<VecDeque<CachedEvidence>>,
     thread_days: Mutex<VecDeque<CachedThreadDay>>,
@@ -1414,7 +1499,7 @@ pub(crate) fn report(
     backend: &Reports,
     params: &BTreeMap<String, String>,
     now: i64,
-) -> Result<Value, Value> {
+) -> Result<Vec<u8>, Value> {
     let filters = Filters::parse(
         params,
         30,
@@ -1468,8 +1553,56 @@ pub(crate) fn report(
         after_thread: (after_host.unwrap_or(""), after_thread.unwrap_or("")),
         after_task: key("afterTaskId")?,
     };
-    backend
-        .with_snapshot(|manifest| report_at(backend, manifest, &filters, &selection, evaluated_at))
+    // Validate arguments and admit current sources even on a response-cache hit.
+    let mut normalized = params.clone();
+    normalized.insert("days".into(), filters.days.to_string());
+    if let Some(host) = &filters.host {
+        normalized.insert("host".into(), host.clone());
+    }
+    if planned.is_none() {
+        normalized.remove("planned");
+    }
+    if params.contains_key("asOfMs") {
+        normalized.insert("asOfMs".into(), evaluated_at.to_string());
+    }
+    backend.with_snapshot(|manifest| {
+        let snapshots = backend.t3_snapshots_window(
+            manifest,
+            evaluated_at - (filters.days + 7) * DAY_MS,
+            evaluated_at,
+        )?;
+        let config = backend.task_config_stamps()?;
+        let lanes = backend.lanes()?;
+        let key = ResponseKey {
+            params: normalized.clone(),
+            generation: manifest.generation,
+            schema_version: manifest.schema_version,
+            config,
+            snapshots: snapshots
+                .iter()
+                .map(|(host, snapshot)| (host.clone(), Arc::downgrade(snapshot)))
+                .collect(),
+            day: now.div_euclid(DAY_MS),
+        };
+        // A single tasks miss owns the loader. Other requests wait and recheck,
+        // sharing both SQL execution and JSON serialization for identical inputs.
+        backend
+            .task_cache
+            .responses
+            .lock()
+            .map_err(|_| unavailable("tasks_cache"))?
+            .load(key, now, || {
+                report_at(
+                    backend,
+                    manifest,
+                    &filters,
+                    &selection,
+                    evaluated_at,
+                    &snapshots,
+                    &lanes,
+                )
+            })
+    })
 }
 
 // Keep rolling windows, lifecycle state and spend fixed across continuation requests.
@@ -1504,6 +1637,8 @@ fn report_at(
     filters: &Filters<'_>,
     selection: &TaskSelection<'_>,
     now: i64,
+    snapshots: &Snapshots,
+    lanes: &LaneMap,
 ) -> Result<Value, ReportError> {
     let TaskSelection {
         status,
@@ -1513,11 +1648,9 @@ fn report_at(
         after_task,
     } = *selection;
     let since = now - filters.days * DAY_MS;
-    let snapshots = backend.t3_snapshots_window(manifest, since - 7 * DAY_MS, now)?;
-    let lanes = backend.lanes()?;
     let mut openings = BTreeMap::new();
     let mut replies = Replies::new();
-    for (host, row) in messages(&snapshots)
+    for (host, row) in messages(snapshots)
         .into_iter()
         .filter(|(_, row)| row.observed_at <= now)
     {
@@ -1539,7 +1672,7 @@ fn report_at(
     });
     let explicit_chief = chief_needed.then(|| lanes.explicit_chief()).flatten();
     let all_threads = chief_needed && explicit_chief.is_none();
-    let mut threads = Threads::from_snapshots(&snapshots);
+    let mut threads = Threads::from_snapshots(snapshots);
     let parents = openings
         .values()
         .map(|(host, row)| {
@@ -1586,7 +1719,7 @@ fn report_at(
             .push(run);
     }
     let chief = explicit_chief.or_else(|| all_threads.then(|| lanes.chief(&threads)).flatten());
-    let extracts = extracts(&snapshots);
+    let extracts = extracts(snapshots);
     let evidence = TaskEvidence {
         replies: &replies,
         extracts: &extracts,
@@ -1666,7 +1799,7 @@ fn report_at(
         backend,
         manifest,
         filters,
-        &lanes,
+        lanes,
         &json!(hosts).to_string(),
         now,
         after_thread,
