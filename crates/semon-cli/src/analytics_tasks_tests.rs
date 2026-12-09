@@ -1435,7 +1435,15 @@ fn thread_internal_keysets_cross_worker_batches_without_losing_public_cursors() 
             .iter()
             .filter(|size| **size == THREAD_SQL_BATCH)
             .count()
-            >= 3
+            >= 2
+    );
+    assert!(
+        requests
+            .borrow()
+            .iter()
+            .filter(|size| **size == THREAD_FAMILY_BATCH)
+            .count()
+            >= 8
     );
     assert_eq!(
         actual
@@ -1458,7 +1466,14 @@ fn thread_families_long_paths_fit_worker_wire_budget_across_pages() {
              repeat('x', 1100) AS workspace_root,
              'top_level' AS thread_role)
          FROM dim_t3_thread t CROSS JOIN range(4100) r(i)
-         WHERE t.thread_id = 'agy' AND t.machine_key = 'host-a';",
+         WHERE t.thread_id = 'agy' AND t.machine_key = 'host-a';
+         INSERT INTO fact_t3_run
+         SELECT t.* REPLACE (
+             'bulk-' || lpad(i::VARCHAR, 5, '0') AS thread_id,
+             'bulk-' || lpad(i::VARCHAR, 5, '0') AS native_session_id,
+             'bulk-' || lpad(i::VARCHAR, 5, '0') AS run_id)
+         FROM fact_t3_run t CROSS JOIN range(4100) r(i)
+         WHERE t.run_id = 'new';",
     )
     .unwrap();
 
