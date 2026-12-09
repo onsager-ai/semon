@@ -109,7 +109,6 @@ async function surface(page, tag, options) {
 }
 
 const selectedSession = await sessionPath();
-const childSessions = await sessionPath('atlas-ingest', ENV.extraBase, ENV.extraToken);
 for (const [engine, launcher] of Object.entries({ chromium, webkit })) {
   let browser;
   try {
@@ -209,38 +208,30 @@ for (const [engine, launcher] of Object.entries({ chromium, webkit })) {
           await viewer.context().close();
         }
 
-        // Select the source-qualified session so its ancestor path is retained,
-        // then open the phone drawer as the sidebar suite does.
-        const extras = await served(browser, {
-          extras: true,
-          viewport,
-          timeout: 10000,
-          path: childSessions,
-        });
+        const kids = await served(browser, { viewport, timeout: 10000 });
         try {
-          await extras.locator('#lanes .treeitem').first().waitFor({ state: 'attached' });
-          await extras.getByRole('button', { name: 'Open menu', exact: true }).click();
-          const root = extras.locator('#lanes > .treeitem').filter({
-            has: extras.locator(':scope > .tree-row > .srow .nm', { hasText: /^atlas ingest$/ }),
+          await kids.locator('#lanes .treeitem').first().waitFor({ state: 'attached' });
+          await kids.getByRole('button', { name: 'Open menu', exact: true }).click();
+          const root = kids.locator('#lanes > .treeitem').filter({
+            has: kids.locator(':scope > .tree-row > .srow .nm', { hasText: /^atlas ingest$/ }),
           });
           assert.equal(await root.count(), 1);
-          await root.waitFor({ state: 'attached' });
           if ((await root.getAttribute('aria-expanded')) !== 'true')
             await root.locator(':scope > .tree-row .tree-toggle').click();
           const all = root.locator(':scope > .tree-group > .tree-all');
           await all.waitFor();
-          await surface(extras, prefix + '-child-sessions', {
+          await surface(kids, prefix + '-child-sessions', {
             sheet: 'dialog.kids-sheet',
             scrollBody: '.vb',
             backgroundScrollTarget: '#side-list',
             open: async () => {
-              await extras.waitForFunction(() => !history.state?.sheet);
+              await kids.waitForFunction(() => !history.state?.sheet);
               await all.dispatchEvent('click');
             },
-            close: () => extras.click('dialog.kids-sheet .vclose'),
+            close: () => kids.getByRole('button', { name: 'Close', exact: true }).click(),
           });
         } finally {
-          await extras.context().close();
+          await kids.context().close();
         }
       } catch (error) {
         const record = results.find((result) => result.name.startsWith(prefix) && !result.pass) ?? {
