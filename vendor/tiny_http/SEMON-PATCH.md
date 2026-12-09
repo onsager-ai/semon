@@ -20,10 +20,10 @@ plus a comment above it.
 
 `src/request.rs`, additive `Request::respond_counted`:
 
-The additive method calls the shared response writer in error-preserving mode
-and fires the existing `notify_when_responded` sender once, just like
-`respond`. The ordinary method and `Drop` retain the existing client-close
-error normalization.
+The additive method uses the shared response serializer with a writer that
+observes errors through the final flush. It fires the existing
+`notify_when_responded` sender once, just like `respond`. The ordinary method
+and `Drop` retain the existing client-close error normalization.
 
 ## Why the response result is preserved
 
@@ -32,9 +32,11 @@ completed writes from failed or aborted writes. Upstream normalizes
 `BrokenPipe`, `ConnectionAborted`, `ConnectionRefused` and `ConnectionReset`
 to success in `Request::respond`, which must remain unchanged for existing
 callers and `Drop`. The additive `respond_counted` path preserves those errors
-for measured responses and shares the same one-shot response notification.
-Failed body byte totals remain unknown because `raw_print` does not expose
-partial write counts.
+for measured responses. The writer also captures failures when the chunked
+encoder sends its final buffered chunk or end marker in `Drop`, even if the
+outer flush succeeds. The serializer and `chunked_transfer` framing are shared
+by both methods. Failed body byte totals remain unknown because `raw_print`
+does not expose partial write counts.
 
 ## Why
 

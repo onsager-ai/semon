@@ -433,23 +433,35 @@ impl Request {
     where
         R: Read,
     {
-        let res = self.respond_impl(response, false);
+        let res = self.respond_impl(response);
         self.notify_responded();
         res
     }
 
-    /// Sends a response and preserves client-closing write errors.
+    /// Sends a response and reports write errors through final flush.
     ///
     /// Unlike [`Request::respond`], this method returns `BrokenPipe`,
     /// `ConnectionAborted`, `ConnectionRefused` and `ConnectionReset` from
-    /// the response writer. It is intended for callers that need to
-    /// distinguish a completed write from an aborted one.
+    /// the response writer, including writes made when finishing a chunked
+    /// response. It is intended for callers that need to distinguish a
+    /// completed write from an aborted one.
     #[inline]
     pub fn respond_counted<R>(mut self, response: Response<R>) -> Result<(), IoError>
     where
         R: Read,
     {
-        let res = self.respond_impl(response, true);
+        let mut writer = ResponseWriteObserver {
+            inner: self.extract_writer_impl(),
+            write_error: None,
+        };
+        let res = self.print_response(response, &mut writer).and_then(|()| {
+            let flushed = writer.flush();
+            match writer.write_error {
+                Some(kind) => Err(kind.into()),
+                None => flushed,
+            }
+        });
+        drop(writer);
         self.notify_responded();
         res
     }
@@ -460,37 +472,23 @@ impl Request {
         }
     }
 
-    fn respond_impl<R>(
-        &mut self,
-        response: Response<R>,
-        preserve_client_closing_errors: bool,
-    ) -> Result<(), IoError>
+    fn respond_impl<R>(&mut self, response: Response<R>) -> Result<(), IoError>
     where
         R: Read,
     {
         let mut writer = self.extract_writer_impl();
+        Self::ignore_client_closing_errors(self.print_response(response, writer.by_ref()))?;
+        Self::ignore_client_closing_errors(writer.flush())
+    }
 
-        let do_not_send_body = self.method == Method::Head;
-
-        let result = response.raw_print(
-            writer.by_ref(),
+    fn print_response<R: Read>(&self, response: Response<R>, writer: impl Write) -> io::Result<()> {
+        response.raw_print(
+            writer,
             self.http_version.clone(),
             &self.headers,
-            do_not_send_body,
+            self.method == Method::Head,
             None,
-        );
-        if preserve_client_closing_errors {
-            result?;
-        } else {
-            Self::ignore_client_closing_errors(result)?;
-        }
-
-        let result = writer.flush();
-        if preserve_client_closing_errors {
-            result
-        } else {
-            Self::ignore_client_closing_errors(result)
-        }
+        )
     }
 
     fn ignore_client_closing_errors(result: io::Result<()>) -> io::Result<()> {
@@ -523,9 +521,36 @@ impl Drop for Request {
     fn drop(&mut self) {
         if self.response_writer.is_some() {
             let response = Response::empty(500);
-            let _ = self.respond_impl(response, false); // ignoring any potential error
+            let _ = self.respond_impl(response); // ignoring any potential error
             self.notify_responded();
         }
+    }
+}
+
+// The chunk encoder discards errors from the final buffered chunk and end
+// marker in Drop. Remember those failures below the encoder.
+struct ResponseWriteObserver<W> {
+    inner: W,
+    write_error: Option<ErrorKind>,
+}
+
+impl<W: Write> Write for ResponseWriteObserver<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let result = self.inner.write(buf);
+        match &result {
+            Ok(0) if !buf.is_empty() => {
+                self.write_error.get_or_insert(ErrorKind::WriteZero);
+            }
+            Err(error) if error.kind() != ErrorKind::Interrupted => {
+                self.write_error.get_or_insert(error.kind());
+            }
+            _ => {}
+        }
+        result
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
     }
 }
 
