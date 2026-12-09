@@ -409,7 +409,7 @@ fn receiver() -> Receiver {
                 if shared.lock().unwrap().status_refuse {
                     json_response(401, json!({"error":"revoked"}))
                 } else {
-                    json_response(200, json!({}))
+                    json_response(200, json!({"confirmed":[]}))
                 }
             } else if url == "/v1/push/append" {
                 handle_append(&mut shared.lock().unwrap(), &body)
