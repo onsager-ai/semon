@@ -34,6 +34,15 @@ Wall-clock advances cannot skip or duplicate items on an unchanged `asiSnapshot`
 Each response uses one manifest; restart traversal if `asiSnapshot` changes.
 Task filters never alter the period thread ledger or lane overhead.
 
+Identical requests share an in-memory serialized response for up to 60 seconds,
+ending at UTC midnight. `generatedAt`, `asOfMs` and pagination cursors retain the
+cached report's evaluation time. New admitted ASI generations, T3 snapshot file
+changes or lane/peer configuration changes invalidate reuse. The cache holds at
+most eight responses and 16 MiB of response bytes; concurrent misses share one
+loader. HTTP clients may request `Accept-Encoding: gzip`; eligible JSON/text
+responses of at least 1 KiB use gzip only when it makes the payload smaller,
+and carry `Vary: Accept-Encoding`. `gzip;q=0` keeps the original JSON bytes.
+
 A task page also stops before its rendered items exceed 1 MiB (one larger first
 item is retained so traversal advances). Before building any JSON cell, SQL caps
 `threadRefs` at 128 per family: the root first, then children by most recent

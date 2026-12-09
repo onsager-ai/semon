@@ -490,6 +490,64 @@ fn task_and_communication_reports_join_three_body_free_hosts() {
         );
         assert_eq!(body["asiSnapshot"], generation);
         if report == "tasks" {
+            // The response cache fixes the evaluation time across these requests,
+            // so negotiation must preserve the exact serialized JSON bytes.
+            let auth = format!("Authorization: Bearer {token}");
+            let plain = receiver.request("GET", &path, host, Some(token));
+            assert!(plain.raw_body.len() >= 1024);
+            assert!(
+                !plain
+                    .headers
+                    .to_ascii_lowercase()
+                    .contains("content-encoding:")
+            );
+            let compressed = receiver.request_with_headers(
+                "GET",
+                &path,
+                host,
+                [auth.as_str(), "Accept-Encoding: gzip"],
+            );
+            assert_eq!(compressed.status, 200);
+            assert!(
+                compressed
+                    .headers
+                    .to_ascii_lowercase()
+                    .contains("content-encoding: gzip")
+            );
+            assert!(
+                compressed
+                    .headers
+                    .to_ascii_lowercase()
+                    .contains("vary: accept-encoding")
+            );
+            assert_eq!(
+                semon_sessions::gunzip_bytes(&compressed.raw_body).unwrap(),
+                plain.raw_body
+            );
+            assert!(compressed.raw_body.len() < plain.raw_body.len());
+            let length: usize = compressed
+                .headers
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse().unwrap())
+                })
+                .unwrap();
+            assert_eq!(length, compressed.raw_body.len());
+            let refused = receiver.request_with_headers(
+                "GET",
+                &path,
+                host,
+                [auth.as_str(), "Accept-Encoding: gzip;q=0"],
+            );
+            assert!(
+                !refused
+                    .headers
+                    .to_ascii_lowercase()
+                    .contains("content-encoding:")
+            );
+            assert_eq!(refused.raw_body, plain.raw_body);
             assert!(body["threads"].is_array());
             assert!(body["laneOverhead"]["totals"].is_object());
             assert!(body["laneOverhead"]["byLane"].is_array());
@@ -717,15 +775,30 @@ impl Receiver {
         let headers = String::from_utf8(response[..separator].to_vec()).unwrap();
         let status = headers.split_whitespace().nth(1).unwrap().parse().unwrap();
         let body = &response[separator + 4..];
-        let parsed = if body.is_empty() {
-            Ok(Value::Null)
-        } else if headers
+        let raw_body = if headers
             .lines()
             .any(|line| line.eq_ignore_ascii_case("transfer-encoding: chunked"))
         {
-            serde_json::from_reader(chunked_transfer::Decoder::new(body))
+            let mut decoded = Vec::new();
+            chunked_transfer::Decoder::new(body)
+                .read_to_end(&mut decoded)
+                .unwrap();
+            decoded
         } else {
-            serde_json::from_slice(body)
+            body.to_vec()
+        };
+        let decoded = if headers
+            .lines()
+            .any(|line| line.eq_ignore_ascii_case("content-encoding: gzip"))
+        {
+            semon_sessions::gunzip_bytes(&raw_body).unwrap()
+        } else {
+            raw_body.clone()
+        };
+        let parsed = if decoded.is_empty() {
+            Ok(Value::Null)
+        } else {
+            serde_json::from_slice(&decoded)
         };
         let body = parsed.unwrap_or_else(|error| {
             panic!(
@@ -737,6 +810,7 @@ impl Receiver {
             status,
             headers,
             body,
+            raw_body,
         }
     }
 }
@@ -749,6 +823,7 @@ impl Drop for Receiver {
 }
 
 struct HttpReply {
+    raw_body: Vec<u8>,
     status: u16,
     headers: String,
     body: Value,

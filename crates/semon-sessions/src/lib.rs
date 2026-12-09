@@ -1,3 +1,7 @@
+mod http_encoding;
+#[cfg(feature = "test-hooks")]
+pub use http_encoding::gunzip_bytes;
+pub use http_encoding::{accepts_gzip, gzip_bytes};
 mod index_rebuild;
 pub use index_rebuild::{ReceivedCustody, ReceivedWrite, with_received_file_lock};
 mod native_prefix;

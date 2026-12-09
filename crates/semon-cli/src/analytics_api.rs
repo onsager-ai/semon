@@ -1122,6 +1122,19 @@ impl Reports {
         )
     }
 
+    pub(crate) fn task_config_stamps(&self) -> Result<Vec<Option<FileStamp>>, Value> {
+        [&self.lane_map, &self.peers_file]
+            .into_iter()
+            .map(|path| {
+                path.as_deref()
+                    .map(named_file)
+                    .transpose()
+                    .map(Option::flatten)
+                    .map_err(|_| unavailable("lane_map"))
+            })
+            .collect()
+    }
+
     pub(crate) fn lanes(&self) -> Result<crate::analytics_t3_snapshots::LaneMap, Value> {
         crate::analytics_t3_snapshots::LaneMap::load(
             self.lane_map.as_deref(),
@@ -1658,7 +1671,7 @@ impl ViewerAnalytics for Reports {
         )
     }
 
-    fn tasks(&self, params: &BTreeMap<String, String>) -> Result<Value, Value> {
+    fn tasks(&self, params: &BTreeMap<String, String>) -> Result<Vec<u8>, Value> {
         crate::analytics_tasks::report(
             self,
             params,
