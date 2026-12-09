@@ -241,12 +241,20 @@ fn task_spend_templates_fit_the_query_contract() {
     for template in [
         include_str!("../../../semon-cli/src/analytics_tasks.sql"),
         include_str!("../../../semon-cli/src/analytics_thread_spend.sql"),
+        include_str!("../../../semon-cli/src/analytics_thread_day.sql"),
     ] {
         let sql = crate::read_pricing::task_spend_query(template);
         assert!(sql.len() <= MAX_SQL_BYTES, "{} SQL bytes", sql.len());
         assert!(!sql.contains("/* task pricing */"));
         assert!(!sql.contains("/* spend estimates */"));
         ast::check(&db, &sql).unwrap();
+    }
+    for sql in [
+        include_str!("../../../semon-cli/src/analytics_thread_families.sql"),
+        include_str!("../../../semon-cli/src/analytics_thread_links.sql"),
+    ] {
+        assert!(sql.len() <= MAX_SQL_BYTES, "{} SQL bytes", sql.len());
+        ast::check(&db, sql).unwrap();
     }
 }
 

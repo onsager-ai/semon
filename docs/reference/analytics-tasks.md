@@ -573,3 +573,11 @@ not establish accepted delivery.
   }
 }
 ```
+
+Thread spend reuses priced usage for complete, closed UTC days (at most 128
+cached days). Each day follows its own usage file generations, host mapping,
+active price version, catalog and override files. Thread metadata and native run
+links are read from the current snapshot, so new runs do not evict closed-day
+usage. Leading and trailing partial UTC days are queried live. Daily regrouping
+can change DOUBLE USD sums by up to 1e-9 USD; token and row counts, thread
+metadata, and pagination retain exact parity. The v2 response contract is unchanged.
