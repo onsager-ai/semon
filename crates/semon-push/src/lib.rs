@@ -83,6 +83,35 @@ thread_local! {
 
 pub type Result<T> = std::result::Result<T, String>;
 
+fn decode_response_body(
+    route: &str,
+    coding: &str,
+    encoded: Vec<u8>,
+) -> std::result::Result<String, String> {
+    if encoded.len() > receiver::MAX_BODY_BYTES {
+        return Err("response exceeds the 6 MiB limit".into());
+    }
+    let decoded = match coding.to_ascii_lowercase().as_str() {
+        "identity" => encoded,
+        "gzip" if route == "status" => {
+            use flate2::read::GzDecoder;
+            let mut decoder = GzDecoder::new(encoded.as_slice());
+            let mut decoded = Vec::new();
+            decoder
+                .by_ref()
+                .take((receiver::MAX_BODY_BYTES + 1) as u64)
+                .read_to_end(&mut decoded)
+                .map_err(|error| error.to_string())?;
+            if decoded.len() > receiver::MAX_BODY_BYTES {
+                return Err("decoded response exceeds the 6 MiB limit".into());
+            }
+            decoded
+        }
+        _ => return Err(format!("unexpected response coding: {coding}")),
+    };
+    String::from_utf8(decoded).map_err(|error| error.to_string())
+}
+
 #[derive(Clone, Debug)]
 pub struct PushOptions {
     /// The receiver's base URL; requests go to `<url>/v1/push/…`.
@@ -565,7 +594,7 @@ impl Client {
                 }
                 // The last handle joins its private reqwest runtime.
                 let (http, token) = factory()?;
-                let request = http
+                let mut request = http
                     .post(request_url)
                     .bearer_auth(token.expose())
                     .header("content-type", "application/json")
@@ -576,11 +605,14 @@ impl Client {
                         },
                         body.len() as u64,
                     ));
+                if route == "status" {
+                    request = request.header(reqwest::header::ACCEPT_ENCODING, "gzip");
+                }
                 // The outer error is a local refusal; the inner one is a
                 // transport failure, which an idempotent route may retry.
                 let result =
                     Ok::<_, String>(request.send().map_err(|error| error.to_string()).map(
-                        |response| {
+                        |mut response| {
                             let status = response.status().as_u16();
                             let retry = response
                                 .headers()
@@ -596,7 +628,25 @@ impl Client {
                                     })
                                 })
                                 .unwrap_or(2);
-                            (status, response.text().unwrap_or_default(), retry)
+                            let codings: Vec<_> = response
+                                .headers()
+                                .get_all(reqwest::header::CONTENT_ENCODING)
+                                .iter()
+                                .collect();
+                            let coding = match codings.as_slice() {
+                                [] => "identity",
+                                [value] => value.to_str().map_err(|error| error.to_string())?,
+                                _ => return Err("multiple response codings are unsupported".into()),
+                            };
+                            let mut encoded = Vec::new();
+                            let read = response
+                                .by_ref()
+                                .take((receiver::MAX_BODY_BYTES + 1) as u64)
+                                .read_to_end(&mut encoded)
+                                .map_err(|error| error.to_string());
+                            let body =
+                                read.and_then(|_| decode_response_body(route, coding, encoded));
+                            body.map(|body| (status, body, retry))
                         },
                     ));
                 drop(http);

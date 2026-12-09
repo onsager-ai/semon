@@ -145,7 +145,27 @@ workspace and native harness state required for independent recovery.
 
 Push requests are `POST` with a JSON body and `Authorization: Bearer <token>`. `<url>` is the base URL passed to `semon pair URL CODE`. It must be `https`, except plain `http` to a loopback address (`localhost`, `[::1]`, 127.0.0.0/8).
 
-Request bodies currently use identity encoding. Response gzip/Brotli and sealed
+Request bodies use identity encoding. Response gzip is available only for the
+large successful `/v1/push/status` acknowledgment; other responses and routes
+remain identity. The sender explicitly advertises `Accept-Encoding: gzip` on
+status POSTs. The receiver emits gzip only when that coding is accepted, the
+JSON body is at least 1 KiB, and compression makes it smaller; it then sends
+`Content-Encoding: gzip` and `Vary: Accept-Encoding`. A missing advertisement
+or `gzip;q=0` gets the identity body. Both encoded and decoded response bodies
+are bounded by the existing 6 MiB response limit. Senders reject unexpected
+codings and treat malformed, truncated, checksum-invalid, or oversized gzip as
+a failed status observation; it cannot produce a successful or empty ACK.
+This optimization is scoped to authenticated status traffic over the existing
+tailnet deployment. The observed status ACK size is a single confirmed example;
+it assumes no intermediary changes the status body and does not establish a
+general compression ratio or live route savings. There are no per-route Push
+response-byte counters or access-size records, so no live route-level savings
+claim follows from that observation. Sender and receiver can roll back
+independently: an older receiver gives identity responses, and a sender that
+does not advertise gzip continues to receive identity responses.
+
+Append upload bodies remain identity encoded; their bytes and existing upload/
+append encoding are unchanged. Brotli and sealed
 storage are independent. See [native archive transport and codec measurements](native-archive-transport.md)
 for the bounded archive reader, coexistence/restart rules and upload experiment.
 
