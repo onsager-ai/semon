@@ -379,6 +379,16 @@ backfill reads at most one entry body past `--batch-max-bytes` before stopping
 the batch, and always admits at least one entry for forward progress when an
 entry exceeds the byte limit.
 
+Ordinary row writes do not bump `owner_log_meta.revision`. Replacing the store
+creates a new `instance_id`; an operator repair bumps the revision to force a
+full derived-index rebuild. An out-of-band write that bypasses SQLite triggers
+changes neither `owner_log_changelog.seq` nor the revision and is undetectable
+by design. The single-writer receiver-root invariant, enforced by
+`Receiver`'s exclusive store lock, prevents trigger-bypassing writes. After
+upgrading from a pre-release store whose older triggers bumped the revision on
+each write, a lagging search-index cursor can cause at most one full rebuild;
+that rebuild is expected.
+
 Search ships inside `semon` through the existing
 [`release-binary.yml`](../../.github/workflows/release-binary.yml) packaging
 without workflow changes.
