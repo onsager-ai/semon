@@ -49,6 +49,7 @@ RATE_SOURCES = {
     "gemini-4-hydrogen": ("2026-11-12", "736acb896c605c1fbafb31f17d40c9dae8c93ebf", (1.50, 0.075, 0, 0, 7.50)),
     "gemini-4-argon-promo": ("2026-10-13", "0da444719383739ca9d06adbcd429b508eac80d3", (2, 0.10, 0, 0, 10)),
     "gemini-4-argon": ("2026-12-01", "413bf5f0046388c007ec969f0a3e2c623153e5ce", (4, 0.20, 0, 0, 20)),
+    "gemini-4-carbon": ("2026-12-01", "413bf5f0046388c007ec969f0a3e2c623153e5ce", (4, 0.20, 0, 0, 20)),
 }
 MILLION = 1_000_000
 DEFAULT_PLAN_USD = 250.0
