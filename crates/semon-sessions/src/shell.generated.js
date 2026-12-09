@@ -684,6 +684,188 @@ var __semonUIShared = (() => {
     };
   }
 
+  // src/lib/sheetDrag.ts
+  var stateKey = /* @__PURE__ */ Symbol.for("semon.ui.sheetState.v1");
+  var states = globalThis[stateKey] ??= /* @__PURE__ */ new WeakMap();
+  function createSheetHandle() {
+    const handle = document.createElement("div");
+    handle.setAttribute("data-ui-sheet-handle", "");
+    handle.setAttribute("aria-hidden", "true");
+    handle.append(document.createElement("span"));
+    return handle;
+  }
+  function holdModalSheet(dialog, body, close, draggable = true) {
+    const state = states.get(document) ?? {
+      modals: [],
+      serial: 0,
+      locks: 0,
+      scroll: [0, 0]
+    };
+    states.set(document, state);
+    const { modals } = state;
+    const phone2 = window.matchMedia("(max-width: 760px)");
+    let mobile = false;
+    let geometry = null;
+    const name = "semon-sheet-" + ++state.serial;
+    modals.push(dialog);
+    let gesture = null;
+    let distance = 0, suppressUntil = 0, touchAt = -Infinity, disposed = false;
+    function unlock() {
+      if (!geometry) return;
+      document.adoptedStyleSheets = document.adoptedStyleSheets.filter((item) => item !== geometry);
+      geometry = null;
+      dialog.classList.remove(name);
+      if (--state.locks === 0) {
+        document.documentElement.classList.remove("ui-sheet-open");
+        window.scrollTo(...state.scroll);
+      }
+    }
+    function resize() {
+      gesture = null;
+      distance = suppressUntil = 0;
+      dialog.removeAttribute("data-ui-sheet-settling");
+      mobile = draggable && phone2.matches;
+      if (mobile && !geometry) {
+        geometry = new CSSStyleSheet();
+        document.adoptedStyleSheets = [...document.adoptedStyleSheets, geometry];
+        dialog.classList.add(name);
+        if (state.locks++ === 0) {
+          state.scroll = [window.scrollX, window.scrollY];
+          document.documentElement.classList.add("ui-sheet-open");
+        }
+      } else if (!mobile) unlock();
+      translate(0);
+    }
+    resize();
+    phone2.addEventListener?.("change", resize);
+    function translate(y3) {
+      distance = Number.isFinite(y3) ? Math.max(0, Math.min(y3, 1e5)) : 0;
+      geometry?.replaceSync("." + name + "{transform:translateY(" + distance + "px)}");
+    }
+    function current() {
+      if (!dialog.isConnected || !dialog.open) {
+        close();
+        release();
+        return false;
+      }
+      return modals.at(-1) === dialog;
+    }
+    function canScroll(target, delta) {
+      if (!target || !body.contains(target)) return false;
+      for (let node = target; node; node = node.parentElement) {
+        if (node === body || /^(auto|scroll|overlay)$/.test(getComputedStyle(node).overflowY)) {
+          const room = node.scrollHeight - node.clientHeight;
+          if (room > 1 && (delta < 0 ? node.scrollTop > 0 : node.scrollTop < room - 1)) return true;
+        }
+        if (node === body) break;
+      }
+      return false;
+    }
+    function boundary(event, delta, target) {
+      if (!canScroll(target, delta) && event.cancelable) event.preventDefault();
+    }
+    function input(event) {
+      if (!current()) return;
+      const target = event.target instanceof Element ? event.target : null;
+      if (event.type === "wheel") {
+        boundary(event, event.deltaY, target);
+        return;
+      }
+      const touch = event.type.startsWith("touch"), pointer = event.type.startsWith("pointer"), source = touch ? "touch" : pointer ? "pointer" : "mouse", point = touch ? event.touches[0] ?? event.changedTouches[0] : event, id = pointer ? event.pointerId : touch ? point?.identifier ?? 0 : 0, start = /down$|start$/.test(event.type), end = /up$|end$|cancel$/.test(event.type), now = performance.now();
+      if (touch) touchAt = now;
+      if (touch && event.touches.length > 1) {
+        gesture = null;
+        translate(0);
+        return;
+      }
+      if (!point) return;
+      if (start) {
+        if (!touch && event.button !== 0) return;
+        if (source === "mouse" && (gesture || now - touchAt < 500)) return;
+        if (pointer && gesture?.source === "touch") return;
+        suppressUntil = 0;
+        const handle = target?.closest("[data-ui-sheet-handle]");
+        const inside = !!target && body.contains(target);
+        gesture = {
+          source,
+          id,
+          start: point.clientY,
+          x: point.clientX,
+          handle: !!handle,
+          y: point.clientY,
+          at: now,
+          body: inside,
+          eligible: mobile && !!target && target !== dialog && dialog.contains(target) && (!!handle || body.scrollTop <= 0 && !canScroll(target, -1) && !target.closest("button, input, textarea, select, a, [contenteditable]"))
+        };
+        dialog.removeAttribute("data-ui-sheet-settling");
+        return;
+      }
+      if (!gesture || gesture.source !== source || gesture.id !== id) return;
+      if (end) {
+        const dismiss = !event.type.endsWith("cancel") && (distance > Math.max(60, dialog.getBoundingClientRect().height * 0.48) || distance > 60 && distance / Math.max(1, now - gesture.at) > 0.8);
+        if (distance > 3 && !event.type.endsWith("cancel")) {
+          suppressUntil = now + 500;
+        }
+        gesture = null;
+        if (!window.matchMedia("(prefers-reduced-motion: reduce)").matches)
+          dialog.setAttribute("data-ui-sheet-settling", "");
+        translate(0);
+        if (dismiss) close();
+        return;
+      }
+      const delta = gesture.y - point.clientY;
+      gesture.y = point.clientY;
+      if (gesture.eligible && (!gesture.body || distance > 0 || body.scrollTop <= 0)) {
+        const dy = point.clientY - gesture.start;
+        const dx = point.clientX - gesture.x;
+        if (distance > 0 || dy > 0 && (gesture.handle || dy >= 6 && Math.abs(dy) > Math.abs(dx) && !canScroll(target, delta))) {
+          if (event.cancelable) event.preventDefault();
+          translate(dy);
+          return;
+        }
+      }
+      if (!gesture.handle && (Math.abs(point.clientY - gesture.start) < 6 || Math.abs(point.clientY - gesture.start) <= Math.abs(point.clientX - gesture.x)))
+        return;
+      boundary(event, delta, target);
+    }
+    function click(event) {
+      if (performance.now() < suppressUntil && event.detail !== 0) {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        suppressUntil = 0;
+      }
+    }
+    const types = [
+      "wheel",
+      "touchstart",
+      "touchmove",
+      "touchend",
+      "touchcancel",
+      "pointerdown",
+      "pointermove",
+      "pointerup",
+      "pointercancel",
+      "mousedown",
+      "mousemove",
+      "mouseup"
+    ];
+    for (const type of types)
+      document.addEventListener(type, input, { capture: true, passive: false });
+    dialog.addEventListener("click", click, true);
+    function release() {
+      if (disposed) return;
+      disposed = true;
+      for (const type of types) document.removeEventListener(type, input, true);
+      dialog.removeEventListener("click", click, true);
+      modals.splice(modals.indexOf(dialog), 1);
+      gesture = null;
+      phone2.removeEventListener?.("change", resize);
+      dialog.removeAttribute("data-ui-sheet-settling");
+      unlock();
+    }
+    return release;
+  }
+
   // src/lib/layout.ts
   var properties = [
     "width",
@@ -758,43 +940,8 @@ var __semonUIShared = (() => {
   var sheet = null;
   var pendingOpen = null;
   var swallow = 0;
-  var sheetList = null;
-  var touchY = 0;
   var installed2 = false;
   var phone = () => window.matchMedia("(max-width: 760px)").matches;
-  function orphaned() {
-    if (!sheetList || sheetList.isConnected) return false;
-    if (sheet) sheet.orphaned();
-    else lock(null);
-    return true;
-  }
-  function refuse(event) {
-    if (orphaned() || !sheetList) return;
-    if (event instanceof TouchEvent && event.touches.length > 1) return;
-    if (event instanceof TouchEvent && event.type === "touchstart") {
-      touchY = event.touches[0]?.clientY ?? 0;
-      return;
-    }
-    const nextTouchY = event instanceof TouchEvent ? event.touches[0]?.clientY ?? touchY : touchY;
-    const touchDelta = touchY - nextTouchY;
-    touchY = nextTouchY;
-    if (!(event.target instanceof Node) || !sheetList.contains(event.target)) {
-      event.preventDefault();
-      return;
-    }
-    const room = sheetList.scrollHeight - sheetList.clientHeight, delta = event instanceof WheelEvent ? event.deltaY : event instanceof TouchEvent ? touchDelta : 0;
-    if (room <= 1 || delta > 0 && sheetList.scrollTop >= room - 1 || delta < 0 && sheetList.scrollTop <= 0)
-      event.preventDefault();
-  }
-  function lock(list) {
-    sheetList = list;
-    for (const type of ["wheel", "touchmove"]) {
-      document.removeEventListener(type, refuse, true);
-      if (list) document.addEventListener(type, refuse, { capture: true, passive: false });
-    }
-    document.removeEventListener("touchstart", refuse, true);
-    if (list) document.addEventListener("touchstart", refuse, { capture: true, passive: true });
-  }
   function createSelect(config = {}) {
     const n3 = ++serial2, listId = "sh-select-list-" + n3, labelId = "sh-select-label-" + n3, valueId = "sh-select-value-" + n3, label = config.label ?? "", searchAbove = config.searchAbove ?? 8;
     const root = document.createElement("div");
@@ -809,7 +956,8 @@ var __semonUIShared = (() => {
     root.append(triggerRoot, pop, park);
     park.append(parts);
     let options = [], value = config.value ?? "", opened = null, query = "", active = null, typed = "", typedAt = 0, disposed = false;
-    let trigger = null, search = null, list = null, dialog = null, popClass = "", sizing = null;
+    let trigger = null, search = null, list = null, dialog = null, popClass = "", sizing = null, releaseSheet = () => {
+    };
     const shown = () => {
       const q3 = query.trim().toLowerCase();
       return q3 ? options.filter((o4) => o4.label.toLowerCase().includes(q3)) : options;
@@ -1014,7 +1162,7 @@ var __semonUIShared = (() => {
           ] }),
           head
         );
-        dialog.append(head, parts);
+        dialog.append(createSheetHandle(), head, parts);
         root.append(dialog);
         dialog.addEventListener("click", (event) => {
           if (event.target === dialog) close();
@@ -1023,14 +1171,11 @@ var __semonUIShared = (() => {
           if (opened && !dialog?.open) close();
         });
         dialog.showModal();
-        lock(list);
+        releaseSheet = holdModalSheet(dialog, list, () => close(!!dialog?.isConnected));
         try {
           history.pushState({ ...history.state, shSelect: n3 }, "");
           opened.entry = true;
           sheet = {
-            orphaned() {
-              close(false);
-            },
             popped() {
               if (opened) opened.entry = false;
               close();
@@ -1058,14 +1203,14 @@ var __semonUIShared = (() => {
       typed = "";
       active = null;
       if (was.sheet) {
+        releaseSheet();
         if (dialog?.open) dialog.close();
         if (dialog) {
-          const head = dialog.firstElementChild;
+          const head = dialog.querySelector(".sh-select-sheet-h");
           if (head) R(null, head);
           dialog.remove();
           dialog = null;
         }
-        lock(null);
         sheet = null;
         if (was.entry && history.state?.shSelect === n3) {
           swallow++;
@@ -1212,7 +1357,7 @@ var __semonUIShared = (() => {
       open: openList,
       close,
       focus() {
-        trigger?.focus();
+        trigger?.focus({ preventScroll: true });
       },
       destroy() {
         if (disposed) return;
@@ -1264,7 +1409,7 @@ var __semonUIShared = (() => {
         event.stopImmediatePropagation();
         return;
       }
-      if (sheet && !orphaned()) {
+      if (sheet) {
         event.stopImmediatePropagation();
         sheet.popped();
       }
@@ -1679,6 +1824,188 @@ globalThis.__semonUIShared = __semonUIShared;
   var isValidElement = globalThis.__semonUIShared.preact.isValidElement;
   var toChildArray = globalThis.__semonUIShared.preact.toChildArray;
 
+  // src/lib/sheetDrag.ts
+  var stateKey = /* @__PURE__ */ Symbol.for("semon.ui.sheetState.v1");
+  var states = globalThis[stateKey] ??= /* @__PURE__ */ new WeakMap();
+  function createSheetHandle() {
+    const handle = document.createElement("div");
+    handle.setAttribute("data-ui-sheet-handle", "");
+    handle.setAttribute("aria-hidden", "true");
+    handle.append(document.createElement("span"));
+    return handle;
+  }
+  function holdModalSheet(dialog, body, close, draggable = true) {
+    const state = states.get(document) ?? {
+      modals: [],
+      serial: 0,
+      locks: 0,
+      scroll: [0, 0]
+    };
+    states.set(document, state);
+    const { modals } = state;
+    const phone = window.matchMedia("(max-width: 760px)");
+    let mobile = false;
+    let geometry = null;
+    const name = "semon-sheet-" + ++state.serial;
+    modals.push(dialog);
+    let gesture = null;
+    let distance = 0, suppressUntil = 0, touchAt = -Infinity, disposed = false;
+    function unlock() {
+      if (!geometry) return;
+      document.adoptedStyleSheets = document.adoptedStyleSheets.filter((item) => item !== geometry);
+      geometry = null;
+      dialog.classList.remove(name);
+      if (--state.locks === 0) {
+        document.documentElement.classList.remove("ui-sheet-open");
+        window.scrollTo(...state.scroll);
+      }
+    }
+    function resize() {
+      gesture = null;
+      distance = suppressUntil = 0;
+      dialog.removeAttribute("data-ui-sheet-settling");
+      mobile = draggable && phone.matches;
+      if (mobile && !geometry) {
+        geometry = new CSSStyleSheet();
+        document.adoptedStyleSheets = [...document.adoptedStyleSheets, geometry];
+        dialog.classList.add(name);
+        if (state.locks++ === 0) {
+          state.scroll = [window.scrollX, window.scrollY];
+          document.documentElement.classList.add("ui-sheet-open");
+        }
+      } else if (!mobile) unlock();
+      translate(0);
+    }
+    resize();
+    phone.addEventListener?.("change", resize);
+    function translate(y) {
+      distance = Number.isFinite(y) ? Math.max(0, Math.min(y, 1e5)) : 0;
+      geometry?.replaceSync("." + name + "{transform:translateY(" + distance + "px)}");
+    }
+    function current2() {
+      if (!dialog.isConnected || !dialog.open) {
+        close();
+        release();
+        return false;
+      }
+      return modals.at(-1) === dialog;
+    }
+    function canScroll(target, delta) {
+      if (!target || !body.contains(target)) return false;
+      for (let node = target; node; node = node.parentElement) {
+        if (node === body || /^(auto|scroll|overlay)$/.test(getComputedStyle(node).overflowY)) {
+          const room = node.scrollHeight - node.clientHeight;
+          if (room > 1 && (delta < 0 ? node.scrollTop > 0 : node.scrollTop < room - 1)) return true;
+        }
+        if (node === body) break;
+      }
+      return false;
+    }
+    function boundary(event, delta, target) {
+      if (!canScroll(target, delta) && event.cancelable) event.preventDefault();
+    }
+    function input(event) {
+      if (!current2()) return;
+      const target = event.target instanceof Element ? event.target : null;
+      if (event.type === "wheel") {
+        boundary(event, event.deltaY, target);
+        return;
+      }
+      const touch = event.type.startsWith("touch"), pointer = event.type.startsWith("pointer"), source = touch ? "touch" : pointer ? "pointer" : "mouse", point = touch ? event.touches[0] ?? event.changedTouches[0] : event, id = pointer ? event.pointerId : touch ? point?.identifier ?? 0 : 0, start = /down$|start$/.test(event.type), end = /up$|end$|cancel$/.test(event.type), now = performance.now();
+      if (touch) touchAt = now;
+      if (touch && event.touches.length > 1) {
+        gesture = null;
+        translate(0);
+        return;
+      }
+      if (!point) return;
+      if (start) {
+        if (!touch && event.button !== 0) return;
+        if (source === "mouse" && (gesture || now - touchAt < 500)) return;
+        if (pointer && gesture?.source === "touch") return;
+        suppressUntil = 0;
+        const handle = target?.closest("[data-ui-sheet-handle]");
+        const inside = !!target && body.contains(target);
+        gesture = {
+          source,
+          id,
+          start: point.clientY,
+          x: point.clientX,
+          handle: !!handle,
+          y: point.clientY,
+          at: now,
+          body: inside,
+          eligible: mobile && !!target && target !== dialog && dialog.contains(target) && (!!handle || body.scrollTop <= 0 && !canScroll(target, -1) && !target.closest("button, input, textarea, select, a, [contenteditable]"))
+        };
+        dialog.removeAttribute("data-ui-sheet-settling");
+        return;
+      }
+      if (!gesture || gesture.source !== source || gesture.id !== id) return;
+      if (end) {
+        const dismiss = !event.type.endsWith("cancel") && (distance > Math.max(60, dialog.getBoundingClientRect().height * 0.48) || distance > 60 && distance / Math.max(1, now - gesture.at) > 0.8);
+        if (distance > 3 && !event.type.endsWith("cancel")) {
+          suppressUntil = now + 500;
+        }
+        gesture = null;
+        if (!window.matchMedia("(prefers-reduced-motion: reduce)").matches)
+          dialog.setAttribute("data-ui-sheet-settling", "");
+        translate(0);
+        if (dismiss) close();
+        return;
+      }
+      const delta = gesture.y - point.clientY;
+      gesture.y = point.clientY;
+      if (gesture.eligible && (!gesture.body || distance > 0 || body.scrollTop <= 0)) {
+        const dy = point.clientY - gesture.start;
+        const dx = point.clientX - gesture.x;
+        if (distance > 0 || dy > 0 && (gesture.handle || dy >= 6 && Math.abs(dy) > Math.abs(dx) && !canScroll(target, delta))) {
+          if (event.cancelable) event.preventDefault();
+          translate(dy);
+          return;
+        }
+      }
+      if (!gesture.handle && (Math.abs(point.clientY - gesture.start) < 6 || Math.abs(point.clientY - gesture.start) <= Math.abs(point.clientX - gesture.x)))
+        return;
+      boundary(event, delta, target);
+    }
+    function click(event) {
+      if (performance.now() < suppressUntil && event.detail !== 0) {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        suppressUntil = 0;
+      }
+    }
+    const types = [
+      "wheel",
+      "touchstart",
+      "touchmove",
+      "touchend",
+      "touchcancel",
+      "pointerdown",
+      "pointermove",
+      "pointerup",
+      "pointercancel",
+      "mousedown",
+      "mousemove",
+      "mouseup"
+    ];
+    for (const type of types)
+      document.addEventListener(type, input, { capture: true, passive: false });
+    dialog.addEventListener("click", click, true);
+    function release() {
+      if (disposed) return;
+      disposed = true;
+      for (const type of types) document.removeEventListener(type, input, true);
+      dialog.removeEventListener("click", click, true);
+      modals.splice(modals.indexOf(dialog), 1);
+      gesture = null;
+      phone.removeEventListener?.("change", resize);
+      dialog.removeAttribute("data-ui-sheet-settling");
+      unlock();
+    }
+    return release;
+  }
+
   // shared-preact:preact/jsx-runtime
   var Fragment2 = globalThis.__semonUIShared.jsxRuntime.Fragment;
   var jsx = globalThis.__semonUIShared.jsxRuntime.jsx;
@@ -1718,7 +2045,8 @@ globalThis.__semonUIShared = __semonUIShared;
     const body = document.createElement("div");
     body.className = "panel-b";
     body.tabIndex = -1;
-    let disposed = false, shown = false;
+    let disposed = false, shown = false, release = () => {
+    };
     const close = () => {
       if (!disposed && dialog.open) destroy();
     };
@@ -1727,18 +2055,9 @@ globalThis.__semonUIShared = __semonUIShared;
       close();
     };
     render(/* @__PURE__ */ jsx(PanelHeader, { heading: options2.title, sub: options2.sub, close }), header);
+    if (!dialog.classList.contains("full")) dialog.append(createSheetHandle());
     dialog.append(header, body);
     document.body.append(dialog);
-    const hold = (event) => {
-      if (!dialog.isConnected) {
-        destroy();
-        return;
-      }
-      if (!dialog.open) return;
-      if (event.target instanceof Element && event.target.closest("dialog") !== dialog) return;
-      if (!(event.target instanceof Node) || !body.contains(event.target) || body.scrollHeight <= body.clientHeight + 1)
-        event.preventDefault();
-    };
     const backdrop = (event) => {
       if (event.target === dialog) close();
     };
@@ -1748,8 +2067,7 @@ globalThis.__semonUIShared = __semonUIShared;
       dialog.removeEventListener("click", backdrop);
       dialog.removeEventListener("cancel", cancel);
       dialog.removeEventListener("close", destroy);
-      for (const type of ["wheel", "touchmove"])
-        document.removeEventListener(type, hold, { capture: true });
+      release();
       if (dialog.open) dialog.close();
       render(null, header);
       dialog.remove();
@@ -1766,8 +2084,7 @@ globalThis.__semonUIShared = __semonUIShared;
         if (disposed || shown || !dialog.isConnected) return;
         dialog.showModal();
         shown = true;
-        for (const type of ["wheel", "touchmove"])
-          document.addEventListener(type, hold, { capture: true, passive: false });
+        release = holdModalSheet(dialog, body, close, !dialog.classList.contains("full"));
         body.focus({ preventScroll: true });
         host.opened();
       }
@@ -2074,6 +2391,28 @@ globalThis.__semonUIShared = __semonUIShared;
       }
       if (!disposed && button.isConnected) copied(button);
     });
+    const sheets = /* @__PURE__ */ new Map();
+    function openDialog(dialog) {
+      const trigger = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      sheets.get(dialog)?.();
+      dialogs.add(dialog);
+      dialog.showModal();
+      if (!dialog.matches(".sheet")) return;
+      const handle = createSheetHandle();
+      dialog.prepend(handle);
+      const release = holdModalSheet(dialog, dialog, () => closeDialog(dialog));
+      sheets.set(dialog, () => {
+        release();
+        handle.remove();
+        sheets.delete(dialog);
+        trigger?.focus({ preventScroll: true });
+      });
+      dialog.querySelector("[data-close]")?.focus({ preventScroll: true });
+    }
+    function closeDialog(dialog) {
+      if (dialog.open) dialog.close();
+      sheets.get(dialog)?.();
+    }
     const waitingForms = /* @__PURE__ */ new WeakMap();
     let submittingConfirmed = null;
     effects.listen(document, "submit", (event) => {
@@ -2085,8 +2424,7 @@ globalThis.__semonUIShared = __semonUIShared;
       event.preventDefault();
       waitingForms.set(dialog, form);
       if (!dialog.open) {
-        dialogs.add(dialog);
-        dialog.showModal();
+        openDialog(dialog);
       }
     });
     function submitConfirmed(form) {
@@ -2105,14 +2443,14 @@ globalThis.__semonUIShared = __semonUIShared;
       if (openButton) {
         const dialog2 = document.getElementById(openButton.dataset.open ?? "");
         if (dialog2 instanceof HTMLDialogElement && !dialog2.open) {
-          dialogs.add(dialog2);
-          dialog2.showModal?.();
+          openDialog(dialog2);
         }
         return;
       }
       const closeButton = target?.closest?.("[data-close]");
       if (closeButton) {
-        closeButton.closest("dialog")?.close();
+        const dialog2 = closeButton.closest("dialog");
+        if (dialog2) closeDialog(dialog2);
         return;
       }
       const dialog = target?.closest?.("dialog");
@@ -2120,7 +2458,7 @@ globalThis.__semonUIShared = __semonUIShared;
         if (event.clientX === 0 && event.clientY === 0) return;
         const box = dialog.getBoundingClientRect();
         if (event.clientX < box.left || event.clientX > box.right || event.clientY < box.top || event.clientY > box.bottom)
-          dialog.close();
+          closeDialog(dialog);
         return;
       }
       const button = target?.closest?.("button");
@@ -2132,12 +2470,25 @@ globalThis.__semonUIShared = __semonUIShared;
       if (button.value === "confirm") {
         event.preventDefault();
         parentDialog.close("confirm");
+        sheets.get(parentDialog)?.();
         if (form) submitConfirmed(form);
       } else {
         event.preventDefault();
         parentDialog.close("cancel");
+        sheets.get(parentDialog)?.();
       }
     });
+    effects.listen(
+      document,
+      "cancel",
+      (event) => {
+        if (event.target instanceof HTMLDialogElement && sheets.has(event.target)) {
+          event.preventDefault();
+          closeDialog(event.target);
+        }
+      },
+      true
+    );
     effects.listen(
       document,
       "close",
@@ -2145,6 +2496,7 @@ globalThis.__semonUIShared = __semonUIShared;
         if (event.target instanceof HTMLDialogElement && !event.target.open) {
           waitingForms.delete(event.target);
           dialogs.delete(event.target);
+          sheets.get(event.target)?.();
         }
       },
       true
@@ -2242,7 +2594,7 @@ globalThis.__semonUIShared = __semonUIShared;
         releaseChrome();
         for (const dialog of dialogs) {
           waitingForms.delete(dialog);
-          if (dialog.open) dialog.close();
+          closeDialog(dialog);
         }
         dialogs.clear();
         if (current === controller) current = null;

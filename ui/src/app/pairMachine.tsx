@@ -89,7 +89,7 @@ export function openPairMachine(
         window.clearInterval(timer);
         render(null, panel.body);
         host.closed(owner);
-        if (trigger.isConnected) trigger.focus();
+        if (trigger.isConnected) trigger.focus({ preventScroll: true });
       },
     },
   );

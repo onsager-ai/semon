@@ -1,4 +1,5 @@
 import { render } from 'preact';
+import { holdModalSheet } from './sheetDrag';
 
 export interface FacetOption {
   value: string;
@@ -66,36 +67,20 @@ export function createFacetChrome(host: FacetHost): FacetChrome {
   const selects = new Map<string, FacetSelect>();
   let trigger: HTMLButtonElement | null = null,
     disposed = false,
-    opened = false;
-  function release() {
-    for (const type of ['wheel', 'touchmove'])
-      document.removeEventListener(type, hold, { capture: true });
-  }
-  function hold(event: Event) {
-    if (!dialog?.isConnected || !dialog.open) {
-      release();
-      if (opened && dialog) {
-        opened = false;
-        host.closed(dialog, 'destroyed');
-      }
-      return;
-    }
-    const target = event.target;
-    if (
-      target instanceof Element &&
-      (target.closest('.sh-select-list') ||
-        (body && body.contains(target) && body.scrollHeight > body.clientHeight + 1))
-    )
-      return;
-    event.preventDefault();
-  }
+    opened = false,
+    release = () => {};
   function open() {
     if (disposed || opened || !element.isConnected || !dialog || !host.canOpen()) return;
     host.opened(dialog);
     opened = true;
     dialog.showModal();
-    for (const type of ['wheel', 'touchmove'])
-      document.addEventListener(type, hold, { capture: true, passive: false });
+    release = holdModalSheet(dialog, body!, () => {
+      if (dialog && !dialog.isConnected && opened) {
+        opened = false;
+        host.closed(dialog, 'destroyed');
+      }
+      close();
+    });
     selects.values().next().value?.focus();
   }
   function close() {
@@ -123,10 +108,10 @@ export function createFacetChrome(host: FacetHost): FacetChrome {
       last = controls.at(-1);
     if (event.shiftKey && document.activeElement === first) {
       event.preventDefault();
-      last?.focus();
+      last?.focus({ preventScroll: true });
     } else if (!event.shiftKey && document.activeElement === last) {
       event.preventDefault();
-      first?.focus();
+      first?.focus({ preventScroll: true });
     }
   }
   return {
@@ -204,6 +189,9 @@ export function createFacetChrome(host: FacetHost): FacetChrome {
             onClick={backdrop}
             onKeyDown={tab}
           >
+            <div data-ui-sheet-handle="" aria-hidden="true">
+              <span />
+            </div>
             <div class="vh">
               <div class="vt">
                 <span>Filter</span>

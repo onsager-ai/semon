@@ -255,7 +255,6 @@ dialog.panel::backdrop { background: color-mix(in srgb, #000 40%, transparent); 
   dialog.panel { position: fixed; inset: auto 0 0; width: 100%; max-width: none; max-height: 88vh; max-height: 88dvh; margin: 0; border-radius: 16px 16px 0 0; border-bottom: 0; }
   dialog.panel.full { top: 0; height: 100%; max-height: none; border-radius: 0; }
   .panel-h { padding-top: calc(8px + env(safe-area-inset-top, 0px)); }
-  dialog.panel:not(.full) .panel-h::before { content: ""; position: absolute; top: 6px; left: 50%; width: 36px; height: 4px; margin-left: -18px; border-radius: 2px; background: var(--line-2); }
   dialog.panel:not(.full) .panel-h { position: relative; padding-top: 16px; }
   .panel-b { padding-bottom: calc(20px + env(safe-area-inset-bottom, 0px)); }
   .panel-foot { padding-bottom: calc(10px + env(safe-area-inset-bottom, 0px)); }
@@ -1009,7 +1008,7 @@ html .page a.analytics-session.ranked:any-link { text-decoration: none; }
   .analytics-range button, .analytics-measure button { min-width: 44px; }
   .session-foot button { min-height: 44px; }
   dialog.viewer.analytics-slice, dialog.viewer.kids-sheet, dialog.viewer.filters-sheet { position: fixed; inset: auto 0 0; width: 100%; height: auto; max-width: none; max-height: 84vh; max-height: 84dvh; margin: 0; border: 1px solid var(--line); border-radius: 16px 16px 0 0; box-shadow: 0 -12px 40px color-mix(in srgb, var(--ink) 18%, transparent); overflow: hidden; }
-  .analytics-slice .vh, .runs-sheet .vh, .kids-sheet .vh, .filters-sheet .vh { padding-top: calc(10px + env(safe-area-inset-top, 0px)); } .analytics-slice .vb, .runs-sheet .vb, .kids-sheet .vb { padding-bottom: calc(24px + env(safe-area-inset-bottom, 0px)); }
+  .analytics-slice .vh, .kids-sheet .vh, .filters-sheet .vh { padding-top: 16px; } .runs-sheet .vh { padding-top: calc(10px + env(safe-area-inset-top, 0px)); } .analytics-slice .vb, .runs-sheet .vb, .kids-sheet .vb { padding-bottom: calc(24px + env(safe-area-inset-bottom, 0px)); }
   .analytics-slice .vclose, .runs-sheet .vclose, .kids-sheet .vclose, .filters-sheet .vclose { width: 44px; height: 44px; }
 }
 html.viewer-open, html.viewer-open body { overflow: hidden; }

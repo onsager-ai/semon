@@ -33,7 +33,6 @@
 dialog.sh-select-sheet { overscroll-behavior: contain; position: fixed; inset: auto 0 0; box-sizing: border-box; width: 100%; max-width: none; max-height: min(80dvh, 640px); margin: 0; padding: 0; border: 0; border-top: 1px solid var(--line); border-radius: 16px 16px 0 0; background: var(--ground); color: var(--ink); overflow: hidden; }
 dialog.sh-select-sheet[open] { display: flex; flex-direction: column; }
 dialog.sh-select-sheet::backdrop { background: rgb(0 0 0 / .35); }
-dialog.sh-select-sheet::before { position: absolute; top: 8px; left: 50%; width: 36px; height: 4px; border-radius: 4px; background: var(--faint); content: ""; transform: translateX(-50%); }
 .sh-select-sheet-h { display: flex; flex: none; align-items: center; justify-content: space-between; gap: 8px; padding: 18px 6px 2px 16px; font-size: 16px; font-weight: 600; }
 .sh-select-close { display: grid; place-items: center; flex: none; width: 44px; height: 44px; border: 0; border-radius: 10px; background: transparent; color: var(--muted); cursor: pointer; }
 .sh-select-close svg { width: 20px; height: 20px; }
@@ -44,6 +43,19 @@ dialog.sh-select-sheet::before { position: absolute; top: 8px; left: 50%; width:
 .sh-select-sheet .sh-select-option-text { overflow: visible; text-overflow: clip; white-space: normal; overflow-wrap: anywhere; }
 .sh-select-sheet .sh-select-check { left: 14px; width: 16px; height: 16px; }
 .sh-select-sheet .sh-select-empty { padding: 14px 16px calc(14px + env(safe-area-inset-bottom, 0px)); font-size: 15px; }
+
+/* Lock the viewport only. Clipping the 100%-height body removes its overflowing
+   content from the document's scroll range and resets the page offset to zero. */
+html.ui-sheet-open { overflow: hidden; overscroll-behavior: none; }
+[data-ui-sheet-handle] { display: none; }
+@media (max-width: 760px) {
+  [data-ui-sheet-handle] { position: absolute; top: 0; left: 50%; z-index: 1; display: flex; justify-content: center; align-items: flex-start; width: 72px; height: 44px; min-height: 44px; margin: 0 0 0 -36px; padding: 6px 0 0; border: 0; border-radius: 8px; background: transparent; color: var(--ink); touch-action: none; cursor: grab; }
+  [data-ui-sheet-handle] > span { display: block; width: 36px; height: 4px; border-radius: 2px; background: var(--line-2); pointer-events: none; }
+  [data-ui-sheet-handle]:active { cursor: grabbing; }
+}
+@media (prefers-reduced-motion: no-preference) {
+  dialog[data-ui-sheet-settling] { transition: transform 160ms ease-out; }
+}
 
 @media (hover: hover) {
   .sh-select-trigger:hover { background: var(--hover); }

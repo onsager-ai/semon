@@ -2900,8 +2900,21 @@ for (const { width, colorScheme } of [
         assert.equal(scrollable, true, 'phone Filter fields share the scrollable .vb owner');
         assert.equal(
           await page.evaluate(() => {
-            const event = new Event('touchmove', { bubbles: true, cancelable: true });
-            document.querySelector('.filters-sheet .sh-select').dispatchEvent(event);
+            const target = document.querySelector('.filters-sheet .sh-select');
+            const touch = (y) => new Touch({ identifier: 1, target, clientY: y });
+            target.dispatchEvent(
+              new TouchEvent('touchstart', {
+                bubbles: true,
+                cancelable: true,
+                touches: [touch(100)],
+              }),
+            );
+            const event = new TouchEvent('touchmove', {
+              bubbles: true,
+              cancelable: true,
+              touches: [touch(76)],
+            });
+            target.dispatchEvent(event);
             return event.defaultPrevented;
           }),
           false,
@@ -2909,8 +2922,21 @@ for (const { width, colorScheme } of [
         );
         assert.equal(
           await page.evaluate(() => {
-            const event = new Event('touchmove', { bubbles: true, cancelable: true });
-            document.querySelector('.filters-sheet .vh').dispatchEvent(event);
+            const target = document.querySelector('.filters-sheet .vh');
+            const touch = (y) => new Touch({ identifier: 1, target, clientY: y });
+            target.dispatchEvent(
+              new TouchEvent('touchstart', {
+                bubbles: true,
+                cancelable: true,
+                touches: [touch(100)],
+              }),
+            );
+            const event = new TouchEvent('touchmove', {
+              bubbles: true,
+              cancelable: true,
+              touches: [touch(76)],
+            });
+            target.dispatchEvent(event);
             return event.defaultPrevented;
           }),
           true,

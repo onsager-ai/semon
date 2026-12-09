@@ -1,4 +1,5 @@
 import { render } from 'preact';
+import { createSheetHandle, holdModalSheet } from './sheetDrag';
 import { createMeasuredLayout } from './layout';
 export interface SelectOption {
   value: string;
@@ -46,52 +47,11 @@ function Icon({ path, className }: { path: string; className?: string }) {
   );
 }
 let serial = 0,
-  sheet: { popped(): void; orphaned(): void } | null = null,
+  sheet: { popped(): void } | null = null,
   pendingOpen: (() => void) | null = null,
   swallow = 0,
-  sheetList: HTMLElement | null = null,
-  touchY = 0,
   installed = false;
 const phone = () => window.matchMedia('(max-width: 760px)').matches;
-function orphaned() {
-  if (!sheetList || sheetList.isConnected) return false;
-  if (sheet) sheet.orphaned();
-  else lock(null);
-  return true;
-}
-function refuse(event: Event) {
-  if (orphaned() || !sheetList) return;
-  if (event instanceof TouchEvent && event.touches.length > 1) return;
-  if (event instanceof TouchEvent && event.type === 'touchstart') {
-    touchY = event.touches[0]?.clientY ?? 0;
-    return;
-  }
-  const nextTouchY = event instanceof TouchEvent ? (event.touches[0]?.clientY ?? touchY) : touchY;
-  const touchDelta = touchY - nextTouchY;
-  touchY = nextTouchY;
-  if (!(event.target instanceof Node) || !sheetList.contains(event.target)) {
-    event.preventDefault();
-    return;
-  }
-  const room = sheetList.scrollHeight - sheetList.clientHeight,
-    delta =
-      event instanceof WheelEvent ? event.deltaY : event instanceof TouchEvent ? touchDelta : 0;
-  if (
-    room <= 1 ||
-    (delta > 0 && sheetList.scrollTop >= room - 1) ||
-    (delta < 0 && sheetList.scrollTop <= 0)
-  )
-    event.preventDefault();
-}
-function lock(list: HTMLElement | null) {
-  sheetList = list;
-  for (const type of ['wheel', 'touchmove']) {
-    document.removeEventListener(type, refuse, true);
-    if (list) document.addEventListener(type, refuse, { capture: true, passive: false });
-  }
-  document.removeEventListener('touchstart', refuse, true);
-  if (list) document.addEventListener('touchstart', refuse, { capture: true, passive: true });
-}
 export function createSelect(config: SelectConfig = {}): SelectController {
   const n = ++serial,
     listId = 'sh-select-list-' + n,
@@ -127,7 +87,8 @@ export function createSelect(config: SelectConfig = {}): SelectController {
     list: HTMLDivElement | null = null,
     dialog: HTMLDialogElement | null = null,
     popClass = '',
-    sizing: number | null = null;
+    sizing: number | null = null,
+    releaseSheet = () => {};
   const shown = () => {
     const q = query.trim().toLowerCase();
     return q ? options.filter((o) => o.label.toLowerCase().includes(q)) : options;
@@ -341,7 +302,7 @@ export function createSelect(config: SelectConfig = {}): SelectController {
         </>,
         head,
       );
-      dialog.append(head, parts);
+      dialog.append(createSheetHandle(), head, parts);
       root.append(dialog);
       dialog.addEventListener('click', (event) => {
         if (event.target === dialog) close();
@@ -350,14 +311,11 @@ export function createSelect(config: SelectConfig = {}): SelectController {
         if (opened && !dialog?.open) close();
       });
       dialog.showModal();
-      lock(list);
+      releaseSheet = holdModalSheet(dialog, list!, () => close(!!dialog?.isConnected));
       try {
         history.pushState({ ...history.state, shSelect: n }, '');
         opened.entry = true;
         sheet = {
-          orphaned() {
-            close(false);
-          },
           popped() {
             if (opened) opened.entry = false;
             close();
@@ -384,14 +342,14 @@ export function createSelect(config: SelectConfig = {}): SelectController {
     typed = '';
     active = null;
     if (was.sheet) {
+      releaseSheet();
       if (dialog?.open) dialog.close();
       if (dialog) {
-        const head = dialog.firstElementChild;
+        const head = dialog.querySelector('.sh-select-sheet-h');
         if (head) render(null, head);
         dialog.remove();
         dialog = null;
       }
-      lock(null);
       sheet = null;
       if (was.entry && history.state?.shSelect === n) {
         swallow++;
@@ -552,7 +510,7 @@ export function createSelect(config: SelectConfig = {}): SelectController {
     open: openList,
     close,
     focus() {
-      trigger?.focus();
+      trigger?.focus({ preventScroll: true });
     },
     destroy() {
       if (disposed) return;
@@ -604,7 +562,7 @@ export function installSelect() {
       event.stopImmediatePropagation();
       return;
     }
-    if (sheet && !orphaned()) {
+    if (sheet) {
       event.stopImmediatePropagation();
       sheet.popped();
     }
