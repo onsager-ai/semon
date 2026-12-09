@@ -187,7 +187,10 @@ fn prefix(phrase: &[String]) -> String {
 }
 
 fn branch(corpus: Corpus, columns: &str) -> String {
-    let fts = corpus.fts();
+    branch_fts(corpus, corpus.fts(), columns)
+}
+
+fn branch_fts(corpus: Corpus, fts: &str, columns: &str) -> String {
     let scope = corpus.as_str();
     format!(
         "SELECT {columns} FROM {fts} JOIN documents d ON d.id={fts}.rowid
@@ -210,6 +213,10 @@ fn hit_branch(corpus: Corpus) -> String {
          bm25({fts}) AS score, snippet({fts}, 0, '', '', '…', 24) AS excerpt, d.source_key"
         ),
     )
+}
+
+fn memory_branch(columns: &str) -> String {
+    branch_fts(Corpus::Fleet, "documents_fleet_memory_fts", columns)
 }
 
 fn with_scope(scope: SearchScope, select: impl Fn(Corpus) -> String) -> String {
@@ -263,7 +270,8 @@ where
         |r| r.get(0),
     )?;
     let required = expectation.configured || policy_in_db;
-    let mut allow_memory = true;
+    let mut fleet_memory_ready = !required;
+    let mut owner_memory_ready = !required;
     if required {
         let fleet_ok = policy_scope_ready(&tx, "fleet", expectation.fleet_revision.as_deref())?;
         let owner_ok = if request.scope == SearchScope::FleetAndOwnerLog {
@@ -271,11 +279,13 @@ where
         } else {
             true
         };
-        if !fleet_ok || !owner_ok {
-            if request.scope == SearchScope::FleetAndOwnerLog || request.kind == Some("memory") {
-                return Err(io::Error::other("memory policy is unverified or unreconciled").into());
-            }
-            allow_memory = false;
+        fleet_memory_ready = fleet_ok;
+        owner_memory_ready = owner_ok;
+        if request.scope == SearchScope::FleetAndOwnerLog && !owner_ok {
+            return Err(io::Error::other("memory policy is unverified or unreconciled").into());
+        }
+        if request.kind == Some("memory") && !fleet_ok {
+            return Err(io::Error::other("memory policy is unverified or unreconciled").into());
         }
     }
     if request.scope == SearchScope::FleetAndOwnerLog {
@@ -299,11 +309,18 @@ where
     }
     let count = with_scope(request.scope, |corpus| {
         let mut sql = branch(corpus, "count(*) AS n");
-        if !allow_memory {
+        if (corpus == Corpus::Fleet && !fleet_memory_ready)
+            || (corpus == Corpus::OwnerLog && !owner_memory_ready)
+        {
             sql.push_str(" AND d.kind!='memory'");
         }
         sql
     });
+    let count = if fleet_memory_ready {
+        format!("{count} UNION ALL {}", memory_branch("count(*) AS n"))
+    } else {
+        count
+    };
     let total = tx.query_row(
         &format!("SELECT sum(n) FROM ({count})"),
         params![
@@ -319,11 +336,18 @@ where
     let hits = {
         let matches = with_scope(request.scope, |corpus| {
             let mut sql = hit_branch(corpus);
-            if !allow_memory {
+            if corpus == Corpus::Fleet && !fleet_memory_ready
+                || corpus == Corpus::OwnerLog && !owner_memory_ready
+            {
                 sql.push_str(" AND d.kind!='memory'");
             }
             sql
         });
+        let matches = if fleet_memory_ready {
+            format!("{matches} UNION ALL {}", hit_branch_memory())
+        } else {
+            matches
+        };
         let mut stmt = tx.prepare(&format!(
             "{matches} ORDER BY score ASC, authored_at_ms DESC NULLS LAST, source_key ASC LIMIT ?7"
         ))?;
@@ -355,12 +379,20 @@ where
         .collect::<rusqlite::Result<Vec<_>>>()?
     };
     let index_as_of = {
+        let memory_cursor_filter = match request.scope {
+            SearchScope::Fleet => {
+                format!("AND (source_kind!='memory' OR (scope='fleet' AND {fleet_memory_ready}))")
+            }
+            SearchScope::FleetAndOwnerLog => format!(
+                "AND (source_kind!='memory' OR (scope='fleet' AND {fleet_memory_ready}) OR (scope='owner_log' AND {owner_memory_ready}))"
+            ),
+        };
         let mut stmt = tx.prepare(&format!(
             "SELECT host, CASE WHEN count(*)=count(indexed_at_ms)
                THEN min(indexed_at_ms) END
              FROM source_cursors WHERE {} AND source_kind!='memory_policy' {} GROUP BY host ORDER BY host",
             request.scope.cursor_predicate(),
-            if allow_memory { "" } else { "AND source_kind!='memory'" },
+            memory_cursor_filter,
         ))?;
         stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
             .collect::<rusqlite::Result<BTreeMap<_, _>>>()?
@@ -371,6 +403,14 @@ where
         hits,
         index_as_of,
     })
+}
+
+fn hit_branch_memory() -> String {
+    branch_fts(
+        Corpus::Fleet,
+        "documents_fleet_memory_fts",
+        "d.id, d.kind, d.host, d.thread, d.repo, d.path_or_link, d.authored_at_ms, bm25(documents_fleet_memory_fts) AS score, snippet(documents_fleet_memory_fts, 0, '', '', '…', 24) AS excerpt, d.source_key",
+    )
 }
 
 fn policy_scope_ready(

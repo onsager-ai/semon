@@ -7,6 +7,8 @@ use crate::{
     text::{redact_metadata, sanitize_body},
 };
 
+pub const SCHEMA_VERSION: i64 = 3;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Corpus {
     Fleet,
@@ -25,6 +27,13 @@ impl Corpus {
         match self {
             Self::Fleet => "documents_fleet_fts",
             Self::OwnerLog => "documents_owner_log_fts",
+        }
+    }
+
+    pub(crate) fn fts_for_kind(self, kind: &str) -> &'static str {
+        match (self, kind) {
+            (Self::Fleet, "memory") => "documents_fleet_memory_fts",
+            _ => self.fts(),
         }
     }
 }
@@ -119,7 +128,7 @@ pub fn initialize(conn: &mut Connection) -> Result<()> {
         tx.execute_batch(include_str!("schema.sql"))?;
         // Ingestion progress is distinct from the fully applied watermark
         // exposed by source_cursors during a multi-batch replay.
-        tx.execute_batch(
+        tx.execute_batch(&format!(
             "CREATE TABLE transcript_progress (
                 source_id TEXT PRIMARY KEY,
                 origin TEXT NOT NULL,
@@ -127,8 +136,8 @@ pub fn initialize(conn: &mut Connection) -> Result<()> {
                 position TEXT NOT NULL
             ) STRICT;
             CREATE INDEX transcript_carrier ON transcript_progress(carrier);
-            PRAGMA user_version = 2;",
-        )?;
+            PRAGMA user_version = {SCHEMA_VERSION};"
+        ))?;
     } else {
         verify_schema(version)?;
     }
@@ -137,7 +146,7 @@ pub fn initialize(conn: &mut Connection) -> Result<()> {
 }
 
 fn verify_schema(version: i64) -> io::Result<()> {
-    if version == 2 {
+    if version == SCHEMA_VERSION {
         Ok(())
     } else {
         Err(io::Error::other(
@@ -230,15 +239,28 @@ pub(crate) fn delete_source(
     id: &str,
     corpus: Corpus,
 ) -> rusqlite::Result<()> {
+    let exclude_fleet_memory = if corpus == Corpus::Fleet {
+        " AND kind!='memory'"
+    } else {
+        ""
+    };
     tx.execute(
         &format!(
             "DELETE FROM {} WHERE rowid IN (
-            SELECT id FROM documents WHERE source_id=?1 AND scope=?2
+            SELECT id FROM documents WHERE source_id=?1 AND scope=?2{exclude_fleet_memory}
         )",
             corpus.fts()
         ),
         params![id, corpus.as_str()],
     )?;
+    if corpus == Corpus::Fleet {
+        tx.execute(
+            "DELETE FROM documents_fleet_memory_fts WHERE rowid IN (
+             SELECT id FROM documents WHERE source_id=?1 AND scope=?2 AND kind='memory'
+            )",
+            params![id, corpus.as_str()],
+        )?;
+    }
     tx.execute(
         "DELETE FROM documents WHERE source_id=?1 AND scope=?2",
         params![id, corpus.as_str()],
@@ -247,21 +269,21 @@ pub(crate) fn delete_source(
 }
 
 fn remove_old_fts(tx: &Transaction<'_>, key: &str) -> rusqlite::Result<()> {
-    let old: Option<(i64, String)> = tx
+    let old: Option<(i64, String, String)> = tx
         .query_row(
-            "SELECT id, scope FROM documents WHERE source_key=?1",
+            "SELECT id, scope, kind FROM documents WHERE source_key=?1",
             [key],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional()?;
-    if let Some((id, scope)) = old {
+    if let Some((id, scope, kind)) = old {
         let corpus = if scope == "fleet" {
             Corpus::Fleet
         } else {
             Corpus::OwnerLog
         };
         tx.execute(
-            &format!("DELETE FROM {} WHERE rowid=?1", corpus.fts()),
+            &format!("DELETE FROM {} WHERE rowid=?1", corpus.fts_for_kind(&kind)),
             [id],
         )?;
     }
@@ -308,10 +330,13 @@ pub(crate) fn upsert(
     tx.execute(
         &format!(
             "INSERT INTO {} (rowid, text) VALUES (?1, ?2)",
-            cursor.corpus.fts()
+            cursor.corpus.fts_for_kind(doc.kind)
         ),
         params![id, text],
     )?;
+    if cursor.corpus == Corpus::Fleet && doc.kind == "memory" {
+        tx.execute("DELETE FROM documents_fleet_fts WHERE rowid=?1", [id])?;
+    }
     Ok(())
 }
 

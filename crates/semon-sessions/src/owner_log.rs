@@ -232,14 +232,14 @@ pub fn read_private_json_in_private_dir<T: serde::de::DeserializeOwned>(
     {
         use std::{
             ffi::CString,
-            os::fd::{AsRawFd, FromRawFd},
-            os::unix::fs::{MetadataExt, OpenOptionsExt},
-            path::PathBuf,
+            os::fd::{AsRawFd, FromRawFd, OwnedFd},
+            os::unix::fs::MetadataExt,
         };
         let name = CString::new(name.as_encoded_bytes())
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid config filename"))?;
         #[cfg(target_os = "macos")]
         let parent = {
+            use std::path::PathBuf;
             let text = parent.to_string_lossy();
             if text == "/tmp"
                 || text.starts_with("/tmp/")
@@ -251,36 +251,54 @@ pub fn read_private_json_in_private_dir<T: serde::de::DeserializeOwned>(
                 parent.to_path_buf()
             }
         };
-        let mut current = PathBuf::new();
-        for component in parent.components() {
-            match component {
-                std::path::Component::RootDir | std::path::Component::Prefix(_) => {
-                    current.push(component.as_os_str())
-                }
-                std::path::Component::CurDir => {}
-                std::path::Component::Normal(part) => {
-                    current.push(part);
-                    let md = fs::symlink_metadata(&current)?;
-                    if md.file_type().is_symlink() || !md.is_dir() {
-                        return Err(io::Error::new(
-                            io::ErrorKind::PermissionDenied,
-                            "config parent contains a symlink or non-directory",
-                        ));
-                    }
-                }
-                std::path::Component::ParentDir => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "parent component in config path",
-                    ));
-                }
-            }
+        if parent
+            .components()
+            .any(|c| c == std::path::Component::ParentDir)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "parent component in config path",
+            ));
         }
-        let mut options = OpenOptions::new();
-        options.read(true).custom_flags(
-            libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_NONBLOCK | libc::O_CLOEXEC,
-        );
-        let dir = options.open(parent)?;
+        let root = if parent.is_absolute() { "/" } else { "." };
+        let root = CString::new(root).expect("static path");
+        let root_fd = unsafe {
+            libc::open(
+                root.as_ptr(),
+                libc::O_RDONLY
+                    | libc::O_DIRECTORY
+                    | libc::O_NOFOLLOW
+                    | libc::O_NONBLOCK
+                    | libc::O_CLOEXEC,
+            )
+        };
+        if root_fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut dir = unsafe { OwnedFd::from_raw_fd(root_fd) };
+        for component in parent.components() {
+            let std::path::Component::Normal(part) = component else {
+                continue;
+            };
+            let part = CString::new(part.as_encoded_bytes())
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid config path"))?;
+            let fd = unsafe {
+                libc::openat(
+                    dir.as_raw_fd(),
+                    part.as_ptr(),
+                    libc::O_RDONLY
+                        | libc::O_DIRECTORY
+                        | libc::O_NOFOLLOW
+                        | libc::O_NONBLOCK
+                        | libc::O_CLOEXEC,
+                )
+            };
+            if fd < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            dir = unsafe { OwnedFd::from_raw_fd(fd) };
+        }
+        let dir = fs::File::from(dir);
         let dir_md = dir.metadata()?;
         if !dir_md.is_dir()
             || dir_md.uid() != unsafe { libc::geteuid() }

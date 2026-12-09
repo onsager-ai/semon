@@ -432,24 +432,45 @@ fn index_with_policy(
         let snapshot = machine_dir
             .as_ref()
             .ok_or_else(|| invalid("received memory root is not configured"))
-            .and_then(|dir| received_snapshot(&dir.join("memory"), &projects));
+            .and_then(|dir| {
+                received_snapshot_scoped(&dir.join("memory"), &projects, |path| {
+                    policy.classify(&machine, path)
+                })
+            });
         match snapshot {
-            Ok((docs, revision)) => {
-                report.indexed += docs
-                    .values()
-                    .filter(|doc| policy.classify(&machine, &doc.path).is_some())
-                    .count();
+            Ok(mut snapshot) => {
+                let mut docs = BTreeMap::new();
+                let mut unavailable_scopes = BTreeSet::new();
+                for corpus in [Corpus::Fleet, Corpus::OwnerLog] {
+                    let result = if corpus == Corpus::Fleet {
+                        &mut snapshot.fleet
+                    } else {
+                        &mut snapshot.owner
+                    };
+                    match std::mem::replace(result, Err(invalid("scope snapshot consumed"))) {
+                        Ok(scope_docs) => {
+                            report.indexed += scope_docs.len();
+                            docs.extend(scope_docs);
+                        }
+                        Err(_) => {
+                            if policy.effective_scopes(&machine).contains(&corpus) {
+                                unavailable_scopes.insert(corpus);
+                                report.unavailable += 1;
+                            }
+                        }
+                    }
+                }
                 let fleet_revision = scope_revision(
                     docs.values()
                         .filter(|doc| policy.classify(&machine, &doc.path) == Some(Corpus::Fleet)),
-                    &revision,
+                    &snapshot.redactor,
                     &policy.origin_scope_digest(&machine, Corpus::Fleet),
                 );
                 let owner_revision = scope_revision(
                     docs.values().filter(|doc| {
                         policy.classify(&machine, &doc.path) == Some(Corpus::OwnerLog)
                     }),
-                    &revision,
+                    &snapshot.redactor,
                     &policy.origin_scope_digest(&machine, Corpus::OwnerLog),
                 );
                 reconcile_policy(
@@ -463,6 +484,7 @@ fn index_with_policy(
                     (&fleet_revision, &owner_revision),
                     docs,
                     policy,
+                    &unavailable_scopes,
                 )?;
             }
             Err(_) => {
@@ -610,26 +632,41 @@ fn mark_configured_unavailable(
     tx.commit()
 }
 
-fn set_unavailable(conn: &Connection, id: &str, host: &str, scope: &str) -> rusqlite::Result<()> {
+fn set_unavailable(
+    conn: &rusqlite::Transaction<'_>,
+    id: &str,
+    host: &str,
+    scope: &str,
+) -> rusqlite::Result<()> {
     let corpus = if scope == "owner_log" {
         "owner_log"
     } else {
         "fleet"
     };
-    conn.execute("INSERT INTO source_cursors (source_id,host,source_kind,scope,state,received_cursor,received_at_ms) VALUES (?1,?2,'memory',?3,'unavailable',NULL,NULL) ON CONFLICT(source_id,scope) DO UPDATE SET state='unavailable',host=excluded.host,received_cursor=NULL,received_at_ms=NULL", params![id, redact_metadata(host), corpus])?;
+    conn.execute("INSERT INTO source_cursors (source_id,host,source_kind,scope,state,received_cursor,received_at_ms,indexed_cursor,indexed_at_ms) VALUES (?1,?2,'memory',?3,'unavailable',NULL,NULL,NULL,NULL) ON CONFLICT(source_id,scope) DO UPDATE SET state='unavailable',host=excluded.host,received_cursor=NULL,received_at_ms=NULL,indexed_cursor=NULL,indexed_at_ms=NULL", params![id, redact_metadata(host), corpus])?;
+    schema::delete_source(
+        conn,
+        id,
+        if scope == "owner_log" {
+            Corpus::OwnerLog
+        } else {
+            Corpus::Fleet
+        },
+    )?;
     Ok(())
 }
 
 fn policy_unavailable(conn: &mut Connection) -> rusqlite::Result<()> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let ids = {
-        let mut stmt =
-            tx.prepare("SELECT DISTINCT source_id FROM source_cursors WHERE source_kind='memory'")?;
+        let mut stmt = tx.prepare("SELECT source_id FROM source_cursors WHERE source_kind='memory' UNION SELECT DISTINCT source_id FROM documents WHERE kind='memory'")?;
         stmt.query_map([], |r| r.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?
     };
     for id in ids {
-        tx.execute("UPDATE source_cursors SET state='unavailable',received_cursor=NULL,received_at_ms=NULL WHERE source_id=?1 AND source_kind='memory'", [&id])?;
+        schema::delete_source(&tx, &id, Corpus::Fleet)?;
+        schema::delete_source(&tx, &id, Corpus::OwnerLog)?;
+        tx.execute("UPDATE source_cursors SET state='unavailable',received_cursor=NULL,received_at_ms=NULL,indexed_cursor=NULL,indexed_at_ms=NULL WHERE source_id=?1 AND source_kind='memory'", [&id])?;
     }
     tx.execute("INSERT INTO source_cursors (source_id,host,source_kind,scope,state,received_cursor,received_at_ms,indexed_cursor,indexed_at_ms) VALUES ('memory:policy','memory-policy','memory_policy','fleet','unavailable',NULL,NULL,NULL,NULL) ON CONFLICT(source_id,scope) DO UPDATE SET state='unavailable',received_cursor=NULL,received_at_ms=NULL,indexed_cursor=NULL,indexed_at_ms=NULL", [])?;
     tx.execute("INSERT INTO source_cursors (source_id,host,source_kind,scope,state,received_cursor,received_at_ms,indexed_cursor,indexed_at_ms) VALUES ('memory:policy','memory-policy','memory_policy','owner_log','unavailable',NULL,NULL,NULL,NULL) ON CONFLICT(source_id,scope) DO UPDATE SET state='unavailable',received_cursor=NULL,received_at_ms=NULL,indexed_cursor=NULL,indexed_at_ms=NULL", [])?;
@@ -681,6 +718,7 @@ fn reconcile_policy(
     revisions: (&str, &str),
     docs: BTreeMap<String, FileDoc>,
     policy: &MemoryPolicy,
+    unavailable_scopes: &BTreeSet<Corpus>,
 ) -> Result<()> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let now = epoch_ms(SystemTime::now());
@@ -697,6 +735,10 @@ fn reconcile_policy(
         (Corpus::Fleet, revisions.0),
         (Corpus::OwnerLog, revisions.1),
     ] {
+        if unavailable_scopes.contains(&corpus) {
+            set_unavailable(&tx, source.id, source.host, corpus.as_str())?;
+            continue;
+        }
         if !scopes.contains(&corpus) {
             schema::delete_source(&tx, source.id, corpus)?;
             tx.execute("DELETE FROM source_cursors WHERE source_id=?1 AND scope=?2 AND source_kind='memory'", params![source.id, corpus.as_str()])?;
@@ -845,6 +887,84 @@ fn received_snapshot(
     Ok((docs, redactor))
 }
 
+struct ScopeSnapshot {
+    redactor: String,
+    fleet: io::Result<BTreeMap<String, FileDoc>>,
+    owner: io::Result<BTreeMap<String, FileDoc>>,
+}
+
+fn received_snapshot_scoped(
+    dir: &Path,
+    projects: &BTreeSet<String>,
+    classify: impl Fn(&str) -> Option<Corpus>,
+) -> io::Result<ScopeSnapshot> {
+    let bytes = read_secure(&dir.join("manifest.json"), MAX_MANIFEST)?;
+    let manifest: Manifest = serde_json::from_slice(&bytes).map_err(invalid)?;
+    if manifest.version != 1
+        || manifest.redactor_version != 1
+        || manifest.generated_at.trim().is_empty()
+        || chrono::DateTime::parse_from_rfc3339(&manifest.generated_at).is_err()
+    {
+        return Err(invalid("invalid manifest metadata"));
+    }
+    let mut seen = BTreeSet::new();
+    for entry in &manifest.entries {
+        if !valid_path(&entry.path) || !seen.insert(entry.path.clone()) {
+            return Err(invalid("invalid manifest entry"));
+        }
+    }
+    let mut fleet = BTreeMap::new();
+    let mut owner = BTreeMap::new();
+    let mut fleet_error = None;
+    let mut owner_error = None;
+    for entry in manifest.entries {
+        if !projects.contains(entry.path.split('/').nth(1).unwrap_or_default()) {
+            continue;
+        }
+        let Some(corpus) = classify(&entry.path) else {
+            continue;
+        };
+        if !valid_sha(&entry.sha256) || entry.bytes > MAX_FILE || entry.mtime_ms < 0 {
+            let error = invalid("invalid manifest entry");
+            match corpus {
+                Corpus::Fleet => fleet_error = Some(error),
+                Corpus::OwnerLog => owner_error = Some(error),
+            }
+            continue;
+        }
+        let result = read_secure(&dir.join(&entry.path), MAX_FILE).and_then(|file| {
+            if file.len() as u64 != entry.bytes
+                || hex::encode(Sha256::digest(&file)) != entry.sha256
+            {
+                return Err(invalid("memory file digest mismatch"));
+            }
+            let body = String::from_utf8(file).map_err(invalid)?;
+            Ok(FileDoc {
+                path: entry.path.clone(),
+                body,
+                digest: entry.sha256.clone(),
+                bytes: entry.bytes,
+                mtime_ms: entry.mtime_ms,
+            })
+        });
+        match (corpus, result) {
+            (Corpus::Fleet, Ok(doc)) => {
+                fleet.insert(entry.path, doc);
+            }
+            (Corpus::OwnerLog, Ok(doc)) => {
+                owner.insert(entry.path, doc);
+            }
+            (Corpus::Fleet, Err(error)) => fleet_error = Some(error),
+            (Corpus::OwnerLog, Err(error)) => owner_error = Some(error),
+        }
+    }
+    Ok(ScopeSnapshot {
+        redactor: manifest.redactor_version.to_string(),
+        fleet: fleet_error.map_or(Ok(fleet), Err),
+        owner: owner_error.map_or(Ok(owner), Err),
+    })
+}
+
 fn valid_sha(value: &str) -> bool {
     value.len() == 64
         && value
@@ -889,14 +1009,10 @@ fn received_hostname(dir: &Path) -> Option<String> {
     .then(|| redact_metadata(name))
 }
 
-fn unavailable(conn: &Connection, id: &str, host: &str) -> rusqlite::Result<()> {
-    conn.execute(
-        "INSERT INTO source_cursors (source_id, host, source_kind, scope, received_cursor, received_at_ms, indexed_cursor, indexed_at_ms, state)
-         VALUES (?1,?2,'memory','fleet',NULL,NULL,NULL,NULL,'unavailable')
-         ON CONFLICT(source_id, scope) DO UPDATE SET host=excluded.host, source_kind=excluded.source_kind,
-           state='unavailable', received_cursor=NULL, received_at_ms=NULL",
-        params![id, redact_metadata(host)],
-    )?;
+fn unavailable(conn: &mut Connection, id: &str, host: &str) -> rusqlite::Result<()> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    set_unavailable(&tx, id, host, "fleet")?;
+    tx.commit()?;
     Ok(())
 }
 

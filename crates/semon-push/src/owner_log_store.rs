@@ -87,6 +87,7 @@ impl Store {
                 return Err(rusqlite::Error::InvalidQuery);
             }
             db.execute_batch("PRAGMA synchronous=FULL")?;
+            db.execute_batch("PRAGMA recursive_triggers=ON")?;
             let schema = db.unchecked_transaction()?;
             schema.execute_batch(owner_log::OWNER_LOG_SCHEMA)?;
             schema.commit()?;

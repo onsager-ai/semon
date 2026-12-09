@@ -3,7 +3,8 @@
 **Status:** Phase 1 architecture review passed (with conditions below); revises [PR #922](https://github.com/onsager-ai/semon/pull/922) to put fleet search in the centralized Semon receiver and enforce owner-scope custody at its service boundary.
 
 The revision retains the SQLite STRICT schema and separate FTS5 corpora
-`documents_fleet_fts` and `documents_owner_log_fts`, v1 redaction of every
+`documents_fleet_fts`, `documents_fleet_memory_fts`, and
+`documents_owner_log_fts`, v1 redaction of every
 indexed byte before truncation, sealed transcript reads with
 `semon_sessions::sealed::LogFile`, and `--exclude-machine`. It also retains
 Claude Markdown memory with atomic `memory/manifest.json` tombstones, the
@@ -236,6 +237,10 @@ CREATE VIRTUAL TABLE documents_fleet_fts USING fts5(
     text, tokenize='unicode61', prefix='2 3'
 );
 
+CREATE VIRTUAL TABLE documents_fleet_memory_fts USING fts5(
+    text, tokenize='unicode61', prefix='2 3'
+);
+
 CREATE VIRTUAL TABLE documents_owner_log_fts USING fts5(
     text, tokenize='unicode61', prefix='2 3'
 );
@@ -251,6 +256,11 @@ or a committed message, memory or KB revision. Measure watermark times at
 receiver observation and retain the last fully applied watermark during
 partial replay. Reconcile changed source identities or invalid cursors before
 claiming coverage.
+
+The derived search database schema is version 3. Rebuild older derived indexes
+from retained authorized sources. Fleet transcripts and KB documents stay in
+`documents_fleet_fts`; Fleet memory uses `documents_fleet_memory_fts` so hidden
+or blocked memory rows cannot affect Fleet BM25 statistics.
 
 BM25 uses corpus-wide statistics. Keep the corpora physically separate and
 require `WHERE d.scope = 'fleet'` or `WHERE d.scope = 'owner_log'` on the
@@ -292,7 +302,7 @@ from redacted index text.
   results and base64 blobs. Use stable origin, harness, session, event and
   part identities, or qualified record locations where event IDs are absent.
 - **Owner log · Phase 2.** Read `owner_log_entries` in the receiver's
-  `owner-log.sqlite3` by local rowid on the same source generation and
+  `owner-log.sqlite3` by `entry_id` on the same source generation and
   identify documents by `entry_id`. Admit only `is_private = 0`. Reconcile
   privacy updates as well as inserts, removing excluded rows from FTS and
   re-admitting unmarked rows. Check file identity and SQLite `data_version`
@@ -389,3 +399,7 @@ authorized sources and leave source data in place.
   inside search asks. Before Phase 2, verify that agents cannot read either
   database or upstream owner-scope files. Validate privileged-memory source
   selection and origin custody before enabling that input.
+Memory policy revocation applies to requests that begin after the revocation
+transaction commits. In-flight queries authorized before commit complete against
+their pinned WAL snapshot. The receiver storage root is single-writer under
+`Receiver`'s exclusive store lock.

@@ -360,6 +360,7 @@ impl OwnerLogReader {
             )
             && (*mode == "ready" || *mode == "inc")
             && seq <= max_seq
+            && live_rev >= rev
             && (seq < max_seq || rev == live_rev)
         {
             incremental = true;
@@ -375,10 +376,9 @@ impl OwnerLogReader {
         let max_rows = options.batch_max_rows.max(1);
         let max_bytes = options.batch_max_bytes.max(1);
         let query_limit = i64::try_from(max_rows.saturating_add(1)).unwrap_or(i64::MAX);
-        let row_probe_limit = max_rows.saturating_add(1);
         let mut actions: Vec<(String, Option<OwnerLogRow>)> = Vec::new();
         let mut clear_existing = false;
-        let (cursor, caught_up);
+        let (mut cursor, mut caught_up);
         if incremental {
             let rows: Vec<(i64, String)> = {
                 let mut st=tx_source.prepare("SELECT seq,entry_id FROM owner_log_changelog WHERE seq>?1 AND seq<=?2 ORDER BY seq ASC LIMIT ?3")?;
@@ -415,98 +415,131 @@ impl OwnerLogReader {
                 .and_then(|(_, c)| c.as_deref())
                 .and_then(parse_cursor)
                 .filter(|f| {
-                    f.get("mode").map(String::as_str) == Some("backfill")
-                        && f.get("generation").map(String::as_str) == Some(generation.as_str())
+                    matches!(
+                        f.get("mode").map(String::as_str),
+                        Some("backfill" | "clearing")
+                    ) && f.get("generation").map(String::as_str) == Some(generation.as_str())
                         && f.get("instance").map(String::as_str) == Some(instance_id.as_str())
                         && f.get("redactor_version")
                             .and_then(|v| v.parse::<u32>().ok())
                             == Some(redactor)
                 });
-            let start_row = resume
+            let after = resume
                 .as_ref()
-                .and_then(|f| f.get("rowid"))
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(0i64);
+                .and_then(|f| f.get("after"))
+                .and_then(|v| hex::decode(v).ok())
+                .and_then(|v| String::from_utf8(v).ok());
             let start_seq = resume
                 .as_ref()
                 .and_then(|f| f.get("start_seq"))
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(max_seq);
-            clear_existing = resume.is_none();
-            let rows: Vec<OwnerLogRow> = {
-                let mut st=tx_source.prepare("SELECT rowid,entry_id,source_host,thread_id,link,authored_at_ms,text FROM owner_log_entries WHERE is_private=0 AND rowid>?1 ORDER BY rowid ASC LIMIT ?2")?;
-                st.query_map(params![start_row, query_limit], |r| {
-                    Ok(OwnerLogRow {
-                        rowid: r.get(0)?,
-                        entry_id: r.get(1)?,
-                        source_host: r.get(2)?,
-                        thread_id: r.get(3)?,
-                        link: r.get(4)?,
-                        authored_at_ms: r.get(5)?,
-                        text: r.get(6)?,
-                    })
-                })?
-                .collect::<rusqlite::Result<_>>()?
-            };
-            let mut bytes = 0usize;
-            let mut batch = Vec::new();
-            let mut stopped = false;
-            for row in rows.iter().take(row_probe_limit) {
-                if !batch.is_empty()
-                    && (batch.len() >= max_rows || bytes.saturating_add(row.text.len()) > max_bytes)
-                {
-                    stopped = true;
-                    break;
-                }
-                bytes = bytes.saturating_add(row.text.len());
-                batch.push(row);
-            }
-            let eof = !stopped && rows.len() < row_probe_limit;
-            let rowid = batch.last().map_or(start_row, |r| r.rowid);
-            actions = batch
-                .iter()
-                .map(|r| {
-                    (
-                        r.entry_id.clone(),
-                        Some(OwnerLogRow {
-                            rowid: r.rowid,
-                            entry_id: r.entry_id.clone(),
-                            source_host: r.source_host.clone(),
-                            thread_id: r.thread_id.clone(),
-                            link: r.link.clone(),
-                            authored_at_ms: r.authored_at_ms,
-                            text: r.text.clone(),
-                        }),
-                    )
-                })
-                .collect();
-            if eof && max_seq == start_seq {
-                caught_up = true;
-                cursor = format!(
-                    "generation={generation};instance={instance_id};mode=ready;rev={live_rev};seq={max_seq};redactor_version={redactor}"
-                );
-            } else if eof && max_seq > start_seq {
+            let start_rev = resume
+                .as_ref()
+                .and_then(|f| f.get("start_rev"))
+                .and_then(|v| v.parse::<i64>().ok())
+                .unwrap_or(live_rev);
+            let was_clearing = resume
+                .as_ref()
+                .is_some_and(|f| f.get("mode").map(String::as_str) == Some("clearing"));
+            let has_existing_owner_docs: bool = destination.query_row(
+                "SELECT EXISTS(SELECT 1 FROM documents WHERE source_id=?1 AND scope='owner_log' AND kind='owner_log')",
+                [SOURCE_ID],
+                |r| r.get(0),
+            )?;
+            clear_existing = was_clearing || (resume.is_none() && has_existing_owner_docs);
+            if clear_existing {
                 caught_up = false;
                 cursor = format!(
-                    "generation={generation};instance={instance_id};mode=inc;rev={live_rev};seq={start_seq};redactor_version={redactor}"
-                );
-            } else if eof && max_seq < start_seq {
-                caught_up = false;
-                clear_existing = true;
-                actions.clear();
-                cursor = format!(
-                    "generation={generation};instance={instance_id};mode=backfill;rowid=0;start_seq={max_seq};redactor_version={redactor}"
+                    "generation={generation};instance={instance_id};mode=clearing;start_seq={max_seq};start_rev={live_rev};redactor_version={redactor}"
                 );
             } else {
-                caught_up = false;
-                cursor = format!(
-                    "generation={generation};instance={instance_id};mode=backfill;rowid={rowid};start_seq={start_seq};redactor_version={redactor}"
-                );
+                let mut bytes = 0usize;
+                let mut batch = Vec::new();
+                let mut stopped = false;
+                let query = if after.is_some() {
+                    "SELECT entry_id,source_host,thread_id,link,authored_at_ms,text FROM owner_log_entries WHERE is_private=0 AND entry_id>?1 ORDER BY entry_id ASC"
+                } else {
+                    "SELECT entry_id,source_host,thread_id,link,authored_at_ms,text FROM owner_log_entries WHERE is_private=0 ORDER BY entry_id ASC"
+                };
+                let mut st = tx_source.prepare(query)?;
+                let mut rows = if let Some(after) = after.as_deref() {
+                    st.query(params![after])?
+                } else {
+                    st.query([])?
+                };
+                while let Some(r) = rows.next()? {
+                    let row = OwnerLogRow {
+                        entry_id: r.get(0)?,
+                        source_host: r.get(1)?,
+                        thread_id: r.get(2)?,
+                        link: r.get(3)?,
+                        authored_at_ms: r.get(4)?,
+                        text: r.get(5)?,
+                    };
+                    if !batch.is_empty()
+                        && (batch.len() >= max_rows
+                            || bytes.saturating_add(row.text.len()) > max_bytes)
+                    {
+                        stopped = true;
+                        break;
+                    }
+                    bytes = bytes.saturating_add(row.text.len());
+                    batch.push(row);
+                }
+                let eof = !stopped;
+                let after = batch.last().map(|r| r.entry_id.clone()).or(after);
+                actions = batch
+                    .into_iter()
+                    .map(|r| (r.entry_id.clone(), Some(r)))
+                    .collect();
+                if eof
+                    && (max_seq < start_seq
+                        || live_rev < start_rev
+                        || (max_seq == start_seq && live_rev != start_rev))
+                {
+                    caught_up = false;
+                    clear_existing = true;
+                    actions.clear();
+                    cursor = format!(
+                        "generation={generation};instance={instance_id};mode=clearing;start_seq={max_seq};start_rev={live_rev};redactor_version={redactor}"
+                    );
+                } else if eof && max_seq == start_seq && live_rev == start_rev {
+                    caught_up = true;
+                    cursor = format!(
+                        "generation={generation};instance={instance_id};mode=ready;rev={live_rev};seq={max_seq};redactor_version={redactor}"
+                    );
+                } else if eof && max_seq > start_seq {
+                    caught_up = false;
+                    cursor = format!(
+                        "generation={generation};instance={instance_id};mode=inc;rev={live_rev};seq={start_seq};redactor_version={redactor}"
+                    );
+                } else {
+                    let after = after
+                        .as_ref()
+                        .map(|value| format!(";after={}", hex::encode(value.as_bytes())))
+                        .unwrap_or_default();
+                    caught_up = false;
+                    cursor = format!(
+                        "generation={generation};instance={instance_id};mode=backfill{after};start_seq={start_seq};start_rev={start_rev};redactor_version={redactor}"
+                    );
+                }
             }
         }
         tx_source.commit()?;
         let now = epoch_ms(SystemTime::now());
         *destination_write = true;
+        let tx = destination.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if clear_existing {
+            report.deleted = clear_owner_docs_tx(&tx, max_rows)?;
+            let remaining: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM documents WHERE source_id=?1 AND scope='owner_log' AND kind='owner_log')", [SOURCE_ID], |r| r.get(0))?;
+            actions.clear();
+            caught_up = false;
+            let mode = if remaining { "clearing" } else { "backfill" };
+            cursor = format!(
+                "generation={generation};instance={instance_id};mode={mode};start_seq={max_seq};start_rev={live_rev};redactor_version={redactor}"
+            );
+        }
         let state = if caught_up { "ready" } else { "pending" };
         let target_cursor = if caught_up {
             cursor.clone()
@@ -515,10 +548,6 @@ impl OwnerLogReader {
                 "generation={generation};instance={instance_id};mode=ready;rev={live_rev};seq={max_seq};redactor_version={redactor}"
             )
         };
-        let tx = destination.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if clear_existing {
-            report.deleted = clear_owner_docs_tx(&tx)?;
-        }
         for (id, row) in actions {
             let key = owner_key(&id);
             if let Some(row) = row {
@@ -624,11 +653,14 @@ fn delete_owner(tx: &rusqlite::Transaction<'_>, key: &str) -> rusqlite::Result<b
     Ok(id.is_some())
 }
 
-fn clear_owner_docs_tx(tx: &rusqlite::Transaction<'_>) -> rusqlite::Result<usize> {
+fn clear_owner_docs_tx(tx: &rusqlite::Transaction<'_>, limit: usize) -> rusqlite::Result<usize> {
     let keys: Vec<String> = {
-        let mut st=tx.prepare("SELECT source_key FROM documents WHERE source_id=?1 AND scope='owner_log' AND kind='owner_log'")?;
-        st.query_map([SOURCE_ID], |r| r.get(0))?
-            .collect::<rusqlite::Result<_>>()?
+        let mut st=tx.prepare("SELECT source_key FROM documents WHERE source_id=?1 AND scope='owner_log' AND kind='owner_log' LIMIT ?2")?;
+        st.query_map(
+            params![SOURCE_ID, i64::try_from(limit).unwrap_or(i64::MAX)],
+            |r| r.get(0),
+        )?
+        .collect::<rusqlite::Result<_>>()?
     };
     for key in &keys {
         delete_owner(tx, key)?;
@@ -656,7 +688,6 @@ pub fn index_owner_log(
 }
 
 struct OwnerLogRow {
-    rowid: i64,
     entry_id: String,
     source_host: String,
     thread_id: String,
@@ -735,7 +766,7 @@ fn parse_cursor(cursor: &str) -> Option<std::collections::BTreeMap<String, Strin
 }
 
 fn read_entry(conn: &Connection, id: &str) -> rusqlite::Result<Option<OwnerLogRow>> {
-    conn.query_row("SELECT rowid,entry_id,source_host,thread_id,link,authored_at_ms,text FROM owner_log_entries WHERE entry_id=?1 AND is_private=0", [id], |r| Ok(OwnerLogRow{rowid:r.get(0)?,entry_id:r.get(1)?,source_host:r.get(2)?,thread_id:r.get(3)?,link:r.get(4)?,authored_at_ms:r.get(5)?,text:r.get(6)?})).optional()
+    conn.query_row("SELECT entry_id,source_host,thread_id,link,authored_at_ms,text FROM owner_log_entries WHERE entry_id=?1 AND is_private=0", [id], |r| Ok(OwnerLogRow{entry_id:r.get(0)?,source_host:r.get(1)?,thread_id:r.get(2)?,link:r.get(3)?,authored_at_ms:r.get(4)?,text:r.get(5)?})).optional()
 }
 
 fn local_source_path(path: &Path) -> PathBuf {

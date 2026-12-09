@@ -11,6 +11,11 @@ use sha2::{Digest, Sha256};
 fn db() -> rusqlite::Connection {
     let mut db = rusqlite::Connection::open_in_memory().unwrap();
     schema::initialize(&mut db).unwrap();
+    assert_eq!(
+        db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+            .unwrap(),
+        schema::SCHEMA_VERSION
+    );
     db
 }
 
@@ -94,6 +99,35 @@ fn scoped_hits(db: &rusqlite::Connection, needle: &str, scope: SearchScope) -> i
     .total
 }
 
+fn assert_memory_purged(db: &rusqlite::Connection) {
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM documents", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM documents WHERE kind='memory'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        0
+    );
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM documents_fleet_memory_fts", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    let (state, indexed): (String, Option<String>) = db.query_row(
+        "SELECT state,indexed_cursor FROM source_cursors WHERE source_kind='memory' AND scope='fleet'", [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    ).unwrap();
+    assert_eq!(state, "unavailable");
+    assert_eq!(indexed, None);
+}
+
 fn policy_expectation(db: &rusqlite::Connection) -> MemoryPolicyExpectation {
     let read = |scope: &str| {
         db.query_row("SELECT indexed_cursor FROM source_cursors WHERE source_id='memory:policy' AND scope=?1", [scope], |r| r.get::<_, Option<String>>(0)).ok().flatten()
@@ -123,11 +157,23 @@ fn live_policy_verification_gates_memory_queries_until_reindex() {
     options.policy_path = Some(policy_path.clone());
     let mut db = db();
     index_memory(&mut db, &options).unwrap();
+    for (key, text) in [
+        ("transcript-1", "common word"),
+        ("transcript-2", "common common word"),
+    ] {
+        db.execute("INSERT INTO documents(source_key,source_id,kind,scope,host,path_or_link,text) VALUES(?1,'transcript-source','user','fleet','host',?1,?2)", [key, text]).unwrap();
+        let id = db.last_insert_rowid();
+        db.execute(
+            "INSERT INTO documents_fleet_fts(rowid,text) VALUES(?1,?2)",
+            rusqlite::params![id, text],
+        )
+        .unwrap();
+    }
     let (fleet_revision, owner_revision) =
         bush_search::memory::verified_policy_revisions(&policy_path).unwrap();
     let expected = MemoryPolicyExpectation {
         configured: true,
-        fleet_revision: Some(fleet_revision),
+        fleet_revision: Some(fleet_revision.clone()),
         owner_revision: Some(owner_revision),
     };
     assert_eq!(
@@ -146,9 +192,10 @@ fn live_policy_verification_gates_memory_queries_until_reindex() {
         1
     );
     fs::write(&policy_path, b"broken").unwrap();
-    let failed = MemoryPolicyExpectation {
+    let owner_failed = MemoryPolicyExpectation {
         configured: true,
-        ..Default::default()
+        fleet_revision: Some(fleet_revision.clone()),
+        owner_revision: None,
     };
     assert!(
         search_with_checks(
@@ -156,9 +203,23 @@ fn live_policy_verification_gates_memory_queries_until_reindex() {
             &SearchRequest {
                 query: "secret",
                 kind: Some("memory"),
+                scope: SearchScope::FleetAndOwnerLog,
                 ..Default::default()
             },
-            &failed,
+            &owner_failed,
+            |_| Ok(())
+        )
+        .is_err()
+    );
+    assert!(
+        search_with_checks(
+            &db,
+            &SearchRequest {
+                query: "common",
+                scope: SearchScope::FleetAndOwnerLog,
+                ..Default::default()
+            },
+            &owner_failed,
             |_| Ok(())
         )
         .is_err()
@@ -168,15 +229,97 @@ fn live_policy_verification_gates_memory_queries_until_reindex() {
             &db,
             &SearchRequest {
                 query: "secret",
+                kind: Some("memory"),
                 ..Default::default()
             },
-            &failed,
+            &owner_failed,
+            |_| Ok(())
+        )
+        .unwrap()
+        .total,
+        1
+    );
+    let fleet_failed = MemoryPolicyExpectation {
+        configured: true,
+        fleet_revision: None,
+        owner_revision: None,
+    };
+    assert_eq!(
+        search_with_checks(
+            &db,
+            &SearchRequest {
+                query: "secret",
+                ..Default::default()
+            },
+            &fleet_failed,
             |_| Ok(())
         )
         .unwrap()
         .total,
         0
     );
+    assert!(
+        search_with_checks(
+            &db,
+            &SearchRequest {
+                query: "secret",
+                kind: Some("memory"),
+                scope: SearchScope::Fleet,
+                ..Default::default()
+            },
+            &fleet_failed,
+            |_| Ok(())
+        )
+        .is_err()
+    );
+    let valid_non_memory = search_with_checks(
+        &db,
+        &SearchRequest {
+            query: "common",
+            ..Default::default()
+        },
+        &expected,
+        |_| Ok(()),
+    )
+    .unwrap()
+    .hits
+    .into_iter()
+    .filter(|hit| hit.kind == "user")
+    .map(|hit| (hit.id, hit.score))
+    .collect::<Vec<_>>();
+    let failed_non_memory = search_with_checks(
+        &db,
+        &SearchRequest {
+            query: "common",
+            ..Default::default()
+        },
+        &fleet_failed,
+        |_| Ok(()),
+    )
+    .unwrap()
+    .hits
+    .into_iter()
+    .filter(|hit| hit.kind == "user")
+    .map(|hit| (hit.id, hit.score))
+    .collect::<Vec<_>>();
+    assert_eq!(valid_non_memory, failed_non_memory);
+    index_memory(&mut db, &options).unwrap();
+    let after_indexer_failure = search_with_checks(
+        &db,
+        &SearchRequest {
+            query: "common",
+            ..Default::default()
+        },
+        &fleet_failed,
+        |_| Ok(()),
+    )
+    .unwrap()
+    .hits
+    .into_iter()
+    .filter(|hit| hit.kind == "user")
+    .map(|hit| (hit.id, hit.score))
+    .collect::<Vec<_>>();
+    assert_eq!(valid_non_memory, after_indexer_failure);
 }
 
 #[test]
@@ -317,7 +460,7 @@ fn policy_revocation_deletes_denied_file_before_snapshot_failure() {
     assert_eq!(db.query_row("SELECT count(*) FROM documents WHERE kind='memory' AND path_or_link='claude/project-a/B.md'", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
     assert_eq!(
         db.query_row(
-            "SELECT count(*) FROM documents_fleet_fts WHERE text MATCH 'revoke'",
+            "SELECT count(*) FROM documents_fleet_memory_fts WHERE text MATCH 'revoke'",
             [],
             |r| r.get::<_, i64>(0)
         )
@@ -332,6 +475,63 @@ fn policy_revocation_deletes_denied_file_before_snapshot_failure() {
         )
         .unwrap();
     assert_ne!(policy_state, "ready");
+}
+
+#[test]
+fn broken_owner_memory_file_keeps_fleet_scope_ready_and_fresh() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    manifest(
+        root,
+        &[
+            ("claude/project-a/FLEET.md", b"fleet searchable phrase", 1),
+            ("claude/project-a/OWNER.md", b"owner private phrase", 2),
+        ],
+    );
+    let policy_path = root.join("policy-dir/policy.json");
+    write_policy(
+        &policy_path,
+        json!([
+            {"origin":"machine-a","harness":"claude","project":"project-a","file":"FLEET.md","scope":"fleet"},
+            {"origin":"machine-a","harness":"claude","project":"project-a","file":"OWNER.md","scope":"owner_log"}
+        ]),
+    );
+    let mut options = received(root, &[]);
+    options.policy_path = Some(policy_path);
+    let mut db = schema::open(&root.join("index/search.sqlite3")).unwrap();
+    index_memory(&mut db, &options).unwrap();
+    let request = SearchRequest {
+        query: "fleet searchable",
+        kind: Some("memory"),
+        scope: SearchScope::Fleet,
+        ..Default::default()
+    };
+    let before = search_with_checks(&db, &request, &policy_expectation(&db), |_| Ok(())).unwrap();
+    fs::remove_file(root.join("machines/machine-a/memory/claude/project-a/OWNER.md")).unwrap();
+    let report = index_memory(&mut db, &options).unwrap();
+    assert_eq!(report.unavailable, 1);
+    let after = search_with_checks(&db, &request, &policy_expectation(&db), |_| Ok(())).unwrap();
+    assert_eq!(after.total, 1);
+    assert_eq!(after.index_as_of, before.index_as_of);
+    assert_eq!(scoped_hits(&db, "fleet searchable", SearchScope::Fleet), 1);
+    assert_eq!(
+        db.query_row(
+            "SELECT state FROM source_cursors WHERE source_kind='memory' AND scope='fleet'",
+            [],
+            |r| r.get::<_, String>(0)
+        )
+        .unwrap(),
+        "ready"
+    );
+    assert_eq!(
+        db.query_row(
+            "SELECT state FROM source_cursors WHERE source_kind='memory' AND scope='owner_log'",
+            [],
+            |r| r.get::<_, String>(0)
+        )
+        .unwrap(),
+        "unavailable"
+    );
 }
 
 #[test]
@@ -402,6 +602,12 @@ fn policy_restricts_and_reconciles_memory_between_corpora() {
     );
     assert_eq!(
         db.query_row("SELECT count(*) FROM documents_fleet_fts", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM documents_fleet_memory_fts", [], |r| r
             .get::<_, i64>(0))
             .unwrap(),
         0
@@ -797,7 +1003,7 @@ fn policy_unchanged_fast_path_and_digest_invalidation() {
 }
 
 #[test]
-fn received_memory_is_fail_closed_searchable_and_reconciled_atomically() {
+fn received_memory_is_purged_when_source_becomes_unavailable() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
     manifest(
@@ -854,13 +1060,6 @@ fn received_memory_is_fail_closed_searchable_and_reconciled_atomically() {
             .unwrap(),
         1
     );
-    let before: String = db
-        .query_row(
-            "SELECT indexed_cursor FROM source_cursors WHERE source_kind='memory'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
     fs::write(
         root.join("machines/machine-a/memory/claude/project-a/MEMORY.md"),
         b"tampered",
@@ -869,29 +1068,11 @@ fn received_memory_is_fail_closed_searchable_and_reconciled_atomically() {
     let report = index_memory(&mut db, &options).unwrap();
     assert_eq!(report.unavailable, 1);
     assert_eq!(hits(&db, "pneumatic"), 0);
-    assert_eq!(
-        db.query_row(
-            "SELECT count(*) FROM documents WHERE kind='memory'",
-            [],
-            |r| r.get::<_, i64>(0)
-        )
-        .unwrap(),
-        1
-    );
-    let cursor: (String, Option<String>, String) = db
-        .query_row(
-            "SELECT state,received_cursor,indexed_cursor FROM source_cursors WHERE source_kind='memory'",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )
-        .unwrap();
-    assert_eq!(cursor.0, "unavailable");
-    assert_eq!(cursor.1, None);
-    assert_eq!(cursor.2, before);
+    assert_memory_purged(&db);
 }
 
 #[test]
-fn invalid_manifest_fields_and_paths_preserve_the_snapshot() {
+fn invalid_manifest_fields_and_paths_purge_the_snapshot() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
     let rel = "claude/project-a/MEMORY.md";
@@ -935,43 +1116,18 @@ fn invalid_manifest_fields_and_paths_preserve_the_snapshot() {
         let report = index_memory(&mut db, &options).unwrap();
         assert_eq!(report.unavailable, 1);
         assert_eq!(hits(&db, "preserved"), 0);
-        assert_eq!(
-            db.query_row(
-                "SELECT count(*) FROM documents WHERE kind='memory'",
-                [],
-                |r| r.get::<_, i64>(0)
-            )
-            .unwrap(),
-            1
-        );
-        let (state, indexed): (String, String) = db
-            .query_row(
-                "SELECT state,indexed_cursor FROM source_cursors WHERE source_kind='memory'",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .unwrap();
-        assert_eq!(state, "unavailable");
-        assert!(!indexed.is_empty());
+        assert_memory_purged(&db);
     }
 
     manifest(root, &[(rel, b"preserved manifest phrase", 9)]);
     fs::write(&manifest_path, vec![b' '; 1024 * 1024 + 1]).unwrap();
     assert_eq!(index_memory(&mut db, &options).unwrap().unavailable, 1);
     assert_eq!(hits(&db, "preserved"), 0);
-    assert_eq!(
-        db.query_row(
-            "SELECT count(*) FROM documents WHERE kind='memory'",
-            [],
-            |r| r.get::<_, i64>(0)
-        )
-        .unwrap(),
-        1
-    );
+    assert_memory_purged(&db);
 }
 
 #[test]
-fn invalid_missing_symlinked_and_oversized_received_inputs_preserve_the_snapshot() {
+fn invalid_missing_symlinked_and_oversized_received_inputs_purge_the_snapshot() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
     let rel = "claude/project-a/MEMORY.md";
@@ -982,13 +1138,6 @@ fn invalid_missing_symlinked_and_oversized_received_inputs_preserve_the_snapshot
     let mut db = db();
     manifest(root, &[(rel, b"preserved memory phrase", 9)]);
     index_memory(&mut db, &options).unwrap();
-    let indexed: String = db
-        .query_row(
-            "SELECT indexed_cursor FROM source_cursors WHERE source_kind='memory'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
 
     for corrupt in 0..4 {
         manifest(root, &[(rel, b"preserved memory phrase", 9)]);
@@ -1013,23 +1162,7 @@ fn invalid_missing_symlinked_and_oversized_received_inputs_preserve_the_snapshot
         let report = index_memory(&mut db, &options).unwrap();
         assert_eq!(report.unavailable, 1);
         assert_eq!(hits(&db, "preserved"), 0);
-        assert_eq!(
-            db.query_row(
-                "SELECT count(*) FROM documents WHERE kind='memory'",
-                [],
-                |r| r.get::<_, i64>(0)
-            )
-            .unwrap(),
-            1
-        );
-        let cursor: (String, String) = db
-            .query_row(
-                "SELECT state,indexed_cursor FROM source_cursors WHERE source_kind='memory'",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .unwrap();
-        assert_eq!(cursor, ("unavailable".into(), indexed.clone()));
+        assert_memory_purged(&db);
     }
 
     {
@@ -1039,21 +1172,13 @@ fn invalid_missing_symlinked_and_oversized_received_inputs_preserve_the_snapshot
         let report = index_memory(&mut db, &options).unwrap();
         assert_eq!(report.unavailable, 1);
         assert_eq!(hits(&db, "preserved"), 0);
-        assert_eq!(
-            db.query_row(
-                "SELECT count(*) FROM documents WHERE kind='memory'",
-                [],
-                |r| r.get::<_, i64>(0)
-            )
-            .unwrap(),
-            1
-        );
+        assert_memory_purged(&db);
     }
 }
 
 #[cfg(unix)]
 #[test]
-fn symlinked_received_memory_directory_preserves_the_snapshot() {
+fn symlinked_received_memory_directory_purges_the_snapshot() {
     use std::os::unix::fs::symlink;
 
     let temp = tempfile::tempdir().unwrap();
@@ -1072,24 +1197,8 @@ fn symlinked_received_memory_directory_preserves_the_snapshot() {
     symlink(outside_memory, &memory).unwrap();
     assert_eq!(index_memory(&mut db, &options).unwrap().unavailable, 1);
     assert_eq!(hits(&db, "preserved"), 0);
-    assert_eq!(
-        db.query_row(
-            "SELECT count(*) FROM documents WHERE kind='memory'",
-            [],
-            |r| r.get::<_, i64>(0)
-        )
-        .unwrap(),
-        1
-    );
     assert_eq!(hits(&db, "outside"), 0);
-    let state: String = db
-        .query_row(
-            "SELECT state FROM source_cursors WHERE source_kind='memory'",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert_eq!(state, "unavailable");
+    assert_memory_purged(&db);
 }
 
 #[test]
