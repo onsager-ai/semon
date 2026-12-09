@@ -86,14 +86,52 @@ impl Eta {
     }
 }
 
-#[derive(Clone, Copy, Default, serde::Deserialize)]
+#[derive(Clone, Default, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Spend {
     tokens: u64,
-    exact_usd: f64,
-    exact_plus_proxy_usd: f64,
+    metered_exact_usd: f64,
+    metered_proxy_usd: f64,
+    subscription_list_usd: f64,
+    cache_unknown_tokens: u64,
+    unpriced_tokens: u64,
+    metered_usage_rows: u64,
+    subscription_usage_rows: u64,
+    pricing_catalog_version: Option<String>,
     priced_tokens: u64,
+    #[serde(skip)]
     attributed_usage_rows: u64,
+}
+
+impl Spend {
+    fn add(&mut self, other: &Self) {
+        self.tokens += other.tokens;
+        self.priced_tokens += other.priced_tokens;
+        self.cache_unknown_tokens += other.cache_unknown_tokens;
+        self.unpriced_tokens += other.unpriced_tokens;
+        self.metered_exact_usd += other.metered_exact_usd;
+        self.metered_proxy_usd += other.metered_proxy_usd;
+        self.subscription_list_usd += other.subscription_list_usd;
+        self.metered_usage_rows += other.metered_usage_rows;
+        self.subscription_usage_rows += other.subscription_usage_rows;
+        self.attributed_usage_rows += other.attributed_usage_rows;
+        if other.pricing_catalog_version.is_some() {
+            self.pricing_catalog_version
+                .clone_from(&other.pricing_catalog_version);
+        }
+    }
+
+    fn coverage(&self) -> &'static str {
+        if self.metered_usage_rows + self.subscription_usage_rows == 0 {
+            "none"
+        } else if self.priced_tokens == 0 && self.unpriced_tokens > 0 {
+            "unpriced"
+        } else if self.unpriced_tokens > 0 || self.cache_unknown_tokens > 0 {
+            "partial"
+        } else {
+            "complete"
+        }
+    }
 }
 
 type FileIdentity = (String, u64);
@@ -183,6 +221,9 @@ struct CachedSpend {
     spend: Spend,
     evaluated_ms: i64,
     next_eligible_ms: Option<i64>,
+    thread_refs: Arc<Vec<Value>>,
+    thread_ref_count: u64,
+    native_linked: bool,
 }
 
 impl CachedSpend {
@@ -284,6 +325,9 @@ struct Task<'a> {
     overlap: bool,
     active: f64,
     spend: Spend,
+    thread_refs: Arc<Vec<Value>>,
+    thread_ref_count: u64,
+    native_linked: bool,
 }
 
 impl Task<'_> {
@@ -318,9 +362,12 @@ impl Task<'_> {
             "actualWallClockMinutes": self.actual(),
             "deltaMinutes": self.actual().zip(self.estimate()).map(|(actual, estimate)| actual - estimate),
             "isPastEta": self.past_eta, "etaCompliance": self.eta.compliance(),
-            "workerActiveMinutes": self.active, "tokens": self.spend.tokens,
-            "exactUsd": self.spend.exact_usd, "exactPlusProxyUsd": self.spend.exact_plus_proxy_usd,
-            "concurrentTaskOverlap": self.overlap,
+            "workerActiveMinutes": self.active, "spend": self.spend,
+            "rootThreadId": self.family, "threadRefs": self.thread_refs.as_ref(),
+            "threadRefCount": self.thread_ref_count,
+            "threadRefsTruncated": self.thread_ref_count > self.thread_refs.len() as u64,
+            "attribution": {"method": "thread_family_window", "diagnosticOnly": true,
+                "overlap": self.overlap, "nativeSessionLinked": self.native_linked},
             "costAttributionCoverage": {
                 "attributedUsageRows": self.spend.attributed_usage_rows,
                 "pricedTokens": self.spend.priced_tokens,
@@ -455,6 +502,9 @@ fn lifecycle<'a>(
         overlap: false,
         active: 0.0,
         spend: Spend::default(),
+        thread_refs: Arc::default(),
+        thread_ref_count: 0,
+        native_linked: false,
     }
 }
 
@@ -517,7 +567,7 @@ fn spend_request(windows: &[Value], hosts: &str) -> Request {
     let max_dt =
         semon_asi::schema::dt_from_ms(windows.iter().filter_map(|w| w["ended"].as_i64()).max());
     Request {
-        query: semon_asi::read_pricing::task_usage_query(SQL),
+        query: semon_asi::read_pricing::task_spend_query(SQL),
         params: vec![
             json!(json!(windows).to_string()),
             json!(hosts),
@@ -526,7 +576,7 @@ fn spend_request(windows: &[Value], hosts: &str) -> Request {
         ],
         limit: 500,
         timeout_ms: 8_000,
-        max_bytes: 1024 * 1024,
+        max_bytes: semon_asi::query::MAX_RESPONSE_BYTES,
     }
 }
 
@@ -563,7 +613,10 @@ fn load_spend(
                     .get(key)
                     .filter(|spend| spend.valid(key.moving, now))
             }) {
-                task.spend = spend.spend;
+                task.spend = spend.spend.clone();
+                task.thread_refs.clone_from(&spend.thread_refs);
+                task.thread_ref_count = spend.thread_ref_count;
+                task.native_linked = spend.native_linked;
             } else {
                 missing.push((index, key));
             }
@@ -602,20 +655,71 @@ fn load_spend(
         if result.rows.len() != size {
             return Err(unavailable("task_spend").into());
         }
+        // Emit family refs once per SQL batch rather than once per window.
+        let mut family_refs = BTreeMap::new();
+        for ((task_index, _), row) in batch[..size].iter().zip(&result.rows) {
+            let refs: Vec<Value> = serde_json::from_str(
+                row.get(12)
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| unavailable("task_spend"))?,
+            )
+            .map_err(|_| unavailable("task_spend"))?;
+            if !refs.is_empty() {
+                let task = &tasks[*task_index];
+                family_refs.insert(
+                    (task.opening.0.to_owned(), task.family.to_owned()),
+                    Arc::new(refs),
+                );
+            }
+        }
         let mut cache = cache.lock().map_err(|_| unavailable("task_spend"))?;
         cache.select(SpendInputs::new(manifest, hosts));
         for (index, ((task_index, key), row)) in batch.drain(..size).zip(result.rows).enumerate() {
-            let [id, tokens, exact, combined, priced, attributed, watermark]: [Value; 7] =
-                row.try_into().map_err(|_| unavailable("task_spend"))?;
+            let [
+                id,
+                tokens,
+                exact,
+                proxy,
+                priced,
+                attributed,
+                watermark,
+                listed,
+                cache_unknown,
+                unpriced,
+                metered_rows,
+                subscription_rows,
+                _refs,
+                linked,
+                ref_count,
+            ]: [Value; 15] = row.try_into().map_err(|_| unavailable("task_spend"))?;
             if id.as_u64() != Some(index as u64) {
                 return Err(unavailable("task_spend").into());
             }
             let spend = serde_json::from_value(json!({
-                "tokens": tokens, "exactUsd": exact, "exactPlusProxyUsd": combined,
-                "pricedTokens": priced, "attributedUsageRows": attributed,
+                "tokens": tokens, "meteredExactUsd": exact, "meteredProxyUsd": proxy,
+                "subscriptionListUsd": listed, "cacheUnknownTokens": cache_unknown,
+                "unpricedTokens": unpriced, "meteredUsageRows": metered_rows,
+                "subscriptionUsageRows": subscription_rows, "pricingCatalogVersion": manifest.active_price_version,
+                "pricedTokens": priced,
             }))
             .map_err(|_| unavailable("task_spend"))?;
-            tasks[task_index].spend = spend;
+            let mut spend: Spend = spend;
+            spend.attributed_usage_rows = attributed
+                .as_u64()
+                .ok_or_else(|| unavailable("task_spend"))?;
+            let task = &tasks[task_index];
+            let refs = family_refs
+                .get(&(task.opening.0.to_owned(), task.family.to_owned()))
+                .cloned()
+                .unwrap_or_default();
+            let native_linked = linked.as_bool().ok_or_else(|| unavailable("task_spend"))?;
+            let thread_ref_count = ref_count
+                .as_u64()
+                .ok_or_else(|| unavailable("task_spend"))?;
+            tasks[task_index].thread_ref_count = thread_ref_count;
+            tasks[task_index].spend = spend.clone();
+            tasks[task_index].thread_refs.clone_from(&refs);
+            tasks[task_index].native_linked = native_linked;
             if let Some(key) = key {
                 let next_eligible_ms =
                     serde_json::from_value(watermark).map_err(|_| unavailable("task_spend"))?;
@@ -625,6 +729,9 @@ fn load_spend(
                         spend,
                         evaluated_ms: now,
                         next_eligible_ms,
+                        thread_refs: refs,
+                        thread_ref_count,
+                        native_linked,
                     },
                 );
             }
@@ -642,9 +749,7 @@ struct Rollup<'a> {
     planned_count: usize,
     unplanned_count: usize,
     worker_active_minutes: f64,
-    tokens: u64,
-    exact_usd: f64,
-    exact_plus_proxy_usd: f64,
+    spend: Spend,
     estimate_minutes: f64,
     actual_wall_clock_minutes: f64,
     concurrent_task_overlap_count: usize,
@@ -657,9 +762,7 @@ impl Rollup<'_> {
         self.planned_count += usize::from(task.goal().is_some());
         self.unplanned_count += usize::from(task.goal().is_none());
         self.worker_active_minutes += task.active;
-        self.tokens += task.spend.tokens;
-        self.exact_usd += task.spend.exact_usd;
-        self.exact_plus_proxy_usd += task.spend.exact_plus_proxy_usd;
+        self.spend.add(&task.spend);
         self.estimate_minutes += task.estimate().unwrap_or_default();
         self.actual_wall_clock_minutes += task.actual().unwrap_or_default();
         self.concurrent_task_overlap_count += usize::from(task.overlap);
@@ -673,8 +776,8 @@ impl Rollup<'_> {
                 .then(|| self.planned_count as f64 / self.task_count as f64),
             "unplannedShare": (self.task_count > 0)
                 .then(|| self.unplanned_count as f64 / self.task_count as f64),
-            "workerActiveMinutes": self.worker_active_minutes, "tokens": self.tokens,
-            "exactUsd": self.exact_usd, "exactPlusProxyUsd": self.exact_plus_proxy_usd,
+            "workerActiveMinutes": self.worker_active_minutes,
+            "diagnosticWindowSpend": self.spend, "diagnosticOnly": true,
             "estimateMinutes": self.estimate_minutes, "actualWallClockMinutes": self.actual_wall_clock_minutes,
             "concurrentTaskOverlapCount": self.concurrent_task_overlap_count,
         })
@@ -715,10 +818,215 @@ fn render(tasks: &[Task<'_>], now: i64, days: i64, snapshot: String) -> Value {
         })
         .collect();
     json!({
-        "schema": "semon-analytics-tasks/v1", "generatedAt": timestamp(now),
+        "schema": "semon-analytics-tasks/v2", "generatedAt": timestamp(now),
         "asiSnapshot": snapshot, "windowDays": days, "totals": totals.render(), "byGoal": goals,
-        "byLane": lanes, "tasks": tasks.iter().map(Task::render).collect::<Vec<_>>(),
+        "taskRollupScope": "page", "byLane": lanes, "tasks": tasks.iter().map(Task::render).collect::<Vec<_>>(),
     })
+}
+
+// SQL returns at most 500 compact rows, below both worker wire limits. The API
+// pages thread detail independently; overhead always covers the entire period.
+const THREAD_BATCH: usize = 500;
+
+fn thread_request(since: i64, now: i64, hosts: &str, after: (&str, &str)) -> Request {
+    Request {
+        query: semon_asi::read_pricing::task_spend_query(include_str!(
+            "analytics_thread_spend.sql"
+        )),
+        params: vec![
+            json!(since),
+            json!(hosts),
+            json!(semon_asi::schema::dt_from_ms(Some(since))),
+            json!(semon_asi::schema::dt_from_ms(Some(now))),
+            json!(now),
+            json!(after.0),
+            json!(after.1),
+        ],
+        limit: THREAD_BATCH + 1,
+        timeout_ms: 8_000,
+        max_bytes: 1024 * 1024,
+    }
+}
+
+#[derive(Default)]
+struct LaneSpend {
+    child: Spend,
+    root: Spend,
+    unlinked: Spend,
+    thread_count: u64,
+    child_count: u64,
+    root_count: u64,
+    unlinked_count: u64,
+    unpriced_count: u64,
+}
+
+fn share(part: f64, whole: f64) -> Option<f64> {
+    (whole > 0.0).then(|| part / whole)
+}
+
+impl LaneSpend {
+    fn add(&mut self, spend: &Spend, child: bool, linked: bool) {
+        self.child
+            .pricing_catalog_version
+            .clone_from(&spend.pricing_catalog_version);
+        self.root
+            .pricing_catalog_version
+            .clone_from(&spend.pricing_catalog_version);
+        self.thread_count += 1;
+        if child {
+            self.child_count += 1;
+            self.child.add(spend);
+        } else {
+            self.root_count += 1;
+            self.root.add(spend);
+        }
+        if !linked {
+            self.unlinked_count += 1;
+            self.unlinked.add(spend);
+        }
+        if spend.unpriced_tokens > 0 {
+            self.unpriced_count += 1;
+        }
+    }
+
+    fn render(&self) -> Value {
+        let mut total = self.child.clone();
+        total.add(&self.root);
+        let shares = |spend: &Spend| {
+            json!({
+                "tokens": share(spend.tokens as f64, total.tokens as f64),
+                "meteredExactUsd": share(spend.metered_exact_usd, total.metered_exact_usd),
+                "meteredProxyUsd": share(spend.metered_proxy_usd, total.metered_proxy_usd),
+                "subscriptionListUsd": share(spend.subscription_list_usd, total.subscription_list_usd),
+            })
+        };
+        json!({"delegatedChildSpend": self.child, "rootOverheadSpend": self.root,
+            "threadCount": self.thread_count, "delegatedChildThreadCount": self.child_count,
+            "rootThreadCount": self.root_count, "unlinkedThreadCount": self.unlinked_count,
+            "unpricedThreadCount": self.unpriced_count,
+            "coverageShares": {"attributed": shares(&self.child), "overhead": shares(&self.root),
+                "unlinked": shares(&self.unlinked),
+                "unpriced": {"tokens": share(total.unpriced_tokens as f64, total.tokens as f64),
+                    "meteredExactUsd": null, "meteredProxyUsd": null, "subscriptionListUsd": null}}})
+    }
+}
+
+struct ThreadReport {
+    threads: Vec<Value>,
+    overhead: BTreeMap<Option<String>, LaneSpend>,
+    total: LaneSpend,
+    count: usize,
+    remaining: usize,
+}
+
+fn load_threads(
+    backend: &Reports,
+    manifest: &Manifest,
+    filters: &Filters<'_>,
+    lanes: &crate::analytics_t3_snapshots::LaneMap,
+    hosts: &str,
+    now: i64,
+    after: (&str, &str),
+) -> Result<ThreadReport, ReportError> {
+    let mut report = ThreadReport {
+        threads: Vec::new(),
+        overhead: BTreeMap::new(),
+        total: LaneSpend::default(),
+        count: 0,
+        remaining: 0,
+    };
+    let mut cursor = (String::new(), String::new());
+    loop {
+        let result = backend.query(
+            manifest,
+            &thread_request(
+                now - filters.days * DAY_MS,
+                now,
+                hosts,
+                (&cursor.0, &cursor.1),
+            ),
+        )?;
+        let size = result.rows.len();
+        for row in result.rows {
+            let [
+                host,
+                thread,
+                root,
+                parent,
+                role,
+                linked,
+                tokens,
+                priced,
+                cache,
+                unpriced,
+                exact,
+                proxy,
+                listed,
+                metered_rows,
+                subscription_rows,
+                workspace,
+                repo,
+            ]: [Value; 17] = row.try_into().map_err(|_| unavailable("thread_spend"))?;
+            let host_str = host.as_str().ok_or_else(|| unavailable("thread_spend"))?;
+            let thread_str = thread.as_str().ok_or_else(|| unavailable("thread_spend"))?;
+            cursor = (host_str.to_owned(), thread_str.to_owned());
+            let lane = lanes.lane_for_scope(
+                host_str,
+                thread_str,
+                root.as_str(),
+                workspace.as_str(),
+                repo.as_str(),
+            );
+            if !filters.matches(host_str, lane) {
+                continue;
+            }
+            let lane = (lane != "unattributed").then(|| lane.to_owned());
+            let spend: Spend = serde_json::from_value(json!({"tokens": tokens, "pricedTokens": priced,
+                "cacheUnknownTokens": cache, "unpricedTokens": unpriced, "meteredExactUsd": exact,
+                "meteredProxyUsd": proxy, "subscriptionListUsd": listed, "meteredUsageRows": metered_rows,
+                "subscriptionUsageRows": subscription_rows, "pricingCatalogVersion": manifest.active_price_version}))
+                .map_err(|_| unavailable("thread_spend"))?;
+            let linked = linked
+                .as_bool()
+                .ok_or_else(|| unavailable("thread_spend"))?;
+            let child = role == "delegated_child";
+            report
+                .overhead
+                .entry(lane.clone())
+                .or_default()
+                .add(&spend, child, linked);
+            report.total.add(&spend, child, linked);
+            if (host_str, thread_str) > after {
+                report.remaining += 1;
+            }
+            if (host_str, thread_str) > after && report.threads.len() < THREAD_BATCH {
+                report.threads.push(json!({"host": host, "threadId": thread, "rootThreadId": root,
+                    "parentThreadId": parent, "threadRole": role, "lane": lane,
+                    "spend": spend, "nativeSessionLinked": linked, "costAttributionCoverage": spend.coverage()}));
+            }
+            report.count += 1;
+        }
+        if size < THREAD_BATCH {
+            break;
+        }
+    }
+    Ok(report)
+}
+
+fn task_page_len(tasks: &[Task<'_>]) -> usize {
+    let mut bytes = 0;
+    let mut page_len = 0;
+    for task in tasks {
+        let size = serde_json::to_vec(&task.render())
+            .expect("task serializes")
+            .len();
+        if page_len > 0 && bytes + size > 1024 * 1024 {
+            break;
+        }
+        bytes += size;
+        page_len += 1;
+    }
+    page_len
 }
 
 pub(crate) fn report(
@@ -726,7 +1034,19 @@ pub(crate) fn report(
     params: &BTreeMap<String, String>,
     now: i64,
 ) -> Result<Value, Value> {
-    let filters = Filters::parse(params, 30, &["status", "goalId", "planned"])?;
+    let filters = Filters::parse(
+        params,
+        30,
+        &[
+            "status",
+            "goalId",
+            "planned",
+            "asOfMs",
+            "afterHost",
+            "afterThreadId",
+            "afterTaskId",
+        ],
+    )?;
     let status = params.get("status").map(String::as_str);
     if status.is_some_and(|status| !matches!(status, "open" | "waiting_on_owner" | "late" | "done"))
     {
@@ -742,20 +1062,75 @@ pub(crate) fn report(
         Some("false") => Some(false),
         _ => return Err(invalid("planned")),
     };
-    backend.with_snapshot(|manifest| {
-        report_at(backend, manifest, &filters, status, goal, planned, now)
-    })
+    let evaluated_at = evaluation_time(params, now)?;
+    let key = |name: &str| -> Result<Option<&str>, Value> {
+        params
+            .get(name)
+            .map(|value| {
+                if valid_token(value) {
+                    Ok(value.as_str())
+                } else {
+                    Err(invalid(name))
+                }
+            })
+            .transpose()
+    };
+    let after_host = key("afterHost")?;
+    let after_thread = key("afterThreadId")?;
+    if after_host.is_some() != after_thread.is_some() {
+        return Err(invalid("afterThreadId"));
+    }
+    let selection = TaskSelection {
+        status,
+        goal,
+        planned,
+        after_thread: (after_host.unwrap_or(""), after_thread.unwrap_or("")),
+        after_task: key("afterTaskId")?,
+    };
+    backend
+        .with_snapshot(|manifest| report_at(backend, manifest, &filters, &selection, evaluated_at))
+}
+
+// Keep rolling windows, lifecycle state and spend fixed across continuation requests.
+fn evaluation_time(params: &BTreeMap<String, String>, now: i64) -> Result<i64, Value> {
+    match params.get("asOfMs") {
+        Some(value) => value
+            .parse::<i64>()
+            .ok()
+            .filter(|at| *at >= 0 && *at <= now)
+            .ok_or_else(|| invalid("asOfMs")),
+        None if ["afterHost", "afterThreadId", "afterTaskId"]
+            .iter()
+            .any(|key| params.contains_key(*key)) =>
+        {
+            Err(invalid("asOfMs"))
+        }
+        None => Ok(now),
+    }
+}
+
+struct TaskSelection<'a> {
+    status: Option<&'a str>,
+    goal: Option<&'a str>,
+    planned: Option<bool>,
+    after_thread: (&'a str, &'a str),
+    after_task: Option<&'a str>,
 }
 
 fn report_at(
     backend: &Reports,
     manifest: &Manifest,
     filters: &Filters<'_>,
-    status: Option<&str>,
-    goal: Option<&str>,
-    planned: Option<bool>,
+    selection: &TaskSelection<'_>,
     now: i64,
 ) -> Result<Value, ReportError> {
+    let TaskSelection {
+        status,
+        goal,
+        planned,
+        after_thread,
+        after_task,
+    } = *selection;
     let since = now - filters.days * DAY_MS;
     let snapshots = backend.t3_snapshots_window(manifest, since - 7 * DAY_MS, now)?;
     let lanes = backend.lanes()?;
@@ -878,13 +1253,24 @@ fn report_at(
             hosts.insert(origin, host.clone());
         }
     }
-    if !tasks.is_empty() && !manifest.task_usage_current() {
+    if !manifest.task_usage_current() {
         return Err(unavailable("task_usage").into());
     }
     let hosts: Vec<_> = hosts
         .into_iter()
         .map(|(machine_key, host)| json!({"machine_key": machine_key, "host": host}))
         .collect();
+    let task_count = tasks.len();
+    if let Some(after) = after_task {
+        let key = tasks
+            .iter()
+            .find(|task| task.id == after)
+            .map(|task| (std::cmp::Reverse(task.opened()), task.id))
+            .ok_or_else(|| invalid("afterTaskId"))?;
+        tasks.retain(|task| (std::cmp::Reverse(task.opened()), task.id) > key);
+    }
+    let remaining_tasks = tasks.len();
+    let mut tasks: Vec<_> = tasks.into_iter().take(100).collect();
     load_spend(
         &mut tasks,
         &json!(hosts).to_string(),
@@ -893,12 +1279,34 @@ fn report_at(
         &backend.task_cache.spend,
         |request| backend.query(manifest, request),
     )?;
-    Ok(render(
-        &tasks,
+    let page_len = task_page_len(&tasks);
+    tasks.truncate(page_len);
+    let threads = load_threads(
+        backend,
+        manifest,
+        filters,
+        &lanes,
+        &json!(hosts).to_string(),
         now,
-        filters.days,
-        manifest.generation.to_string(),
-    ))
+        after_thread,
+    )?;
+    let mut report = render(&tasks, now, filters.days, manifest.generation.to_string());
+    report["threads"] = json!(&threads.threads);
+    report["laneOverhead"] = json!({"totals": threads.total.render(),
+        "byLane": threads.overhead.into_iter().map(|(lane, spend)| {
+            let mut row = spend.render(); row["lane"] = json!(lane); row
+        }).collect::<Vec<_>>()});
+    report["asOfMs"] = json!(now);
+    report["windowStartMs"] = json!(since);
+    report["windowEndMs"] = json!(now);
+    report["pagination"] = json!({
+        "threads": {"limit": THREAD_BATCH, "totalCount": threads.count,
+            "nextCursor": threads.threads.last().filter(|_| threads.remaining > THREAD_BATCH)
+                .map(|row| json!({"asOfMs": now, "afterHost": row["host"], "afterThreadId": row["threadId"]}))},
+        "tasks": {"limit": 100, "totalCount": task_count,
+            "nextCursor": tasks.last().filter(|_| remaining_tasks > page_len)
+                .map(|task| json!({"asOfMs": now, "afterTaskId": task.id}))}});
+    Ok(report)
 }
 
 #[cfg(test)]
@@ -958,6 +1366,9 @@ mod tests {
             spend: Spend::default(),
             evaluated_ms: 10,
             next_eligible_ms: Some(15),
+            thread_refs: Arc::default(),
+            thread_ref_count: 0,
+            native_linked: false,
         };
         assert!(!cached.valid(true, 9));
         assert!(cached.valid(true, 14));
@@ -1024,6 +1435,14 @@ mod tests {
                                 json!(6),
                                 json!(3),
                                 Value::Null,
+                                json!(1.25),
+                                json!(0),
+                                json!(1),
+                                json!(2),
+                                json!(1),
+                                json!(if i == 0 { r#"[{"host":"host","threadId":"child","parentThreadId":"manager","threadRole":"delegated_child"}]"# } else { "[]" }),
+                                json!(true),
+                                json!(1),
                             ]
                         })
                         .collect(),
@@ -1032,10 +1451,12 @@ mod tests {
             .unwrap();
             assert_eq!(looked_up.into_inner(), expected);
             assert!(tasks.iter().all(|task| task.spend.tokens == 7
-                && task.spend.exact_usd == 0.5
-                && task.spend.exact_plus_proxy_usd == 0.75
+                && task.spend.metered_exact_usd == 0.5
+                && task.spend.metered_proxy_usd == 0.75
                 && task.spend.priced_tokens == 6
-                && task.spend.attributed_usage_rows == 3));
+                && task.spend.attributed_usage_rows == 3
+                && task.thread_refs.len() == 1
+                && task.native_linked));
         };
         run(&mut tasks, &manifest, "[]", now, &[12, now]);
         run(&mut tasks, &manifest, "[]", now + 1, &[]);

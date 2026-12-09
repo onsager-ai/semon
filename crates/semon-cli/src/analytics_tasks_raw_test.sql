@@ -37,7 +37,7 @@ WITH args AS (
     ) = 1
 ), raw_usage AS (
     SELECT f.step_uid AS id, epoch_ms(f.ts) AS ts, th.host, th.family,
-           f.exact_usd AS exact, coalesce(f.exact_usd, f.proxy_usd) AS usd,
+           f.exact_usd AS exact, coalesce(f.exact_usd, f.proxy_usd) AS usd, false AS is_turn, f.cache_unknown,
            f.input_tokens + f.output_tokens + f.cache_read_tokens + f.cache_write_5m_tokens
                + f.cache_write_1h_tokens AS tokens
     FROM v_step_cost f JOIN sessions s ON s.session_uid = f.session_uid
@@ -47,7 +47,7 @@ WITH args AS (
     WHERE f.usage_owner = 'exclusive' AND s.harness_key <> 'antigravity'
       AND f.dt BETWEEN CAST($3 AS VARCHAR) AND CAST($4 AS VARCHAR)
     UNION ALL
-    SELECT t.turn_uid, epoch_ms(t.started_at), th.host, th.family, NULL, t.usd_est,
+    SELECT t.turn_uid, epoch_ms(t.started_at), th.host, th.family, NULL, t.usd_est, true, false,
            greatest(0, t.input_tokens - coalesce(t.cached_input_tokens, 0) - coalesce(t.cache_creation_tokens, 0))
                + coalesce(t.output_tokens, 0) + coalesce(t.cached_input_tokens, 0) + coalesce(t.cache_creation_tokens, 0)
     FROM v_turn_cost t JOIN sessions s ON s.session_uid = t.session_uid
@@ -55,9 +55,14 @@ WITH args AS (
     WHERE t.dt BETWEEN CAST($3 AS VARCHAR) AND CAST($4 AS VARCHAR)
 )
 SELECT w.task_index, coalesce(sum(p.tokens), 0) AS tokens,
-       coalesce(sum(p.exact), 0.0) AS exact_usd, coalesce(sum(p.usd), 0.0) AS exact_plus_proxy_usd,
+       coalesce(sum(p.exact), 0.0) AS exact_usd, coalesce(sum(p.usd) FILTER (WHERE NOT p.is_turn AND NOT p.cache_unknown AND p.exact IS NULL), 0.0) AS metered_proxy_usd,
        coalesce(sum(p.tokens) FILTER (WHERE p.usd IS NOT NULL), 0) AS priced_tokens,
-       count(p.id) AS attributed_usage_rows
+       count(p.id) AS attributed_usage_rows,
+       coalesce(sum(p.usd) FILTER (WHERE p.is_turn), 0.0) AS subscription_list_usd,
+       coalesce(sum(p.tokens) FILTER (WHERE p.cache_unknown), 0) AS cache_unknown_tokens,
+       coalesce(sum(p.tokens) FILTER (WHERE p.usd IS NULL), 0) AS unpriced_tokens,
+       count(p.id) FILTER (WHERE NOT p.is_turn) AS metered_usage_rows,
+       count(p.id) FILTER (WHERE p.is_turn) AS subscription_usage_rows
 FROM windows w LEFT JOIN raw_usage p ON p.host = w.host AND p.family = w.family
                                  AND p.ts BETWEEN w.opened AND w.ended
 GROUP BY w.task_index ORDER BY w.task_index

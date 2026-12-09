@@ -236,11 +236,86 @@ fn step_pricing_hash_joins_resolved_rates_and_prunes_hive_scans() {
 }
 
 #[test]
+fn task_spend_templates_fit_the_query_contract() {
+    let db = duckdb::Connection::open_in_memory().unwrap();
+    for template in [
+        include_str!("../../../semon-cli/src/analytics_tasks.sql"),
+        include_str!("../../../semon-cli/src/analytics_thread_spend.sql"),
+    ] {
+        let sql = crate::read_pricing::task_spend_query(template);
+        assert!(sql.len() <= MAX_SQL_BYTES, "{} SQL bytes", sql.len());
+        assert!(!sql.contains("/* task pricing */"));
+        assert!(!sql.contains("/* spend estimates */"));
+        ast::check(&db, &sql).unwrap();
+    }
+}
+
+#[test]
+fn shared_spend_model_validation_preserves_the_ascii_grammar() {
+    let db = duckdb::Connection::open_in_memory().unwrap();
+    let sql = crate::read_pricing::task_spend_query(
+        "WITH usage_rows AS (SELECT CAST($1 AS VARCHAR) AS model_key), /* spend estimates */",
+    );
+    let (models, _) = sql.split_once(", spend_labels AS (").unwrap();
+    let sql = format!("{models} SELECT model, native_model FROM model_catalog");
+    ast::check(&db, &sql).unwrap();
+    let mut samples: Vec<Option<String>> = vec![None];
+    samples.extend(
+        [
+            "",
+            "_",
+            "gpt-6.1-sol",
+            "Model_1.2:3-4",
+            "<synthetic>",
+            "onsager/codex/gpt-6.1-sol",
+            "onsager/auto/claude-haiku-5-5",
+            "group/auto-gpt-6.1-sol",
+            "codex/gpt-6.1-sol",
+            "codex/",
+            "codex/<synthetic>",
+            "nested/model/name",
+        ]
+        .map(|s| Some(s.to_owned())),
+    );
+    for ch in (0..=127).map(char::from).chain(['é', '中', 'İ', 'ſ']) {
+        samples.extend([Some(format!("{ch}model")), Some(format!("gpt-6.1-sol{ch}"))]);
+    }
+    for model in samples {
+        let native = model.as_deref().unwrap_or("");
+        let native = ["onsager/codex/", "onsager/auto/", "group/auto-", "codex/"]
+            .into_iter()
+            .find_map(|prefix| native.strip_prefix(prefix))
+            .unwrap_or(native);
+        let mut chars = native.chars();
+        let valid = model.as_deref() == Some("<synthetic>")
+            || (chars
+                .next()
+                .is_some_and(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+                && chars.all(|ch| ch.is_ascii_alphanumeric() || "_.:-".contains(ch)));
+        let actual: (String, String) = db
+            .query_row(&sql, duckdb::params![model.as_deref()], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .unwrap();
+        let expected = if valid {
+            (model.as_deref().unwrap(), native)
+        } else {
+            ("unknown", "unknown")
+        };
+        assert_eq!(
+            (actual.0.as_str(), actual.1.as_str()),
+            expected,
+            "{model:?}"
+        );
+    }
+}
+
+#[test]
 fn task_usage_prunes_hive_files_and_hash_joins_catalog_after_matching() {
     use crate::input::{Price, PriceUnit, RateKind};
     use crate::projection::t3::{Run, Snapshot, Thread};
     use crate::publish::publish_t3_snapshot;
-    use crate::read_pricing::task_usage_query;
+    use crate::read_pricing::task_spend_query;
     use crate::testutil::replace_column;
     use arrow::array::{BooleanArray, Int64Array, StringArray};
     use std::sync::Arc;
@@ -351,7 +426,7 @@ fn task_usage_prunes_hive_files_and_hash_joins_catalog_after_matching() {
         engine::DUCKDB_MEMORY_LIMIT,
     )
     .unwrap();
-    let sql = task_usage_query(include_str!("../../../semon-cli/src/analytics_tasks.sql"));
+    let sql = task_spend_query(include_str!("../../../semon-cli/src/analytics_tasks.sql"));
     assert!(sql.len() <= MAX_SQL_BYTES);
     let params = [
         r#"[{"task_index":0,"host":"host","family":"manager","opened":0,"ended":0}]"#,
@@ -1424,7 +1499,7 @@ fn v9_migration_preserves_curated_values_and_session_shape() {
         assert_eq!(claude.1["semon_steps_7d"], 2);
     }
 
-    let tasks_sql = crate::read_pricing::task_usage_query(include_str!(
+    let tasks_sql = crate::read_pricing::task_spend_query(include_str!(
         "../../../semon-cli/src/analytics_tasks.sql"
     ));
     let tasks = run(
@@ -1439,7 +1514,7 @@ fn v9_migration_preserves_curated_values_and_session_shape() {
         ],
     );
     assert_eq!(tasks.rows[0][2], 3.0);
-    assert_eq!(tasks.rows[0][3], 3.0);
+    assert_eq!(tasks.rows[0][3], 0.0);
     assert_eq!(tasks.rows[0][5], 2);
 
     let health = run(concat!(

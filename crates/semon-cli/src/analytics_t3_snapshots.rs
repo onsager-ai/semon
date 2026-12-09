@@ -282,9 +282,33 @@ impl LaneMap {
             .and_then(|t| t.repository.as_deref())
             .filter(|repo| *repo != "unknown")
             .or_else(|| root.and_then(|t| t.repository.as_deref()));
+        self.lane_for_scope(
+            host,
+            thread,
+            Some(metadata.family(host, thread)),
+            workspace,
+            repository,
+        )
+    }
+
+    pub(crate) fn lane_for_scope(
+        &self,
+        host: &str,
+        thread: &str,
+        root: Option<&str>,
+        workspace: Option<&str>,
+        repository: Option<&str>,
+    ) -> &str {
         self.0["threads"][format!("{host}:{thread}")]
             .as_str()
             .or_else(|| self.0["threads"][thread].as_str())
+            .or_else(|| {
+                root.and_then(|root| {
+                    self.0["threads"][format!("{host}:{root}")]
+                        .as_str()
+                        .or_else(|| self.0["threads"][root].as_str())
+                })
+            })
             .or_else(|| {
                 workspace.and_then(|path| self.0["projects"][format!("{host}:{path}")].as_str())
             })
@@ -632,6 +656,23 @@ mod tests {
 
         let lanes = LaneMap::load(Some(&lane_map), Some(&peers_file)).unwrap();
         assert_eq!(lanes.0["repos"]["example-org/telemetry"], "explicit");
+    }
+
+    #[test]
+    fn delegated_threads_inherit_an_explicit_root_lane() {
+        let lanes = LaneMap(json!({"threads": {"host:root": "sample", "host:special": "other"}}));
+        assert_eq!(
+            lanes.lane_for_scope("host", "child", Some("root"), None, None),
+            "sample"
+        );
+        assert_eq!(
+            lanes.lane_for_scope("host", "special", Some("root"), None, None),
+            "other"
+        );
+        assert_eq!(
+            lanes.lane_for_scope("other-host", "child", Some("root"), None, None),
+            "unattributed"
+        );
     }
 
     #[test]

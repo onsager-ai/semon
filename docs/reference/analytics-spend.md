@@ -257,3 +257,6 @@ The root `overlay_as_of` reports when the applied gateway sample was fetched.
 - Canonical UTC routes serve materialized snapshots with fixed report clocks.
   Freshness age and gateway overlay state are evaluated when the receiver
   serves the report.
+
+Thread-level separated spend and diagnostic task windows are documented in
+[Analytics tasks](analytics-tasks.md).

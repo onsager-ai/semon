@@ -385,7 +385,7 @@ fn task_and_communication_reports_join_three_body_free_hosts() {
     let generation = store.manifest().generation.to_string();
     drop(store);
 
-    let sql = semon_asi::read_pricing::task_usage_query(include_str!("../src/analytics_tasks.sql"));
+    let sql = semon_asi::read_pricing::task_spend_query(include_str!("../src/analytics_tasks.sql"));
     let usage_time = DateTime::parse_from_rfc3339("2026-10-03T07:49:53.321Z")
         .unwrap()
         .timestamp_millis();
@@ -483,9 +483,18 @@ fn task_and_communication_reports_join_three_body_free_hosts() {
         let reply = receiver.request("GET", &path, host, Some(token));
         assert_eq!(reply.status, 200, "{}", reply.body);
         let body = reply.body;
-        assert_eq!(body["schema"], format!("semon-analytics-{report}/v1"));
+        let version = if report == "tasks" { "v2" } else { "v1" };
+        assert_eq!(
+            body["schema"],
+            format!("semon-analytics-{report}/{version}")
+        );
         assert_eq!(body["asiSnapshot"], generation);
         if report == "tasks" {
+            assert!(body["threads"].is_array());
+            assert!(body["laneOverhead"]["totals"].is_object());
+            assert!(body["laneOverhead"]["byLane"].is_array());
+            assert_eq!(body["pagination"]["threads"]["limit"], 500);
+            assert_eq!(body["pagination"]["tasks"]["limit"], 100);
             for query in ["status=pending", "planned=yes", "goalId=a%20b"] {
                 assert_eq!(
                     receiver
@@ -495,6 +504,8 @@ fn task_and_communication_reports_join_three_body_free_hosts() {
                 );
             }
             let task = &body["tasks"][0];
+            assert_eq!(task["spend"].as_object().unwrap().len(), 10);
+            assert!(task["attribution"].is_object());
             assert_eq!(task["status"], "done");
             assert_eq!(task["goalId"], "weekly-1");
             assert_eq!(task["lane"], "Fixture lane");
