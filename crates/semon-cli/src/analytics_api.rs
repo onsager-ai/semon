@@ -1160,7 +1160,11 @@ impl Reports {
         SqliteAnalyticsInput::open(&index, origin).ok()
     }
 
-    fn resolve_spend_workspaces(&self, manifest: &Manifest, result: &mut SpendResult) {
+    fn resolve_spend_workspaces(
+        &self,
+        manifest: &Manifest,
+        result: &mut SpendResult,
+    ) -> Result<(), Value> {
         let mut origins = BTreeMap::new();
         let mut workspaces = BTreeMap::new();
         for row in &mut result.scopes {
@@ -1181,6 +1185,11 @@ impl Reports {
                 row.set_workspace(workspace.clone());
             }
         }
+        let lanes = self.lanes()?;
+        for row in &mut result.scopes {
+            row.resolve_lane(&lanes);
+        }
+        Ok(())
     }
 
     pub(crate) fn spending(&self, params: &BTreeMap<String, String>) -> Result<Value, Value> {
@@ -1357,7 +1366,7 @@ impl Reports {
     ) -> Result<SpendResult, ReportError> {
         let query = self.query(manifest, &spend_request_at(clock, inputs, manifest, window))?;
         let mut result = SpendResult::from_query(query).ok_or_else(|| unavailable("report"))?;
-        self.resolve_spend_workspaces(manifest, &mut result);
+        self.resolve_spend_workspaces(manifest, &mut result)?;
         Ok(result)
     }
 
@@ -1573,8 +1582,8 @@ impl Reports {
                     },
                 )?);
                 timing.measure("workspaces_ms", || {
-                    self.resolve_spend_workspaces(manifest, &mut result);
-                });
+                    self.resolve_spend_workspaces(manifest, &mut result)
+                })?;
                 Ok(result)
             },
             |entry, timing| self.render_spending(&entry, lookup, timing),

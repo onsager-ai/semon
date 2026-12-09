@@ -6,5 +6,5 @@ digest_rates(model, input_rate, read_rate, write5_rate, write1_rate, output_rate
            ('gpt-6.1-sol', 2, .10, 0, 0, 10), ('gpt-6.1-terra', 1, .05, 0, 0, 5),
            ('gpt-6.2-sol', 2, .10, 0, 0, 10), ('gpt-6.2-astra', 8, .40, 0, 0, 40),
            ('gemini-4-neon', 3, .15, 0, 0, 15), ('gemini-4-hydrogen', 1.50, .075, 0, 0, 7.50),
-           ('gemini-4-argon-promo', 2, .10, 0, 0, 10), ('gemini-4-argon', 4, .20, 0, 0, 20)
+           ('gemini-4-argon-promo', 2, .10, 0, 0, 10), ('gemini-4-argon', 4, .20, 0, 0, 20), ('gemini-4-carbon', 4, .20, 0, 0, 20)
 )

@@ -1,7 +1,7 @@
 /* digest rates */, model_keys AS (
     SELECT model_key,
            /* digest native model */ AS stripped
-    FROM (SELECT DISTINCT model_key FROM usage_rows)
+    FROM (SELECT DISTINCT model_key FROM usage_rows WHERE model_key IS DISTINCT FROM '<synthetic>')
 ), model_names AS (
     SELECT model_key, stripped,
            -- Match the digest's ASCII model grammar without a regex function.
@@ -9,7 +9,7 @@
                SELECT 1 FROM unnest(range(1, length(stripped) + 1)) AS chars(pos)
                WHERE NOT contains('ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.:-', substr(stripped, pos, 1))
                   OR (pos = 1 AND contains('.:-', substr(stripped, pos, 1)))
-           )) OR model_key = '<synthetic>' AS valid
+           )) AS valid
     FROM model_keys
 ), model_catalog AS (
     SELECT model_key,
