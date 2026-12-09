@@ -639,6 +639,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn missing_peer_registry_leaves_spend_lane_unattributed() {
+        let temp = tempfile::tempdir().unwrap();
+        let peers_file = temp.path().join("missing-peers.md");
+        let lanes = LaneMap::load(None, Some(&peers_file)).unwrap();
+
+        assert_eq!(
+            lanes.lane_for_scope("host-a", "thread-a", None, None, None),
+            "unattributed"
+        );
+    }
+
+    #[test]
     fn explicit_lane_map_takes_precedence_over_peer_registry() {
         let temp = tempfile::tempdir().unwrap();
         let lane_map = temp.path().join("lane-map.json");
