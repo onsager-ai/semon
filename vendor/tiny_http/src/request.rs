@@ -433,14 +433,38 @@ impl Request {
     where
         R: Read,
     {
-        let res = self.respond_impl(response);
-        if let Some(sender) = self.notify_when_responded.take() {
-            sender.send(()).unwrap();
-        }
+        let res = self.respond_impl(response, false);
+        self.notify_responded();
         res
     }
 
-    fn respond_impl<R>(&mut self, response: Response<R>) -> Result<(), IoError>
+    /// Sends a response and preserves client-closing write errors.
+    ///
+    /// Unlike [`Request::respond`], this method returns `BrokenPipe`,
+    /// `ConnectionAborted`, `ConnectionRefused` and `ConnectionReset` from
+    /// the response writer. It is intended for callers that need to
+    /// distinguish a completed write from an aborted one.
+    #[inline]
+    pub fn respond_counted<R>(mut self, response: Response<R>) -> Result<(), IoError>
+    where
+        R: Read,
+    {
+        let res = self.respond_impl(response, true);
+        self.notify_responded();
+        res
+    }
+
+    fn notify_responded(&mut self) {
+        if let Some(sender) = self.notify_when_responded.take() {
+            sender.send(()).unwrap();
+        }
+    }
+
+    fn respond_impl<R>(
+        &mut self,
+        response: Response<R>,
+        preserve_client_closing_errors: bool,
+    ) -> Result<(), IoError>
     where
         R: Read,
     {
@@ -448,15 +472,25 @@ impl Request {
 
         let do_not_send_body = self.method == Method::Head;
 
-        Self::ignore_client_closing_errors(response.raw_print(
+        let result = response.raw_print(
             writer.by_ref(),
             self.http_version.clone(),
             &self.headers,
             do_not_send_body,
             None,
-        ))?;
+        );
+        if preserve_client_closing_errors {
+            result?;
+        } else {
+            Self::ignore_client_closing_errors(result)?;
+        }
 
-        Self::ignore_client_closing_errors(writer.flush())
+        let result = writer.flush();
+        if preserve_client_closing_errors {
+            result
+        } else {
+            Self::ignore_client_closing_errors(result)
+        }
     }
 
     fn ignore_client_closing_errors(result: io::Result<()>) -> io::Result<()> {
@@ -489,10 +523,8 @@ impl Drop for Request {
     fn drop(&mut self) {
         if self.response_writer.is_some() {
             let response = Response::empty(500);
-            let _ = self.respond_impl(response); // ignoring any potential error
-            if let Some(sender) = self.notify_when_responded.take() {
-                sender.send(()).unwrap();
-            }
+            let _ = self.respond_impl(response, false); // ignoring any potential error
+            self.notify_responded();
         }
     }
 }

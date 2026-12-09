@@ -4,8 +4,8 @@ use std::{
     io::{self, Read},
     net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::{
-        Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard,
-        Weak,
+        Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, RwLockReadGuard,
+        RwLockWriteGuard, Weak,
         atomic::{AtomicU8, Ordering},
     },
     thread,
@@ -632,7 +632,161 @@ fn header(name: &str, value: &str) -> Header {
     Header::from_bytes(name, value).expect("static HTTP header")
 }
 
+#[derive(Clone, Copy)]
+struct ResponseAccounting {
+    route: &'static str,
+    query: &'static str,
+    timezone: &'static str,
+}
+
+fn response_accounting(path: &str, query: &str) -> Option<ResponseAccounting> {
+    let route = match path {
+        "/api/analytics/spend" => "spend",
+        TASKS_PATH => "tasks",
+        OWNER_INTERACTIONS_PATH
+        | CHECKPOINTS_PATH
+        | CONTEXT_ALERTS_PATH
+        | COMMUNICATION_PATH
+        | "/api/analytics/completeness" => "other_analytics",
+        path if path.starts_with("/api/analytics/") => "other_analytics",
+        _ => return None,
+    };
+
+    let mut range = None;
+    let mut granularity = None;
+    let mut timezone = "utc";
+    let mut timezone_seen = false;
+    let mut valid = true;
+    for part in query.split('&') {
+        if part.is_empty() {
+            if query.is_empty() {
+                continue;
+            }
+            valid = false;
+            break;
+        }
+        let Some((name, value)) = part.split_once('=') else {
+            valid = false;
+            break;
+        };
+        match name {
+            "range" if range.is_none() => range = Some(value),
+            "granularity" if granularity.is_none() => granularity = Some(value),
+            "tz" if !timezone_seen => {
+                timezone_seen = true;
+                if value != "UTC" {
+                    timezone = "other";
+                }
+            }
+            _ => {
+                valid = false;
+                break;
+            }
+        }
+    }
+
+    let query_shape = if valid && route == "spend" {
+        match (range.unwrap_or("today"), granularity) {
+            ("today", None | Some("hour")) => "spend_today_hour",
+            ("7d", None | Some("day")) => "spend_7d_day",
+            ("30d", None | Some("day")) => "spend_30d_day",
+            _ => "unrecognized",
+        }
+    } else {
+        "unrecognized"
+    };
+
+    Some(ResponseAccounting {
+        route,
+        query: query_shape,
+        timezone: if route == "spend" { timezone } else { "na" },
+    })
+}
+
+fn response_encoding(reply: &ViewerReply) -> &'static str {
+    let value = reply
+        .extra_headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("Content-Encoding"))
+        .map(|(_, value)| value.as_str())
+        .unwrap_or("identity");
+    if value.eq_ignore_ascii_case("identity") {
+        "identity"
+    } else if value.eq_ignore_ascii_case("gzip") {
+        "gzip"
+    } else if value.eq_ignore_ascii_case("br") {
+        "br"
+    } else if value.eq_ignore_ascii_case("deflate") {
+        "deflate"
+    } else {
+        "other"
+    }
+}
+
+fn record_response_accounting(
+    accounting: ResponseAccounting,
+    status: u16,
+    encoding: &'static str,
+    body_bytes: usize,
+    completed: bool,
+) {
+    // Opt in with SEMON_RESPONSE_ACCOUNTING=1 before the first analytics
+    // response. Each emitted line is a bounded completion record that can be
+    // aggregated locally by its UTC hour; no request data is retained.
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    if !*ENABLED.get_or_init(|| {
+        std::env::var_os("SEMON_RESPONSE_ACCOUNTING")
+            .is_some_and(|value| value == std::ffi::OsStr::new("1"))
+    }) {
+        return;
+    }
+    let utc_window_start_s = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+        / 3600
+        * 3600;
+    if completed {
+        eprintln!(
+            "semon receive: response_accounting outcome=complete route={} query={} timezone={} status={} encoding={} utc_window_start_s={} responses=1 emitted_body_bytes={body_bytes}",
+            accounting.route,
+            accounting.query,
+            accounting.timezone,
+            status,
+            encoding,
+            utc_window_start_s
+        );
+    } else {
+        eprintln!(
+            "semon receive: response_accounting outcome=failed route={} query={} timezone={} status={} encoding={} utc_window_start_s={} failures=1 emitted_body_bytes=unknown",
+            accounting.route,
+            accounting.query,
+            accounting.timezone,
+            status,
+            encoding,
+            utc_window_start_s
+        );
+    }
+}
+
 fn respond(request: Request, reply: ViewerReply, cookie: Option<&str>) {
+    respond_with_accounting(request, reply, cookie, None);
+}
+
+fn respond_with_accounting(
+    request: Request,
+    reply: ViewerReply,
+    cookie: Option<&str>,
+    accounting: Option<ResponseAccounting>,
+) {
+    let status = reply.status;
+    let body_bytes = if request.method() == &Method::Head || matches!(status, 100..=199 | 204 | 304)
+    {
+        0
+    } else {
+        reply.body.len()
+    };
+    let encoding = response_encoding(&reply);
     let headers = reply.headers();
     let mut response = Response::from_data(reply.body).with_status_code(StatusCode(reply.status));
     if let Some(etag) = reply.etag.as_deref() {
@@ -657,7 +811,14 @@ fn respond(request: Request, reply: ViewerReply, cookie: Option<&str>) {
             &format!("semon_session={token}; HttpOnly; SameSite=Strict; Path=/"),
         ));
     }
-    let _ = request.respond(response);
+    let result = if accounting.is_some() {
+        request.respond_counted(response)
+    } else {
+        request.respond(response)
+    };
+    if let Some(accounting) = accounting {
+        record_response_accounting(accounting, status, encoding, body_bytes, result.is_ok());
+    }
 }
 
 fn receiver_page(mut reply: ViewerReply) -> ViewerReply {
@@ -1032,6 +1193,7 @@ impl Viewer {
     }
 
     fn handle_analytics(&self, request: Request, path: &str, query: &str) {
+        let accounting = response_accounting(path, query);
         let reply = if request.method() != &Method::Get {
             json_reply(
                 405,
@@ -1041,7 +1203,7 @@ impl Viewer {
             self.analytics_report(path, query)
                 .unwrap_or_else(|error| asi_reply(Err(error)))
         };
-        respond(request, reply, None);
+        respond_with_accounting(request, reply, None, accounting);
     }
 
     fn analytics_report(&self, path: &str, query: &str) -> Result<ViewerReply, Value> {
@@ -1116,19 +1278,21 @@ impl Viewer {
                             | COMMUNICATION_PATH
                     ) && request_header(&request, "Authorization").is_none()))
             {
-                respond(
+                respond_with_accounting(
                     request,
                     json_reply(403, asi_error("not_allowed", "Forbidden", "authorization")),
                     None,
+                    response_accounting(path, query),
                 );
                 return;
             }
             match self.receive_auth(&request, query) {
                 None => {
-                    respond(
+                    respond_with_accounting(
                         request,
                         json_reply(403, serde_json::json!({"error":"Forbidden"})),
                         None,
+                        response_accounting(path, query),
                     );
                     return;
                 }
@@ -1158,7 +1322,15 @@ impl Viewer {
                     for (name, value) in SECURITY_HEADERS {
                         response.add_header(header(name, value));
                     }
-                    let _ = request.respond(response);
+                    let accounting = response_accounting(path, query);
+                    let result = if accounting.is_some() {
+                        request.respond_counted(response)
+                    } else {
+                        request.respond(response)
+                    };
+                    if let Some(accounting) = accounting {
+                        record_response_accounting(accounting, 303, "identity", 0, result.is_ok());
+                    }
                     return;
                 }
                 Some(None) => {}
@@ -2199,7 +2371,7 @@ pub(crate) fn percent_encode(value: &str) -> String {
 mod tests {
     use std::{
         collections::{BTreeMap, BTreeSet},
-        io::{Read, Write},
+        io::{Cursor, Read, Write},
         net::TcpStream,
         path::{Path, PathBuf},
         sync::{
@@ -2216,6 +2388,86 @@ mod tests {
     use crate::{events::EventCache, native_evidence::Stamp, tx};
 
     static NEXT: AtomicU64 = AtomicU64::new(0);
+
+    #[test]
+    fn response_accounting_uses_only_fixed_analytics_labels() {
+        let today = response_accounting("/api/analytics/spend", "").unwrap();
+        assert_eq!(today.route, "spend");
+        assert_eq!(today.query, "spend_today_hour");
+        assert_eq!(today.timezone, "utc");
+
+        let week =
+            response_accounting("/api/analytics/spend", "range=7d&granularity=day&tz=UTC").unwrap();
+        assert_eq!(week.query, "spend_7d_day");
+        assert_eq!(week.timezone, "utc");
+
+        let other_timezone =
+            response_accounting("/api/analytics/spend", "range=30d&tz=Asia%2FShanghai").unwrap();
+        assert_eq!(other_timezone.route, "spend");
+        assert_eq!(other_timezone.query, "spend_30d_day");
+        assert_eq!(other_timezone.timezone, "other");
+
+        let task = response_accounting(TASKS_PATH, "days=7&goal=private-value").unwrap();
+        assert_eq!(task.route, "tasks");
+        assert_eq!(task.query, "unrecognized");
+        assert_eq!(task.timezone, "na");
+        assert!(response_accounting("/private/path", "token=secret").is_none());
+
+        let mut encoded = json_bytes(200, Vec::new());
+        encoded
+            .extra_headers
+            .push(("Content-Encoding", "GZip".into()));
+        assert_eq!(response_encoding(&encoded), "gzip");
+        assert_eq!(response_encoding(&json_bytes(200, Vec::new())), "identity");
+    }
+
+    struct BrokenPipeWriter;
+
+    impl Write for BrokenPipeWriter {
+        fn write(&mut self, _buffer: &[u8]) -> io::Result<usize> {
+            Err(io::ErrorKind::BrokenPipe.into())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn tiny_http_response_result_preserves_aborted_writes() {
+        let request = tiny_http::new_request(
+            false,
+            Method::Get,
+            "/api/analytics/spend".into(),
+            tiny_http::HTTPVersion(1, 1),
+            Vec::new(),
+            None,
+            Cursor::new(Vec::<u8>::new()),
+            BrokenPipeWriter,
+        )
+        .unwrap();
+        let error = request
+            .respond_counted(Response::from_data(b"body".to_vec()))
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+
+        let request = tiny_http::new_request(
+            false,
+            Method::Get,
+            "/ordinary".into(),
+            tiny_http::HTTPVersion(1, 1),
+            Vec::new(),
+            None,
+            Cursor::new(Vec::<u8>::new()),
+            BrokenPipeWriter,
+        )
+        .unwrap();
+        assert!(
+            request
+                .respond(Response::from_data(b"body".to_vec()))
+                .is_ok()
+        );
+    }
 
     #[test]
     fn owner_interaction_arguments_are_bounded_and_unique() {
