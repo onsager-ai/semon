@@ -1873,9 +1873,7 @@ fn v2_spend_keeps_scope_rows_when_lane_map_is_missing() {
     ))
     .unwrap();
 
-    reports
-        .resolve_spend_workspaces(&Manifest::empty(), &mut result)
-        .unwrap();
+    reports.resolve_spend_workspaces(&Manifest::empty(), &mut result);
     let report = render_spend(
         &result,
         &window,
@@ -1977,9 +1975,7 @@ fn assert_v2_spend_native_workspaces(received: bool) {
         SpendResult::from_query(run_fixture_query(&db, request)).unwrap()
     };
     let render = |mut result: SpendResult| {
-        reports
-            .resolve_spend_workspaces(&manifest, &mut result)
-            .unwrap();
+        reports.resolve_spend_workspaces(&manifest, &mut result);
         render_spend(
             &result,
             &window,

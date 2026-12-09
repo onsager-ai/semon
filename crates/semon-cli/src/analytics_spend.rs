@@ -429,6 +429,9 @@ fn by_model(current: &Period<'_>, prior: Option<&Period<'_>>, week: &Period<'_>)
             let cost = current.models.get(key).unwrap_or(&empty);
             let (harness, model, unknown) = *key;
             let week = week.models.get(key).unwrap_or(&empty);
+            let prior_exact = prior
+                .and_then(|period| period.models.get(key))
+                .and_then(|cost| cost.exact_usd);
             if cost.tokens == 0
                 && cost.priced_steps == 0
                 && cost.unpriced_steps == 0
@@ -437,21 +440,11 @@ fn by_model(current: &Period<'_>, prior: Option<&Period<'_>>, week: &Period<'_>)
                 && cost.estimate(1.0).is_none()
                 && cost.bounds(1.0).is_none()
                 && week.estimate(7.0).is_none()
+                && prior_exact.is_none_or(|usd| usd == 0.0)
             {
                 return None;
             }
-            let mut row = with_estimates(
-                cost.totals(),
-                cost,
-                prior.map(|period| {
-                    period
-                        .models
-                        .get(key)
-                        .and_then(|c| c.exact_usd)
-                        .unwrap_or(0.0)
-                }),
-                week,
-            );
+            let mut row = with_estimates(cost.totals(), cost, prior_exact, week);
             row["harness"] = json!(harness);
             row["model"] = json!(model);
             row["cache_unknown"] = json!(unknown);
@@ -1480,6 +1473,14 @@ mod tests {
             },
         );
         let empty = Period::default();
+        assert!(by_model(&empty, Some(&prior), &empty).is_empty());
+        prior.models.get_mut(&key).unwrap().exact_usd = Some(1.0);
+        let rows = by_model(&empty, Some(&prior), &empty);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["prior_exact_usd"], 1.0);
+        prior.models.get_mut(&key).unwrap().exact_usd = Some(0.0);
+        assert!(by_model(&empty, Some(&prior), &empty).is_empty());
+        prior.models.get_mut(&key).unwrap().exact_usd = None;
         assert!(by_model(&empty, Some(&prior), &empty).is_empty());
         let mut week = Period::default();
         week.models.insert(
