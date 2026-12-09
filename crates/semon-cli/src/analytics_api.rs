@@ -1579,8 +1579,7 @@ impl Reports {
                 )?);
                 timing.measure("workspaces_ms", || {
                     self.resolve_spend_workspaces(manifest, &mut result);
-                    Ok(())
-                })?;
+                });
                 Ok(result)
             },
             |entry, timing| self.render_spending(&entry, lookup, timing),
