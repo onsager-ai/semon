@@ -1,10 +1,10 @@
 # Semon · Telemetry weekly goal (week of 2026-12-14)
 
-Approved plan recorded at Coase request `3cbc4675:3458`.
+Approved plan recorded at Coase request 3cbc4675&#58;3458.
 
 ## Goal
 
-Close unpriced and cache-unknown spend gaps to 0% unpriced tokens (from 1.81% UTC / 1.68% Shanghai) and 0 cache_unknown steps (from 250 UTC / 658 Shanghai), add 1h recurrence alert + Dec 2-9 incremental re-price (3cbc4675:3216, 3218), and verify live semon-analytics-tasks/v2 sync with Ostrom (3cbc4675:2999).
+Close unpriced and cache-unknown spend gaps to 0% unpriced tokens (from 1.81% UTC / 1.68% Shanghai) and 0 cache_unknown steps (from 250 UTC / 658 Shanghai), add 1h recurrence alert + Dec 2-9 incremental re-price (3cbc4675&#58;3216, 3218), and verify live semon-analytics-tasks/v2 sync with Ostrom (3cbc4675&#58;2999).
 
 **Primary metric:** `unpriced_token_share_pct`
 
