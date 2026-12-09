@@ -477,6 +477,10 @@ pub fn query_status_with_checks(
             if (source.source_kind == "owner_log" && !owner_log_ok)
                 || (source.source_kind == "memory" && !policy_ok)
             {
+                source.received_cursor = None;
+                source.received_at_ms = None;
+                source.indexed_cursor = None;
+                source.indexed_at_ms = None;
                 source.state = "unavailable".into();
                 source.lag_secs = None;
             } else {

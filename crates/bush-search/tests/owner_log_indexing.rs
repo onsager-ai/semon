@@ -6,7 +6,7 @@ use std::os::unix::fs::symlink;
 
 use bush_search::{
     owner_log::{OwnerLogFreshness, OwnerLogOptions, OwnerLogReader, index_owner_log},
-    query::{SearchRequest, SearchScope, query_status, search},
+    query::{SearchRequest, SearchScope, query_status, query_status_with_checks, search},
     schema::{self, Corpus, Cursor, Document},
 };
 use rusqlite::{Connection, params};
@@ -17,6 +17,7 @@ fn search_db(root: &tempfile::TempDir) -> Connection {
 
 fn source_db(path: &std::path::Path) -> Connection {
     let db = Connection::open(path).unwrap();
+    db.execute_batch("PRAGMA recursive_triggers = ON;").unwrap();
     db.execute_batch(semon_sessions::owner_log::OWNER_LOG_SCHEMA)
         .unwrap();
     db
@@ -98,7 +99,7 @@ fn owner_log_backfill_is_bounded_and_freshness_waits_for_ready() {
 }
 
 #[test]
-fn same_sequence_revision_change_rebuilds_ready_and_backfill_cursors() {
+fn revision_change_with_new_sequence_rebuilds_ready_and_backfill_cursors() {
     for initially_ready in [true, false] {
         let root = tempfile::tempdir().unwrap();
         let source_path = root.path().join("owner-log.sqlite3");
@@ -118,22 +119,42 @@ fn same_sequence_revision_change_rebuilds_ready_and_backfill_cursors() {
             assert!(report.more_work);
             assert!(indexed_mode(&db).contains("mode=backfill"));
         }
-        Connection::open(&source_path)
-            .unwrap()
+        let source = Connection::open(&source_path).unwrap();
+        source
+            .execute_batch("DROP TRIGGER owner_log_meta_update;")
+            .unwrap();
+        source
+            .execute(
+                "UPDATE owner_log_entries SET text='out-of-band replacement' WHERE entry_id='entry-0'",
+                [],
+            )
+            .unwrap();
+        source
             .execute(
                 "UPDATE owner_log_meta SET revision=revision+1 WHERE id=1",
                 [],
             )
             .unwrap();
+        source
+            .execute_batch(semon_sessions::owner_log::OWNER_LOG_SCHEMA)
+            .unwrap();
+        insert(&source, "ordinary-insert", "ordinary insert", 0);
+        // Limit each rebuild deletion to one row so the clearing state is
+        // observable even when the preceding backfill was already in progress.
+        opts.batch_max_rows = 1;
+        drop(source);
+        report = reader.index(&mut db, &opts).unwrap();
+        assert!(report.more_work);
+        assert!(indexed_mode(&db).contains("mode=clearing"));
         while report.more_work {
             report = reader.index(&mut db, &opts).unwrap();
-        }
-        if initially_ready {
-            report = reader.index(&mut db, &opts).unwrap();
-            assert!(report.more_work);
-            while report.more_work {
-                report = reader.index(&mut db, &opts).unwrap();
+            if indexed_mode(&db).contains("mode=backfill") {
+                break;
             }
+        }
+        assert!(indexed_mode(&db).contains("mode=backfill"));
+        while report.more_work {
+            report = reader.index(&mut db, &opts).unwrap();
         }
         assert!(indexed_mode(&db).contains("mode=ready"));
         assert_eq!(
@@ -143,7 +164,16 @@ fn same_sequence_revision_change_rebuilds_ready_and_backfill_cursors() {
                 |r| r.get::<_, i64>(0)
             )
             .unwrap(),
-            3
+            4
+        );
+        assert_eq!(
+            db.query_row(
+                "SELECT count(*) FROM documents WHERE scope='owner_log' AND text='out-of-band replacement'",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+            1
         );
     }
 }
@@ -177,6 +207,12 @@ fn incremental_changelog_batches_remove_private_and_deleted_entries() {
     opts.batch_max_rows = 1;
     index_owner_log(&mut db, &opts).unwrap();
     let source = Connection::open(&source_path).unwrap();
+    let revision_before: i64 = source
+        .query_row("SELECT revision FROM owner_log_meta WHERE id=1", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    insert(&source, "incremental-insert", "incremental text", 0);
     source
         .execute(
             "UPDATE owner_log_entries SET is_private=1 WHERE entry_id='entry-0'",
@@ -186,9 +222,16 @@ fn incremental_changelog_batches_remove_private_and_deleted_entries() {
     source
         .execute("DELETE FROM owner_log_entries WHERE entry_id='entry-1'", [])
         .unwrap();
+    let revision_after: i64 = source
+        .query_row("SELECT revision FROM owner_log_meta WHERE id=1", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(revision_before, revision_after);
     drop(source);
     let mut reader = OwnerLogReader::new();
     let mut report = reader.index(&mut db, &opts).unwrap();
+    assert!(!indexed_mode(&db).contains("mode=clearing"));
     assert!(report.more_work);
     assert_eq!(
         db.query_row(
@@ -214,11 +257,113 @@ fn incremental_changelog_batches_remove_private_and_deleted_entries() {
             |r| r.get::<_, i64>(0)
         )
         .unwrap(),
-        2
+        3
     );
     OwnerLogFreshness::new(source_path)
         .ensure_reconciled(&db)
         .unwrap();
+}
+
+#[test]
+fn replace_records_delete_and_insert_and_reconciles_current_row() {
+    let root = tempfile::tempdir().unwrap();
+    let source_path = root.path().join("owner-log.sqlite3");
+    let source = source_db(&source_path);
+    insert(&source, "replace-me", "old content", 0);
+    drop(source);
+
+    let mut db = search_db(&root);
+    let mut reader = OwnerLogReader::new();
+    let options = owner_options(&source_path);
+    reader.index(&mut db, &options).unwrap();
+
+    let source = Connection::open(&source_path).unwrap();
+    source
+        .execute_batch("PRAGMA recursive_triggers = ON;")
+        .unwrap();
+    let previous_seq: i64 = source
+        .query_row("SELECT MAX(seq) FROM owner_log_changelog", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    let previous_revision: i64 = source
+        .query_row(
+            "SELECT revision FROM owner_log_meta WHERE id=1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    source
+        .execute(
+            "INSERT OR REPLACE INTO owner_log_entries
+         (entry_id, source_machine, source_host, source_env_id, thread_id, kind, item_id,
+          link, authored_at, authored_at_ms, captured_at, text, sha256, is_private)
+         VALUES ('replace-me', 'machine', 'fixture-host', 'env', 'thread', 'message', 'replace-me',
+                 't3://fixture/thread', '2026-01-01T00:00:00Z', 1767225600000,
+                 '2026-01-01T00:00:00Z', 'new content', 'digest', 0)",
+            [],
+        )
+        .unwrap();
+    let changes: Vec<String> = source
+        .prepare("SELECT entry_id FROM owner_log_changelog WHERE seq>?1 ORDER BY seq")
+        .unwrap()
+        .query_map([previous_seq], |row| row.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(changes, ["replace-me", "replace-me"]);
+    let revision: i64 = source
+        .query_row(
+            "SELECT revision FROM owner_log_meta WHERE id=1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(revision, previous_revision);
+    drop(source);
+
+    let report = reader.index(&mut db, &options).unwrap();
+    assert!(!report.more_work);
+    assert_eq!(
+        db.query_row(
+            "SELECT text FROM documents WHERE scope='owner_log'",
+            [],
+            |row| row.get::<_, String>(0)
+        )
+        .unwrap(),
+        "new content"
+    );
+}
+
+#[test]
+fn owner_check_failure_scrubs_status_watermarks_before_indexer_purge() {
+    let root = tempfile::tempdir().unwrap();
+    let source_path = root.path().join("owner-log.sqlite3");
+    let source = source_db(&source_path);
+    insert(&source, "retained", "owner record", 0);
+    drop(source);
+    let mut db = search_db(&root);
+    index_owner_log(&mut db, &owner_options(&source_path)).unwrap();
+
+    let status = query_status_with_checks(
+        &db,
+        SearchScope::FleetAndOwnerLog,
+        &Default::default(),
+        |_| Err(std::io::Error::other("owner scope unavailable").into()),
+    )
+    .unwrap();
+    let source = status
+        .hosts
+        .values()
+        .flat_map(|host| &host.sources)
+        .find(|source| source.source_kind == "owner_log")
+        .unwrap();
+    assert_eq!(source.state, "unavailable");
+    assert_eq!(source.lag_secs, None);
+    assert_eq!(source.received_cursor, None);
+    assert_eq!(source.received_at_ms, None);
+    assert_eq!(source.indexed_cursor, None);
+    assert_eq!(source.indexed_at_ms, None);
 }
 
 #[test]

@@ -360,8 +360,7 @@ impl OwnerLogReader {
             )
             && (*mode == "ready" || *mode == "inc")
             && seq <= max_seq
-            && live_rev >= rev
-            && (seq < max_seq || rev == live_rev)
+            && live_rev == rev
         {
             incremental = true;
             stored_seq = seq;
@@ -423,6 +422,10 @@ impl OwnerLogReader {
                         && f.get("redactor_version")
                             .and_then(|v| v.parse::<u32>().ok())
                             == Some(redactor)
+                        && (f.get("mode").map(String::as_str) == Some("clearing")
+                            || (f.get("mode").map(String::as_str) == Some("backfill")
+                                && f.get("start_rev").and_then(|v| v.parse::<i64>().ok())
+                                    == Some(live_rev)))
                 });
             let after = resume
                 .as_ref()
@@ -493,18 +496,14 @@ impl OwnerLogReader {
                     .into_iter()
                     .map(|r| (r.entry_id.clone(), Some(r)))
                     .collect();
-                if eof
-                    && (max_seq < start_seq
-                        || live_rev < start_rev
-                        || (max_seq == start_seq && live_rev != start_rev))
-                {
+                if eof && (max_seq < start_seq || live_rev != start_rev) {
                     caught_up = false;
                     clear_existing = true;
                     actions.clear();
                     cursor = format!(
                         "generation={generation};instance={instance_id};mode=clearing;start_seq={max_seq};start_rev={live_rev};redactor_version={redactor}"
                     );
-                } else if eof && max_seq == start_seq && live_rev == start_rev {
+                } else if eof && max_seq == start_seq {
                     caught_up = true;
                     cursor = format!(
                         "generation={generation};instance={instance_id};mode=ready;rev={live_rev};seq={max_seq};redactor_version={redactor}"
