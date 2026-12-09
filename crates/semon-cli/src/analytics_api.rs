@@ -1185,9 +1185,10 @@ impl Reports {
                 row.set_workspace(workspace.clone());
             }
         }
-        let lanes = self.lanes()?;
-        for row in &mut result.scopes {
-            row.resolve_lane(&lanes);
+        if let Ok(lanes) = self.lanes() {
+            for row in &mut result.scopes {
+                row.resolve_lane(&lanes);
+            }
         }
         Ok(())
     }

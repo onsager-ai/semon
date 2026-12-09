@@ -1851,6 +1851,45 @@ fn v2_spend_resolves_received_native_workspaces() {
     assert_v2_spend_native_workspaces(true);
 }
 
+#[test]
+fn v2_spend_keeps_scope_rows_when_lane_map_is_missing() {
+    let dir = tempfile::tempdir().unwrap();
+    let reports = Reports::new(
+        AnalyticsSettings {
+            cache: Some(dir.path().join("sessions-index.json")),
+            lane_map: Some(dir.path().join("missing-lane-map.json")),
+            ..Default::default()
+        },
+        None,
+    )
+    .unwrap();
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(FIXTURE).unwrap();
+    register_fixture_spend(&db);
+    let window = Window::parse(&BTreeMap::new(), NOW_MS).unwrap();
+    let mut result = SpendResult::from_query(run_fixture_query(
+        &db,
+        fixture_request(true, &Manifest::empty()),
+    ))
+    .unwrap();
+
+    reports
+        .resolve_spend_workspaces(&Manifest::empty(), &mut result)
+        .unwrap();
+    let report = render_spend(
+        &result,
+        &window,
+        NOW_MS,
+        None,
+        &analytics_magpie::Billing::default(),
+    )
+    .unwrap();
+
+    let scopes = report["by_scope"].as_array().unwrap();
+    assert!(!scopes.is_empty());
+    assert!(scopes.iter().all(|scope| scope["lane"].is_null()));
+}
+
 fn assert_v2_spend_native_workspaces(received: bool) {
     let dir = tempfile::tempdir().unwrap();
     let reports = Reports::new(
