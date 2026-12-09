@@ -3,6 +3,32 @@ name: UI-28 mobile sheets
 on:
   pull_request:
     paths:
+      - 'crates/semon-sessions/src/shell.rs'
+      - 'crates/semon-sessions/src/viewer.rs'
+      - 'crates/semon-sessions/src/viewer.html'
+      - 'ui/**'
+      - 'crates/semon-sessions/src/*.css'
+      - 'crates/semon-sessions/src/*.generated.js'
+      - 'tests/ui/lib/bottom-sheet.mjs'
+      - 'tests/ui/ui28-sheets.mjs'
+      - 'tests/ui/lib.mjs'
+      - 'tests/ui/launch-options.mjs'
+      - 'tests/ui/fixture.mjs'
+      - 'tests/ui/fixture-data/**'
+      - 'tests/ui/shell-gallery.html'
+      - 'tests/ui/package*.json'
+      - 'tests/ui/checks/shell.mjs'
+      - 'tests/ui/checks/select.mjs'
+      - 'tests/ui/checks/panel-lifecycle.mjs'
+      - 'tests/ui/checks/analytics.mjs'
+      - 'tests/ui/checks/sidebar.mjs'
+      - '.github/workflows/ui28-sheets.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'crates/semon-sessions/src/shell.rs'
+      - 'crates/semon-sessions/src/viewer.rs'
+      - 'crates/semon-sessions/src/viewer.html'
       - 'ui/**'
       - 'crates/semon-sessions/src/*.css'
       - 'crates/semon-sessions/src/*.generated.js'
@@ -39,10 +65,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - name: Check out the PR head
+      - name: Check out the workflow commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - name: Set up Node
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
@@ -91,7 +115,6 @@ jobs:
       - name: Write the sample fixtures
         run: |
           echo "SEMON_NOW=$(node tests/ui/fixture.mjs "$RUNNER_TEMP/sample")" >> "$GITHUB_ENV"
-          node tests/ui/fixture.mjs "$RUNNER_TEMP/sample-extras" --extras > /dev/null
       - name: Serve the fixtures
         run: |
           serve() { # name port dir
@@ -110,12 +133,8 @@ jobs:
           [ -n "$token" ] || { cat "$RUNNER_TEMP/sample.log"; exit 1; }
           echo "SEMON_BASE=$base" >> "$GITHUB_ENV"
           echo "SEMON_TOKEN=$token" >> "$GITHUB_ENV"
-          read -r base token < <(serve sample-extras 8766 "$RUNNER_TEMP/sample-extras")
-          [ -n "$token" ] || { cat "$RUNNER_TEMP/sample-extras.log"; exit 1; }
-          echo "SEMON_EXTRA_BASE=$base" >> "$GITHUB_ENV"
-          echo "SEMON_EXTRA_TOKEN=$token" >> "$GITHUB_ENV"
           curl -fsS -o /dev/null "$base/?t=$token"
-      - name: Verify all six sheets in both browsers at both mobile viewports
+      - name: Run UI-28 mobile bottom-sheet suite (7 cases / 6 surfaces, Chromium + WebKit)
         run: node tests/ui/ui28-sheets.mjs
       - name: Upload sheet reports and screenshots
         if: always()
