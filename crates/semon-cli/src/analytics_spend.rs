@@ -175,6 +175,7 @@ impl ScopeBatch {
                 workspace: self.workspace.clone(),
                 repo: self.repo.clone(),
                 thread_id: costs.thread_id.take(),
+                lane: None,
             },
             native: self
                 .machine
@@ -210,6 +211,8 @@ struct Scope {
     workspace: Option<String>,
     repo: Option<String>,
     thread_id: Option<String>,
+    #[serde(skip)]
+    lane: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -262,6 +265,18 @@ struct ScopeCosts {
 }
 
 impl ScopeDetail {
+    pub(crate) fn resolve_lane(&mut self, lanes: &crate::analytics_t3_snapshots::LaneMap) {
+        let scope = &mut self.facts;
+        let lane = lanes.lane_for_scope(
+            scope.host.as_deref().unwrap_or_default(),
+            scope.thread_id.as_deref().unwrap_or_default(),
+            scope.thread_id.as_deref(),
+            scope.workspace.as_deref(),
+            scope.repo.as_deref(),
+        );
+        scope.lane = (lane != "unattributed").then(|| lane.to_owned());
+    }
+
     pub(crate) fn set_workspace(&mut self, workspace: String) {
         self.facts.workspace = Some(workspace);
     }
@@ -283,6 +298,7 @@ fn scope_row(scope: &Scope, cost: &Cost, prior: Option<f64>, week: &Cost) -> Val
     row.as_object_mut()
         .expect("cost object")
         .extend(json!(scope).as_object().expect("scope object").clone());
+    row["lane"] = json!(scope.lane);
     row
 }
 
@@ -409,25 +425,34 @@ fn by_model(current: &Period<'_>, prior: Option<&Period<'_>>, week: &Period<'_>)
         .collect();
     let empty = Cost::default();
     keys.into_iter()
-        .map(|key| {
+        .filter_map(|key| {
             let cost = current.models.get(key).unwrap_or(&empty);
             let (harness, model, unknown) = *key;
-            let mut row = with_estimates(
-                cost.totals(),
-                cost,
-                prior.map(|period| {
-                    period
-                        .models
-                        .get(key)
-                        .and_then(|c| c.exact_usd)
-                        .unwrap_or(0.0)
-                }),
-                week.models.get(key).unwrap_or(&empty),
-            );
+            let week = week.models.get(key).unwrap_or(&empty);
+            let prior_exact = prior.map(|period| {
+                period
+                    .models
+                    .get(key)
+                    .and_then(|cost| cost.exact_usd)
+                    .unwrap_or(0.0)
+            });
+            if cost.tokens == 0
+                && cost.priced_steps == 0
+                && cost.unpriced_steps == 0
+                && cost.cache_steps == 0
+                && cost.cache_tokens == 0
+                && cost.estimate(1.0).is_none()
+                && cost.bounds(1.0).is_none()
+                && week.estimate(7.0).is_none()
+                && prior_exact.is_none_or(|usd| usd == 0.0)
+            {
+                return None;
+            }
+            let mut row = with_estimates(cost.totals(), cost, prior_exact, week);
             row["harness"] = json!(harness);
             row["model"] = json!(model);
             row["cache_unknown"] = json!(unknown);
-            row
+            Some(row)
         })
         .collect()
 }
@@ -1403,6 +1428,124 @@ fn parse_peer_lanes(text: &str) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scope_rows_resolve_peers_and_leave_unattributed_lanes_null() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("peers.md");
+        std::fs::write(
+            &path,
+            "| Fixture lane | host-a | env | thread | active | /work/project | example-org/project |\n",
+        ).unwrap();
+        let lanes = crate::analytics_t3_snapshots::LaneMap::load(None, Some(&path)).unwrap();
+        let mut rows = Vec::new();
+        for (host, workspace, repo) in [
+            ("host-a", Some("/work/project"), None),
+            ("host-b", None, Some("github.com/example-org/project")),
+            ("host-c", None, None),
+        ] {
+            let batch: ScopeBatch = serde_json::from_value(json!({
+                "host": host, "workspace": workspace, "repo": repo,
+                "rows": [{"models": [["claude", "example", [1.0, 2, 1]]], "current": [1.0, 2, 1]}],
+            }))
+            .unwrap();
+            rows.extend(batch.into_rows());
+        }
+        for row in &mut rows {
+            row.resolve_lane(&lanes);
+        }
+        let mut report = json!({"window": {}});
+        render_scopes(&mut report, &rows);
+        for scopes in [&report["by_scope"], &report["window"]["by_scope"]] {
+            let scopes = scopes.as_array().unwrap();
+            assert_eq!(scopes.len(), 3);
+            assert_eq!(scopes[0]["lane"], "Fixture lane");
+            assert_eq!(scopes[1]["lane"], "Fixture lane");
+            assert!(scopes[2].get("lane").unwrap().is_null());
+        }
+    }
+
+    #[test]
+    fn model_rows_prune_empty_comparison_keys_and_keep_usage_or_estimates() {
+        let key = ("claude", "claude-haiku-5-5", true);
+        let mut prior = Period::default();
+        prior.models.insert(
+            key,
+            Cost {
+                cache_tokens: 100,
+                ..Cost::default()
+            },
+        );
+        let empty = Period::default();
+        assert!(by_model(&empty, Some(&prior), &empty).is_empty());
+        prior.models.get_mut(&key).unwrap().exact_usd = Some(1.0);
+        let rows = by_model(&empty, Some(&prior), &empty);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["prior_exact_usd"], 1.0);
+        prior.models.get_mut(&key).unwrap().exact_usd = Some(0.0);
+        assert!(by_model(&empty, Some(&prior), &empty).is_empty());
+        prior.models.get_mut(&key).unwrap().exact_usd = None;
+        assert!(by_model(&empty, Some(&prior), &empty).is_empty());
+        let mut current = Period::default();
+        current.models.insert(
+            key,
+            Cost {
+                tokens: 1,
+                ..Cost::default()
+            },
+        );
+        let rows = by_model(&current, Some(&prior), &empty);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["prior_exact_usd"], 0.0);
+        let mut week = Period::default();
+        week.models.insert(
+            key,
+            Cost {
+                tokens: 100,
+                ..Cost::default()
+            },
+        );
+        assert!(by_model(&empty, None, &week).is_empty());
+        week.models.get_mut(&key).unwrap().usd_est = Some(0.0);
+        let rows = by_model(&empty, None, &week);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["prev_7d_daily_avg_usd"], 0.0);
+        for cost in [
+            Cost {
+                tokens: 1,
+                ..Cost::default()
+            },
+            Cost {
+                priced_steps: 1,
+                ..Cost::default()
+            },
+            Cost {
+                unpriced_steps: 1,
+                ..Cost::default()
+            },
+            Cost {
+                cache_steps: 1,
+                ..Cost::default()
+            },
+            Cost {
+                cache_tokens: 1,
+                ..Cost::default()
+            },
+            Cost {
+                usd_est: Some(0.0),
+                ..Cost::default()
+            },
+            Cost {
+                cache_low: Some(0.0),
+                cache_high: Some(1.0),
+                ..Cost::default()
+            },
+        ] {
+            let mut current = Period::default();
+            current.models.insert(key, cost);
+            assert_eq!(by_model(&current, Some(&prior), &empty).len(), 1);
+        }
+    }
 
     #[test]
     fn reads_optional_operator_peer_registry() {

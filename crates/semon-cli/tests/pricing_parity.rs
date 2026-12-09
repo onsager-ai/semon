@@ -94,7 +94,8 @@ fn catalog() -> EffectiveTable {
     }
     v1["openai"]["models"]["sentinel"]["cost"]["input"] = json!(2);
     v1["google"] = json!({"id": "google", "models": {
-        "gemini-4-neon": {"id": "gemini-4-neon", "cost": {"input": 3, "output": 15}}
+        "gemini-4-neon": {"id": "gemini-4-neon", "cost": {"input": 3, "output": 15}},
+        "gemini-4-carbon": {"id": "gemini-4-carbon", "cost": {"input": 4, "cache_read": 0.20, "output": 20}}
     }});
 
     let observe = |v1: &Value, v2: &Value, at, previous: Option<&EffectiveTable>| {
@@ -572,6 +573,14 @@ fn managed_turns_match_rust_across_the_argon_change_and_reject_invalid_usage() {
         bool,
     );
     let cases: Vec<TurnCase<'_>> = vec![
+        (
+            "carbon",
+            Some("google/gemini-4-carbon"),
+            Some(ARGON_CHANGE),
+            None,
+            complete.clone(),
+            true,
+        ),
         (
             "spans-boundary",
             Some("google/gemini-4-argon"),

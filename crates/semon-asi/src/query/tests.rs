@@ -239,6 +239,17 @@ fn step_pricing_hash_joins_resolved_rates_and_prunes_hive_scans() {
 fn task_spend_templates_fit_the_query_contract() {
     let db = duckdb::Connection::open_in_memory().unwrap();
     for template in [
+        include_str!("../spend_estimates.sql"),
+        include_str!("../spend_usage_cost.sql"),
+        include_str!("../spend_digest_rates.sql"),
+    ] {
+        assert!(
+            template.len() <= MAX_SQL_BYTES,
+            "{} SQL bytes",
+            template.len()
+        );
+    }
+    for template in [
         include_str!("../../../semon-cli/src/analytics_tasks.sql"),
         include_str!("../../../semon-cli/src/analytics_thread_spend.sql"),
         include_str!("../../../semon-cli/src/analytics_thread_day.sql"),
@@ -295,11 +306,21 @@ fn shared_spend_model_validation_preserves_the_ascii_grammar() {
             .find_map(|prefix| native.strip_prefix(prefix))
             .unwrap_or(native);
         let mut chars = native.chars();
-        let valid = model.as_deref() == Some("<synthetic>")
-            || (chars
-                .next()
-                .is_some_and(|ch| ch.is_ascii_alphanumeric() || ch == '_')
-                && chars.all(|ch| ch.is_ascii_alphanumeric() || "_.:-".contains(ch)));
+        let valid = chars
+            .next()
+            .is_some_and(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+            && chars.all(|ch| ch.is_ascii_alphanumeric() || "_.:-".contains(ch));
+        if model.as_deref() == Some("<synthetic>") {
+            let count: i64 = db
+                .query_row(
+                    &format!("SELECT count(*) FROM ({sql})"),
+                    duckdb::params![model.as_deref()],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(count, 0);
+            continue;
+        }
         let actual: (String, String) = db
             .query_row(&sql, duckdb::params![model.as_deref()], |row| {
                 Ok((row.get(0)?, row.get(1)?))
@@ -315,6 +336,75 @@ fn shared_spend_model_validation_preserves_the_ascii_grammar() {
             expected,
             "{model:?}"
         );
+    }
+}
+
+#[test]
+fn synthetic_native_steps_preserve_facts_and_activity_without_money_rows() {
+    use crate::testutil::replace_column;
+    use arrow::array::{Int64Array, StringArray};
+    use std::sync::Arc;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open_with_clock(dir.path(), TestClock::new(0)).unwrap();
+    let mut data = dated_step_update(vec![Some(0), Some(1), Some(2)]);
+    for column in ["model_key", "model_alias"] {
+        data.tables[0].batch = replace_column(
+            &data.tables[0].batch,
+            column,
+            Arc::new(StringArray::from(vec!["<synthetic>"; 3])),
+        );
+    }
+    for column in [
+        "input_tokens",
+        "output_tokens",
+        "cache_read_tokens",
+        "cache_write_5m_tokens",
+        "cache_write_1h_tokens",
+        "web_search_requests",
+    ] {
+        data.tables[0].batch = replace_column(
+            &data.tables[0].batch,
+            column,
+            Arc::new(Int64Array::from(vec![0; 3])),
+        );
+    }
+    data.tables[1].batch = replace_column(
+        &data.tables[1].batch,
+        "harness_key",
+        Arc::new(StringArray::from(vec!["claude"])),
+    );
+    store.publish(&data).unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let db = engine::setup(
+        dir.path(),
+        store.manifest(),
+        scratch.path(),
+        engine::DUCKDB_MEMORY_LIMIT,
+    )
+    .unwrap();
+    let (facts, activity, sessions): (i64, i64, i64) = db
+        .query_row(
+            "SELECT (SELECT count(*) FROM fact_step WHERE model_key = '<synthetic>'),
+                (SELECT sum(steps) FROM agg_activity_daily),
+                (SELECT count(*) FROM dim_session)",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!((facts, activity, sessions), (3, 3, 1));
+    for table in [
+        "v_step_cost",
+        "agg_task_usage",
+        "agg_usage_daily",
+        "v_usage_daily_cost",
+    ] {
+        let count: i64 = db
+            .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(count, 0, "{table}");
     }
 }
 
@@ -525,7 +615,7 @@ fn task_usage_prunes_hive_files_and_hash_joins_catalog_after_matching() {
 }
 
 #[test]
-fn managed_daily_usage_prices_cross_midnight_turns_at_their_end_time() {
+fn carbon_daily_usage_prices_cross_midnight_turns_at_their_end_time() {
     use std::sync::Arc;
 
     use arrow::array::{Int64Array, StringArray, TimestampMillisecondArray};
@@ -550,7 +640,7 @@ fn managed_daily_usage_prices_cross_midnight_turns_at_their_end_time() {
     );
     for (name, value) in [
         ("provider", Some("google")),
-        ("executed_model", Some("gemini-4-neon")),
+        ("executed_model", Some("gemini-4-carbon")),
         ("usage_status", Some("complete")),
         ("service_tier", Some("standard")),
         ("speed", None),
@@ -572,8 +662,8 @@ fn managed_daily_usage_prices_cross_midnight_turns_at_their_end_time() {
                 move |(valid_from, valid_to, usd_per_unit)| Price {
                     price_version: "fixture".into(),
                     provider: "google".into(),
-                    model: "gemini-4-neon".into(),
-                    model_alias: "gemini-4-neon".into(),
+                    model: "gemini-4-carbon".into(),
+                    model_alias: "gemini-4-carbon".into(),
                     is_proxy: false,
                     rate_status: "available",
                     fast_mode: "standard",
@@ -633,7 +723,13 @@ fn managed_daily_usage_prices_cross_midnight_turns_at_their_end_time() {
         .unwrap();
     assert_eq!(
         projected,
-        ("1970-01-01".into(), 0, cutover, "gemini-4-neon".into(), 10)
+        (
+            "1970-01-01".into(),
+            0,
+            cutover,
+            "gemini-4-carbon".into(),
+            10
+        )
     );
 }
 

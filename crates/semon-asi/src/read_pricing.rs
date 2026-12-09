@@ -323,7 +323,7 @@ pub const V_STEP_COST_SQL: &str = step_cost_sql!(
         web_search_requests, input_tokens IS NOT NULL AND cache_read_tokens IS NOT NULL
             AND cache_write_5m_tokens IS NOT NULL AND cache_write_1h_tokens IS NOT NULL
             AND output_tokens IS NOT NULL AND web_search_requests IS NOT NULL AS usage_known
-    FROM fact_step
+    FROM fact_step WHERE model_key IS DISTINCT FROM '<synthetic>'
 "#,
     r#"
 SELECT f.dt, f.fact_id AS step_uid, f.session_uid, f.model_key, f.usage_owner, f.as_of AS ts,
@@ -399,11 +399,12 @@ WITH usage_facts AS (
         coalesce(t.ended_at, t.started_at) AS as_of
     FROM fact_turn t
     WHERE t.provider = 'google' AND t.run_id IS NOT NULL
+      AND coalesce(t.executed_model, t.selected_model) IS DISTINCT FROM '<synthetic>'
 ), models AS (
     SELECT *, CASE WHEN starts_with(raw_model, 'google/') THEN substr(raw_model, 8) ELSE raw_model END AS google_id
     FROM usage_facts
 ), eligible AS (
-    SELECT *, CASE WHEN google_id IN ('gemini-4-neon', 'gemini-4-hydrogen', 'gemini-4-argon')
+    SELECT *, CASE WHEN google_id IN ('gemini-4-neon', 'gemini-4-hydrogen', 'gemini-4-argon', 'gemini-4-carbon')
         AND usage_status = 'complete' AND coalesce(cache_creation_tokens, 0) = 0
         AND input_tokens IS NOT NULL AND cached_input_tokens IS NOT NULL AND output_tokens IS NOT NULL
         AND input_tokens >= cached_input_tokens AND output_tokens >= coalesce(reasoning_tokens, 0)
@@ -440,6 +441,7 @@ FROM charges
 );
 
 /// Insert pricing for the report's materialized `matched_usage` CTE.
+/// Inputs exclude synthetic rows alongside their date filters, before materialization.
 pub fn task_usage_query(template: &str) -> String {
     template.replace("/* task pricing */", TASK_USAGE_PRICE_CTES)
 }
@@ -549,6 +551,7 @@ CREATE MACRO task_usage_cost(from_dt, to_dt, from_ms, to_ms, dates) AS TABLE (
         SELECT u.*
         FROM agg_task_usage u
         WHERE u.dt BETWEEN from_dt AND to_dt AND list_contains(dates, u.dt)
+          AND u.model_key IS DISTINCT FROM '<synthetic>'
           AND epoch_ms(u.attributed_at) BETWEEN CAST(from_ms AS BIGINT) AND CAST(to_ms AS BIGINT)
     )
     /* task pricing */
@@ -576,7 +579,7 @@ pub fn spend_usage_cost_template() -> String {
     LEFT JOIN scopes l
       ON p.session_uid = l.session_uid AND p.repo_key IS NOT DISTINCT FROM l.repo_key
       AND p.thread_id IS NOT DISTINCT FROM l.thread_id
-    LEFT JOIN model_catalog mc ON p.model_key IS NOT DISTINCT FROM mc.model_key"#),
+    JOIN model_catalog mc ON p.model_key IS NOT DISTINCT FROM mc.model_key"#),
     )
 }
 
@@ -605,7 +608,7 @@ pub fn task_spend_query(template: &str) -> String {
             &spend_estimates_sql(
                 r#"
         SELECT p.*, mc.* EXCLUDE (model_key)
-        FROM usage_rows p LEFT JOIN model_catalog mc
+        FROM usage_rows p JOIN model_catalog mc
           ON p.model_key IS NOT DISTINCT FROM mc.model_key
     "#,
             ),
@@ -620,9 +623,9 @@ pub fn task_spend_query(template: &str) -> String {
 /// Apply the spend window before the raw pricing view builds distinct selectors.
 pub fn spend_usage_cost_macro() -> String {
     let step_cost = V_STEP_COST_SQL.replace(
-        "FROM fact_step\n",
+        "FROM fact_step WHERE",
         "FROM fact_step WHERE dt BETWEEN from_dt AND to_dt
-         AND (dates IS NULL OR list_contains(dates, dt))\n",
+         AND (dates IS NULL OR list_contains(dates, dt)) AND",
     );
     spend_usage_cost_template().replace(
         "/* projected usage */",
@@ -675,30 +678,30 @@ const TASK_USAGE_PRICE_CTES: &str = concat!(
 , catalog AS MATERIALIZED (
     SELECT * FROM v_price_wide
 ), catalog_boundaries AS (
-    SELECT valid_from AS catalog_start FROM catalog
+    SELECT valid_from AS rate_at FROM catalog
     UNION
     SELECT valid_to FROM catalog WHERE valid_to IS NOT NULL
 ), prompt_thresholds AS (
-    SELECT std_threshold AS prompt_floor FROM catalog WHERE std_threshold IS NOT NULL
+    SELECT std_threshold AS floor FROM catalog WHERE std_threshold IS NOT NULL
     UNION
     SELECT fast_threshold FROM catalog WHERE fast_threshold IS NOT NULL
 ), catalog_ranges AS (
-    SELECT catalog_start, lead(catalog_start) OVER (ORDER BY catalog_start) AS catalog_end FROM catalog_boundaries
+    SELECT rate_at, lead(rate_at) OVER (ORDER BY rate_at) AS catalog_end FROM catalog_boundaries
 ), prompt_ranges AS (
-    SELECT prompt_floor, lead(prompt_floor) OVER (ORDER BY prompt_floor) AS prompt_ceiling FROM prompt_thresholds
+    SELECT floor, lead(floor) OVER (ORDER BY floor) AS prompt_ceiling FROM prompt_thresholds
 ), usage_buckets AS (
-    SELECT f.*, c.catalog_start, t.prompt_floor
+    SELECT f.*, c.rate_at, t.floor
     FROM matched_usage f
-    LEFT JOIN catalog_ranges c ON f.as_of >= c.catalog_start AND (c.catalog_end IS NULL OR f.as_of < c.catalog_end)
-    LEFT JOIN prompt_ranges t ON f.prompt_size_tokens > t.prompt_floor
+    LEFT JOIN catalog_ranges c ON f.as_of >= c.rate_at AND (c.catalog_end IS NULL OR f.as_of < c.catalog_end)
+    LEFT JOIN prompt_ranges t ON f.prompt_size_tokens > t.floor
                              AND (t.prompt_ceiling IS NULL OR f.prompt_size_tokens <= t.prompt_ceiling)
 ), bucketed_usage AS MATERIALIZED (
     SELECT *, dense_rank() OVER (ORDER BY is_turn, eligible_google_id, model_key, model_alias,
-        provider, speed, service_tier, split_unknown, cache_unknown, catalog_start, prompt_floor) AS selector_id
+        provider, speed, service_tier, split_unknown, cache_unknown, rate_at, floor) AS selector_id
     FROM usage_buckets
 ), selectors AS MATERIALIZED (
     SELECT DISTINCT selector_id, is_turn, eligible_google_id, model_key, model_alias, provider, speed,
-        service_tier, split_unknown, cache_unknown, catalog_start, prompt_floor
+        service_tier, split_unknown, cache_unknown, rate_at, floor
     FROM bucketed_usage
 ), models AS (
     SELECT f.*,
@@ -730,13 +733,13 @@ const TASK_USAGE_PRICE_CTES: &str = concat!(
         "#,
     step_preference!(),
     r#" AS preference,
-        f.prompt_floor >= CASE WHEN f.speed = 'fast' AND p.has_fast
+        f.floor >= CASE WHEN f.speed = 'fast' AND p.has_fast
             THEN coalesce(p.fast_threshold, p.std_threshold) ELSE p.std_threshold END AS prompt_long,
         p.* EXCLUDE (provider, model, model_alias, is_proxy, service_tier,
                      valid_from, valid_to, lookup_alias, lookup_key)
     FROM lookup f JOIN catalog_lookup p
       ON p.lookup_alias = f.lookup_alias AND p.lookup_key = f.lookup_key
-     AND p.valid_from <= f.catalog_start AND (p.valid_to IS NULL OR f.catalog_start < p.valid_to)
+     AND p.valid_from <= f.rate_at AND (p.valid_to IS NULL OR f.rate_at < p.valid_to)
      AND (NOT f.lookup_alias OR (p.model IS DISTINCT FROM f.native_id
                                 AND p.model IS DISTINCT FROM f.model_alias))
      AND CASE WHEN f.is_turn THEN
@@ -821,7 +824,7 @@ const TASK_USAGE_PRICE_CTES: &str = concat!(
 pub const V_USAGE_DAILY_COST_SQL: &str = step_cost_sql!(
     r#"
     SELECT *, min_prompt_tokens AS prompt_size_tokens
-    FROM agg_usage_daily WHERE NOT is_turn
+    FROM agg_usage_daily WHERE NOT is_turn AND model_key IS DISTINCT FROM '<synthetic>'
 "#,
     r#"
 , cache_band_usage AS (
@@ -844,7 +847,7 @@ FROM agg_usage_daily t
 LEFT JOIN v_price_wide p ON
 "#,
     turn_catalog_match!(),
-    " WHERE t.is_turn"
+    " WHERE t.is_turn AND t.model_key IS DISTINCT FROM '<synthetic>'"
 );
 
 /// Native transcript observations are separate from managed billing turns.

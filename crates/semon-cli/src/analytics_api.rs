@@ -1181,6 +1181,11 @@ impl Reports {
                 row.set_workspace(workspace.clone());
             }
         }
+        if let Ok(lanes) = self.lanes() {
+            for row in &mut result.scopes {
+                row.resolve_lane(&lanes);
+            }
+        }
     }
 
     pub(crate) fn spending(&self, params: &BTreeMap<String, String>) -> Result<Value, Value> {

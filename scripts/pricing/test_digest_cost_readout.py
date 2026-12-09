@@ -2820,6 +2820,14 @@ class DigestCostReadoutTests(unittest.TestCase):
         digest.apply_price(priced)
         self.assertEqual(priced["usd_range"], [55 / 1_000_000, 100 / 1_000_000])
 
+    def test_gemini_carbon_uses_digest_rates(self):
+        self.assertEqual(digest.rates_for("gemini-4-carbon", 20261202), (4, 0.20, 0, 0, 20))
+        row = json.loads(anti(model_key="gemini-4-carbon")[1])
+        row["kind"] = "antigravity"
+        digest.apply_price(row)
+        self.assertEqual(row["method"], "proxy:gemini-4-carbon")
+        self.assertAlmostEqual(row["usd_est"], 806 / 1_000_000)
+
     def test_recorded_gateway_estimate_keeps_proxy_label(self):
         report = readout([
             step(model_key="onsager/codex/gpt-6.2-sol", usd_est=0.25),

@@ -802,6 +802,10 @@ impl Daily {
             }
             activity.last_step = activity.last_step.max(Some(ts));
             activity.steps += 1;
+            // Native placeholders still contribute activity, but never money inputs.
+            if model.value(row) == "<synthetic>" {
+                continue;
+            }
             let quantities: [i64; 6] = std::array::from_fn(|i| components[i].value(row));
             let tokens = quantities[..5].iter().try_fold(0_i64, |sum, &quantity| {
                 sum.checked_add(quantity)
@@ -920,6 +924,9 @@ impl Daily {
             } else {
                 "unknown"
             };
+            if model == "<synthetic>" {
+                continue;
+            }
             let google_id = model.strip_prefix("google/").unwrap_or(model);
             let read = if cached.is_valid(row) {
                 cached.value(row)
@@ -943,7 +950,7 @@ impl Daily {
             };
             let eligible = matches!(
                 google_id,
-                "gemini-4-neon" | "gemini-4-hydrogen" | "gemini-4-argon"
+                "gemini-4-neon" | "gemini-4-hydrogen" | "gemini-4-argon" | "gemini-4-carbon"
             ) && status.is_valid(row)
                 && status.value(row) == "complete"
                 && made == 0

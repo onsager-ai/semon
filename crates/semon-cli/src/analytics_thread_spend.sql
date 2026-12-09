@@ -39,6 +39,7 @@ WITH args AS (
            coalesce(m.host, lower(ltrim(rtrim(u.machine_key)))) AS host
     FROM agg_task_usage u LEFT JOIN known_hosts m ON m.machine_key = u.machine_key
     WHERE u.dt BETWEEN $3::VARCHAR AND $4::VARCHAR
+      AND u.model_key IS DISTINCT FROM '<synthetic>'
 ), linked_usage AS (
     SELECT u.* EXCLUDE (thread_id), l.family, l.thread_id
     FROM usage_hosts u JOIN task_links l ON l.host = u.host AND l.is_turn = u.is_turn

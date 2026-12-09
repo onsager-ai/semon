@@ -832,6 +832,125 @@ fn admission_cache_rechecks_the_manifest_namespace_entries_and_published_files()
 }
 
 #[test]
+fn v2_spend_excludes_synthetic_native_and_projected_money_rows() {
+    for projected in [false, true] {
+        let (db, manifest) = if projected {
+            projected_report_fixture()
+        } else {
+            let db = Connection::open_in_memory().unwrap();
+            db.execute_batch(FIXTURE).unwrap();
+            register_fixture_spend(&db);
+            (db, Manifest::empty())
+        };
+        let window = Window::parse(&BTreeMap::new(), NOW_MS).unwrap();
+        let render = || {
+            let result =
+                SpendResult::from_query(run_fixture_query(&db, fixture_request(true, &manifest)))
+                    .unwrap();
+            render_spend(
+                &result,
+                &window,
+                NOW_MS,
+                None,
+                &analytics_magpie::Billing::default(),
+            )
+            .unwrap()
+        };
+        let baseline = render();
+        db.execute_batch(
+            "INSERT INTO fact_step SELECT * REPLACE ('synthetic' AS step_uid,
+                '<synthetic>' AS model_key, 0 AS input_tokens, 0 AS output_tokens,
+                0 AS cache_read_tokens, 0 AS cache_write_5m_tokens, 0 AS cache_write_1h_tokens,
+                NULL AS exact_usd, NULL AS proxy_usd)
+             FROM fact_step WHERE step_uid = 'unpriced';
+             INSERT INTO fact_turn SELECT * REPLACE ('synthetic' AS turn_uid,
+                '<synthetic>' AS selected_model, '<synthetic>' AS executed_model,
+                0 AS input_tokens, 0 AS cached_input_tokens, 0 AS output_tokens, NULL AS usd_est)
+             FROM fact_turn WHERE turn_uid = 'managed';",
+        )
+        .unwrap();
+        if projected {
+            db.execute_batch(
+                "INSERT INTO agg_task_usage SELECT * REPLACE ('<synthetic>' AS model_key, 0 AS tokens)
+                 FROM agg_task_usage WHERE NOT is_turn LIMIT 1;
+                 INSERT INTO agg_usage_daily SELECT * REPLACE ('<synthetic>' AS model_key, 0 AS tokens)
+                 FROM agg_usage_daily WHERE NOT is_turn LIMIT 1;",
+            ).unwrap();
+        }
+        let report = render();
+        for key in [
+            "by_harness_model",
+            "by_scope_model",
+            "by_scope",
+            "pricing_coverage",
+            "totals",
+        ] {
+            assert_eq!(report[key], baseline[key], "{projected}: {key}");
+        }
+        assert_eq!(report["window"]["current"], baseline["window"]["current"]);
+        for key in ["by_harness_model", "by_scope_model"] {
+            assert!(!report[key].to_string().contains("<synthetic>"));
+        }
+        for table in ["fact_step", "fact_turn"] {
+            let id = if table == "fact_step" {
+                "step_uid"
+            } else {
+                "turn_uid"
+            };
+            let count: i64 = db
+                .query_row(
+                    &format!("SELECT count(*) FROM {table} WHERE {id} = 'synthetic'"),
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(count, 1);
+        }
+    }
+}
+
+#[test]
+fn v2_spend_carbon_fallback_does_not_change_metered_cash() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(FIXTURE).unwrap();
+    register_fixture_spend(&db);
+    let window = Window::parse(&BTreeMap::new(), NOW_MS).unwrap();
+    let render = || {
+        let result = SpendResult::from_query(run_fixture_query(
+            &db,
+            fixture_request(true, &Manifest::empty()),
+        ))
+        .unwrap();
+        render_spend(
+            &result,
+            &window,
+            NOW_MS,
+            None,
+            &analytics_magpie::Billing::default(),
+        )
+        .unwrap()
+    };
+    let baseline = render();
+    db.execute_batch("UPDATE fact_turn SET selected_model = 'gemini-4-carbon', usd_est = NULL WHERE turn_uid = 'managed'").unwrap();
+    let report = render();
+    let carbon = report["by_harness_model"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["model"] == "gemini-4-carbon")
+        .unwrap();
+    assert!((carbon["usd_est"].as_f64().unwrap() - 0.0000804).abs() < 1e-12);
+    assert_eq!(
+        report["totals"]["today"]["metered_exact_plus_proxy_usd"],
+        baseline["totals"]["today"]["metered_exact_plus_proxy_usd"]
+    );
+    assert_eq!(
+        report["billing_headline"]["metered_cash"],
+        baseline["billing_headline"]["metered_cash"]
+    );
+}
+
+#[test]
 fn v2_spend_uses_the_same_priced_rows_for_legacy_and_local_windows() {
     let db = Connection::open_in_memory().unwrap();
     db.execute_batch(FIXTURE).unwrap();
@@ -1410,7 +1529,7 @@ fn v2_spend_breaks_out_scope_facts_and_comparisons() {
     assert_report_close(
         &json!({
             "host": "host", "workspace": "/work/repo", "repo": "github.com/org/repo",
-            "thread_id": "codex", "exact_usd": 64.0, "metered_exact_usd": 64.0,
+            "thread_id": "codex", "lane": null, "exact_usd": 64.0, "metered_exact_usd": 64.0,
             "metered_exact_plus_proxy_usd": 192.0, "antigravity_list_usd": 0.0,
             "exact_plus_proxy_usd": 192.0, "total_tokens": 384, "unpriced_tokens": 0,
             "priced_steps": 2, "unpriced_steps": 0, "usd_est": 192.0,
@@ -1730,6 +1849,43 @@ fn v2_spend_resolves_native_workspaces_and_requires_unique_hosts_for_t3_links() 
 #[test]
 fn v2_spend_resolves_received_native_workspaces() {
     assert_v2_spend_native_workspaces(true);
+}
+
+#[test]
+fn v2_spend_keeps_scope_rows_when_lane_map_is_missing() {
+    let dir = tempfile::tempdir().unwrap();
+    let reports = Reports::new(
+        AnalyticsSettings {
+            cache: Some(dir.path().join("sessions-index.json")),
+            lane_map: Some(dir.path().join("missing-lane-map.json")),
+            ..Default::default()
+        },
+        None,
+    )
+    .unwrap();
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(FIXTURE).unwrap();
+    register_fixture_spend(&db);
+    let window = Window::parse(&BTreeMap::new(), NOW_MS).unwrap();
+    let mut result = SpendResult::from_query(run_fixture_query(
+        &db,
+        fixture_request(true, &Manifest::empty()),
+    ))
+    .unwrap();
+
+    reports.resolve_spend_workspaces(&Manifest::empty(), &mut result);
+    let report = render_spend(
+        &result,
+        &window,
+        NOW_MS,
+        None,
+        &analytics_magpie::Billing::default(),
+    )
+    .unwrap();
+
+    let scopes = report["by_scope"].as_array().unwrap();
+    assert!(!scopes.is_empty());
+    assert!(scopes.iter().all(|scope| scope["lane"].is_null()));
 }
 
 fn assert_v2_spend_native_workspaces(received: bool) {

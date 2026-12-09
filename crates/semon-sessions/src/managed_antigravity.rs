@@ -498,8 +498,10 @@ pub fn turn_cost(
     usage: &ManagedUsage,
 ) -> Option<f64> {
     let id = model.strip_prefix("google/").unwrap_or(model);
-    if !matches!(id, "gemini-4-neon" | "gemini-4-hydrogen" | "gemini-4-argon")
-        || usage.status != Some("complete")
+    if !matches!(
+        id,
+        "gemini-4-neon" | "gemini-4-hydrogen" | "gemini-4-argon" | "gemini-4-carbon"
+    ) || usage.status != Some("complete")
         || usage.cache_creation_tokens.unwrap_or(0) != 0
     {
         return None;

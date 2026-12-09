@@ -22,7 +22,7 @@ WITH /* projected usage */ reported_hosts AS (
            f.input_tokens AS inputs, f.output_tokens AS outputs, f.cache_read_tokens AS reads,
            f.cache_write_5m_tokens AS writes_5m, f.cache_write_1h_tokens AS writes_1h
     FROM v_step_cost f JOIN spend_sessions s USING (session_uid)
-    WHERE f.usage_owner = 'exclusive' AND s.harness_key <> 'antigravity'
+    WHERE f.model_key IS DISTINCT FROM '<synthetic>' AND f.usage_owner = 'exclusive' AND s.harness_key <> 'antigravity'
       AND (route_dt IS NULL OR s.harness_key IN ('codex', 'claude'))
       AND f.dt BETWEEN from_dt AND to_dt AND (dates IS NULL OR list_contains(dates, f.dt))
     /* step usage end */
@@ -37,6 +37,7 @@ WITH /* projected usage */ reported_hosts AS (
            coalesce(t.output_tokens, 0) AS outputs, coalesce(t.cached_input_tokens, 0) AS reads, 0, 0
     FROM v_turn_cost t JOIN spend_sessions s USING (session_uid)
     WHERE route_dt IS NULL AND s.harness_key = 'antigravity'
+      AND coalesce(t.executed_model, t.selected_model) IS DISTINCT FROM '<synthetic>'
       AND t.dt BETWEEN from_dt AND to_dt AND (dates IS NULL OR list_contains(dates, t.dt))
 ), scope_keys AS (
     -- Join identity dimensions after deduplicating usage keys.

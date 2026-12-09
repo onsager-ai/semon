@@ -196,7 +196,8 @@ string or null when the fact is unavailable.
 | `repo` | Lowercase canonical ASI repository key, for example `github.com/owner/repo` or an opaque `local-…` key. Semon preserves the host and path components of remote keys. The native session or usage fact takes precedence over a matched T3 thread's key. An empty or unknown key is null. |
 | `thread_id` | Recorded root T3 thread ID when the session or turn matches a thread on the unique observed host. When the source has no resolved root, Semon uses the matched thread ID. Standalone sessions have null. |
 
-Each scope row includes `exact_usd`, `metered_exact_usd`,
+Each scope row includes `lane` (the configured `LaneMap` result, or null when
+unattributed), `exact_usd`, `metered_exact_usd`,
 `metered_exact_plus_proxy_usd`, `antigravity_list_usd`, `exact_plus_proxy_usd`,
 `total_tokens`, `unpriced_tokens`, `priced_steps`, `unpriced_steps`, `usd_est`,
 `usd_range`, and `prev_7d_daily_avg_usd`. Scopes with usage only in a comparison
@@ -210,7 +211,7 @@ and `model`. The root thread ID in all three breakdowns lets Ostrom's roster att
 descending band upper endpoint, descending token count, and ascending scope,
 harness, and model. Scope and harness/model breakdowns retain their key order.
 
-For task and communication analytics, set `SEMON_PEERS_FILE` to the absolute
+For spend, task and communication analytics, set `SEMON_PEERS_FILE` to the absolute
 path of an operator-managed peer registry before starting `semon receive`.
 An explicitly configured lane map takes precedence. The pricing digest script
 also accepts `SEMON_PEERS_FILE`, with `--peers-file` taking precedence.
