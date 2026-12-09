@@ -420,7 +420,8 @@
           0.2,
           4.0
         ],
-        "workspace": null
+        "workspace": null,
+        "lane": null
       },
       {
         "antigravity_list_usd": 7.0,
@@ -441,7 +442,8 @@
         "unpriced_tokens": 0,
         "usd_est": 7.0,
         "usd_range": null,
-        "workspace": null
+        "workspace": null,
+        "lane": null
       },
       {
         "antigravity_list_usd": 0.0,
@@ -462,7 +464,8 @@
         "unpriced_tokens": 16,
         "usd_est": 21.0,
         "usd_range": null,
-        "workspace": null
+        "workspace": null,
+        "lane": null
       }
     ],
     "by_scope_model": [
@@ -1452,7 +1455,8 @@
             0.4,
             8.0
           ],
-          "workspace": null
+          "workspace": null,
+          "lane": null
         },
         {
           "antigravity_list_usd": 14.0,
@@ -1474,7 +1478,8 @@
           "unpriced_tokens": 0,
           "usd_est": 14.0,
           "usd_range": null,
-          "workspace": null
+          "workspace": null,
+          "lane": null
         },
         {
           "antigravity_list_usd": 0.0,
@@ -1496,7 +1501,8 @@
           "unpriced_tokens": 32,
           "usd_est": 42.0,
           "usd_range": null,
-          "workspace": null
+          "workspace": null,
+          "lane": null
         }
       ],
       "current": {
