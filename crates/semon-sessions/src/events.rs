@@ -7038,57 +7038,58 @@ pub(crate) fn codex(summary: &mut FileIndex, record: &Value, offset: u64) -> boo
                 .map(str::to_owned);
         }
         Some("event_msg") if field(payload, "type") == Some("token_count") => {
-            if let Some(info) = payload.get("info") {
-                if let Some(usage) = info.get("total_token_usage") {
-                    let current = Tokens {
-                        input: number(usage, "input_tokens"),
-                        cached_input: number(usage, "cached_input_tokens"),
-                        output: number(usage, "output_tokens"),
-                        reasoning_output: number(usage, "reasoning_output_tokens"),
-                        total: number(usage, "total_tokens"),
+            if let Some(usage) = payload
+                .get("info")
+                .and_then(|info| info.get("total_token_usage"))
+            {
+                let current = Tokens {
+                    input: number(usage, "input_tokens"),
+                    cached_input: number(usage, "cached_input_tokens"),
+                    output: number(usage, "output_tokens"),
+                    reasoning_output: number(usage, "reasoning_output_tokens"),
+                    total: number(usage, "total_tokens"),
+                };
+                if let Some(model) = &summary.last_model {
+                    let input_delta = current.input.saturating_sub(summary.codex_tokens.input);
+                    let cache_read = current
+                        .cached_input
+                        .saturating_sub(summary.codex_tokens.cached_input);
+                    let counts = ModelTokens {
+                        input: input_delta.saturating_sub(cache_read),
+                        output: current.output.saturating_sub(summary.codex_tokens.output),
+                        cache_write: 0,
+                        cache_read,
                     };
-                    if let Some(model) = &summary.last_model {
-                        let input_delta = current.input.saturating_sub(summary.codex_tokens.input);
-                        let cache_read = current
-                            .cached_input
-                            .saturating_sub(summary.codex_tokens.cached_input);
-                        let counts = ModelTokens {
-                            input: input_delta.saturating_sub(cache_read),
-                            output: current.output.saturating_sub(summary.codex_tokens.output),
-                            cache_write: 0,
-                            cache_read,
-                        };
-                        summary
-                            .codex_tokens_by_model
-                            .entry(model.clone())
-                            .or_default()
-                            .add(&counts);
-                        summary.codex_usage_events.push(CodexUsageEvent {
-                            model: model.clone(),
-                            tokens: counts,
-                            timestamp: time,
-                        });
-                    }
-                    let model = &summary.last_model;
-                    if let Some(batch) = &mut summary.warehouse_observations {
-                        batch.push(
-                            offset,
-                            0,
-                            Fact::usage(warehouse::UsageObservation {
-                                identity: None,
-                                record_id: field(record, "uuid")
-                                    .or_else(|| field(record, "id"))
-                                    .map(str::to_owned),
-                                timestamp: time,
-                                measurement: warehouse::UsageMeasurement::ThreadSnapshot {
-                                    model: model.clone(),
-                                    tokens: current.clone(),
-                                },
-                            }),
-                        );
-                    }
-                    summary.codex_tokens = current;
+                    summary
+                        .codex_tokens_by_model
+                        .entry(model.clone())
+                        .or_default()
+                        .add(&counts);
+                    summary.codex_usage_events.push(CodexUsageEvent {
+                        model: model.clone(),
+                        tokens: counts,
+                        timestamp: time,
+                    });
                 }
+                let model = &summary.last_model;
+                if let Some(batch) = &mut summary.warehouse_observations {
+                    batch.push(
+                        offset,
+                        0,
+                        Fact::usage(warehouse::UsageObservation {
+                            identity: None,
+                            record_id: field(record, "uuid")
+                                .or_else(|| field(record, "id"))
+                                .map(str::to_owned),
+                            timestamp: time,
+                            measurement: warehouse::UsageMeasurement::ThreadSnapshot {
+                                model: model.clone(),
+                                tokens: current.clone(),
+                            },
+                        }),
+                    );
+                }
+                summary.codex_tokens = current;
             }
             let native_limits = payload
                 .get("rate_limits")

@@ -674,7 +674,25 @@ pub(crate) fn answer(rows: &[Row], request: &Request, now: i64, version: &str) -
         .iter()
         .filter(|row| row.activity.harness == "codex")
         .filter_map(|row| row.activity.rate_limits.as_ref())
-        .max_by_key(|limits| limits.recorded_at);
+        .max_by_key(|limits| limits.recorded_at)
+        .and_then(|limits| {
+            let windows: Vec<_> = limits
+                .windows
+                .iter()
+                .filter(|window| {
+                    !window.malformed
+                        && window.minutes > 0
+                        && (0.0..=100.0).contains(&window.used_percent)
+                        && window.resets_at > limits.recorded_at
+                })
+                .collect();
+            (!windows.is_empty()).then(|| {
+                json!({
+                    "recorded_at": limits.recorded_at,
+                    "windows": windows,
+                })
+            })
+        });
     let span = cost_span(to, days);
     // Only the rows that touch the range or the period before it are
     // walked: a start, busy time, a turn or a cost day in them, or working
@@ -1259,6 +1277,40 @@ mod tests {
             at("range=30d&model=Other", &activity)["current"]["started"],
             0
         );
+    }
+
+    #[test]
+    fn allowance_projects_valid_codex_windows_without_showing_missing_usage_as_zero() {
+        let mut index = crate::events::FileIndex::default();
+        crate::events::codex(
+            &mut index,
+            &json!({
+                "timestamp": "2026-09-29T10:00:00Z",
+                "type": "event_msg",
+                "payload": {
+                    "type": "token_count",
+                    "rate_limits": {
+                        "primary": {"window_minutes": 300, "resets_in_seconds": 600},
+                        "secondary": {"window_minutes": 10080, "used_percent": 27.5, "resets_in_seconds": 3600}
+                    }
+                }
+            }),
+            0,
+        );
+        let limits = index.rate_limits.unwrap();
+        assert!(limits.windows[0].malformed);
+        assert_eq!(limits.windows[0].used_percent, 0.0);
+        let observed = limits.recorded_at;
+        let mut activity = session("quota", "codex", None);
+        activity.rate_limits = Some(limits);
+
+        let report = at("range=24h", &BTreeMap::from([("quota".into(), activity)]));
+        let allowance = &report["allowance"];
+        assert_eq!(allowance["recorded_at"], observed);
+        let windows = allowance["windows"].as_array().unwrap();
+        assert_eq!(windows.len(), 1);
+        assert_eq!(windows[0]["name"], "secondary");
+        assert_eq!(windows[0]["used_percent"], 27.5);
     }
 
     /// Answered questions count as the time between asking and answering,

@@ -1686,17 +1686,17 @@ impl ViewerAnalytics for Reports {
             cache: self.index_path.clone(),
             ..semon_sessions::Options::default()
         };
-        let sources = semon_sessions::ReceivedMachines::new(receiver_dir, &options)
+        let index_path = semon_sessions::ReceivedMachines::new(receiver_dir, &options)
             .analytics_index_for_source(source_key)
             .map_err(|_| unavailable("source"))?;
-        let Some(index_path) = sources else {
+        let Some(index_path) = index_path else {
             return Err(crate::asi_error(
                 "not_found",
                 "Configured source not found",
                 "source_key",
             ));
         };
-        let snapshot = semon_sessions::read_codex_quota_snapshot(&index_path)
+        let snapshot = semon_sessions::read_codex_quota_snapshot(&index_path, source_key)
             .map_err(|_| unavailable("index"))?;
         Ok(codex_quota_reply(
             source_key,

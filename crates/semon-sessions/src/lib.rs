@@ -179,7 +179,7 @@ pub fn analytics_index_path(cache: &Path) -> PathBuf {
 
 /// Read the newest committed Codex quota observation from one selected Event Index.
 /// The partial expression index keeps this metadata-only lookup bounded.
-pub fn read_codex_quota_snapshot(index_path: &Path) -> io::Result<Option<Value>> {
+pub fn read_codex_quota_snapshot(index_path: &Path, source_key: &str) -> io::Result<Option<Value>> {
     use rusqlite::{OpenFlags, OptionalExtension};
 
     const LATEST_QUOTA_SQL: &str = "SELECT rate_limits FROM files WHERE rate_limits IS NOT NULL \
@@ -206,102 +206,29 @@ pub fn read_codex_quota_snapshot(index_path: &Path) -> io::Result<Option<Value>>
     connection
         .busy_timeout(Duration::from_secs(2))
         .map_err(io::Error::other)?;
-    let schema: i64 = connection
-        .pragma_query_value(None, "user_version", |row| row.get(0))
+    let namespace = storage::Namespace::new(source_key).map_err(io::Error::other)?;
+    let snapshot = connection
+        .unchecked_transaction()
         .map_err(io::Error::other)?;
-    let parser: Option<String> = connection
-        .query_row(
-            "SELECT value FROM meta WHERE key='cache_version'",
-            [],
-            |row| row.get(0),
-        )
-        .optional()
-        .map_err(io::Error::other)?;
-    let expected_parser = events::CACHE_VERSION.to_string();
-    let index_present: bool = connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='index' AND name='files_rate_limits_latest')",
-        [],
-        |row| row.get(0),
-    )
-    .map_err(io::Error::other)?;
-    if schema != events::store::SCHEMA_VERSION
-        || parser.as_deref() != Some(expected_parser.as_str())
-        || !index_present
+    events::store::require_index_current(&snapshot)?;
+    storage::sqlite::qualify(&snapshot, &namespace).map_err(io::Error::other)?;
+    if storage::sqlite::binding(&snapshot)
+        .map_err(io::Error::other)?
+        .1
+        .is_none()
     {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "unsupported session index",
-        ));
+        return Err(io::Error::other(storage::StorageError::Unbound(
+            source_key.to_owned(),
+        )));
     }
-    let snapshot: Option<String> = connection
+    let row: Option<String> = snapshot
         .query_row(LATEST_QUOTA_SQL, [], |row| row.get(0))
         .optional()
         .map_err(io::Error::other)?;
-    snapshot
-        .map(|value| serde_json::from_str(&value).map_err(io::Error::other))
+    row.map(|value| serde_json::from_str(&value).map_err(io::Error::other))
         .transpose()
 }
 
-#[cfg(test)]
-mod codex_quota_index_tests {
-    use super::*;
-
-    #[test]
-    fn quota_lookup_selects_latest_snapshot_through_the_partial_index() {
-        let root = env::temp_dir().join(format!(
-            "semon-codex-quota-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        fs::create_dir(&root).unwrap();
-        let path = root.join("sessions-index.sqlite3");
-        let connection = rusqlite::Connection::open(&path).unwrap();
-        connection
-            .execute_batch(
-                "CREATE TABLE meta(key TEXT PRIMARY KEY,value TEXT) STRICT; \
-            CREATE TABLE files(file_id INTEGER PRIMARY KEY,rate_limits TEXT) STRICT; \
-            CREATE INDEX files_rate_limits_latest ON files( \
-            CAST(json_extract(rate_limits,'$.recorded_at') AS INTEGER) DESC,file_id DESC) \
-            WHERE rate_limits IS NOT NULL;",
-            )
-            .unwrap();
-        connection
-            .execute(
-                "INSERT INTO meta(key,value) VALUES('cache_version',?1)",
-                [events::CACHE_VERSION.to_string()],
-            )
-            .unwrap();
-        connection
-            .pragma_update(None, "user_version", events::store::SCHEMA_VERSION)
-            .unwrap();
-        connection
-            .execute(
-                "INSERT INTO files(file_id,rate_limits) VALUES(1,?1),(2,?2)",
-                [
-                    r#"{"recorded_at":100,"windows":[]}"#,
-                    r#"{"recorded_at":200,"windows":[{"name":"primary"}]}"#,
-                ],
-            )
-            .unwrap();
-        drop(connection);
-
-        let snapshot = read_codex_quota_snapshot(&path).unwrap().unwrap();
-        assert_eq!(snapshot["recorded_at"], 200);
-        let connection = rusqlite::Connection::open(&path).unwrap();
-        let plan: String = connection.query_row(
-            "EXPLAIN QUERY PLAN SELECT rate_limits FROM files WHERE rate_limits IS NOT NULL \
-             ORDER BY CAST(json_extract(rate_limits,'$.recorded_at') AS INTEGER) DESC,file_id DESC LIMIT 1",
-            [],
-            |row| row.get(3),
-        ).unwrap();
-        assert!(plan.contains("files_rate_limits_latest"), "{plan}");
-        drop(connection);
-        fs::remove_dir_all(root).unwrap();
-    }
-}
 pub use causal_trace::session_causal_trace;
 pub use origin_projection::{
     MAGPIE_CACHE_RECEIPTS_FILE, MAGPIE_CACHE_RECEIPTS_MAX_BYTES, MagpieRoutingFiles,

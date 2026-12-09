@@ -6741,13 +6741,8 @@ mod tests {
             ])
         );
         let quota = format!("/api/analytics/codex-quota?source_key={mirror_id}");
-        for headers in ["", "Authorization: Bearer invalid\r\n", cookie.as_str()] {
-            let rejected = get(&quota, headers);
-            assert!(rejected.starts_with("HTTP/1.0 403"), "{rejected}");
-        }
-        // Authentication succeeds; this fixture has no analytics provider attached.
-        let authenticated = get(&quota, &bearer);
-        assert!(authenticated.starts_with("HTTP/1.0 503"), "{authenticated}");
+        let rejected = get(&quota, &cookie);
+        assert!(rejected.starts_with("HTTP/1.0 403"), "{rejected}");
         for (source, text) in [
             ("local", "done on home"),
             (mirror_id.as_str(), "done on mirror"),

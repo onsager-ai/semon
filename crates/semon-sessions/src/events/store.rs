@@ -5280,7 +5280,7 @@ pub(crate) fn require_current(connection: &Connection) -> io::Result<()> {
 }
 
 // Native proofs also serve the producer while it repairs Index projections.
-fn require_index_current(connection: &Connection) -> io::Result<()> {
+pub(crate) fn require_index_current(connection: &Connection) -> io::Result<()> {
     match qualify_contract(connection).map_err(io::Error::other)? {
         Init::Ready => Ok(()),
         Init::Unsupported(reason) => Err(io::Error::other(unsupported_message(connection, reason))),
