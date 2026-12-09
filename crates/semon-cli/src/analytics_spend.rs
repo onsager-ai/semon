@@ -429,9 +429,13 @@ fn by_model(current: &Period<'_>, prior: Option<&Period<'_>>, week: &Period<'_>)
             let cost = current.models.get(key).unwrap_or(&empty);
             let (harness, model, unknown) = *key;
             let week = week.models.get(key).unwrap_or(&empty);
-            let prior_exact = prior
-                .and_then(|period| period.models.get(key))
-                .and_then(|cost| cost.exact_usd);
+            let prior_exact = prior.map(|period| {
+                period
+                    .models
+                    .get(key)
+                    .and_then(|cost| cost.exact_usd)
+                    .unwrap_or(0.0)
+            });
             if cost.tokens == 0
                 && cost.priced_steps == 0
                 && cost.unpriced_steps == 0
@@ -1482,6 +1486,17 @@ mod tests {
         assert!(by_model(&empty, Some(&prior), &empty).is_empty());
         prior.models.get_mut(&key).unwrap().exact_usd = None;
         assert!(by_model(&empty, Some(&prior), &empty).is_empty());
+        let mut current = Period::default();
+        current.models.insert(
+            key,
+            Cost {
+                tokens: 1,
+                ..Cost::default()
+            },
+        );
+        let rows = by_model(&current, Some(&prior), &empty);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["prior_exact_usd"], 0.0);
         let mut week = Period::default();
         week.models.insert(
             key,
