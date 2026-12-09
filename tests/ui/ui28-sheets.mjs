@@ -141,6 +141,16 @@ for (const [engine, launcher] of Object.entries({ chromium, webkit })) {
 
         const viewer = await served(browser, { viewport, timeout: 10000, path: selectedSession });
         try {
+          await viewer.locator('[aria-label="Transcript"] [data-entry-key]').first().waitFor();
+          await settled(viewer);
+          await viewer.waitForFunction(async () => {
+            const frame = () => new Promise((resolve) => requestAnimationFrame(resolve));
+            const bottom = () => document.documentElement.scrollHeight - innerHeight;
+            await frame();
+            const first = scrollY;
+            await frame();
+            return scrollY === first && scrollY >= bottom() - 1;
+          });
           await surface(viewer, prefix + '-session-menu', {
             sheet: 'dialog.panel.session-menu:not(.full)',
             scrollBody: '.panel-b',
