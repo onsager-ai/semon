@@ -19,6 +19,8 @@ mod warm;
 pub use warm::{DEFAULT_WORKERS, WorkerPool, warm_worker_stdio};
 
 pub use crate::reference::{FUNCTIONS, SEMANTIC_VIEWS, SemanticView};
+#[doc(hidden)]
+pub use engine::execute_snapshot;
 
 /// Apply the query worker's AST allowlist to composed report SQL in fixtures.
 #[doc(hidden)]

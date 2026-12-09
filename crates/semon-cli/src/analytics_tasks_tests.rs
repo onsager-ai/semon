@@ -13,6 +13,8 @@ fn query_rows<T>(
     for (index, param) in request.params.iter().enumerate() {
         match param {
             Value::String(value) => stmt.raw_bind_parameter(index + 1, value),
+            Value::Null => stmt.raw_bind_parameter(index + 1, None::<String>),
+            Value::Bool(value) => stmt.raw_bind_parameter(index + 1, value),
             Value::Number(value) => stmt.raw_bind_parameter(index + 1, value.as_i64().unwrap()),
             _ => unreachable!(),
         }
@@ -1078,4 +1080,629 @@ fn documented_payload_matches_current_spend_and_thread_contracts() {
         assert_eq!(task["attribution"]["method"], "thread_family_window");
         let _: Spend = serde_json::from_value(task["spend"].clone()).unwrap();
     }
+}
+
+fn thread_fixture() -> Connection {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(FIXTURE).unwrap();
+    db.execute_batch(&format!("CREATE VIEW v_price_wide AS {V_PRICE_WIDE_SQL}"))
+        .unwrap();
+    db.execute_batch("ALTER TABLE fact_t3_run ADD COLUMN started_at TIMESTAMP;
+        ALTER TABLE fact_t3_run ADD COLUMN completed_at TIMESTAMP;
+        ALTER TABLE fact_t3_run ADD COLUMN status VARCHAR;
+        UPDATE fact_t3_run SET completed_at = requested_at, status = 'completed';
+        INSERT INTO agg_task_usage SELECT * REPLACE (
+            attributed_at + INTERVAL 1 DAY AS attributed_at,
+            as_of + INTERVAL 1 DAY AS as_of, '1970-01-03' AS dt)
+        FROM agg_task_usage WHERE dt = '1970-01-02';
+        INSERT INTO agg_task_usage SELECT * REPLACE (
+            attributed_at + INTERVAL 2 DAY AS attributed_at,
+            as_of + INTERVAL 2 DAY AS as_of, '1970-01-04' AS dt)
+        FROM agg_task_usage WHERE dt = '1970-01-02';
+        INSERT INTO dim_t3_thread SELECT * REPLACE ('idle' AS thread_id, 'idle' AS root_thread_id,
+            'top_level' AS thread_role) FROM dim_t3_thread WHERE thread_id = 'agy';
+        INSERT INTO fact_t3_run SELECT * REPLACE ('idle' AS thread_id, NULL::VARCHAR AS native_session_id,
+            'idle-run' AS run_id, 'running' AS status, NULL::TIMESTAMP AS completed_at)
+        FROM fact_t3_run WHERE run_id = 'new';
+        INSERT INTO fact_t3_run SELECT * FROM fact_t3_run WHERE run_id = 'idle-run';").unwrap();
+    db
+}
+
+fn thread_query(db: &Connection, request: &Request) -> QueryResult {
+    assert!(request.query.len() <= semon_asi::query::MAX_SQL_BYTES);
+    assert!(
+        request
+            .params
+            .iter()
+            .all(|value| matches!(value, Value::Null | Value::String(_) | Value::Number(_)))
+    );
+    semon_asi::query::check_sql(db, &request.query).unwrap();
+    let rows: Vec<Vec<Value>> = query_rows(db, request, |row| {
+        let string = |i: usize| json!(row.get::<_, Option<String>>(i).unwrap());
+        let number = |i: usize| json!(row.get::<_, i64>(i).unwrap());
+        if request.query.contains("FROM families f LEFT JOIN") {
+            (0..7)
+                .map(string)
+                .chain([
+                    json!(row.get::<_, bool>(7).unwrap()),
+                    json!(row.get::<_, bool>(8).unwrap()),
+                ])
+                .collect()
+        } else if request.query.contains("FROM native_links\nWHERE") {
+            (0..4).map(string).collect()
+        } else {
+            vec![
+                string(0),
+                string(1),
+                json!(row.get::<_, bool>(2).unwrap()),
+                string(3),
+                string(4),
+                number(5),
+                number(6),
+                number(7),
+                number(8),
+                json!(row.get::<_, f64>(9).unwrap()),
+                json!(row.get::<_, f64>(10).unwrap()),
+                json!(row.get::<_, f64>(11).unwrap()),
+                number(12),
+                number(13),
+            ]
+        }
+    });
+    QueryResult {
+        asi_schema_version: semon_asi::schema::ASI_SCHEMA_VERSION,
+        snapshot: "fixture".into(),
+        row_count: rows.len(),
+        rows,
+        columns: Vec::new(),
+        truncated: false,
+        elapsed_ms: 0,
+        data_notice: String::new(),
+    }
+}
+
+fn direct_threads(db: &Connection, since: i64, now: i64, hosts: &str) -> ThreadTotals {
+    let mut totals = BTreeMap::new();
+    let mut after = (String::new(), String::new());
+    loop {
+        let rows = query_rows(
+            db,
+            &thread_request(since, now, hosts, (&after.0, &after.1)),
+            |row| {
+                let string = |i: usize| json!(row.get::<_, Option<String>>(i).unwrap());
+                let key = (
+                    row.get::<_, String>(0).unwrap(),
+                    row.get::<_, String>(1).unwrap(),
+                );
+                let metadata = [
+                    string(2),
+                    string(3),
+                    string(4),
+                    string(15),
+                    string(16),
+                    json!(row.get::<_, bool>(5).unwrap()),
+                    Value::Null,
+                ];
+                let spend = Spend {
+                    tokens: row.get::<_, i64>(6).unwrap() as u64,
+                    priced_tokens: row.get::<_, i64>(7).unwrap() as u64,
+                    cache_unknown_tokens: row.get::<_, i64>(8).unwrap() as u64,
+                    unpriced_tokens: row.get::<_, i64>(9).unwrap() as u64,
+                    metered_exact_usd: row.get(10).unwrap(),
+                    metered_proxy_usd: row.get(11).unwrap(),
+                    subscription_list_usd: row.get(12).unwrap(),
+                    metered_usage_rows: row.get::<_, i64>(13).unwrap() as u64,
+                    subscription_usage_rows: row.get::<_, i64>(14).unwrap() as u64,
+                    ..Spend::default()
+                };
+                (key, (metadata, spend))
+            },
+        );
+        let size = rows.len();
+        for (key, value) in rows {
+            after = key.clone();
+            totals.insert(key, value);
+        }
+        if size < THREAD_BATCH {
+            break;
+        }
+    }
+    totals
+}
+
+fn assert_thread_parity(actual: &ThreadTotals, expected: &ThreadTotals) {
+    assert_eq!(
+        actual.keys().collect::<Vec<_>>(),
+        expected.keys().collect::<Vec<_>>()
+    );
+    let mut actual_lane = LaneSpend::default();
+    let mut expected_lane = LaneSpend::default();
+    for (key, (metadata, spend)) in actual {
+        let (reference_metadata, reference) = &expected[key];
+        assert_eq!(&metadata[..6], &reference_metadata[..6]);
+        let mut actual = json!(spend);
+        let mut expected = json!(reference);
+        // Daily regrouping can change DOUBLE sum order; integer fields remain exact.
+        for field in ["meteredExactUsd", "meteredProxyUsd", "subscriptionListUsd"] {
+            assert!(
+                (actual[field].as_f64().unwrap() - expected[field].as_f64().unwrap()).abs() <= 1e-9,
+                "{key:?} {field}: {} != {}",
+                actual[field],
+                expected[field]
+            );
+            actual.as_object_mut().unwrap().remove(field);
+            expected.as_object_mut().unwrap().remove(field);
+        }
+        assert_eq!(actual, expected);
+        actual_lane.add(spend, metadata[2] == "delegated_child", metadata[5] == true);
+        expected_lane.add(
+            reference,
+            reference_metadata[2] == "delegated_child",
+            reference_metadata[5] == true,
+        );
+    }
+    for field in [
+        "threadCount",
+        "delegatedChildThreadCount",
+        "rootThreadCount",
+        "unlinkedThreadCount",
+        "unpricedThreadCount",
+    ] {
+        assert_eq!(actual_lane.render()[field], expected_lane.render()[field]);
+    }
+    // Public ordering, page boundaries and continuation keys remain identical.
+    let cursors = |rows: &ThreadTotals| {
+        rows.keys()
+            .collect::<Vec<_>>()
+            .chunks(THREAD_BATCH)
+            .map(|page| (**page.last().unwrap()).clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(cursors(actual), cursors(expected));
+}
+
+#[test]
+fn thread_daily_slices_match_single_window_and_deduplicate_active_threads() {
+    let db = thread_fixture();
+    let since = DAY_MS / 2;
+    let now = 3 * DAY_MS + DAY_MS / 2;
+    let hosts = r#"[{"machine_key":"origin-a","host":"host-a"}]"#;
+    let cache = TaskCache::default();
+    let actual = thread_totals(&cache, &Manifest::empty(), since, now, hosts, |request| {
+        Ok(thread_query(&db, request))
+    })
+    .unwrap();
+    assert_thread_parity(&actual, &direct_threads(&db, since, now, hosts));
+    let idle = &actual[&("host-a".into(), "idle".into())];
+    assert_eq!(idle.1.tokens, 0);
+    assert_eq!(
+        idle.1.metered_usage_rows + idle.1.subscription_usage_rows,
+        0
+    );
+    assert_eq!(cache.thread_days.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn closed_usage_survives_lineage_ticks_and_reflects_latest_metadata_and_links() {
+    let db = thread_fixture();
+    let cache = TaskCache::default();
+    let mut manifest = Manifest::empty();
+    let hosts = r#"[{"machine_key":"origin-a","host":"host-a"}]"#;
+    let run = |manifest: &Manifest, expected_days: usize| {
+        let calls = std::cell::Cell::new(0);
+        let totals = thread_totals(
+            &cache,
+            manifest,
+            DAY_MS / 2,
+            3 * DAY_MS + DAY_MS / 2,
+            hosts,
+            |request| {
+                if request.query.contains("FROM grouped")
+                    && request.params[2].as_str().unwrap().contains("1970-01-02")
+                {
+                    calls.set(calls.get() + 1);
+                }
+                Ok(thread_query(&db, request))
+            },
+        )
+        .unwrap();
+        assert_eq!(calls.get(), expected_days);
+        assert_thread_parity(
+            &totals,
+            &direct_threads(&db, DAY_MS / 2, 3 * DAY_MS + DAY_MS / 2, hosts),
+        );
+        totals
+    };
+    run(&manifest, 1);
+    db.execute_batch(
+        "UPDATE dim_t3_thread SET root_thread_id = 'new-root',
+        parent_thread_id = 'new-parent', workspace_root = '/work/updated', repo_key = 'org/updated',
+        updated_at = epoch_ms(1) WHERE thread_id = 'child';
+        INSERT INTO fact_t3_run SELECT * REPLACE ('outside' AS thread_id, 'latest' AS run_id,
+            epoch_ms(250000000) AS requested_at, epoch_ms(250000000) AS completed_at)
+        FROM fact_t3_run WHERE run_id = 'new';",
+    )
+    .unwrap();
+    manifest.generation += 1;
+    manifest.global_files = vec![
+        day_file("dim_t3_thread", "dim_t3_thread/new.parquet"),
+        day_file("fact_t3_run", "fact_t3_run/new.parquet"),
+    ];
+    let updated = run(&manifest, 0);
+    let child = &updated[&("host-a".into(), "child".into())].0;
+    assert_eq!(child[0], "new-root");
+    assert_eq!(child[1], "new-parent");
+    assert_eq!(child[3], "/work/updated");
+    assert_eq!(child[4], "org/updated");
+}
+
+fn day_file(table: &str, path: &str) -> semon_asi::FileEntry {
+    super::tests::published(table, path, 1)
+}
+
+#[test]
+fn closed_day_usage_invalidates_only_for_its_usage_hosts_and_pricing_inputs() {
+    let db = thread_fixture();
+    let cache = TaskCache::default();
+    let mut manifest = Manifest::empty();
+    for (table, path) in [
+        ("agg_task_usage", "agg_task_usage/dt=1970-01-02/g1.parquet"),
+        ("agg_task_usage", "agg_task_usage/dt=1970-01-03/g1.parquet"),
+        ("dim_machine", "dim_machine/g1.parquet"),
+        ("dim_price", "dim_price/g1.parquet"),
+        ("dim_price_override", "dim_price_override/g1.parquet"),
+    ] {
+        manifest.global_files.push(day_file(table, path));
+    }
+    let run = |manifest: &Manifest, hosts: &str, expected: usize| {
+        let calls = std::cell::Cell::new(0);
+        thread_day(
+            &cache,
+            manifest,
+            DAY_MS,
+            2 * DAY_MS,
+            hosts,
+            true,
+            &|request| {
+                calls.set(calls.get() + 1);
+                Ok(thread_query(&db, request))
+            },
+        )
+        .unwrap();
+        assert_eq!(calls.get(), expected);
+    };
+    run(&manifest, "[]", 1);
+    run(&manifest, "[]", 0);
+    manifest.generation += 1;
+    manifest.global_files[1].generation += 1; // Another UTC day is independent.
+    run(&manifest, "[]", 0);
+    for index in [0, 2, 3, 4] {
+        manifest.global_files[index].generation += 1;
+        run(&manifest, "[]", 1);
+        run(&manifest, "[]", 0);
+    }
+    manifest.active_price_version = Some("new-price".into());
+    run(&manifest, "[]", 1);
+    run(&manifest, "[]", 0);
+    run(
+        &manifest,
+        r#"[{"machine_key":"origin-a","host":"host-a"}]"#,
+        1,
+    );
+}
+
+#[test]
+fn thread_internal_keysets_cross_worker_batches_without_losing_public_cursors() {
+    let db = thread_fixture();
+    db.execute_batch(
+        "INSERT INTO dim_t3_thread
+        SELECT t.* REPLACE ('bulk-' || lpad(i::VARCHAR, 5, '0') AS thread_id)
+        FROM dim_t3_thread t CROSS JOIN range(4001) r(i)
+        WHERE t.thread_id = 'child' AND t.machine_key = ' Host-A ';
+        INSERT INTO fact_t3_run
+        SELECT t.* REPLACE ('bulk-' || lpad(i::VARCHAR, 5, '0') AS thread_id,
+            'bulk-' || lpad(i::VARCHAR, 5, '0') AS native_session_id,
+            'bulk-' || lpad(i::VARCHAR, 5, '0') AS run_id)
+        FROM fact_t3_run t CROSS JOIN range(4001) r(i) WHERE t.run_id = 'new';
+        INSERT INTO agg_task_usage
+        SELECT u.* REPLACE ('bulk-' || lpad(i::VARCHAR, 5, '0') AS native_session_id)
+        FROM agg_task_usage u CROSS JOIN range(4001) r(i)
+        WHERE NOT u.is_turn AND u.input_tokens = 4 AND u.dt = '1970-01-01';
+        INSERT INTO agg_task_usage SELECT * REPLACE (
+            attributed_at + INTERVAL 1 DAY AS attributed_at,
+            as_of + INTERVAL 1 DAY AS as_of, '1970-01-02' AS dt)
+        FROM agg_task_usage WHERE dt = '1970-01-01' AND native_session_id LIKE 'bulk-%';",
+    )
+    .unwrap();
+    let hosts = r#"[{"machine_key":"origin-a","host":"host-a"}]"#;
+    let requests = std::cell::RefCell::new(Vec::new());
+    let actual = thread_totals(
+        &TaskCache::default(),
+        &Manifest::empty(),
+        0,
+        2 * DAY_MS,
+        hosts,
+        |request| {
+            if request.query.contains("FROM families f LEFT JOIN") {
+                assert_eq!(request.limit, THREAD_FAMILY_BATCH);
+            } else {
+                assert_eq!(request.limit, THREAD_SQL_BATCH + 1);
+            }
+            assert!(request.max_bytes < semon_asi::query::MAX_RESPONSE_BYTES);
+            let result = thread_query(&db, request);
+            assert!(result.rows.len() <= request.limit);
+            requests.borrow_mut().push(result.rows.len());
+            Ok(result)
+        },
+    )
+    .unwrap();
+    assert!(
+        requests
+            .borrow()
+            .iter()
+            .filter(|size| **size == THREAD_SQL_BATCH)
+            .count()
+            >= 2
+    );
+    assert!(
+        requests
+            .borrow()
+            .iter()
+            .filter(|size| **size == THREAD_FAMILY_BATCH)
+            .count()
+            >= 8
+    );
+    assert_eq!(
+        actual
+            .keys()
+            .filter(|(_, id)| id.starts_with("bulk-"))
+            .count(),
+        4001
+    );
+    assert_thread_parity(&actual, &direct_threads(&db, 0, 2 * DAY_MS, hosts));
+}
+
+#[test]
+fn thread_families_long_paths_fit_worker_wire_budget_across_pages() {
+    let db = thread_fixture();
+    db.execute_batch(
+        "INSERT INTO dim_t3_thread
+         SELECT t.* REPLACE (
+             'bulk-' || lpad(i::VARCHAR, 5, '0') AS thread_id,
+             'bulk-' || lpad(i::VARCHAR, 5, '0') AS root_thread_id,
+             repeat('x', 1100) AS workspace_root,
+             'top_level' AS thread_role)
+         FROM dim_t3_thread t CROSS JOIN range(4100) r(i)
+         WHERE t.thread_id = 'agy' AND t.machine_key = 'host-a';
+         INSERT INTO fact_t3_run
+         SELECT t.* REPLACE (
+             'bulk-' || lpad(i::VARCHAR, 5, '0') AS thread_id,
+             'bulk-' || lpad(i::VARCHAR, 5, '0') AS native_session_id,
+             'bulk-' || lpad(i::VARCHAR, 5, '0') AS run_id)
+         FROM fact_t3_run t CROSS JOIN range(4100) r(i)
+         WHERE t.run_id = 'new';",
+    )
+    .unwrap();
+
+    let requests = std::cell::Cell::new(0);
+    let rows = std::cell::Cell::new(0);
+    let families = thread_totals(
+        &TaskCache::default(),
+        &Manifest::empty(),
+        0,
+        DAY_MS,
+        "[]",
+        |request| {
+            let result = semon_asi::query::execute_snapshot(
+                &db,
+                &Manifest::empty(),
+                request,
+                std::time::Instant::now(),
+            )
+            .map_err(|failure| ReportError::Unavailable(unavailable(&failure.error.code)))?;
+            if request.query.contains("FROM families f LEFT JOIN") {
+                assert_eq!(request.limit, 500);
+                assert!(!result.truncated);
+                assert!(result.rows.len() <= request.limit);
+                let bytes = serde_json::to_vec(&result).unwrap().len();
+                assert!(
+                    bytes <= request.max_bytes,
+                    "worker response used {bytes} bytes"
+                );
+                requests.set(requests.get() + 1);
+                rows.set(rows.get() + result.rows.len());
+                Ok(result)
+            } else {
+                Ok(result)
+            }
+        },
+    )
+    .unwrap();
+
+    assert_eq!(requests.get(), 9);
+    assert_eq!(rows.get(), 4106);
+    assert_eq!(
+        families
+            .keys()
+            .filter(|(_, id)| id.starts_with("bulk-"))
+            .count(),
+        4100
+    );
+}
+
+#[test]
+fn thread_day_cache_bounds_empty_days_and_keeps_partial_boundaries_live() {
+    let cache = TaskCache::default();
+    let manifest = Manifest::empty();
+    let calls = std::cell::Cell::new(0);
+    let query = |_: &Request| {
+        calls.set(calls.get() + 1);
+        Ok(QueryResult {
+            asi_schema_version: semon_asi::schema::ASI_SCHEMA_VERSION,
+            snapshot: "fixture".into(),
+            row_count: 0,
+            rows: Vec::new(),
+            columns: Vec::new(),
+            truncated: false,
+            elapsed_ms: 0,
+            data_notice: String::new(),
+        })
+    };
+    let first = thread_day(&cache, &manifest, 0, DAY_MS, "[]", true, &query).unwrap();
+    let hit = thread_day(&cache, &manifest, 0, DAY_MS, "[]", true, &query).unwrap();
+    assert!(Arc::ptr_eq(&first, &hit));
+    assert_eq!(calls.get(), 1);
+    for day in 1..129 {
+        thread_day(
+            &cache,
+            &manifest,
+            day * DAY_MS,
+            (day + 1) * DAY_MS,
+            "[]",
+            true,
+            &query,
+        )
+        .unwrap();
+    }
+    assert_eq!(cache.thread_days.lock().unwrap().len(), 128);
+    thread_day(&cache, &manifest, 0, DAY_MS, "[]", true, &query).unwrap();
+    assert_eq!(calls.get(), 130);
+    for _ in 0..2 {
+        thread_day(&cache, &manifest, 1, DAY_MS, "[]", false, &query).unwrap();
+    }
+    assert_eq!(calls.get(), 132);
+    assert_eq!(cache.thread_days.lock().unwrap().len(), 128);
+}
+
+#[test]
+fn published_usage_skips_absent_closed_and_partial_days_without_queries() {
+    let cache = TaskCache::default();
+    let mut manifest = Manifest::empty();
+    manifest.global_files.push(day_file(
+        "agg_task_usage",
+        "agg_task_usage/dt=1970-02-01/g1.parquet",
+    ));
+    for (start, end, closed) in [
+        (0, DAY_MS, true),
+        (DAY_MS / 2, DAY_MS, false),
+        (DAY_MS, DAY_MS + DAY_MS / 2, false),
+    ] {
+        let rows = thread_day(&cache, &manifest, start, end, "[]", closed, &|_| {
+            panic!("absent partitions must not query DuckDB");
+        })
+        .unwrap();
+        assert!(rows.is_empty());
+    }
+    assert!(cache.thread_days.lock().unwrap().is_empty());
+    let db = thread_fixture();
+    let calls = std::cell::Cell::new(0);
+    thread_totals(
+        &cache,
+        &manifest,
+        DAY_MS / 2,
+        30 * DAY_MS + DAY_MS / 2,
+        "[]",
+        |request| {
+            assert!(!request.query.contains("FROM grouped"));
+            calls.set(calls.get() + 1);
+            Ok(thread_query(&db, request))
+        },
+    )
+    .unwrap();
+    // Family and native-link queries remain, but none of the 31 dates query usage.
+    assert_eq!(calls.get(), 2);
+}
+
+#[test]
+fn missing_closed_days_batch_and_cache_individually_across_windows() {
+    let db = thread_fixture();
+    let cache = TaskCache::default();
+    let manifest = Manifest::empty();
+    let hosts = "[]";
+    let run = |since, now, expected: Vec<Vec<&str>>| {
+        let requested = std::cell::RefCell::new(Vec::new());
+        let actual = thread_totals(&cache, &manifest, since, now, hosts, |request| {
+            if request.query.contains("FROM grouped") {
+                requested.borrow_mut().push(
+                    serde_json::from_str::<Vec<String>>(request.params[2].as_str().unwrap())
+                        .unwrap(),
+                );
+            }
+            Ok(thread_query(&db, request))
+        })
+        .unwrap();
+        assert_eq!(*requested.borrow(), expected);
+        assert_thread_parity(&actual, &direct_threads(&db, since, now, hosts));
+    };
+    run(
+        0,
+        5 * DAY_MS,
+        vec![vec![
+            "1970-01-01",
+            "1970-01-02",
+            "1970-01-03",
+            "1970-01-04",
+            "1970-01-05",
+        ]],
+    );
+    {
+        let entries = cache.thread_days.lock().unwrap();
+        assert_eq!(entries.len(), 5);
+        assert!(
+            entries
+                .iter()
+                .find(|entry| entry.key.dt == "1970-01-05")
+                .unwrap()
+                .rows
+                .is_empty()
+        );
+    }
+    run(0, 5 * DAY_MS + DAY_MS / 2, vec![vec!["1970-01-06"]]);
+    run(0, 5 * DAY_MS + DAY_MS / 2 + 1, vec![vec!["1970-01-06"]]);
+    run(DAY_MS, 5 * DAY_MS, vec![]);
+    assert_eq!(cache.thread_days.lock().unwrap().len(), 5);
+}
+
+#[test]
+fn batched_closed_days_exclude_absent_partitions_and_refresh_one_changed_day() {
+    let db = thread_fixture();
+    // Match the published manifest: boundary dates have no usage files.
+    db.execute_batch("DELETE FROM agg_task_usage WHERE dt NOT IN ('1970-01-02', '1970-01-03');")
+        .unwrap();
+    let cache = TaskCache::default();
+    let mut manifest = Manifest::empty();
+    manifest.global_files = vec![
+        day_file("agg_task_usage", "agg_task_usage/dt=1970-01-02/g1.parquet"),
+        day_file("agg_task_usage", "agg_task_usage/dt=1970-01-03/g1.parquet"),
+    ];
+    let run = |manifest: &Manifest, expected: Vec<Vec<&str>>| {
+        let requested = std::cell::RefCell::new(Vec::new());
+        let actual = thread_totals(
+            &cache,
+            manifest,
+            DAY_MS / 2,
+            3 * DAY_MS + DAY_MS / 2,
+            "[]",
+            |request| {
+                if request.query.contains("FROM grouped") {
+                    requested.borrow_mut().push(
+                        serde_json::from_str::<Vec<String>>(request.params[2].as_str().unwrap())
+                            .unwrap(),
+                    );
+                }
+                Ok(thread_query(&db, request))
+            },
+        )
+        .unwrap();
+        assert_eq!(*requested.borrow(), expected);
+        assert_thread_parity(
+            &actual,
+            &direct_threads(&db, DAY_MS / 2, 3 * DAY_MS + DAY_MS / 2, "[]"),
+        );
+    };
+    run(&manifest, vec![vec!["1970-01-02", "1970-01-03"]]);
+    run(&manifest, vec![]);
+    manifest.global_files[1].generation += 1;
+    run(&manifest, vec![vec!["1970-01-03"]]);
+    assert_eq!(cache.thread_days.lock().unwrap().len(), 2);
 }
