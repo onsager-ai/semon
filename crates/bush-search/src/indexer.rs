@@ -127,7 +127,18 @@ pub fn run_indexer_loop(
             }
             return Err(error.into());
         }
-        owner_log_reader.index(&mut db, &config.owner_log)?;
+        loop {
+            let report = owner_log_reader.index(&mut db, &config.owner_log)?;
+            if !report.more_work {
+                break;
+            }
+            if let Err(error) = pace(config.transcripts.batch_yield) {
+                if shutdown.load(Ordering::Acquire) && error.kind() == io::ErrorKind::Interrupted {
+                    return Ok(());
+                }
+                return Err(error.into());
+            }
+        }
         if wait(
             config.scan_interval,
             shutdown,

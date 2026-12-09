@@ -232,8 +232,10 @@ impl SearchApi {
                     }
                 });
         let Some(request) = request else {
-            let mut status =
-                query_status_with_checks(&db, args.scope, &expectation).map_err(|_| STORAGE)?;
+            let mut status = query_status_with_checks(&db, args.scope, &expectation, |index_db| {
+                self.check_owner_freshness(owner, index_db)
+            })
+            .map_err(|_| STORAGE)?;
             status.zero_results += self
                 .recent_stats(current_hour())
                 .iter()
@@ -244,17 +246,7 @@ impl SearchApi {
         };
 
         let response = search_with_checks(&db, &request, &expectation, |index_db| {
-            if owner {
-                let freshness = self
-                    .owner_log_freshness
-                    .as_ref()
-                    .ok_or_else(|| io::Error::other("owner-log freshness guard is unavailable"))?;
-                freshness
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .ensure_reconciled(index_db)?;
-            }
-            Ok(())
+            self.check_owner_freshness(owner, index_db)
         })
         .map_err(|error| {
             if error
@@ -295,6 +287,24 @@ impl SearchApi {
             .map(|(host, watermark)| (host, utc_timestamp(watermark)))
             .collect();
         Ok(json!({"hits": hits, "total": response.total, "index_as_of": index_as_of}))
+    }
+
+    fn check_owner_freshness(
+        &self,
+        owner: bool,
+        index_db: &rusqlite::Connection,
+    ) -> bush_search::Result<()> {
+        if owner {
+            let freshness = self
+                .owner_log_freshness
+                .as_ref()
+                .ok_or_else(|| io::Error::other("owner-log freshness guard is unavailable"))?;
+            freshness
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .ensure_reconciled(index_db)?;
+        }
+        Ok(())
     }
 
     fn recent_stats(&self, hour: i64) -> std::sync::MutexGuard<'_, HourlyStats> {

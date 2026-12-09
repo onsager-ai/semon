@@ -387,15 +387,17 @@ fn policy_scope_ready(
 }
 
 pub fn query_status(conn: &Connection, scope: SearchScope) -> Result<StatusResponse> {
-    query_status_with_checks(conn, scope, &MemoryPolicyExpectation::default())
+    query_status_with_checks(conn, scope, &MemoryPolicyExpectation::default(), |_| Ok(()))
 }
 
 pub fn query_status_with_checks(
     conn: &Connection,
     scope: SearchScope,
     expectation: &MemoryPolicyExpectation,
+    check_owner: impl FnOnce(&Connection) -> Result<()>,
 ) -> Result<StatusResponse> {
     let tx = conn.unchecked_transaction()?;
+    let owner_log_ok = scope != SearchScope::FleetAndOwnerLog || check_owner(&tx).is_ok();
     let policy_in_db: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM source_cursors WHERE source_kind='memory_policy')",
         [],
@@ -432,7 +434,9 @@ pub fn query_status_with_checks(
                 "owner_log" => owner_ok,
                 _ => true,
             };
-            if source.source_kind == "memory" && !policy_ok {
+            if (source.source_kind == "owner_log" && !owner_log_ok)
+                || (source.source_kind == "memory" && !policy_ok)
+            {
                 source.state = "unavailable".into();
                 source.lag_secs = None;
             } else {
@@ -461,6 +465,28 @@ pub fn query_status_with_checks(
             }
             host.sources.push(source);
         }
+    }
+    if scope == SearchScope::FleetAndOwnerLog
+        && !owner_log_ok
+        && !hosts
+            .values()
+            .any(|h| h.sources.iter().any(|s| s.source_kind == "owner_log"))
+    {
+        hosts
+            .entry("owner_log".into())
+            .or_default()
+            .sources
+            .push(SourceStatus {
+                source_id: "owner_log".into(),
+                source_kind: "owner_log".into(),
+                scope: "owner_log".into(),
+                received_cursor: None,
+                received_at_ms: None,
+                indexed_cursor: None,
+                indexed_at_ms: None,
+                state: "unavailable".into(),
+                lag_secs: None,
+            });
     }
     if required && (!fleet_ok || !owner_ok) {
         let mut scopes = vec![];
