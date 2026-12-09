@@ -201,22 +201,29 @@ pub fn read_codex_quota_snapshot(index_path: &Path) -> io::Result<Option<Value>>
         OpenFlags::SQLITE_OPEN_READ_ONLY
             | OpenFlags::SQLITE_OPEN_NO_MUTEX
             | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    )?;
-    connection.busy_timeout(Duration::from_secs(2))?;
-    let schema: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    )
+    .map_err(io::Error::other)?;
+    connection
+        .busy_timeout(Duration::from_secs(2))
+        .map_err(io::Error::other)?;
+    let schema: i64 = connection
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .map_err(io::Error::other)?;
     let parser: Option<String> = connection
         .query_row(
             "SELECT value FROM meta WHERE key='cache_version'",
             [],
             |row| row.get(0),
         )
-        .optional()?;
+        .optional()
+        .map_err(io::Error::other)?;
     let expected_parser = events::CACHE_VERSION.to_string();
     let index_present: bool = connection.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='index' AND name='files_rate_limits_latest')",
         [],
         |row| row.get(0),
-    )?;
+    )
+    .map_err(io::Error::other)?;
     if schema != events::store::SCHEMA_VERSION
         || parser.as_deref() != Some(expected_parser.as_str())
         || !index_present
@@ -228,7 +235,8 @@ pub fn read_codex_quota_snapshot(index_path: &Path) -> io::Result<Option<Value>>
     }
     let snapshot: Option<String> = connection
         .query_row(LATEST_QUOTA_SQL, [], |row| row.get(0))
-        .optional()?;
+        .optional()
+        .map_err(io::Error::other)?;
     snapshot
         .map(|value| serde_json::from_str(&value).map_err(io::Error::other))
         .transpose()
