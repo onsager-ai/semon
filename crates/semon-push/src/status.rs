@@ -145,7 +145,7 @@ impl Heartbeat {
                         if let Some(body) = body {
                             match client.post("status", body) {
                                 Ok((404 | 405, _)) => break,
-                                Ok((200..=299, _)) => {
+                                Ok((200, _)) => {
                                     storage_backoff.observe(None);
                                 }
                                 Err(Failure::Refused(error))

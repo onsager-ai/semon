@@ -9,6 +9,7 @@ description = "The push protocol: the client that sends the session logs' input 
 [dependencies]
 bush-search = { path = "../bush-search" }
 chrono = { version = "0.4.45", default-features = false, features = ["std"] }
+flate2 = { version = "1.1.11", default-features = false, features = ["rust_backend"] }
 tiny_http.workspace = true
 getrandom.workspace = true
 libc.workspace = true

@@ -109,6 +109,10 @@ fn parse(raw: &[u8]) -> Answer {
 
 /// Sends `request` as is and reads the answer until the server closes.
 fn exchange(address: SocketAddr, request: &[u8]) -> Answer {
+    parse(&exchange_raw(address, request))
+}
+
+fn exchange_raw(address: SocketAddr, request: &[u8]) -> Vec<u8> {
     let mut stream = TcpStream::connect(address).unwrap();
     stream
         .set_read_timeout(Some(Duration::from_secs(20)))
@@ -116,7 +120,7 @@ fn exchange(address: SocketAddr, request: &[u8]) -> Answer {
     stream.write_all(request).unwrap();
     let mut raw = Vec::new();
     let _ = stream.read_to_end(&mut raw);
-    parse(&raw)
+    raw
 }
 
 fn post(address: SocketAddr, route: &str, token: Option<&str>, body: &[u8]) -> Answer {
@@ -125,12 +129,25 @@ fn post(address: SocketAddr, route: &str, token: Option<&str>, body: &[u8]) -> A
 
 /// A POST that closes the connection after its answer.
 fn request(address: SocketAddr, route: &str, token: Option<&str>, body: &[u8]) -> Vec<u8> {
+    request_with_encoding(address, route, token, body, None)
+}
+
+fn request_with_encoding(
+    address: SocketAddr,
+    route: &str,
+    token: Option<&str>,
+    body: &[u8],
+    encoding: Option<&str>,
+) -> Vec<u8> {
     let mut request = format!(
         "POST {route} HTTP/1.1\r\nHost: {address}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
         body.len()
     );
     if let Some(token) = token {
         request.push_str(&format!("Authorization: Bearer {token}\r\n"));
+    }
+    if let Some(encoding) = encoding {
+        request.push_str(&format!("Accept-Encoding: {encoding}\r\n"));
     }
     request.push_str("\r\n");
     let mut bytes = request.into_bytes();
@@ -210,6 +227,7 @@ fn append_body(path: &str, before: &[u8], offset: u64, bytes: &[u8]) -> Vec<u8> 
 
 const LOG: &str = "projects/-work/lane.jsonl";
 const APPEND: &str = "/v1/push/append";
+const STATUS: &str = "/v1/push/status";
 
 #[test]
 fn an_append_is_answered_over_http() {
@@ -239,6 +257,110 @@ fn an_append_is_answered_over_http() {
         .join("machines/machine-6754a9c100000001/claude")
         .join(LOG);
     assert_eq!(fs::read(copy).unwrap(), b"one\n");
+}
+
+#[test]
+fn gzip_status_ack_matches_identity_bytes() {
+    use semon_push::wire::{Status, SyncPhase, SyncTarget};
+
+    let (receiving, tokens) = receiving(&["machine-6754a9c100000001"]);
+    let token = Some(tokens[0].as_str());
+    let mut targets = Vec::new();
+    for index in 1..=8 {
+        let path = format!("projects/-work/status-{index}.jsonl");
+        let bytes = b"{}\n";
+        let mut append: Append =
+            serde_json::from_slice(&append_body(&path, b"", 0, bytes)).unwrap();
+        let generation = format!("{index:032x}");
+        append.generation = Some(generation.clone());
+        let answer = post(
+            receiving.address,
+            APPEND,
+            token,
+            &serde_json::to_vec(&append).unwrap(),
+        );
+        assert_eq!(answer.status, 200, "{}", answer.body);
+        targets.push(SyncTarget {
+            root: append.root,
+            path,
+            generation,
+            target_bytes: bytes.len() as u64,
+            acked_bytes: bytes.len() as u64,
+            head_sha256: append.head_sha256,
+        });
+    }
+    let mut status = Status {
+        version: 1,
+        observation_id: "a".repeat(32),
+        sequence: 1,
+        observed_at_ms: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64,
+        phase: SyncPhase::Syncing,
+        runtime: semon_sessions::Facts {
+            version: semon_sessions::FACTS_VERSION,
+            ..Default::default()
+        },
+        inventory_complete: true,
+        targets,
+    };
+    let mut identity = None;
+    for encoding in [Some("gzip;q=0"), None, Some("gzip")] {
+        let body = serde_json::to_vec(&status).unwrap();
+        let raw = exchange_raw(
+            receiving.address,
+            &request_with_encoding(receiving.address, STATUS, token, &body, encoding),
+        );
+        let end = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let head = std::str::from_utf8(&raw[..end]).unwrap();
+        let body = &raw[end + 4..];
+        assert!(head.starts_with("HTTP/1.1 200 "), "{head}");
+        assert!(head.contains("Vary: Accept-Encoding"));
+        if encoding == Some("gzip") {
+            assert!(head.contains("Content-Encoding: gzip"));
+            let mut decoded = Vec::new();
+            flate2::bufread::MultiGzDecoder::new(body)
+                .read_to_end(&mut decoded)
+                .unwrap();
+            assert_eq!(decoded.as_slice(), identity.as_deref().unwrap());
+        } else {
+            assert!(!head.contains("Content-Encoding:"));
+            assert!(body.len() >= 1024);
+            assert_eq!(
+                serde_json::from_slice::<Value>(body).unwrap(),
+                json!({"confirmed": status.targets})
+            );
+            identity = Some(body.to_vec());
+        }
+        status.sequence += 1;
+        status.observed_at_ms += 1;
+    }
+}
+
+#[test]
+fn large_authenticated_status_error_stays_identity() {
+    let (receiving, tokens) = receiving(&["machine-6754a9c100000001"]);
+    let phase = "invalid-phase".repeat(128);
+    let body = serde_json::to_vec(&json!({"phase": phase})).unwrap();
+    let token = Some(tokens[0].as_str());
+    let identity = post(receiving.address, STATUS, token, &body);
+    let offered_gzip = exchange(
+        receiving.address,
+        &request_with_encoding(receiving.address, STATUS, token, &body, Some("gzip")),
+    );
+    assert_eq!(identity.status, 400);
+    assert_eq!(offered_gzip.status, 400);
+    assert!(identity.body_bytes >= 1024);
+    assert!(offered_gzip.head.contains("Vary: Accept-Encoding"));
+    assert!(!offered_gzip.head.contains("Content-Encoding:"));
+    assert_eq!(offered_gzip.body, identity.body);
+    assert!(
+        offered_gzip.body["error"]
+            .as_str()
+            .unwrap()
+            .contains(&phase)
+    );
 }
 
 #[test]

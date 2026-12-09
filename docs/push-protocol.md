@@ -145,8 +145,8 @@ workspace and native harness state required for independent recovery.
 
 Push requests are `POST` with a JSON body and `Authorization: Bearer <token>`. `<url>` is the base URL passed to `semon pair URL CODE`. It must be `https`, except plain `http` to a loopback address (`localhost`, `[::1]`, 127.0.0.0/8).
 
-Request bodies currently use identity encoding. Response gzip/Brotli and sealed
-storage are independent. See [native archive transport and codec measurements](native-archive-transport.md)
+Request bodies use identity encoding. Response gzip/Brotli and sealed storage
+are independent. See [native archive transport and codec measurements](native-archive-transport.md)
 for the bounded archive reader, coexistence/restart rules and upload experiment.
 
 The client retries append, facts, status, T3 telemetry, Antigravity telemetry and Magpie receipt requests up to three times after HTTP 502/503/504 or a connection reset/close before a response, using fresh connections and short backoff. The structured 503 `receiver_rebuilding` uses the watch backoff above. Repeat requests are safe under the receiver's offset/head reconciliation or snapshot/sequence semantics, or Antigravity row keys and versions.
@@ -474,6 +474,20 @@ The manifest contains at most 4096 unique allowlisted paths and the serialized r
 Append requests and 200/409 `Length` responses add optional `generation` fields. Old requests and receivers remain compatible. A generation-aware receiver durably binds its generation to accepted bytes, length, head and file identity before echoing it. The reference receiver invalidates its previous proof durably before writing data; interrupted data/metadata commits leave proof unavailable. An unchanged legacy cursor negotiates a generation with an empty append using the existing offset/head checks, so history need not be uploaded again. A sender receiving no echoed generation preserves its normal cursor but cannot claim generation-confirmed coverage. A per-client capability cache learns only from actual append ACKs: an omitted echo suppresses repeated unchanged-file probes for that client, while a later matching data ACK enables qualification again. Restart resets that cache, so unchanged whole JSON and log cursors saved against a legacy receiver can bind after an upgrade with empty offset/head appends rather than retransferring history. A physically absent legacy marker may bind an existing valid offset/head. A present malformed or descriptor-invalid marker never rebinds an unverified copy: its 409 omits `head_sha256` and generation, which forces rewind with a new generation and full replacement, including at length zero. Head-only equality cannot establish that modified bytes beyond the first 4 KiB were previously acknowledged.
 
 Status `acked_bytes` is an acknowledged complete redaction-batch boundary, never an intermediate piece of a long line. A receiver independently verifies matching generation, stored length at least that boundary, stored prefix head hash at `min(4096, acked_bytes)`, current file identity and a complete JSONL line boundary. A malformed, ambiguous, stale or missing proof is unavailable. The reference receiver returns 200 with `{"confirmed":[<verified targets>]}`; 409 rejects stale observations. Even a receiver-confirmed prefix must be rechecked under the same write/generation lock when used later. A receiver may use `semon_sessions::codex_native_id_prefix(path, accepted_bytes)` to read the exact first complete `session_meta` record through sealed copies within 64 KiB; duplicate fields, malformed records and incomplete prefixes provide no identity. Filename, cwd and timing never prove an active/archive move.
+
+The sender advertises `Accept-Encoding: gzip` only on the status POST. The
+receiver may gzip an HTTP 200 acknowledgment when the client accepts gzip, the
+JSON body is at least 1 KiB, and compression makes it smaller. A missing
+advertisement or `gzip;q=0` gets identity encoding. Every non-200 status reply
+uses identity encoding even when the client offers gzip. Status responses retain
+the shared `Vary: Accept-Encoding` header.
+
+The sender caps the encoded and decoded acknowledgment at 6 MiB and validates
+the full gzip stream and the JSON acknowledgment. An unreadable or invalid
+acknowledgment uses the existing transport retry policy with the same observation.
+If the receiver already stored it, the retry receives `409 stale_observation`
+and the next heartbeat submits a fresh sequence. Status acknowledgments never
+advance append offsets or generations.
 
 A receiver may overlay verified, deduplicated provisional Codex paths in the optional `Facts.codex_provisional_rollouts` field **only in its served view**. Stored authoritative full facts retain the original `codex_rollouts`, including unknown (`None`) versus explicitly empty. A provisional overlay never makes full inventory known. Model source reads select the union of committed and provisional paths; bootstrap without a committed inventory selects only the explicit provisional subset. A native ID already selected by a committed source keeps that source until the next complete inventory commit. A sender's local/full facts never populate the provisional field, and the reference receiver refuses that field on `/facts`.
 

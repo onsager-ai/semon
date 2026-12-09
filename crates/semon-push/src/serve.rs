@@ -454,6 +454,7 @@ struct Connection {
     stream: Timed,
     head_only: bool,
     accepts_gzip: bool,
+    push_status: bool,
     /// Bytes read and not yet used.
     buffer: Vec<u8>,
     limits: Limits,
@@ -554,6 +555,7 @@ impl Connection {
     ) -> io::Result<()> {
         let mut body = body.to_string().into_bytes();
         let encoded = if self.accepts_gzip
+            && (!self.push_status || status == 200)
             && body.len() >= 1024
             && status != 204
             && status != 304
@@ -784,6 +786,7 @@ fn serve_connection(slot: &mut Slot, socket: TcpStream, accepted: Instant) {
         stream: timed,
         head_only: false,
         accepts_gzip: false,
+        push_status: false,
         buffer: Vec::new(),
         limits,
     };
@@ -815,6 +818,7 @@ fn serve_connection(slot: &mut Slot, socket: TcpStream, accepted: Instant) {
             return serve_viewer(viewer, connection, head);
         }
         connection.head_only = head.method == "HEAD";
+        connection.push_status = Endpoint::from_path(&head.target) == Some(Endpoint::Status);
         connection.accepts_gzip = semon_sessions::accepts_gzip(
             head.headers
                 .iter()
