@@ -1,7 +1,7 @@
 //! Fold AWB task lifecycles and attribute activity within their T3 windows.
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
-    sync::{Arc, Mutex, Weak},
+    sync::{Arc, Condvar, Mutex, PoisonError, Weak},
     time::Instant,
 };
 
@@ -267,6 +267,7 @@ const RESPONSE_MAX_ENTRIES: usize = 8;
 const RESPONSE_MAX_BYTES: usize = 16 * 1024 * 1024;
 const RESPONSE_TTL_MS: i64 = 60_000;
 
+#[derive(Clone)]
 struct ResponseKey {
     params: BTreeMap<String, String>,
     generation: u64,
@@ -301,48 +302,115 @@ struct CachedResponse {
     inserted: Instant,
 }
 
+struct ResponseFlight {
+    key: ResponseKey,
+    done: Mutex<bool>,
+    ready: Condvar,
+}
+
 #[derive(Default)]
-struct ResponseCache(VecDeque<CachedResponse>);
+struct ResponseCache {
+    entries: VecDeque<CachedResponse>,
+    flights: Vec<Arc<ResponseFlight>>,
+}
 
 impl ResponseCache {
     fn load(
-        &mut self,
+        cache: &Mutex<Self>,
         key: ResponseKey,
         now: i64,
         render: impl FnOnce() -> Result<Value, ReportError>,
     ) -> Result<Vec<u8>, ReportError> {
-        self.0.retain(|entry| {
-            entry.key.day == key.day
-                && now >= entry.evaluated_at
-                && now - entry.evaluated_at < RESPONSE_TTL_MS
-                && entry.inserted.elapsed().as_millis() < RESPONSE_TTL_MS as u128
-        });
-        if let Some(index) = self.0.iter().position(|entry| entry.key == key) {
-            let entry = self.0.remove(index).expect("cached response exists");
-            let body = entry.body.clone();
-            self.0.push_back(entry);
-            return Ok(body);
-        }
-        let inserted = Instant::now();
+        let _leader = loop {
+            let mut cache_guard = cache.lock().map_err(|_| unavailable("tasks_cache"))?;
+            cache_guard.entries.retain(|entry| {
+                entry.key.day == key.day
+                    && now >= entry.evaluated_at
+                    && now - entry.evaluated_at < RESPONSE_TTL_MS
+                    && entry.inserted.elapsed().as_millis() < RESPONSE_TTL_MS as u128
+            });
+            if let Some(index) = cache_guard
+                .entries
+                .iter()
+                .position(|entry| entry.key == key)
+            {
+                let entry = cache_guard
+                    .entries
+                    .remove(index)
+                    .expect("cached response exists");
+                let body = entry.body.clone();
+                cache_guard.entries.push_back(entry);
+                return Ok(body);
+            }
+            if let Some(flight) = cache_guard.flights.iter().find(|flight| flight.key == key) {
+                let flight = Arc::clone(flight);
+                drop(cache_guard);
+                let done = flight.done.lock().map_err(|_| unavailable("tasks_cache"))?;
+                drop(
+                    flight
+                        .ready
+                        .wait_while(done, |done| !*done)
+                        .map_err(|_| unavailable("tasks_cache"))?,
+                );
+                continue;
+            }
+            let flight = Arc::new(ResponseFlight {
+                key: key.clone(),
+                done: Mutex::new(false),
+                ready: Condvar::new(),
+            });
+            cache_guard.flights.push(Arc::clone(&flight));
+            break ResponseLeader { cache, flight };
+        };
+
         let body = serde_json::to_vec(&render()?).map_err(|_| unavailable("tasks_json"))?;
         if body.len() <= RESPONSE_MAX_BYTES {
-            let mut bytes: usize = self.0.iter().map(|entry| entry.body.len()).sum();
-            while self.0.len() >= RESPONSE_MAX_ENTRIES || bytes + body.len() > RESPONSE_MAX_BYTES {
-                bytes -= self
-                    .0
+            let mut cache_guard = cache.lock().map_err(|_| unavailable("tasks_cache"))?;
+            let mut bytes: usize = cache_guard
+                .entries
+                .iter()
+                .map(|entry| entry.body.len())
+                .sum();
+            while cache_guard.entries.len() >= RESPONSE_MAX_ENTRIES
+                || bytes + body.len() > RESPONSE_MAX_BYTES
+            {
+                bytes -= cache_guard
+                    .entries
                     .pop_front()
                     .expect("cache has entries to evict")
                     .body
                     .len();
             }
-            self.0.push_back(CachedResponse {
+            cache_guard.entries.push_back(CachedResponse {
                 key,
                 body: body.clone(),
                 evaluated_at: now,
-                inserted,
+                inserted: Instant::now(),
             });
         }
         Ok(body)
+    }
+}
+
+struct ResponseLeader<'a> {
+    cache: &'a Mutex<ResponseCache>,
+    flight: Arc<ResponseFlight>,
+}
+
+impl Drop for ResponseLeader<'_> {
+    fn drop(&mut self) {
+        {
+            let mut cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
+            cache
+                .flights
+                .retain(|flight| !Arc::ptr_eq(flight, &self.flight));
+            *self
+                .flight
+                .done
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = true;
+        }
+        self.flight.ready.notify_all();
     }
 }
 
@@ -1586,22 +1654,17 @@ pub(crate) fn report(
         };
         // A single tasks miss owns the loader. Other requests wait and recheck,
         // sharing both SQL execution and JSON serialization for identical inputs.
-        backend
-            .task_cache
-            .responses
-            .lock()
-            .map_err(|_| unavailable("tasks_cache"))?
-            .load(key, now, || {
-                report_at(
-                    backend,
-                    manifest,
-                    &filters,
-                    &selection,
-                    evaluated_at,
-                    &snapshots,
-                    &lanes,
-                )
-            })
+        ResponseCache::load(&backend.task_cache.responses, key, now, || {
+            report_at(
+                backend,
+                manifest,
+                &filters,
+                &selection,
+                evaluated_at,
+                &snapshots,
+                &lanes,
+            )
+        })
     })
 }
 
