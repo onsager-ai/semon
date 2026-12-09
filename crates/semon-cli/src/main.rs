@@ -982,7 +982,9 @@ fn run_analytics_report(args: AnalyticsReportArgs) -> Result<(), String> {
         let result = match report {
             AnalyticsReport::Spend => backend.spending(&params),
             AnalyticsReport::Completeness => backend.completeness(),
-            AnalyticsReport::Tasks => backend.tasks(&params),
+            AnalyticsReport::Tasks => backend.tasks(&params).and_then(|body| {
+                serde_json::from_slice(&body).map_err(|_| analytics_api::unavailable("tasks_json"))
+            }),
             AnalyticsReport::Communication => backend.communication(&params),
         }
         .map_err(|error| error.to_string())?;

@@ -437,7 +437,6 @@ struct Head {
     expect_other: bool,
     authorization: Option<String>,
     content_type: Option<String>,
-    accept_encoding: Option<String>,
 }
 
 /// Why no request head was read.
@@ -454,6 +453,7 @@ enum NoHead {
 struct Connection {
     stream: Timed,
     head_only: bool,
+    accepts_gzip: bool,
     /// Bytes read and not yet used.
     buffer: Vec<u8>,
     limits: Limits,
@@ -552,35 +552,33 @@ impl Connection {
         close: bool,
         headers: &[(&str, &str)],
     ) -> io::Result<()> {
-        self.respond_with_compression(status, body, close, headers, false)
-    }
-
-    fn respond_with_compression(
-        &mut self,
-        status: u16,
-        body: &Value,
-        close: bool,
-        headers: &[(&str, &str)],
-        gzip_status: bool,
-    ) -> io::Result<()> {
-        let body = body.to_string();
-        let encoded = if gzip_status && body.len() >= 1024 {
-            use flate2::{Compression, write::GzEncoder};
-            let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
-            encoder.write_all(body.as_bytes())?;
-            let compressed = encoder.finish()?;
-            (compressed.len() < body.len()).then_some(compressed)
+        let mut body = body.to_string().into_bytes();
+        let encoded = if self.accepts_gzip
+            && body.len() >= 1024
+            && status != 204
+            && status != 304
+            && !headers
+                .iter()
+                .any(|(name, _)| name.eq_ignore_ascii_case("Content-Encoding"))
+        {
+            semon_sessions::gzip_bytes(&body)
+                .ok()
+                .filter(|bytes| bytes.len() < body.len())
         } else {
             None
         };
-        let wire_body = encoded.as_deref().unwrap_or(body.as_bytes());
+        let compressed = encoded.is_some();
+        if let Some(encoded) = encoded {
+            body = encoded;
+        }
         let mut out = format!(
             "HTTP/1.1 {status} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nCache-Control: no-store\r\n",
             reason(status),
-            wire_body.len()
+            body.len()
         );
-        if encoded.is_some() {
-            out.push_str("Content-Encoding: gzip\r\nVary: Accept-Encoding\r\n");
+        out.push_str("Vary: Accept-Encoding\r\n");
+        if compressed {
+            out.push_str("Content-Encoding: gzip\r\n");
         }
         for (name, value) in headers {
             out.push_str(&format!("{name}: {value}\r\n"));
@@ -589,11 +587,11 @@ impl Connection {
             out.push_str("Connection: close\r\n");
         }
         out.push_str("\r\n");
-        let mut bytes = out.into_bytes();
-        if !self.head_only {
-            bytes.extend_from_slice(wire_body);
+        let mut out = out.into_bytes();
+        if !self.head_only && status != 204 && status != 304 {
+            out.extend_from_slice(&body);
         }
-        self.send(&bytes)
+        self.send(&out)
     }
 
     /// Answers `status` and closes the connection.
@@ -659,21 +657,6 @@ fn reason(status: u16) -> &'static str {
 /// A header name's characters (RFC 9110 `tchar`).
 fn is_token_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte)
-}
-
-fn accepts_gzip(value: Option<&str>) -> bool {
-    value.is_some_and(|value| {
-        value.split(',').any(|coding| {
-            let mut parts = coding.trim().split(';');
-            let name = parts.next().unwrap_or_default().trim();
-            let quality = parts.find_map(|part| {
-                let part = part.trim();
-                part.strip_prefix("q=").or_else(|| part.strip_prefix("Q="))
-            });
-            name.eq_ignore_ascii_case("gzip")
-                && quality.is_none_or(|q| q.parse::<f32>().is_ok_and(|q| q > 0.0 && q <= 1.0))
-        })
-    })
 }
 
 fn parse_head(bytes: &[u8]) -> Result<Head, (u16, &'static str)> {
@@ -772,13 +755,6 @@ fn parse_head(bytes: &[u8]) -> Result<Head, (u16, &'static str)> {
                 }
                 head.content_type = Some(value.to_owned());
             }
-            "accept-encoding" => {
-                let target = head.accept_encoding.get_or_insert_with(String::new);
-                if !target.is_empty() {
-                    target.push(',');
-                }
-                target.push_str(value);
-            }
             "authorization" => {
                 if head.authorization.is_some() {
                     return Err(MALFORMED);
@@ -807,6 +783,7 @@ fn serve_connection(slot: &mut Slot, socket: TcpStream, accepted: Instant) {
     let mut connection = Connection {
         stream: timed,
         head_only: false,
+        accepts_gzip: false,
         buffer: Vec::new(),
         limits,
     };
@@ -838,6 +815,12 @@ fn serve_connection(slot: &mut Slot, socket: TcpStream, accepted: Instant) {
             return serve_viewer(viewer, connection, head);
         }
         connection.head_only = head.method == "HEAD";
+        connection.accepts_gzip = semon_sessions::accepts_gzip(
+            head.headers
+                .iter()
+                .filter(|(name, _)| name.eq_ignore_ascii_case("Accept-Encoding"))
+                .map(|(_, value)| value.as_str()),
+        );
         match answer(shared, slot, &mut connection, &head) {
             Next::Continue if !head.close => {}
             Next::Continue | Next::Close => return connection.close(),
@@ -1180,11 +1163,7 @@ fn answer(shared: &Shared, slot: &mut Slot, connection: &mut Connection, head: &
         }
         &[]
     };
-    let gzip = endpoint == Endpoint::Status
-        && reply.status == 200
-        && accepts_gzip(head.accept_encoding.as_deref());
-    match connection.respond_with_compression(reply.status, &reply.body, head.close, headers, gzip)
-    {
+    match connection.respond(reply.status, &reply.body, head.close, headers) {
         Ok(()) => Next::Continue,
         Err(_) => Next::Close,
     }
@@ -1614,15 +1593,5 @@ mod tests {
             assert!(!duration.is_zero());
         }
         assert_eq!(Limits::default().clamped(), Limits::default());
-    }
-
-    #[test]
-    fn gzip_negotiation_honors_quality_and_is_not_wildcard() {
-        assert!(accepts_gzip(Some("gzip")));
-        assert!(accepts_gzip(Some("br, gzip;q=0.5")));
-        assert!(!accepts_gzip(Some("gzip;q=0")));
-        assert!(!accepts_gzip(Some("gzip;q=2")));
-        assert!(!accepts_gzip(Some("*")));
-        assert!(!accepts_gzip(None));
     }
 }
