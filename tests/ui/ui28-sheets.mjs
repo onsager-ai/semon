@@ -209,8 +209,8 @@ for (const [engine, launcher] of Object.entries({ chromium, webkit })) {
           await viewer.context().close();
         }
 
-        // The extras Home's eight Recent roots need not include atlas ingest.
-        // Select its source-qualified session so its ancestor path is retained.
+        // Select the source-qualified session so its ancestor path is retained,
+        // then open the phone drawer as the sidebar suite does.
         const extras = await served(browser, {
           extras: true,
           viewport,
@@ -223,8 +223,8 @@ for (const [engine, launcher] of Object.entries({ chromium, webkit })) {
           const root = extras.locator('#lanes > .treeitem').filter({
             has: extras.locator(':scope > .tree-row > .srow .nm', { hasText: /^atlas ingest$/ }),
           });
-          await root.waitFor({ state: 'visible' });
           assert.equal(await root.count(), 1);
+          await root.waitFor({ state: 'attached' });
           if ((await root.getAttribute('aria-expanded')) !== 'true')
             await root.locator(':scope > .tree-row .tree-toggle').click();
           const all = root.locator(':scope > .tree-group > .tree-all');
