@@ -1228,6 +1228,7 @@ impl Receiver {
     }
 
     fn walk_directories(&self, parts: &[&str], create: bool) -> Result<Option<PathBuf>, Refusal> {
+        // The receiver root is single-writer, enforced by Receiver's exclusive store lock.
         let mut dir = self.dir.clone();
         for part in parts {
             let parent = dir.clone();

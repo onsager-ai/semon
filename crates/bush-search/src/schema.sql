@@ -51,6 +51,10 @@ CREATE VIRTUAL TABLE documents_fleet_fts USING fts5(
     text, tokenize='unicode61', prefix='2 3'
 );
 
+CREATE VIRTUAL TABLE documents_fleet_memory_fts USING fts5(
+    text, tokenize='unicode61', prefix='2 3'
+);
+
 CREATE VIRTUAL TABLE documents_owner_log_fts USING fts5(
     text, tokenize='unicode61', prefix='2 3'
 );

@@ -58,6 +58,10 @@ fn owner_log_backfill_is_bounded_and_freshness_waits_for_ready() {
     let report = reader.index(&mut db, &opts).unwrap();
     assert_eq!(report.indexed, 2);
     assert!(report.more_work);
+    Connection::open(&source_path)
+        .unwrap()
+        .execute_batch("VACUUM")
+        .unwrap();
     assert_eq!(
         db.query_row(
             "SELECT state FROM source_cursors WHERE source_id='owner_log'",
@@ -73,9 +77,12 @@ fn owner_log_backfill_is_bounded_and_freshness_waits_for_ready() {
             .is_err()
     );
     let mut report = report;
+    let mut indexed = report.indexed;
     while report.more_work {
         report = reader.index(&mut db, &opts).unwrap();
+        indexed += report.indexed;
     }
+    assert_eq!(indexed, 5);
     assert_eq!(
         db.query_row(
             "SELECT count(*) FROM documents WHERE scope='owner_log'",
@@ -88,6 +95,57 @@ fn owner_log_backfill_is_bounded_and_freshness_waits_for_ready() {
     OwnerLogFreshness::new(source_path)
         .ensure_reconciled(&db)
         .unwrap();
+}
+
+#[test]
+fn same_sequence_revision_change_rebuilds_ready_and_backfill_cursors() {
+    for initially_ready in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let source_path = root.path().join("owner-log.sqlite3");
+        let source = source_db(&source_path);
+        for i in 0..3 {
+            insert(&source, &format!("entry-{i}"), &format!("content-{i}"), 0);
+        }
+        drop(source);
+        let mut db = search_db(&root);
+        let mut opts = owner_options(&source_path);
+        opts.batch_max_rows = if initially_ready { 10 } else { 2 };
+        let mut reader = OwnerLogReader::new();
+        let mut report = reader.index(&mut db, &opts).unwrap();
+        if initially_ready {
+            assert!(!report.more_work);
+        } else {
+            assert!(report.more_work);
+            assert!(indexed_mode(&db).contains("mode=backfill"));
+        }
+        Connection::open(&source_path)
+            .unwrap()
+            .execute(
+                "UPDATE owner_log_meta SET revision=revision+1 WHERE id=1",
+                [],
+            )
+            .unwrap();
+        while report.more_work {
+            report = reader.index(&mut db, &opts).unwrap();
+        }
+        if initially_ready {
+            report = reader.index(&mut db, &opts).unwrap();
+            assert!(report.more_work);
+            while report.more_work {
+                report = reader.index(&mut db, &opts).unwrap();
+            }
+        }
+        assert!(indexed_mode(&db).contains("mode=ready"));
+        assert_eq!(
+            db.query_row(
+                "SELECT count(*) FROM documents WHERE scope='owner_log'",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+            3
+        );
+    }
 }
 
 #[test]
@@ -222,6 +280,69 @@ fn oversized_single_entry_is_admitted() {
         )
         .unwrap(),
         1
+    );
+}
+
+#[test]
+fn backfill_stops_at_byte_cap_and_rebuild_delete_is_chunked() {
+    let root = tempfile::tempdir().unwrap();
+    let source_path = root.path().join("owner-log.sqlite3");
+    let source = source_db(&source_path);
+    for i in 0..4 {
+        insert(&source, &format!("entry-{i}"), &"x".repeat(8), 0);
+    }
+    drop(source);
+    let mut db = search_db(&root);
+    let mut opts = owner_options(&source_path);
+    opts.batch_max_rows = 10;
+    opts.batch_max_bytes = 10;
+    let mut reader = OwnerLogReader::new();
+    let first = reader.index(&mut db, &opts).unwrap();
+    assert_eq!(first.indexed, 1);
+    assert!(first.more_work);
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM documents WHERE scope='owner_log'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        1
+    );
+    while reader.index(&mut db, &opts).unwrap().more_work {}
+
+    Connection::open(&source_path)
+        .unwrap()
+        .execute(
+            "UPDATE owner_log_meta SET instance_id='replacement-instance' WHERE id=1",
+            [],
+        )
+        .unwrap();
+    opts.batch_max_rows = 1;
+    let mut report = reader.index(&mut db, &opts).unwrap();
+    assert!(report.more_work);
+    assert!(report.deleted <= 1);
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM documents WHERE scope='owner_log'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        3
+    );
+    while report.more_work {
+        report = reader.index(&mut db, &opts).unwrap();
+        assert!(report.deleted <= 1);
+    }
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM documents WHERE scope='owner_log'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        4
     );
 }
 
@@ -472,7 +593,10 @@ fn privacy_changes_and_deletes_reconcile_on_data_version_change() {
             [],
         )
         .unwrap();
-    assert_eq!(reader.index(&mut db, &options).unwrap().deleted, 1);
+    let mut report = reader.index(&mut db, &options).unwrap();
+    while report.more_work {
+        report = reader.index(&mut db, &options).unwrap();
+    }
     assert_eq!(
         db.query_row(
             "SELECT count(*) FROM documents WHERE scope='owner_log'",
@@ -499,7 +623,11 @@ fn privacy_changes_and_deletes_reconcile_on_data_version_change() {
     source
         .execute("DELETE FROM owner_log_entries WHERE entry_id='entry'", [])
         .unwrap();
-    assert_eq!(reader.index(&mut db, &options).unwrap().deleted, 1);
+    let mut report = reader.index(&mut db, &options).unwrap();
+    while report.more_work {
+        report = reader.index(&mut db, &options).unwrap();
+    }
+    assert_eq!(report.deleted, 1);
 }
 
 #[test]
@@ -689,7 +817,11 @@ fn unchanged_pass_does_not_write_and_replacement_reconciles() {
         old_identity.ino(),
         fs::metadata(&source_path).unwrap().ino()
     );
-    assert_eq!(reader.index(&mut db, &options).unwrap().deleted, 1);
+    let mut report = reader.index(&mut db, &options).unwrap();
+    while report.more_work {
+        report = reader.index(&mut db, &options).unwrap();
+    }
+    assert_eq!(report.indexed, 1);
     assert_eq!(
         db.query_row(
             "SELECT count(*) FROM documents WHERE scope='owner_log'",
@@ -851,7 +983,11 @@ fn unavailable_owner_source_preserves_fleet_documents() {
     let recovered = source_db(&missing);
     insert(&recovered, "fresh", "freshownerneedle public record", 0);
     drop(recovered);
-    assert_eq!(reader.index(&mut db, &options).unwrap().indexed, 1);
+    let mut report = reader.index(&mut db, &options).unwrap();
+    while report.more_work {
+        report = reader.index(&mut db, &options).unwrap();
+    }
+    assert_eq!(report.indexed, 1);
     assert_eq!(
         search(
             &db,
