@@ -246,6 +246,31 @@ fn local_watcher_wakes_on_jsonl_and_zst_without_wake_file_and_stays_idle() {
             .keys()
             .any(|key| key.ends_with(&format!("/codex/{LOCAL_CODEX_SESSION}")))
     );
+    let output = daemon.output();
+    let pass = output
+        .lines()
+        .rfind(|line| line.starts_with("semon analytics materialize: session_pass "))
+        .expect("incremental session pass diagnostics");
+    let count = |name| {
+        pass.split_ascii_whitespace()
+            .filter_map(|field| field.split_once('='))
+            .find(|(key, _)| *key == name)
+            .unwrap_or_else(|| panic!("missing {name} in {pass}"))
+            .1
+            .parse::<usize>()
+            .unwrap()
+    };
+    assert_eq!(count("qualifications"), 1, "{pass}");
+    assert_eq!(count("writers_opened"), 1, "{pass}");
+    assert!(count("admission_unchanged") > 0, "{pass}");
+    assert!(count("admission_scans") > 0, "{pass}");
+    assert!(count("input_changes") > 0, "{pass}");
+    assert!(count("rollup_new_fragments") > 0, "{pass}");
+    assert!(pass.contains("compaction_attempted=true"), "{pass}");
+    assert!(
+        !pass.contains('/') && !pass.contains(LOCAL_CODEX_SESSION),
+        "{pass}"
+    );
 
     // A Zstandard frame containing one JSONL line. Only the wake is under test.
     home.write(
@@ -369,6 +394,14 @@ fn watch_pass_gives_each_origin_one_batch_and_defers_compaction_when_partial() {
         );
         let output = daemon.terminate();
         if bounded_input {
+            assert!(
+                output.lines().any(|line| {
+                    line.starts_with("semon analytics materialize: session_pass ")
+                        && line.contains("batches=3 more_work=true")
+                        && line.contains("compaction_attempted=false")
+                }),
+                "{output}"
+            );
             assert!(
                 output.contains("compaction_deferred batches=3 more_work=true"),
                 "{output}"

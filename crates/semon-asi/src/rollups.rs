@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Instant;
 
 use arrow::array::{
     Array, BooleanArray, Float64Array, Int64Array, StringArray, TimestampMillisecondArray,
@@ -19,7 +20,7 @@ use crate::schema::{
     DIM_PRICE_OVERRIDE, DIM_SESSION, FACT_STEP, GEN_COLUMN, SESSION_COLUMN, UNKNOWN_DT, dt_from_ms,
 };
 use crate::store::{
-    LiveIndex, LivePartition, Manifest, TableBatch, checked_path, read_partition,
+    LiveIndex, LivePartition, Manifest, RollupWork, TableBatch, checked_path, read_partition,
     read_partition_live, task_usage_dt, time_column, write_level0,
 };
 use crate::{Error, Result};
@@ -1079,7 +1080,8 @@ pub(crate) fn refresh(
     index: &LiveIndex,
     pending: &[(String, Option<String>)],
     refresh: RefreshDays,
-) -> Result<()> {
+) -> Result<RollupWork> {
+    let started = Instant::now();
     let mut stale = stale_days(manifest);
     let (usage_days, task_days) = match refresh {
         RefreshDays::Facts { sessions, pricing } => {
@@ -1096,8 +1098,13 @@ pub(crate) fn refresh(
     };
     let usage_days: BTreeSet<_> = stale.union(&usage_days).cloned().collect();
     let dates: BTreeSet<_> = usage_days.union(&task_days).cloned().collect();
+    let mut work = RollupWork {
+        days: dates.len(),
+        ..Default::default()
+    };
     if dates.is_empty() {
-        return Ok(());
+        work.elapsed = started.elapsed();
+        return Ok(work);
     }
     ensure_price_metadata(analytics, manifest)?;
     let thresholds = manifest
@@ -1204,6 +1211,11 @@ pub(crate) fn refresh(
                     daily.turns(&batch, entries, &sessions, selectors)
                 }
             })?;
+            if file.generation == manifest.generation {
+                work.new_fragments += 1;
+            } else {
+                work.reused_fragments += 1;
+            }
         }
         if let Some(tasks) = daily.tasks {
             let generation = manifest.generation;
@@ -1299,5 +1311,6 @@ pub(crate) fn refresh(
         });
         manifest.global_files.push(file);
     }
-    Ok(())
+    work.elapsed = started.elapsed();
+    Ok(work)
 }

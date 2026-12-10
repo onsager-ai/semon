@@ -2042,7 +2042,7 @@ pub(crate) fn native_query(
             }
         }
     }
-    let skipped = crate::origin_projection::admit_namespace(
+    let (skipped, _) = crate::origin_projection::admit_namespace(
         options,
         namespace,
         cutoff,

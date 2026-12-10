@@ -813,6 +813,42 @@ pub(crate) fn lock_file(file: &File, exclusive: bool) -> Result<()> {
     }
 }
 
+/// Aggregate work in completed rollup refreshes during session publication.
+#[derive(Clone, Copy, Default)]
+pub struct RollupWork {
+    pub elapsed: Duration,
+    pub days: usize,
+    /// Step and turn Parquet inputs from an earlier generation.
+    pub reused_fragments: usize,
+    /// Step and turn Parquet inputs written by the staged generation.
+    pub new_fragments: usize,
+}
+
+impl std::ops::AddAssign for RollupWork {
+    fn add_assign(&mut self, other: Self) {
+        self.elapsed += other.elapsed;
+        self.days += other.days;
+        self.reused_fragments += other.reused_fragments;
+        self.new_fragments += other.new_fragments;
+    }
+}
+
+/// In-memory work totals from session publication cycles.
+#[derive(Clone, Copy, Default)]
+pub struct SessionPublishWork {
+    pub input_read_time: Duration,
+    pub input_changes: usize,
+    pub rollups: RollupWork,
+}
+
+impl std::ops::AddAssign for SessionPublishWork {
+    fn add_assign(&mut self, other: Self) {
+        self.input_read_time += other.input_read_time;
+        self.input_changes += other.input_changes;
+        self.rollups += other.rollups;
+    }
+}
+
 /// The analytics writer for one store directory. Holding it holds `analytics.lock`.
 pub struct Store<C: Clock = SystemClock> {
     pub(crate) analytics: PathBuf,
@@ -820,6 +856,7 @@ pub struct Store<C: Clock = SystemClock> {
     pub(crate) manifest: Manifest,
     index: LiveIndex,
     recovery_needed: std::cell::Cell<bool>,
+    session_publish_work: std::cell::Cell<SessionPublishWork>,
     pub(crate) partitions: BTreeMap<String, PartitionManifest>,
     origin_identity: Option<(String, OriginIdentity)>,
     #[cfg(test)]
@@ -905,6 +942,7 @@ impl<C: Clock> Store<C> {
             manifest,
             index,
             recovery_needed: std::cell::Cell::new(false),
+            session_publish_work: std::cell::Cell::new(SessionPublishWork::default()),
             partitions,
             origin_identity: None,
             #[cfg(test)]
@@ -938,6 +976,17 @@ impl<C: Clock> Store<C> {
 
     pub fn manifest(&self) -> &Manifest {
         &self.manifest
+    }
+
+    /// Drain diagnostic counters without changing published state.
+    pub fn take_session_publish_work(&self) -> SessionPublishWork {
+        self.session_publish_work.take()
+    }
+
+    pub(crate) fn record_session_publish_work(&self, work: SessionPublishWork) {
+        let mut total = self.session_publish_work.get();
+        total += work;
+        self.session_publish_work.set(total);
     }
 
     /// Refresh writer observations without installing new analytics data files.
@@ -1224,7 +1273,7 @@ impl<C: Clock> Store<C> {
         if upgrade_t3 {
             crate::t3_storage::upgrade(&self.analytics, &mut manifest)?;
         }
-        crate::rollups::refresh(
+        let rollups = crate::rollups::refresh(
             &self.analytics,
             &mut manifest,
             &self.index,
@@ -1234,6 +1283,10 @@ impl<C: Clock> Store<C> {
                 pricing: usage_days,
             },
         )?;
+        self.record_session_publish_work(SessionPublishWork {
+            rollups,
+            ..Default::default()
+        });
         self.publish_manifest(manifest, None)?;
         self.recovery_needed.set(false);
         self.stamp_unpublication()?;
@@ -1509,7 +1562,7 @@ impl<C: Clock> Store<C> {
             manifest.price_prompt_thresholds = None;
             crate::rollups::ensure_price_metadata(&self.analytics, &mut manifest)?;
         }
-        crate::rollups::refresh(
+        let rollups = crate::rollups::refresh(
             &self.analytics,
             &mut manifest,
             &self.index,
@@ -1519,6 +1572,10 @@ impl<C: Clock> Store<C> {
                 pricing: BTreeSet::new(),
             },
         )?;
+        self.record_session_publish_work(SessionPublishWork {
+            rollups,
+            ..Default::default()
+        });
         Ok(Staged {
             manifest,
             dirty,

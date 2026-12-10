@@ -20,7 +20,7 @@ use std::{
 };
 
 use rusqlite::{Error as SqliteError, ErrorCode};
-use semon_asi::store::SourceState;
+use semon_asi::store::{SessionPublishWork, SourceState};
 use semon_asi::{
     AnalyticsInput, Clock, CompactionPolicy, Error as StoreError, InputBudget, PublishError, Store,
     Versions, WriterLock, publish_cycle,
@@ -178,6 +178,7 @@ struct State {
     notifications: u64,
     consumed: u64,
     committed_batches: usize,
+    session_publish_work: SessionPublishWork,
     status: AnalyticsWriterStatus,
     requests: BTreeMap<u64, Option<AnalyticsWriterStatus>>,
     cancelled: Vec<u64>,
@@ -217,6 +218,7 @@ impl Shared {
                 notifications: 0,
                 consumed: 0,
                 committed_batches: 0,
+                session_publish_work: SessionPublishWork::default(),
                 status: AnalyticsWriterStatus::Idle,
                 requests: BTreeMap::new(),
                 cancelled: Vec::new(),
@@ -331,6 +333,10 @@ impl Handle {
     /// Successful publication batches that advanced the manifest in this writer.
     pub fn committed_batches(&self) -> usize {
         lock(&self.shared.state).committed_batches
+    }
+
+    pub fn session_publish_work(&self) -> SessionPublishWork {
+        lock(&self.shared.state).session_publish_work
     }
 
     /// Stops future scheduling and joins without flushing, retirement, or a
@@ -1429,12 +1435,22 @@ where
                     )
                 })();
                 scheduler.publication_attempted(clock.now_ms(), config.interval);
+                {
+                    let mut state = lock(&shared.state);
+                    state.session_publish_work += store
+                        .as_ref()
+                        .expect("opened store")
+                        .take_session_publish_work();
+                    if result
+                        .as_ref()
+                        .is_ok_and(|progress| progress.committed_batch)
+                    {
+                        state.committed_batches += 1;
+                    }
+                }
                 match result {
                     Ok(progress) => {
                         let committed = progress.committed_batch;
-                        if committed {
-                            lock(&shared.state).committed_batches += 1;
-                        }
                         if progress.complete {
                             input = None;
                         }

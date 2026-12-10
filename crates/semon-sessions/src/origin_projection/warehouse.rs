@@ -5,6 +5,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     io,
     path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
 
 use semon_asi::{Clock, SystemClock};
@@ -51,13 +52,25 @@ pub fn admit_warehouse_for(
             Ok(())
         }
     })
+    .map(|_| ())
+}
+
+/// Work observed while admitting current native sources into the warehouse.
+#[derive(Clone, Copy, Default)]
+pub struct WarehouseAdmissionWork {
+    pub elapsed: Duration,
+    pub checks: usize,
+    pub check_time: Duration,
+    pub unchanged: usize,
+    pub scans: usize,
+    pub scan_time: Duration,
 }
 
 pub fn admit_warehouse_for_with_control(
     options: &Options,
     source_key: &str,
     control: &ProgressControl,
-) -> io::Result<()> {
+) -> io::Result<WarehouseAdmissionWork> {
     admit_for(options, source_key, || control.check())
 }
 
@@ -65,7 +78,7 @@ fn admit_for(
     options: &Options,
     source_key: &str,
     check: impl Fn() -> io::Result<()>,
-) -> io::Result<()> {
+) -> io::Result<WarehouseAdmissionWork> {
     let options = Options {
         index_recovery: IndexRecovery::Refuse,
         ..options.clone()
@@ -80,7 +93,7 @@ fn admit_for(
         |_, _| Ok(true),
         check,
     )
-    .map(|_| ())
+    .map(|(_, work)| work)
 }
 
 pub(crate) fn admit_namespace(
@@ -91,7 +104,9 @@ pub(crate) fn admit_namespace(
     defer_sidecar_changes: bool,
     include: impl Fn(&crate::Input, &std::path::Path) -> io::Result<bool>,
     check: impl Fn() -> io::Result<()>,
-) -> io::Result<BTreeSet<String>> {
+) -> io::Result<(BTreeSet<String>, WarehouseAdmissionWork)> {
+    let started = Instant::now();
+    let mut work = WarehouseAdmissionWork::default();
     let machine = match &options.facts {
         Some(path) => {
             let _facts_fence = crate::source_change::SourceLock::acquire(options, "facts", false)?;
@@ -183,8 +198,13 @@ pub(crate) fn admit_namespace(
                 }
                 let harness = input.root.as_str();
                 if let Some(reader) = &reader {
-                    match reader.source_current(&path, &key, harness) {
+                    let started = Instant::now();
+                    let current = reader.source_current(&path, &key, harness);
+                    work.check_time += started.elapsed();
+                    work.checks += 1;
+                    match current {
                         Ok(true) => {
+                            work.unchanged += 1;
                             seen.insert(key);
                             continue;
                         }
@@ -193,6 +213,7 @@ pub(crate) fn admit_namespace(
                         Err(error) => return Err(error),
                     }
                 }
+                let started = Instant::now();
                 if cache.is_none() {
                     cache = Some(sqlite::open_index(options, namespace).map_err(io::Error::other)?);
                 }
@@ -214,12 +235,11 @@ pub(crate) fn admit_namespace(
                         if matches!(
                             error.kind(),
                             io::ErrorKind::NotFound | io::ErrorKind::WouldBlock
-                        ) =>
-                    {
-                        continue;
-                    }
+                        ) => {}
                     Err(error) => return Err(error),
                 }
+                work.scan_time += started.elapsed();
+                work.scans += 1;
             }
         }
         if page.complete {
@@ -227,7 +247,8 @@ pub(crate) fn admit_namespace(
                 // An empty cold store still needs a current schema and binding.
                 sqlite::open_index(options, namespace).map_err(io::Error::other)?;
             }
-            return Ok(skipped);
+            work.elapsed = started.elapsed();
+            return Ok((skipped, work));
         }
     }
 }
