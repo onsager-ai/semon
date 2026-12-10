@@ -10,7 +10,7 @@ use std::{
     time::{Duration, Instant, UNIX_EPOCH},
 };
 
-use semon_asi::store::{MachineIdentity, OriginIdentity, WriterLock};
+use semon_asi::store::{MachineIdentity, MaterializeWatermark, OriginIdentity, WriterLock};
 use semon_asi::{Clock, SystemClock};
 use semon_push::{
     Stop,
@@ -98,6 +98,28 @@ pub(crate) fn record_watermark(
         }
     }
     Ok(())
+}
+
+pub(crate) fn partial_drain_baseline(root: &Path) -> Option<MaterializeWatermark> {
+    MaterializeWatermark::read(root)
+        .ok()
+        .flatten()
+        .filter(|watermark| !watermark.partial_drain_deferred)
+}
+
+pub(crate) fn record_partial_drain(
+    root: &Path,
+    baseline: Option<MaterializeWatermark>,
+    stop: &Stop,
+) {
+    if let Some(baseline) = baseline.filter(|_| !stop.is_stopped()) {
+        match WriterLock::acquire(root).and_then(|lock| lock.mark_partial_drain(baseline)) {
+            Ok(()) | Err(semon_asi::Error::WriterBusy) => {}
+            Err(error) => {
+                eprintln!("semon analytics materialize: recording partial drain: {error}")
+            }
+        }
+    }
 }
 
 #[cfg(feature = "asi-query")]
@@ -246,8 +268,11 @@ pub(crate) fn run_received(
             .map(drop)
     } else {
         let as_of_ms = SystemClock.now_ms();
+        let baseline = partial_drain_baseline(&run.root);
         let mut status = None;
-        run.sessions(&stop, None, None, None, &mut BTreeSet::new(), &mut status)?;
+        if run.sessions(&stop, None, None, None, &mut BTreeSet::new(), &mut status)? {
+            record_partial_drain(&run.root, baseline, &stop);
+        }
         let complete_at = status
             .filter(|(_, more, skipped)| !more && skipped.is_empty())
             .map(|_| as_of_ms);
@@ -761,6 +786,7 @@ impl Materialization<'_> {
                         watch.refresh_baseline(&mut warned);
                     }
                 }
+                let baseline = partial_drain_baseline(&self.root);
                 more_work = self.sessions(
                     stop,
                     Some(&retirement),
@@ -769,6 +795,9 @@ impl Materialization<'_> {
                     &mut warned,
                     &mut last_status,
                 )?;
+                if more_work {
+                    record_partial_drain(&self.root, baseline, stop);
+                }
                 sweep_clean &= last_status
                     .as_ref()
                     .is_some_and(|(_, _, skipped)| skipped.is_empty());

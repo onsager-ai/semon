@@ -42,6 +42,14 @@ evaluation time when the generation has no matching watermark.
 completion. A published response keeps these values and its windows and
 projections fixed. At serve time `snapshot_age_seconds` counts elapsed whole
 seconds since `as_of` and `stale` becomes true above `stale_after_seconds` (900).
+`stale_reason` is an optional root string on canonical published responses.
+`"partial_drain_deferred"` means a materialization session drain reported
+remaining work against the same completed generation and cutoff as the served
+snapshot. A clean pass clears that evidence, even before the next snapshot is
+published. Keep the stale banner keyed to `stale`. For this token the banner
+can say “The last recorded drain left work pending.” Use a generic stale
+message for an absent or unrecognized reason. This evidence cannot establish
+that the materializer is currently running or when it will finish.
 `overlay_as_of` and `overlay_reason` report external gateway freshness
 independently of materialization.
 
