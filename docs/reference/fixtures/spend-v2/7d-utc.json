@@ -43,15 +43,6 @@
           "prev_7d_daily_avg_usd": 0.0,
           "route": "copilot",
           "today_usd": 0.0
-        },
-        {
-          "kind": "range",
-          "label": "Kiro",
-          "prev_7d_daily_avg_usd_max": 0.5714285714285714,
-          "prev_7d_daily_avg_usd_min": 0.028571428571428574,
-          "route": "kiro",
-          "today_usd_max": 4.0,
-          "today_usd_min": 0.2
         }
       ],
       "subscription_plans": [
@@ -90,11 +81,16 @@
         {
           "antigravity_list_usd": 7.0,
           "bucket": "2026-12-02",
+          "cache_estimated_steps": 1,
+          "cache_estimated_tokens": 1000000,
+          "cache_estimated_usd": 0.432110874255,
+          "cache_range_only_steps": 0,
+          "cache_range_only_tokens": 0,
           "cache_unknown_steps": 1,
           "cache_unknown_tokens": 1000000,
           "cache_unknown_usd_range": [
             0.2,
-            4.0
+            8.0
           ],
           "exact_plus_proxy_usd": 28.0,
           "exact_usd": 7.0,
@@ -103,16 +99,22 @@
           "priced_steps": 3,
           "total_tokens": 1000414,
           "unpriced_steps": 1,
-          "unpriced_tokens": 16
+          "unpriced_tokens": 16,
+          "usd_estimated": true
         },
         {
           "antigravity_list_usd": 7.0,
           "bucket": "2026-12-03",
+          "cache_estimated_steps": 1,
+          "cache_estimated_tokens": 1000000,
+          "cache_estimated_usd": 0.432110874255,
+          "cache_range_only_steps": 0,
+          "cache_range_only_tokens": 0,
           "cache_unknown_steps": 1,
           "cache_unknown_tokens": 1000000,
           "cache_unknown_usd_range": [
             0.2,
-            4.0
+            8.0
           ],
           "exact_plus_proxy_usd": 28.0,
           "exact_usd": 7.0,
@@ -121,7 +123,8 @@
           "priced_steps": 3,
           "total_tokens": 1000414,
           "unpriced_steps": 1,
-          "unpriced_tokens": 16
+          "unpriced_tokens": 16,
+          "usd_estimated": true
         }
       ],
       "hourly_48h": [
@@ -143,11 +146,16 @@
         {
           "antigravity_list_usd": 0.0,
           "bucket": "2026-12-02T01",
+          "cache_estimated_steps": 1,
+          "cache_estimated_tokens": 1000000,
+          "cache_estimated_usd": 0.432110874255,
+          "cache_range_only_steps": 0,
+          "cache_range_only_tokens": 0,
           "cache_unknown_steps": 1,
           "cache_unknown_tokens": 1000000,
           "cache_unknown_usd_range": [
             0.2,
-            4.0
+            8.0
           ],
           "exact_plus_proxy_usd": 14.0,
           "exact_usd": 0.0,
@@ -156,7 +164,8 @@
           "priced_steps": 2,
           "total_tokens": 1000272,
           "unpriced_steps": 1,
-          "unpriced_tokens": 16
+          "unpriced_tokens": 16,
+          "usd_estimated": true
         },
         {
           "antigravity_list_usd": 7.0,
@@ -176,11 +185,16 @@
         {
           "antigravity_list_usd": 0.0,
           "bucket": "2026-12-03T01",
+          "cache_estimated_steps": 1,
+          "cache_estimated_tokens": 1000000,
+          "cache_estimated_usd": 0.432110874255,
+          "cache_range_only_steps": 0,
+          "cache_range_only_tokens": 0,
           "cache_unknown_steps": 1,
           "cache_unknown_tokens": 1000000,
           "cache_unknown_usd_range": [
             0.2,
-            4.0
+            8.0
           ],
           "exact_plus_proxy_usd": 14.0,
           "exact_usd": 0.0,
@@ -189,7 +203,8 @@
           "priced_steps": 2,
           "total_tokens": 1000272,
           "unpriced_steps": 1,
-          "unpriced_tokens": 16
+          "unpriced_tokens": 16,
+          "usd_estimated": true
         }
       ]
     },
@@ -216,12 +231,17 @@
       },
       {
         "antigravity_list_usd": 0.0,
+        "cache_estimated_steps": 1,
+        "cache_estimated_tokens": 1000000,
+        "cache_estimated_usd": 0.432110874255,
+        "cache_range_only_steps": 0,
+        "cache_range_only_tokens": 0,
         "cache_unknown": true,
         "cache_unknown_steps": 1,
         "cache_unknown_tokens": 1000000,
         "cache_unknown_usd_range": [
           0.2,
-          4.0
+          8.0
         ],
         "exact_plus_proxy_usd": 0.0,
         "exact_usd": 0.0,
@@ -235,9 +255,10 @@
         "unpriced_steps": 0,
         "unpriced_tokens": 0,
         "usd_est": null,
+        "usd_estimated": true,
         "usd_range": [
           0.2,
-          4.0
+          8.0
         ]
       },
       {
@@ -363,49 +384,67 @@
       {
         "access": "unknown",
         "by_method": {
-          "range": {
+          "cache_estimated:claude-opus-5-5": {
+            "cache_estimated_steps": 1,
+            "cache_estimated_tokens": 1000000,
+            "cache_estimated_usd": 0.432110874255,
+            "cache_range_only_steps": 0,
+            "cache_range_only_tokens": 0,
             "cache_unknown_steps": 1,
             "cache_unknown_tokens": 1000000,
             "cache_unknown_usd_range": [
               0.2,
-              4.0
+              8.0
             ],
             "tokens": 1000000,
             "usd_est": null,
+            "usd_estimated": true,
             "usd_range": [
               0.2,
-              4.0
+              8.0
             ]
           }
         },
+        "cache_estimated_steps": 1,
+        "cache_estimated_tokens": 1000000,
+        "cache_estimated_usd": 0.432110874255,
+        "cache_range_only_steps": 0,
+        "cache_range_only_tokens": 0,
         "cache_unknown_steps": 1,
         "cache_unknown_tokens": 1000000,
         "cache_unknown_usd_range": [
           0.2,
-          4.0
+          8.0
         ],
         "calls": 1,
         "route": "unmatched:claude",
         "tokens": 1000000,
         "usd_est": null,
+        "usd_estimated": true,
         "usd_range": [
           0.2,
-          4.0
+          8.0
         ]
       }
     ],
     "by_scope": [
       {
         "antigravity_list_usd": 0.0,
+        "cache_estimated_steps": 1,
+        "cache_estimated_tokens": 1000000,
+        "cache_estimated_usd": 0.432110874255,
+        "cache_range_only_steps": 0,
+        "cache_range_only_tokens": 0,
         "cache_unknown_steps": 1,
         "cache_unknown_tokens": 1000000,
         "cache_unknown_usd_range": [
           0.2,
-          4.0
+          8.0
         ],
         "exact_plus_proxy_usd": 0.0,
         "exact_usd": 0.0,
         "host": null,
+        "lane": null,
         "metered_exact_plus_proxy_usd": 0.0,
         "metered_exact_usd": 0.0,
         "prev_7d_daily_avg_usd": null,
@@ -416,12 +455,12 @@
         "unpriced_steps": 0,
         "unpriced_tokens": 0,
         "usd_est": null,
+        "usd_estimated": true,
         "usd_range": [
           0.2,
-          4.0
+          8.0
         ],
-        "workspace": null,
-        "lane": null
+        "workspace": null
       },
       {
         "antigravity_list_usd": 7.0,
@@ -431,6 +470,7 @@
         "exact_plus_proxy_usd": 7.0,
         "exact_usd": 0.0,
         "host": null,
+        "lane": null,
         "metered_exact_plus_proxy_usd": 0.0,
         "metered_exact_usd": 0.0,
         "prev_7d_daily_avg_usd": 1.0,
@@ -442,8 +482,7 @@
         "unpriced_tokens": 0,
         "usd_est": 7.0,
         "usd_range": null,
-        "workspace": null,
-        "lane": null
+        "workspace": null
       },
       {
         "antigravity_list_usd": 0.0,
@@ -453,6 +492,7 @@
         "exact_plus_proxy_usd": 21.0,
         "exact_usd": 7.0,
         "host": null,
+        "lane": null,
         "metered_exact_plus_proxy_usd": 21.0,
         "metered_exact_usd": 7.0,
         "prev_7d_daily_avg_usd": 3.0,
@@ -464,8 +504,7 @@
         "unpriced_tokens": 16,
         "usd_est": 21.0,
         "usd_range": null,
-        "workspace": null,
-        "lane": null
+        "workspace": null
       }
     ],
     "by_scope_model": [
@@ -524,11 +563,16 @@
         "workspace": null
       },
       {
+        "cache_estimated_steps": 1,
+        "cache_estimated_tokens": 1000000,
+        "cache_estimated_usd": 0.432110874255,
+        "cache_range_only_steps": 0,
+        "cache_range_only_tokens": 0,
         "cache_unknown_steps": 1,
         "cache_unknown_tokens": 1000000,
         "cache_unknown_usd_range": [
           0.2,
-          4.0
+          8.0
         ],
         "exact_usd": 0.0,
         "harness": "claude",
@@ -541,9 +585,10 @@
         "unpriced_steps": 0,
         "unpriced_tokens": 0,
         "usd_est": null,
+        "usd_estimated": true,
         "usd_range": [
           0.2,
-          4.0
+          8.0
         ],
         "workspace": null
       },
@@ -669,56 +714,65 @@
       "kiro_range": {
         "by_day": {
           "2026-12-02": {
+            "cache_estimated_steps": 1,
+            "cache_estimated_tokens": 1000000,
+            "cache_estimated_usd": 0.432110874255,
+            "cache_range_only_steps": 0,
+            "cache_range_only_tokens": 0,
             "cache_unknown_steps": 1,
             "cache_unknown_tokens": 1000000,
             "cache_unknown_usd_range": [
               0.2,
-              4.0
+              8.0
             ],
             "usd_est": null,
+            "usd_estimated": true,
             "usd_range": [
               0.2,
-              4.0
+              8.0
             ]
           },
           "2026-12-03": {
+            "cache_estimated_steps": 1,
+            "cache_estimated_tokens": 1000000,
+            "cache_estimated_usd": 0.432110874255,
+            "cache_range_only_steps": 0,
+            "cache_range_only_tokens": 0,
             "cache_unknown_steps": 1,
             "cache_unknown_tokens": 1000000,
             "cache_unknown_usd_range": [
               0.2,
-              4.0
+              8.0
             ],
             "usd_est": null,
+            "usd_estimated": true,
             "usd_range": [
               0.2,
-              4.0
+              8.0
             ]
           }
         },
         "excluded_from_ratio": true,
         "prev_7d_daily_tokens": 142857.14285714287,
-        "prev_7d_daily_usd_midpoint": 0.3,
         "prev_7d_daily_usd_range": [
           0.028571428571428574,
-          0.5714285714285714
+          1.1428571428571428
         ],
         "today_tokens": 1000000,
-        "today_usd_midpoint": 2.1,
         "today_usd_range": [
           0.2,
-          4.0
+          8.0
         ]
       },
       "markdown_lines": [
-        "Today \u00b7 1000414 tokens \u00b7 100.00% priced (0.01% exact, 0.03% proxy, 99.96% range)",
-        "Previous 7 days \u00b7 1000414 tokens \u00b7 100.00% priced (0.01% exact, 0.03% proxy, 99.96% range)",
+        "Today \u00b7 1000414 tokens \u00b7 100.00% priced (0.01% exact, 0.03% proxy, 99.96% cache-estimated, 0.00% range only)",
+        "Previous 7 days \u00b7 1000414 tokens \u00b7 100.00% priced (0.01% exact, 0.03% proxy, 99.96% cache-estimated, 0.00% range only)",
         "Metered cash (access=api): today unavailable \u00b7 prev 7d unavailable",
         "Subscription plan cost: Google AI Ultra $8.06/day ($250.00/mo) \u00b7 Copilot, Kiro, Codex: price not recorded",
-        "Subscription usage (list-equivalent): Antigravity $7.00 \u00b7 Codex $21.00 \u00b7 Copilot $0.00 \u00b7 Kiro $0.20\u2013$4.00",
+        "Subscription usage (list-equivalent): Antigravity $7.00 \u00b7 Codex $21.00 \u00b7 Copilot $0.00",
         "Quota headroom: unavailable",
         "At 01:20Z (5.6% of day), steps with exact prices project to $126.00 vs $1.00/day (126.00\u00d7) \u00b7 All non-Kiro steps incl. gateway proxies $378.00 vs $3.00/day (126.00\u00d7) \u00b7 Combined non-Kiro list-equivalent $504.00.",
-        "cache_unknown cost band: today $0.20\u2013$4.00 \u00b7 prev 7d $0.03\u2013$0.57/day.",
-        "cache_unknown by day: 2026-12-02 $0.20\u2013$4.00, 2026-12-03 $0.20\u2013$4.00",
+        "Estimated (cache split from backtest): today $0.43 \u00b7 prev 7d $0.06/day.",
         "Top drivers: org/repo / codex/group/auto-gpt-6.1-sol \u00b7 $14.00; org/repo / codex/codex-model \u00b7 $7.00; org/managed / antigravity/gemini \u00b7 $7.00"
       ]
     },
@@ -796,9 +850,16 @@
       },
       {
         "bucket": "2026-12-03T01:00:00.000Z",
+        "cache_estimated_steps": 1,
+        "cache_estimated_tokens": 1000000,
+        "cache_estimated_usd": 0.432110874255,
+        "cache_range_only_steps": 0,
+        "cache_range_only_tokens": 0,
+        "cache_unknown_steps": 1,
+        "cache_unknown_tokens": 1000000,
         "cache_unknown_usd_range": [
           0.2,
-          4.0
+          8.0
         ],
         "combined_usd": 14.0,
         "end": "2026-12-03T01:30:00.000Z",
@@ -832,9 +893,16 @@
             "workspace": null
           },
           {
+            "cache_estimated_steps": 1,
+            "cache_estimated_tokens": 1000000,
+            "cache_estimated_usd": 0.432110874255,
+            "cache_range_only_steps": 0,
+            "cache_range_only_tokens": 0,
+            "cache_unknown_steps": 1,
+            "cache_unknown_tokens": 1000000,
             "cache_unknown_usd_range": [
               0.2,
-              4.0
+              8.0
             ],
             "combined_usd": 0.0,
             "estimate_components": {
@@ -851,6 +919,7 @@
             "total_tokens": 1000000,
             "unpriced_steps": 0,
             "unpriced_tokens": 0,
+            "usd_estimated": true,
             "verified_usd": 0.0,
             "workspace": null
           },
@@ -878,6 +947,7 @@
         "total_tokens": 1000272,
         "unpriced_steps": 1,
         "unpriced_tokens": 16,
+        "usd_estimated": true,
         "verified_usd": 0.0
       }
     ],
@@ -886,6 +956,26 @@
     "pricing_coverage": {
       "prev_7d": {
         "by_method": {
+          "cache_estimated:claude-opus-5-5": {
+            "cache_estimated_steps": 1,
+            "cache_estimated_tokens": 1000000,
+            "cache_estimated_usd": 0.432110874255,
+            "cache_range_only_steps": 0,
+            "cache_range_only_tokens": 0,
+            "cache_unknown_steps": 1,
+            "cache_unknown_tokens": 1000000,
+            "cache_unknown_usd_range": [
+              0.2,
+              8.0
+            ],
+            "tokens": 1000000,
+            "usd_est": null,
+            "usd_estimated": true,
+            "usd_range": [
+              0.2,
+              8.0
+            ]
+          },
           "exact": {
             "cache_unknown_steps": 0,
             "cache_unknown_tokens": 0,
@@ -910,20 +1000,6 @@
             "usd_est": 14.0,
             "usd_range": null
           },
-          "range": {
-            "cache_unknown_steps": 1,
-            "cache_unknown_tokens": 1000000,
-            "cache_unknown_usd_range": [
-              0.2,
-              4.0
-            ],
-            "tokens": 1000000,
-            "usd_est": null,
-            "usd_range": [
-              0.2,
-              4.0
-            ]
-          },
           "unpriced": {
             "cache_unknown_steps": 0,
             "cache_unknown_tokens": 0,
@@ -933,14 +1009,46 @@
             "usd_range": null
           }
         },
+        "cache_estimated_pct": 99.95861713250714,
+        "cache_estimated_tokens": 1000000,
+        "cache_estimation": [
+          {
+            "basis": "direct_model",
+            "cache_estimated_steps": 1,
+            "cache_estimated_tokens": 1000000,
+            "cache_estimated_usd": 0.432110874255,
+            "cache_range_only_steps": 0,
+            "cache_range_only_tokens": 0,
+            "cache_unknown_steps": 1,
+            "cache_unknown_tokens": 1000000,
+            "cache_unknown_usd_range": [
+              0.2,
+              8.0
+            ],
+            "donor_model": "claude-opus-5-5",
+            "harness": "claude",
+            "historical_error": {
+              "absolute_pct": 20.7,
+              "kind": "guarded_backtest_aggregate_error",
+              "observed_signed_pct": 20.7,
+              "test_end_utc_exclusive": "2026-12-06",
+              "test_start_utc": "2026-12-02"
+            },
+            "method": "token_weighted_known_split",
+            "model": "claude-opus-5-5",
+            "training_end_utc_exclusive": "2026-12-09",
+            "training_start_utc": "2026-12-02",
+            "usd_estimated": true
+          }
+        ],
         "exact_pct": 0.012794702992960915,
         "exact_tokens": 128,
         "priced_pct": 99.99840066212587,
         "priced_tokens": 1000398,
         "proxy_pct": 0.026988826625776927,
         "proxy_tokens": 270,
-        "range_pct": 99.95861713250714,
-        "range_tokens": 1000000,
+        "range_pct": 0.0,
+        "range_tokens": 0,
         "total_tokens": 1000414,
         "unpriced_by_cause": {
           "alias": 0,
@@ -955,6 +1063,26 @@
       },
       "today": {
         "by_method": {
+          "cache_estimated:claude-opus-5-5": {
+            "cache_estimated_steps": 1,
+            "cache_estimated_tokens": 1000000,
+            "cache_estimated_usd": 0.432110874255,
+            "cache_range_only_steps": 0,
+            "cache_range_only_tokens": 0,
+            "cache_unknown_steps": 1,
+            "cache_unknown_tokens": 1000000,
+            "cache_unknown_usd_range": [
+              0.2,
+              8.0
+            ],
+            "tokens": 1000000,
+            "usd_est": null,
+            "usd_estimated": true,
+            "usd_range": [
+              0.2,
+              8.0
+            ]
+          },
           "exact": {
             "cache_unknown_steps": 0,
             "cache_unknown_tokens": 0,
@@ -979,20 +1107,6 @@
             "usd_est": 14.0,
             "usd_range": null
           },
-          "range": {
-            "cache_unknown_steps": 1,
-            "cache_unknown_tokens": 1000000,
-            "cache_unknown_usd_range": [
-              0.2,
-              4.0
-            ],
-            "tokens": 1000000,
-            "usd_est": null,
-            "usd_range": [
-              0.2,
-              4.0
-            ]
-          },
           "unpriced": {
             "cache_unknown_steps": 0,
             "cache_unknown_tokens": 0,
@@ -1002,14 +1116,46 @@
             "usd_range": null
           }
         },
+        "cache_estimated_pct": 99.95861713250714,
+        "cache_estimated_tokens": 1000000,
+        "cache_estimation": [
+          {
+            "basis": "direct_model",
+            "cache_estimated_steps": 1,
+            "cache_estimated_tokens": 1000000,
+            "cache_estimated_usd": 0.432110874255,
+            "cache_range_only_steps": 0,
+            "cache_range_only_tokens": 0,
+            "cache_unknown_steps": 1,
+            "cache_unknown_tokens": 1000000,
+            "cache_unknown_usd_range": [
+              0.2,
+              8.0
+            ],
+            "donor_model": "claude-opus-5-5",
+            "harness": "claude",
+            "historical_error": {
+              "absolute_pct": 20.7,
+              "kind": "guarded_backtest_aggregate_error",
+              "observed_signed_pct": 20.7,
+              "test_end_utc_exclusive": "2026-12-06",
+              "test_start_utc": "2026-12-02"
+            },
+            "method": "token_weighted_known_split",
+            "model": "claude-opus-5-5",
+            "training_end_utc_exclusive": "2026-12-09",
+            "training_start_utc": "2026-12-02",
+            "usd_estimated": true
+          }
+        ],
         "exact_pct": 0.012794702992960915,
         "exact_tokens": 128,
         "priced_pct": 99.99840066212587,
         "priced_tokens": 1000398,
         "proxy_pct": 0.026988826625776927,
         "proxy_tokens": 270,
-        "range_pct": 99.95861713250714,
-        "range_tokens": 1000000,
+        "range_pct": 0.0,
+        "range_tokens": 0,
         "total_tokens": 1000414,
         "unpriced_by_cause": {
           "alias": 0,
@@ -1034,11 +1180,16 @@
     "totals": {
       "24h": {
         "antigravity_list_usd": 7.0,
+        "cache_estimated_steps": 1,
+        "cache_estimated_tokens": 1000000,
+        "cache_estimated_usd": 0.432110874255,
+        "cache_range_only_steps": 0,
+        "cache_range_only_tokens": 0,
         "cache_unknown_steps": 1,
         "cache_unknown_tokens": 1000000,
         "cache_unknown_usd_range": [
           0.2,
-          4.0
+          8.0
         ],
         "combined_usd": 28.0,
         "estimate_components": {
@@ -1054,6 +1205,7 @@
         "total_tokens": 1000414,
         "unpriced_steps": 1,
         "unpriced_tokens": 16,
+        "usd_estimated": true,
         "verified_usd": 7.0,
         "window": {
           "as_of": "2026-12-03T01:30:00.000Z",
@@ -1065,11 +1217,16 @@
       },
       "30d": {
         "antigravity_list_usd": 14.0,
+        "cache_estimated_steps": 2,
+        "cache_estimated_tokens": 2000000,
+        "cache_estimated_usd": 0.864221748509,
+        "cache_range_only_steps": 0,
+        "cache_range_only_tokens": 0,
         "cache_unknown_steps": 2,
         "cache_unknown_tokens": 2000000,
         "cache_unknown_usd_range": [
           0.4,
-          8.0
+          16.0
         ],
         "combined_usd": 56.0,
         "estimate_components": {
@@ -1085,6 +1242,7 @@
         "total_tokens": 2000828,
         "unpriced_steps": 2,
         "unpriced_tokens": 32,
+        "usd_estimated": true,
         "verified_usd": 14.0,
         "window": {
           "as_of": "2026-12-03T01:30:00.000Z",
@@ -1096,11 +1254,16 @@
       },
       "7d": {
         "antigravity_list_usd": 14.0,
+        "cache_estimated_steps": 2,
+        "cache_estimated_tokens": 2000000,
+        "cache_estimated_usd": 0.864221748509,
+        "cache_range_only_steps": 0,
+        "cache_range_only_tokens": 0,
         "cache_unknown_steps": 2,
         "cache_unknown_tokens": 2000000,
         "cache_unknown_usd_range": [
           0.4,
-          8.0
+          16.0
         ],
         "combined_usd": 56.0,
         "estimate_components": {
@@ -1116,6 +1279,7 @@
         "total_tokens": 2000828,
         "unpriced_steps": 2,
         "unpriced_tokens": 32,
+        "usd_estimated": true,
         "verified_usd": 14.0,
         "window": {
           "as_of": "2026-12-03T01:30:00.000Z",
@@ -1136,14 +1300,20 @@
       },
       "prev_7d": {
         "antigravity_list_usd": 7.0,
+        "cache_estimated_steps": 1,
+        "cache_estimated_tokens": 1000000,
+        "cache_estimated_usd": 0.432110874255,
+        "cache_range_only_steps": 0,
+        "cache_range_only_tokens": 0,
         "cache_unknown_steps": 1,
         "cache_unknown_tokens": 1000000,
         "cache_unknown_usd_range": [
           0.2,
-          4.0
+          8.0
         ],
         "combined_usd": 28.0,
         "daily_avg": {
+          "cache_estimated_usd": 0.06173012489357143,
           "combined_usd": 4.0,
           "estimate_usd": 3.0,
           "exact_plus_proxy_usd": 4.0,
@@ -1164,6 +1334,7 @@
         "total_tokens": 1000414,
         "unpriced_steps": 1,
         "unpriced_tokens": 16,
+        "usd_estimated": true,
         "verified_usd": 7.0,
         "window": {
           "as_of": "2026-12-03T01:30:00.000Z",
@@ -1175,11 +1346,16 @@
       },
       "same_time_yesterday": {
         "antigravity_list_usd": 7.0,
+        "cache_estimated_steps": 1,
+        "cache_estimated_tokens": 1000000,
+        "cache_estimated_usd": 0.432110874255,
+        "cache_range_only_steps": 0,
+        "cache_range_only_tokens": 0,
         "cache_unknown_steps": 1,
         "cache_unknown_tokens": 1000000,
         "cache_unknown_usd_range": [
           0.2,
-          4.0
+          8.0
         ],
         "combined_usd": 28.0,
         "estimate_components": {
@@ -1195,6 +1371,7 @@
         "total_tokens": 1000414,
         "unpriced_steps": 1,
         "unpriced_tokens": 16,
+        "usd_estimated": true,
         "verified_usd": 7.0,
         "window": {
           "as_of": "2026-12-03T01:30:00.000Z",
@@ -1206,11 +1383,16 @@
       },
       "today": {
         "antigravity_list_usd": 7.0,
+        "cache_estimated_steps": 1,
+        "cache_estimated_tokens": 1000000,
+        "cache_estimated_usd": 0.432110874255,
+        "cache_range_only_steps": 0,
+        "cache_range_only_tokens": 0,
         "cache_unknown_steps": 1,
         "cache_unknown_tokens": 1000000,
         "cache_unknown_usd_range": [
           0.2,
-          4.0
+          8.0
         ],
         "combined_usd": 28.0,
         "estimate_components": {
@@ -1226,6 +1408,7 @@
         "total_tokens": 1000414,
         "unpriced_steps": 1,
         "unpriced_tokens": 16,
+        "usd_estimated": true,
         "verified_usd": 7.0,
         "window": {
           "as_of": "2026-12-03T01:30:00.000Z",
@@ -1302,32 +1485,44 @@
         {
           "antigravity_list_usd": 7.0,
           "bucket": "2026-12-02",
+          "cache_estimated_steps": 1,
+          "cache_estimated_tokens": 1000000,
+          "cache_estimated_usd": 0.432110874255,
+          "cache_range_only_steps": 0,
+          "cache_range_only_tokens": 0,
           "cache_unknown_steps": 1,
           "cache_unknown_tokens": 1000000,
           "cache_unknown_usd_range": [
             0.2,
-            4.0
+            8.0
           ],
           "exact_plus_proxy_usd": 28.0,
           "exact_usd": 7.0,
           "metered_exact_plus_proxy_usd": 21.0,
           "partial": false,
-          "total_tokens": 1000414
+          "total_tokens": 1000414,
+          "usd_estimated": true
         },
         {
           "antigravity_list_usd": 7.0,
           "bucket": "2026-12-03",
+          "cache_estimated_steps": 1,
+          "cache_estimated_tokens": 1000000,
+          "cache_estimated_usd": 0.432110874255,
+          "cache_range_only_steps": 0,
+          "cache_range_only_tokens": 0,
           "cache_unknown_steps": 1,
           "cache_unknown_tokens": 1000000,
           "cache_unknown_usd_range": [
             0.2,
-            4.0
+            8.0
           ],
           "exact_plus_proxy_usd": 28.0,
           "exact_usd": 7.0,
           "metered_exact_plus_proxy_usd": 21.0,
           "partial": true,
-          "total_tokens": 1000414
+          "total_tokens": 1000414,
+          "usd_estimated": true
         }
       ],
       "by_harness_model": [
@@ -1354,12 +1549,17 @@
         },
         {
           "antigravity_list_usd": 0.0,
+          "cache_estimated_steps": 2,
+          "cache_estimated_tokens": 2000000,
+          "cache_estimated_usd": 0.864221748509,
+          "cache_range_only_steps": 0,
+          "cache_range_only_tokens": 0,
           "cache_unknown": true,
           "cache_unknown_steps": 2,
           "cache_unknown_tokens": 2000000,
           "cache_unknown_usd_range": [
             0.4,
-            8.0
+            16.0
           ],
           "exact_plus_proxy_usd": 0.0,
           "exact_usd": 0.0,
@@ -1374,9 +1574,10 @@
           "unpriced_steps": 0,
           "unpriced_tokens": 0,
           "usd_est": null,
+          "usd_estimated": true,
           "usd_range": [
             0.4,
-            8.0
+            16.0
           ]
         },
         {
@@ -1446,15 +1647,21 @@
       "by_scope": [
         {
           "antigravity_list_usd": 0.0,
+          "cache_estimated_steps": 2,
+          "cache_estimated_tokens": 2000000,
+          "cache_estimated_usd": 0.864221748509,
+          "cache_range_only_steps": 0,
+          "cache_range_only_tokens": 0,
           "cache_unknown_steps": 2,
           "cache_unknown_tokens": 2000000,
           "cache_unknown_usd_range": [
             0.4,
-            8.0
+            16.0
           ],
           "exact_plus_proxy_usd": 0.0,
           "exact_usd": 0.0,
           "host": null,
+          "lane": null,
           "metered_exact_plus_proxy_usd": 0.0,
           "metered_exact_usd": 0.0,
           "prev_7d_daily_avg_usd": null,
@@ -1466,12 +1673,12 @@
           "unpriced_steps": 0,
           "unpriced_tokens": 0,
           "usd_est": null,
+          "usd_estimated": true,
           "usd_range": [
             0.4,
-            8.0
+            16.0
           ],
-          "workspace": null,
-          "lane": null
+          "workspace": null
         },
         {
           "antigravity_list_usd": 14.0,
@@ -1481,6 +1688,7 @@
           "exact_plus_proxy_usd": 14.0,
           "exact_usd": 0.0,
           "host": null,
+          "lane": null,
           "metered_exact_plus_proxy_usd": 0.0,
           "metered_exact_usd": 0.0,
           "prev_7d_daily_avg_usd": null,
@@ -1493,8 +1701,7 @@
           "unpriced_tokens": 0,
           "usd_est": 14.0,
           "usd_range": null,
-          "workspace": null,
-          "lane": null
+          "workspace": null
         },
         {
           "antigravity_list_usd": 0.0,
@@ -1504,6 +1711,7 @@
           "exact_plus_proxy_usd": 42.0,
           "exact_usd": 14.0,
           "host": null,
+          "lane": null,
           "metered_exact_plus_proxy_usd": 42.0,
           "metered_exact_usd": 14.0,
           "prev_7d_daily_avg_usd": null,
@@ -1516,17 +1724,51 @@
           "unpriced_tokens": 32,
           "usd_est": 42.0,
           "usd_range": null,
-          "workspace": null,
-          "lane": null
+          "workspace": null
+        }
+      ],
+      "cache_estimation": [
+        {
+          "basis": "direct_model",
+          "cache_estimated_steps": 2,
+          "cache_estimated_tokens": 2000000,
+          "cache_estimated_usd": 0.864221748509,
+          "cache_range_only_steps": 0,
+          "cache_range_only_tokens": 0,
+          "cache_unknown_steps": 2,
+          "cache_unknown_tokens": 2000000,
+          "cache_unknown_usd_range": [
+            0.4,
+            16.0
+          ],
+          "donor_model": "claude-opus-5-5",
+          "harness": "claude",
+          "historical_error": {
+            "absolute_pct": 20.7,
+            "kind": "guarded_backtest_aggregate_error",
+            "observed_signed_pct": 20.7,
+            "test_end_utc_exclusive": "2026-12-06",
+            "test_start_utc": "2026-12-02"
+          },
+          "method": "token_weighted_known_split",
+          "model": "claude-opus-5-5",
+          "training_end_utc_exclusive": "2026-12-09",
+          "training_start_utc": "2026-12-02",
+          "usd_estimated": true
         }
       ],
       "current": {
         "antigravity_list_usd": 14.0,
+        "cache_estimated_steps": 2,
+        "cache_estimated_tokens": 2000000,
+        "cache_estimated_usd": 0.864221748509,
+        "cache_range_only_steps": 0,
+        "cache_range_only_tokens": 0,
         "cache_unknown_steps": 2,
         "cache_unknown_tokens": 2000000,
         "cache_unknown_usd_range": [
           0.4,
-          8.0
+          16.0
         ],
         "exact_plus_proxy_usd": 56.0,
         "exact_usd": 14.0,
@@ -1535,7 +1777,8 @@
         "priced_steps": 6,
         "total_tokens": 2000828,
         "unpriced_steps": 2,
-        "unpriced_tokens": 32
+        "unpriced_tokens": 32,
+        "usd_estimated": true
       },
       "end": "2026-12-03T01:30:00.000Z",
       "from_date": "2026-11-27",
@@ -1593,10 +1836,17 @@
         "cache_unknown": true,
         "cause": "",
         "cost": {
-          "cache_high": 4.0,
+          "cache_high": 8.0,
           "cache_low": 0.2,
           "cache_steps": 1,
           "cache_tokens": 1000000,
+          "cache_valuation": {
+            "estimated_steps": 1,
+            "estimated_tokens": 1000000,
+            "range_only_steps": 0,
+            "range_only_tokens": 0,
+            "usd": 0.43211087425450434
+          },
           "calls": 1,
           "combined": null,
           "exact_usd": null,
@@ -1611,7 +1861,7 @@
         },
         "harness": "claude",
         "kind": "method",
-        "method": "range",
+        "method": "cache_estimated:claude-opus-5-5",
         "model": "claude-opus-5-5",
         "period": "week"
       },
@@ -1703,10 +1953,11 @@
             {
               "cache_band": [
                 0.2,
-                4.0
+                8.0
               ],
+              "cache_estimated_usd": 0.43211087425450434,
               "estimate": null,
-              "method": "range",
+              "method": "cache_estimated:claude-opus-5-5",
               "response": "unpriced",
               "tokens": 1000000
             }
@@ -1773,10 +2024,17 @@
         "cache_unknown": true,
         "cause": "",
         "cost": {
-          "cache_high": 4.0,
+          "cache_high": 8.0,
           "cache_low": 0.2,
           "cache_steps": 1,
           "cache_tokens": 1000000,
+          "cache_valuation": {
+            "estimated_steps": 1,
+            "estimated_tokens": 1000000,
+            "range_only_steps": 0,
+            "range_only_tokens": 0,
+            "usd": 0.43211087425450434
+          },
           "calls": 1,
           "combined": null,
           "exact_usd": null,
@@ -1791,7 +2049,7 @@
         },
         "harness": "claude",
         "kind": "method",
-        "method": "range",
+        "method": "cache_estimated:claude-opus-5-5",
         "model": "claude-opus-5-5",
         "period": "today"
       },

@@ -47,6 +47,7 @@ fn dependencies(name: &str) -> &'static [&'static str] {
         "v_step_cost" => &["fact_step", "v_price_wide", "dim_price_override"],
         "v_turn_cost" => &["fact_turn", "v_price_wide"],
         "report_activity" => &["agg_session_activity", "agg_activity_daily", "dim_machine"],
+        "report_activity_raw" => &["fact_step", "fact_turn", "dim_machine", "dim_session"],
         "task_usage_cost" => &["agg_task_usage", "v_price_wide"],
         "spend_usage_cost" => &[
             "v_turn_cost",
@@ -391,6 +392,10 @@ fn register(
         db.execute_batch(super::REPORT_ACTIVITY_SQL)
             .map_err(classify)?;
     }
+    if required.contains("report_activity_raw") {
+        db.execute_batch(super::REPORT_ACTIVITY_RAW_SQL)
+            .map_err(classify)?;
+    }
     if required.contains("task_usage_cost") {
         db.execute_batch(&crate::read_pricing::task_usage_cost_macro())
             .map_err(classify)?;
@@ -419,6 +424,7 @@ fn all_views() -> BTreeSet<String> {
             .chain(
                 [
                     "report_activity",
+                    "report_activity_raw",
                     "task_usage_cost",
                     "spend_usage_cost",
                     "spend_projected_usage_cost",

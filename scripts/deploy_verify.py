@@ -53,7 +53,9 @@ PILOT_ATTEMPTS = f"{ANALYTICS}/pilot-attempts"
 COST_FIELDS = (
     "exact_usd", "metered_exact_plus_proxy_usd", "antigravity_list_usd",
     "exact_plus_proxy_usd", "usd_est", "usd_range", "cache_unknown_usd_range",
-    "cache_unknown_tokens", "cache_unknown_steps", "total_tokens",
+    "cache_unknown_tokens", "cache_unknown_steps", "cache_estimated_usd",
+    "cache_estimated_tokens", "cache_estimated_steps", "cache_range_only_tokens",
+    "cache_range_only_steps", "total_tokens",
 )
 
 
@@ -654,8 +656,8 @@ def summarize_spend(body, args):
         },
         "digest.markdown_lines": {
             "count": len(lines),
-            "cache_unknown_band": any(
-                isinstance(line, str) and line.startswith("cache_unknown cost band:")
+            "cache_estimate_label": any(
+                isinstance(line, str) and line.startswith("Estimated (cache split from backtest):")
                 for line in lines
             ),
         },

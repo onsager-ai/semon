@@ -677,6 +677,7 @@ Grain: One live exclusive step or managed Google turn for task attribution. Kind
 | `cache_unknown` | `boolean` | false |
 | `cache_low` | `float` | true |
 | `cache_high` | `float` | true |
+| `cache_estimated_usd` | `float` | true |
 
 ### `v_transcript_step_cost`
 

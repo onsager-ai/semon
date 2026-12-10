@@ -511,6 +511,11 @@ const USAGE_DAILY_COST: &[ViewColumn] = &[
         data_type: Type::Float,
         nullable: true,
     },
+    ViewColumn {
+        name: "cache_estimated_usd",
+        data_type: Type::Float,
+        nullable: true,
+    },
 ];
 const STEP_FAILURE_GENERATED: &[ViewColumn] = &[ViewColumn {
     name: "tool_calls",

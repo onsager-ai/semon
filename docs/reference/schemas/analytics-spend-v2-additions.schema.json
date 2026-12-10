@@ -38,6 +38,7 @@
                 "metered_exact_plus_proxy_usd", "exact_plus_proxy_usd"
               ],
               "properties": {
+                "cache_estimated_usd": { "$ref": "#/$defs/usd" },
                 "verified_usd": { "$ref": "#/$defs/usd" },
                 "estimate_usd": { "$ref": "#/$defs/usd" },
                 "combined_usd": { "$ref": "#/$defs/usd" },
@@ -77,7 +78,10 @@
     },
     "calendar": {
       "$ref": "#/$defs/window",
-      "properties": { "kind": { "const": "calendar" } }
+      "properties": {
+        "kind": { "const": "calendar" },
+        "cache_estimation": { "type": "array", "items": { "$ref": "#/$defs/cache_cohort" } }
+      }
     },
     "calendar_total": {
       "$ref": "#/$defs/cost",
@@ -99,7 +103,35 @@
         }
       }
     },
+    "cache_valuation": {
+      "type": "object",
+      "properties": {
+        "cache_estimated_usd": { "$ref": "#/$defs/usd" },
+        "cache_estimated_steps": { "$ref": "#/$defs/count" },
+        "cache_estimated_tokens": { "$ref": "#/$defs/count" },
+        "cache_range_only_steps": { "$ref": "#/$defs/count" },
+        "cache_range_only_tokens": { "$ref": "#/$defs/count" },
+        "usd_estimated": { "type": "boolean" }
+      }
+    },
+    "cache_cohort": {
+      "$ref": "#/$defs/cache_valuation",
+      "required": [
+        "harness", "model", "donor_model", "basis", "method", "training_start_utc",
+        "training_end_utc_exclusive", "cache_estimated_usd"
+      ],
+      "properties": {
+        "harness": { "type": "string" },
+        "model": { "type": "string" },
+        "donor_model": { "type": "string" },
+        "basis": { "enum": ["direct_model", "same_family"] },
+        "method": { "const": "token_weighted_known_split" },
+        "training_start_utc": { "type": "string", "format": "date" },
+        "training_end_utc_exclusive": { "type": "string", "format": "date" }
+      }
+    },
     "cost": {
+      "$ref": "#/$defs/cache_valuation",
       "type": "object",
       "required": [
         "verified_usd", "estimate_usd", "estimate_components", "combined_usd",

@@ -1,0 +1,89 @@
+{
+  "claude-opus-5-5": {
+    "training_start_utc": "2026-12-02",
+    "training_end_utc_exclusive": "2026-12-09",
+    "shares": {
+      "fresh": 1.5031554525945152e-05,
+      "read": 0.9516404362897853,
+      "write_5m": 0.048344532155688694,
+      "write_1h": 0.0
+    },
+    "historical_error": {
+      "absolute_pct": 20.7,
+      "observed_signed_pct": 20.7,
+      "test_start_utc": "2026-12-02",
+      "test_end_utc_exclusive": "2026-12-06",
+      "kind": "guarded_backtest_aggregate_error"
+    }
+  },
+  "claude-sonnet-5-5": {
+    "training_start_utc": "2026-11-30",
+    "training_end_utc_exclusive": "2026-12-07",
+    "shares": {
+      "fresh": 4.8165321419487363e-05,
+      "read": 0.7117269645251135,
+      "write_5m": 0.28822487015346704,
+      "write_1h": 0.0
+    }
+  },
+  "claude-haiku-5-5": {
+    "training_start_utc": "2026-12-02",
+    "training_end_utc_exclusive": "2026-12-09",
+    "shares": {
+      "fresh": 3.940293071728509e-05,
+      "read": 0.8557666351997628,
+      "write_5m": 0.14419396186951988,
+      "write_1h": 0.0
+    }
+  },
+  "gpt-6-luna": {
+    "training_start_utc": "2026-12-02",
+    "training_end_utc_exclusive": "2026-12-09",
+    "shares": {
+      "fresh": 0.04095031666419964,
+      "read": 0.9590496833358003,
+      "write_5m": 0.0,
+      "write_1h": 0.0
+    }
+  },
+  "gpt-6-sol": {
+    "training_start_utc": "2026-12-01",
+    "training_end_utc_exclusive": "2026-12-08",
+    "shares": {
+      "fresh": 0.02342228041613777,
+      "read": 0.9765777195838622,
+      "write_5m": 0.0,
+      "write_1h": 0.0
+    }
+  },
+  "gpt-6.1-sol": {
+    "training_start_utc": "2026-12-02",
+    "training_end_utc_exclusive": "2026-12-09",
+    "shares": {
+      "fresh": 0.04051434655050378,
+      "read": 0.9594856534494962,
+      "write_5m": 0.0,
+      "write_1h": 0.0
+    }
+  },
+  "gpt-6.2-sol": {
+    "training_start_utc": "2026-12-02",
+    "training_end_utc_exclusive": "2026-12-09",
+    "shares": {
+      "fresh": 0.02043620717223302,
+      "read": 0.979563792827767,
+      "write_5m": 0.0,
+      "write_1h": 0.0
+    }
+  },
+  "gpt-6.2-astra": {
+    "training_start_utc": "2026-12-01",
+    "training_end_utc_exclusive": "2026-12-08",
+    "shares": {
+      "fresh": 0.005533909965278888,
+      "read": 0.9944660900347211,
+      "write_5m": 0.0,
+      "write_1h": 0.0
+    }
+  }
+}

@@ -3,6 +3,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     io,
     path::Path,
+    sync::LazyLock,
 };
 
 use chrono::{DateTime, Datelike, Days, NaiveDate};
@@ -42,6 +43,8 @@ pub(crate) struct Cost {
     pub(crate) calls: u64,
     #[serde(default)]
     pub(crate) latest_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "CacheValuation::is_empty")]
+    cache_valuation: CacheValuation,
 }
 
 fn sum(a: Option<f64>, b: Option<f64>) -> Option<f64> {
@@ -61,6 +64,44 @@ fn round(value: f64) -> f64 {
     (value * 1e12).round() / 1e12
 }
 
+// The positional representation is shared with the spend SQL payloads.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+struct CacheValuation {
+    usd: Option<f64>,
+    estimated_steps: u64,
+    estimated_tokens: u64,
+    range_only_steps: u64,
+    range_only_tokens: u64,
+}
+
+impl CacheValuation {
+    fn is_empty(&self) -> bool {
+        self.usd.is_none() && self.range_only_steps == 0
+    }
+
+    fn merge(&mut self, other: &Self) {
+        self.usd = sum(self.usd, other.usd);
+        self.estimated_steps += other.estimated_steps;
+        self.estimated_tokens += other.estimated_tokens;
+        self.range_only_steps += other.range_only_steps;
+        self.range_only_tokens += other.range_only_tokens;
+    }
+
+    fn render(&self, row: &mut Value, cache_steps: u64) {
+        if cache_steps == 0 {
+            return;
+        }
+        if let Some(point) = amount(self.usd.map(round)) {
+            row["cache_estimated_usd"] = json!(point);
+            row["usd_estimated"] = json!(true);
+        }
+        row["cache_estimated_steps"] = json!(self.estimated_steps);
+        row["cache_estimated_tokens"] = json!(self.estimated_tokens);
+        row["cache_range_only_steps"] = json!(self.range_only_steps);
+        row["cache_range_only_tokens"] = json!(self.range_only_tokens);
+    }
+}
+
 impl Cost {
     fn merge(&mut self, other: &Self) {
         self.exact_usd = sum(self.exact_usd, other.exact_usd);
@@ -72,6 +113,7 @@ impl Cost {
         self.cache_high = sum(self.cache_high, other.cache_high);
         self.cache_tokens += other.cache_tokens;
         self.cache_steps += other.cache_steps;
+        self.cache_valuation.merge(&other.cache_valuation);
         self.tokens += other.tokens;
         self.unpriced += other.unpriced;
         self.priced_steps += other.priced_steps;
@@ -81,15 +123,15 @@ impl Cost {
     }
 
     fn driver_order(&self, other: &Self) -> std::cmp::Ordering {
-        other
-            .usd_est
+        let current = sum(self.usd_est, self.cache_valuation.usd);
+        let other_point = sum(other.usd_est, other.cache_valuation.usd);
+        other_point
             .is_some()
-            .cmp(&self.usd_est.is_some())
+            .cmp(&current.is_some())
             .then_with(|| {
-                other
-                    .usd_est
+                other_point
                     .unwrap_or(0.0)
-                    .total_cmp(&self.usd_est.unwrap_or(0.0))
+                    .total_cmp(&current.unwrap_or(0.0))
             })
             .then_with(|| {
                 other
@@ -100,7 +142,7 @@ impl Cost {
             .then_with(|| other.tokens.cmp(&self.tokens))
     }
 
-    fn totals(&self) -> Value {
+    pub(crate) fn totals(&self) -> Value {
         let exact = self.exact_usd.unwrap_or(0.0);
         let listed = self.listed.unwrap_or(0.0);
         self.with_band(json!({
@@ -133,6 +175,7 @@ impl Cost {
         row["cache_unknown_usd_range"] = json!(self.bounds(1.0));
         row["cache_unknown_tokens"] = json!(self.cache_tokens);
         row["cache_unknown_steps"] = json!(self.cache_steps);
+        self.cache_valuation.render(&mut row, self.cache_steps);
         row
     }
 
@@ -476,6 +519,10 @@ fn coverage(period: &Period<'_>) -> Value {
     let total = period.total.tokens;
     types.insert("priced", total.saturating_sub(types["unpriced"]));
     let mut result = json!({"total_tokens": total, "by_method": methods_json(methods), "unpriced_by_cause": causes});
+    let cohorts = cache_estimations(period);
+    if !cohorts.is_empty() {
+        result["cache_estimation"] = json!(cohorts);
+    }
     for (kind, tokens) in types {
         result[format!("{kind}_tokens")] = json!(tokens);
         result[format!("{kind}_pct")] = json!(if total == 0 {
@@ -485,6 +532,48 @@ fn coverage(period: &Period<'_>) -> Value {
         });
     }
     result
+}
+
+fn cache_estimations(period: &Period<'_>) -> Vec<Value> {
+    let mut cohorts = BTreeMap::<(&str, &str, &str), Cost>::new();
+    for row in &period.methods {
+        if let Some(donor) = row.method.strip_prefix("cache_estimated:") {
+            cohorts
+                .entry((&row.label, &row.model, donor))
+                .or_default()
+                .merge(&row.cost);
+        }
+    }
+    cohorts
+        .into_iter()
+        .map(|((harness, model, donor), cost)| cache_estimation(harness, model, donor, &cost))
+        .collect()
+}
+
+fn cache_estimation(harness: &str, model: &str, donor: &str, cost: &Cost) -> Value {
+    static PROFILES: LazyLock<Value> = LazyLock::new(|| {
+        serde_json::from_str(semon_asi::read_pricing::SPEND_CACHE_PROFILES).expect("cache profiles")
+    });
+    let profile = &PROFILES[donor];
+    let native = model
+        .strip_prefix("onsager/codex/")
+        .or_else(|| model.strip_prefix("onsager/auto/"))
+        .or_else(|| model.strip_prefix("group/auto-"))
+        .or_else(|| model.strip_prefix("codex/"))
+        .unwrap_or(model);
+    let mut row = cost.with_band(json!({
+        "harness": harness, "model": model, "donor_model": donor,
+        "basis": if native == donor { "direct_model" } else { "same_family" },
+        "method": "token_weighted_known_split",
+        "training_start_utc": profile["training_start_utc"],
+        "training_end_utc_exclusive": profile["training_end_utc_exclusive"],
+    }));
+    if native == donor
+        && let Some(error) = profile.get("historical_error")
+    {
+        row["historical_error"] = error.clone();
+    }
+    row
 }
 
 fn methods_json(methods: BTreeMap<&str, Cost>) -> Value {
@@ -508,6 +597,8 @@ struct RouteStep {
     estimate: Option<f64>,
     tokens: Option<u64>,
     cache_band: Option<[Option<f64>; 2]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cache_estimated_usd: Option<f64>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -663,6 +754,8 @@ fn routes(
         };
         let tokens = step.tokens.unwrap_or(0);
         let [cache_low, cache_high] = step.cache_band.unwrap_or_default();
+        let estimated = step.cache_estimated_usd.is_some();
+        let range_only = cache_low.is_some() && cache_high.is_some() && !estimated;
         let cost = Cost {
             usd_est: step.estimate,
             calls: 1,
@@ -671,6 +764,13 @@ fn routes(
             cache_high,
             cache_tokens: if step.cache_band.is_some() { tokens } else { 0 },
             cache_steps: u64::from(step.cache_band.is_some()),
+            cache_valuation: CacheValuation {
+                usd: step.cache_estimated_usd,
+                estimated_steps: u64::from(estimated),
+                estimated_tokens: if estimated { tokens } else { 0 },
+                range_only_steps: u64::from(range_only),
+                range_only_tokens: if range_only { tokens } else { 0 },
+            },
             ..Cost::default()
         };
         routes
@@ -707,17 +807,13 @@ fn kiro_report(today: &Period<'_>, week: &Period<'_>) -> Value {
     };
     let current = summarize(today);
     let previous = summarize(week);
-    let fields = |cost: &Cost, divisor| {
-        let range = if cost.cache_steps == 0 {
+    let range = |cost: &Cost, divisor| {
+        if cost.cache_steps == 0 {
             Some([0.0, 0.0])
         } else {
             cost.bounds(divisor)
-        };
-        let midpoint = range.map(|[low, high]| round((low + high) / 2.0));
-        (midpoint, range)
+        }
     };
-    let (current_midpoint, current_range) = fields(&current, 1.0);
-    let (previous_midpoint, previous_range) = fields(&previous, 7.0);
     let days: BTreeMap<_, _> = week
         .kiro
         .iter()
@@ -725,9 +821,9 @@ fn kiro_report(today: &Period<'_>, week: &Period<'_>) -> Value {
         .map(|(date, cost)| (*date, cost.estimates()))
         .collect();
     json!({
-        "today_tokens": current.tokens, "today_usd_midpoint": current_midpoint, "today_usd_range": current_range,
-        "prev_7d_daily_tokens": previous.tokens as f64 / 7.0, "prev_7d_daily_usd_midpoint": previous_midpoint,
-        "prev_7d_daily_usd_range": previous_range, "by_day": days, "excluded_from_ratio": true,
+        "today_tokens": current.tokens, "today_usd_range": range(&current, 1.0),
+        "prev_7d_daily_tokens": previous.tokens as f64 / 7.0,
+        "prev_7d_daily_usd_range": range(&previous, 7.0), "by_day": days, "excluded_from_ratio": true,
     })
 }
 
@@ -763,7 +859,6 @@ fn billing_headline(
     routes: &[Value],
     api_routes: Option<BTreeSet<String>>,
     magpie: &Billing,
-    kiro: &Value,
 ) -> Value {
     let mut api: BTreeMap<_, Option<f64>> = api_routes
         .iter()
@@ -817,12 +912,6 @@ fn billing_headline(
         };
         listed.push(point(route, label, current, subscription(week, route, 7.0)));
     }
-    listed.push(json!({
-        "route": "kiro", "label": "Kiro", "kind": "range",
-        "today_usd_min": kiro["today_usd_range"][0], "today_usd_max": kiro["today_usd_range"][1],
-        "prev_7d_daily_avg_usd_min": kiro["prev_7d_daily_usd_range"][0],
-        "prev_7d_daily_avg_usd_max": kiro["prev_7d_daily_usd_range"][1],
-    }));
     if let Some(row) = subscriptions.get("magpie:grok")
         && (row["tokens"].as_u64().unwrap_or(0) > 0 || row["usd_est"].as_f64().unwrap_or(0.0) > 0.0)
     {
@@ -926,14 +1015,7 @@ fn cash_usd(value: &Value) -> String {
     }
 }
 
-fn range_usd(value: &Value, unit: &str) -> String {
-    match (value[0].as_f64(), value[1].as_f64()) {
-        (Some(low), Some(high)) => format!("{}–{}{unit}", usd(Some(low)), usd(Some(high))),
-        _ => "unavailable".into(),
-    }
-}
-
-fn markdown(report: &Value, kiro: &Value, note: &str) -> Vec<String> {
+fn markdown(report: &Value, note: &str) -> Vec<String> {
     let coverage = &report["pricing_coverage"];
     let mut lines = Vec::new();
     for (label, period) in [
@@ -941,11 +1023,12 @@ fn markdown(report: &Value, kiro: &Value, note: &str) -> Vec<String> {
         ("Previous 7 days", &coverage["prev_7d"]),
     ] {
         lines.push(format!(
-            "{label} · {} tokens · {:.2}% priced ({:.2}% exact, {:.2}% proxy, {:.2}% range)",
+            "{label} · {} tokens · {:.2}% priced ({:.2}% exact, {:.2}% proxy, {:.2}% cache-estimated, {:.2}% range only)",
             period["total_tokens"],
             period["priced_pct"].as_f64().unwrap_or(0.0),
             period["exact_pct"].as_f64().unwrap_or(0.0),
             period["proxy_pct"].as_f64().unwrap_or(0.0),
+            period["cache_estimated_pct"].as_f64().unwrap_or(0.0),
             period["range_pct"].as_f64().unwrap_or(0.0)
         ));
     }
@@ -970,11 +1053,7 @@ fn markdown(report: &Value, kiro: &Value, note: &str) -> Vec<String> {
         .flatten()
         .map(|row| {
             let label = row["label"].as_str().unwrap_or_default();
-            let value = if row["kind"] == "range" {
-                range_usd(&json!([row["today_usd_min"], row["today_usd_max"]]), "")
-            } else {
-                value_usd(&row["today_usd"])
-            };
+            let value = value_usd(&row["today_usd"]);
             format!("{label} {value}")
         })
         .collect();
@@ -1003,18 +1082,12 @@ fn markdown(report: &Value, kiro: &Value, note: &str) -> Vec<String> {
         }
     ));
     lines.push(note.to_owned());
+    let cache_point = |period: &str| report["totals"][period]["cache_estimated_usd"].as_f64();
     lines.push(format!(
-        "cache_unknown cost band: today {} · prev 7d {}.",
-        range_usd(&kiro["today_usd_range"], ""),
-        range_usd(&kiro["prev_7d_daily_usd_range"], "/day")
+        "Estimated (cache split from backtest): today {} · prev 7d {}/day.",
+        usd(cache_point("today")),
+        usd(cache_point("prev_7d").map(|point| point / 7.0))
     ));
-    if let Some(entries) = kiro["by_day"].as_object().filter(|days| !days.is_empty()) {
-        let details: Vec<_> = entries
-            .iter()
-            .map(|(day, row)| format!("{day} {}", range_usd(&row["usd_range"], "")))
-            .collect();
-        lines.push(format!("cache_unknown by day: {}", details.join(", ")));
-    }
     let drivers: Vec<_> = report["by_scope_model"]
         .as_array()
         .into_iter()
@@ -1022,10 +1095,11 @@ fn markdown(report: &Value, kiro: &Value, note: &str) -> Vec<String> {
         .take(3)
         .filter_map(|row| {
             let point = row["usd_est"].as_f64().map(|value| usd(Some(value)));
-            let band = (!row["usd_range"].is_null())
-                .then(|| format!("cache_unknown {}", range_usd(&row["usd_range"], "")));
-            let price = match (point, band) {
-                (Some(point), Some(band)) => format!("{point} · {band}"),
+            let cache_point = row["cache_estimated_usd"]
+                .as_f64()
+                .map(|value| format!("{} estimated from cache split", usd(Some(value))));
+            let price = match (point, cache_point) {
+                (Some(point), Some(cache_point)) => format!("{point} · {cache_point}"),
                 (Some(price), None) | (None, Some(price)) => price,
                 (None, None) => "unavailable".into(),
             };
@@ -1099,6 +1173,9 @@ pub(crate) fn declare_totals(
     ] {
         average.insert(key.to_owned(), json!(previous[key].as_f64()? / 7.0));
     }
+    if let Some(point) = previous["cache_estimated_usd"].as_f64() {
+        average.insert("cache_estimated_usd".into(), json!(point / 7.0));
+    }
     previous["daily_avg"] = Value::Object(average);
     Some(())
 }
@@ -1123,6 +1200,9 @@ struct AttributionCost {
     unpriced: u64,
     priced: u64,
     missing: u64,
+    cache_steps: u64,
+    cache_tokens: u64,
+    valuation: CacheValuation,
 }
 
 impl AttributionCost {
@@ -1134,7 +1214,7 @@ impl AttributionCost {
             }
             Some([round(low), round(high)])
         });
-        json!({
+        let mut row = json!({
             "verified_usd": self.verified, "estimate_usd": estimate,
             "combined_usd": self.verified + estimate,
             "estimate_components": {
@@ -1143,7 +1223,13 @@ impl AttributionCost {
             "cache_unknown_usd_range": range,
             "total_tokens": self.tokens, "unpriced_tokens": self.unpriced,
             "priced_steps": self.priced, "unpriced_steps": self.missing,
-        })
+        });
+        if self.cache_steps > 0 {
+            row["cache_unknown_steps"] = json!(self.cache_steps);
+            row["cache_unknown_tokens"] = json!(self.cache_tokens);
+            self.valuation.render(&mut row, self.cache_steps);
+        }
+        row
     }
 }
 
@@ -1263,18 +1349,23 @@ pub(crate) fn enrich(
         "buckets": buckets,
         "by_harness_model": by_model(current, Some(prior), baseline),
     });
+    let cohorts = cache_estimations(current);
+    if !cohorts.is_empty() {
+        report["window"]["cache_estimation"] = json!(cohorts);
+    }
     report["by_harness_model"] = json!(by_model(today, None, week));
     report["pricing_coverage"] = json!({"today": coverage(today), "prev_7d": coverage(week)});
     let (routes, api_routes) = routes(today, route_steps, magpie);
     let kiro = kiro_report(today, week);
     let date = NaiveDate::parse_from_str(report["date_utc"].as_str()?, "%Y-%m-%d").ok()?;
-    report["billing_headline"] = billing_headline(today, week, &routes, api_routes, magpie, &kiro);
+    report["billing_headline"] = billing_headline(today, week, &routes, api_routes, magpie);
     report["billing_headline"]["subscription_plans"] = subscription_plans(date);
     report["by_route"] = json!(routes);
     report["quota_headroom"] = json!(magpie.quota);
     render_scopes(report, scopes);
     let note = projection_note(today, week);
-    report["digest"] = json!({"kiro_range": kiro, "eod_note": note, "markdown_lines": markdown(report, &kiro, &note)});
+    report["digest"] =
+        json!({"kiro_range": kiro, "eod_note": note, "markdown_lines": markdown(report, &note)});
     Some(())
 }
 
@@ -1320,15 +1411,14 @@ impl RouteInputs {
             ..Period::default()
         };
         let (routes, api_routes) = routes(&today, Some(&self.route_steps), magpie);
-        let kiro = report["digest"]["kiro_range"].clone();
-        let headline = billing_headline(&today, &week, &routes, api_routes, magpie, &kiro);
+        let headline = billing_headline(&today, &week, &routes, api_routes, magpie);
         for key in ["metered_cash", "subscription_list_equivalent"] {
             report["billing_headline"][key] = headline[key].clone();
         }
         report["by_route"] = json!(routes);
         report["quota_headroom"] = json!(magpie.quota);
         let note = report["digest"]["eod_note"].as_str().unwrap_or_default();
-        report["digest"]["markdown_lines"] = json!(markdown(report, &kiro, note));
+        report["digest"]["markdown_lines"] = json!(markdown(report, note));
     }
 }
 

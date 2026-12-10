@@ -632,7 +632,7 @@ class CutoverTests(unittest.TestCase):
                         "metered_cash": {"today_usd": 10}, "subscription_plans": [],
                         "subscription_list_equivalent": [],
                     },
-                    "digest": {"markdown_lines": ["cache_unknown cost band: example detail"]},
+                    "digest": {"markdown_lines": ["Estimated (cache split from backtest): today $1.00"]},
                 })
             if path == RANGE:
                 return response(spend_response())
@@ -802,7 +802,7 @@ class CutoverTests(unittest.TestCase):
             ("show", DAEMON, "ActiveState,SubState,NRestarts"),
         ])
         self.assertEqual(sleeps, [3, 2, 2, 2])
-        self.assertIn('"cache_unknown_band": true', output)
+        self.assertIn('"cache_estimate_label": true', output)
         self.assertIn('Tasks {"lane_count": 1}', output)
         self.assertIn('Communication {"lane_count": 1, "chiefThreadId_present": true}', output)
         self.assertNotIn("example detail", output)
