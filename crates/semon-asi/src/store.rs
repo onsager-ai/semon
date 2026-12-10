@@ -84,6 +84,9 @@ pub struct MaterializeWatermark {
     pub manifest_generation: u64,
     pub as_of_ms: i64,
     pub as_of: String,
+    /// A session drain ended with work remaining after this complete cutoff.
+    #[serde(default)]
+    pub partial_drain_deferred: bool,
 }
 
 impl MaterializeWatermark {
@@ -711,11 +714,27 @@ impl WriterLock {
             as_of_ms,
             as_of: MaterializeWatermark::timestamp(as_of_ms)
                 .ok_or_else(|| Error::invalid("materialization clock out of bounds"))?,
+            partial_drain_deferred: false,
         };
+        self.write_watermark(&watermark)
+    }
+
+    /// Attach a partial drain result only to the complete cutoff observed before it.
+    pub fn mark_partial_drain(&self, mut baseline: MaterializeWatermark) -> Result<()> {
+        if baseline.partial_drain_deferred
+            || MaterializeWatermark::read(&self.root)?.as_ref() != Some(&baseline)
+        {
+            return Ok(());
+        }
+        baseline.partial_drain_deferred = true;
+        self.write_watermark(&baseline)
+    }
+
+    fn write_watermark(&self, watermark: &MaterializeWatermark) -> Result<()> {
         self.write_receiver_metadata(
             WATERMARK_FILE,
             WATERMARK_TMP,
-            &serde_json::to_vec(&watermark)?,
+            &serde_json::to_vec(watermark)?,
         )
     }
 

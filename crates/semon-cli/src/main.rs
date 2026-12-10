@@ -2538,6 +2538,7 @@ fn run_materialize(mut args: MaterializeArgs) -> Result<(), String> {
     config.retirement = semon_sessions::analytics_writer::RetirementSchedule::BeforeCompaction;
     let started = Instant::now();
     let as_of_ms = semon_asi::Clock::now_ms(&semon_asi::SystemClock);
+    let baseline = materialize::partial_drain_baseline(&store_root);
     let stop = semon_push::Stop::new();
     let control = semon_sessions::ProgressControl {
         stop: Some(stop.flag()),
@@ -2567,6 +2568,9 @@ fn run_materialize(mut args: MaterializeArgs) -> Result<(), String> {
         writer.stop_and_join();
     }
     report(batches);
+    if batches.is_some() {
+        materialize::record_partial_drain(&store_root, baseline, &stop);
+    }
     let complete_at = (batches.is_none()
         && !stop.is_stopped()
         && args

@@ -130,6 +130,14 @@ place. Count a healthy check with no new data as a complete pass. It can
 advance the watermark without rewriting Parquet files or incrementing
 `manifest.generation`.
 
+When a session drain reports `more_work=true`, it can add
+`partial_drain_deferred: true` to the watermark record observed before that
+drain, keeping the completed generation and cutoff fixed. The writer compares
+and replaces the record under `analytics.lock`. Clean passes atomically publish
+a complete record with the marker cleared, so a late result against a previous
+cutoff cannot reattach it. Missing, unreadable or contended evidence leaves
+the reason unknown.
+
 ### Files and refresh
 
 Render the three canonical UTC reports against one ASI manifest generation,
@@ -223,6 +231,12 @@ serving the last good cached snapshot when available. Return HTTP 500 with
 `code: "internal_error"` and `detail: "snapshot_corrupt"` if an invalid or
 unreadable file leaves no usable snapshot. Add the `snapshot_corrupt` detail
 mapping in [`asi_reply`](../../crates/semon-sessions/src/viewer.rs).
+
+For a stale canonical response, read the watermark record at serve time.
+Expose root `stale_reason: "partial_drain_deferred"` only when the record has
+that marker and its generation and cutoff match the cached envelope. Omit the
+field on fresh, live-query, and unattributed stale responses. Snapshot files
+carry no serve-time reason.
 
 At HTTP serve time, `semon receive` applies the
 [external gateway overlay](../../crates/semon-cli/src/analytics_magpie.rs)
