@@ -11,7 +11,7 @@ pub use magpie::{
     MAGPIE_CACHE_RECEIPTS_FILE, MAGPIE_CACHE_RECEIPTS_MAX_BYTES, MagpieRoutingFiles,
     local_magpie_routing_dir, validate_magpie_cache_receipts,
 };
-pub(crate) use warehouse::admit_namespace;
+pub(crate) use warehouse::{AdmissionMode, admit_namespace};
 pub use warehouse::{
     WarehouseAdmissionWork, WarehouseAnalyticsInput, admit_warehouse, admit_warehouse_for,
     admit_warehouse_for_with_control,

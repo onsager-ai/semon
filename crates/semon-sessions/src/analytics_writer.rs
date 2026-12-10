@@ -20,7 +20,7 @@ use std::{
 };
 
 use rusqlite::{Error as SqliteError, ErrorCode};
-use semon_asi::store::{SessionPublishWork, SourceState};
+use semon_asi::store::{RollupWork, SessionPublishWork, SourceState};
 use semon_asi::{
     AnalyticsInput, Clock, CompactionPolicy, Error as StoreError, InputBudget, PublishError, Store,
     Versions, WriterLock, publish_cycle,
@@ -253,6 +253,7 @@ pub struct Handle {
     shared: Arc<Shared>,
     thread: Option<JoinHandle<Result<(), String>>>,
     resume_drain: bool,
+    startup_rollup_work: RollupWork,
 }
 
 #[cfg(test)]
@@ -335,6 +336,12 @@ impl Handle {
         lock(&self.shared.state).committed_batches
     }
 
+    /// Rollup work completed before the writer thread started.
+    pub fn startup_rollup_work(&self) -> RollupWork {
+        self.startup_rollup_work
+    }
+
+    /// Publication work accumulated by the writer thread.
     pub fn session_publish_work(&self) -> SessionPublishWork {
         lock(&self.shared.state).session_publish_work
     }
@@ -693,6 +700,7 @@ impl Owner {
             None
         };
         let resume_drain = resume_input.is_some();
+        let startup_rollup_work = store.take_session_publish_work().rollups;
         // The first publication uses the same snapshot that decided admission
         // could wait, even if the Index or cache receipts change meanwhile.
         let mut handle = start_thread(
@@ -717,6 +725,7 @@ impl Owner {
             |_| Ok(false),
         );
         handle.resume_drain = resume_drain;
+        handle.startup_rollup_work = startup_rollup_work;
         Ok(handle)
     }
 
@@ -947,6 +956,7 @@ where
         shared,
         thread: Some(thread),
         resume_drain: false,
+        startup_rollup_work: RollupWork::default(),
     }
 }
 
@@ -2500,6 +2510,7 @@ mod tests {
             shared,
             thread: Some(thread),
             resume_drain: false,
+            startup_rollup_work: RollupWork::default(),
         }
     }
 

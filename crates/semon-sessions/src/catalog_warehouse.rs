@@ -2045,9 +2045,10 @@ pub(crate) fn native_query(
     let (skipped, _) = crate::origin_projection::admit_namespace(
         options,
         namespace,
-        cutoff,
-        focus.is_some() && !activity_only,
-        true,
+        crate::origin_projection::AdmissionMode::Catalog {
+            cutoff,
+            include_claude_parent: focus.is_some() && !activity_only,
+        },
         |input, path| {
             if focus.is_none() {
                 return Ok(true);

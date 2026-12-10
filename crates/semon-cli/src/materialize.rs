@@ -10,7 +10,9 @@ use std::{
     time::{Duration, Instant, UNIX_EPOCH},
 };
 
-use semon_asi::store::{MachineIdentity, OriginIdentity, SessionPublishWork, WriterLock};
+use semon_asi::store::{
+    MachineIdentity, OriginIdentity, RollupWork, SessionPublishWork, WriterLock,
+};
 use semon_asi::{Clock, SystemClock};
 use semon_push::{
     Stop,
@@ -1591,6 +1593,7 @@ struct PassWork {
     qualifications: usize,
     writer_open: Duration,
     writers_opened: usize,
+    writer_open_rollups: RollupWork,
     admissions: usize,
     admission: WarehouseAdmissionWork,
     publish: Duration,
@@ -1608,19 +1611,23 @@ impl PassWork {
         self.admission.checks += admission.checks;
         self.admission.check_time += admission.check_time;
         self.admission.unchanged += admission.unchanged;
+        self.admission.unchanged_check_time += admission.unchanged_check_time;
         self.admission.scans += admission.scans;
         self.admission.scan_time += admission.scan_time;
     }
 
     fn log(&self, elapsed: Duration, batches: usize, more_work: bool) {
         let admission = &self.admission;
+        let startup_rollups = &self.writer_open_rollups;
         let rollups = &self.session_publish.rollups;
         println!(
             "semon analytics materialize: session_pass elapsed_ms={} batches={batches} more_work={more_work} \
              preflight_ms={} selected_targets={} qualification_ms={} qualifications={} writer_open_ms={} writers_opened={} \
-             admission_ms={} admissions={} admission_check_ms={} admission_checks={} admission_unchanged={} \
+             writer_open_rollup_ms={} writer_open_rollup_days={} writer_open_rollup_reused_fragments={} \
+             writer_open_rollup_reused_fragment_ms={} writer_open_rollup_new_fragments={} writer_open_rollup_new_fragment_ms={} \
+             admission_ms={} admissions={} admission_check_ms={} admission_checks={} admission_unchanged={} admission_unchanged_check_ms={} \
              admission_scan_ms={} admission_scans={} publish_ms={} input_read_ms={} input_changes={} \
-             rollup_ms={} rollup_days={} rollup_reused_fragments={} rollup_new_fragments={} \
+             rollup_ms={} rollup_days={} rollup_reused_fragments={} rollup_reused_fragment_ms={} rollup_new_fragments={} rollup_new_fragment_ms={} \
              compaction_ms={} compaction_attempted={} compaction_published={}",
             elapsed.as_millis(),
             self.preflight.as_millis(),
@@ -1629,11 +1636,18 @@ impl PassWork {
             self.qualifications,
             self.writer_open.as_millis(),
             self.writers_opened,
+            startup_rollups.elapsed.as_millis(),
+            startup_rollups.days,
+            startup_rollups.reused_fragments,
+            startup_rollups.reused_fragment_time.as_millis(),
+            startup_rollups.new_fragments,
+            startup_rollups.new_fragment_time.as_millis(),
             admission.elapsed.as_millis(),
             self.admissions,
             admission.check_time.as_millis(),
             admission.checks,
             admission.unchanged,
+            admission.unchanged_check_time.as_millis(),
             admission.scan_time.as_millis(),
             admission.scans,
             self.publish.as_millis(),
@@ -1642,7 +1656,9 @@ impl PassWork {
             rollups.elapsed.as_millis(),
             rollups.days,
             rollups.reused_fragments,
+            rollups.reused_fragment_time.as_millis(),
             rollups.new_fragments,
+            rollups.new_fragment_time.as_millis(),
             self.compaction.unwrap_or_default().as_millis(),
             self.compaction.is_some(),
             self.compaction_published,
@@ -1808,11 +1824,12 @@ fn drain_targets<'a>(
             .start_warehouse(config, target.options.clone())?;
         work.writer_open += open_started.elapsed();
         work.writers_opened += 1;
+        work.writer_open_rollups += writer.startup_rollup_work();
         if let Some((key, stamp)) = next_stamp {
             antigravity_stamps.insert(key, stamp);
         }
         let drain_started = Instant::now();
-        let result = drain_warehouse(&writer, target.options, machine, stop, &control);
+        let result = drain_warehouse(&writer, target.options, machine, stop, &control, watch);
         let drain_elapsed = drain_started.elapsed();
         let committed = writer.committed_batches();
         work.session_publish += writer.session_publish_work();

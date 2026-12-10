@@ -2556,7 +2556,7 @@ fn run_materialize(mut args: MaterializeArgs) -> Result<(), String> {
             store_root.display()
         );
     };
-    let (batches, _) = drain_warehouse(&writer, &options, "local", &stop, &control)?;
+    let (batches, _) = drain_warehouse(&writer, &options, "local", &stop, &control, false)?;
     if !stop.is_stopped()
         && args
             .max_wall_time
@@ -2599,6 +2599,7 @@ fn drain_warehouse(
     source_key: &str,
     stop: &semon_push::Stop,
     control: &semon_sessions::ProgressControl,
+    measure_admission: bool,
 ) -> Result<
     (
         Option<usize>,
@@ -2610,8 +2611,13 @@ fn drain_warehouse(
         None
     } else {
         Some(
-            semon_sessions::admit_warehouse_for_with_control(options, source_key, control)
-                .map_err(|error| format!("Index admission: {error}"))?,
+            semon_sessions::admit_warehouse_for_with_control(
+                options,
+                source_key,
+                control,
+                measure_admission,
+            )
+            .map_err(|error| format!("Index admission: {error}"))?,
         )
     };
     Ok((publish_materialization(writer, stop)?, admission))

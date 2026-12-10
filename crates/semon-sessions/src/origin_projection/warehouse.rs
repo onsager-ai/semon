@@ -42,7 +42,7 @@ pub fn admit_warehouse_for(
     source_key: &str,
     cancelled: impl Fn() -> bool,
 ) -> io::Result<()> {
-    admit_for(options, source_key, || {
+    admit_for(options, source_key, false, || {
         if cancelled() {
             Err(io::Error::new(
                 io::ErrorKind::Interrupted,
@@ -62,6 +62,8 @@ pub struct WarehouseAdmissionWork {
     pub checks: usize,
     pub check_time: Duration,
     pub unchanged: usize,
+    /// Portion of check_time spent confirming an already current source.
+    pub unchanged_check_time: Duration,
     pub scans: usize,
     pub scan_time: Duration,
 }
@@ -70,13 +72,15 @@ pub fn admit_warehouse_for_with_control(
     options: &Options,
     source_key: &str,
     control: &ProgressControl,
+    measure: bool,
 ) -> io::Result<WarehouseAdmissionWork> {
-    admit_for(options, source_key, || control.check())
+    admit_for(options, source_key, measure, || control.check())
 }
 
 fn admit_for(
     options: &Options,
     source_key: &str,
+    measure: bool,
     check: impl Fn() -> io::Result<()>,
 ) -> io::Result<WarehouseAdmissionWork> {
     let options = Options {
@@ -87,25 +91,38 @@ fn admit_for(
     admit_namespace(
         &options,
         &namespace,
-        None,
-        false,
-        false,
+        AdmissionMode::Materialize { measure },
         |_, _| Ok(true),
         check,
     )
     .map(|(_, work)| work)
 }
 
+pub(crate) enum AdmissionMode {
+    Materialize {
+        measure: bool,
+    },
+    Catalog {
+        cutoff: Option<i64>,
+        include_claude_parent: bool,
+    },
+}
+
 pub(crate) fn admit_namespace(
     options: &Options,
     namespace: &Namespace,
-    cutoff: Option<i64>,
-    include_claude_parent: bool,
-    defer_sidecar_changes: bool,
+    mode: AdmissionMode,
     include: impl Fn(&crate::Input, &std::path::Path) -> io::Result<bool>,
     check: impl Fn() -> io::Result<()>,
 ) -> io::Result<(BTreeSet<String>, WarehouseAdmissionWork)> {
-    let started = Instant::now();
+    let (cutoff, include_claude_parent, defer_sidecar_changes, measure) = match mode {
+        AdmissionMode::Materialize { measure } => (None, false, false, measure),
+        AdmissionMode::Catalog {
+            cutoff,
+            include_claude_parent,
+        } => (cutoff, include_claude_parent, true, false),
+    };
+    let started = measure.then(Instant::now);
     let mut work = WarehouseAdmissionWork::default();
     let machine = match &options.facts {
         Some(path) => {
@@ -198,13 +215,19 @@ pub(crate) fn admit_namespace(
                 }
                 let harness = input.root.as_str();
                 if let Some(reader) = &reader {
-                    let started = Instant::now();
+                    let started = measure.then(Instant::now);
                     let current = reader.source_current(&path, &key, harness);
-                    work.check_time += started.elapsed();
-                    work.checks += 1;
+                    if let Some(started) = started {
+                        let elapsed = started.elapsed();
+                        work.checks += 1;
+                        work.check_time += elapsed;
+                        if matches!(current, Ok(true)) {
+                            work.unchanged += 1;
+                            work.unchanged_check_time += elapsed;
+                        }
+                    }
                     match current {
                         Ok(true) => {
-                            work.unchanged += 1;
                             seen.insert(key);
                             continue;
                         }
@@ -213,7 +236,7 @@ pub(crate) fn admit_namespace(
                         Err(error) => return Err(error),
                     }
                 }
-                let started = Instant::now();
+                let started = measure.then(Instant::now);
                 if cache.is_none() {
                     cache = Some(sqlite::open_index(options, namespace).map_err(io::Error::other)?);
                 }
@@ -238,8 +261,10 @@ pub(crate) fn admit_namespace(
                         ) => {}
                     Err(error) => return Err(error),
                 }
-                work.scan_time += started.elapsed();
-                work.scans += 1;
+                if let Some(started) = started {
+                    work.scan_time += started.elapsed();
+                    work.scans += 1;
+                }
             }
         }
         if page.complete {
@@ -247,7 +272,9 @@ pub(crate) fn admit_namespace(
                 // An empty cold store still needs a current schema and binding.
                 sqlite::open_index(options, namespace).map_err(io::Error::other)?;
             }
-            work.elapsed = started.elapsed();
+            if let Some(started) = started {
+                work.elapsed = started.elapsed();
+            }
             return Ok((skipped, work));
         }
     }

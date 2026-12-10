@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use arrow::array::{
     Array, BooleanArray, Float64Array, Int64Array, StringArray, TimestampMillisecondArray,
@@ -1080,8 +1080,9 @@ pub(crate) fn refresh(
     index: &LiveIndex,
     pending: &[(String, Option<String>)],
     refresh: RefreshDays,
+    measure: bool,
 ) -> Result<RollupWork> {
-    let started = Instant::now();
+    let started = measure.then(Instant::now);
     let mut stale = stale_days(manifest);
     let (usage_days, task_days) = match refresh {
         RefreshDays::Facts { sessions, pricing } => {
@@ -1098,12 +1099,12 @@ pub(crate) fn refresh(
     };
     let usage_days: BTreeSet<_> = stale.union(&usage_days).cloned().collect();
     let dates: BTreeSet<_> = usage_days.union(&task_days).cloned().collect();
-    let mut work = RollupWork {
-        days: dates.len(),
-        ..Default::default()
-    };
+    let mut work = RollupWork::default();
+    if measure {
+        work.days = dates.len();
+    }
     if dates.is_empty() {
-        work.elapsed = started.elapsed();
+        work.elapsed = started.map_or(Duration::ZERO, |started| started.elapsed());
         return Ok(work);
     }
     ensure_price_metadata(analytics, manifest)?;
@@ -1203,6 +1204,7 @@ pub(crate) fn refresh(
                 ][..],
                 _ => continue,
             };
+            let fragment_started = measure.then(Instant::now);
             let path = checked_path(analytics, &file.path)?;
             visit_batches(&path, Some(columns), |batch| {
                 if file.table == FACT_STEP.name {
@@ -1211,10 +1213,15 @@ pub(crate) fn refresh(
                     daily.turns(&batch, entries, &sessions, selectors)
                 }
             })?;
-            if file.generation == manifest.generation {
-                work.new_fragments += 1;
-            } else {
-                work.reused_fragments += 1;
+            if let Some(fragment_started) = fragment_started {
+                let elapsed = fragment_started.elapsed();
+                if file.generation == manifest.generation {
+                    work.new_fragments += 1;
+                    work.new_fragment_time += elapsed;
+                } else {
+                    work.reused_fragments += 1;
+                    work.reused_fragment_time += elapsed;
+                }
             }
         }
         if let Some(tasks) = daily.tasks {
@@ -1311,6 +1318,6 @@ pub(crate) fn refresh(
         });
         manifest.global_files.push(file);
     }
-    work.elapsed = started.elapsed();
+    work.elapsed = started.map_or(Duration::ZERO, |started| started.elapsed());
     Ok(work)
 }

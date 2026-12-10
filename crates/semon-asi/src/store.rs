@@ -820,8 +820,12 @@ pub struct RollupWork {
     pub days: usize,
     /// Step and turn Parquet inputs from an earlier generation.
     pub reused_fragments: usize,
+    /// Time visiting retained fragments, including applying their batches.
+    pub reused_fragment_time: Duration,
     /// Step and turn Parquet inputs written by the staged generation.
     pub new_fragments: usize,
+    /// Time visiting newly written fragments, including applying their batches.
+    pub new_fragment_time: Duration,
 }
 
 impl std::ops::AddAssign for RollupWork {
@@ -829,7 +833,9 @@ impl std::ops::AddAssign for RollupWork {
         self.elapsed += other.elapsed;
         self.days += other.days;
         self.reused_fragments += other.reused_fragments;
+        self.reused_fragment_time += other.reused_fragment_time;
         self.new_fragments += other.new_fragments;
+        self.new_fragment_time += other.new_fragment_time;
     }
 }
 
@@ -1156,6 +1162,7 @@ impl<C: Clock> Store<C> {
                 index,
                 &[],
                 crate::rollups::RefreshDays::Overrides(dirty),
+                false,
             )?;
         }
         self.publish_manifest(manifest, None)?;
@@ -1221,6 +1228,7 @@ impl<C: Clock> Store<C> {
                     sessions: BTreeSet::new(),
                     pricing: BTreeSet::new(),
                 },
+                false,
             )?;
         } else {
             manifest.generation = self.manifest.generation;
@@ -1283,6 +1291,7 @@ impl<C: Clock> Store<C> {
                 sessions: BTreeSet::new(),
                 pricing: usage_days,
             },
+            true,
         )?;
         self.record_session_publish_work(SessionPublishWork {
             rollups,
@@ -1572,6 +1581,7 @@ impl<C: Clock> Store<C> {
                 sessions: session_days,
                 pricing: BTreeSet::new(),
             },
+            true,
         )?;
         self.record_session_publish_work(SessionPublishWork {
             rollups,
@@ -2609,6 +2619,11 @@ mod tests {
             .timestamp_millis();
         let dec5 = dec4 + 86_400_000;
         store.publish(&update(&[(S1, 3)], "dec4", dec4)).unwrap();
+        let work = store.take_session_publish_work().rollups;
+        assert!(work.new_fragments > 0);
+        assert!(work.new_fragment_time <= work.elapsed);
+        assert_eq!(work.reused_fragments, 0);
+        assert_eq!(work.reused_fragment_time, Duration::ZERO);
         let dec4_state = store.manifest.rollup_days["2026-12-04"].clone();
         store.publish(&update(&[(S2, 4)], "dec5", dec5)).unwrap();
         assert_eq!(store.manifest.rollup_days["2026-12-04"], dec4_state);
@@ -2642,6 +2657,11 @@ mod tests {
         let mut reopened = Store::open_with_clock(dir.path(), TestClock::new(0)).unwrap();
         assert!(!reopened.manifest.rollups_current());
         let generation = reopened.sync_rollups().unwrap();
+        let work = reopened.take_session_publish_work().rollups;
+        assert!(work.reused_fragments > 0);
+        assert!(work.reused_fragment_time <= work.elapsed);
+        assert_eq!(work.new_fragments, 0);
+        assert_eq!(work.new_fragment_time, Duration::ZERO);
         assert_eq!(generation, before.generation + 1);
         assert_eq!(reopened.manifest.partitions, before.partitions);
         assert_eq!(reopened.manifest.rollup_days, original.rollup_days);
