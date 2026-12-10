@@ -1104,12 +1104,20 @@ fn v2_spend_compacts_facts_without_crossing_subhour_or_utc_boundaries() {
     let routes = run_fixture_query(&db, request);
     let route: Value = serde_json::from_str(routes.rows[0][1].as_str().unwrap()).unwrap();
     assert_eq!(route["step_count"], 3);
-    let after = json!(["after", "proxy:gpt-6.2-sol", 0.5, 8, null]);
     let sessions = route["sessions"].as_array().unwrap();
     assert_eq!(sessions.len(), 1);
     assert_eq!(sessions[0][0], "native");
     assert_eq!(sessions[0][1], "codex");
-    assert!(sessions[0][2].as_array().unwrap().contains(&after));
+    let mut steps = sessions[0][2].as_array().unwrap().clone();
+    steps.sort_unstable_by(|a, b| a[0].as_str().cmp(&b[0].as_str()));
+    assert_eq!(
+        steps,
+        [
+            json!(["after", "proxy:gpt-6.2-sol", 0.5, 8, null, null]),
+            json!(["at", "proxy:gpt-6.2-sol", 0.25, 4, null, null]),
+            json!(["before", "proxy:gpt-6.2-sol", 0.125, 2, null, null]),
+        ]
+    );
 
     let result = SpendResult::from_query(query).unwrap();
     let bucket = result

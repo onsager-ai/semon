@@ -1801,6 +1801,11 @@ mod tests {
             cache_high: Some(4.0),
             cache_tokens: 100,
             cache_steps: 2,
+            cache_valuation: CacheValuation {
+                range_only_steps: 2,
+                range_only_tokens: 100,
+                ..CacheValuation::default()
+            },
             ..Cost::default()
         };
         assert_eq!(cost.driver_order(&cache), std::cmp::Ordering::Less);
@@ -1817,6 +1822,8 @@ mod tests {
             json!({
                 "usd_est": 15.0, "usd_range": [2.5, 8.0], "cache_unknown_usd_range": [2.5, 8.0],
                 "cache_unknown_tokens": 200, "cache_unknown_steps": 4,
+                "cache_estimated_steps": 0, "cache_estimated_tokens": 0,
+                "cache_range_only_steps": 4, "cache_range_only_tokens": 200,
             })
         );
     }
