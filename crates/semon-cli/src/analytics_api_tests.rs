@@ -3553,26 +3553,6 @@ fn published_spend_files_match_the_golden_envelopes_and_additive_schema() {
                     )
                 });
         }
-        // Keep the original golden comparison focused on its recorded fields;
-        // scoped-model coverage is asserted in v2_spend_breaks_out_scope_facts_and_comparisons.
-        for row in actual["payload"]["by_scope_model"]
-            .as_array_mut()
-            .into_iter()
-            .flatten()
-        {
-            row.as_object_mut().unwrap().remove("exact_usd");
-            row.as_object_mut().unwrap().remove("priced_steps");
-            row.as_object_mut().unwrap().remove("unpriced_steps");
-        }
-        for row in actual["payload"]["window"]["by_scope_model"]
-            .as_array_mut()
-            .into_iter()
-            .flatten()
-        {
-            row.as_object_mut().unwrap().remove("exact_usd");
-            row.as_object_mut().unwrap().remove("priced_steps");
-            row.as_object_mut().unwrap().remove("unpriced_steps");
-        }
         assert_eq!(actual, expected, "{name}");
     }
 }
