@@ -21,7 +21,7 @@ WITH /* projected usage */ reported_hosts AS (
            true AS executed, f.prompt_size_tokens AS prompt,
            f.input_tokens AS inputs, f.output_tokens AS outputs, f.cache_read_tokens AS reads,
            f.cache_write_5m_tokens AS writes_5m, f.cache_write_1h_tokens AS writes_1h,
-           f.split_unknown, f.cache_rates, f.cache_fixed_usd
+           f.split_unknown, f.web_search_requests, f.cache_rates, f.cache_observed_usd, f.cache_digest_eligible
     FROM v_step_cost f JOIN spend_sessions s USING (session_uid)
     WHERE f.model_key IS DISTINCT FROM '<synthetic>' AND f.usage_owner = 'exclusive' AND s.harness_key <> 'antigravity'
       AND (route_dt IS NULL OR s.harness_key IN ('codex', 'claude'))
@@ -35,7 +35,7 @@ WITH /* projected usage */ reported_hosts AS (
            NULL, s.session_uid, s.repo_key,
            t.thread_id, false, t.executed_model IS NOT NULL, 0,
            greatest(0, coalesce(t.input_tokens, 0) - coalesce(t.cached_input_tokens, 0) - coalesce(t.cache_creation_tokens, 0)) AS inputs,
-           coalesce(t.output_tokens, 0) AS outputs, coalesce(t.cached_input_tokens, 0) AS reads, 0, 0, false, NULL, NULL
+           coalesce(t.output_tokens, 0) AS outputs, coalesce(t.cached_input_tokens, 0) AS reads, 0, 0, false, 0, NULL, NULL, false
     FROM v_turn_cost t JOIN spend_sessions s USING (session_uid)
     WHERE route_dt IS NULL AND s.harness_key = 'antigravity'
       AND coalesce(t.executed_model, t.selected_model) IS DISTINCT FROM '<synthetic>'
@@ -93,20 +93,22 @@ WITH /* projected usage */ reported_hosts AS (
         AND sn.native_session_id = CASE WHEN k.thread_id IS NULL THEN k.native_session_id END
 ), /* spend estimates */
 , cache_pricing_input AS (
-    SELECT *, native_model AS cache_model, inputs AS input_tokens FROM estimates
+    SELECT *, native_model AS cache_model, prompt AS min_prompt, prompt AS max_prompt,
+           inputs AS input_tokens, outputs AS output_tokens, reads AS cache_read_tokens,
+           writes_5m AS cache_write_5m_tokens, writes_1h AS cache_write_1h_tokens
+    FROM estimates
 )
 /* cache valuation */
 , spend_details AS (
     SELECT * REPLACE (
         CASE WHEN cache_unknown AND (NOT gateway OR is_openai_family)
-             THEN coalesce(catalog_cache_low, low) END AS low,
+             THEN cache_low END AS low,
         CASE WHEN cache_unknown AND (NOT gateway OR is_openai_family)
-             THEN coalesce(catalog_cache_high,
-                 greatest(high, inputs * greatest(write5_rate, write1_rate) / 1000000.0 + output_cost)) END AS high
+             THEN cache_high END AS high
     ),
         CASE WHEN cache_estimated_usd IS NOT NULL THEN 'cache_estimated:' || cache_estimate_donor
-             WHEN cache_unknown AND tokens > 0 AND (NOT gateway OR is_openai_family)
-                  AND coalesce(catalog_cache_low, low) IS NOT NULL THEN 'range'
+             WHEN cache_unknown AND (NOT gateway OR is_openai_family)
+                  AND cache_low IS NOT NULL THEN 'range'
              WHEN estimate IS NULL THEN 'unpriced'
              WHEN ascribed IS NULL OR gateway OR (starts_with(model, 'group/auto-') OR starts_with(model, 'onsager/auto/')) OR (is_turn AND NOT executed) THEN 'proxy:' || native_model
              ELSE 'exact' END AS method,
@@ -116,7 +118,7 @@ WITH /* projected usage */ reported_hosts AS (
              WHEN (starts_with(model, 'group/auto-') OR starts_with(model, 'onsager/auto/')) THEN 'alias'
              WHEN starts_with(model, 'onsager/') OR (harness_key = 'claude' AND starts_with(model, 'gpt-'))
                   THEN 'unmatched_gateway_id' ELSE 'missing_rate' END AS cause
-    FROM cache_valued
+    FROM digest_bands
 )
 SELECT dt, ts, is_turn, harness_key, model_key, exact, usd, tokens, row_count, response_id, native_session_id,
        repo_key, thread_id, cache_unknown, executed, prompt,

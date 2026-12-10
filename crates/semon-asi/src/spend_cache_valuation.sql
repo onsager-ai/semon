@@ -20,6 +20,8 @@
     FROM cache_donors WHERE profile IS NOT NULL
 ), cache_valued AS (
     SELECT u.*,
+        cache_observed_usd[1] + cache_observed_usd[2] + cache_observed_usd[3]
+            + cache_observed_usd[4] + cache_observed_usd[5] AS cache_fixed_usd,
         CASE WHEN cache_unknown AND NOT split_unknown
                   AND tokens > 0
              THEN cache_fixed_usd + CASE WHEN input_tokens = 0 THEN 0.0 ELSE input_tokens / 1000000.0 * (
@@ -31,11 +33,11 @@
         CASE WHEN isfinite(cache_estimate_raw) AND cache_estimate_raw >= 0 AND p.donor IS NOT NULL
              THEN cache_estimate_raw END AS cache_estimated_usd,
         CASE WHEN cache_estimated_usd IS NOT NULL THEN p.donor END AS cache_estimate_donor,
-        CASE WHEN cache_unknown AND NOT split_unknown AND tokens > 0
+        CASE WHEN cache_unknown AND NOT split_unknown AND (tokens > 0 OR web_search_requests > 0)
                   AND (input_tokens = 0 OR (cache_rates[1] IS NOT NULL AND cache_rates[2] IS NOT NULL))
              THEN cache_fixed_usd + IF(input_tokens = 0, 0.0, input_tokens / 1000000.0 *
                   least(cache_rates[1], cache_rates[2], cache_rates[3], cache_rates[4])) END AS catalog_cache_low,
-        CASE WHEN cache_unknown AND NOT split_unknown AND tokens > 0
+        CASE WHEN cache_unknown AND NOT split_unknown AND (tokens > 0 OR web_search_requests > 0)
                   AND (input_tokens = 0 OR (cache_rates[1] IS NOT NULL AND cache_rates[2] IS NOT NULL))
              THEN cache_fixed_usd + IF(input_tokens = 0, 0.0, input_tokens / 1000000.0 *
                   greatest(cache_rates[1], cache_rates[2], cache_rates[3], cache_rates[4])) END AS catalog_cache_high

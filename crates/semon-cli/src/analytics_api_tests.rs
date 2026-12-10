@@ -41,7 +41,9 @@ const FIXTURE: &str = "
         ) f(id, session_uid, ts, tokens, exact, proxy);
     ALTER TABLE fact_step ADD COLUMN split_unknown BOOLEAN DEFAULT false;
     ALTER TABLE fact_step ADD COLUMN cache_rates DOUBLE[];
-    ALTER TABLE fact_step ADD COLUMN cache_fixed_usd DOUBLE;
+    ALTER TABLE fact_step ADD COLUMN cache_observed_usd DOUBLE[] DEFAULT [NULL, 0, 0, 0, 0];
+    ALTER TABLE fact_step ADD COLUMN cache_digest_eligible BOOLEAN DEFAULT true;
+    ALTER TABLE fact_step ADD COLUMN web_search_requests BIGINT DEFAULT 0;
     CREATE VIEW v_step_cost AS SELECT * FROM fact_step;
     CREATE TABLE fact_turn AS
         SELECT id AS turn_uid, 'a' AS session_uid, 'agy' AS thread_id, run_id,
@@ -202,7 +204,6 @@ fn projected_report_fixture() -> (Connection, Manifest) {
          ALTER TABLE fact_step ADD COLUMN reasoning_tokens BIGINT;
          UPDATE fact_step SET prompt_size_tokens = 300 WHERE step_uid = 'high';
          ALTER TABLE fact_step ADD COLUMN evidence_sha256 VARCHAR DEFAULT 'fixture-evidence';
-         ALTER TABLE fact_step ADD COLUMN web_search_requests BIGINT DEFAULT 0;
          CREATE TABLE dim_price_override AS
          SELECT 'custody' AS step_uid, 'fixture-evidence' AS evidence_sha256, 0.125 AS usd_est,
                 NULL::DOUBLE AS input_usd, NULL::DOUBLE AS cache_read_usd, NULL::DOUBLE AS cache_write_usd,
@@ -1675,7 +1676,7 @@ fn focused_today_report(
             .join(",");
         db.execute_batch(&format!(
             "CREATE TABLE fact_step AS SELECT id AS step_uid, session_uid, ts, CAST(ts AS DATE)::VARCHAR AS dt, 'exclusive' AS usage_owner, false AS cache_unknown, 100::BIGINT AS prompt_size_tokens, 'codex-model' AS model_key, 'org/repo' AS repo_key, 1::BIGINT AS input_tokens, 0::BIGINT AS output_tokens, 0::BIGINT AS cache_read_tokens, 0::BIGINT AS cache_write_5m_tokens, 0::BIGINT AS cache_write_1h_tokens, CAST(exact AS DOUBLE) AS exact_usd, CAST(proxy AS DOUBLE) AS proxy_usd FROM (VALUES {values}) v(id, session_uid, ts, exact, proxy);\n\
-             CREATE VIEW v_step_cost AS SELECT *, false AS split_unknown, NULL::DOUBLE[] AS cache_rates, NULL::DOUBLE AS cache_fixed_usd FROM fact_step;"
+             CREATE VIEW v_step_cost AS SELECT *, false AS split_unknown, NULL::DOUBLE[] AS cache_rates, NULL::DOUBLE[] AS cache_observed_usd, true AS cache_digest_eligible, 0 AS web_search_requests FROM fact_step;"
         )).unwrap();
     }
     register_fixture_spend(&db);
@@ -2099,27 +2100,173 @@ fn assert_v2_spend_native_workspaces(received: bool) {
 }
 
 #[test]
-fn v2_spend_orders_berlin_fall_back_hours_chronologically() {
+fn cache_bands_include_observed_components_or_leave_usage_unpriced() {
+    let (db, _) = projected_report_fixture();
+    for (table, predicate) in [
+        ("fact_step", "step_uid = 'unpriced'"),
+        ("agg_task_usage", "session_uid = 'k'"),
+        ("agg_usage_daily", "cache_unknown"),
+    ] {
+        db.execute_batch(&format!(
+            "UPDATE {table} SET model_key = 'claude-opus-5-5', model_alias = 'claude-opus-5-5',
+                 input_tokens = 1000000, output_tokens = 10000, cache_read_tokens = 100000,
+                 cache_write_5m_tokens = 200000, cache_write_1h_tokens = 300000,
+                 web_search_requests = 2 WHERE {predicate};"
+        ))
+        .unwrap();
+    }
+    let check =
+        |expected: Option<[f64; 2]>| {
+            let method = if expected.is_some() {
+                "range"
+            } else {
+                "unpriced"
+            };
+            for (sql, has_method) in [
+            ("SELECT low, high, cache_estimated_usd, method FROM spend_usage_cost(
+                '2026-12-03', '2026-12-03', ['2026-12-03'], '{}', NULL)
+                WHERE cache_unknown", true),
+            ("SELECT low, high, cache_estimated_usd, method FROM spend_projected_usage_cost(
+                '2026-12-03', '2026-12-03', ['2026-12-03'], '{}', NULL)
+                WHERE cache_unknown", true),
+            ("SELECT cache_low, cache_high, cache_estimated_usd, NULL FROM task_usage_cost(
+                '2026-12-03', '2026-12-03', 0, 1796299200000, ['2026-12-03'])
+                WHERE cache_unknown", false),
+            ("SELECT cache_low, cache_high, cache_estimated_usd, NULL FROM v_usage_daily_cost
+                WHERE cache_unknown", false),
+        ] {
+            let (low, high, point, actual_method) = db
+                .query_row(sql, [], |row| {
+                    Ok((
+                        row.get::<_, Option<f64>>(0)?,
+                        row.get::<_, Option<f64>>(1)?,
+                        row.get::<_, Option<f64>>(2)?,
+                        row.get::<_, Option<String>>(3)?,
+                    ))
+                })
+                .unwrap();
+            if let Some([expected_low, expected_high]) = expected {
+                assert!((low.unwrap() - expected_low).abs() < 1e-12, "{sql}");
+                assert!((high.unwrap() - expected_high).abs() < 1e-12, "{sql}");
+            } else {
+                assert_eq!((low, high), (None, None), "{sql}");
+            }
+            assert_eq!(point, None, "{sql}");
+            assert_eq!(actual_method.as_deref(), has_method.then_some(method), "{sql}");
+        }
+        };
+    check(None);
+    db.execute_batch(
+        "INSERT INTO dim_price SELECT p.* REPLACE ('claude-opus-5-5' AS model,
+             'claude-opus-5-5' AS model_alias, kind AS rate_kind, rate AS usd_per_unit)
+         FROM dim_price p CROSS JOIN (VALUES ('web_search_request', 0.025), ('cache_write_1h', 9)) r(kind, rate)
+         WHERE p.model = 'codex-model';",
+    )
+    .unwrap();
+    // Both ends carry the dated web and 1h write charges plus the digest
+    // observed read, 5m write and output charges.
+    check(Some([4.17, 12.97]));
+
+    for (table, predicate) in [
+        ("fact_step", "step_uid = 'unpriced'"),
+        ("agg_task_usage", "session_uid = 'k'"),
+        ("agg_usage_daily", "cache_unknown"),
+    ] {
+        db.execute_batch(&format!(
+            "UPDATE {table} SET model_key = 'gpt-6.1-sol', model_alias = 'gpt-6.1-sol',
+                 web_search_requests = 0 WHERE {predicate};"
+        ))
+        .unwrap();
+    }
+    // The digest's zero GPT write entries do not price observed writes.
+    check(None);
+}
+
+#[test]
+fn v2_spend_reconciles_cache_points_across_berlin_fall_back_hours() {
+    let (db, _) = projected_report_fixture();
+    db.execute_batch(
+        "INSERT INTO dim_price SELECT p.* REPLACE ('claude-opus-5-5' AS model,
+             'claude-opus-5-5' AS model_alias, kind AS rate_kind, rate AS usd_per_unit)
+         FROM dim_price p CROSS JOIN (VALUES
+             ('input', 4.0), ('cache_read', 0.2), ('cache_write_5m', 5.0), ('cache_write_1h', 8.0)
+         ) r(kind, rate) WHERE p.model = 'codex-model';
+         INSERT INTO fact_step SELECT f.* REPLACE (id AS step_uid,
+             CAST(stamp AS TIMESTAMP) AS ts, left(stamp, 10) AS dt,
+             'claude-opus-5-5' AS model_key, 'claude-opus-5-5' AS model_alias, quantity AS input_tokens)
+         FROM fact_step f CROSS JOIN (VALUES
+             ('local-midnight', '2026-10-24 22:15:00', 500000),
+             ('first-two-am',   '2026-10-25 00:15:00', 1000000),
+             ('second-two-am',  '2026-10-25 01:15:00', 2000000)
+         ) v(id, stamp, quantity) WHERE f.step_uid = 'unpriced';",
+    )
+    .unwrap();
+    let now = DateTime::parse_from_rfc3339("2026-10-25T22:30:00Z")
+        .unwrap()
+        .timestamp_millis();
     let params = BTreeMap::from([
         ("date".into(), "2026-10-25".into()),
         ("tz".into(), "Europe/Berlin".into()),
     ]);
-    let window = Window::parse(&params, NOW_MS).unwrap();
-    let mut report = json!({"date_utc":"2026-12-03"});
-    analytics_spend::enrich(
-        &mut report,
+    let window = Window::parse(&params, now).unwrap();
+    let inputs = SpendInputs {
+        price_fingerprint: 1,
+        spend_fingerprint: 1,
+        hosts: Value::Null,
+        quota: None,
+    };
+    let result = SpendResult::from_query(run_fixture_query(
+        &db,
+        spend_request(now, &inputs, &Manifest::empty(), &window),
+    ))
+    .unwrap();
+    let report = render_spend(
+        &result,
         &window,
-        NOW_MS,
-        &[],
-        &[],
+        now,
         None,
         &analytics_magpie::Billing::default(),
     )
     .unwrap();
-    let hours = report["window"]["buckets"].as_array().unwrap();
-    assert_eq!(hours.len(), 25);
-    assert_eq!(hours[2]["bucket"], "2026-10-25T02:00+02:00");
-    assert_eq!(hours[3]["bucket"], "2026-10-25T02:00+01:00");
+    let hours = &report["window"]["buckets"];
+    assert_eq!(hours.as_array().unwrap().len(), 25);
+    for (index, label, tokens, band) in [
+        (0, "2026-10-25T00:00+02:00", 500_000, json!([0.1, 4.0])),
+        (2, "2026-10-25T02:00+02:00", 1_000_000, json!([0.2, 8.0])),
+        (3, "2026-10-25T02:00+01:00", 2_000_000, json!([0.4, 16.0])),
+    ] {
+        assert_eq!(hours[index]["bucket"], label);
+        assert_eq!(hours[index]["cache_estimated_steps"], 1);
+        assert_eq!(hours[index]["cache_estimated_tokens"], tokens);
+        assert_eq!(hours[index]["cache_unknown_usd_range"], band);
+    }
+    let current = &report["window"]["current"];
+    assert_eq!(current["cache_estimated_steps"], 3);
+    assert_eq!(current["cache_estimated_tokens"], 3_500_000);
+    assert_eq!(current["cache_unknown_usd_range"], json!([0.7, 28.0]));
+    assert_eq!(current["cache_estimated_usd"], 1.512388059891);
+    let scoped = &report["window"]["cache_estimation"];
+    let today = &report["pricing_coverage"]["today"]["cache_estimation"];
+    let previous = &report["pricing_coverage"]["prev_7d"]["cache_estimation"];
+    for cohorts in [scoped, today, previous] {
+        assert_eq!(cohorts.as_array().unwrap().len(), 1);
+        assert_eq!(cohorts[0]["donor_model"], "claude-opus-5-5");
+    }
+    let active_hours = json!([hours[0], hours[2], hours[3]]);
+    let utc_cohorts = json!([today[0], previous[0]]);
+    let fields = [
+        "cache_estimated_usd",
+        "cache_estimated_steps",
+        "cache_estimated_tokens",
+    ];
+    for rows in [&active_hours, scoped, &utc_cohorts] {
+        assert_spend_sums(rows, current, &fields);
+    }
+    for (period, cohorts, steps) in [("today", today, 2), ("prev_7d", previous, 1)] {
+        let total = &report["totals"][period];
+        assert_eq!(total["cache_estimated_steps"], steps);
+        assert_spend_sums(cohorts, total, &fields);
+    }
 }
 
 #[test]
@@ -2129,14 +2276,14 @@ fn v2_spend_keeps_cache_unknown_separate_in_mixed_scopes_and_buckets() {
     db.execute_batch(
         "UPDATE fact_step SET model_key = 'claude-opus-5-5', repo_key = 'org/repo',
              input_tokens = 1000000, output_tokens = 10, proxy_usd = 2.1002,
-             cache_rates = [4.0, 0.2, 5.0, 8.0], cache_fixed_usd = 0.0002
+             cache_rates = [4.0, 0.2, 5.0, 8.0], cache_observed_usd = [0.0002, 0, 0, 0, 0]
          WHERE step_uid = 'unpriced';
          INSERT INTO fact_step SELECT * REPLACE ('earlier-cache' AS step_uid,
              TIMESTAMP '2026-12-03 07:00:00' AS ts)
          FROM fact_step WHERE step_uid = 'unpriced';
          INSERT INTO fact_step SELECT * REPLACE ('unpriced-cache' AS step_uid,
              'no-digest-rate' AS model_key, 37 AS input_tokens, 0 AS output_tokens, NULL AS proxy_usd,
-             NULL AS cache_rates, NULL AS cache_fixed_usd)
+             NULL AS cache_rates, [0, 0, 0, 0, 0] AS cache_observed_usd)
          FROM fact_step WHERE step_uid = 'unpriced';
          INSERT INTO fact_step SELECT * REPLACE ('prior-cache' AS step_uid,
              TIMESTAMP '2026-12-02 07:00:00' AS ts, '2026-12-02' AS dt)
@@ -2288,7 +2435,7 @@ fn cache_estimates_respect_the_selected_window_donor_and_exclusive_owner() {
     db.execute_batch(FIXTURE).unwrap();
     db.execute_batch(
         "UPDATE fact_step SET model_key = 'claude-sonnet-5-5', cache_rates = [0, 0, 0, 0],
-             cache_fixed_usd = 0 WHERE step_uid = 'unpriced';
+             cache_observed_usd = [0, 0, 0, 0, 0] WHERE step_uid = 'unpriced';
          INSERT INTO fact_step SELECT * REPLACE ('other-tz' AS step_uid,
              '2026-12-02' AS dt, TIMESTAMP '2026-12-02 20:30:00' AS ts,
              'claude-opus-4-5' AS model_key, 1000000 AS input_tokens,
@@ -3553,7 +3700,7 @@ fn published_spend_files_match_the_golden_envelopes_and_additive_schema() {
          WHERE step_uid = 'proxy';
          UPDATE fact_step SET ts = TIMESTAMP '2026-12-03 01:15:00',
              model_key = 'claude-opus-5-5', input_tokens = 1000000, proxy_usd = 2.1,
-             cache_rates = [4.0, 0.2, 5.0, 8.0], cache_fixed_usd = 0.0
+             cache_rates = [4.0, 0.2, 5.0, 8.0], cache_observed_usd = [0, 0, 0, 0, 0]
          WHERE step_uid = 'unpriced';
          INSERT INTO fact_step SELECT * REPLACE (
              'missing-rate' AS step_uid, TIMESTAMP '2026-12-03 01:20:00' AS ts,

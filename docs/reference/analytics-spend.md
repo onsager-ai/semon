@@ -185,9 +185,12 @@ divides the previous seven completed UTC days' point by seven when available.
 
 `cache_unknown_usd_range` is drill-in metadata. Its lower and upper endpoints
 use the cheapest and most expensive available input rates, including cache
-writes, and retain observed output costs. The endpoints cover only usage with
-rates for both endpoints, including usage with a point. Amounts are rounded to
-12 decimal places. The range is null when no usage has both endpoints.
+writes. Both endpoints add observed output, cache reads, cache writes, and web
+fees. Standard digest token rates can cover missing catalog token charges for
+supported models. Web fees require a catalog rate. The endpoints cover only
+usage with rates for all observed components and both endpoints, including usage
+with a point. Amounts are rounded to 12 decimal places. The range is null when
+no usage has both endpoints.
 `usd_range` on breakdown and route rows denotes the same range.
 
 `window.cache_estimation` lists the selected window's cohorts. For UTC today
