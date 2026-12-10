@@ -899,6 +899,7 @@ impl Store<SystemClock> {
             manifest,
             index: LiveIndex::default(),
             recovery_needed: std::cell::Cell::new(true),
+            session_publish_work: std::cell::Cell::new(SessionPublishWork::default()),
             partitions: BTreeMap::new(),
             origin_identity: None,
             #[cfg(test)]
