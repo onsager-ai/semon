@@ -270,7 +270,7 @@ fn emit_catalog_publish_attempt(
 // v61: source-relative image ranges and scalar checkpoints for selected reads.
 // v62: assistant result positions for warehouse Home metadata and hydration.
 /// v65: body UIDs identify exact origin-local projected payloads.
-pub(crate) const SCHEMA_VERSION: i64 = 66;
+pub(crate) const SCHEMA_VERSION: i64 = 67;
 
 /// How long a write waits for another process's transaction. Tests wait
 /// less, so the busy paths they drive stay quick.
@@ -529,6 +529,9 @@ CREATE TABLE IF NOT EXISTS codex_usage (
     PRIMARY KEY (file_id, seq)
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS files_cwd ON files(cwd,path);
+CREATE INDEX IF NOT EXISTS files_rate_limits_latest ON files(
+    CAST(json_extract(rate_limits,'$.recorded_at') AS INTEGER) DESC,file_id DESC
+) WHERE rate_limits IS NOT NULL;
 CREATE TABLE IF NOT EXISTS reported_runs (
     session_id TEXT NOT NULL,
     start INTEGER NOT NULL,
@@ -5168,6 +5171,16 @@ fn qualify_contract(connection: &Connection) -> rusqlite::Result<Init> {
             "unsupported session index: parser version mismatch",
         ));
     }
+    let quota_index: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='index' AND name='files_rate_limits_latest')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !quota_index {
+        return Ok(Init::Unsupported(
+            "unsupported session index: missing Codex quota index",
+        ));
+    }
     // Qualify the actual loader statements, including their child-row readers,
     // even when files is empty. A current label cannot hide incomplete DDL.
     if let Err(error) = qualify_load_schema(connection) {
@@ -5267,7 +5280,7 @@ pub(crate) fn require_current(connection: &Connection) -> io::Result<()> {
 }
 
 // Native proofs also serve the producer while it repairs Index projections.
-fn require_index_current(connection: &Connection) -> io::Result<()> {
+pub(crate) fn require_index_current(connection: &Connection) -> io::Result<()> {
     match qualify_contract(connection).map_err(io::Error::other)? {
         Init::Ready => Ok(()),
         Init::Unsupported(reason) => Err(io::Error::other(unsupported_message(connection, reason))),
@@ -10831,9 +10844,11 @@ mod tests {
             rate_limits: Some(RateLimits {
                 recorded_at: 31,
                 windows: vec![RateLimitWindow {
+                    name: "primary".to_owned(),
                     minutes: 300,
                     used_percent: 12.5,
                     resets_at: 32,
+                    malformed: false,
                 }],
             }),
         }

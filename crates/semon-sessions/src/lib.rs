@@ -180,6 +180,59 @@ pub fn refresh_analytics_catalog(
 pub fn analytics_index_path(cache: &Path) -> PathBuf {
     events::EventCache::path(cache)
 }
+
+/// Read the newest committed Codex quota observation from one selected Event Index.
+/// The partial expression index keeps this metadata-only lookup bounded.
+pub fn read_codex_quota_snapshot(index_path: &Path, source_key: &str) -> io::Result<Option<Value>> {
+    use rusqlite::{OpenFlags, OptionalExtension};
+
+    const LATEST_QUOTA_SQL: &str = "SELECT rate_limits FROM files WHERE rate_limits IS NOT NULL \
+        ORDER BY CAST(json_extract(rate_limits,'$.recorded_at') AS INTEGER) DESC, file_id DESC LIMIT 1";
+
+    match fs::symlink_metadata(index_path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+        Ok(metadata) if !metadata.is_file() => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid session index file",
+            ));
+        }
+        Ok(_) => {}
+    }
+    let connection = rusqlite::Connection::open_with_flags(
+        index_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .map_err(io::Error::other)?;
+    connection
+        .busy_timeout(Duration::from_secs(2))
+        .map_err(io::Error::other)?;
+    let namespace = storage::Namespace::new(source_key).map_err(io::Error::other)?;
+    let snapshot = connection
+        .unchecked_transaction()
+        .map_err(io::Error::other)?;
+    events::store::require_index_current(&snapshot)?;
+    storage::sqlite::qualify(&snapshot, &namespace).map_err(io::Error::other)?;
+    if storage::sqlite::binding(&snapshot)
+        .map_err(io::Error::other)?
+        .1
+        .is_none()
+    {
+        return Err(io::Error::other(storage::StorageError::Unbound(
+            source_key.to_owned(),
+        )));
+    }
+    let row: Option<String> = snapshot
+        .query_row(LATEST_QUOTA_SQL, [], |row| row.get(0))
+        .optional()
+        .map_err(io::Error::other)?;
+    row.map(|value| serde_json::from_str(&value).map_err(io::Error::other))
+        .transpose()
+}
+
 pub use causal_trace::session_causal_trace;
 pub use origin_projection::{
     MAGPIE_CACHE_RECEIPTS_FILE, MAGPIE_CACHE_RECEIPTS_MAX_BYTES, MagpieRoutingFiles,

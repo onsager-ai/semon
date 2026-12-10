@@ -266,8 +266,7 @@ impl ReceivedMachines {
         &self.dir
     }
 
-    /// Resolve native homes and snapshot facts without publishing a reader copy.
-    pub fn analytics_sources(&self) -> io::Result<Vec<ReceivedAnalyticsSource>> {
+    fn validate_directories(&self) -> io::Result<()> {
         for directory in ["machines", "enrollment"] {
             let path = self.dir.join(directory);
             match fs::symlink_metadata(&path) {
@@ -282,6 +281,16 @@ impl ReceivedMachines {
                 }
             }
         }
+        Ok(())
+    }
+
+    fn index_cache(&self, source_key: &str) -> PathBuf {
+        self.state.join(source_key).join("sessions-index.json")
+    }
+
+    /// Resolve native homes and snapshot facts without publishing a reader copy.
+    pub fn analytics_sources(&self) -> io::Result<Vec<ReceivedAnalyticsSource>> {
+        self.validate_directories()?;
         let mut sources = Vec::new();
         for (name, seen) in self.scan(&mut BTreeSet::new())? {
             let Some(seen) = seen else { continue };
@@ -317,6 +326,24 @@ impl ReceivedMachines {
             });
         }
         Ok(sources)
+    }
+
+    /// Resolve one receiver-verified source key to its own Event Index.
+    pub fn analytics_index_for_source(&self, source_key: &str) -> io::Result<Option<PathBuf>> {
+        self.validate_directories()?;
+        let records = crate::received_registry::read_machines(&self.dir)?;
+        let Some(machine) = records.iter().find(|machine| machine.id == source_key) else {
+            return Ok(None);
+        };
+        let root = self.dir.join("machines").join(&machine.directory);
+        match fs::symlink_metadata(root) {
+            Ok(metadata) if metadata.is_dir() => Ok(Some(crate::analytics_index_path(
+                &self.index_cache(&machine.id),
+            ))),
+            Ok(_) => Ok(None),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
     }
 
     /// Read only the typed cards in current received facts. No receiver Index
@@ -450,7 +477,7 @@ impl ReceivedMachines {
                 nowhere.clone()
             },
             proc_root: nowhere,
-            cache: state.join("sessions-index.json"),
+            cache: self.index_cache(&seen.machine.id),
             facts: Some(state.join("facts.json")),
             index_recovery: match &self.options.index_recovery {
                 crate::IndexRecovery::Received { root: dir, custody } if dir == &self.dir => {

@@ -413,6 +413,7 @@ pub trait ViewerAnalytics: Send + Sync {
     fn owner_interactions(&self, days: u32, host: Option<&str>) -> Result<Value, Value>;
     fn tasks(&self, params: &BTreeMap<String, String>) -> Result<Vec<u8>, Value>;
     fn communication(&self, params: &BTreeMap<String, String>) -> Result<Value, Value>;
+    fn codex_quota(&self, source_key: &str) -> Result<Value, Value>;
 }
 
 /// Headers the viewer sends on every response, whatever its status. A server
@@ -1094,6 +1095,7 @@ const CHECKPOINTS_PATH: &str = "/api/analytics/checkpoints";
 const CONTEXT_ALERTS_PATH: &str = "/api/analytics/context-alerts";
 const TASKS_PATH: &str = "/api/analytics/tasks";
 const COMMUNICATION_PATH: &str = "/api/analytics/communication";
+const CODEX_QUOTA_PATH: &str = "/api/analytics/codex-quota";
 
 fn owner_interaction_params(query: &str) -> Option<(u32, Option<String>)> {
     let mut days = None;
@@ -1117,6 +1119,14 @@ fn owner_interaction_params(query: &str) -> Option<(u32, Option<String>)> {
         }
     }
     Some((days.unwrap_or(35), host))
+}
+
+fn codex_quota_source_key(query: &str) -> Option<String> {
+    let (key, value) = query.split_once('=')?;
+    (key == "source_key" && !value.contains('&'))
+        .then(|| decoded(value))
+        .flatten()
+        .filter(|value| !value.is_empty() && value.len() <= 4096)
 }
 
 fn asi_body_length(request: &Request) -> Option<usize> {
@@ -1286,6 +1296,17 @@ impl Viewer {
             }
             .map(|value| asi_reply(Ok(value)));
         }
+        if path == CODEX_QUOTA_PATH {
+            let source_key = codex_quota_source_key(query).ok_or_else(|| {
+                asi_error("invalid_argument", "Expected one source_key", "request")
+            })?;
+            return self
+                .analytics
+                .as_ref()
+                .ok_or_else(unavailable)?
+                .codex_quota(&source_key)
+                .map(|value| asi_reply(Ok(value)));
+        }
         if !query.is_empty() {
             return Err(asi_error(
                 "invalid_argument",
@@ -1378,6 +1399,7 @@ impl Viewer {
                     | CHECKPOINTS_PATH
                     | TASKS_PATH
                     | COMMUNICATION_PATH
+                    | CODEX_QUOTA_PATH
             ) {
                 self.handle_analytics(request, path, query);
                 return;
@@ -7247,6 +7269,9 @@ mod tests {
                 {"source_key":mirror_id, "label":format!("home~{mirror_id}")}
             ])
         );
+        let quota = format!("/api/analytics/codex-quota?source_key={mirror_id}");
+        let rejected = get(&quota, &cookie);
+        assert!(rejected.starts_with("HTTP/1.0 403"), "{rejected}");
         for (source, text) in [
             ("local", "done on home"),
             (mirror_id.as_str(), "done on mirror"),
