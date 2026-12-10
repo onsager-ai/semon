@@ -613,10 +613,10 @@ macro_rules! spend_cache_band_ctes {
             r#", 2, 1) AS low_input_factor, IF("#,
             digest_long_gpt!("band_model", "max_prompt"),
             r#", 2, 1) AS high_input_factor,
-        coalesce(cache_rates[3], nullif(lo.write5_rate, 0)) AS lo_write5,
-        coalesce(cache_rates[4], nullif(lo.write1_rate, 0)) AS lo_write1,
-        coalesce(cache_rates[3], nullif(hi.write5_rate, 0)) AS hi_write5,
-        coalesce(cache_rates[4], nullif(hi.write1_rate, 0)) AS hi_write1,
+        coalesce(cache_rates[3], CASE WHEN lo.write5_rate <> 0 THEN lo.write5_rate END) AS lo_write5,
+        coalesce(cache_rates[4], CASE WHEN lo.write1_rate <> 0 THEN lo.write1_rate END) AS lo_write1,
+        coalesce(cache_rates[3], CASE WHEN hi.write5_rate <> 0 THEN hi.write5_rate END) AS hi_write5,
+        coalesce(cache_rates[4], CASE WHEN hi.write1_rate <> 0 THEN hi.write1_rate END) AS hi_write1,
         -- The parser stores unsplit writes in the 5m column. Both TTL rates
         -- must exist to bound those writes.
         CASE WHEN lo.model IS NOT NULL AND catalog_cache_low IS NULL THEN "#,
