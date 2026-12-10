@@ -68,6 +68,17 @@ its completion witness is the native-publication success message in the CI log.
 
 Workflow dispatch exposes `exhaustive` for deeper touch audits.
 `refresh_diagnostics` also runs the candidate harness against pinned recovery baseline `c402e481dbe23bcf03841e47b5f7eccd14c0e426`. This comparison runs only on explicit manual dispatch. Both binaries use the same runner, locked browser, long fixture, viewports and 4× CPU throttle. The original three append samples and assertions remain; eight additional appends sweep 0/750/1500/2250 ms after naturally occurring selected-metadata requests twice. Each still appends ten records. `perf.json` and `refresh-baseline/perf.json` retain per-endpoint CDP admission/response/completion/failure/cancellation, observed JSON generation/refresh state, and marker DOM-commit/two-frame-visible times. These are browser observations, not server worker-admission or index-publication timestamps; returned generations bound when changed evidence first becomes observable. No extra product polling or timer changes are introduced. Timing remains report-only; missing markers, instrumentation and page errors fail as before.
+
+The navigation job also runs `ui29-baseline.mjs` against the same test-clock
+binary and synthetic sample. Its `ui29-baseline.json` artifact records the
+known agent-hours and daily-cost charts, current metric comparison copy, chart
+control availability, populated chart-slice drill-down, and repo-breakdown
+filter persistence. The non-gating adapter uses the analytics assertion helper
+from `onsager-ai/onsager#38` at
+`a9ab6c769af84677d47409ff3aa507e4532c70b`; its MIT notice is retained beside
+the pinned helper. Unsupported UI-29 controls are recorded as unsupported,
+while execution failures are recorded as runner errors. The adapter does not
+change the navigation assertions or release result.
 The infrastructure tests (`suite-plan`, tap hit-testing, catalog cache and catalog
 wire validation) guard coverage selection and the shared browser helpers.
 
