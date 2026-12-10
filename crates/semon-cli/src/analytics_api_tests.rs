@@ -1597,6 +1597,7 @@ fn v2_spend_breaks_out_scope_facts_and_comparisons() {
         &json!({
             "host": "host", "workspace": "/work/repo", "repo": "github.com/org/repo",
             "thread_id": "codex", "harness": "codex", "model": "codex-model", "total_tokens": 384,
+            "exact_usd": 64.0, "priced_steps": 2, "unpriced_steps": 0,
             "unpriced_tokens": 0, "usd_est": 192.0, "usd_range": null,
             "cache_unknown_usd_range": null, "cache_unknown_tokens": 0, "cache_unknown_steps": 0,
         }),
@@ -3551,6 +3552,26 @@ fn published_spend_files_match_the_golden_envelopes_and_additive_schema() {
                         row["model"].as_str().unwrap().to_owned(),
                     )
                 });
+        }
+        // Keep the original golden comparison focused on its recorded fields;
+        // scoped-model coverage is asserted in v2_spend_breaks_out_scope_facts_and_comparisons.
+        for row in actual["payload"]["by_scope_model"]
+            .as_array_mut()
+            .into_iter()
+            .flatten()
+        {
+            row.as_object_mut().unwrap().remove("exact_usd");
+            row.as_object_mut().unwrap().remove("priced_steps");
+            row.as_object_mut().unwrap().remove("unpriced_steps");
+        }
+        for row in actual["payload"]["window"]["by_scope_model"]
+            .as_array_mut()
+            .into_iter()
+            .flatten()
+        {
+            row.as_object_mut().unwrap().remove("exact_usd");
+            row.as_object_mut().unwrap().remove("priced_steps");
+            row.as_object_mut().unwrap().remove("unpriced_steps");
         }
         assert_eq!(actual, expected, "{name}");
     }
