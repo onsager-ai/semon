@@ -205,8 +205,20 @@ period are included with zero current counts and null current estimates. Scope
 totals sum to UTC today for `by_scope` and to the requested interval for
 `window.by_scope`.
 
+`by_harness_model` returns one row per `(harness, model)` identity. If that
+model has both known-cache and cache-unknown usage, the row combines its known
+amounts and token/step counts, reports cache-unknown usage through
+`cache_unknown_steps`, `cache_unknown_tokens` and the separate
+`cache_unknown_usd_range`, and keeps unpriced usage in `unpriced_steps` and
+`unpriced_tokens`. `cache_unknown` is true when any usage in the combined row
+has an unknown cache split. It does not make the row's exact amount exact for
+all its usage.
+
 `by_scope_model` groups UTC today's usage by the four scope keys plus `harness`
-and `model`. The root thread ID in all three breakdowns lets Ostrom's roster attribute delegated worker spend to its owning Manager thread. Each row includes `total_tokens`, `unpriced_tokens`, `usd_est`, and
+and `model`. Each row exposes `exact_usd`, `priced_steps`, and `unpriced_steps`
+alongside the estimate, range and token coverage. The root thread ID in all
+three breakdowns lets Ostrom's roster attribute delegated worker spend to its
+owning Manager thread. Each row includes `total_tokens`, `unpriced_tokens`, `usd_est`, and
 `usd_range`. Rows are ordered by descending estimate with nulls last, then by
 descending band upper endpoint, descending token count, and ascending scope,
 harness, and model. Scope and harness/model breakdowns retain their key order.

@@ -364,8 +364,11 @@ fn render_scopes(report: &mut Value, rows: &[ScopeDetail]) {
                 let mut row = json!(scope);
                 row["harness"] = json!(harness);
                 row["model"] = json!(model);
+                row["exact_usd"] = json!(cost.exact_usd.unwrap_or(0.0));
                 row["total_tokens"] = json!(cost.tokens);
                 row["unpriced_tokens"] = json!(cost.unpriced);
+                row["priced_steps"] = json!(cost.priced_steps);
+                row["unpriced_steps"] = json!(cost.unpriced_steps);
                 row["usd_est"] = json!(cost.estimate(1.0));
                 row["usd_range"] = json!(cost.bounds(1.0));
                 cost.with_band(row)
@@ -376,7 +379,7 @@ fn render_scopes(report: &mut Value, rows: &[ScopeDetail]) {
 
 #[derive(Default)]
 struct Period<'a> {
-    models: BTreeMap<(&'a str, &'a str, bool), Cost>,
+    models: BTreeMap<(&'a str, &'a str), Cost>,
     buckets: BTreeMap<&'a str, Cost>,
     methods: Vec<&'a Detail>,
     kiro: BTreeMap<&'a str, Cost>,
@@ -390,7 +393,7 @@ fn periods(rows: &[Detail]) -> BTreeMap<&str, Period<'_>> {
         match row.kind.as_str() {
             "model" => period
                 .models
-                .entry((&row.label, &row.model, row.cache_unknown))
+                .entry((&row.label, &row.model))
                 .or_default()
                 .merge(&row.cost),
             "bucket" => period
@@ -427,7 +430,7 @@ fn by_model(current: &Period<'_>, prior: Option<&Period<'_>>, week: &Period<'_>)
     keys.into_iter()
         .filter_map(|key| {
             let cost = current.models.get(key).unwrap_or(&empty);
-            let (harness, model, unknown) = *key;
+            let (harness, model) = *key;
             let week = week.models.get(key).unwrap_or(&empty);
             let prior_exact = prior.map(|period| {
                 period
@@ -451,7 +454,7 @@ fn by_model(current: &Period<'_>, prior: Option<&Period<'_>>, week: &Period<'_>)
             let mut row = with_estimates(cost.totals(), cost, prior_exact, week);
             row["harness"] = json!(harness);
             row["model"] = json!(model);
-            row["cache_unknown"] = json!(unknown);
+            row["cache_unknown"] = json!(cost.cache_steps > 0);
             Some(row)
         })
         .collect()
@@ -1463,11 +1466,15 @@ mod tests {
             assert_eq!(scopes[1]["lane"], "Fixture lane");
             assert!(scopes[2].get("lane").unwrap().is_null());
         }
+        let model = &report["by_scope_model"][0];
+        assert_eq!(model["exact_usd"], 1.0);
+        assert_eq!(model["priced_steps"], 1);
+        assert_eq!(model["unpriced_steps"], 0);
     }
 
     #[test]
     fn model_rows_prune_empty_comparison_keys_and_keep_usage_or_estimates() {
-        let key = ("claude", "claude-haiku-5-5", true);
+        let key = ("claude", "claude-haiku-5-5");
         let mut prior = Period::default();
         prior.models.insert(
             key,
@@ -1482,6 +1489,8 @@ mod tests {
         let rows = by_model(&empty, Some(&prior), &empty);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0]["prior_exact_usd"], 1.0);
+        assert_eq!(rows[0]["exact_usd"], 0.0);
+        assert_eq!(rows[0]["total_tokens"], 0);
         prior.models.get_mut(&key).unwrap().exact_usd = Some(0.0);
         assert!(by_model(&empty, Some(&prior), &empty).is_empty());
         prior.models.get_mut(&key).unwrap().exact_usd = None;
@@ -1545,6 +1554,119 @@ mod tests {
             current.models.insert(key, cost);
             assert_eq!(by_model(&current, Some(&prior), &empty).len(), 1);
         }
+    }
+
+    #[test]
+    fn model_rows_merge_priced_and_cache_unknown_usage_once() {
+        let rows = [
+            Detail {
+                period: "today".into(),
+                kind: "model".into(),
+                label: "claude".into(),
+                model: "claude-opus-4-5".into(),
+                cache_unknown: false,
+                method: "exact".into(),
+                cause: String::new(),
+                cost: Cost {
+                    exact_usd: Some(3.0),
+                    metered: Some(3.0),
+                    combined: Some(3.0),
+                    usd_est: Some(3.0),
+                    tokens: 100,
+                    priced_steps: 1,
+                    ..Cost::default()
+                },
+            },
+            Detail {
+                period: "today".into(),
+                kind: "model".into(),
+                label: "claude".into(),
+                model: "claude-opus-4-5".into(),
+                cache_unknown: true,
+                method: "range".into(),
+                cause: String::new(),
+                cost: Cost {
+                    tokens: 50,
+                    cache_tokens: 50,
+                    cache_steps: 1,
+                    cache_low: Some(0.5),
+                    cache_high: Some(2.0),
+                    ..Cost::default()
+                },
+            },
+            Detail {
+                period: "today".into(),
+                kind: "model".into(),
+                label: "claude".into(),
+                model: "claude-opus-4-5".into(),
+                cache_unknown: false,
+                method: "unpriced".into(),
+                cause: "missing_rate".into(),
+                cost: Cost {
+                    tokens: 20,
+                    unpriced: 20,
+                    unpriced_steps: 1,
+                    ..Cost::default()
+                },
+            },
+        ];
+        let mut rows = rows.to_vec();
+        for (cache_unknown, usd) in [(false, 7.0), (true, 14.0)] {
+            rows.push(Detail {
+                period: "week".into(),
+                kind: "model".into(),
+                label: "claude".into(),
+                model: "claude-opus-4-5".into(),
+                cache_unknown,
+                method: "exact".into(),
+                cause: String::new(),
+                cost: Cost {
+                    exact_usd: Some(usd),
+                    usd_est: Some(usd),
+                    ..Cost::default()
+                },
+            });
+        }
+        let periods = periods(&rows);
+        let today = periods.get("today").unwrap();
+        let week = periods.get("week").unwrap();
+        let models = by_model(today, None, week);
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0]["harness"], "claude");
+        assert_eq!(models[0]["model"], "claude-opus-4-5");
+        assert_eq!(models[0]["cache_unknown"], true);
+        assert_eq!(models[0]["exact_usd"], 3.0);
+        assert_eq!(models[0]["cache_unknown_usd_range"], json!([0.5, 2.0]));
+        assert_eq!(models[0]["cache_unknown_steps"], 1);
+        assert_eq!(models[0]["unpriced_steps"], 1);
+        assert_eq!(models[0]["unpriced_tokens"], 20);
+        assert_eq!(models[0]["total_tokens"], 170);
+        assert_eq!(models[0]["prev_7d_daily_avg_usd"], 3.0);
+    }
+
+    #[test]
+    fn model_rows_keep_distinct_harness_and_model_identities() {
+        let rows = ["claude", "codex"]
+            .into_iter()
+            .map(|harness| Detail {
+                period: "today".into(),
+                kind: "model".into(),
+                label: harness.into(),
+                model: "opus".into(),
+                cache_unknown: false,
+                method: "exact".into(),
+                cause: String::new(),
+                cost: Cost {
+                    exact_usd: Some(1.0),
+                    usd_est: Some(1.0),
+                    tokens: 1,
+                    ..Cost::default()
+                },
+            })
+            .collect::<Vec<_>>();
+        let periods = periods(&rows);
+        let today = periods.get("today").unwrap();
+        assert_eq!(by_model(today, None, &Period::default()).len(), 2);
     }
 
     #[test]
