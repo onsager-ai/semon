@@ -279,7 +279,7 @@ struct ScopeRecord {
 #[serde(untagged)]
 enum ScopeCost {
     Exact(f64, u64, u64),
-    Full(Cost),
+    Full(Box<Cost>),
 }
 
 impl From<ScopeCost> for Cost {
@@ -294,7 +294,7 @@ impl From<ScopeCost> for Cost {
                 priced_steps,
                 ..Self::default()
             },
-            ScopeCost::Full(cost) => cost,
+            ScopeCost::Full(cost) => *cost,
         }
     }
 }
