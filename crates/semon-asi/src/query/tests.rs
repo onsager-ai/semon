@@ -770,6 +770,13 @@ fn refusal_classes_are_checked_recursively_before_binding() {
         ("SELECT * FROM sqlite_master", "sqlite_master"),
         ("SELECT * FROM _asi_live", "_asi_live"),
         ("SELECT * FROM _asi_active_price", "_asi_active_price"),
+        ("SELECT * FROM _asi_spend_turn_cost", "_asi_spend_turn_cost"),
+        ("SELECT * FROM cache_profiles", "cache_profiles"),
+        ("SELECT * FROM json_each('{}')", "json_each"),
+        (
+            "SELECT * FROM main.report_activity_raw(0, '{}', '1970-01-01')",
+            "schema=\"main\"",
+        ),
         ("SELECT * FROM (SELECT getenv('HOME'))", "getenv"),
         (
             "WITH hidden AS (SELECT * FROM read_csv('/outside/x')) SELECT * FROM hidden",
@@ -1300,13 +1307,14 @@ fn curated_report_request(
                 )
                 .replace("$1,", "($1::BIGINT - 1),")
                 + ", priced AS (SELECT *, NULL::DOUBLE AS cache_low,
-                       NULL::DOUBLE AS cache_high FROM priced_raw)";
+                       NULL::DOUBLE AS cache_high, NULL::DOUBLE AS point FROM priced_raw)";
             &spend_pricing
         }
         (true, false) => {
             spend_pricing = pricing.replace(
                 "SELECT * FROM priced_raw",
-                "SELECT *, NULL::DOUBLE AS cache_low, NULL::DOUBLE AS cache_high FROM priced_raw",
+                "SELECT *, NULL::DOUBLE AS cache_low, NULL::DOUBLE AS cache_high,
+                        NULL::DOUBLE AS point FROM priced_raw",
             );
             &spend_pricing
         }

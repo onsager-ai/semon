@@ -292,6 +292,7 @@ pub const FUNCTIONS: &[&str] = &[
     "list_sort",
     "struct_pack",
     "report_activity",
+    "report_activity_raw",
     "task_usage_cost",
     "spend_usage_cost",
     "spend_projected_usage_cost",

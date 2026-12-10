@@ -514,14 +514,9 @@ pub const SPEND_CACHE_PROFILES: &str = include_str!("spend_cache_profiles.json")
 macro_rules! spend_cache_valuation_ctes {
     () => {
         concat!(
-            ", cache_profiles AS (SELECT key AS donor, ",
-            "json_extract(value, '$.shares.fresh')::DOUBLE AS fresh, ",
-            "json_extract(value, '$.shares.read')::DOUBLE AS read, ",
-            "json_extract(value, '$.shares.write_5m')::DOUBLE AS write_5m, ",
-            "json_extract(value, '$.shares.write_1h')::DOUBLE AS write_1h ",
-            "FROM json_each('",
+            ", cache_profile_source AS (SELECT '",
             include_str!("spend_cache_profiles.json"),
-            "'))",
+            "' AS profiles)",
             include_str!("spend_cache_valuation.sql"),
         )
     };
