@@ -3495,12 +3495,17 @@ fn only_complete_materialization_advances_the_watermark() {
         &["--batch-sessions", "1", "--max-batches", "1"],
     ));
     assert!(partial.contains("more_work=true"), "{partial}");
-    assert_eq!(fs::read(path).unwrap(), complete);
+    let mut deferred = MaterializeWatermark::read(&root).unwrap().unwrap();
+    assert!(deferred.partial_drain_deferred);
+    deferred.partial_drain_deferred = false;
+    assert_eq!(deferred, quiet);
     assert!(
         MaterializeWatermark::matched(&root, &manifest())
             .unwrap()
             .is_none()
     );
+    assert_success(materialize(&home));
+    assert!(!watermark().partial_drain_deferred);
 }
 
 #[cfg(feature = "asi-query")]

@@ -237,10 +237,11 @@ pub(crate) fn publish<'a>(
 }
 
 const BILLING_FIELDS: [&str; 4] = ["billing_headline", "by_route", "digest", "quota_headroom"];
-const DYNAMIC_FIELDS: [&str; 5] = [
+const DYNAMIC_FIELDS: [&str; 6] = [
     "snapshot_age_seconds",
     "stale",
     "stale_after_seconds",
+    "stale_reason",
     "overlay_as_of",
     "overlay_reason",
 ];
@@ -249,6 +250,7 @@ type OverlaidFields = Option<(Arc<analytics_magpie::Billing>, Arc<RawFields>)>;
 
 struct CachedSnapshot {
     stamp: FileStamp,
+    manifest_generation: u64,
     as_of_ms: i64,
     payload: RawFields,
     evaluated_at: chrono::NaiveDate,
@@ -300,15 +302,28 @@ impl CachedSnapshot {
 
     fn render(
         &self,
+        root: &Path,
         now: i64,
         billing: &Arc<analytics_magpie::Billing>,
         overlay: analytics_magpie::Overlay,
     ) -> serde_json::Result<Vec<u8>> {
         let fields = self.billing_fields(billing)?;
+        let age = age_seconds(now, self.as_of_ms);
+        let stale_reason = (age > STALE_AFTER_SECONDS
+            && MaterializeWatermark::read(root)
+                .ok()
+                .flatten()
+                .is_some_and(|watermark| {
+                    watermark.partial_drain_deferred
+                        && watermark.manifest_generation == self.manifest_generation
+                        && watermark.as_of_ms == self.as_of_ms
+                }))
+        .then_some("partial_drain_deferred");
         serde_json::to_vec(&SnapshotResponse {
             payload: &self.payload,
             billing: fields.as_deref(),
-            age: age_seconds(now, self.as_of_ms),
+            age,
+            stale_reason,
             overlay,
         })
     }
@@ -318,12 +333,14 @@ struct SnapshotResponse<'a> {
     payload: &'a RawFields,
     billing: Option<&'a RawFields>,
     age: i64,
+    stale_reason: Option<&'static str>,
     overlay: analytics_magpie::Overlay,
 }
 
 impl Serialize for SnapshotResponse<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut map = serializer.serialize_map(Some(self.payload.len() + DYNAMIC_FIELDS.len()))?;
+        let dynamic_count = DYNAMIC_FIELDS.len() - usize::from(self.stale_reason.is_none());
+        let mut map = serializer.serialize_map(Some(self.payload.len() + dynamic_count))?;
         for (key, raw) in self.payload {
             let value = self
                 .billing
@@ -335,6 +352,9 @@ impl Serialize for SnapshotResponse<'_> {
         map.serialize_entry("snapshot_age_seconds", &self.age)?;
         map.serialize_entry("stale", &(self.age > STALE_AFTER_SECONDS))?;
         map.serialize_entry("stale_after_seconds", &STALE_AFTER_SECONDS)?;
+        if let Some(reason) = self.stale_reason {
+            map.serialize_entry("stale_reason", reason)?;
+        }
         map.serialize_entry("overlay_as_of", &as_of)?;
         map.serialize_entry("overlay_reason", &reason)?;
         map.end()
@@ -367,10 +387,12 @@ impl PublishedSpend {
     ) -> Result<Vec<u8>, Value> {
         let snapshot = self.load(root, key)?;
         let (billing, _, overlay) = magpie.get_nonblocking(snapshot.evaluated_at);
-        snapshot.render(now, &billing, overlay).map_err(|error| {
-            eprintln!("semon receive: {}: {error}", key.file());
-            snapshot_corrupt()
-        })
+        snapshot
+            .render(root, now, &billing, overlay)
+            .map_err(|error| {
+                eprintln!("semon receive: {}: {error}", key.file());
+                snapshot_corrupt()
+            })
     }
 
     fn load(&self, root: &Path, key: Canonical) -> Result<Arc<CachedSnapshot>, Value> {
@@ -396,6 +418,7 @@ impl PublishedSpend {
             }
             Ok(Arc::new(CachedSnapshot {
                 stamp,
+                manifest_generation: envelope.manifest_generation,
                 as_of_ms,
                 payload: envelope.payload,
                 evaluated_at,
@@ -508,7 +531,9 @@ mod tests {
             let now = millis(&envelope.generated_at).unwrap();
 
             let snapshot = cache.load(root.path(), key).unwrap();
-            let cold = snapshot.render(now, &billing, overlay).unwrap();
+            let cold = snapshot
+                .render(root.path(), now, &billing, overlay)
+                .unwrap();
             assert_eq!(
                 serde_json::from_slice::<Value>(&cold).unwrap(),
                 envelope.payload
@@ -517,10 +542,75 @@ mod tests {
             let warm = cache.load(root.path(), key).unwrap();
             assert!(Arc::ptr_eq(&snapshot, &warm));
             let stale_at = snapshot.as_of_ms + 901_000;
-            let warm = warm.render(stale_at, &billing, overlay).unwrap();
+            let warm = warm
+                .render(root.path(), stale_at, &billing, overlay)
+                .unwrap();
             let expected = freshness(envelope.payload, stale_at, snapshot.as_of_ms);
             assert_eq!(serde_json::from_slice::<Value>(&warm).unwrap(), expected);
         }
+    }
+
+    #[test]
+    fn stale_reason_follows_the_complete_cutoff_even_on_cached_reads() {
+        use semon_asi::{WriterLock, store::Manifest};
+
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let dir = directory(root);
+        fs::create_dir_all(&dir).unwrap();
+        let key = Canonical::Today;
+        let path = dir.join(key.file());
+        fs::write(&path, TODAY).unwrap();
+        let envelope: Envelope = serde_json::from_str(TODAY).unwrap();
+        let as_of = millis(&envelope.as_of).unwrap();
+        let mut manifest = Manifest::empty();
+        manifest.generation = envelope.manifest_generation;
+        fs::write(
+            root.join("analytics/manifest.json"),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+        let lock = WriterLock::acquire(root).unwrap();
+        lock.write_materialize_watermark(as_of).unwrap();
+        let baseline = MaterializeWatermark::read(root).unwrap().unwrap();
+
+        let cache = PublishedSpend::default();
+        let billing = Arc::default();
+        let overlay = analytics_magpie::Overlay::Absent("unconfigured");
+        let serve = |now| -> Value {
+            let snapshot = cache.load(root, key).unwrap();
+            serde_json::from_slice(&snapshot.render(root, now, &billing, overlay).unwrap()).unwrap()
+        };
+        let stale_at = as_of + 901_000;
+        let unknown = serve(stale_at);
+        assert_eq!(unknown["stale"], true);
+        assert!(unknown.get("stale_reason").is_none());
+
+        lock.mark_partial_drain(baseline.clone()).unwrap();
+        let fresh = serve(as_of + 900_000);
+        assert_eq!(fresh["stale"], false);
+        assert!(fresh.get("stale_reason").is_none());
+
+        let mut deferred = serve(stale_at);
+        assert_eq!(
+            deferred.as_object_mut().unwrap().remove("stale_reason"),
+            Some(json!("partial_drain_deferred"))
+        );
+        assert_eq!(deferred, unknown);
+
+        // A quiet completion can advance the cutoff without changing generation.
+        lock.write_materialize_watermark(stale_at).unwrap();
+        // A late result from a drain against the old cutoff cannot restore the reason.
+        lock.mark_partial_drain(baseline).unwrap();
+        let completed = MaterializeWatermark::read(root).unwrap().unwrap();
+        assert!(!completed.partial_drain_deferred);
+        assert_eq!(completed.as_of_ms, stale_at);
+        assert_eq!(serve(stale_at), unknown);
+
+        // Evidence for a different cutoff also leaves the old published file alone.
+        lock.mark_partial_drain(completed).unwrap();
+        assert_eq!(serve(stale_at), unknown);
+        assert_eq!(fs::read_to_string(path).unwrap(), TODAY);
     }
 
     #[test]
@@ -538,7 +628,7 @@ mod tests {
         let overlay = analytics_magpie::Overlay::Applied(overlay_at);
 
         let render = |billing: &Arc<analytics_magpie::Billing>| {
-            let bytes = snapshot.render(now, billing, overlay).unwrap();
+            let bytes = snapshot.render(root.path(), now, billing, overlay).unwrap();
             let actual: Value = serde_json::from_slice(&bytes).unwrap();
             let mut expected = envelope.payload.clone();
             envelope.route_inputs.apply(&mut expected, billing);

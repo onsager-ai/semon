@@ -20,6 +20,7 @@
     "snapshot_age_seconds": { "$ref": "#/$defs/count" },
     "stale": { "type": "boolean" },
     "stale_after_seconds": { "$ref": "#/$defs/count" },
+    "stale_reason": { "const": "partial_drain_deferred" },
     "window": { "$ref": "#/$defs/calendar" },
     "totals": {
       "type": "object",
