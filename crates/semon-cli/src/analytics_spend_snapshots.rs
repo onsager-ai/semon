@@ -276,7 +276,7 @@ impl CachedSnapshot {
             return Ok(Some(Arc::clone(fields)));
         }
 
-        // Markdown reads coverage and derives top drivers from by_scope_model.
+        // Markdown reads coverage, cache estimates from totals, and top drivers.
         // Only the fields changed by RouteInputs::apply have to be encoded again.
         let mut report = serde_json::Map::new();
         for key in [
@@ -284,6 +284,7 @@ impl CachedSnapshot {
             "digest",
             "pricing_coverage",
             "by_scope_model",
+            "totals",
         ] {
             if let Some(raw) = self.payload.get(key) {
                 report.insert(key.into(), serde_json::from_str(raw.get())?);
@@ -634,6 +635,14 @@ mod tests {
             envelope.route_inputs.apply(&mut expected, billing);
             overlay.apply(&mut expected);
             assert_eq!(actual, expected);
+            assert!(
+                actual["digest"]["markdown_lines"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!(
+                        "Estimated (cache split from backtest): today $0.43 · prev 7d $0.06/day."
+                    ))
+            );
             actual
         };
         let first = Arc::new(analytics_magpie::Billing {

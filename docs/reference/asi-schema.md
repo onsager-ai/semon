@@ -677,6 +677,7 @@ Grain: One live exclusive step or managed Google turn for task attribution. Kind
 | `cache_unknown` | `boolean` | false |
 | `cache_low` | `float` | true |
 | `cache_high` | `float` | true |
+| `cache_estimated_usd` | `float` | true |
 
 ### `v_transcript_step_cost`
 
@@ -892,6 +893,7 @@ Grain: One live exclusive step or managed Google turn for task attribution. Kind
 - `list_sort`
 - `struct_pack`
 - `report_activity`
+- `report_activity_raw`
 - `task_usage_cost`
 - `spend_usage_cost`
 - `spend_projected_usage_cost`

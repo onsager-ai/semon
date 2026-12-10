@@ -459,9 +459,19 @@ macro_rules! digest_native_model {
 }
 
 macro_rules! digest_openai_family {
-    () => {
-        "(starts_with(native_model, 'gpt-') OR starts_with(native_model, 'o1')
-           OR starts_with(native_model, 'o3') OR starts_with(native_model, 'o4'))"
+    ($model:literal) => {
+        concat!(
+            "(starts_with(",
+            $model,
+            ", 'gpt-') OR starts_with(",
+            $model,
+            ", 'o1')
+              OR starts_with(",
+            $model,
+            ", 'o3') OR starts_with(",
+            $model,
+            ", 'o4'))"
+        )
     };
 }
 const SPEND_DIGEST_RATES_SQL: &str = include_str!("spend_digest_rates.sql");
@@ -495,38 +505,126 @@ macro_rules! digest_long_gpt {
     };
 }
 
-macro_rules! historical_cache_band_ctes {
+// The selected rates already incorporate the catalog interval, speed and
+// context tier. The fixed part keeps observed token components and fees.
+macro_rules! spend_cache_rates {
+    () => {
+        r#"CASE WHEN cache_unknown THEN [r_input, r_cache_read, r_cache_write_5m, r_cache_write_1h]
+             END AS cache_rates,
+        CASE WHEN cache_unknown THEN [list_output,
+            CASE WHEN cache_read_tokens = 0 THEN 0.0
+                 ELSE cache_read_tokens * r_cache_read / 1000000.0 END,
+            list_write_5m, list_write_1h, list_web] END AS cache_observed_usd,
+        speed IS NULL AND coalesce(service_tier, 'standard') = 'standard' AS cache_digest_eligible"#
+    };
+}
+
+#[doc(hidden)]
+pub const SPEND_CACHE_PROFILES: &str = include_str!("spend_cache_profiles.json");
+
+macro_rules! spend_cache_valuation_ctes {
     () => {
         concat!(
-            ", ",
-            include_str!("spend_digest_rates.sql"),
+            ", cache_profile_source AS (SELECT '",
+            include_str!("spend_cache_profiles.json"),
+            "' AS profiles)",
+            include_str!("spend_cache_valuation.sql"),
+        )
+    };
+}
+
+// Digest fallback supplies standard token rates only. A zero digest write
+// column means the snapshot has no rate for that component. Web fees must
+// come from the dated catalog.
+macro_rules! digest_cache_bound {
+    ($rates:literal, $input_factor:literal, $edge:literal) => {
+        concat!(
+            "cache_observed_usd[5]
+                + coalesce(cache_observed_usd[1], output_tokens * ",
+            $rates,
+            ".output_rate * IF(",
+            $input_factor,
+            " = 2, 1.5, 1) / 1000000.0)
+                + coalesce(cache_observed_usd[2], cache_read_tokens * ",
+            $rates,
+            ".read_rate * ",
+            $input_factor,
+            " / 1000000.0)
+                + CASE WHEN split_unknown AND cache_write_5m_tokens > 0 THEN
+                    CASE WHEN ",
+            $rates,
+            "_write5 IS NOT NULL AND ",
+            $rates,
+            "_write1 IS NOT NULL THEN cache_write_5m_tokens * ",
+            $edge,
+            "(",
+            $rates,
+            "_write5, ",
+            $rates,
+            "_write1) / 1000000.0 END
+                  ELSE coalesce(cache_observed_usd[3], cache_write_5m_tokens * ",
+            $rates,
+            "_write5 / 1000000.0) END
+                + coalesce(cache_observed_usd[4], cache_write_1h_tokens * ",
+            $rates,
+            "_write1 / 1000000.0)
+                + CASE WHEN input_tokens = 0 THEN 0.0 ELSE
+                    input_tokens * ",
+            $edge,
+            "(
+                        coalesce(cache_rates[1], ",
+            $rates,
+            ".input_rate * ",
+            $input_factor,
+            "),
+                        coalesce(cache_rates[2], ",
+            $rates,
+            ".read_rate * ",
+            $input_factor,
+            "),
+                        ",
+            $rates,
+            "_write5,
+                        ",
+            $rates,
+            "_write1
+                    ) / 1000000.0 END"
+        )
+    };
+}
+
+macro_rules! spend_cache_band_ctes {
+    () => {
+        concat!(
+            spend_cache_valuation_ctes!(),
             r#"
-, digest_models AS (
-    SELECT *, CASE WHEN cache_unknown AND tokens > 0 THEN "#,
-            digest_native_model!(),
-            r#" END AS native_model
-    FROM cache_band_usage
-), digest_eligible AS (
-    SELECT *, CASE WHEN NOT starts_with(model_key, 'onsager/codex/') OR "#,
-            digest_openai_family!(),
-            r#" THEN native_model END AS band_model
-    FROM digest_models
-), digest_bands AS (
-    -- Daily buckets can span a digest rate threshold. Use the lowest and
-    -- highest observed prompt sizes to bound that bucket's cost.
-    SELECT u.*,
-        (input_tokens * lo.read_rate * IF("#,
+, digest_eligible AS (
+    SELECT *, CASE WHEN cache_unknown AND (tokens > 0 OR web_search_requests > 0)
+                        AND cache_digest_eligible
+                        AND (NOT starts_with(model_key, 'onsager/codex/') OR "#,
+            digest_openai_family!("cache_model"),
+            r#") THEN cache_model END AS band_model
+    FROM cache_valued
+), digest_candidates AS (
+    -- Daily buckets can span a digest rate threshold. Bound their cost using
+    -- the lowest and highest observed prompt sizes.
+    SELECT u.*, IF("#,
             digest_long_gpt!("band_model", "min_prompt"),
-            r#", 2, 1)
-          + output_tokens * lo.output_rate * IF("#,
-            digest_long_gpt!("band_model", "min_prompt"),
-            r#", 1.5, 1)) / 1000000.0 AS cache_low,
-        (input_tokens * hi.input_rate * IF("#,
+            r#", 2, 1) AS low_input_factor, IF("#,
             digest_long_gpt!("band_model", "max_prompt"),
-            r#", 2, 1)
-          + output_tokens * hi.output_rate * IF("#,
-            digest_long_gpt!("band_model", "max_prompt"),
-            r#", 1.5, 1)) / 1000000.0 AS cache_high
+            r#", 2, 1) AS high_input_factor,
+        coalesce(cache_rates[3], CASE WHEN lo.write5_rate <> 0 THEN lo.write5_rate END) AS lo_write5,
+        coalesce(cache_rates[4], CASE WHEN lo.write1_rate <> 0 THEN lo.write1_rate END) AS lo_write1,
+        coalesce(cache_rates[3], CASE WHEN hi.write5_rate <> 0 THEN hi.write5_rate END) AS hi_write5,
+        coalesce(cache_rates[4], CASE WHEN hi.write1_rate <> 0 THEN hi.write1_rate END) AS hi_write1,
+        -- The parser stores unsplit writes in the 5m column. Both TTL rates
+        -- must exist to bound those writes.
+        CASE WHEN lo.model IS NOT NULL AND catalog_cache_low IS NULL THEN "#,
+            digest_cache_bound!("lo", "low_input_factor", "least"),
+            r#" END AS digest_low,
+        CASE WHEN hi.model IS NOT NULL AND catalog_cache_high IS NULL THEN "#,
+            digest_cache_bound!("hi", "high_input_factor", "greatest"),
+            r#" END AS digest_high
     FROM digest_eligible u
     LEFT JOIN digest_rates lo ON lo.model = "#,
             digest_rate_model!("band_model", "min_prompt"),
@@ -534,8 +632,23 @@ macro_rules! historical_cache_band_ctes {
     LEFT JOIN digest_rates hi ON hi.model = "#,
             digest_rate_model!("band_model", "max_prompt"),
             r#"
+), digest_bands AS (
+    SELECT *,
+        coalesce(catalog_cache_low, IF(digest_high IS NOT NULL, digest_low, NULL)) AS cache_low,
+        coalesce(catalog_cache_high, IF(digest_low IS NOT NULL, digest_high, NULL)) AS cache_high
+    FROM digest_candidates
 )
 "#
+        )
+    };
+}
+
+macro_rules! historical_cache_band_ctes {
+    () => {
+        concat!(
+            ", ",
+            include_str!("spend_digest_rates.sql"),
+            spend_cache_band_ctes!()
         )
     };
 }
@@ -555,15 +668,21 @@ CREATE MACRO task_usage_cost(from_dt, to_dt, from_ms, to_ms, dates) AS TABLE (
           AND epoch_ms(u.attributed_at) BETWEEN CAST(from_ms AS BIGINT) AND CAST(to_ms AS BIGINT)
     )
     /* task pricing */
-    , cache_band_usage AS (
-        SELECT *, prompt_size_tokens AS min_prompt, prompt_size_tokens AS max_prompt
+    , cache_pricing_input AS (
+        SELECT *, prompt_size_tokens AS min_prompt, prompt_size_tokens AS max_prompt,
+            "#,
+        digest_native_model!(),
+        " AS cache_model, ",
+        spend_cache_rates!(),
+        r#"
         FROM priced_usage
     )
 "#,
         historical_cache_band_ctes!(),
         r#"
     SELECT dt, attributed_at, machine_key, session_uid, harness_key, native_session_id, thread_id,
-           repo_key, is_turn, model_key, tokens, exact, usd, cache_unknown, cache_low, cache_high
+           repo_key, is_turn, model_key, tokens, exact, usd, cache_unknown, cache_low, cache_high,
+           cache_estimated_usd
     FROM digest_bands
 )
 "#
@@ -572,7 +691,9 @@ CREATE MACRO task_usage_cost(from_dt, to_dt, from_ms, to_ms, dates) AS TABLE (
 
 #[doc(hidden)]
 pub fn spend_usage_cost_template() -> String {
-    include_str!("spend_usage_cost.sql").replace(
+    include_str!("spend_usage_cost.sql")
+        .replace("/* cache valuation */", spend_cache_band_ctes!())
+        .replace(
         "/* spend estimates */",
         &spend_estimates_sql(r#"    SELECT p.*, s.native_session_id, l.scope, epoch_ms(ts) AS ms, mc.* EXCLUDE (model_key)
     FROM usage_rows p JOIN spend_sessions s USING (session_uid)
@@ -588,7 +709,10 @@ fn spend_estimates_sql(labels: &str) -> String {
         .replace("/* digest rates */", SPEND_DIGEST_RATES_SQL)
         .replace("/* spend labels */", labels)
         .replace("/* digest native model */", digest_native_model!())
-        .replace("/* digest OpenAI family */", digest_openai_family!())
+        .replace(
+            "/* digest OpenAI family */",
+            digest_openai_family!("native_model"),
+        )
         .replace(
             "/* digest long GPT */",
             digest_long_gpt!("native_model", "prompt"),
@@ -622,11 +746,16 @@ pub fn task_spend_query(template: &str) -> String {
 
 /// Apply the spend window before the raw pricing view builds distinct selectors.
 pub fn spend_usage_cost_macro() -> String {
-    let step_cost = V_STEP_COST_SQL.replace(
-        "FROM fact_step WHERE",
-        "FROM fact_step WHERE dt BETWEEN from_dt AND to_dt
-         AND (dates IS NULL OR list_contains(dates, dt)) AND",
-    );
+    let step_cost = V_STEP_COST_SQL
+        .replace(
+            "FROM fact_step WHERE",
+            "FROM fact_step WHERE dt BETWEEN from_dt AND to_dt
+             AND (dates IS NULL OR list_contains(dates, dt)) AND",
+        )
+        .replace(
+            "FROM list_cost f",
+            &format!(", {} FROM list_cost f", spend_cache_rates!()),
+        );
     spend_usage_cost_template().replace(
         "/* projected usage */",
         &format!("v_step_cost AS ({step_cost}),"),
@@ -665,9 +794,11 @@ pub fn spend_projected_usage_cost_macro() -> String {
                s.session_uid, f.repo_key,
                NULL::VARCHAR AS thread_id, f.cache_unknown, true AS executed, f.prompt_size_tokens AS prompt,
                f.input_tokens AS inputs, f.output_tokens AS outputs, f.cache_read_tokens AS reads,
-               f.cache_write_5m_tokens AS writes_5m, f.cache_write_1h_tokens AS writes_1h
+               f.cache_write_5m_tokens AS writes_5m, f.cache_write_1h_tokens AS writes_1h,
+               f.split_unknown, f.web_search_requests, {}
         FROM priced_usage f JOIN spend_sessions s USING (session_uid)
-        {after}"
+        {after}",
+        spend_cache_rates!()
     )
 }
 
@@ -827,8 +958,14 @@ pub const V_USAGE_DAILY_COST_SQL: &str = step_cost_sql!(
     FROM agg_usage_daily WHERE NOT is_turn AND model_key IS DISTINCT FROM '<synthetic>'
 "#,
     r#"
-, cache_band_usage AS (
-    SELECT *, min_prompt_tokens AS min_prompt, max_prompt_tokens AS max_prompt FROM list_cost
+, cache_pricing_input AS (
+    SELECT *, min_prompt_tokens AS min_prompt, max_prompt_tokens AS max_prompt,
+       "#,
+    digest_native_model!(),
+    " AS cache_model, ",
+    spend_cache_rates!(),
+    r#"
+    FROM list_cost
 )
 "#,
     historical_cache_band_ctes!(),
@@ -836,13 +973,13 @@ pub const V_USAGE_DAILY_COST_SQL: &str = step_cost_sql!(
 SELECT dt, is_turn, tokens, row_count,
     CASE WHEN NOT cache_unknown AND NOT gateway THEN coalesce(list_usd, override_usd) END AS exact_usd,
     CASE WHEN cache_unknown OR gateway THEN coalesce(list_usd, override_usd) END AS proxy_usd,
-    NULL::DOUBLE AS turn_usd, cache_unknown, cache_low, cache_high
+    NULL::DOUBLE AS turn_usd, cache_unknown, cache_low, cache_high, cache_estimated_usd
 FROM digest_bands
 UNION ALL
 SELECT t.dt, t.is_turn, t.tokens, t.row_count, NULL, NULL,
     (t.input_tokens * p.std_input + t.cache_read_tokens * p.std_cache_read
         + t.output_tokens * p.std_output) / 1000000.0 AS turn_usd,
-    false, NULL, NULL
+    false, NULL, NULL, NULL
 FROM agg_usage_daily t
 LEFT JOIN v_price_wide p ON
 "#,

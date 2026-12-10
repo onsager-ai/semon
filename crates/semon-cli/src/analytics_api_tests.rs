@@ -39,6 +39,11 @@ const FIXTURE: &str = "
             ('shared',    's', '2026-12-03 11:30:00.000', 1024, 512.0, NULL),
             ('future',    'c', '2026-12-03 12:00:00.001', 2048,1024.0, NULL)
         ) f(id, session_uid, ts, tokens, exact, proxy);
+    ALTER TABLE fact_step ADD COLUMN split_unknown BOOLEAN DEFAULT false;
+    ALTER TABLE fact_step ADD COLUMN cache_rates DOUBLE[];
+    ALTER TABLE fact_step ADD COLUMN cache_observed_usd DOUBLE[] DEFAULT [NULL, 0, 0, 0, 0];
+    ALTER TABLE fact_step ADD COLUMN cache_digest_eligible BOOLEAN DEFAULT true;
+    ALTER TABLE fact_step ADD COLUMN web_search_requests BIGINT DEFAULT 0;
     CREATE VIEW v_step_cost AS SELECT * FROM fact_step;
     CREATE TABLE fact_turn AS
         SELECT id AS turn_uid, 'a' AS session_uid, 'agy' AS thread_id, run_id,
@@ -130,6 +135,12 @@ fn run_fixture_report(db: &Connection, spend: bool, request: Request) -> Value {
 }
 
 fn run_fixture_query(db: &Connection, request: Request) -> QueryResult {
+    if request.query.contains("report_activity_raw(") {
+        db.execute_batch(
+            &query::REPORT_ACTIVITY_RAW_SQL.replace("CREATE MACRO", "CREATE OR REPLACE MACRO"),
+        )
+        .unwrap();
+    }
     assert!(request.query.len() <= query::MAX_SQL_BYTES);
     let mut statement = db.prepare(&request.query).unwrap();
     assert_eq!(statement.parameter_count(), request.params.len());
@@ -192,9 +203,7 @@ fn projected_report_fixture() -> (Connection, Manifest) {
          ALTER TABLE fact_step ADD COLUMN context_tokens BIGINT;
          ALTER TABLE fact_step ADD COLUMN reasoning_tokens BIGINT;
          UPDATE fact_step SET prompt_size_tokens = 300 WHERE step_uid = 'high';
-         ALTER TABLE fact_step ADD COLUMN split_unknown BOOLEAN DEFAULT false;
          ALTER TABLE fact_step ADD COLUMN evidence_sha256 VARCHAR DEFAULT 'fixture-evidence';
-         ALTER TABLE fact_step ADD COLUMN web_search_requests BIGINT DEFAULT 0;
          CREATE TABLE dim_price_override AS
          SELECT 'custody' AS step_uid, 'fixture-evidence' AS evidence_sha256, 0.125 AS usd_est,
                 NULL::DOUBLE AS input_usd, NULL::DOUBLE AS cache_read_usd, NULL::DOUBLE AS cache_write_usd,
@@ -301,7 +310,8 @@ fn projected_report_fixture() -> (Connection, Manifest) {
         db.execute_batch(&format!("CREATE VIEW {name} AS {sql}"))
             .unwrap();
     }
-    register_fixture_spend(&db);
+    db.execute_batch(&semon_asi::read_pricing::spend_usage_cost_macro())
+        .unwrap();
     db.execute_batch(query::REPORT_ACTIVITY_SQL).unwrap();
     db.execute_batch(&task_usage_cost_macro()).unwrap();
     db.execute_batch("CREATE VIEW _asi_spend_turn_cost AS SELECT * FROM v_turn_cost;")
@@ -628,18 +638,25 @@ fn report_rollups_keep_period_edges_prices_and_completeness() {
         ("30d", 127.0, 255.0, 2.0, 1_044, 520, 8, 1),
         ("same_time_yesterday", 8.0, 8.0, 0.0, 16, 0, 1, 0),
     ] {
-        assert_eq!(
-            totals[period],
-            json!({
-                "exact_usd": exact, "metered_exact_usd": exact, "metered_exact_plus_proxy_usd": metered,
-                "antigravity_list_usd": list, "exact_plus_proxy_usd": metered + list,
-                "total_tokens": tokens, "unpriced_tokens": unpriced,
-                "priced_steps": priced_steps, "unpriced_steps": unpriced_steps,
-                "cache_unknown_usd_range": null, "cache_unknown_tokens": 512 * unpriced_steps,
-                "cache_unknown_steps": unpriced_steps,
-            }),
-            "{period}"
-        );
+        let mut expected = json!({
+            "exact_usd": exact, "metered_exact_usd": exact, "metered_exact_plus_proxy_usd": metered,
+            "antigravity_list_usd": list, "exact_plus_proxy_usd": metered + list,
+            "total_tokens": tokens, "unpriced_tokens": unpriced,
+            "priced_steps": priced_steps, "unpriced_steps": unpriced_steps,
+            "cache_unknown_usd_range": null, "cache_unknown_tokens": 512 * unpriced_steps,
+            "cache_unknown_steps": unpriced_steps,
+        });
+        if unpriced_steps > 0 {
+            for key in [
+                "cache_estimated_steps",
+                "cache_estimated_tokens",
+                "cache_range_only_steps",
+                "cache_range_only_tokens",
+            ] {
+                expected[key] = json!(0);
+            }
+        }
+        assert_eq!(totals[period], expected, "{period}");
     }
     assert_eq!(base["pricing_coverage"]["prev_7d"]["total_tokens"], 124);
     assert_eq!(spend["buckets"]["daily_90d"][0]["total_tokens"], 3);
@@ -1087,12 +1104,20 @@ fn v2_spend_compacts_facts_without_crossing_subhour_or_utc_boundaries() {
     let routes = run_fixture_query(&db, request);
     let route: Value = serde_json::from_str(routes.rows[0][1].as_str().unwrap()).unwrap();
     assert_eq!(route["step_count"], 3);
-    let after = json!(["after", "proxy:gpt-6.2-sol", 0.5, 8, null]);
     let sessions = route["sessions"].as_array().unwrap();
     assert_eq!(sessions.len(), 1);
     assert_eq!(sessions[0][0], "native");
     assert_eq!(sessions[0][1], "codex");
-    assert!(sessions[0][2].as_array().unwrap().contains(&after));
+    let mut steps = sessions[0][2].as_array().unwrap().clone();
+    steps.sort_unstable_by(|a, b| a[0].as_str().cmp(&b[0].as_str()));
+    assert_eq!(
+        steps,
+        [
+            json!(["after", "proxy:gpt-6.2-sol", 0.5, 8, null, null]),
+            json!(["at", "proxy:gpt-6.2-sol", 0.25, 4, null, null]),
+            json!(["before", "proxy:gpt-6.2-sol", 0.125, 2, null, null]),
+        ]
+    );
 
     let result = SpendResult::from_query(query).unwrap();
     let bucket = result
@@ -1291,14 +1316,21 @@ fn v2_spend_declares_windows_and_ranks_elapsed_utc_hour_attribution() {
 fn v2_spend_uses_daily_rollups_for_pricing_safe_detail_dates() {
     let (db, mut manifest) = projected_report_fixture();
     db.execute_batch(
-        "INSERT INTO fact_turn
+        "INSERT INTO dim_price
+         SELECT p.* REPLACE ('anthropic' AS provider, 'claude-opus-5-5' AS model,
+             'claude-opus-5-5' AS model_alias, kind AS rate_kind, rate AS usd_per_unit)
+         FROM dim_price p CROSS JOIN
+             (VALUES ('input', 6.0), ('cache_read', 0.6), ('cache_write_5m', 7.5),
+                     ('cache_write_1h', 12.0), ('output', 30.0)) r(kind, rate)
+         WHERE p.model = 'codex-model';
+         INSERT INTO fact_turn
          SELECT * REPLACE ('interior-turn' AS turn_uid, '2026-11-29' AS dt,
                            started_at - INTERVAL '4 days' AS started_at,
                            ended_at - INTERVAL '4 days' AS ended_at)
          FROM fact_turn WHERE turn_uid = 'managed';
          INSERT INTO fact_step
          SELECT f.* REPLACE (id AS step_uid, stamp AS ts, stamp::DATE::VARCHAR AS dt,
-                             'claude-opus-5-5' AS model_key, 1000000 AS input_tokens)
+                             'claude-opus-5-5' AS model_key, 'anthropic' AS provider, 1000000 AS input_tokens)
          FROM fact_step f CROSS JOIN (VALUES
              ('cache-daily', TIMESTAMP '2026-11-29 10:00:00'),
              ('cache-exact', TIMESTAMP '2026-11-26 12:01:00'),
@@ -1306,7 +1338,7 @@ fn v2_spend_uses_daily_rollups_for_pricing_safe_detail_dates() {
          ) d(id, stamp) WHERE f.step_uid = 'unpriced';
          INSERT INTO agg_task_usage
          SELECT a.* REPLACE (stamp::DATE::VARCHAR AS dt, stamp AS attributed_at,
-                             stamp AS as_of, 'claude-opus-5-5' AS model_key,
+                             stamp AS as_of, 'claude-opus-5-5' AS model_key, 'anthropic' AS provider,
                              1000000 AS input_tokens, 1000000 AS tokens)
          FROM agg_task_usage a CROSS JOIN (VALUES
              (TIMESTAMP '2026-11-29 10:00:00'), (TIMESTAMP '2026-11-26 12:01:00'),
@@ -1314,7 +1346,7 @@ fn v2_spend_uses_daily_rollups_for_pricing_safe_detail_dates() {
          ) d(stamp) WHERE cache_unknown AND NOT is_turn;
          INSERT INTO agg_usage_daily
          SELECT a.* REPLACE ('2026-11-29' AS dt, TIMESTAMP '2026-11-29' AS as_of,
-                             'claude-opus-5-5' AS model_key,
+                             'claude-opus-5-5' AS model_key, 'anthropic' AS provider,
                              1000000 AS input_tokens, 1000000 AS tokens)
          FROM agg_usage_daily a WHERE cache_unknown AND NOT is_turn;
          INSERT INTO agg_usage_daily
@@ -1378,15 +1410,25 @@ fn v2_spend_uses_daily_rollups_for_pricing_safe_detail_dates() {
         let raw = render(raw, &Manifest::empty());
         assert_eq!(
             projected["totals"]["7d"]["cache_unknown_usd_range"],
-            json!([0.4, 8.0])
+            json!([1.2, 24.0])
         );
         assert_eq!(projected["totals"]["7d"]["cache_unknown_steps"], 3);
+        assert_eq!(projected["totals"]["7d"]["cache_estimated_steps"], 2);
+        assert_eq!(
+            projected["totals"]["7d"]["cache_estimated_tokens"],
+            2_000_000
+        );
+        assert_eq!(
+            projected["totals"]["7d"]["cache_estimated_usd"],
+            1.867316884537
+        );
         assert_eq!(projected["totals"]["7d"]["cache_unknown_tokens"], 2_000_512);
         assert_eq!(
             projected["totals"]["30d"]["cache_unknown_usd_range"],
-            json!([0.6, 12.0])
+            json!([1.8, 36.0])
         );
         assert_eq!(projected["totals"]["30d"]["cache_unknown_steps"], 4);
+        assert_eq!(projected["totals"]["30d"]["cache_estimated_steps"], 3);
         assert_eq!(
             projected["totals"]["30d"]["cache_unknown_tokens"],
             3_000_512
@@ -1597,6 +1639,7 @@ fn v2_spend_breaks_out_scope_facts_and_comparisons() {
         &json!({
             "host": "host", "workspace": "/work/repo", "repo": "github.com/org/repo",
             "thread_id": "codex", "harness": "codex", "model": "codex-model", "total_tokens": 384,
+            "exact_usd": 64.0, "priced_steps": 2, "unpriced_steps": 0,
             "unpriced_tokens": 0, "usd_est": 192.0, "usd_range": null,
             "cache_unknown_usd_range": null, "cache_unknown_tokens": 0, "cache_unknown_steps": 0,
         }),
@@ -1641,7 +1684,7 @@ fn focused_today_report(
             .join(",");
         db.execute_batch(&format!(
             "CREATE TABLE fact_step AS SELECT id AS step_uid, session_uid, ts, CAST(ts AS DATE)::VARCHAR AS dt, 'exclusive' AS usage_owner, false AS cache_unknown, 100::BIGINT AS prompt_size_tokens, 'codex-model' AS model_key, 'org/repo' AS repo_key, 1::BIGINT AS input_tokens, 0::BIGINT AS output_tokens, 0::BIGINT AS cache_read_tokens, 0::BIGINT AS cache_write_5m_tokens, 0::BIGINT AS cache_write_1h_tokens, CAST(exact AS DOUBLE) AS exact_usd, CAST(proxy AS DOUBLE) AS proxy_usd FROM (VALUES {values}) v(id, session_uid, ts, exact, proxy);\n\
-             CREATE VIEW v_step_cost AS SELECT * FROM fact_step;"
+             CREATE VIEW v_step_cost AS SELECT *, false AS split_unknown, NULL::DOUBLE[] AS cache_rates, NULL::DOUBLE[] AS cache_observed_usd, true AS cache_digest_eligible, 0 AS web_search_requests FROM fact_step;"
         )).unwrap();
     }
     register_fixture_spend(&db);
@@ -2065,27 +2108,261 @@ fn assert_v2_spend_native_workspaces(received: bool) {
 }
 
 #[test]
-fn v2_spend_orders_berlin_fall_back_hours_chronologically() {
-    let params = BTreeMap::from([
-        ("date".into(), "2026-10-25".into()),
-        ("tz".into(), "Europe/Berlin".into()),
-    ]);
-    let window = Window::parse(&params, NOW_MS).unwrap();
-    let mut report = json!({"date_utc":"2026-12-03"});
-    analytics_spend::enrich(
-        &mut report,
+fn cache_bands_include_observed_components_or_leave_usage_unpriced() {
+    let (db, _) = projected_report_fixture();
+    for (table, predicate) in [
+        ("fact_step", "step_uid = 'unpriced'"),
+        ("agg_task_usage", "session_uid = 'k'"),
+        ("agg_usage_daily", "cache_unknown"),
+    ] {
+        db.execute_batch(&format!(
+            "UPDATE {table} SET model_key = 'claude-opus-5-5', model_alias = 'claude-opus-5-5',
+                 input_tokens = 1000000, output_tokens = 10000, cache_read_tokens = 100000,
+                 cache_write_5m_tokens = 200000, cache_write_1h_tokens = 300000,
+                 web_search_requests = 2 WHERE {predicate};"
+        ))
+        .unwrap();
+    }
+    let check =
+        |expected: Option<[f64; 2]>| {
+            let method = if expected.is_some() {
+                "range"
+            } else {
+                "unpriced"
+            };
+            for (sql, has_method) in [
+            ("SELECT low, high, cache_estimated_usd, method FROM spend_usage_cost(
+                '2026-12-03', '2026-12-03', ['2026-12-03'], '{}', NULL)
+                WHERE cache_unknown", true),
+            ("SELECT low, high, cache_estimated_usd, method FROM spend_projected_usage_cost(
+                '2026-12-03', '2026-12-03', ['2026-12-03'], '{}', NULL)
+                WHERE cache_unknown", true),
+            ("SELECT cache_low, cache_high, cache_estimated_usd, NULL FROM task_usage_cost(
+                '2026-12-03', '2026-12-03', 0, 1796299200000, ['2026-12-03'])
+                WHERE cache_unknown", false),
+            ("SELECT cache_low, cache_high, cache_estimated_usd, NULL FROM v_usage_daily_cost
+                WHERE cache_unknown", false),
+        ] {
+            let (low, high, point, actual_method) = db
+                .query_row(sql, [], |row| {
+                    Ok((
+                        row.get::<_, Option<f64>>(0)?,
+                        row.get::<_, Option<f64>>(1)?,
+                        row.get::<_, Option<f64>>(2)?,
+                        row.get::<_, Option<String>>(3)?,
+                    ))
+                })
+                .unwrap();
+            if let Some([expected_low, expected_high]) = expected {
+                assert!((low.unwrap() - expected_low).abs() < 1e-12, "{sql}");
+                assert!((high.unwrap() - expected_high).abs() < 1e-12, "{sql}");
+            } else {
+                assert_eq!((low, high), (None, None), "{sql}");
+            }
+            assert_eq!(point, None, "{sql}");
+            assert_eq!(actual_method.as_deref(), has_method.then_some(method), "{sql}");
+        }
+        };
+    check(None);
+    db.execute_batch(
+        "INSERT INTO dim_price SELECT p.* REPLACE ('claude-opus-5-5' AS model,
+             'claude-opus-5-5' AS model_alias, kind AS rate_kind, rate AS usd_per_unit)
+         FROM dim_price p CROSS JOIN (VALUES ('web_search_request', 0.025), ('cache_write_1h', 9)) r(kind, rate)
+         WHERE p.model = 'codex-model';",
+    )
+    .unwrap();
+    // Both ends carry the dated web and 1h write charges plus the digest
+    // observed read, 5m write and output charges.
+    check(Some([4.17, 12.97]));
+
+    for (table, predicate) in [
+        ("fact_step", "step_uid = 'unpriced'"),
+        ("agg_task_usage", "session_uid = 'k'"),
+        ("agg_usage_daily", "cache_unknown"),
+    ] {
+        db.execute_batch(&format!(
+            "UPDATE {table} SET split_unknown = true, cache_write_5m_tokens = 500000,
+                 cache_write_1h_tokens = 0 WHERE {predicate};"
+        ))
+        .unwrap();
+    }
+    // Unsplit writes span the digest 5m rate and the dated 1h rate.
+    check(Some([2.97, 13.77]));
+
+    for (table, predicate) in [
+        ("fact_step", "step_uid = 'unpriced'"),
+        ("agg_task_usage", "session_uid = 'k'"),
+        ("agg_usage_daily", "cache_unknown"),
+    ] {
+        db.execute_batch(&format!(
+            "UPDATE {table} SET model_key = 'gpt-6.1-sol', model_alias = 'gpt-6.1-sol',
+                 web_search_requests = 0 WHERE {predicate};"
+        ))
+        .unwrap();
+    }
+    // The digest's zero GPT write entries do not price observed writes.
+    check(None);
+    db.execute_batch(
+        "INSERT INTO dim_price SELECT p.* REPLACE ('gpt-6.1-sol' AS model,
+             'gpt-6.1-sol' AS model_alias, 'cache_write_5m' AS rate_kind, 5 AS usd_per_unit)
+         FROM dim_price p WHERE p.model = 'codex-model';",
+    )
+    .unwrap();
+    // A single TTL rate cannot bound unsplit writes.
+    check(None);
+}
+
+#[test]
+fn web_only_cache_range_is_included_in_pricing_methods() {
+    let (db, _) = projected_report_fixture();
+    db.execute_batch(
+        "UPDATE fact_step SET model_key = 'claude-opus-5-5', model_alias = 'claude-opus-5-5',
+             split_unknown = true, input_tokens = 0, web_search_requests = 2
+         WHERE step_uid = 'unpriced';
+         INSERT INTO dim_price SELECT p.* REPLACE ('claude-opus-5-5' AS model,
+             'claude-opus-5-5' AS model_alias, 'web_search_request' AS rate_kind, 0.025 AS usd_per_unit)
+         FROM dim_price p WHERE p.model = 'codex-model';",
+    )
+    .unwrap();
+    let manifest = Manifest::empty();
+    let window = Window::parse(&BTreeMap::new(), NOW_MS).unwrap();
+    let inputs = SpendInputs {
+        price_fingerprint: 1,
+        spend_fingerprint: 1,
+        hosts: Value::Null,
+        quota: None,
+    };
+    let mut result = SpendResult::from_query(run_fixture_query(
+        &db,
+        spend_request(NOW_MS, &inputs, &manifest, &window),
+    ))
+    .unwrap();
+    result.routes = spend_routes(&run_fixture_query(
+        &db,
+        spend_routes_request(NOW_MS, &inputs, &manifest),
+    ))
+    .map(Arc::new);
+    let report = render_spend(
+        &result,
         &window,
         NOW_MS,
-        &[],
-        &[],
         None,
         &analytics_magpie::Billing::default(),
     )
     .unwrap();
-    let hours = report["window"]["buckets"].as_array().unwrap();
-    assert_eq!(hours.len(), 25);
-    assert_eq!(hours[2]["bucket"], "2026-10-25T02:00+02:00");
-    assert_eq!(hours[3]["bucket"], "2026-10-25T02:00+01:00");
+    let route = report["by_route"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["route"] == "unmatched:claude")
+        .unwrap();
+    for (method, total) in [
+        (
+            &report["pricing_coverage"]["today"]["by_method"]["range"],
+            &report["totals"]["today"],
+        ),
+        (&route["by_method"]["range"], route),
+    ] {
+        assert_eq!(method["tokens"], 0);
+        assert_eq!(method["cache_range_only_tokens"], 0);
+        assert_eq!(method["cache_range_only_steps"], 1);
+        assert_eq!(
+            method["cache_range_only_steps"],
+            total["cache_range_only_steps"]
+        );
+        assert_eq!(method["cache_unknown_usd_range"], json!([0.05, 0.05]));
+        assert_eq!(
+            method["cache_unknown_usd_range"],
+            total["cache_unknown_usd_range"]
+        );
+    }
+}
+
+#[test]
+fn v2_spend_reconciles_cache_points_across_berlin_fall_back_hours() {
+    let (db, _) = projected_report_fixture();
+    db.execute_batch(
+        "INSERT INTO dim_price SELECT p.* REPLACE ('claude-opus-5-5' AS model,
+             'claude-opus-5-5' AS model_alias, kind AS rate_kind, rate AS usd_per_unit)
+         FROM dim_price p CROSS JOIN (VALUES
+             ('input', 4.0), ('cache_read', 0.2), ('cache_write_5m', 5.0), ('cache_write_1h', 8.0)
+         ) r(kind, rate) WHERE p.model = 'codex-model';
+         INSERT INTO fact_step SELECT f.* REPLACE (id AS step_uid,
+             CAST(stamp AS TIMESTAMP) AS ts, left(stamp, 10) AS dt,
+             'claude-opus-5-5' AS model_key, 'claude-opus-5-5' AS model_alias, quantity AS input_tokens)
+         FROM fact_step f CROSS JOIN (VALUES
+             ('local-midnight', '2026-10-24 22:15:00', 500000),
+             ('first-two-am',   '2026-10-25 00:15:00', 1000000),
+             ('second-two-am',  '2026-10-25 01:15:00', 2000000)
+         ) v(id, stamp, quantity) WHERE f.step_uid = 'unpriced';",
+    )
+    .unwrap();
+    let now = DateTime::parse_from_rfc3339("2026-10-25T22:30:00Z")
+        .unwrap()
+        .timestamp_millis();
+    let params = BTreeMap::from([
+        ("date".into(), "2026-10-25".into()),
+        ("tz".into(), "Europe/Berlin".into()),
+    ]);
+    let window = Window::parse(&params, now).unwrap();
+    let inputs = SpendInputs {
+        price_fingerprint: 1,
+        spend_fingerprint: 1,
+        hosts: Value::Null,
+        quota: None,
+    };
+    let result = SpendResult::from_query(run_fixture_query(
+        &db,
+        spend_request(now, &inputs, &Manifest::empty(), &window),
+    ))
+    .unwrap();
+    let report = render_spend(
+        &result,
+        &window,
+        now,
+        None,
+        &analytics_magpie::Billing::default(),
+    )
+    .unwrap();
+    let hours = &report["window"]["buckets"];
+    assert_eq!(hours.as_array().unwrap().len(), 25);
+    for (index, label, tokens, band) in [
+        (0, "2026-10-25T00:00+02:00", 500_000, json!([0.1, 4.0])),
+        (2, "2026-10-25T02:00+02:00", 1_000_000, json!([0.2, 8.0])),
+        (3, "2026-10-25T02:00+01:00", 2_000_000, json!([0.4, 16.0])),
+    ] {
+        assert_eq!(hours[index]["bucket"], label);
+        assert_eq!(hours[index]["cache_estimated_steps"], 1);
+        assert_eq!(hours[index]["cache_estimated_tokens"], tokens);
+        assert_eq!(hours[index]["cache_unknown_usd_range"], band);
+    }
+    let current = &report["window"]["current"];
+    assert_eq!(current["cache_estimated_steps"], 3);
+    assert_eq!(current["cache_estimated_tokens"], 3_500_000);
+    assert_eq!(current["cache_unknown_usd_range"], json!([0.7, 28.0]));
+    assert_eq!(current["cache_estimated_usd"], 1.512388059891);
+    let scoped = &report["window"]["cache_estimation"];
+    let today = &report["pricing_coverage"]["today"]["cache_estimation"];
+    let previous = &report["pricing_coverage"]["prev_7d"]["cache_estimation"];
+    for cohorts in [scoped, today, previous] {
+        assert_eq!(cohorts.as_array().unwrap().len(), 1);
+        assert_eq!(cohorts[0]["donor_model"], "claude-opus-5-5");
+    }
+    let active_hours = json!([hours[0], hours[2], hours[3]]);
+    let utc_cohorts = json!([today[0], previous[0]]);
+    let fields = [
+        "cache_estimated_usd",
+        "cache_estimated_steps",
+        "cache_estimated_tokens",
+    ];
+    for rows in [&active_hours, scoped, &utc_cohorts] {
+        assert_spend_sums(rows, current, &fields);
+    }
+    for (period, cohorts, steps) in [("today", today, 2), ("prev_7d", previous, 1)] {
+        let total = &report["totals"][period];
+        assert_eq!(total["cache_estimated_steps"], steps);
+        assert_spend_sums(cohorts, total, &fields);
+    }
 }
 
 #[test]
@@ -2094,13 +2371,15 @@ fn v2_spend_keeps_cache_unknown_separate_in_mixed_scopes_and_buckets() {
     db.execute_batch(FIXTURE).unwrap();
     db.execute_batch(
         "UPDATE fact_step SET model_key = 'claude-opus-5-5', repo_key = 'org/repo',
-             input_tokens = 1000000, output_tokens = 10, proxy_usd = 2.1002
+             input_tokens = 1000000, output_tokens = 10, proxy_usd = 2.1002,
+             cache_rates = [4.0, 0.2, 5.0, 8.0], cache_observed_usd = [0.0002, 0, 0, 0, 0]
          WHERE step_uid = 'unpriced';
          INSERT INTO fact_step SELECT * REPLACE ('earlier-cache' AS step_uid,
              TIMESTAMP '2026-12-03 07:00:00' AS ts)
          FROM fact_step WHERE step_uid = 'unpriced';
          INSERT INTO fact_step SELECT * REPLACE ('unpriced-cache' AS step_uid,
-             'no-digest-rate' AS model_key, 37 AS input_tokens, 0 AS output_tokens, NULL AS proxy_usd)
+             'no-digest-rate' AS model_key, 37 AS input_tokens, 0 AS output_tokens, NULL AS proxy_usd,
+             NULL AS cache_rates, [0, 0, 0, 0, 0] AS cache_observed_usd)
          FROM fact_step WHERE step_uid = 'unpriced';
          INSERT INTO fact_step SELECT * REPLACE ('prior-cache' AS step_uid,
              TIMESTAMP '2026-12-02 07:00:00' AS ts, '2026-12-02' AS dt)
@@ -2135,7 +2414,7 @@ fn v2_spend_keeps_cache_unknown_separate_in_mixed_scopes_and_buckets() {
     .unwrap();
     let totals = &report["totals"]["today"];
     let window_totals = &report["window"]["current"];
-    let band = json!([0.4004, 8.0004]);
+    let band = json!([0.4004, 16.0004]);
     for cost in [
         totals,
         window_totals,
@@ -2149,6 +2428,11 @@ fn v2_spend_keeps_cache_unknown_separate_in_mixed_scopes_and_buckets() {
         assert_eq!(cost["cache_unknown_usd_range"], band);
         assert_eq!(cost["cache_unknown_tokens"], 2_000_057);
         assert_eq!(cost["cache_unknown_steps"], 3);
+        assert_eq!(cost["cache_estimated_usd"], 0.864621748509);
+        assert_eq!(cost["cache_estimated_steps"], 2);
+        assert_eq!(cost["cache_estimated_tokens"], 2_000_020);
+        assert_eq!(cost["cache_range_only_steps"], 0);
+        assert_eq!(cost["usd_estimated"], true);
         assert!(cost["unpriced_tokens"].as_u64().unwrap() >= 37);
         if let Some(estimate) = cost.get("usd_est") {
             assert_eq!(estimate, &json!(66.0));
@@ -2157,7 +2441,7 @@ fn v2_spend_keeps_cache_unknown_separate_in_mixed_scopes_and_buckets() {
     }
     assert_eq!(
         report["window"]["prior_comparable"]["cache_unknown_usd_range"],
-        json!([0.2002, 4.0002])
+        json!([0.2002, 8.0002])
     );
     assert_eq!(report["totals"]["7d"]["cache_unknown_steps"], 4);
     assert_eq!(
@@ -2195,6 +2479,22 @@ fn v2_spend_keeps_cache_unknown_separate_in_mixed_scopes_and_buckets() {
             totals,
             &["cache_unknown_tokens", "cache_unknown_steps"],
         );
+        for field in [
+            "cache_estimated_steps",
+            "cache_estimated_tokens",
+            "cache_estimated_usd",
+        ] {
+            let sum: f64 = rows
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|row| row[field].as_f64())
+                .sum();
+            assert!(
+                (sum - totals[field].as_f64().unwrap()).abs() < 1e-11,
+                "{field}"
+            );
+        }
         for edge in [0, 1] {
             let actual: f64 = rows
                 .as_array()
@@ -2217,7 +2517,82 @@ fn v2_spend_keeps_cache_unknown_separate_in_mixed_scopes_and_buckets() {
         .find(|row| row["model"] == "claude-opus-5-5")
         .unwrap();
     assert!(cache_driver["usd_est"].is_null());
+    let cohort = &report["window"]["cache_estimation"][0];
+    assert_eq!(cohort["basis"], "direct_model");
+    assert_eq!(cohort["donor_model"], "claude-opus-5-5");
+    assert_eq!(cohort["historical_error"]["observed_signed_pct"], 20.7);
+    assert_eq!(cohort["cache_estimated_usd"], 0.864621748509);
     assert_eq!(cache_driver["cache_unknown_usd_range"], band);
+}
+
+#[test]
+fn cache_estimates_respect_the_selected_window_donor_and_exclusive_owner() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(FIXTURE).unwrap();
+    db.execute_batch(
+        "UPDATE fact_step SET model_key = 'claude-sonnet-5-5', cache_rates = [0, 0, 0, 0],
+             cache_observed_usd = [0, 0, 0, 0, 0] WHERE step_uid = 'unpriced';
+         INSERT INTO fact_step SELECT * REPLACE ('other-tz' AS step_uid,
+             '2026-12-02' AS dt, TIMESTAMP '2026-12-02 20:30:00' AS ts,
+             'claude-opus-4-5' AS model_key, 1000000 AS input_tokens,
+             [10, 0.25, 2.5, 11] AS cache_rates)
+         FROM fact_step WHERE step_uid = 'unpriced';
+         INSERT INTO fact_step SELECT * REPLACE ('copied' AS step_uid, 'shared' AS usage_owner)
+         FROM fact_step WHERE step_uid = 'other-tz';
+         INSERT INTO fact_step SELECT * REPLACE ('no-cohort' AS step_uid,
+             'unknown-model' AS model_key, 41 AS input_tokens)
+         FROM fact_step WHERE step_uid = 'other-tz';",
+    )
+    .unwrap();
+    register_fixture_spend(&db);
+    let window = Window::parse(
+        &BTreeMap::from([("tz".into(), "Asia/Shanghai".into())]),
+        NOW_MS,
+    )
+    .unwrap();
+    let inputs = SpendInputs {
+        price_fingerprint: 1,
+        spend_fingerprint: 1,
+        hosts: Value::Null,
+        quota: None,
+    };
+    let result = SpendResult::from_query(run_fixture_query(
+        &db,
+        spend_request(NOW_MS, &inputs, &Manifest::empty(), &window),
+    ))
+    .unwrap();
+    let report = render_spend(
+        &result,
+        &window,
+        NOW_MS,
+        None,
+        &analytics_magpie::Billing::default(),
+    )
+    .unwrap();
+    assert_eq!(report["totals"]["today"]["cache_estimated_usd"], 0.0);
+    assert_eq!(report["totals"]["today"]["cache_estimated_steps"], 1);
+    assert_eq!(
+        report["window"]["current"]["cache_estimated_usd"],
+        0.358921755007
+    );
+    assert_eq!(report["window"]["current"]["cache_estimated_steps"], 2);
+    assert_eq!(report["window"]["current"]["cache_range_only_steps"], 1);
+    assert_eq!(report["window"]["current"]["cache_unknown_steps"], 3);
+    let cohorts = report["window"]["cache_estimation"].as_array().unwrap();
+    assert_eq!(cohorts.len(), 2);
+    let opus = &cohorts[0];
+    assert_eq!(opus["model"], "claude-opus-4-5");
+    assert_eq!(opus["donor_model"], "claude-opus-5-5");
+    assert_eq!(opus["basis"], "same_family");
+    assert!(opus.get("historical_error").is_none());
+    assert_eq!(opus["cache_unknown_usd_range"], json!([0.25, 11.0]));
+    assert_eq!(
+        report["pricing_coverage"]["today"]["cache_estimation"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
 }
 
 #[test]
@@ -2290,7 +2665,6 @@ fn v2_billing_reports_a_pure_cache_unknown_route_as_a_band() {
     for path in [
         "/by_route",
         "/billing_headline/metered_cash",
-        "/billing_headline/subscription_list_equivalent",
         "/quota_headroom",
         "/digest/markdown_lines",
     ] {
@@ -2306,26 +2680,24 @@ fn v2_billing_reports_a_pure_cache_unknown_route_as_a_band() {
         1_000_010
     );
     let kiro = &report["digest"]["kiro_range"];
-    assert_eq!(kiro["today_usd_range"], json!([0.2002, 4.0002]));
+    assert_eq!(kiro["today_usd_range"], json!([0.2002, 8.0002]));
     let kiro_model = report["by_scope_model"]
         .as_array()
         .unwrap()
         .iter()
         .find(|row| row["model"] == "claude-opus-5-5")
         .unwrap();
-    assert_eq!(kiro_model["usd_range"], json!([0.2002, 4.0002]));
+    assert_eq!(kiro_model["usd_range"], json!([0.2002, 8.0002]));
     assert!(kiro_model["usd_est"].is_null());
-    assert_eq!(kiro["today_usd_midpoint"], 2.1002);
     assert_eq!(kiro["excluded_from_ratio"], true);
-    assert_eq!(
-        report["billing_headline"]["subscription_list_equivalent"][3]["today_usd_min"],
-        0.2002
+    assert!(
+        report["billing_headline"]["subscription_list_equivalent"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row["route"] != "kiro")
     );
-    assert_eq!(
-        report["billing_headline"]["subscription_list_equivalent"][3]["today_usd_max"],
-        4.0002
-    );
-    let band = json!([0.2002, 4.0002]);
+    let band = json!([0.2002, 8.0002]);
     for rows in [&report["by_scope"], &report["by_harness_model"]] {
         let row = rows
             .as_array()
@@ -2351,12 +2723,15 @@ fn v2_billing_reports_a_pure_cache_unknown_route_as_a_band() {
     assert_eq!(route["usd_range"], band);
     assert_eq!(route["cache_unknown_usd_range"], band);
     assert_eq!(route["cache_unknown_steps"], 1);
+    assert!(route.get("cache_estimated_usd").is_none());
+    assert_eq!(route["cache_range_only_steps"], 1);
+    assert_eq!(route["cache_range_only_tokens"], 1_000_010);
     assert_eq!(route["cache_unknown_tokens"], 1_000_010);
     let markdown = report["digest"]["markdown_lines"].as_array().unwrap();
     assert!(markdown.iter().any(|line| {
         line.as_str()
             .unwrap()
-            .starts_with("cache_unknown cost band: today $0.20–$4.00")
+            .starts_with("Estimated (cache split from backtest): today unavailable")
     }));
     assert!(
         !markdown
@@ -3420,7 +3795,8 @@ fn published_spend_files_match_the_golden_envelopes_and_additive_schema() {
              model_key = 'group/auto-gpt-6.1-sol', proxy_usd = 14.0
          WHERE step_uid = 'proxy';
          UPDATE fact_step SET ts = TIMESTAMP '2026-12-03 01:15:00',
-             model_key = 'claude-opus-5-5', input_tokens = 1000000, proxy_usd = 2.1
+             model_key = 'claude-opus-5-5', input_tokens = 1000000, proxy_usd = 2.1,
+             cache_rates = [4.0, 0.2, 5.0, 8.0], cache_observed_usd = [0, 0, 0, 0, 0]
          WHERE step_uid = 'unpriced';
          INSERT INTO fact_step SELECT * REPLACE (
              'missing-rate' AS step_uid, TIMESTAMP '2026-12-03 01:20:00' AS ts,
@@ -3552,7 +3928,7 @@ fn published_spend_files_match_the_golden_envelopes_and_additive_schema() {
                     )
                 });
         }
-        assert_eq!(actual, expected, "{name}");
+        assert_report_close(&expected, &actual, name);
     }
 }
 

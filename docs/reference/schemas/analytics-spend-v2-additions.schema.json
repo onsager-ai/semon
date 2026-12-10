@@ -21,7 +21,35 @@
     "stale": { "type": "boolean" },
     "stale_after_seconds": { "$ref": "#/$defs/count" },
     "stale_reason": { "const": "partial_drain_deferred" },
-    "window": { "$ref": "#/$defs/calendar" },
+    "window": {
+      "$ref": "#/$defs/calendar",
+      "properties": {
+        "cache_estimation": { "$ref": "#/$defs/cache_cohorts" },
+        "current": { "$ref": "#/$defs/cache_valuation" },
+        "prior_comparable": { "$ref": "#/$defs/cache_valuation" },
+        "buckets": { "$ref": "#/$defs/cache_rows" },
+        "by_scope": { "$ref": "#/$defs/cache_rows" },
+        "by_harness_model": { "$ref": "#/$defs/cache_rows" }
+      }
+    },
+    "pricing_coverage": {
+      "type": "object",
+      "properties": {
+        "today": { "$ref": "#/$defs/pricing_coverage" },
+        "prev_7d": { "$ref": "#/$defs/pricing_coverage" }
+      }
+    },
+    "by_scope": { "$ref": "#/$defs/cache_rows" },
+    "by_scope_model": { "$ref": "#/$defs/cache_rows" },
+    "by_harness_model": { "$ref": "#/$defs/cache_rows" },
+    "by_route": { "$ref": "#/$defs/cache_rows" },
+    "buckets": {
+      "type": "object",
+      "properties": {
+        "hourly_48h": { "$ref": "#/$defs/cache_rows" },
+        "daily_90d": { "$ref": "#/$defs/cache_rows" }
+      }
+    },
     "totals": {
       "type": "object",
       "required": ["today", "prev_7d", "24h", "7d", "30d", "same_time_yesterday"],
@@ -39,6 +67,7 @@
                 "metered_exact_plus_proxy_usd", "exact_plus_proxy_usd"
               ],
               "properties": {
+                "cache_estimated_usd": { "$ref": "#/$defs/usd" },
                 "verified_usd": { "$ref": "#/$defs/usd" },
                 "estimate_usd": { "$ref": "#/$defs/usd" },
                 "combined_usd": { "$ref": "#/$defs/usd" },
@@ -100,7 +129,84 @@
         }
       }
     },
+    "cache_valuation": {
+      "type": "object",
+      "properties": {
+        "cache_unknown_steps": { "$ref": "#/$defs/count" },
+        "cache_unknown_tokens": { "$ref": "#/$defs/count" },
+        "cache_unknown_usd_range": { "$ref": "#/$defs/usd_range" },
+        "usd_range": { "$ref": "#/$defs/usd_range" },
+        "cache_estimated_usd": { "$ref": "#/$defs/usd" },
+        "cache_estimated_steps": { "$ref": "#/$defs/count" },
+        "cache_estimated_tokens": { "$ref": "#/$defs/count" },
+        "cache_range_only_steps": { "$ref": "#/$defs/count" },
+        "cache_range_only_tokens": { "$ref": "#/$defs/count" },
+        "usd_estimated": { "type": "boolean" }
+      }
+    },
+    "usd_range": {
+      "type": ["array", "null"],
+      "minItems": 2,
+      "maxItems": 2,
+      "items": { "$ref": "#/$defs/usd" }
+    },
+    "cache_rows": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/cache_valuation" }
+    },
+    "pricing_coverage": {
+      "type": "object",
+      "properties": {
+        "cache_estimation": { "$ref": "#/$defs/cache_cohorts" },
+        "cache_estimated_tokens": { "$ref": "#/$defs/count" },
+        "cache_estimated_pct": { "type": "number", "minimum": 0 },
+        "range_tokens": { "$ref": "#/$defs/count" },
+        "range_pct": { "type": "number", "minimum": 0 },
+        "by_method": {
+          "type": "object",
+          "additionalProperties": { "$ref": "#/$defs/cache_valuation" }
+        }
+      }
+    },
+    "cache_cohorts": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/cache_cohort" }
+    },
+    "cache_cohort": {
+      "$ref": "#/$defs/cache_valuation",
+      "required": [
+        "harness", "model", "donor_model", "basis", "method", "training_start_utc",
+        "training_end_utc_exclusive", "cache_estimated_usd", "usd_estimated",
+        "cache_unknown_steps", "cache_unknown_tokens", "cache_unknown_usd_range",
+        "cache_estimated_steps", "cache_estimated_tokens",
+        "cache_range_only_steps", "cache_range_only_tokens"
+      ],
+      "properties": {
+        "harness": { "type": "string" },
+        "model": { "type": "string" },
+        "donor_model": { "type": "string" },
+        "basis": { "enum": ["direct_model", "same_family"] },
+        "method": { "const": "token_weighted_known_split" },
+        "training_start_utc": { "type": "string", "format": "date" },
+        "training_end_utc_exclusive": { "type": "string", "format": "date" },
+        "usd_estimated": { "const": true },
+        "historical_error": {
+          "type": "object",
+          "required": [
+            "absolute_pct", "observed_signed_pct", "test_start_utc", "test_end_utc_exclusive", "kind"
+          ],
+          "properties": {
+            "absolute_pct": { "type": "number", "minimum": 0 },
+            "observed_signed_pct": { "type": "number" },
+            "test_start_utc": { "type": "string", "format": "date" },
+            "test_end_utc_exclusive": { "type": "string", "format": "date" },
+            "kind": { "const": "guarded_backtest_aggregate_error" }
+          }
+        }
+      }
+    },
     "cost": {
+      "$ref": "#/$defs/cache_valuation",
       "type": "object",
       "required": [
         "verified_usd", "estimate_usd", "estimate_components", "combined_usd",
@@ -118,12 +224,6 @@
           }
         },
         "combined_usd": { "$ref": "#/$defs/usd" },
-        "cache_unknown_usd_range": {
-          "type": ["array", "null"],
-          "minItems": 2,
-          "maxItems": 2,
-          "items": { "$ref": "#/$defs/usd" }
-        },
         "total_tokens": { "$ref": "#/$defs/count" },
         "priced_steps": { "$ref": "#/$defs/count" },
         "unpriced_steps": { "$ref": "#/$defs/count" },

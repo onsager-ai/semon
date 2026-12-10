@@ -1894,7 +1894,7 @@ fn spend_request_at(
             historical.replace(
                 "/* older exact usage */",
                 "UNION ALL SELECT dt, epoch_ms(epoch_ms(attributed_at)), is_turn,
-                exact, usd, tokens, 1, cache_unknown, cache_low, cache_high
+                exact, usd, tokens, 1, cache_unknown, cache_low, cache_high, cache_estimated_usd
                 FROM task_usage_cost(epoch_ms($5::BIGINT)::DATE::VARCHAR, $4::VARCHAR,
                 $5, $1, json_extract_string($7::VARCHAR, '$.outside_detail[*]'))",
             )
@@ -1938,7 +1938,8 @@ fn spend_request_at(
              UNION ALL SELECT 'hourly',
                 json_array(epoch_ms(utc_hour), rank,
                     scope_key,
-                    json_array(verified, proxy, subscription, low, high, tokens, unpriced, priced, missing)
+                    json_array(verified, proxy, subscription, low, high, tokens, unpriced, priced, missing,
+                               cache_steps, cache_tokens, valuation)
                 )::VARCHAR FROM hourly_ranked",
         );
     let mut params = vec![
@@ -2355,11 +2356,9 @@ fn render_report(result: QueryResult, spend: bool, cached: Option<Value>) -> Opt
                 sources.insert(source.as_str()?.to_owned(), value);
             }
             "cost" => {
-                let fields = value.as_object_mut()?;
-                let section = fields.remove("section")?.as_str()?.to_owned();
-                let label = fields.remove("label")?.as_str()?.to_owned();
-                let exact = fields.get("exact_usd")?.clone();
-                fields.insert("metered_exact_usd".into(), exact);
+                let (section, label, cost): (String, String, analytics_spend::Cost) =
+                    serde_json::from_value(value).ok()?;
+                value = cost.totals();
                 let key = match section.as_str() {
                     "period" => {
                         periods.insert(label, value);
@@ -2368,7 +2367,7 @@ fn render_report(result: QueryResult, spend: bool, cached: Option<Value>) -> Opt
                     "hourly_48h" | "daily_90d" => "bucket",
                     _ => return None,
                 };
-                fields.insert(key.into(), json!(label));
+                value[key] = json!(label);
                 groups.entry(section).or_default().push(value);
             }
             _ => return None,

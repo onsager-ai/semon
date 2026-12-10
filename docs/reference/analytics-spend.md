@@ -166,33 +166,65 @@ timezone and clips the end to `as_of`. Bounds are rendered as UTC timestamps.
 
 `verified_usd` sums exact metered spend. `estimate_usd` sums the metered proxy
 and subscription list-price parts of `estimate_components`. `combined_usd`
-adds the verified and estimated amounts. The cache-unknown range is separate.
-Some estimates come from digest rates when catalog pricing is absent. Counts
-for unpriced steps and tokens still use catalog and override pricing.
-`pricing_coverage.*.by_method.exact` also includes catalog-priced subscription
-turns. Use `verified_usd` for the verified metered amount.
+adds the verified and estimated amounts. Some known-cache estimates come from
+digest rates when catalog pricing is absent. Counts for unpriced steps and
+tokens still use catalog and override availability. `pricing_coverage.*.by_method.exact`
+also includes catalog-priced subscription turns. Use `verified_usd` for the
+verified metered amount.
+
+`cache_estimated_usd` is the separate **Estimated (cache split from backtest)**
+amount. It values exclusive cache-unknown usage with the step's model, dated
+catalog rates, service tier, speed, and context threshold. Semon applies a
+token-weighted cohort split to unknown input and adds the observed output and
+other priced components. A target with a same-family donor still uses its own
+rates. Semon omits the amount when no point is available and emits zero when
+eligible usage has a zero valuation. `usd_estimated` is true when the row has a
+cache point. The point is separate from `verified_usd`, `estimate_usd`,
+`combined_usd`, `metered_exact_plus_proxy_usd`, `exact_plus_proxy_usd`, known-cache
+`usd_est`, and subscription or cash amounts.
+
+`cache_unknown_steps` and `cache_unknown_tokens` count all cache-unknown usage.
+The optional `cache_estimated_steps` and `cache_estimated_tokens` count usage with
+a point. `cache_range_only_steps` and `cache_range_only_tokens` count usage with a
+band and no point. The remaining cache-unknown usage lacks both. Scope,
+scope/model, harness/model, route, period and bucket rows expose these counts
+for their respective usage. `totals.prev_7d.daily_avg.cache_estimated_usd`
+divides the previous seven completed UTC days' point by seven when available.
+
+`cache_unknown_usd_range` is drill-in metadata. Its lower and upper endpoints
+use the cheapest and most expensive available input rates, including cache
+writes. Both endpoints add observed output, cache reads, cache writes, and web
+fees. Standard digest token rates can cover missing catalog token charges for
+supported models. Web fees require a catalog rate. The endpoints cover only
+usage with rates for all observed components and both endpoints, including usage
+with a point. Amounts are rounded to 12 decimal places. The range is null when
+no usage has both endpoints.
+`usd_range` on breakdown and route rows denotes the same range.
+
+`window.cache_estimation` lists the selected window's cohorts. For UTC today
+and the preceding completed week, see
+`pricing_coverage.{today,prev_7d}.cache_estimation`. Each row identifies the
+harness, target model and donor, with `basis` set to `direct_model` or
+`same_family`, the start and exclusive end of the seven-day UTC training
+window, and that cohort's cost and coverage. A window with several contributing
+models can have several rows. Coverage methods report points as
+`cache_estimated:<donor_model>` and report range-only usage as `range`.
+
+The bundled cohorts use checked, token-weighted known splits. Opus, Sonnet and
+Haiku transfers stay within their respective Claude families. GPT-6.1 Terra
+uses GPT-6.1 Sol shares from the same model generation. Additional direct GPT
+cohorts use their own checked known-split samples. Models without a defensible
+cohort or sufficient target rates have no point. The direct Opus 5.5
+`historical_error` records the guarded backtest's 20.7% aggregate error magnitude
+for December 2–5, 2026 UTC. Its estimate was 20.7% above recorded usage cost in
+that sample. This historical result does not provide a confidence interval.
 
 `hourly_attribution` lists every elapsed UTC hour of today, independent of the
 requested calendar window. Empty hours have zero costs and counts. The
-in-progress hour ends at `as_of` and has `partial: true`. Each hour includes
-up to five observed scope and model rows ordered by combined point spend, the
-upper cache-unknown bound, and token count, all descending. Scope keys,
-harness, and model break ties in ascending order.
-
-Spend totals and buckets expose three fields for usage with an unknown cache split.
-`cache_unknown_usd_range` is a two-value USD band from cached to uncached input
-pricing. Its endpoints are rounded to 12 decimal places. The range is null
-when no matching usage has rates for both endpoints. The endpoints cover only
-usage with those rates. `cache_unknown_tokens` and `cache_unknown_steps` count
-all cache-unknown usage, including rows without rates, and are zero when absent.
-These fields also appear on scope, scope/model, harness/model, and route rows.
-
-`metered_exact_plus_proxy_usd` includes exact metered spend and point proxies
-for usage with a known cache split. `exact_plus_proxy_usd` also includes
-`antigravity_list_usd`. Both omit the 50/50 cache-unknown midpoint. On
-breakdown and route rows, `usd_est` also retains point estimates for usage
-with a known cache split and is null for cache-unknown-only usage. The
-`usd_range` field on those rows is an alias of `cache_unknown_usd_range`.
+in-progress hour ends at `as_of` and has `partial: true`. Each hour includes up
+to five observed scope and model rows ordered by the sum of known-cache and
+cache-estimated points, upper cache-unknown bound, and token count, all
+descending. Scope keys, harness, and model break ties in ascending order.
 
 `by_scope` and `window.by_scope` group spend by observed facts. Each key is a
 string or null when the fact is unavailable.
@@ -213,8 +245,20 @@ period are included with zero current counts and null current estimates. Scope
 totals sum to UTC today for `by_scope` and to the requested interval for
 `window.by_scope`.
 
+`by_harness_model` returns one row per `(harness, model)` identity. If that
+model has both known-cache and cache-unknown usage, the row combines its known
+amounts and token/step counts, reports cache-unknown usage through
+`cache_unknown_steps`, `cache_unknown_tokens` and the separate
+`cache_unknown_usd_range`, and keeps unpriced usage in `unpriced_steps` and
+`unpriced_tokens`. `cache_unknown` is true when any usage in the combined row
+has an unknown cache split. It does not make the row's exact amount exact for
+all its usage.
+
 `by_scope_model` groups UTC today's usage by the four scope keys plus `harness`
-and `model`. The root thread ID in all three breakdowns lets Ostrom's roster attribute delegated worker spend to its owning Manager thread. Each row includes `total_tokens`, `unpriced_tokens`, `usd_est`, and
+and `model`. Each row exposes `exact_usd`, `priced_steps`, and `unpriced_steps`
+alongside the estimate, range and token coverage. The root thread ID in all
+three breakdowns lets Ostrom's roster attribute delegated worker spend to its
+owning Manager thread. Each row includes `total_tokens`, `unpriced_tokens`, `usd_est`, and
 `usd_range`. Rows are ordered by descending estimate with nulls last, then by
 descending band upper endpoint, descending token count, and ascending scope,
 harness, and model. Scope and harness/model breakdowns retain their key order.
@@ -226,8 +270,8 @@ also accepts `SEMON_PEERS_FILE`, with `--peers-file` taking precedence.
 
 `billing_headline` separates metered harness API costs, recorded monthly plans,
 and subscription usage valued at list rates. Cache-unknown usage stays outside
-the digest projection ratio. `digest.markdown_lines` shows its cost band in a
-separate line in the CLI's Markdown output. Its top drivers are the three
+the digest projection ratio. `digest.markdown_lines` shows the separate cache
+point and labels its backtest basis. `digest.kiro_range` holds detailed bounds. Its top drivers are the three
 highest-ranked `by_scope_model` rows, labelled with the observed repository,
 workspace, or host when available, followed by the harness and model.
 
@@ -269,3 +313,19 @@ The root `overlay_as_of` reports when the applied gateway sample was fetched.
 
 Thread-level separated spend and diagnostic task windows are documented in
 [Analytics tasks](analytics-tasks.md).
+
+
+### Refreshing cache split cohorts
+
+The collector and snapshot publisher use the profile values bundled with the
+binary. Refresh them through a reviewed change after running the owner-local
+guarded backtest with new UTC cutoffs against a pinned, complete analytics
+snapshot. The run needs the snapshot's published fact-step partitions and their
+live maps, dated price catalog and evidence-matched overrides. Keep the
+complete-day training window strictly before each held-out test date. Admit
+exclusive, known-split steps and reject cache-capable Claude/GPT samples with
+positive input and all cache components zero. Require at least 200 training
+steps per cohort, confirm its shares sum to one, and use the held-out known
+costs to check the result. Update only the reviewed shares, UTC training dates
+and historical error metadata. Keep inputs, raw evidence and reports in
+owner-local storage.
