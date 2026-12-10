@@ -2173,6 +2173,20 @@ fn cache_bands_include_observed_components_or_leave_usage_unpriced() {
         ("agg_usage_daily", "cache_unknown"),
     ] {
         db.execute_batch(&format!(
+            "UPDATE {table} SET split_unknown = true, cache_write_5m_tokens = 500000,
+                 cache_write_1h_tokens = 0 WHERE {predicate};"
+        ))
+        .unwrap();
+    }
+    // Unsplit writes span the digest 5m rate and the dated 1h rate.
+    check(Some([2.97, 13.77]));
+
+    for (table, predicate) in [
+        ("fact_step", "step_uid = 'unpriced'"),
+        ("agg_task_usage", "session_uid = 'k'"),
+        ("agg_usage_daily", "cache_unknown"),
+    ] {
+        db.execute_batch(&format!(
             "UPDATE {table} SET model_key = 'gpt-6.1-sol', model_alias = 'gpt-6.1-sol',
                  web_search_requests = 0 WHERE {predicate};"
         ))
@@ -2180,6 +2194,80 @@ fn cache_bands_include_observed_components_or_leave_usage_unpriced() {
     }
     // The digest's zero GPT write entries do not price observed writes.
     check(None);
+    db.execute_batch(
+        "INSERT INTO dim_price SELECT p.* REPLACE ('gpt-6.1-sol' AS model,
+             'gpt-6.1-sol' AS model_alias, 'cache_write_5m' AS rate_kind, 5 AS usd_per_unit)
+         FROM dim_price p WHERE p.model = 'codex-model';",
+    )
+    .unwrap();
+    // A single TTL rate cannot bound unsplit writes.
+    check(None);
+}
+
+#[test]
+fn web_only_cache_range_is_included_in_pricing_methods() {
+    let (db, _) = projected_report_fixture();
+    db.execute_batch(
+        "UPDATE fact_step SET model_key = 'claude-opus-5-5', model_alias = 'claude-opus-5-5',
+             split_unknown = true, input_tokens = 0, web_search_requests = 2
+         WHERE step_uid = 'unpriced';
+         INSERT INTO dim_price SELECT p.* REPLACE ('claude-opus-5-5' AS model,
+             'claude-opus-5-5' AS model_alias, 'web_search_request' AS rate_kind, 0.025 AS usd_per_unit)
+         FROM dim_price p WHERE p.model = 'codex-model';",
+    )
+    .unwrap();
+    let manifest = Manifest::empty();
+    let window = Window::parse(&BTreeMap::new(), NOW_MS).unwrap();
+    let inputs = SpendInputs {
+        price_fingerprint: 1,
+        spend_fingerprint: 1,
+        hosts: Value::Null,
+        quota: None,
+    };
+    let mut result = SpendResult::from_query(run_fixture_query(
+        &db,
+        spend_request(NOW_MS, &inputs, &manifest, &window),
+    ))
+    .unwrap();
+    result.routes = spend_routes(&run_fixture_query(
+        &db,
+        spend_routes_request(NOW_MS, &inputs, &manifest),
+    ))
+    .map(Arc::new);
+    let report = render_spend(
+        &result,
+        &window,
+        NOW_MS,
+        None,
+        &analytics_magpie::Billing::default(),
+    )
+    .unwrap();
+    let route = report["by_route"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["route"] == "unmatched:claude")
+        .unwrap();
+    for (method, total) in [
+        (
+            &report["pricing_coverage"]["today"]["by_method"]["range"],
+            &report["totals"]["today"],
+        ),
+        (&route["by_method"]["range"], route),
+    ] {
+        assert_eq!(method["tokens"], 0);
+        assert_eq!(method["cache_range_only_tokens"], 0);
+        assert_eq!(method["cache_range_only_steps"], 1);
+        assert_eq!(
+            method["cache_range_only_steps"],
+            total["cache_range_only_steps"]
+        );
+        assert_eq!(method["cache_unknown_usd_range"], json!([0.05, 0.05]));
+        assert_eq!(
+            method["cache_unknown_usd_range"],
+            total["cache_unknown_usd_range"]
+        );
+    }
 }
 
 #[test]

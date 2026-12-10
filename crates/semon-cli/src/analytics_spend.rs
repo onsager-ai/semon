@@ -580,7 +580,11 @@ fn methods_json(methods: BTreeMap<&str, Cost>) -> Value {
     Value::Object(
         methods
             .into_iter()
-            .filter(|(_, cost)| cost.tokens != 0 || cost.usd_est.unwrap_or(0.0) != 0.0)
+            .filter(|(_, cost)| {
+                cost.tokens != 0
+                    || cost.usd_est.unwrap_or(0.0) != 0.0
+                    || cost.cache_valuation.range_only_steps != 0
+            })
             .map(|(method, cost)| {
                 let mut value = cost.estimates();
                 value["tokens"] = json!(cost.tokens);

@@ -550,12 +550,24 @@ macro_rules! digest_cache_bound {
             ".read_rate * ",
             $input_factor,
             " / 1000000.0)
-                + coalesce(cache_observed_usd[3], cache_write_5m_tokens * nullif(",
+                + CASE WHEN split_unknown AND cache_write_5m_tokens > 0 THEN
+                    CASE WHEN ",
             $rates,
-            ".write5_rate, 0) / 1000000.0)
-                + coalesce(cache_observed_usd[4], cache_write_1h_tokens * nullif(",
+            "_write5 IS NOT NULL AND ",
             $rates,
-            ".write1_rate, 0) / 1000000.0)
+            "_write1 IS NOT NULL THEN cache_write_5m_tokens * ",
+            $edge,
+            "(",
+            $rates,
+            "_write5, ",
+            $rates,
+            "_write1) / 1000000.0 END
+                  ELSE coalesce(cache_observed_usd[3], cache_write_5m_tokens * ",
+            $rates,
+            "_write5 / 1000000.0) END
+                + coalesce(cache_observed_usd[4], cache_write_1h_tokens * ",
+            $rates,
+            "_write1 / 1000000.0)
                 + CASE WHEN input_tokens = 0 THEN 0.0 ELSE
                     input_tokens * ",
             $edge,
@@ -570,12 +582,12 @@ macro_rules! digest_cache_bound {
             ".read_rate * ",
             $input_factor,
             "),
-                        coalesce(cache_rates[3], nullif(",
+                        ",
             $rates,
-            ".write5_rate, 0)),
-                        coalesce(cache_rates[4], nullif(",
+            "_write5,
+                        ",
             $rates,
-            ".write1_rate, 0))
+            "_write1
                     ) / 1000000.0 END"
         )
     };
@@ -601,6 +613,12 @@ macro_rules! spend_cache_band_ctes {
             r#", 2, 1) AS low_input_factor, IF("#,
             digest_long_gpt!("band_model", "max_prompt"),
             r#", 2, 1) AS high_input_factor,
+        coalesce(cache_rates[3], nullif(lo.write5_rate, 0)) AS lo_write5,
+        coalesce(cache_rates[4], nullif(lo.write1_rate, 0)) AS lo_write1,
+        coalesce(cache_rates[3], nullif(hi.write5_rate, 0)) AS hi_write5,
+        coalesce(cache_rates[4], nullif(hi.write1_rate, 0)) AS hi_write1,
+        -- The parser stores unsplit writes in the 5m column. Both TTL rates
+        -- must exist to bound those writes.
         CASE WHEN lo.model IS NOT NULL AND catalog_cache_low IS NULL THEN "#,
             digest_cache_bound!("lo", "low_input_factor", "least"),
             r#" END AS digest_low,
