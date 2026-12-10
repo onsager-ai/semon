@@ -246,6 +246,7 @@ pub fn migrate_v9_to_v10(
             sessions: BTreeSet::new(),
             pricing: BTreeSet::new(),
         },
+        false,
     )?;
     copy_sidecars(&from, &to, &source, &analytics)?;
     commit_manifest(&analytics, &manifest)?;

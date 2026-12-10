@@ -832,6 +832,48 @@ pub(crate) fn lock_file(file: &File, exclusive: bool) -> Result<()> {
     }
 }
 
+/// Aggregate work in completed rollup refreshes during session publication.
+#[derive(Clone, Copy, Default)]
+pub struct RollupWork {
+    pub elapsed: Duration,
+    pub days: usize,
+    /// Step and turn Parquet inputs from an earlier generation.
+    pub reused_fragments: usize,
+    /// Time visiting retained fragments, including applying their batches.
+    pub reused_fragment_time: Duration,
+    /// Step and turn Parquet inputs written by the staged generation.
+    pub new_fragments: usize,
+    /// Time visiting newly written fragments, including applying their batches.
+    pub new_fragment_time: Duration,
+}
+
+impl std::ops::AddAssign for RollupWork {
+    fn add_assign(&mut self, other: Self) {
+        self.elapsed += other.elapsed;
+        self.days += other.days;
+        self.reused_fragments += other.reused_fragments;
+        self.reused_fragment_time += other.reused_fragment_time;
+        self.new_fragments += other.new_fragments;
+        self.new_fragment_time += other.new_fragment_time;
+    }
+}
+
+/// In-memory work totals from session publication cycles.
+#[derive(Clone, Copy, Default)]
+pub struct SessionPublishWork {
+    pub input_read_time: Duration,
+    pub input_changes: usize,
+    pub rollups: RollupWork,
+}
+
+impl std::ops::AddAssign for SessionPublishWork {
+    fn add_assign(&mut self, other: Self) {
+        self.input_read_time += other.input_read_time;
+        self.input_changes += other.input_changes;
+        self.rollups += other.rollups;
+    }
+}
+
 /// The analytics writer for one store directory. Holding it holds `analytics.lock`.
 pub struct Store<C: Clock = SystemClock> {
     pub(crate) analytics: PathBuf,
@@ -839,6 +881,7 @@ pub struct Store<C: Clock = SystemClock> {
     pub(crate) manifest: Manifest,
     index: LiveIndex,
     recovery_needed: std::cell::Cell<bool>,
+    session_publish_work: std::cell::Cell<SessionPublishWork>,
     pub(crate) partitions: BTreeMap<String, PartitionManifest>,
     origin_identity: Option<(String, OriginIdentity)>,
     #[cfg(test)]
@@ -881,6 +924,7 @@ impl Store<SystemClock> {
             manifest,
             index: LiveIndex::default(),
             recovery_needed: std::cell::Cell::new(true),
+            session_publish_work: std::cell::Cell::new(SessionPublishWork::default()),
             partitions: BTreeMap::new(),
             origin_identity: None,
             #[cfg(test)]
@@ -924,6 +968,7 @@ impl<C: Clock> Store<C> {
             manifest,
             index,
             recovery_needed: std::cell::Cell::new(false),
+            session_publish_work: std::cell::Cell::new(SessionPublishWork::default()),
             partitions,
             origin_identity: None,
             #[cfg(test)]
@@ -957,6 +1002,17 @@ impl<C: Clock> Store<C> {
 
     pub fn manifest(&self) -> &Manifest {
         &self.manifest
+    }
+
+    /// Drain diagnostic counters without changing published state.
+    pub fn take_session_publish_work(&self) -> SessionPublishWork {
+        self.session_publish_work.take()
+    }
+
+    pub(crate) fn record_session_publish_work(&self, work: SessionPublishWork) {
+        let mut total = self.session_publish_work.get();
+        total += work;
+        self.session_publish_work.set(total);
     }
 
     /// Refresh writer observations without installing new analytics data files.
@@ -1125,6 +1181,7 @@ impl<C: Clock> Store<C> {
                 index,
                 &[],
                 crate::rollups::RefreshDays::Overrides(dirty),
+                false,
             )?;
         }
         self.publish_manifest(manifest, None)?;
@@ -1190,6 +1247,7 @@ impl<C: Clock> Store<C> {
                     sessions: BTreeSet::new(),
                     pricing: BTreeSet::new(),
                 },
+                false,
             )?;
         } else {
             manifest.generation = self.manifest.generation;
@@ -1243,7 +1301,7 @@ impl<C: Clock> Store<C> {
         if upgrade_t3 {
             crate::t3_storage::upgrade(&self.analytics, &mut manifest)?;
         }
-        crate::rollups::refresh(
+        let rollups = crate::rollups::refresh(
             &self.analytics,
             &mut manifest,
             &self.index,
@@ -1252,7 +1310,12 @@ impl<C: Clock> Store<C> {
                 sessions: BTreeSet::new(),
                 pricing: usage_days,
             },
+            true,
         )?;
+        self.record_session_publish_work(SessionPublishWork {
+            rollups,
+            ..Default::default()
+        });
         self.publish_manifest(manifest, None)?;
         self.recovery_needed.set(false);
         self.stamp_unpublication()?;
@@ -1528,7 +1591,7 @@ impl<C: Clock> Store<C> {
             manifest.price_prompt_thresholds = None;
             crate::rollups::ensure_price_metadata(&self.analytics, &mut manifest)?;
         }
-        crate::rollups::refresh(
+        let rollups = crate::rollups::refresh(
             &self.analytics,
             &mut manifest,
             &self.index,
@@ -1537,7 +1600,12 @@ impl<C: Clock> Store<C> {
                 sessions: session_days,
                 pricing: BTreeSet::new(),
             },
+            true,
         )?;
+        self.record_session_publish_work(SessionPublishWork {
+            rollups,
+            ..Default::default()
+        });
         Ok(Staged {
             manifest,
             dirty,
@@ -2570,6 +2638,11 @@ mod tests {
             .timestamp_millis();
         let dec5 = dec4 + 86_400_000;
         store.publish(&update(&[(S1, 3)], "dec4", dec4)).unwrap();
+        let work = store.take_session_publish_work().rollups;
+        assert!(work.new_fragments > 0);
+        assert!(work.new_fragment_time <= work.elapsed);
+        assert_eq!(work.reused_fragments, 0);
+        assert_eq!(work.reused_fragment_time, Duration::ZERO);
         let dec4_state = store.manifest.rollup_days["2026-12-04"].clone();
         store.publish(&update(&[(S2, 4)], "dec5", dec5)).unwrap();
         assert_eq!(store.manifest.rollup_days["2026-12-04"], dec4_state);
@@ -2603,6 +2676,11 @@ mod tests {
         let mut reopened = Store::open_with_clock(dir.path(), TestClock::new(0)).unwrap();
         assert!(!reopened.manifest.rollups_current());
         let generation = reopened.sync_rollups().unwrap();
+        let work = reopened.take_session_publish_work().rollups;
+        assert!(work.reused_fragments > 0);
+        assert!(work.reused_fragment_time <= work.elapsed);
+        assert_eq!(work.new_fragments, 0);
+        assert_eq!(work.new_fragment_time, Duration::ZERO);
         assert_eq!(generation, before.generation + 1);
         assert_eq!(reopened.manifest.partitions, before.partitions);
         assert_eq!(reopened.manifest.rollup_days, original.rollup_days);

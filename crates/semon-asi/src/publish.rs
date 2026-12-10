@@ -6,6 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+use std::time::Instant;
 
 use arrow::array::{
     Array, ArrayRef, BooleanArray, Float64Array, Int64Array, ListArray, StringArray,
@@ -24,8 +25,8 @@ use crate::parquet_io::read_batches;
 use crate::projection::{Cell, Row, project};
 use crate::schema::{Column, Kind, TABLES, Table, Type};
 use crate::store::{
-    Clock, SourceCheckpoints, SourceMissing, SourceState, Store, T3SnapshotCheckpoint, TableBatch,
-    Update, Versions,
+    Clock, SessionPublishWork, SourceCheckpoints, SourceMissing, SourceState, Store,
+    T3SnapshotCheckpoint, TableBatch, Update, Versions,
 };
 
 mod antigravity;
@@ -89,9 +90,14 @@ pub fn publish_cycle<C: Clock, I: AnalyticsInput>(
         .checkpoints
         .get(namespace)
         .map(String::as_str);
-    let batch = input
-        .read_admitted(checkpoint, budget)
-        .map_err(PublishError::Input)?;
+    let started = Instant::now();
+    let batch = input.read_admitted(checkpoint, budget);
+    store.record_session_publish_work(SessionPublishWork {
+        input_read_time: started.elapsed(),
+        input_changes: batch.as_ref().map_or(0, |batch| batch.changes.len()),
+        ..Default::default()
+    });
+    let batch = batch.map_err(PublishError::Input)?;
     if batch.namespace != namespace {
         return Err(PublishError::Store(Error::invalid(
             "input returned a batch for another namespace",

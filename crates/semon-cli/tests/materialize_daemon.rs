@@ -23,6 +23,23 @@ const SESSIONS: &str = "WATCHDOG=1\nSTATUS=materializing sessions";
 const SESSIONS_FINISHED: &str = "WATCHDOG=1\nSTATUS=sessions finished";
 const CHECKING: &str = "WATCHDOG=1\nSTATUS=checking inputs";
 
+fn last_session_pass(output: &str) -> &str {
+    output
+        .lines()
+        .rfind(|line| line.starts_with("semon analytics materialize: session_pass "))
+        .expect("session pass diagnostics")
+}
+
+fn pass_count(pass: &str, name: &str) -> usize {
+    pass.split_ascii_whitespace()
+        .filter_map(|field| field.split_once('='))
+        .find(|(key, _)| *key == name)
+        .unwrap_or_else(|| panic!("missing {name} in {pass}"))
+        .1
+        .parse()
+        .unwrap()
+}
+
 struct Daemon {
     child: Child,
     notify: UnixDatagram,
@@ -246,6 +263,28 @@ fn local_watcher_wakes_on_jsonl_and_zst_without_wake_file_and_stays_idle() {
             .keys()
             .any(|key| key.ends_with(&format!("/codex/{LOCAL_CODEX_SESSION}")))
     );
+    let output = daemon.output();
+    let pass = last_session_pass(&output);
+    let count = |name| pass_count(pass, name);
+    assert_eq!(count("qualifications"), 1, "{pass}");
+    assert_eq!(count("writers_opened"), 1, "{pass}");
+    assert!(count("admission_unchanged") > 0, "{pass}");
+    assert!(
+        count("admission_unchanged_check_ms") <= count("admission_check_ms"),
+        "{pass}"
+    );
+    assert!(count("admission_scans") > 0, "{pass}");
+    assert!(count("input_changes") > 0, "{pass}");
+    assert!(count("rollup_new_fragments") > 0, "{pass}");
+    assert!(
+        count("rollup_reused_fragment_ms") + count("rollup_new_fragment_ms") <= count("rollup_ms"),
+        "{pass}"
+    );
+    assert!(pass.contains("compaction_attempted=true"), "{pass}");
+    assert!(
+        !pass.contains('/') && !pass.contains(LOCAL_CODEX_SESSION),
+        "{pass}"
+    );
 
     // A Zstandard frame containing one JSONL line. Only the wake is under test.
     home.write(
@@ -369,6 +408,14 @@ fn watch_pass_gives_each_origin_one_batch_and_defers_compaction_when_partial() {
         );
         let output = daemon.terminate();
         if bounded_input {
+            assert!(
+                output.lines().any(|line| {
+                    line.starts_with("semon analytics materialize: session_pass ")
+                        && line.contains("batches=3 more_work=true")
+                        && line.contains("compaction_attempted=false")
+                }),
+                "{output}"
+            );
             assert!(
                 output.contains("compaction_deferred batches=3 more_work=true"),
                 "{output}"
@@ -628,6 +675,15 @@ fn received_antigravity_wake_materializes_under_no_local_without_t3() {
     post(&request);
     signal(&receiver_dir, 1, 0);
     daemon.wait_for(SESSIONS_FINISHED);
+
+    let output = daemon.output();
+    let pass = last_session_pass(&output);
+    assert_eq!(pass_count(pass, "writer_open_rollup_days"), 1, "{pass}");
+    assert_eq!(pass_count(pass, "rollup_days"), 0, "{pass}");
+    assert!(
+        pass_count(pass, "writer_open_rollup_ms") <= pass_count(pass, "writer_open_ms"),
+        "{pass}"
+    );
 
     let root = home.root.join("state/analytics-store");
     let first = semon_asi::read_manifest(&root).unwrap().unwrap();
