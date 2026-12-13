@@ -142,12 +142,30 @@ pub(crate) fn replace_machine(
     analytics: &Path,
     manifest: &mut Manifest,
     machine: &str,
-    [source, thread, interaction, wait, run]: [(&'static Table, Vec<Row>); 5],
+    [
+        source,
+        thread,
+        interaction,
+        wait,
+        run,
+        lineage_source,
+        dispatch,
+        child_run,
+    ]: [(&'static Table, Vec<Row>); 8],
 ) -> Result<bool> {
     let machine = machine_hash(machine);
     let mut changed = false;
     // Compare facts first so source freshness follows changes anywhere in the snapshot.
-    for (table, rows) in [thread, interaction, wait, run, source] {
+    for (table, rows) in [
+        thread,
+        interaction,
+        wait,
+        run,
+        dispatch,
+        child_run,
+        lineage_source,
+        source,
+    ] {
         let mut old: BTreeMap<_, _> = manifest
             .files_of(table.name)
             .filter_map(|file| {
@@ -340,12 +358,14 @@ mod tests {
         a.interactions.append(&mut new.interactions);
         let updated = publish(&mut store, "a", &a);
         let after = read_manifest(dir.path()).unwrap().unwrap();
-        assert_eq!(after.global_files.len(), 18);
+        assert_eq!(after.global_files.len(), 20);
         assert_eq!(after.generation, before.generation + 1);
         let a_hash = machine_hash("a");
         for file in &before.global_files {
             let (machine, dt, _) = identity(file).unwrap();
-            let changed = machine == a_hash && matches!(dt, "all" | "1970-01-02");
+            let changed = machine == a_hash
+                && file.table != "dim_t3_lineage_source"
+                && matches!(dt, "all" | "1970-01-02");
             assert_eq!(after.global_files.contains(file), !changed, "{}", file.path);
             assert_eq!(after.unpublished.contains_key(&file.path), changed);
             assert!(store.analytics_dir().join(&file.path).is_file());
@@ -407,7 +427,7 @@ mod tests {
     }
 
     #[test]
-    fn refresh_repartitions_flat_v10_without_sidecars() {
+    fn refresh_repartitions_flat_t3_rows_without_sidecars() {
         let dir = tempfile::tempdir().unwrap();
         let analytics = dir.path().join("analytics");
         let mut flat = Manifest {
@@ -419,6 +439,9 @@ mod tests {
             .zip(project("b", observations(TODAY), TODAY))
         {
             a.extend(b);
+            if a.is_empty() || table.name == "dim_t3_lineage_source" {
+                continue;
+            }
             flat.global_files.push(
                 write_level0(
                     &analytics,

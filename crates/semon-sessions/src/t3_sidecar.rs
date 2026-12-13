@@ -10,7 +10,8 @@ use std::{
 
 use chrono::{DateTime, NaiveDate, Utc};
 use semon_asi::projection::t3::{
-    EtaExtract, InteractionHour, PromptTriageEntry, Run, Snapshot, Thread, Wait, WbMessage,
+    EtaExtract, InteractionHour, Lineage, LineageCoverage, PromptTriageEntry, Run, Snapshot,
+    Thread, Wait, WbMessage,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
@@ -137,10 +138,23 @@ pub fn trim_snapshot_to_bytes(
     rows.extend(snapshot.waits.into_iter().map(ReportRow::Wait));
     rows.extend(snapshot.runs.into_iter().map(ReportRow::Run));
     rows.sort_by_key(|row| row.priority(&open));
-    let mut trimmed = Snapshot::default();
-    // Reserve punctuation per row and all three optional array keys.
-    let overhead = serde_json::to_vec(&trimmed)?.len()
-        + r#","wb_messages":[],"eta_extracts":[],"prompt_triage":[]"#.len();
+    // Reserve space for a complete dispatch/run cohort before trimming the
+    // independent report rows. An incomplete cohort could look like lost lineage.
+    let optional_keys = r#","wb_messages":[],"eta_extracts":[],"prompt_triage":[]"#.len();
+    let mut trimmed = Snapshot {
+        lineage: snapshot.lineage,
+        ..Snapshot::default()
+    };
+    let mut overhead = serde_json::to_vec(&trimmed)?.len() + optional_keys;
+    if overhead > max_bytes
+        && !(trimmed.lineage.dispatches.is_empty() && trimmed.lineage.child_runs.is_empty())
+    {
+        trimmed.lineage = Lineage {
+            coverage: LineageCoverage::OmittedForSize,
+            ..Lineage::default()
+        };
+        overhead = serde_json::to_vec(&trimmed)?.len() + optional_keys;
+    }
     let mut remaining = max_bytes.saturating_sub(overhead);
     for row in rows {
         let size = row.bytes()?.len() + 1;

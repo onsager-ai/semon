@@ -2113,7 +2113,7 @@ pub(super) mod tests {
         let mut value = serde_json::from_slice::<Value>(&body).unwrap();
         value["observed_at_ms"] = json!(123);
         assert_eq!(post(&serde_json::to_vec(&value).unwrap()).status, 507);
-        value["version"] = json!(2);
+        value["version"] = json!(1);
         assert_eq!(post(&serde_json::to_vec(&value).unwrap()).status, 400);
         value["version"] = json!(T3_TELEMETRY_VERSION);
         value["unexpected"] = json!(true);

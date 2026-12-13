@@ -3,11 +3,16 @@
 use serde::{Deserialize, Serialize};
 
 use crate::schema::{
-    DIM_T3_SOURCE, DIM_T3_THREAD, FACT_T3_OWNER_INTERACTION_HOUR, FACT_T3_RUN, FACT_T3_WAIT,
+    DIM_T3_LINEAGE_SOURCE, DIM_T3_SOURCE, DIM_T3_THREAD, FACT_T3_DELEGATION,
+    FACT_T3_DELEGATION_RUN, FACT_T3_OWNER_INTERACTION_HOUR, FACT_T3_RUN, FACT_T3_WAIT,
     T3_RUN_STATUS, T3_WAIT_KIND, T3_WAIT_STATUS, Table,
 };
 
 use super::{Cell, Row, boolean, date_key, int, row, text, time};
+
+mod lineage;
+
+pub use lineage::{Delegation, DelegationRun, Lineage, LineageCoverage};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -16,6 +21,7 @@ pub struct Snapshot {
     pub interactions: Vec<InteractionHour>,
     pub waits: Vec<Wait>,
     pub runs: Vec<Run>,
+    pub lineage: Lineage,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub wb_messages: Vec<WbMessage>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -205,7 +211,7 @@ pub(crate) fn project(
     machine: &str,
     snapshot: Snapshot,
     materialized_at: i64,
-) -> [(&'static Table, Vec<Row>); 5] {
+) -> [(&'static Table, Vec<Row>); 8] {
     let first_at = snapshot
         .interactions
         .iter()
@@ -307,12 +313,20 @@ pub(crate) fn project(
             ("failed", boolean(Some(run.status == "failed"))),
         ])
     });
+    let lineage_source = row([
+        ("machine_key", text(machine)),
+        ("lineage_coverage", text(snapshot.lineage.coverage.as_str())),
+    ]);
+    let (dispatches, child_runs) = lineage::project(machine, snapshot.lineage);
     [
         (&DIM_T3_SOURCE, vec![source]),
         (&DIM_T3_THREAD, threads.collect()),
         (&FACT_T3_OWNER_INTERACTION_HOUR, interactions.collect()),
         (&FACT_T3_WAIT, waits.collect()),
         (&FACT_T3_RUN, runs.collect()),
+        (&DIM_T3_LINEAGE_SOURCE, vec![lineage_source]),
+        (&FACT_T3_DELEGATION, dispatches),
+        (&FACT_T3_DELEGATION_RUN, child_runs),
     ]
 }
 

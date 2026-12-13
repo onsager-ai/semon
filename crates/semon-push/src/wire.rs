@@ -73,7 +73,7 @@ pub struct Length {
     pub head_sha256: Option<String>,
 }
 
-pub const T3_TELEMETRY_VERSION: u32 = 1;
+pub const T3_TELEMETRY_VERSION: u32 = 2;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -126,6 +126,9 @@ impl T3TelemetryPush {
                 .any(|row| !row.is_valid())
         {
             return Err("invalid or oversized T3 prompt triage observations");
+        }
+        if !self.snapshot.lineage.is_valid() {
+            return Err("invalid T3 delegation lineage");
         }
         Ok(())
     }

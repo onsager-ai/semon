@@ -218,15 +218,16 @@ The answer is 200 when it is stored. A receiver that hasn't had facts for a whil
 
 ### `POST <url>/v1/push/t3-telemetry`
 
-An authenticated origin can replace its T3 telemetry with a version 1 snapshot.
+An authenticated origin can replace its T3 telemetry with a version 2 snapshot.
 
 ```json
-{"version":1,"observed_at_ms":1796092680000,"snapshot":{"threads":[],"interactions":[],"waits":[],"runs":[]}}
+{"version":2,"observed_at_ms":1796092680000,"snapshot":{"threads":[],"interactions":[],"waits":[],"runs":[],"lineage":{"coverage":"unsupported","dispatches":[],"child_runs":[]}}}
 ```
 
 `observed_at_ms` is the UTC Unix timestamp in milliseconds when the sender
 prepared the upload. The snapshot includes thread and run metadata, hourly
-interaction counts, and wait status. It can also include up to 12,000
+interaction counts, wait status, and [T3 delegation lineage](reference/t3-delegation.md).
+It can also include up to 12,000
 `wb_messages`, 12,000 `eta_extracts`, and 5,000 `prompt_triage` rows. These
 contain structured footer, forecast, and triage metadata derived at the
 origin. It carries no message, question, answer, or secret values. The three
@@ -238,8 +239,10 @@ The 6 MiB body limit, machine quota, and custody rules also apply. Success is
 `semon push --t3-db PATH` (or `SEMON_T3_DB`) reads the native SQLite projection
 once at the end of a one-shot push or every five minutes with `--watch`. It
 saves the acknowledged snapshot digest in push state and skips an unchanged
-upload. If necessary, it trims the snapshot to fit the 6 MiB body limit,
-prioritizing open tasks, related observations, and recent rows. An older
+upload. If necessary, it keeps the delegation cohort together before trimming
+independent report rows to the 6 MiB limit. It prioritizes open tasks, related
+observations, and recent rows. An oversized lineage cohort is marked
+`omitted_for_size`. An older
 receiver's **404** produces one warning per sender process.
 Facts and status heartbeats carry no T3 snapshots.
 

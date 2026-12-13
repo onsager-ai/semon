@@ -32,6 +32,11 @@ fn materialize(home: &fixture::Fixture, t3_db: Option<&Path>) {
 
 #[cfg(feature = "asi-query")]
 fn query(home: &fixture::Fixture, sql: &str) -> Value {
+    query_with_params(home, sql, &json!([]))
+}
+
+#[cfg(feature = "asi-query")]
+fn query_with_params(home: &fixture::Fixture, sql: &str, params: &Value) -> Value {
     let output = home
         .command(env!("CARGO_BIN_EXE_semon"))
         .args([
@@ -39,6 +44,8 @@ fn query(home: &fixture::Fixture, sql: &str) -> Value {
             "sql",
             "--query",
             sql,
+            "--params",
+            &params.to_string(),
             "--timeout-ms",
             "10000",
             "--cache",
@@ -54,7 +61,7 @@ fn query(home: &fixture::Fixture, sql: &str) -> Value {
     );
     assert!(!stdout.contains(PRIVATE));
     let report: Value = serde_json::from_str(&stdout).unwrap();
-    assert_eq!(report["asi_schema_version"], 10);
+    assert_eq!(report["asi_schema_version"], 11);
     report["rows"].clone()
 }
 
@@ -604,7 +611,7 @@ fn t3_materialization_combines_three_hosts_and_only_replaces_changed_snapshots()
         semon_asi::read_manifest(&store).unwrap().unwrap()
     };
     let first = materialize();
-    assert_eq!(first.schema_version, 10);
+    assert_eq!(first.schema_version, 11);
     assert_eq!(first.files_of("fact_t3_owner_interaction_hour").count(), 6);
     assert_eq!(
         query(
@@ -668,8 +675,8 @@ fn standalone_t3_materialization_updates_private_sidecar_without_parquet_churn()
     let root = home.root.join("state/analytics-store");
     let file = root.join("local-t3-telemetry.json");
     let first = semon_asi::read_manifest(&root).unwrap().unwrap();
-    assert_eq!(semon_asi::schema::ASI_SCHEMA_VERSION, 10);
-    assert_eq!(first.schema_version, 10);
+    assert_eq!(semon_asi::schema::ASI_SCHEMA_VERSION, 11);
+    assert_eq!(first.schema_version, 11);
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -767,4 +774,165 @@ fn eval_extractor_returns_only_structured_predictions_in_default_builds() {
     assert_eq!(result["missingIds"].as_array().unwrap().len(), 201);
     assert_eq!(result["missingIds"][0], "missing-0");
     assert_eq!(result["missingIds"][200], "missing-200");
+}
+
+#[cfg(feature = "asi-query")]
+#[test]
+fn t3_delegation_keeps_exact_dispatch_and_retry_keys_in_published_rows() {
+    let home = fixture::Fixture::new();
+    home.write("empty-proc/sys/kernel/hostname", b"host-b\n");
+    let path = home.root.join("native-t3.sqlite");
+    let source = Connection::open(&path).unwrap();
+    source.execute_batch(SCHEMA).unwrap();
+    materialize(&home, Some(&path));
+    assert_eq!(
+        query(&home, "SELECT lineage_coverage FROM dim_t3_lineage_source"),
+        json!([["unsupported"]])
+    );
+
+    source
+        .execute_batch(include_str!(
+            "../../../tests/fixtures/compatibility/t3-delegation.sql"
+        ))
+        .unwrap();
+    let snapshot = semon_sessions::read_t3_telemetry(&path, None, false).unwrap();
+    assert!(
+        !serde_json::to_string(&snapshot.lineage)
+            .unwrap()
+            .contains(PRIVATE)
+    );
+    let payload = semon_push::wire::T3TelemetryPush {
+        version: semon_push::wire::T3_TELEMETRY_VERSION,
+        observed_at_ms: 1,
+        snapshot,
+    };
+    let mut wire: semon_push::wire::T3TelemetryPush =
+        serde_json::from_slice(&serde_json::to_vec(&payload).unwrap()).unwrap();
+    assert!(wire.validate().is_ok());
+    let duplicate = wire.snapshot.lineage.child_runs[0].clone();
+    wire.snapshot.lineage.child_runs.push(duplicate);
+    assert!(wire.validate().is_err());
+
+    materialize(&home, Some(&path));
+    assert_eq!(
+        query(&home, "SELECT lineage_coverage FROM dim_t3_lineage_source"),
+        json!([["supported"]])
+    );
+    assert_eq!(
+        query(
+            &home,
+            "SELECT delegate_id, parent_run_id, parent_node_id, ambiguity_reason
+             FROM fact_t3_delegation WHERE machine_key = 'host-b' ORDER BY delegate_id"
+        ),
+        json!([
+            [
+                "delegate-ambiguous",
+                "run-codex",
+                "root-codex",
+                "child_run_unmatched"
+            ],
+            ["delegate-first", "run-codex", "root-codex", null],
+            [
+                "delegate-missing",
+                "run-claude",
+                "wrong-node",
+                "parent_run_unmatched"
+            ],
+            [
+                "delegate-nested",
+                "run-claude-retry",
+                "root-claude-retry",
+                null
+            ],
+            [
+                "delegate-remote",
+                "run-codex",
+                "root-codex",
+                "remote_origin_unmapped"
+            ],
+            [
+                "delegate-remote-old",
+                "run-codex",
+                "root-codex",
+                "remote_run_missing"
+            ]
+        ])
+    );
+    assert_eq!(
+        query(
+            &home,
+            "SELECT delegate_id, child_run_id, evidence, ambiguity_reason
+             FROM fact_t3_delegation_run WHERE machine_key = 'host-b' ORDER BY child_run_id"
+        ),
+        json!([
+            ["delegate-nested", "run-ag", "delegated_task_id", null],
+            ["delegate-first", "run-claude", "spawn_transfer", null],
+            ["delegate-first", "run-claude-retry", "continuation", null],
+            [null, "run-cycle-one", null, "cyclic_run_continuation"],
+            [null, "run-cycle-two", null, "cyclic_run_continuation"],
+            [null, "run-orphan", null, "delegate_unmatched"]
+        ])
+    );
+    assert_eq!(
+        query(
+            &home,
+            "SELECT remote_environment_id, remote_thread_id, remote_run_id
+             FROM fact_t3_delegation WHERE delegate_id = 'delegate-remote'"
+        ),
+        json!([["env-fixture", "thread-custom", "run-custom"]])
+    );
+
+    let remote_query = include_str!("../../../docs/reference/t3-delegation.md")
+        .split_once("```sql\n")
+        .unwrap()
+        .1
+        .split_once("\n```")
+        .unwrap()
+        .0;
+    let remote = |machine| {
+        query_with_params(
+            &home,
+            remote_query,
+            &json!(["host-b", "env-fixture", machine]),
+        )
+    };
+    assert_eq!(remote("host-b")[0][1], Value::Null);
+    assert_eq!(remote("host-b")[0][5], "remote_origin_unmapped");
+    assert_eq!(remote("host-remote")[0][5], "remote_run_unmatched");
+
+    let mut store = semon_asi::Store::open(&home.root.join("state/analytics-store")).unwrap();
+    let mut other = payload.snapshot;
+    other.lineage = Default::default();
+    semon_asi::publish::publish_t3_snapshot(
+        &mut store,
+        "host-remote",
+        None,
+        other,
+        Default::default(),
+    )
+    .unwrap();
+    drop(store);
+    let mapped = remote("host-remote");
+    assert_eq!(mapped[0][0], "delegate-remote");
+    assert_eq!(mapped[0][1], "host-remote");
+    assert_eq!(mapped[0][5], Value::Null);
+    assert_eq!(mapped[1][1], Value::Null);
+    assert_eq!(mapped[1][5], "remote_run_missing");
+
+    // A change only in the native subagent table must invalidate the publish digest.
+    source
+        .execute_batch(
+            "UPDATE orchestration_v2_projection_subagents
+                SET status = 'completed', completed_at = '2026-12-01T03:00:00Z'
+              WHERE subagent_id = 'delegate-remote'",
+        )
+        .unwrap();
+    materialize(&home, Some(&path));
+    assert_eq!(
+        query(
+            &home,
+            "SELECT status FROM fact_t3_delegation WHERE delegate_id = 'delegate-remote'"
+        ),
+        json!([["completed"]])
+    );
 }

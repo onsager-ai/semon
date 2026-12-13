@@ -1,0 +1,90 @@
+# T3 delegation lineage
+
+Use an `asi-query` build to read T3 dispatches from the published Semon store.
+The tables are populated by the existing T3 materializer, including metadata
+received through T3 telemetry Push v2. Check coverage first. A missing
+`dim_t3_lineage_source` row means the origin has yet to publish lineage.
+`unsupported` means the app-owned subagent projection shape was absent.
+`partial` means the spawn transfer or turn-item shape was absent, so direct
+run links can be present while initial runs remain unmatched.
+`omitted_for_size` means the lineage cohort alone exceeded the Push budget.
+
+```sh
+semon query sql --limit 100 --timeout-ms 5000 --params '["origin-a"]' \
+  --query 'SELECT lineage_coverage, _gen FROM dim_t3_lineage_source WHERE machine_key = $1'
+```
+
+Find dispatches by parent thread and inspect each recorded parent run and node.
+A dispatch with null `ambiguity_reason` has at least one verified local child run.
+
+```sh
+semon query sql --limit 100 --timeout-ms 5000 --params '["origin-a","thread-parent"]' \
+  --query 'SELECT delegate_id, parent_run_id, parent_node_id, child_thread_id,
+                  status, started_at, completed_at, ambiguity_reason, _gen
+           FROM fact_t3_delegation
+           WHERE machine_key = $1 AND parent_thread_id = $2
+           ORDER BY updated_at DESC, delegate_id'
+```
+
+Count dispatches in `fact_t3_delegation`. Join to `fact_t3_delegation_run` on
+`(machine_key, delegate_id)` for the individual child runs. Join a local
+child run to `fact_t3_run` on `(machine_key, child_thread_id, child_run_id)`
+against `(machine_key, thread_id, run_id)` for run status and timestamps.
+A retry has its own run ID. A follow-up that T3 records as a new dispatch
+has a new delegate ID. An unresolved child-run candidate has a null
+`delegate_id` and a reason. A Parquet row's `_gen` is the Semon publication
+generation that wrote that slice. The query response pins the read to a
+manifest generation.
+
+## Remote children
+
+Supply a verified mapping from the parent origin and its T3 linked environment
+ID to a destination Semon machine key. For example, pass
+`--params '["origin-a","environment:b","origin-b"]' --limit 100 --timeout-ms 5000`
+to `semon query sql` with the query below. Keep the mapping scoped to the
+origin that recorded the dispatch. The result returns a child origin only
+when the mapped origin has published the exact recorded thread and run pair.
+An absent source run ID stays unresolved.
+
+```sql
+SELECT d.delegate_id,
+       CASE WHEN r.run_id IS NOT NULL THEN r.machine_key END AS child_machine_key,
+       d.remote_environment_id, d.remote_thread_id, d.remote_run_id,
+       CASE
+         WHEN d.ambiguity_reason <> 'remote_origin_unmapped' THEN d.ambiguity_reason
+         WHEN d.remote_environment_id <> $2 OR $3 IS NULL OR $3 = d.machine_key
+           THEN 'remote_origin_unmapped'
+         WHEN r.run_id IS NULL THEN 'remote_run_unmatched'
+       END AS ambiguity_reason,
+       d._gen
+  FROM fact_t3_delegation d
+  LEFT JOIN fact_t3_run r
+    ON d.ambiguity_reason = 'remote_origin_unmapped'
+   AND d.remote_environment_id = $2
+   AND $3 <> d.machine_key
+   AND r.machine_key = $3
+   AND r.thread_id = d.remote_thread_id AND r.run_id = d.remote_run_id
+ WHERE d.machine_key = $1 AND d.remote_environment_id IS NOT NULL
+ ORDER BY d.updated_at DESC, d.delegate_id
+```
+
+## Source evidence
+
+The reader uses the app-owned `orchestration_v2_projection_subagents` record
+as the dispatch. T3 derives its task node ID from the dispatch command ID.
+The parent run must exist on the recorded parent thread. A local child
+binding needs a valid T3 thread chain and a source-recorded run association.
+The initial run can be identified by the `subagent_spawn` transfer and its
+task turn item. Other runs can carry `delegatedTaskId` directly or continue
+a verified run via T3's recorded continuation IDs. Conflicting evidence
+and broken or cyclic chains produce unresolved observations. Timestamps
+describe lifecycle and never match identities. The projection includes
+only scalar IDs, status, timestamps, and coverage. The governed analytics
+export excludes the dispatch and run edge tables.
+
+- T3 schema and projection writer at the pinned source revision. [SQLite migration](https://github.com/pingdotgg/t3code/blob/6cb4a1f53391de7a374e8d5f662e7c87e283588a/apps/server/src/persistence/Migrations/OrchestrationV2/Subagents.ts) · [Projection writer](https://github.com/pingdotgg/t3code/blob/6cb4a1f53391de7a374e8d5f662e7c87e283588a/apps/server/src/orchestration-v2/ProjectionStore.ts#L3103)
+- Local dispatch, initial target run, and follow-up implementation. [Orchestrator](https://github.com/pingdotgg/t3code/blob/6cb4a1f53391de7a374e8d5f662e7c87e283588a/apps/server/src/orchestration-v2/Orchestrator.ts#L10893) · [Local lifecycle test](https://github.com/pingdotgg/t3code/blob/6cb4a1f53391de7a374e8d5f662e7c87e283588a/apps/server/src/orchestration-v2/DelegatedChildTerminalRetry.test.ts#L217)
+- Remote record schema and idempotent dispatch test. [Contract](https://github.com/pingdotgg/t3code/blob/6cb4a1f53391de7a374e8d5f662e7c87e283588a/packages/contracts/src/orchestrationV2.ts#L1111) · [Remote test](https://github.com/pingdotgg/t3code/blob/6cb4a1f53391de7a374e8d5f662e7c87e283588a/apps/server/src/orchestration-v2/RemoteDelegatedTask.test.ts#L192)
+- Semon's sanitized fixture has a nested dispatch, a retry with its own run,
+  unmatched and cyclic candidates, a wrong-thread parent run, and a remote
+  reference with a local ID collision. [SQLite fixture](../../tests/fixtures/compatibility/t3-delegation.sql)

@@ -11,7 +11,7 @@ use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
 
 /// Bumped on any change to a table, column, type, class or enum set. A store whose
 /// manifest carries another version is refused (asi-store.md, Version bumps).
-pub const ASI_SCHEMA_VERSION: u32 = 10;
+pub const ASI_SCHEMA_VERSION: u32 = 11;
 
 /// Name of the generation column the writer appends to every file.
 pub const GEN_COLUMN: &str = "_gen";
@@ -164,7 +164,8 @@ impl Table {
             "dim_t3_thread" => Some("created_at"),
             "fact_t3_owner_interaction_hour" => Some("hour_start"),
             "fact_t3_wait" => Some("issued_at"),
-            "fact_t3_run" => Some("requested_at"),
+            "fact_t3_run" | "fact_t3_delegation_run" => Some("requested_at"),
+            "fact_t3_delegation" => Some("updated_at"),
             _ => None,
         }
     }
@@ -1122,6 +1123,46 @@ pub static DIM_T3_SOURCE: Table = Table {
     ],
 };
 
+pub const T3_LINEAGE_COVERAGE: &[&str] = &[
+    "unavailable",
+    "unsupported",
+    "partial",
+    "supported",
+    "omitted_for_size",
+];
+
+pub const T3_DELEGATION_STATUS: &[&str] = &[
+    "idle",
+    "pending",
+    "running",
+    "waiting",
+    "completed",
+    "failed",
+    "cancelled",
+    "interrupted",
+    "unknown",
+];
+
+pub const T3_DELEGATION_REASON: &[&str] = &[
+    "parent_run_unmatched",
+    "conflicting_child_location",
+    "remote_origin_unmapped",
+    "remote_run_missing",
+    "remote_reference_incomplete",
+    "child_thread_unmatched",
+    "broken_or_cyclic_thread_lineage",
+    "child_thread_parent_mismatch",
+    "child_run_unmatched",
+    "conflicting_run_evidence",
+    "continuation_run_unmatched",
+    "cyclic_run_continuation",
+    "dispatch_unresolved",
+    "delegate_unmatched",
+];
+
+pub const T3_DELEGATION_RUN_EVIDENCE: &[&str] =
+    &["delegated_task_id", "spawn_transfer", "continuation"];
+
 pub static DIM_T3_THREAD: Table = Table {
     name: "dim_t3_thread",
     grain: "One T3 thread per machine key and thread ID.",
@@ -1538,7 +1579,98 @@ pub static AGG_TASK_USAGE: Table = Table {
     ],
 };
 
-pub static TABLES: [&Table; 25] = [
+pub static DIM_T3_LINEAGE_SOURCE: Table = Table {
+    name: "dim_t3_lineage_source",
+    grain: "One T3 delegation source coverage row per machine key.",
+    kind: Kind::OriginSnapshot,
+    sort_time: None,
+    partition: PartitionKind::None,
+    columns: &[
+        key("machine_key", "Origin of the dispatch snapshot."),
+        en(
+            "lineage_coverage",
+            T3_LINEAGE_COVERAGE,
+            "Coverage of the T3 dispatch and child-run projection.",
+        ),
+    ],
+};
+
+pub static FACT_T3_DELEGATION: Table = Table {
+    name: "fact_t3_delegation",
+    grain: "One T3 app-owned dispatch per machine key and delegate ID.",
+    kind: Kind::OriginSnapshot,
+    sort_time: None,
+    partition: PartitionKind::None,
+    columns: &[
+        key("machine_key", "Origin of this dispatch and its parent IDs."),
+        key("delegate_id", "T3 task node ID derived for the dispatch."),
+        key(
+            "parent_thread_id",
+            "Recorded origin-local parent thread ID.",
+        ),
+        key_opt(
+            "parent_run_id",
+            "Recorded parent run ID. Join only after checking lineage.",
+        ),
+        key("parent_node_id", "Recorded parent execution node ID."),
+        key_opt("child_thread_id", "Recorded local child thread ID."),
+        key_opt(
+            "remote_environment_id",
+            "Recorded T3 linked environment ID.",
+        ),
+        key_opt(
+            "remote_thread_id",
+            "Child thread ID within the recorded remote environment.",
+        ),
+        key_opt(
+            "remote_run_id",
+            "Child run ID within the recorded remote environment.",
+        ),
+        en(
+            "status",
+            T3_DELEGATION_STATUS,
+            "Recorded dispatch lifecycle state.",
+        ),
+        ts_opt("started_at", "Recorded dispatch start time."),
+        ts_opt("completed_at", "Recorded dispatch completion time."),
+        ts("updated_at", "Recorded dispatch update time."),
+        en_opt(
+            "ambiguity_reason",
+            T3_DELEGATION_REASON,
+            "Why no exact local child-run edge is available.",
+        ),
+    ],
+};
+
+pub static FACT_T3_DELEGATION_RUN: Table = Table {
+    name: "fact_t3_delegation_run",
+    grain: "One candidate local child run per machine key and child run ID.",
+    kind: Kind::OriginSnapshot,
+    sort_time: None,
+    partition: PartitionKind::None,
+    columns: &[
+        key("machine_key", "Origin of the local run and delegate."),
+        key_opt(
+            "delegate_id",
+            "Verified local delegate ID, null for unresolved candidates.",
+        ),
+        key("child_thread_id", "Origin-local child thread ID."),
+        key("child_run_id", "Origin-local child run ID."),
+        ts("requested_at", "Recorded child run request time."),
+        en_opt(
+            "evidence",
+            T3_DELEGATION_RUN_EVIDENCE,
+            "Source evidence for a verified local run binding.",
+        ),
+        en_opt(
+            "ambiguity_reason",
+            T3_DELEGATION_REASON,
+            "Why the candidate could not be associated with a dispatch.",
+        ),
+    ],
+};
+
+pub static TABLES: [&Table; 28] = [
     &FACT_STEP,
     &FACT_TOOL_CALL,
     &FACT_TURN,
@@ -1560,6 +1692,9 @@ pub static TABLES: [&Table; 25] = [
     &FACT_T3_OWNER_INTERACTION_HOUR,
     &FACT_T3_WAIT,
     &FACT_T3_RUN,
+    &DIM_T3_LINEAGE_SOURCE,
+    &FACT_T3_DELEGATION,
+    &FACT_T3_DELEGATION_RUN,
     &AGG_USAGE_DAILY,
     &AGG_ACTIVITY_DAILY,
     &AGG_SESSION_ACTIVITY,
@@ -1601,6 +1736,9 @@ mod tests {
             "fact_t3_owner_interaction_hour",
             "fact_t3_wait",
             "fact_t3_run",
+            "dim_t3_lineage_source",
+            "fact_t3_delegation",
+            "fact_t3_delegation_run",
             "agg_usage_daily",
             "agg_activity_daily",
             "agg_session_activity",

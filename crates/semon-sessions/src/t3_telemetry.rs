@@ -25,6 +25,8 @@ use crate::{
     t3_wb_msg,
 };
 
+mod lineage;
+
 // T3 persists projects separately from the v2 thread projection. The project
 // table contains the title and workspace root, but no repository identity.
 const THREADS: &str = "
@@ -491,12 +493,14 @@ fn read_snapshot(
     }
     let mut runs: Vec<_> = cursor.runs.values().cloned().collect();
     runs.sort_unstable_by(|a, b| a.run_id.cmp(&b.run_id));
+    let lineage = lineage::read(db, &threads, &runs, control)?;
     let (wb_messages, eta_extracts) = all_messages(&cursor);
     let snapshot = Snapshot {
         threads,
         interactions: interactions.into_values().collect(),
         waits,
         runs,
+        lineage,
         wb_messages,
         eta_extracts,
         ..Snapshot::default()

@@ -2889,7 +2889,7 @@ fn spend_routes_reuse_across_windows_and_refresh_on_snapshot_and_time_changes() 
                 )?;
                 let mut result = SpendResult::from_query(QueryResult {
                     snapshot: "7".into(),
-                    asi_schema_version: 10,
+                    asi_schema_version: 11,
                     columns: vec![],
                     row_count: 0,
                     rows: vec![],
@@ -3009,7 +3009,7 @@ fn parameterized_spend_responses_coalesce_and_reuse_from_completion() {
         count.fetch_add(1, Ordering::SeqCst);
         Ok(SpendResult::from_query(QueryResult {
             snapshot: "7".to_owned(),
-            asi_schema_version: 10,
+            asi_schema_version: 11,
             columns: vec![],
             row_count: 1,
             rows: vec![vec![json!("watermark"), json!((NOW_MS + 500).to_string())]],
