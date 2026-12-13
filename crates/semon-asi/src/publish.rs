@@ -311,6 +311,9 @@ pub fn publish_t3_snapshot<C: Clock>(
     snapshot: crate::projection::t3::Snapshot,
     mut versions: Versions,
 ) -> crate::Result<u64> {
+    if !snapshot.lineage.is_valid(&snapshot.threads, &snapshot.runs) {
+        return Err(Error::invalid("invalid T3 delegation lineage"));
+    }
     versions.transform = ANALYTICS_TRANSFORM_VERSION;
     // Only include observations projected into the warehouse in this digest.
     use crate::projection::t3::{InteractionHour, Lineage, Run, Thread, Wait};

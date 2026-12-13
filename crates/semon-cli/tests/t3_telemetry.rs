@@ -819,6 +819,7 @@ fn t3_delegation_keeps_exact_dispatch_and_retry_keys_in_published_rows() {
         .child_runs
         .retain(|run| run.delegate_id.as_deref() != Some("delegate-nested"));
     assert_eq!(wire.validate(), Err("invalid T3 delegation lineage"));
+    let missing_observation = wire.snapshot.clone();
 
     wire.snapshot = payload.snapshot.clone();
     wire.snapshot
@@ -932,6 +933,33 @@ fn t3_delegation_keeps_exact_dispatch_and_retry_keys_in_published_rows() {
     assert!(wire.validate().is_ok());
 
     materialize(&home, Some(&path));
+    {
+        let root = home.root.join("state/analytics-store");
+        let mut store = semon_asi::Store::open(&root).unwrap();
+        let last_good = store.manifest().clone();
+        let enrollment = last_good.t3_snapshots["host-b"].enrollment_id.as_deref();
+        let mut missing_endpoint = payload.snapshot.clone();
+        missing_endpoint.runs.retain(|run| run.run_id != "run-ag");
+        for snapshot in [missing_observation, missing_endpoint] {
+            let error = semon_asi::publish::publish_t3_snapshot(
+                &mut store,
+                "host-b",
+                enrollment,
+                snapshot,
+                Default::default(),
+            )
+            .unwrap_err();
+            assert!(matches!(
+                error,
+                semon_asi::Error::Invalid(message) if message == "invalid T3 delegation lineage"
+            ));
+            assert_eq!(store.manifest(), &last_good);
+            assert_eq!(
+                semon_asi::read_manifest(&root).unwrap(),
+                Some(last_good.clone())
+            );
+        }
+    }
     assert_eq!(
         query(&home, "SELECT lineage_coverage FROM dim_t3_lineage_source"),
         json!([["supported"]])
