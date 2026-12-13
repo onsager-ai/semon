@@ -446,7 +446,8 @@ Storage slices use `machine_key`.
 | Column | Type | Nullable | Class | Unit | Values | Description |
 | --- | --- | --- | --- | --- | --- | --- |
 | `machine_key` | `text` | false | `key` |  |  | Origin of the dispatch snapshot. |
-| `lineage_coverage` | `text` | false | `enum` |  | `unavailable`, `unsupported`, `partial`, `supported`, `omitted_for_size` | Coverage of the T3 dispatch and child-run projection. |
+| `lineage_coverage` | `text` | false | `enum` |  | `unavailable`, `unsupported`, `partial`, `supported`, `omitted_for_size`, `invalid_identifiers` | Coverage of the T3 dispatch and child-run projection. |
+| `runs_truncated` | `boolean` | false | `enum` |  |  | The Push byte budget excluded one or more T3 run rows. |
 
 ### `fact_t3_delegation`
 
@@ -484,7 +485,7 @@ Storage slices use `machine_key` and the UTC date of `requested_at`.
 | `child_thread_id` | `text` | false | `key` |  |  | Origin-local child thread ID. |
 | `child_run_id` | `text` | false | `key` |  |  | Origin-local child run ID. |
 | `requested_at` | `timestamp_ms_utc` | false | `time` |  |  | Recorded child run request time. |
-| `evidence` | `text` | true | `enum` |  | `delegated_task_id`, `spawn_transfer`, `continuation` | Source evidence for a verified local run binding. |
+| `evidence` | `text` | true | `enum` |  | `delegated_task_id`, `spawn_transfer`, `continuation`, `cancelled_run_id` | Source evidence for a verified local run binding. |
 | `ambiguity_reason` | `text` | true | `enum` |  | `parent_run_unmatched`, `conflicting_child_location`, `remote_origin_unmapped`, `remote_run_missing`, `remote_reference_incomplete`, `child_thread_unmatched`, `broken_or_cyclic_thread_lineage`, `child_thread_parent_mismatch`, `child_run_unmatched`, `conflicting_run_evidence`, `continuation_run_unmatched`, `cyclic_run_continuation`, `dispatch_unresolved`, `delegate_unmatched` | Why the candidate could not be associated with a dispatch. |
 
 ### `agg_usage_daily`

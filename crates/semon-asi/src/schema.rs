@@ -1129,6 +1129,7 @@ pub const T3_LINEAGE_COVERAGE: &[&str] = &[
     "partial",
     "supported",
     "omitted_for_size",
+    "invalid_identifiers",
 ];
 
 pub const T3_DELEGATION_STATUS: &[&str] = &[
@@ -1160,8 +1161,12 @@ pub const T3_DELEGATION_REASON: &[&str] = &[
     "delegate_unmatched",
 ];
 
-pub const T3_DELEGATION_RUN_EVIDENCE: &[&str] =
-    &["delegated_task_id", "spawn_transfer", "continuation"];
+pub const T3_DELEGATION_RUN_EVIDENCE: &[&str] = &[
+    "delegated_task_id",
+    "spawn_transfer",
+    "continuation",
+    "cancelled_run_id",
+];
 
 pub static DIM_T3_THREAD: Table = Table {
     name: "dim_t3_thread",
@@ -1591,6 +1596,10 @@ pub static DIM_T3_LINEAGE_SOURCE: Table = Table {
             "lineage_coverage",
             T3_LINEAGE_COVERAGE,
             "Coverage of the T3 dispatch and child-run projection.",
+        ),
+        flag(
+            "runs_truncated",
+            "The Push byte budget excluded one or more T3 run rows.",
         ),
     ],
 };

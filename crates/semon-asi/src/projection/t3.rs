@@ -21,6 +21,7 @@ pub struct Snapshot {
     pub interactions: Vec<InteractionHour>,
     pub waits: Vec<Wait>,
     pub runs: Vec<Run>,
+    pub runs_truncated: bool,
     pub lineage: Lineage,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub wb_messages: Vec<WbMessage>,
@@ -316,6 +317,7 @@ pub(crate) fn project(
     let lineage_source = row([
         ("machine_key", text(machine)),
         ("lineage_coverage", text(snapshot.lineage.coverage.as_str())),
+        ("runs_truncated", boolean(Some(snapshot.runs_truncated))),
     ]);
     let (dispatches, child_runs) = lineage::project(machine, snapshot.lineage);
     [

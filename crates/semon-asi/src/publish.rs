@@ -321,6 +321,7 @@ pub fn publish_t3_snapshot<C: Clock>(
         interactions: &'a [InteractionHour],
         waits: &'a [Wait],
         runs: &'a [Run],
+        runs_truncated: bool,
         lineage: &'a Lineage,
     }
 
@@ -329,6 +330,7 @@ pub fn publish_t3_snapshot<C: Clock>(
         interactions: &snapshot.interactions,
         waits: &snapshot.waits,
         runs: &snapshot.runs,
+        runs_truncated: snapshot.runs_truncated,
         lineage: &snapshot.lineage,
     };
     let checkpoint = T3SnapshotCheckpoint {

@@ -7,11 +7,15 @@ received through T3 telemetry Push v2. Check coverage first. A missing
 `unsupported` means the app-owned subagent projection shape was absent.
 `partial` means the spawn transfer or turn-item shape was absent, so direct
 run links can be present while initial runs remain unmatched.
-`omitted_for_size` means the lineage cohort alone exceeded the Push budget.
+`omitted_for_size` means the lineage cohort could not be published within the
+Push budget with the base thread and run rows needed to support its edges.
+`invalid_identifiers` means the source had a lineage ID that failed scalar
+validation. Base telemetry remains available. `runs_truncated` indicates that
+the origin left out run rows to meet the Push budget.
 
 ```sh
 semon query sql --limit 100 --timeout-ms 5000 --params '["origin-a"]' \
-  --query 'SELECT lineage_coverage, _gen FROM dim_t3_lineage_source WHERE machine_key = $1'
+  --query 'SELECT lineage_coverage, runs_truncated, _gen FROM dim_t3_lineage_source WHERE machine_key = $1'
 ```
 
 Find dispatches by parent thread and inspect each recorded parent run and node.
@@ -44,7 +48,9 @@ ID to a destination Semon machine key. For example, pass
 to `semon query sql` with the query below. Keep the mapping scoped to the
 origin that recorded the dispatch. The result returns a child origin only
 when the mapped origin has published the exact recorded thread and run pair.
-An absent source run ID stays unresolved.
+An absent source run ID stays unresolved. A missing exact pair is unmatched
+only if the destination published complete run coverage. A positive match is
+usable even when the destination dropped unrelated runs.
 
 ```sql
 SELECT d.delegate_id,
@@ -54,10 +60,13 @@ SELECT d.delegate_id,
          WHEN d.ambiguity_reason <> 'remote_origin_unmapped' THEN d.ambiguity_reason
          WHEN d.remote_environment_id <> $2 OR $3 IS NULL OR $3 = d.machine_key
            THEN 'remote_origin_unmapped'
+         WHEN r.run_id IS NULL AND dst.runs_truncated IS DISTINCT FROM FALSE
+           THEN 'remote_run_coverage_incomplete'
          WHEN r.run_id IS NULL THEN 'remote_run_unmatched'
        END AS ambiguity_reason,
        d._gen
   FROM fact_t3_delegation d
+  LEFT JOIN dim_t3_lineage_source dst ON dst.machine_key = $3
   LEFT JOIN fact_t3_run r
     ON d.ambiguity_reason = 'remote_origin_unmapped'
    AND d.remote_environment_id = $2
@@ -76,7 +85,9 @@ The parent run must exist on the recorded parent thread. A local child
 binding needs a valid T3 thread chain and a source-recorded run association.
 The initial run can be identified by the `subagent_spawn` transfer and its
 task turn item. Other runs can carry `delegatedTaskId` directly or continue
-a verified run via T3's recorded continuation IDs. Conflicting evidence
+a verified run via T3's recorded continuation IDs. A local app-owned task's
+`cancelledRunId` also identifies the run when it belongs to the recorded
+child thread. Conflicting evidence
 and broken or cyclic chains produce unresolved observations. Timestamps
 describe lifecycle and never match identities. The projection includes
 only scalar IDs, status, timestamps, and coverage. The governed analytics
@@ -88,3 +99,5 @@ export excludes the dispatch and run edge tables.
 - Semon's sanitized fixture has a nested dispatch, a retry with its own run,
   unmatched and cyclic candidates, a wrong-thread parent run, and a remote
   reference with a local ID collision. [SQLite fixture](../../tests/fixtures/compatibility/t3-delegation.sql)
+- T3's ID contract and the derived dispatch and thread IDs. [Entity IDs](https://github.com/pingdotgg/t3code/blob/6cb4a1f53391de7a374e8d5f662e7c87e283588a/packages/contracts/src/baseSchemas.ts#L313) · [ID allocator](https://github.com/pingdotgg/t3code/blob/6cb4a1f53391de7a374e8d5f662e7c87e283588a/packages/provider-core/src/server/IdAllocator.ts#L299)
+- T3 records the cancellation target while holding the parent and child locks. [Cancellation](https://github.com/pingdotgg/t3code/blob/6cb4a1f53391de7a374e8d5f662e7c87e283588a/apps/server/src/orchestration-v2/Orchestrator.ts#L19512)

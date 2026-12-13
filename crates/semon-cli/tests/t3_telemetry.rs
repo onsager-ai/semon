@@ -809,9 +809,46 @@ fn t3_delegation_keeps_exact_dispatch_and_retry_keys_in_published_rows() {
     let mut wire: semon_push::wire::T3TelemetryPush =
         serde_json::from_slice(&serde_json::to_vec(&payload).unwrap()).unwrap();
     assert!(wire.validate().is_ok());
+    // A wire snapshot must carry the exact base run for each retained edge.
+    wire.snapshot.runs.retain(|run| run.run_id != "run-claude");
+    assert!(wire.validate().is_err());
+    wire.snapshot = payload.snapshot.clone();
     let duplicate = wire.snapshot.lineage.child_runs[0].clone();
     wire.snapshot.lineage.child_runs.push(duplicate);
     assert!(wire.validate().is_err());
+
+    use semon_asi::projection::t3::{LineageCoverage, Snapshot};
+    use semon_sessions::t3_sidecar::trim_snapshot_to_bytes;
+
+    let base = Snapshot {
+        lineage: Default::default(),
+        ..payload.snapshot.clone()
+    };
+    let budget = serde_json::to_vec(&base).unwrap().len() + 128;
+    assert!(serde_json::to_vec(&payload.snapshot).unwrap().len() > budget);
+    let trimmed = trim_snapshot_to_bytes(payload.snapshot.clone(), budget).unwrap();
+    assert!(serde_json::to_vec(&trimmed).unwrap().len() <= budget);
+    assert_eq!(trimmed.lineage.coverage, LineageCoverage::OmittedForSize);
+    assert!(trimmed.lineage.dispatches.is_empty());
+    assert!(trimmed.lineage.child_runs.is_empty());
+    assert_eq!(trimmed.threads.len(), base.threads.len());
+    assert_eq!(trimmed.runs.len(), base.runs.len());
+    assert!(!trimmed.runs_truncated);
+    wire.snapshot = trimmed;
+    assert!(wire.validate().is_ok());
+
+    let mut padded = payload.snapshot.clone();
+    let mut unrelated = padded.runs[0].clone();
+    unrelated.run_id = "oversized-unrelated-run".into();
+    let budget = serde_json::to_vec(&padded).unwrap().len() + 128;
+    unrelated.selected_model = Some("x".repeat(budget));
+    padded.runs.push(unrelated);
+    let trimmed = trim_snapshot_to_bytes(padded, budget).unwrap();
+    assert!(serde_json::to_vec(&trimmed).unwrap().len() <= budget);
+    assert_eq!(trimmed.lineage, payload.snapshot.lineage);
+    assert!(trimmed.runs_truncated);
+    wire.snapshot = trimmed;
+    assert!(wire.validate().is_ok());
 
     materialize(&home, Some(&path));
     assert_eq!(
@@ -898,20 +935,45 @@ fn t3_delegation_keeps_exact_dispatch_and_retry_keys_in_published_rows() {
     };
     assert_eq!(remote("host-b")[0][1], Value::Null);
     assert_eq!(remote("host-b")[0][5], "remote_origin_unmapped");
-    assert_eq!(remote("host-remote")[0][5], "remote_run_unmatched");
+    assert_eq!(
+        remote("host-remote")[0][5],
+        "remote_run_coverage_incomplete"
+    );
 
-    let mut store = semon_asi::Store::open(&home.root.join("state/analytics-store")).unwrap();
     let mut other = payload.snapshot;
     other.lineage = Default::default();
-    semon_asi::publish::publish_t3_snapshot(
-        &mut store,
-        "host-remote",
-        None,
-        other,
-        Default::default(),
-    )
-    .unwrap();
-    drop(store);
+    let publish_destination = |snapshot: Snapshot| {
+        let mut store = semon_asi::Store::open(&home.root.join("state/analytics-store")).unwrap();
+        semon_asi::publish::publish_t3_snapshot(
+            &mut store,
+            "host-remote",
+            None,
+            snapshot,
+            Default::default(),
+        )
+        .unwrap();
+    };
+    let mut wrong_thread = other.clone();
+    wrong_thread
+        .runs
+        .iter_mut()
+        .find(|run| run.run_id == "run-custom")
+        .unwrap()
+        .thread_id = "thread-codex".into();
+    publish_destination(wrong_thread.clone());
+    assert_eq!(remote("host-remote")[0][1], Value::Null);
+    assert_eq!(remote("host-remote")[0][5], "remote_run_unmatched");
+
+    wrong_thread.runs_truncated = true;
+    publish_destination(wrong_thread);
+    assert_eq!(remote("host-remote")[0][1], Value::Null);
+    assert_eq!(
+        remote("host-remote")[0][5],
+        "remote_run_coverage_incomplete"
+    );
+
+    other.runs_truncated = true;
+    publish_destination(other);
     let mapped = remote("host-remote");
     assert_eq!(mapped[0][0], "delegate-remote");
     assert_eq!(mapped[0][1], "host-remote");

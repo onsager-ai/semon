@@ -2197,12 +2197,16 @@ pub(super) mod tests {
         }
         let invalid = json!({
             "threads":[], "interactions":[], "waits":[], "runs":[],
+            "runs_truncated":false,
+            "lineage":semon_asi::projection::t3::Lineage::default(),
             "eta_extracts":[{"message_id":"x","thread_id":"y","observed_at":0,
                 "method":"absolute_utc","confidence":"certain"}]
         });
         assert_eq!(post(serde_json::from_value(invalid).unwrap()), 400);
         let invalid = json!({
             "threads":[], "interactions":[], "waits":[], "runs":[],
+            "runs_truncated":false,
+            "lineage":semon_asi::projection::t3::Lineage::default(),
             "prompt_triage":[{"observed_at":0,"action":"drop"}]
         });
         assert_eq!(post(serde_json::from_value(invalid).unwrap()), 400);

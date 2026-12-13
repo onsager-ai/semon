@@ -127,7 +127,12 @@ impl T3TelemetryPush {
         {
             return Err("invalid or oversized T3 prompt triage observations");
         }
-        if !self.snapshot.lineage.is_valid() {
+        if !self.snapshot.lineage.is_valid()
+            || !self
+                .snapshot
+                .lineage
+                .has_base_rows(&self.snapshot.threads, &self.snapshot.runs)
+        {
             return Err("invalid T3 delegation lineage");
         }
         Ok(())

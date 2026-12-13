@@ -221,7 +221,7 @@ The answer is 200 when it is stored. A receiver that hasn't had facts for a whil
 An authenticated origin can replace its T3 telemetry with a version 2 snapshot.
 
 ```json
-{"version":2,"observed_at_ms":1796092680000,"snapshot":{"threads":[],"interactions":[],"waits":[],"runs":[],"lineage":{"coverage":"unsupported","dispatches":[],"child_runs":[]}}}
+{"version":2,"observed_at_ms":1796092680000,"snapshot":{"threads":[],"interactions":[],"waits":[],"runs":[],"runs_truncated":false,"lineage":{"coverage":"unsupported","dispatches":[],"child_runs":[]}}}
 ```
 
 `observed_at_ms` is the UTC Unix timestamp in milliseconds when the sender
@@ -239,10 +239,11 @@ The 6 MiB body limit, machine quota, and custody rules also apply. Success is
 `semon push --t3-db PATH` (or `SEMON_T3_DB`) reads the native SQLite projection
 once at the end of a one-shot push or every five minutes with `--watch`. It
 saves the acknowledged snapshot digest in push state and skips an unchanged
-upload. If necessary, it keeps the delegation cohort together before trimming
-independent report rows to the 6 MiB limit. It prioritizes open tasks, related
-observations, and recent rows. An oversized lineage cohort is marked
-`omitted_for_size`. An older
+upload. To meet the 6 MiB limit, it prioritizes open tasks, related observations,
+and recent rows. If the delegation cohort and the base rows required by its
+edges cannot fit together, it leaves out the entire cohort and marks lineage
+`omitted_for_size`. It sets `runs_truncated` when it leaves out any base run.
+An older
 receiver's **404** produces one warning per sender process.
 Facts and status heartbeats carry no T3 snapshots.
 

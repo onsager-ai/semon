@@ -383,9 +383,12 @@ mod tests {
                 .iter()
                 .filter(|table| table.kind == Kind::OriginSnapshot)
                 .map(|table| {
-                    std::fs::read_dir(store.analytics_dir().join(table.name))
-                        .unwrap()
-                        .count()
+                    let path = store.analytics_dir().join(table.name);
+                    if matches!(table.name, "fact_t3_delegation" | "fact_t3_delegation_run") {
+                        assert!(!path.exists(), "empty input wrote {}", table.name);
+                        return 0;
+                    }
+                    std::fs::read_dir(path).unwrap().count()
                 })
                 .sum::<usize>()
         };

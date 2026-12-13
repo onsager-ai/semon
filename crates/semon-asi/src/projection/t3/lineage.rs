@@ -1,13 +1,13 @@
 //! Body-free T3 dispatch and child-run identities.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 
 use serde::{Deserialize, Serialize};
 
 use crate::schema::{T3_DELEGATION_REASON, T3_DELEGATION_RUN_EVIDENCE, T3_DELEGATION_STATUS};
 
 use super::super::{Cell, Row, row, text, time};
-use super::valid_token;
+use super::{Run, Thread};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -18,6 +18,7 @@ pub enum LineageCoverage {
     Partial,
     Supported,
     OmittedForSize,
+    InvalidIdentifiers,
 }
 
 impl LineageCoverage {
@@ -28,6 +29,7 @@ impl LineageCoverage {
             Self::Partial => "partial",
             Self::Supported => "supported",
             Self::OmittedForSize => "omitted_for_size",
+            Self::InvalidIdentifiers => "invalid_identifiers",
         }
     }
 }
@@ -77,23 +79,13 @@ impl Lineage {
         ) {
             return self.dispatches.is_empty() && self.child_runs.is_empty();
         }
+        if !self.has_valid_ids() {
+            return false;
+        }
         let mut dispatches = BTreeSet::new();
         let mut bound = BTreeSet::new();
         for dispatch in &self.dispatches {
-            if !dispatch
-                .parent_run_id
-                .iter()
-                .chain(&dispatch.child_thread_id)
-                .chain(&dispatch.remote_environment_id)
-                .chain(&dispatch.remote_thread_id)
-                .chain(&dispatch.remote_run_id)
-                .chain([
-                    &dispatch.delegate_id,
-                    &dispatch.parent_thread_id,
-                    &dispatch.parent_node_id,
-                ])
-                .all(|value| valid_token(value))
-                || !T3_DELEGATION_STATUS.contains(&dispatch.status.as_str())
+            if !T3_DELEGATION_STATUS.contains(&dispatch.status.as_str())
                 || !valid_enum(&dispatch.ambiguity_reason, T3_DELEGATION_REASON)
                 || !dispatches.insert(dispatch.delegate_id.as_str())
             {
@@ -115,9 +107,7 @@ impl Lineage {
         }
         let mut runs = BTreeSet::new();
         self.child_runs.iter().all(|run| {
-            valid_token(&run.child_thread_id)
-                && valid_token(&run.child_run_id)
-                && valid_enum(&run.ambiguity_reason, T3_DELEGATION_REASON)
+            valid_enum(&run.ambiguity_reason, T3_DELEGATION_REASON)
                 && valid_enum(&run.evidence, T3_DELEGATION_RUN_EVIDENCE)
                 && match run.delegate_id.as_deref() {
                     Some(id) => {
@@ -130,6 +120,64 @@ impl Lineage {
                 && runs.insert(run.child_run_id.as_str())
         })
     }
+    pub fn has_valid_ids(&self) -> bool {
+        self.dispatches.iter().all(|dispatch| {
+            dispatch
+                .parent_run_id
+                .iter()
+                .chain(&dispatch.child_thread_id)
+                .chain(&dispatch.remote_environment_id)
+                .chain(&dispatch.remote_thread_id)
+                .chain(&dispatch.remote_run_id)
+                .chain([
+                    &dispatch.delegate_id,
+                    &dispatch.parent_thread_id,
+                    &dispatch.parent_node_id,
+                ])
+                .all(|id| valid_id(id))
+        }) && self
+            .child_runs
+            .iter()
+            .all(|run| valid_id(&run.child_thread_id) && valid_id(&run.child_run_id))
+    }
+
+    /// Verified edges must retain their local endpoints in the same snapshot.
+    pub fn has_base_rows(&self, threads: &[Thread], runs: &[Run]) -> bool {
+        if self.dispatches.is_empty() && self.child_runs.is_empty() {
+            return true;
+        }
+        let threads: HashSet<_> = threads.iter().map(|row| row.thread_id.as_str()).collect();
+        let runs: HashSet<_> = runs
+            .iter()
+            .map(|row| (row.thread_id.as_str(), row.run_id.as_str()))
+            .collect();
+        self.dispatches.iter().all(|dispatch| {
+            let reason = dispatch.ambiguity_reason.as_deref();
+            if reason.is_some() && reason != Some("remote_origin_unmapped") {
+                return true;
+            }
+            let parent = dispatch.parent_thread_id.as_str();
+            threads.contains(parent)
+                && dispatch
+                    .parent_run_id
+                    .as_deref()
+                    .is_some_and(|run| runs.contains(&(parent, run)))
+                && (reason.is_some()
+                    || dispatch
+                        .child_thread_id
+                        .as_deref()
+                        .is_some_and(|child| threads.contains(child)))
+        }) && self
+            .child_runs
+            .iter()
+            .all(|run| runs.contains(&(run.child_thread_id.as_str(), run.child_run_id.as_str())))
+    }
+}
+
+// T3 entity IDs are trimmed, nonblank strings. Derived IDs can expand through
+// prefixes and URI encoding, so the transport byte limit bounds their size.
+fn valid_id(id: &str) -> bool {
+    !id.is_empty() && id.trim() == id && !id.chars().any(char::is_control)
 }
 
 fn valid_enum(value: &Option<String>, values: &[&str]) -> bool {

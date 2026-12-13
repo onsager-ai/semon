@@ -63,6 +63,19 @@ const SPAWNS: &str = "
        AND json_extract(x.payload_json, '$.sourcePoint.threadId') = d.thread_id
        AND json_extract(x.payload_json, '$.sourcePoint.runId') = d.run_id";
 
+// T3 records the run it targeted when cancelling an app-owned local task,
+// including an active run with no delegatedTaskId of its own.
+const CANCELLATIONS: &str = "
+    SELECT r.run_id, d.subagent_id
+      FROM orchestration_v2_projection_subagents d
+      JOIN orchestration_v2_projection_runs r
+        ON r.run_id = (d.payload_json ->> '$.cancelledRunId')
+       AND r.thread_id = d.child_thread_id
+     WHERE d.origin = 'app_owned'
+       AND json_type(d.payload_json, '$.cancelledRunId') = 'text'
+       AND json_type(d.payload_json, '$.remoteChild') IS NULL
+     ORDER BY d.subagent_id";
+
 pub(super) fn read(
     db: &Connection,
     threads: &[Thread],
@@ -157,10 +170,17 @@ pub(super) fn read(
             spawns.entry(run_id).or_default().push(delegate_id);
         }
     }
+    let mut cancellations = HashMap::<String, Vec<String>>::new();
+    for (run_id, delegate_id) in rows(db, CANCELLATIONS, [], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })? {
+        cancellations.entry(run_id).or_default().push(delegate_id);
+    }
     let candidates = rows(db, RUN_KEYS, [], |row| {
         let id: String = row.get(0)?;
         Ok(Candidate {
             spawned: spawns.remove(&id).unwrap_or_default(),
+            cancelled: cancellations.remove(&id).unwrap_or_default(),
             id,
             thread: row.get(1)?,
             requested_at: required_time(row, 2)?,
@@ -187,6 +207,12 @@ pub(super) fn read(
         dispatches,
         child_runs,
     };
+    if !lineage.has_valid_ids() {
+        return Ok(Lineage {
+            coverage: LineageCoverage::InvalidIdentifiers,
+            ..Lineage::default()
+        });
+    }
     if !lineage.is_valid() {
         return Err(rusqlite::Error::InvalidQuery);
     }
@@ -249,6 +275,7 @@ struct Candidate {
     requested_at: i64,
     direct: Option<String>,
     spawned: Vec<String>,
+    cancelled: Vec<String>,
     previous: [Option<String>; 3],
 }
 
@@ -271,21 +298,24 @@ fn resolve_runs(
     let mut path = Vec::new();
     let mut output = Vec::new();
     for run in candidates.iter().filter(|run| {
-        run.direct.is_some() || !run.spawned.is_empty() || run.previous.iter().any(Option::is_some)
+        run.direct.is_some()
+            || !run.spawned.is_empty()
+            || !run.cancelled.is_empty()
+            || run.previous.iter().any(Option::is_some)
     }) {
         let mut current = run;
-        let binding = loop {
+        let mut binding = loop {
             control.check_sqlite()?;
             if let Some(&binding) = bindings.get(current.id.as_str()) {
                 break binding;
             }
-            if let Some(binding) = direct_binding(current, &by_delegate) {
-                bindings.insert(&current.id, binding);
-                break binding;
+            let explicit = direct_binding(current, &by_delegate);
+            if let Some(Err(reason)) = explicit {
+                break Err(reason);
             }
             let mut previous = current.previous.iter().flatten();
             let Some(first) = previous.next() else {
-                break Err("child_run_unmatched");
+                break explicit.unwrap_or(Err("child_run_unmatched"));
             };
             if previous.any(|other| other != first) {
                 break Err("conflicting_run_evidence");
@@ -297,14 +327,18 @@ fn resolve_runs(
                 break Err("continuation_run_unmatched");
             };
             bindings.insert(&current.id, Err("cyclic_run_continuation"));
-            path.push(current.id.as_str());
+            path.push((current.id.as_str(), explicit));
             current = prior;
         };
-        let inherited = binding.map(|(id, _)| (id, "continuation"));
-        for id in path.drain(..) {
-            bindings.insert(id, inherited);
+        bindings.insert(current.id.as_str(), binding);
+        for (id, explicit) in path.drain(..).rev() {
+            binding = binding.and_then(|(inherited, _)| match explicit {
+                Some(Ok((explicit, _))) if explicit != inherited => Err("conflicting_run_evidence"),
+                Some(explicit) => explicit,
+                None => Ok((inherited, "continuation")),
+            });
+            bindings.insert(id, binding);
         }
-        let binding = bindings.get(run.id.as_str()).copied().unwrap_or(binding);
         let mut observation = DelegationRun {
             delegate_id: None,
             child_thread_id: run.thread.clone(),
@@ -329,21 +363,20 @@ fn direct_binding<'a>(
     run: &'a Candidate,
     dispatches: &HashMap<&str, &Delegation>,
 ) -> Option<Binding<'a>> {
-    let id = run.direct.as_ref().or_else(|| run.spawned.first())?;
-    if run.spawned.iter().any(|other| other != id) {
+    let mut evidence = run
+        .direct
+        .iter()
+        .map(|id| (id, "delegated_task_id"))
+        .chain(run.spawned.iter().map(|id| (id, "spawn_transfer")))
+        .chain(run.cancelled.iter().map(|id| (id, "cancelled_run_id")));
+    let (id, kind) = evidence.next()?;
+    if evidence.any(|(other, _)| other != id) {
         return Some(Err("conflicting_run_evidence"));
     }
     Some(match dispatches.get(id.as_str()) {
         Some(dispatch) if dispatch.child_thread_id.as_deref() == Some(run.thread.as_str()) => {
             match dispatch.ambiguity_reason.as_deref() {
-                None => Ok((
-                    id,
-                    if run.direct.is_some() {
-                        "delegated_task_id"
-                    } else {
-                        "spawn_transfer"
-                    },
-                )),
+                None => Ok((id, kind)),
                 Some("broken_or_cyclic_thread_lineage") => Err("broken_or_cyclic_thread_lineage"),
                 Some(_) => Err("dispatch_unresolved"),
             }
