@@ -1218,6 +1218,7 @@ fn receiver_admits_only_read_bearers_and_picks_up_a_published_snapshot() {
             .arg(&cache)
             .arg("--machines")
             .arg(&dir)
+            .env_remove("SEMON_LANE_MAP")
             .output()
             .unwrap(),
     );
@@ -1257,6 +1258,7 @@ fn receiver_admits_only_read_bearers_and_picks_up_a_published_snapshot() {
     let lane = receiver.request("GET", "/api/analytics/spend/lane-daily", local, credential);
     assert_eq!(lane.status, 200, "{}", lane.body);
     assert_eq!(lane.body["schema"], "semon-analytics-spend-lane-daily/v1");
+    assert_eq!(lane.body["lane_map_revision"], "unconfigured");
     assert_eq!(lane.body["served_from"], "published_snapshot");
     assert_eq!(lane.body["days"].as_array().unwrap().len(), 30);
     assert!(

@@ -21,6 +21,13 @@ const FILE: &str = "30d-utc.json";
 const SCHEMA: &str = "semon-analytics-spend-lane-daily/v1";
 pub(crate) const MAX_SNAPSHOT_BYTES: u64 = 16 * 1024 * 1024;
 
+pub(crate) fn is_lane_map_digest(revision: &str) -> bool {
+    revision.len() == 64
+        && revision
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
 #[derive(Deserialize)]
 pub(crate) struct Scope {
     host: Option<String>,
@@ -85,6 +92,7 @@ struct AccumulatedCost {
 pub(crate) struct Series {
     schema: String,
     manifest_generation: u64,
+    lane_map_revision: String,
     as_of: String,
     evaluated_at: String,
     generated_at: String,
@@ -207,6 +215,7 @@ impl Series {
         Some(Self {
             schema: SCHEMA.into(),
             manifest_generation,
+            lane_map_revision: lanes.daily_spend_revision(),
             as_of: timestamp(cutoff)?,
             evaluated_at: timestamp(evaluated_at)?,
             generated_at: timestamp(generated_at)?,
@@ -221,6 +230,8 @@ impl Series {
         let generated_at = millis(&self.generated_at)?;
         let window = Canonical::Month.window(evaluated_at).ok()?;
         if self.schema != SCHEMA
+            || (self.lane_map_revision != "unconfigured"
+                && !is_lane_map_digest(&self.lane_map_revision))
             || generated_at < evaluated_at
             || self.window != Bounds::new(&window, cutoff)?
         {
@@ -376,5 +387,19 @@ mod tests {
         fs::create_dir(path.with_extension("json.tmp")).unwrap();
         assert!(series(2, &unique).publish(root.path()).is_err());
         assert_eq!(serve(root.path(), generated_at).unwrap(), fixture);
+
+        let mut invalid: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        invalid["lane_map_revision"] = json!("private-alias");
+        fs::write(&path, serde_json::to_vec(&invalid).unwrap()).unwrap();
+        assert_eq!(
+            serve(root.path(), generated_at).unwrap_err()["error"]["detail"],
+            "snapshot_corrupt"
+        );
+        invalid.as_object_mut().unwrap().remove("lane_map_revision");
+        fs::write(&path, serde_json::to_vec(&invalid).unwrap()).unwrap();
+        assert_eq!(
+            serve(root.path(), generated_at).unwrap_err()["error"]["detail"],
+            "snapshot_corrupt"
+        );
     }
 }

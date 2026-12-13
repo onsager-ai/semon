@@ -3574,29 +3574,38 @@ fn tasks_reject_invalid_pagination_before_loading_the_store() {
 #[test]
 fn lane_daily_reconciles_raw_and_projected_spend() {
     let (db, projected) = projected_report_fixture();
+    // Give one physical step a gateway alias that uses the fixture catalog as a proxy.
+    db.execute_batch(
+        "UPDATE fact_step SET model_key = 'group/auto-codex-model' WHERE step_uid = 'proxy';
+         UPDATE agg_task_usage SET model_key = 'group/auto-codex-model'
+         WHERE session_uid = 'c' AND as_of = TIMESTAMP '2026-12-03 10:00:00';",
+    )
+    .unwrap();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("lanes.json");
-    std::fs::write(&path, json!({
+    let mut map = json!({
         "threads": {"host:codex": "Example primary"},
         "repos": {"org/kiro": "unregistered-slug", "org/managed": "Example secondary"},
         "canonical_lanes": {"Example primary": "example-primary", "Example secondary": "example-secondary"}
-    }).to_string()).unwrap();
+    });
+    std::fs::write(&path, map.to_string()).unwrap();
     let lanes = crate::analytics_t3_snapshots::LaneMap::load(Some(&path), None).unwrap();
     let hosts = json!({"origin":"HOST"});
     let window = Canonical::Month.window(NOW_MS).unwrap();
-    let render = |manifest: &Manifest| {
+    let query = |manifest: &Manifest| {
         let request = spend_lane_daily_request(NOW_MS, &hosts, manifest, &window);
         query::check_sql(&db, &request.query).unwrap();
-        let rows = lane_daily::scopes(run_fixture_query(&db, request)).unwrap();
-        serde_json::to_value(
-            lane_daily::Series::new(&window, (1, NOW_MS), NOW_MS, NOW_MS, rows, &lanes, &hosts)
-                .unwrap(),
-        )
-        .unwrap()
+        run_fixture_query(&db, request)
+    };
+    let series = |query, lanes: &crate::analytics_t3_snapshots::LaneMap| {
+        let rows = lane_daily::scopes(query).unwrap();
+        lane_daily::Series::new(&window, (1, NOW_MS), NOW_MS, NOW_MS, rows, lanes, &hosts).unwrap()
     };
     let raw_manifest = Manifest::empty();
-    let raw = render(&raw_manifest);
-    let accelerated = render(&projected);
+    let facts = query(&raw_manifest);
+    let raw_series = series(facts.clone(), &lanes);
+    let raw = serde_json::to_value(&raw_series).unwrap();
+    let accelerated = serde_json::to_value(series(query(&projected), &lanes)).unwrap();
     assert_report_close(&raw, &accelerated, "lane daily");
     let today = &raw["days"][29];
     assert_eq!(today["coverage"], "partial");
@@ -3647,6 +3656,66 @@ fn lane_daily_reconciles_raw_and_projected_spend() {
             "{field}"
         );
     }
+    assert_eq!(raw["as_of"], report["as_of"]);
+    assert_eq!(raw["window"]["start"], report["window"]["start"]);
+    assert_eq!(raw["window"]["end"], report["window"]["end"]);
+    let estimates = |rows: &Value, field: &str| -> f64 {
+        rows.as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|row| row[field].as_f64())
+            .sum()
+    };
+    let lane_estimate: f64 = raw["days"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|day| day["lanes"].as_array().unwrap())
+        .filter_map(|row| row["cost"]["usd_est"].as_f64())
+        .sum();
+    let spend_estimate = estimates(&report["window"]["by_harness_model"], "usd_est");
+    assert_report_close(&json!(spend_estimate), &json!(lane_estimate), "usd_est");
+
+    // Spend's explicit component totals for today share the lane day's UTC bounds and cutoff.
+    for (field, expected) in [("metered_proxy_usd", 128.0), ("subscription_list_usd", 7.0)] {
+        let lane_total: f64 = today["lanes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|row| row["cost"][field].as_f64())
+            .sum();
+        let canonical = &report["totals"]["today"]["estimate_components"][field];
+        assert_report_close(&json!(expected), canonical, field);
+        assert_report_close(canonical, &json!(lane_total), field);
+    }
+
+    std::fs::create_dir(dir.path().join("analytics")).unwrap();
+    raw_series.publish(dir.path()).unwrap();
+    let before = lane_daily::serve(dir.path(), NOW_MS).unwrap();
+    map["threads"]["host:codex"] = json!("unregistered-slug");
+    map["repos"]["org/kiro"] = json!("Example primary");
+    std::fs::write(&path, map.to_string()).unwrap();
+    let remapped = crate::analytics_t3_snapshots::LaneMap::load(Some(&path), None).unwrap();
+    series(facts, &remapped).publish(dir.path()).unwrap();
+    let after = lane_daily::serve(dir.path(), NOW_MS).unwrap();
+    for key in [
+        "manifest_generation",
+        "as_of",
+        "evaluated_at",
+        "generated_at",
+        "window",
+    ] {
+        assert_eq!(before[key], after[key], "{key}");
+    }
+    assert_ne!(before["lane_map_revision"], after["lane_map_revision"]);
+    let old_lanes = &before["days"][29]["lanes"];
+    let new_lanes = &after["days"][29]["lanes"];
+    assert_eq!(new_lanes[0]["lane"], "example-primary");
+    assert_eq!(new_lanes[0]["cost"], old_lanes[2]["cost"]);
+    assert_eq!(new_lanes[1], old_lanes[1]);
+    assert_eq!(new_lanes[2]["lane"], "unassigned");
+    assert_eq!(new_lanes[2]["cost"], old_lanes[0]["cost"]);
+
     for private in [
         "org/kiro",
         "host:codex",
@@ -3655,7 +3724,9 @@ fn lane_daily_reconciles_raw_and_projected_spend() {
         "Example primary",
         "native",
     ] {
-        assert!(!raw.to_string().contains(private), "{private}");
+        for report in [&before, &after] {
+            assert!(!report.to_string().contains(private), "{private}");
+        }
     }
 }
 

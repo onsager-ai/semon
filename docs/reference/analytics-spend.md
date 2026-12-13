@@ -297,8 +297,15 @@ already appears as a label. For example, `"canonical_lanes": {"Example lane":
 "example-lane", "other-lane": "other-lane"}` declares two trusted labels.
 The publisher uses `unassigned` when there is no trusted slug for a scope.
 It ignores host/workspace matches when the hostname identifies multiple origins.
-Only dates, canonical slugs, pricing, coverage counts and publication metadata
-appear in the report.
+
+`lane_map_revision` is the SHA-256 digest of the effective canonical slug map
+and the thread, project, and repository mappings with their keys sorted.
+Whitespace, key order, and unrelated configuration do not affect the digest.
+The revision is `unconfigured` when there are no valid canonical slug mappings.
+The next successful publication picks up map edits even if
+`manifest_generation` and `as_of` stay the same. The receiver serves the
+revision recorded in the snapshot. Only dates, canonical slugs, pricing,
+coverage counts and publication metadata appear in the report.
 
 USD values are nullable when no qualifying valuation contributes. Verified
 metered USD, metered proxy estimates, subscription list estimates and the
@@ -307,6 +314,12 @@ estimate over all qualifying facts. `priced_steps`, `unpriced_steps` and
 `unpriced_tokens` use the same catalog and override coverage as Spend.
 `usage_rows` counts included usage facts, including subscription turns. The
 series includes no allocated subscription fees or gateway billing overlay.
+Compare lane amounts with the corresponding Spend fields over identical UTC
+bounds and the same `as_of`. Spend's `totals.30d` uses a rolling interval,
+while the lane series follows the UTC calendar. Spend's estimate components
+report zero where a lane component with no contributing valuation is null.
+The point estimate can include a fallback rate where the older catalog-priced
+totals have no value.
 
 The watch publisher refreshes the lane series after the existing Spend and
 context alert work, on a five-minute schedule with UTC hour-boundary refreshes.

@@ -6,6 +6,7 @@
   "required": [
     "schema",
     "manifest_generation",
+    "lane_map_revision",
     "as_of",
     "evaluated_at",
     "generated_at",
@@ -24,6 +25,12 @@
     "manifest_generation": {
       "type": "integer",
       "minimum": 0
+    },
+    "lane_map_revision": {
+      "anyOf": [
+        { "const": "unconfigured" },
+        { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+      ]
     },
     "as_of": {
       "type": "string",

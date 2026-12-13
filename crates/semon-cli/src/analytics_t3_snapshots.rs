@@ -13,7 +13,7 @@ use semon_asi::{
     projection::t3::{Snapshot, WbMessage, valid_token},
     query::{self, QueryResult, Request},
 };
-use semon_sessions::t3_sidecar;
+use semon_sessions::{received_generation::sha256_hex, t3_sidecar};
 use serde_json::{Value, json};
 
 use crate::{
@@ -331,6 +331,32 @@ impl LaneMap {
             .get(lane)?
             .as_str()
             .filter(|slug| valid_lane_slug(slug) && *slug != "unassigned")
+    }
+
+    pub(crate) fn daily_spend_revision(&self) -> String {
+        let canonical: BTreeMap<_, _> = self.0["canonical_lanes"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter_map(|(label, _)| Some((label.as_str(), self.canonical_slug(label)?)))
+            .collect();
+        if canonical.is_empty() {
+            return "unconfigured".into();
+        }
+
+        let mut attribution = BTreeMap::from([("canonical_lanes", canonical)]);
+        for section in ["threads", "projects", "repos"] {
+            let entries = self.0[section]
+                .as_object()
+                .into_iter()
+                .flatten()
+                .filter_map(|(key, value)| Some((key.as_str(), value.as_str()?)))
+                .collect();
+            attribution.insert(section, entries);
+        }
+        // Sort keys and normalize missing sections to empty maps before hashing.
+        // Keep aliases without a canonical target: they can shadow other matches.
+        sha256_hex(&serde_json::to_vec(&attribution).expect("string maps serialize"))
     }
 
     pub(crate) fn explicit_chief(&self) -> Option<String> {
@@ -670,6 +696,41 @@ mod tests {
             lanes.lane_for_scope("host-a", "thread-a", None, None, None),
             "unattributed"
         );
+        assert_eq!(lanes.daily_spend_revision(), "unconfigured");
+    }
+
+    #[test]
+    fn daily_spend_revision_tracks_only_attribution_config() {
+        let config = json!({
+            "canonical_lanes": {"Sample": "sample"},
+            "threads": {"z": "Other", "a": "Sample"},
+            "projects": {"host:/work": "Sample"},
+            "repos": {"org/repo": "Sample"}
+        });
+        let revision = LaneMap(config.clone()).daily_spend_revision();
+        let equivalent = LaneMap(json!({
+            "chief_pm": {"thread": "chief"},
+            "repos": {"org/repo": "Sample"},
+            "projects": {"host:/work": "Sample"},
+            "threads": {"a": "Sample", "z": "Other"},
+            "canonical_lanes": {"Invalid slug": "INVALID", "Sample": "sample"}
+        }));
+        assert_eq!(equivalent.daily_spend_revision(), revision);
+
+        for (section, key, value) in [
+            ("canonical_lanes", "Sample", "new-slug"),
+            ("threads", "z", "Sample"),
+            ("projects", "host:/work", "Other"),
+            ("repos", "org/repo", "Other"),
+        ] {
+            let mut changed = config.clone();
+            changed[section][key] = json!(value);
+            assert_ne!(
+                LaneMap(changed).daily_spend_revision(),
+                revision,
+                "{section}"
+            );
+        }
     }
 
     #[test]

@@ -907,6 +907,8 @@ impl Materialization<'_> {
             };
             #[cfg(feature = "asi-query")]
             if !watermark_deferred && next_sessions != Duration::ZERO {
+                // Refresh even when the data generation is unchanged. In particular,
+                // the lane series can change when only the publisher's lane map changes.
                 for (report, schedule) in Publication::ALL.into_iter().zip(&mut schedules) {
                     let hour = report.hour(SystemClock.now_ms());
                     if (matches!(report, Publication::ContextAlerts) && more_work)

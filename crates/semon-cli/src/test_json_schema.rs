@@ -64,6 +64,9 @@ pub(crate) fn matches_schema(value: &Value, schema: &Value, root: &Value) -> boo
             "pattern" if rule == "^[a-z0-9]+(-[a-z0-9]+)*$" => {
                 crate::analytics_t3_snapshots::valid_lane_slug(value.as_str().unwrap())
             }
+            "pattern" if rule == "^[0-9a-f]{64}$" => {
+                crate::analytics_spend_lane_daily::is_lane_map_digest(value.as_str().unwrap())
+            }
             "maxLength" => value
                 .as_str()
                 .is_none_or(|s| s.chars().count() as u64 <= rule.as_u64().unwrap()),
