@@ -61,8 +61,11 @@ to the same Semon commit when adopting the contract.
 
 ## Response limits
 
-The fixed route returns one subscription. The published Antigravity quota
-evidence can contain up to three groups with up to three buckets in total.
+The fixed route returns one subscription. The Spend snapshot size limit
+bounds the quota input. The projection omits well-formed Antigravity buckets
+with unfamiliar IDs and applies the row limit to the recognized buckets.
+An observation with no recognized buckets returns an empty quota array and
+`no_recognized_quota_bucket`.
 
 | Array | Maximum rows | Allowed keys |
 | --- | ---: | --- |
@@ -71,10 +74,12 @@ evidence can contain up to three groups with up to three buckets in total.
 | `billing.subscription_list_equivalent` | 4 | `antigravity`, `codex`, `copilot`, `kiro` |
 | `billing.recorded_plan_prices` | 4 | `google_ai_ultra`, `codex`, `copilot`, `kiro` (Spend input keys) |
 
-Lane slug arrays are empty. Malformed rows, unsupported or duplicate keys,
-and evidence above these limits fail the request with HTTP 500 and
-`error.code = "internal_error"`. The `error.detail` identifies the input
-as `invalid_antigravity_quota_evidence`, `invalid_magpie_quota_evidence`,
+Lane slug arrays are empty. Malformed rows, duplicate recognized keys,
+unsupported keys in the gateway or billing arrays, and evidence above these
+row limits fail the request with HTTP 500 and `error.code = "internal_error"`.
+A recognized Antigravity ID paired with a different window is malformed.
+The `error.detail` identifies the input as
+`invalid_antigravity_quota_evidence`, `invalid_magpie_quota_evidence`,
 `invalid_subscription_list_price_evidence`, or
 `invalid_subscription_plan_evidence`. The CLI also returns an error for
 invalid evidence.

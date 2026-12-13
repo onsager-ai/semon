@@ -109,7 +109,7 @@ fn antigravity_quotas(now: i64, quota: &Value) -> Option<(Vec<Value>, Option<&'s
         "unavailable" if groups.is_empty() => {
             return Some((Vec::new(), Some("no_published_provider_reading")));
         }
-        "cache" if groups.len() <= 3 => {}
+        "cache" => {}
         _ => return None,
     }
     let observed_at = utc(&quota["fetched_at_utc"])?;
@@ -119,14 +119,23 @@ fn antigravity_quotas(now: i64, quota: &Value) -> Option<(Vec<Value>, Option<&'s
         .iter()
         .map(|group| group["buckets"].as_array())
         .collect::<Option<Vec<_>>>()?;
-    let buckets = bounded_rows(groups.into_iter().flatten(), 3, |bucket| {
-        let (id, label, window) = match (bucket["id"].as_str()?, bucket["window"].as_str()?) {
-            ("gemini-5h", "5h") => ("gemini-5h", "Gemini", "5h"),
-            ("gemini-weekly", "weekly") => ("gemini-weekly", "Gemini", "weekly"),
-            ("3p-weekly", "weekly") => ("3p-weekly", "Claude and GPT models", "weekly"),
-            _ => return None,
-        };
+    let mut buckets = Vec::new();
+    let mut seen = HashSet::new();
+    for bucket in groups.into_iter().flatten() {
+        let id = bucket["id"].as_str().filter(|id| !id.is_empty())?;
+        let window = bucket["window"]
+            .as_str()
+            .filter(|window| !window.is_empty())?;
         let fraction = number(&bucket["remaining_fraction"]).filter(|n| *n <= 1.0)?;
+        let (label, expected_window) = match id {
+            "gemini-5h" => ("Gemini", "5h"),
+            "gemini-weekly" => ("Gemini", "weekly"),
+            "3p-weekly" => ("Claude and GPT models", "weekly"),
+            _ => continue,
+        };
+        if window != expected_window || buckets.len() >= 3 || !seen.insert(id) {
+            return None;
+        }
         let remaining = (fraction * 1000.0).round() / 10.0;
         let used = ((1.0 - fraction) * 1000.0).round() / 10.0;
         let reset = utc(&bucket["reset_time"]).filter(|s| millis(s).is_some_and(|ms| ms > 0));
@@ -139,22 +148,19 @@ fn antigravity_quotas(now: i64, quota: &Value) -> Option<(Vec<Value>, Option<&'s
             Some(_) => None,
         };
         let current = reason.is_none();
-        Some((
-            id,
-            json!({
-                "bucket_id": id, "label": label, "unit": "percent", "window": window,
-                "used": current.then_some(used), "remaining": current.then_some(remaining),
-                "limit": 100.0, "reset_at": reset,
-                "observation": {
-                    "source": "antigravity_quota_cache", "observed_at": observed_at, "stale": stale,
-                    "used": used, "remaining": remaining, "limit": 100.0,
-                },
-                "current_unknown_reason": reason,
-                "observed_burn_per_hour": null, "burn_lookback_seconds": null,
-                "time_to_exhaustion_seconds": null, "burn_unknown_reason": "no_comparable_reading_pair",
-            }),
-        ))
-    })?;
+        buckets.push(json!({
+            "bucket_id": id, "label": label, "unit": "percent", "window": expected_window,
+            "used": current.then_some(used), "remaining": current.then_some(remaining),
+            "limit": 100.0, "reset_at": reset,
+            "observation": {
+                "source": "antigravity_quota_cache", "observed_at": observed_at, "stale": stale,
+                "used": used, "remaining": remaining, "limit": 100.0,
+            },
+            "current_unknown_reason": reason,
+            "observed_burn_per_hour": null, "burn_lookback_seconds": null,
+            "time_to_exhaustion_seconds": null, "burn_unknown_reason": "no_comparable_reading_pair",
+        }));
+    }
     let reason = buckets.is_empty().then_some("no_recognized_quota_bucket");
     Some((buckets, reason))
 }
@@ -277,13 +283,18 @@ mod tests {
         let mut quota = payload["antigravity_quota"].clone();
         quota["source"] = json!("cache");
         quota["fetched_at_utc"] = json!("2026-12-03T01:30:00Z");
-        quota["groups"] = json!([{
-            "name": "fixture-private-label",
-            "buckets": [
-                {"id":"gemini-5h", "window":"5h", "remaining_fraction":0.75,
-                 "reset_time":"2026-12-03T06:00:00Z", "private_id":"fixture-native-id"},
-            ],
-        }]);
+        quota["groups"] = json!([
+            {
+                "name": "fixture-private-label",
+                "buckets": [
+                    {"id":"gemini-5h", "window":"5h", "remaining_fraction":0.75,
+                     "reset_time":"2026-12-03T06:00:00Z", "private_id":"fixture-native-id"},
+                ],
+            },
+            {"buckets": [{"id":"fixture-other-model", "window":"daily", "remaining_fraction":0.4}]},
+            {"buckets": [{"id":"fixture-other-region", "window":"monthly", "remaining_fraction":0.5}]},
+            {"buckets": [{"id":"fixture-other-plan", "window":"hourly", "remaining_fraction":0.6}]},
+        ]);
         let mut headline = payload["billing_headline"].clone();
         headline["metered_cash"]["today_usd"] = json!(99999.0);
         let billing = Billing {
@@ -401,6 +412,10 @@ mod tests {
             ]
         });
         assert_eq!(antigravity_quotas(now, &quota).unwrap().0.len(), 3);
+        let mut malformed = quota.clone();
+        malformed["groups"][1]["buckets"][0] =
+            json!({"id": "fixture-other-model", "window": "daily", "remaining_fraction": 1.5});
+        assert!(antigravity_quotas(now, &malformed).is_none());
         let first = quota["groups"][0]["buckets"][0].clone();
         quota["groups"][1]["buckets"][0]["window"] = json!("5h");
         assert!(antigravity_quotas(now, &quota).is_none());
