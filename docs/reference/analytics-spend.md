@@ -269,3 +269,48 @@ The root `overlay_as_of` reports when the applied gateway sample was fetched.
 
 Thread-level separated spend and diagnostic task windows are documented in
 [Analytics tasks](analytics-tasks.md).
+
+## Daily spend by Ostrom lane
+
+`GET /api/analytics/spend/lane-daily` accepts a receiver read bearer in the
+`Authorization` header. It reads the published UTC 30-day lane series and
+accepts no query arguments. See the
+[response schema](schemas/analytics-spend-lane-daily-v1.schema.json) and
+[synthetic rollover example](fixtures/spend-lane-daily-v1/30d-utc.json).
+
+The report has one entry for each calendar date, oldest first. The dates follow
+`evaluated_at`; `as_of` is the actual complete materialization cutoff for
+`manifest_generation`, and `generated_at` records report generation time.
+`window.start` and `window.calendar_end` bound the declared calendar interval.
+Usage belongs to the half-open interval `[window.start, window.end)`, where
+`window.end` is the cutoff clipped to the calendar interval. A day is `complete`
+when the cutoff reaches its end, `partial` when the cutoff is inside the day,
+and `unobserved` when the cutoff is at or before its start. An empty `lanes`
+array means no recorded usage in the observed portion of the day. An unobserved
+day has an empty array and supplies no zero-spend observation.
+
+The materializer aggregates every scope using the same Spend pricing inputs.
+Configure the publisher's existing `SEMON_LANE_MAP` with a `canonical_lanes`
+object that maps the exact lane labels emitted by its thread, project, or
+repository mappings to canonical Ostrom slugs. Map a slug to itself when it
+already appears as a label. For example, `"canonical_lanes": {"Example lane":
+"example-lane", "other-lane": "other-lane"}` declares two trusted labels.
+The publisher uses `unassigned` when there is no trusted slug for a scope.
+It ignores host/workspace matches when the hostname identifies multiple origins.
+Only dates, canonical slugs, pricing, coverage counts and publication metadata
+appear in the report.
+
+USD values are nullable when no qualifying valuation contributes. Verified
+metered USD, metered proxy estimates, subscription list estimates and the
+cache-unknown range are reported separately. `usd_est` is Spend's point
+estimate over all qualifying facts. `priced_steps`, `unpriced_steps` and
+`unpriced_tokens` use the same catalog and override coverage as Spend.
+`usage_rows` counts included usage facts, including subscription turns. The
+series includes no allocated subscription fees or gateway billing overlay.
+
+The watch publisher refreshes the lane series after the existing Spend and
+context alert work, on a five-minute schedule with UTC hour-boundary refreshes.
+`materialize --publish-spend` also attempts the lane publication. Its batch
+query and file have independent 4 MiB and 16 MiB caps. Failure leaves the last
+good file available. Consumers can check its cutoff, generation and freshness
+against the main Spend report when comparing results.

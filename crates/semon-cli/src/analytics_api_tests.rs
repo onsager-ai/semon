@@ -1873,7 +1873,7 @@ fn v2_spend_keeps_scope_rows_when_lane_map_is_missing() {
     ))
     .unwrap();
 
-    reports.resolve_spend_workspaces(&Manifest::empty(), &mut result);
+    reports.resolve_spend_scopes(&Manifest::empty(), &mut result);
     let report = render_spend(
         &result,
         &window,
@@ -1975,7 +1975,7 @@ fn assert_v2_spend_native_workspaces(received: bool) {
         SpendResult::from_query(run_fixture_query(&db, request)).unwrap()
     };
     let render = |mut result: SpendResult| {
-        reports.resolve_spend_workspaces(&manifest, &mut result);
+        reports.resolve_spend_scopes(&manifest, &mut result);
         render_spend(
             &result,
             &window,
@@ -3569,4 +3569,165 @@ fn tasks_reject_invalid_pagination_before_loading_the_store() {
         assert_eq!(error["error"]["code"], "invalid_argument");
         assert_eq!(error["error"]["detail"], key);
     }
+}
+
+#[test]
+fn lane_daily_reconciles_raw_and_projected_spend() {
+    let (db, projected) = projected_report_fixture();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("lanes.json");
+    std::fs::write(&path, json!({
+        "threads": {"host:codex": "Example primary"},
+        "repos": {"org/kiro": "unregistered-slug", "org/managed": "Example secondary"},
+        "canonical_lanes": {"Example primary": "example-primary", "Example secondary": "example-secondary"}
+    }).to_string()).unwrap();
+    let lanes = crate::analytics_t3_snapshots::LaneMap::load(Some(&path), None).unwrap();
+    let hosts = json!({"origin":"HOST"});
+    let window = Canonical::Month.window(NOW_MS).unwrap();
+    let render = |manifest: &Manifest| {
+        let request = spend_lane_daily_request(NOW_MS, &hosts, manifest, &window);
+        query::check_sql(&db, &request.query).unwrap();
+        let rows = lane_daily::scopes(run_fixture_query(&db, request)).unwrap();
+        serde_json::to_value(
+            lane_daily::Series::new(&window, (1, NOW_MS), NOW_MS, NOW_MS, rows, &lanes, &hosts)
+                .unwrap(),
+        )
+        .unwrap()
+    };
+    let raw_manifest = Manifest::empty();
+    let raw = render(&raw_manifest);
+    let accelerated = render(&projected);
+    assert_report_close(&raw, &accelerated, "lane daily");
+    let today = &raw["days"][29];
+    assert_eq!(today["coverage"], "partial");
+    assert_eq!(raw["days"][28]["coverage"], "complete");
+    assert_eq!(today["lanes"][0]["lane"], "example-primary");
+    assert_eq!(today["lanes"][1]["lane"], "example-secondary");
+    assert_eq!(today["lanes"][2]["lane"], "unassigned");
+
+    let spend = spend_request_at(
+        SpendClock {
+            evaluated_at: NOW_MS,
+            as_of: NOW_MS,
+        },
+        &SpendInputs {
+            price_fingerprint: 0,
+            spend_fingerprint: 0,
+            hosts: hosts.clone(),
+            quota: None,
+        },
+        &raw_manifest,
+        &window,
+    );
+    let result = SpendResult::from_query(run_fixture_query(&db, spend)).unwrap();
+    let report = render_spend(
+        &result,
+        &window,
+        NOW_MS,
+        None,
+        &analytics_magpie::Billing::default(),
+    )
+    .unwrap();
+    for (field, canonical) in [
+        ("verified_metered_usd", "metered_exact_usd"),
+        ("total_tokens", "total_tokens"),
+        ("unpriced_tokens", "unpriced_tokens"),
+        ("priced_steps", "priced_steps"),
+        ("unpriced_steps", "unpriced_steps"),
+    ] {
+        let lane_total: f64 = raw["days"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|day| day["lanes"].as_array().unwrap())
+            .filter_map(|row| row["cost"][field].as_f64())
+            .sum();
+        assert!(
+            (lane_total - report["window"]["current"][canonical].as_f64().unwrap()).abs() < 1e-8,
+            "{field}"
+        );
+    }
+    for private in [
+        "org/kiro",
+        "host:codex",
+        "/work/repo",
+        "unregistered-slug",
+        "Example primary",
+        "native",
+    ] {
+        assert!(!raw.to_string().contains(private), "{private}");
+    }
+}
+
+#[test]
+fn lane_daily_batch_sizes_fit_caps_and_refuse_truncation() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(FIXTURE).unwrap();
+    db.execute_batch(
+        "INSERT INTO dim_session
+         SELECT 'origin', 'series-' || n, 'fixture-session-' || n, 'codex', 'org/series-' || n
+         FROM range(400) synthetic(n);
+         INSERT INTO fact_step
+         SELECT f.* REPLACE (
+             s.session_uid || '-' || d AS step_uid, s.session_uid AS session_uid, s.repo_key AS repo_key,
+             f.ts - d * INTERVAL '1 day' AS ts,
+             (f.ts - d * INTERVAL '1 day')::DATE::VARCHAR AS dt
+         )
+         FROM fact_step f CROSS JOIN dim_session s CROSS JOIN range(30) dates(d)
+         WHERE f.step_uid = 'midnight' AND starts_with(s.session_uid, 'series-');",
+    )
+    .unwrap();
+    register_fixture_spend(&db);
+    let hosts = json!({"origin":"HOST"});
+    let manifest = Manifest::empty();
+    let window = Canonical::Month.window(NOW_MS).unwrap();
+    let request = spend_lane_daily_request(NOW_MS, &hosts, &manifest, &window);
+    let cap = request.max_bytes;
+    assert_eq!(cap, query::MAX_RESPONSE_BYTES);
+    let mut result = run_fixture_query(&db, request);
+    assert_eq!(result.rows.len(), 403);
+    let result_bytes = serde_json::to_vec(&result).unwrap().len();
+    // The fixture helper omits column metadata and the engine reserves 40 bytes.
+    assert!(result_bytes + 1024 < cap);
+    result.truncated = true;
+    assert!(lane_daily::scopes(result.clone()).is_none());
+    result.truncated = false;
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("lanes.json");
+    let repos: BTreeMap<_, _> = (0..400)
+        .map(|n| (format!("org/series-{n}"), format!("fixture-lane-{n}")))
+        .collect();
+    let slugs: BTreeMap<_, _> = repos.values().map(|slug| (slug, slug)).collect();
+    std::fs::write(
+        &path,
+        json!({"repos": repos, "canonical_lanes": slugs}).to_string(),
+    )
+    .unwrap();
+    let lanes = crate::analytics_t3_snapshots::LaneMap::load(Some(&path), None).unwrap();
+    let snapshot = lane_daily::Series::new(
+        &window,
+        (1, NOW_MS),
+        NOW_MS,
+        NOW_MS,
+        lane_daily::scopes(result).unwrap(),
+        &lanes,
+        &hosts,
+    )
+    .unwrap();
+    let snapshot_bytes = serde_json::to_vec(&snapshot).unwrap().len();
+    assert!((snapshot_bytes as u64) < lane_daily::MAX_SNAPSHOT_BYTES);
+    let snapshot = serde_json::to_value(snapshot).unwrap();
+    let today = snapshot["days"][29]["lanes"].as_array().unwrap();
+    assert_eq!(today.len(), 401);
+    assert_eq!(
+        today
+            .iter()
+            .map(|lane| lane["cost"]["usage_rows"].as_u64().unwrap())
+            .sum::<u64>(),
+        405
+    );
+    println!(
+        "400 scopes x 30 days: query {result_bytes}/{cap} bytes, snapshot {snapshot_bytes}/{} bytes",
+        lane_daily::MAX_SNAPSHOT_BYTES
+    );
 }

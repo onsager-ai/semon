@@ -322,6 +322,17 @@ impl LaneMap {
             .unwrap_or("unattributed")
     }
 
+    pub(crate) fn canonical_slug(&self, lane: &str) -> Option<&str> {
+        if matches!(lane, "unattributed" | "unassigned") {
+            return None;
+        }
+        self.0
+            .get("canonical_lanes")?
+            .get(lane)?
+            .as_str()
+            .filter(|slug| valid_lane_slug(slug) && *slug != "unassigned")
+    }
+
     pub(crate) fn explicit_chief(&self) -> Option<String> {
         valid_id(&self.0["chief_pm"]["thread"])
             .or_else(|| {
@@ -372,6 +383,17 @@ impl LaneMap {
             .flatten()
             .filter_map(|(id, lane)| (lane == "coase").then_some(id.as_str()))
     }
+}
+
+pub(crate) fn valid_lane_slug(slug: &str) -> bool {
+    !slug.is_empty()
+        && slug.len() <= 64
+        && slug.split('-').all(|part| {
+            !part.is_empty()
+                && part
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        })
 }
 
 fn valid_id(value: &Value) -> Option<String> {

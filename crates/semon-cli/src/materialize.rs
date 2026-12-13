@@ -147,22 +147,26 @@ fn report_publisher(
 enum Publication {
     Spend,
     ContextAlerts,
+    SpendLaneDaily,
 }
 
 #[cfg(feature = "asi-query")]
 impl Publication {
-    const ALL: [Self; 2] = [Self::Spend, Self::ContextAlerts];
+    const ALL: [Self; 3] = [Self::Spend, Self::ContextAlerts, Self::SpendLaneDaily];
 
     fn label(self) -> &'static str {
         match self {
             Self::Spend => "spend",
             Self::ContextAlerts => "context alert",
+            Self::SpendLaneDaily => "spend lane daily",
         }
     }
 
     fn hour(self, now_ms: i64) -> Option<i64> {
         match self {
-            Self::Spend => Some(now_ms.div_euclid(crate::analytics_spend_window::HOUR_MS)),
+            Self::Spend | Self::SpendLaneDaily => {
+                Some(now_ms.div_euclid(crate::analytics_spend_window::HOUR_MS))
+            }
             Self::ContextAlerts => None,
         }
     }
@@ -183,6 +187,7 @@ impl Publication {
         let result = match self {
             Self::Spend => publisher.publish_spend(before_query),
             Self::ContextAlerts => publisher.publish_context_alerts(before_query),
+            Self::SpendLaneDaily => publisher.publish_spend_lane_daily(before_query),
         };
         result.map_err(|error| error.to_string())
     }
@@ -202,7 +207,11 @@ pub(crate) fn publish_requested(
         return Ok(());
     }
     let publisher = report_publisher(cache, machines)?;
-    for (report, requested) in Publication::ALL.into_iter().zip(requested) {
+    let [spend, context_alerts] = requested;
+    for (report, requested) in Publication::ALL
+        .into_iter()
+        .zip([spend, context_alerts, spend])
+    {
         if !requested {
             continue;
         }
@@ -212,7 +221,12 @@ pub(crate) fn publish_requested(
                 "{label} publication needs a complete materialization"
             ));
         }
-        if !report.publish(&publisher, root, lock_wait, stop, || true)? {
+        let result = report.publish(&publisher, root, lock_wait, stop, || !stop.is_stopped());
+        if matches!(report, Publication::SpendLaneDaily) {
+            if let Err(error) = result {
+                eprintln!("semon analytics materialize: {label} publication failed: {error}");
+            }
+        } else if !result? {
             return Err(format!(
                 "{label} publication needs a matched materialization watermark"
             ));
@@ -917,7 +931,11 @@ impl Materialization<'_> {
                             false
                         }
                     };
-                    schedule.record(after_publish, hour, published);
+                    schedule.record(
+                        after_publish,
+                        hour,
+                        published || matches!(report, Publication::SpendLaneDaily),
+                    );
                 }
             }
             #[cfg(feature = "asi-query")]
