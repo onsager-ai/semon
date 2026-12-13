@@ -410,7 +410,7 @@ impl PublishedSpend {
                 .ok_or_else(snapshot_corrupt)
         };
         let overlay = magpie.peek(snapshot.evaluated_at);
-        Ok(crate::analytics_subscriptions::project(
+        crate::analytics_subscriptions::project(
             now,
             &read("as_of")?,
             age_seconds(now, snapshot.as_of_ms) > STALE_AFTER_SECONDS,
@@ -420,7 +420,8 @@ impl PublishedSpend {
             overlay
                 .as_ref()
                 .map(|(billing, status)| (billing.as_ref(), *status)),
-        ))
+        )
+        .map_err(|detail| asi_error("internal_error", "Invalid subscription evidence", detail))
     }
 
     fn load(&self, root: &Path, key: Canonical) -> Result<Arc<CachedSnapshot>, Value> {

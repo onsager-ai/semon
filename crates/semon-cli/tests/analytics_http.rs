@@ -1227,6 +1227,9 @@ fn receiver_admits_only_read_bearers_and_picks_up_a_published_snapshot() {
             405
         );
     }
+    let anonymous = receiver.request("GET", "/api/analytics/subscriptions", local, None);
+    assert_eq!(anonymous.body["error"]["code"], "not_allowed");
+    assert_eq!(anonymous.body["error"]["detail"], "authorization");
 
     successful(
         home.command(SEMON)
@@ -1320,6 +1323,25 @@ fn receiver_admits_only_read_bearers_and_picks_up_a_published_snapshot() {
     assert_eq!(error.body["error"]["code"], "internal_error");
     assert_eq!(error.body["error"]["detail"], "snapshot_corrupt");
     let temporary = today.with_extension("tmp");
+    let mut duplicate: Value = serde_json::from_slice(&good).unwrap();
+    let plans = duplicate["payload"]["billing_headline"]["subscription_plans"]
+        .as_array_mut()
+        .unwrap();
+    plans[1] = plans[0].clone();
+    fs::write(&temporary, serde_json::to_vec(&duplicate).unwrap()).unwrap();
+    fs::rename(&temporary, &today).unwrap();
+    let invalid = cold.request(
+        "GET",
+        "/api/analytics/subscriptions",
+        &cold.address,
+        credential,
+    );
+    assert_eq!(invalid.status, 500, "{}", invalid.body);
+    assert_eq!(invalid.body["error"]["code"], "internal_error");
+    assert_eq!(
+        invalid.body["error"]["detail"],
+        "invalid_subscription_plan_evidence"
+    );
     fs::write(&temporary, good).unwrap();
     fs::rename(temporary, today).unwrap();
     // A fresh receiver can serve snapshots with the ASI manifest absent.

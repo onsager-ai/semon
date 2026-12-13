@@ -1,5 +1,7 @@
 //! Allowlisted subscription metadata from the published Spend report and
 //! existing gateway cache. Account and usage rows never enter the projection.
+use std::collections::HashSet;
+
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 
@@ -10,6 +12,7 @@ use crate::{
 };
 
 const ANTIGRAVITY_ID: &str = "8b19e193-bf52-44b6-a39d-96dbec4303dc";
+const ANTIGRAVITY_PLAN_ID: &str = "google_ai_ultra";
 const ANTIGRAVITY_STALE_MS: i64 = 3_600_000;
 
 pub(crate) fn project(
@@ -20,46 +23,34 @@ pub(crate) fn project(
     headline: &Value,
     today: &Value,
     overlay: Option<(&Billing, Overlay)>,
-) -> Value {
-    let (quotas, quota_reason) = antigravity_quotas(now, antigravity);
+) -> Result<Value, &'static str> {
+    let (quotas, quota_reason) =
+        antigravity_quotas(now, antigravity).ok_or("invalid_antigravity_quota_evidence")?;
     let overlay_status = overlay.map_or(Overlay::Absent("no_cached_overlay"), |(_, status)| status);
     let (overlay_at, overlay_reason) = overlay_status.fields();
-    let gateway_quotas: Vec<_> = overlay
-        .into_iter()
-        .flat_map(|(billing, _)| &billing.quota)
-        .filter_map(gateway_quota)
-        .collect();
+    let gateway_quotas = bounded_rows(
+        overlay.into_iter().flat_map(|(billing, _)| &billing.quota),
+        4,
+        gateway_quota,
+    )
+    .ok_or("invalid_magpie_quota_evidence")?;
+    let plans = headline["subscription_plans"]
+        .as_array()
+        .and_then(|rows| bounded_rows(rows, 4, plan_price))
+        .ok_or("invalid_subscription_plan_evidence")?;
+    let list_equivalent = headline["subscription_list_equivalent"]
+        .as_array()
+        .and_then(|rows| bounded_rows(rows, 4, list_equivalent))
+        .ok_or("invalid_subscription_list_price_evidence")?;
 
-    let plans: Vec<_> = rows(&headline["subscription_plans"])
-        .filter_map(|row| {
-            let (provider, label) = match row["provider"].as_str()? {
-                "google_ai_ultra" => ("google", "Google AI Ultra"),
-                "codex" => ("codex", "Codex"),
-                "copilot" => ("copilot", "Copilot"),
-                "kiro" => ("kiro", "Kiro"),
-                _ => return None,
-            };
-            let monthly = number(&row["monthly_usd"]);
-            Some(json!({
-                "provider": provider,
-                "label": label,
-                "monthly_usd": monthly,
-                "daily_amortized_usd": number(&row["daily_amortized_usd"]),
-                "unknown_reason": monthly.is_none().then_some("price_not_recorded"),
-            }))
-        })
-        .collect();
-    let list_equivalent: Vec<_> = rows(&headline["subscription_list_equivalent"])
-        .filter_map(list_equivalent)
-        .collect();
-
-    json!({
+    Ok(json!({
         "schema": "semon-analytics-subscriptions/v1",
         "evaluated_at": timestamp(now),
         "spend_snapshot": { "as_of": as_of, "stale": snapshot_stale },
         "subscriptions": [{
             "subscription_id": ANTIGRAVITY_ID,
             "provider": "google",
+            "plan_id": ANTIGRAVITY_PLAN_ID,
             "plan_label": "Google AI Ultra",
             "lane_slugs": [],
             "lane_assignment": "unassigned",
@@ -84,11 +75,27 @@ pub(crate) fn project(
             "subscription_list_equivalent": list_equivalent,
             "recorded_plan_prices": plans,
         },
-    })
+    }))
 }
 
-fn rows(value: &Value) -> impl Iterator<Item = &Value> {
-    value.as_array().into_iter().flatten()
+// Only emit one row per canonical key and reject the entire feed if it
+// exceeds its producer's cardinality or contains a malformed row.
+fn bounded_rows<'a>(
+    rows: impl IntoIterator<Item = &'a Value>,
+    max: usize,
+    mut project: impl FnMut(&Value) -> Option<(&'static str, Value)>,
+) -> Option<Vec<Value>> {
+    let mut seen = HashSet::new();
+    rows.into_iter()
+        .enumerate()
+        .map(|(index, row)| {
+            if index >= max {
+                return None;
+            }
+            let (key, projected) = project(row)?;
+            seen.insert(key).then_some(projected)
+        })
+        .collect()
 }
 
 fn utc(value: &Value) -> Option<String> {
@@ -96,56 +103,63 @@ fn utc(value: &Value) -> Option<String> {
     Some(time.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true))
 }
 
-fn antigravity_quotas(now: i64, quota: &Value) -> (Vec<Value>, Option<&'static str>) {
-    let Some(observed_at) = utc(&quota["fetched_at_utc"]).filter(|_| quota["source"] == "cache")
-    else {
-        return (Vec::new(), Some("no_published_provider_reading"));
-    };
-    let observed_ms = millis(&observed_at).expect("normalized UTC timestamp");
-    let stale = quota["stale"] == true || now.saturating_sub(observed_ms) > ANTIGRAVITY_STALE_MS;
-    // Classify known bucket kinds without publishing source IDs or free-form labels.
-    let buckets: Vec<_> = rows(&quota["groups"])
-        .flat_map(|group| rows(&group["buckets"]))
-        .filter_map(|bucket| {
-            let (label, window) = match (bucket["id"].as_str()?, bucket["window"].as_str()?) {
-                ("gemini-5h", "5h") => ("Gemini", "5h"),
-                ("gemini-weekly", "weekly") => ("Gemini", "weekly"),
-                ("3p-weekly", "weekly") => ("Claude and GPT models", "weekly"),
-                _ => return None,
-            };
-            let fraction = number(&bucket["remaining_fraction"]).filter(|n| *n <= 1.0)?;
-            let remaining = (fraction * 1000.0).round() / 10.0;
-            let used = ((1.0 - fraction) * 1000.0).round() / 10.0;
-            let reset = utc(&bucket["reset_time"]).filter(|s| millis(s).is_some_and(|ms| ms > 0));
-            let reason = if observed_ms > now {
-                Some("observation_in_future")
-            } else if stale {
-                Some("provider_reading_stale")
-            } else if reset.as_deref().and_then(millis).is_some_and(|ms| ms <= now) {
-                Some("quota_reset_elapsed")
-            } else {
-                None
-            };
-            let current = reason.is_none();
-            Some(json!({
-                "label": label, "unit": "percent", "window": window,
+fn antigravity_quotas(now: i64, quota: &Value) -> Option<(Vec<Value>, Option<&'static str>)> {
+    let groups = quota["groups"].as_array()?;
+    match quota["source"].as_str()? {
+        "unavailable" if groups.is_empty() => {
+            return Some((Vec::new(), Some("no_published_provider_reading")));
+        }
+        "cache" if groups.len() <= 3 => {}
+        _ => return None,
+    }
+    let observed_at = utc(&quota["fetched_at_utc"])?;
+    let observed_ms = millis(&observed_at)?;
+    let stale = quota["stale"].as_bool()? || now.saturating_sub(observed_ms) > ANTIGRAVITY_STALE_MS;
+    let groups = groups
+        .iter()
+        .map(|group| group["buckets"].as_array())
+        .collect::<Option<Vec<_>>>()?;
+    let buckets = bounded_rows(groups.into_iter().flatten(), 3, |bucket| {
+        let (id, label, window) = match (bucket["id"].as_str()?, bucket["window"].as_str()?) {
+            ("gemini-5h", "5h") => ("gemini-5h", "Gemini", "5h"),
+            ("gemini-weekly", "weekly") => ("gemini-weekly", "Gemini", "weekly"),
+            ("3p-weekly", "weekly") => ("3p-weekly", "Claude and GPT models", "weekly"),
+            _ => return None,
+        };
+        let fraction = number(&bucket["remaining_fraction"]).filter(|n| *n <= 1.0)?;
+        let remaining = (fraction * 1000.0).round() / 10.0;
+        let used = ((1.0 - fraction) * 1000.0).round() / 10.0;
+        let reset = utc(&bucket["reset_time"]).filter(|s| millis(s).is_some_and(|ms| ms > 0));
+        let reason = match reset.as_deref().and_then(millis) {
+            None if bucket["reset_time"].is_null() => Some("quota_reset_missing"),
+            None => Some("quota_reset_invalid"),
+            Some(ms) if ms <= now => Some("quota_reset_elapsed"),
+            Some(_) if observed_ms > now => Some("observation_in_future"),
+            Some(_) if stale => Some("provider_reading_stale"),
+            Some(_) => None,
+        };
+        let current = reason.is_none();
+        Some((
+            id,
+            json!({
+                "bucket_id": id, "label": label, "unit": "percent", "window": window,
                 "used": current.then_some(used), "remaining": current.then_some(remaining),
                 "limit": 100.0, "reset_at": reset,
                 "observation": {
-                    "observed_at": observed_at, "stale": stale,
+                    "source": "antigravity_quota_cache", "observed_at": observed_at, "stale": stale,
                     "used": used, "remaining": remaining, "limit": 100.0,
                 },
                 "current_unknown_reason": reason,
                 "observed_burn_per_hour": null, "burn_lookback_seconds": null,
                 "time_to_exhaustion_seconds": null, "burn_unknown_reason": "no_comparable_reading_pair",
-            }))
-        })
-        .collect();
+            }),
+        ))
+    })?;
     let reason = buckets.is_empty().then_some("no_recognized_quota_bucket");
-    (buckets, reason)
+    Some((buckets, reason))
 }
 
-fn gateway_quota(row: &Value) -> Option<Value> {
+fn gateway_quota(row: &Value) -> Option<(&'static str, Value)> {
     let (provider, label) = match row["provider"].as_str()? {
         "copilot" => ("copilot", "Copilot"),
         "kiro" => ("kiro", "Kiro"),
@@ -168,21 +182,25 @@ fn gateway_quota(row: &Value) -> Option<Value> {
     if used.is_none() && remaining.is_none() {
         return None;
     }
-    Some(json!({
-        "provider": provider, "label": label,
-        "subscription_id": null, "lane_slugs": [], "lane_assignment": "unassigned",
-        "assignment_unknown_reason": "no_verified_subscription_identity_or_lane",
-        "unit": unit, "window": null, "window_unknown_reason": "window_not_in_sanitized_overlay",
-        "used": null, "remaining": null, "limit": (unit == "percent").then_some(100.0),
-        "reset_at": utc(&row["reset_at_utc"]),
-        "observation": { "observed_at": null, "stale": null, "used": used, "remaining": remaining, "limit": limit },
-        "current_unknown_reason": "provider_observation_time_unavailable",
-        "observed_burn_per_hour": null, "burn_lookback_seconds": null,
-        "time_to_exhaustion_seconds": null, "burn_unknown_reason": "no_comparable_reading_pair",
-    }))
+    Some((
+        provider,
+        json!({
+            "provider": provider, "label": label,
+            "bucket_id": null,
+            "subscription_id": null, "lane_slugs": [], "lane_assignment": "unassigned",
+            "assignment_unknown_reason": "no_verified_subscription_identity_or_lane",
+            "unit": unit, "window": null, "window_unknown_reason": "window_not_in_sanitized_overlay",
+            "used": null, "remaining": null, "limit": (unit == "percent").then_some(100.0),
+            "reset_at": utc(&row["reset_at_utc"]),
+            "observation": { "source": "magpie_quota_cache", "observed_at": null, "stale": null, "used": used, "remaining": remaining, "limit": limit },
+            "current_unknown_reason": "provider_observation_time_unavailable",
+            "observed_burn_per_hour": null, "burn_lookback_seconds": null,
+            "time_to_exhaustion_seconds": null, "burn_unknown_reason": "no_comparable_reading_pair",
+        }),
+    ))
 }
 
-fn list_equivalent(row: &Value) -> Option<Value> {
+fn list_equivalent(row: &Value) -> Option<(&'static str, Value)> {
     let (provider, route) = match row["route"].as_str()? {
         "antigravity" => ("google", "antigravity"),
         "codex" => ("codex", "codex"),
@@ -191,19 +209,58 @@ fn list_equivalent(row: &Value) -> Option<Value> {
         _ => return None,
     };
     let (kind, point, range) = match row["kind"].as_str()? {
-        "point" => ("point", number(&row["today_usd"]), None),
-        "range" => (
-            "range",
-            None,
-            number(&row["today_usd_min"]).zip(number(&row["today_usd_max"])),
-        ),
+        "point" => ("point", optional_amount(&row["today_usd"])?, None),
+        "range" => {
+            let low = optional_amount(&row["today_usd_min"])?;
+            let high = optional_amount(&row["today_usd_max"])?;
+            let range = match (low, high) {
+                (Some(low), Some(high)) if low <= high => Some((low, high)),
+                (None, None) => None,
+                _ => return None,
+            };
+            ("range", None, range)
+        }
         _ => return None,
     };
-    Some(json!({
-        "provider": provider, "route": route, "kind": kind, "today_usd": point,
-        "today_usd_range": range, "unknown_reason":
-            (point.is_none() && range.is_none()).then_some("list_price_evidence_unavailable"),
-    }))
+    Some((
+        route,
+        json!({
+            "provider": provider, "route": route, "kind": kind, "today_usd": point,
+            "today_usd_range": range, "unknown_reason":
+                (point.is_none() && range.is_none()).then_some("list_price_evidence_unavailable"),
+        }),
+    ))
+}
+
+fn optional_amount(value: &Value) -> Option<Option<f64>> {
+    if value.is_null() {
+        Some(None)
+    } else {
+        number(value).map(Some)
+    }
+}
+
+fn plan_price(row: &Value) -> Option<(&'static str, Value)> {
+    let (provider, label, plan_id) = match row["provider"].as_str()? {
+        ANTIGRAVITY_PLAN_ID => ("google", "Google AI Ultra", Some(ANTIGRAVITY_PLAN_ID)),
+        "codex" => ("codex", "Codex", None),
+        "copilot" => ("copilot", "Copilot", None),
+        "kiro" => ("kiro", "Kiro", None),
+        _ => return None,
+    };
+    let monthly = optional_amount(&row["monthly_usd"])?;
+    let daily = optional_amount(&row["daily_amortized_usd"])?;
+    Some((
+        provider,
+        json!({
+            "provider": provider,
+            "plan_id": plan_id,
+            "label": label,
+            "monthly_usd": monthly,
+            "daily_amortized_usd": daily,
+            "unknown_reason": monthly.is_none().then_some("price_not_recorded"),
+        }),
+    ))
 }
 
 #[cfg(test)]
@@ -224,8 +281,7 @@ mod tests {
             "name": "fixture-private-label",
             "buckets": [
                 {"id":"gemini-5h", "window":"5h", "remaining_fraction":0.75,
-                 "reset_time":"2026-12-03T06:00:00Z"},
-                {"id":"fixture-native-id", "window":"fixture-private-window", "remaining_fraction":0.5},
+                 "reset_time":"2026-12-03T06:00:00Z", "private_id":"fixture-native-id"},
             ],
         }]);
         let mut headline = payload["billing_headline"].clone();
@@ -252,6 +308,7 @@ mod tests {
                 &payload["totals"]["today"],
                 Some((&billing, overlay)),
             )
+            .unwrap()
         };
         let response = projection("2026-12-03T02:30:01Z", &quota);
         let fixture: Value = serde_json::from_str(include_str!(
@@ -270,7 +327,9 @@ mod tests {
         let fresh = projection("2026-12-03T02:30:00Z", &quota);
         let fresh = &fresh["subscriptions"][0]["quotas"][0];
         assert_eq!(fresh["observation"]["stale"], false);
+        assert_eq!(fresh["used"], 25.0);
         assert_eq!(fresh["remaining"], 75.0);
+        assert!(fresh["current_unknown_reason"].is_null());
         assert!(fresh["time_to_exhaustion_seconds"].is_null());
 
         quota["groups"][0]["buckets"][0]["reset_time"] = json!("2026-12-03T02:30:00Z");
@@ -280,10 +339,15 @@ mod tests {
         assert_eq!(after_reset["current_unknown_reason"], "quota_reset_elapsed");
 
         quota["stale"] = json!(true);
+        let published_stale = projection("2026-12-03T02:30:00Z", &quota);
+        let reading = &published_stale["subscriptions"][0]["quotas"][0];
+        assert_eq!(reading["observation"]["stale"], true);
+        assert_eq!(reading["current_unknown_reason"], "quota_reset_elapsed");
+        quota["groups"][0]["buckets"][0]["reset_time"] = json!("2026-12-03T06:00:00Z");
         let published_stale = projection("2026-12-03T02:00:00Z", &quota);
         assert_eq!(
-            published_stale["subscriptions"][0]["quotas"][0]["observation"]["stale"],
-            true
+            published_stale["subscriptions"][0]["quotas"][0]["current_unknown_reason"],
+            "provider_reading_stale"
         );
         let unavailable = projection("2026-12-03T02:00:00Z", &payload["antigravity_quota"]);
         assert_eq!(unavailable["subscriptions"][0]["quotas"], json!([]));
@@ -291,5 +355,61 @@ mod tests {
             unavailable["subscriptions"][0]["quota_unknown_reason"],
             "no_published_provider_reading"
         );
+    }
+
+    #[test]
+    fn missing_or_invalid_resets_preserve_measurements_at_any_age() {
+        let mut quota = json!({
+            "source": "cache", "fetched_at_utc": "2026-12-03T01:30:00Z", "stale": false,
+            "groups": [{"buckets": [{
+                "id": "gemini-5h", "window": "5h", "remaining_fraction": 0.75
+            }]}]
+        });
+        for (reset, reason) in [
+            (None, "quota_reset_missing"),
+            (Some(Value::Null), "quota_reset_missing"),
+            (Some(json!("invalid")), "quota_reset_invalid"),
+            (Some(json!("1970-01-01T00:00:00Z")), "quota_reset_invalid"),
+        ] {
+            if let Some(reset) = reset {
+                quota["groups"][0]["buckets"][0]["reset_time"] = reset;
+            }
+            for now in ["2026-12-03T02:00:00Z", "2026-12-03T03:00:00Z"] {
+                let (rows, _) = antigravity_quotas(millis(now).unwrap(), &quota).unwrap();
+                let row = &rows[0];
+                assert_eq!(row["current_unknown_reason"], reason);
+                assert!(row["used"].is_null());
+                assert!(row["remaining"].is_null());
+                assert!(row["reset_at"].is_null());
+                assert_eq!(row["observation"]["used"], 25.0);
+                assert_eq!(row["observation"]["remaining"], 75.0);
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_malformed_duplicate_and_over_limit_quota_evidence() {
+        let now = millis("2026-12-03T02:00:00Z").unwrap();
+        let mut quota = json!({
+            "source": "cache", "fetched_at_utc": "2026-12-03T01:30:00Z", "stale": false,
+            "groups": [
+                {"buckets": [
+                    {"id": "gemini-5h", "window": "5h", "remaining_fraction": 0.75},
+                    {"id": "gemini-weekly", "window": "weekly", "remaining_fraction": 0.4}
+                ]},
+                {"buckets": [{"id": "3p-weekly", "window": "weekly", "remaining_fraction": 0.5}]}
+            ]
+        });
+        assert_eq!(antigravity_quotas(now, &quota).unwrap().0.len(), 3);
+        let first = quota["groups"][0]["buckets"][0].clone();
+        quota["groups"][1]["buckets"][0]["window"] = json!("5h");
+        assert!(antigravity_quotas(now, &quota).is_none());
+        quota["groups"][1]["buckets"][0] = first.clone();
+        assert!(antigravity_quotas(now, &quota).is_none());
+        quota["groups"][1]["buckets"] = json!([
+            {"id": "3p-weekly", "window": "weekly", "remaining_fraction": 0.5},
+            first,
+        ]);
+        assert!(antigravity_quotas(now, &quota).is_none());
     }
 }
