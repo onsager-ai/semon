@@ -1,0 +1,295 @@
+//! Allowlisted subscription metadata from the published Spend report and
+//! existing gateway cache. Account and usage rows never enter the projection.
+use chrono::{DateTime, Utc};
+use serde_json::{Value, json};
+
+use crate::{
+    analytics_magpie::{Billing, Overlay, number},
+    analytics_snapshots::millis,
+    analytics_spend_window::timestamp,
+};
+
+const ANTIGRAVITY_ID: &str = "8b19e193-bf52-44b6-a39d-96dbec4303dc";
+const ANTIGRAVITY_STALE_MS: i64 = 3_600_000;
+
+pub(crate) fn project(
+    now: i64,
+    as_of: &Value,
+    snapshot_stale: bool,
+    antigravity: &Value,
+    headline: &Value,
+    today: &Value,
+    overlay: Option<(&Billing, Overlay)>,
+) -> Value {
+    let (quotas, quota_reason) = antigravity_quotas(now, antigravity);
+    let overlay_status = overlay.map_or(Overlay::Absent("no_cached_overlay"), |(_, status)| status);
+    let (overlay_at, overlay_reason) = overlay_status.fields();
+    let gateway_quotas: Vec<_> = overlay
+        .into_iter()
+        .flat_map(|(billing, _)| &billing.quota)
+        .filter_map(gateway_quota)
+        .collect();
+
+    let plans: Vec<_> = rows(&headline["subscription_plans"])
+        .filter_map(|row| {
+            let (provider, label) = match row["provider"].as_str()? {
+                "google_ai_ultra" => ("google", "Google AI Ultra"),
+                "codex" => ("codex", "Codex"),
+                "copilot" => ("copilot", "Copilot"),
+                "kiro" => ("kiro", "Kiro"),
+                _ => return None,
+            };
+            let monthly = number(&row["monthly_usd"]);
+            Some(json!({
+                "provider": provider,
+                "label": label,
+                "monthly_usd": monthly,
+                "daily_amortized_usd": number(&row["daily_amortized_usd"]),
+                "unknown_reason": monthly.is_none().then_some("price_not_recorded"),
+            }))
+        })
+        .collect();
+    let list_equivalent: Vec<_> = rows(&headline["subscription_list_equivalent"])
+        .filter_map(list_equivalent)
+        .collect();
+
+    json!({
+        "schema": "semon-analytics-subscriptions/v1",
+        "evaluated_at": timestamp(now),
+        "spend_snapshot": { "as_of": as_of, "stale": snapshot_stale },
+        "subscriptions": [{
+            "subscription_id": ANTIGRAVITY_ID,
+            "provider": "google",
+            "plan_label": "Google AI Ultra",
+            "lane_slugs": [],
+            "lane_assignment": "unassigned",
+            "lane_unknown_reason": "no_verified_subscription_lane_mapping",
+            "quota_unknown_reason": quota_reason,
+            "quotas": quotas,
+        }],
+        "gateway_overlay": {
+            "fetched_at": overlay_at,
+            "stale": overlay_status.stale_at(now),
+            "unknown_reason": overlay_reason,
+            "unassigned_quotas": gateway_quotas,
+        },
+        "billing": {
+            "window": {
+                "start": utc(&today["window"]["start"]),
+                "end": utc(&today["window"]["end"]),
+            },
+            "exact_billed_usd": null,
+            "exact_billed_unknown_reason": "no_verified_billing_total",
+            "verified_metered_usd": number(&today["verified_usd"]),
+            "subscription_list_equivalent": list_equivalent,
+            "recorded_plan_prices": plans,
+        },
+    })
+}
+
+fn rows(value: &Value) -> impl Iterator<Item = &Value> {
+    value.as_array().into_iter().flatten()
+}
+
+fn utc(value: &Value) -> Option<String> {
+    let time = DateTime::parse_from_rfc3339(value.as_str()?).ok()?.to_utc();
+    Some(time.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true))
+}
+
+fn antigravity_quotas(now: i64, quota: &Value) -> (Vec<Value>, Option<&'static str>) {
+    let Some(observed_at) = utc(&quota["fetched_at_utc"]).filter(|_| quota["source"] == "cache")
+    else {
+        return (Vec::new(), Some("no_published_provider_reading"));
+    };
+    let observed_ms = millis(&observed_at).expect("normalized UTC timestamp");
+    let stale = quota["stale"] == true || now.saturating_sub(observed_ms) > ANTIGRAVITY_STALE_MS;
+    // Classify known bucket kinds without publishing source IDs or free-form labels.
+    let buckets: Vec<_> = rows(&quota["groups"])
+        .flat_map(|group| rows(&group["buckets"]))
+        .filter_map(|bucket| {
+            let (label, window) = match (bucket["id"].as_str()?, bucket["window"].as_str()?) {
+                ("gemini-5h", "5h") => ("Gemini", "5h"),
+                ("gemini-weekly", "weekly") => ("Gemini", "weekly"),
+                ("3p-weekly", "weekly") => ("Claude and GPT models", "weekly"),
+                _ => return None,
+            };
+            let fraction = number(&bucket["remaining_fraction"]).filter(|n| *n <= 1.0)?;
+            let remaining = (fraction * 1000.0).round() / 10.0;
+            let used = ((1.0 - fraction) * 1000.0).round() / 10.0;
+            let reset = utc(&bucket["reset_time"]).filter(|s| millis(s).is_some_and(|ms| ms > 0));
+            let reason = if observed_ms > now {
+                Some("observation_in_future")
+            } else if stale {
+                Some("provider_reading_stale")
+            } else if reset.as_deref().and_then(millis).is_some_and(|ms| ms <= now) {
+                Some("quota_reset_elapsed")
+            } else {
+                None
+            };
+            let current = reason.is_none();
+            Some(json!({
+                "label": label, "unit": "percent", "window": window,
+                "used": current.then_some(used), "remaining": current.then_some(remaining),
+                "limit": 100.0, "reset_at": reset,
+                "observation": {
+                    "observed_at": observed_at, "stale": stale,
+                    "used": used, "remaining": remaining, "limit": 100.0,
+                },
+                "current_unknown_reason": reason,
+                "observed_burn_per_hour": null, "burn_lookback_seconds": null,
+                "time_to_exhaustion_seconds": null, "burn_unknown_reason": "no_comparable_reading_pair",
+            }))
+        })
+        .collect();
+    let reason = buckets.is_empty().then_some("no_recognized_quota_bucket");
+    (buckets, reason)
+}
+
+fn gateway_quota(row: &Value) -> Option<Value> {
+    let (provider, label) = match row["provider"].as_str()? {
+        "copilot" => ("copilot", "Copilot"),
+        "kiro" => ("kiro", "Kiro"),
+        "codex" => ("codex", "Codex"),
+        "grok" => ("grok", "Grok"),
+        _ => return None,
+    };
+    let credits = number(&row["credits_used"]).zip(number(&row["credits_limit"]));
+    let (unit, used, remaining, limit) = if let Some((used, limit)) = credits {
+        ("credits", Some(used), None, Some(limit))
+    } else {
+        let percent = |key| number(&row[key]).filter(|n| *n <= 100.0);
+        (
+            "percent",
+            percent("used_pct"),
+            percent("remaining_pct"),
+            Some(100.0),
+        )
+    };
+    if used.is_none() && remaining.is_none() {
+        return None;
+    }
+    Some(json!({
+        "provider": provider, "label": label,
+        "subscription_id": null, "lane_slugs": [], "lane_assignment": "unassigned",
+        "assignment_unknown_reason": "no_verified_subscription_identity_or_lane",
+        "unit": unit, "window": null, "window_unknown_reason": "window_not_in_sanitized_overlay",
+        "used": null, "remaining": null, "limit": (unit == "percent").then_some(100.0),
+        "reset_at": utc(&row["reset_at_utc"]),
+        "observation": { "observed_at": null, "stale": null, "used": used, "remaining": remaining, "limit": limit },
+        "current_unknown_reason": "provider_observation_time_unavailable",
+        "observed_burn_per_hour": null, "burn_lookback_seconds": null,
+        "time_to_exhaustion_seconds": null, "burn_unknown_reason": "no_comparable_reading_pair",
+    }))
+}
+
+fn list_equivalent(row: &Value) -> Option<Value> {
+    let (provider, route) = match row["route"].as_str()? {
+        "antigravity" => ("google", "antigravity"),
+        "codex" => ("codex", "codex"),
+        "copilot" => ("copilot", "copilot"),
+        "kiro" => ("kiro", "kiro"),
+        _ => return None,
+    };
+    let (kind, point, range) = match row["kind"].as_str()? {
+        "point" => ("point", number(&row["today_usd"]), None),
+        "range" => (
+            "range",
+            None,
+            number(&row["today_usd_min"]).zip(number(&row["today_usd_max"])),
+        ),
+        _ => return None,
+    };
+    Some(json!({
+        "provider": provider, "route": route, "kind": kind, "today_usd": point,
+        "today_usd_range": range, "unknown_reason":
+            (point.is_none() && range.is_none()).then_some("list_price_evidence_unavailable"),
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn projects_only_supported_subscription_evidence() {
+        let spend: Value = serde_json::from_str(include_str!(
+            "../../../docs/reference/fixtures/spend-v2/today-utc.json"
+        ))
+        .unwrap();
+        let payload = &spend["payload"];
+        let mut quota = payload["antigravity_quota"].clone();
+        quota["source"] = json!("cache");
+        quota["fetched_at_utc"] = json!("2026-12-03T01:30:00Z");
+        quota["groups"] = json!([{
+            "name": "fixture-private-label",
+            "buckets": [
+                {"id":"gemini-5h", "window":"5h", "remaining_fraction":0.75,
+                 "reset_time":"2026-12-03T06:00:00Z"},
+                {"id":"fixture-native-id", "window":"fixture-private-window", "remaining_fraction":0.5},
+            ],
+        }]);
+        let mut headline = payload["billing_headline"].clone();
+        headline["metered_cash"]["today_usd"] = json!(99999.0);
+        let billing = Billing {
+            quota: vec![json!({
+                "provider": "kiro", "label": "fixture-account-alias", "credits_used": 5.0,
+                "credits_limit": 25.0, "reset_at_utc": "2026-12-04T00:00:00Z",
+            })],
+            ..Billing::default()
+        };
+        let overlay = Overlay::Applied(
+            DateTime::parse_from_rfc3339("2026-12-03T02:28:00Z")
+                .unwrap()
+                .to_utc(),
+        );
+        let projection = |now, quota: &Value| {
+            project(
+                millis(now).unwrap(),
+                &payload["as_of"],
+                true,
+                quota,
+                &headline,
+                &payload["totals"]["today"],
+                Some((&billing, overlay)),
+            )
+        };
+        let response = projection("2026-12-03T02:30:01Z", &quota);
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../../../docs/reference/fixtures/subscriptions-v1/today-utc.json"
+        ))
+        .unwrap();
+        assert_eq!(response, fixture);
+        let schema: Value = serde_json::from_str(include_str!(
+            "../../../docs/reference/schemas/analytics-subscriptions-v1.schema.json"
+        ))
+        .unwrap();
+        assert!(crate::test_json_schema::matches_schema(
+            &response, &schema, &schema
+        ));
+
+        let fresh = projection("2026-12-03T02:30:00Z", &quota);
+        let fresh = &fresh["subscriptions"][0]["quotas"][0];
+        assert_eq!(fresh["observation"]["stale"], false);
+        assert_eq!(fresh["remaining"], 75.0);
+        assert!(fresh["time_to_exhaustion_seconds"].is_null());
+
+        quota["groups"][0]["buckets"][0]["reset_time"] = json!("2026-12-03T02:30:00Z");
+        let after_reset = projection("2026-12-03T02:30:00Z", &quota);
+        let after_reset = &after_reset["subscriptions"][0]["quotas"][0];
+        assert!(after_reset["remaining"].is_null());
+        assert_eq!(after_reset["current_unknown_reason"], "quota_reset_elapsed");
+
+        quota["stale"] = json!(true);
+        let published_stale = projection("2026-12-03T02:00:00Z", &quota);
+        assert_eq!(
+            published_stale["subscriptions"][0]["quotas"][0]["observation"]["stale"],
+            true
+        );
+        let unavailable = projection("2026-12-03T02:00:00Z", &payload["antigravity_quota"]);
+        assert_eq!(unavailable["subscriptions"][0]["quotas"], json!([]));
+        assert_eq!(
+            unavailable["subscriptions"][0]["quota_unknown_reason"],
+            "no_published_provider_reading"
+        );
+    }
+}
