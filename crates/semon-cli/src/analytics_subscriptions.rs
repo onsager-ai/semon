@@ -2,7 +2,7 @@
 //! existing gateway cache. Account and usage rows never enter the projection.
 use std::collections::HashSet;
 
-use chrono::{DateTime, Utc};
+use chrono::DateTime;
 use serde_json::{Value, json};
 
 use crate::{
