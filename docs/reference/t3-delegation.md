@@ -19,7 +19,9 @@ semon query sql --limit 100 --timeout-ms 5000 --params '["origin-a"]' \
 ```
 
 Find dispatches by parent thread and inspect each recorded parent run and node.
-A dispatch with null `ambiguity_reason` has at least one verified local child run.
+A dispatch with null `ambiguity_reason` has at least one verified child-run
+observation for that dispatch and its recorded child thread. The same snapshot
+contains both thread rows and the exact parent and child run rows.
 
 ```sh
 semon query sql --limit 100 --timeout-ms 5000 --params '["origin-a","thread-parent"]' \
@@ -47,10 +49,15 @@ ID to a destination Semon machine key. For example, pass
 `--params '["origin-a","environment:b","origin-b"]' --limit 100 --timeout-ms 5000`
 to `semon query sql` with the query below. Keep the mapping scoped to the
 origin that recorded the dispatch. The result returns a child origin only
-when the mapped origin has published the exact recorded thread and run pair.
-An absent source run ID stays unresolved. A missing exact pair is unmatched
-only if the destination published complete run coverage. A positive match is
-usable even when the destination dropped unrelated runs.
+when the mapped origin has published both the exact thread row and the exact
+run on that thread. An absent source run ID stays unresolved. If the
+destination published telemetry but the thread row is absent, the query
+returns `remote_thread_coverage_incomplete`. Push may trim that row
+independently of runs, so even a retained run cannot establish the link.
+With a retained thread, a missing run is unmatched only when the destination
+published complete run coverage. A positive match is usable even when the
+destination dropped unrelated rows. The thread coverage reason is returned
+by this query only.
 
 ```sql
 SELECT d.delegate_id,
@@ -58,8 +65,10 @@ SELECT d.delegate_id,
        d.remote_environment_id, d.remote_thread_id, d.remote_run_id,
        CASE
          WHEN d.ambiguity_reason <> 'remote_origin_unmapped' THEN d.ambiguity_reason
-         WHEN d.remote_environment_id <> $2 OR $3 IS NULL OR $3 = d.machine_key
+         WHEN d.remote_environment_id IS DISTINCT FROM $2 OR $3 IS NULL OR $3 = d.machine_key
            THEN 'remote_origin_unmapped'
+         WHEN dst.machine_key IS NOT NULL AND t.thread_id IS NULL
+           THEN 'remote_thread_coverage_incomplete'
          WHEN r.run_id IS NULL AND dst.runs_truncated IS DISTINCT FROM FALSE
            THEN 'remote_run_coverage_incomplete'
          WHEN r.run_id IS NULL THEN 'remote_run_unmatched'
@@ -67,12 +76,14 @@ SELECT d.delegate_id,
        d._gen
   FROM fact_t3_delegation d
   LEFT JOIN dim_t3_lineage_source dst ON dst.machine_key = $3
-  LEFT JOIN fact_t3_run r
+  LEFT JOIN dim_t3_thread t
     ON d.ambiguity_reason = 'remote_origin_unmapped'
    AND d.remote_environment_id = $2
    AND $3 <> d.machine_key
-   AND r.machine_key = $3
-   AND r.thread_id = d.remote_thread_id AND r.run_id = d.remote_run_id
+   AND t.machine_key = $3 AND t.thread_id = d.remote_thread_id
+  LEFT JOIN fact_t3_run r
+    ON r.machine_key = t.machine_key
+   AND r.thread_id = t.thread_id AND r.run_id = d.remote_run_id
  WHERE d.machine_key = $1 AND d.remote_environment_id IS NOT NULL
  ORDER BY d.updated_at DESC, d.delegate_id
 ```

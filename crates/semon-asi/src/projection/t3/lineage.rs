@@ -1,6 +1,6 @@
 //! Body-free T3 dispatch and child-run identities.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -72,7 +72,8 @@ pub struct DelegationRun {
 }
 
 impl Lineage {
-    pub fn is_valid(&self) -> bool {
+    /// A verified edge needs its dispatch, child observation, and exact base rows.
+    pub fn is_valid(&self, threads: &[Thread], runs: &[Run]) -> bool {
         if !matches!(
             self.coverage,
             LineageCoverage::Supported | LineageCoverage::Partial
@@ -83,7 +84,7 @@ impl Lineage {
             return false;
         }
         let mut dispatches = BTreeSet::new();
-        let mut bound = BTreeSet::new();
+        let mut resolved = BTreeMap::new();
         for dispatch in &self.dispatches {
             if !T3_DELEGATION_STATUS.contains(&dispatch.status.as_str())
                 || !valid_enum(&dispatch.ambiguity_reason, T3_DELEGATION_REASON)
@@ -102,23 +103,37 @@ impl Lineage {
                 {
                     return false;
                 }
-                bound.insert((dispatch.delegate_id.as_str(), child.as_str()));
+                resolved.insert((dispatch.delegate_id.as_str(), child.as_str()), false);
+            } else if dispatch.ambiguity_reason.as_deref() == Some("remote_origin_unmapped")
+                && (dispatch.child_thread_id.is_some()
+                    || dispatch.remote_environment_id.is_none()
+                    || dispatch.remote_thread_id.is_none()
+                    || dispatch.remote_run_id.is_none())
+            {
+                return false;
             }
         }
-        let mut runs = BTreeSet::new();
-        self.child_runs.iter().all(|run| {
-            valid_enum(&run.ambiguity_reason, T3_DELEGATION_REASON)
-                && valid_enum(&run.evidence, T3_DELEGATION_RUN_EVIDENCE)
-                && match run.delegate_id.as_deref() {
-                    Some(id) => {
-                        run.evidence.is_some()
-                            && run.ambiguity_reason.is_none()
-                            && bound.contains(&(id, run.child_thread_id.as_str()))
-                    }
-                    None => run.evidence.is_none() && run.ambiguity_reason.is_some(),
+        let mut child_run_ids = BTreeSet::new();
+        for run in &self.child_runs {
+            if !valid_enum(&run.ambiguity_reason, T3_DELEGATION_REASON)
+                || !valid_enum(&run.evidence, T3_DELEGATION_RUN_EVIDENCE)
+                || !child_run_ids.insert(run.child_run_id.as_str())
+            {
+                return false;
+            }
+            match run.delegate_id.as_deref() {
+                Some(id) if run.evidence.is_some() && run.ambiguity_reason.is_none() => {
+                    let Some(observed) = resolved.get_mut(&(id, run.child_thread_id.as_str()))
+                    else {
+                        return false;
+                    };
+                    *observed = true;
                 }
-                && runs.insert(run.child_run_id.as_str())
-        })
+                None if run.evidence.is_none() && run.ambiguity_reason.is_some() => {}
+                _ => return false,
+            }
+        }
+        resolved.into_values().all(|observed| observed) && self.has_base_rows(threads, runs)
     }
     pub fn has_valid_ids(&self) -> bool {
         self.dispatches.iter().all(|dispatch| {
@@ -142,7 +157,7 @@ impl Lineage {
     }
 
     /// Verified edges must retain their local endpoints in the same snapshot.
-    pub fn has_base_rows(&self, threads: &[Thread], runs: &[Run]) -> bool {
+    fn has_base_rows(&self, threads: &[Thread], runs: &[Run]) -> bool {
         if self.dispatches.is_empty() && self.child_runs.is_empty() {
             return true;
         }

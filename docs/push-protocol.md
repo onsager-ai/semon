@@ -241,8 +241,11 @@ once at the end of a one-shot push or every five minutes with `--watch`. It
 saves the acknowledged snapshot digest in push state and skips an unchanged
 upload. To meet the 6 MiB limit, it prioritizes open tasks, related observations,
 and recent rows. If the delegation cohort and the base rows required by its
-edges cannot fit together, it leaves out the entire cohort and marks lineage
-`omitted_for_size`. It sets `runs_truncated` when it leaves out any base run.
+edges cannot fit together, it omits the lineage cohort, marks it
+`omitted_for_size`, and fits the base rows independently. The receiver rejects
+a resolved local dispatch without a verified observation for its recorded
+child, or a lineage edge missing its required base rows. The sender sets
+`runs_truncated` when it leaves out any base run.
 An older
 receiver's **404** produces one warning per sender process.
 Facts and status heartbeats carry no T3 snapshots.

@@ -213,7 +213,7 @@ pub(super) fn read(
             ..Lineage::default()
         });
     }
-    if !lineage.is_valid() {
+    if !lineage.is_valid(threads, runs) {
         return Err(rusqlite::Error::InvalidQuery);
     }
     Ok(lineage)

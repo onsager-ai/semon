@@ -809,16 +809,79 @@ fn t3_delegation_keeps_exact_dispatch_and_retry_keys_in_published_rows() {
     let mut wire: semon_push::wire::T3TelemetryPush =
         serde_json::from_slice(&serde_json::to_vec(&payload).unwrap()).unwrap();
     assert!(wire.validate().is_ok());
-    // A wire snapshot must carry the exact base run for each retained edge.
-    wire.snapshot.runs.retain(|run| run.run_id != "run-claude");
-    assert!(wire.validate().is_err());
+    use semon_asi::projection::t3::{LineageCoverage, Snapshot};
+    use semon_sessions::t3_sidecar::trim_snapshot_to_bytes;
+
+    // The nested dispatch has a single observation. Other dispatches' verified
+    // observations cannot satisfy it, even while all base rows are present.
+    wire.snapshot
+        .lineage
+        .child_runs
+        .retain(|run| run.delegate_id.as_deref() != Some("delegate-nested"));
+    assert_eq!(wire.validate(), Err("invalid T3 delegation lineage"));
+
+    wire.snapshot = payload.snapshot.clone();
+    wire.snapshot
+        .lineage
+        .child_runs
+        .retain(|run| run.child_run_id != "run-claude-retry");
+    assert!(wire.validate().is_ok());
+
     wire.snapshot = payload.snapshot.clone();
     let duplicate = wire.snapshot.lineage.child_runs[0].clone();
     wire.snapshot.lineage.child_runs.push(duplicate);
-    assert!(wire.validate().is_err());
+    assert_eq!(wire.validate(), Err("invalid T3 delegation lineage"));
 
-    use semon_asi::projection::t3::{LineageCoverage, Snapshot};
-    use semon_sessions::t3_sidecar::trim_snapshot_to_bytes;
+    let mut nested = payload.snapshot.clone();
+    nested
+        .lineage
+        .dispatches
+        .retain(|dispatch| dispatch.delegate_id == "delegate-nested");
+    nested
+        .lineage
+        .child_runs
+        .retain(|run| run.delegate_id.as_deref() == Some("delegate-nested"));
+    wire.snapshot = nested.clone();
+    assert!(wire.validate().is_ok());
+
+    for thread_id in ["thread-claude", "thread-ag"] {
+        wire.snapshot = nested.clone();
+        wire.snapshot
+            .threads
+            .retain(|row| row.thread_id != thread_id);
+        assert_eq!(
+            wire.validate(),
+            Err("invalid T3 delegation lineage"),
+            "{thread_id}"
+        );
+    }
+    for run_id in ["run-claude-retry", "run-ag"] {
+        wire.snapshot = nested.clone();
+        wire.snapshot.runs.retain(|row| row.run_id != run_id);
+        assert_eq!(
+            wire.validate(),
+            Err("invalid T3 delegation lineage"),
+            "{run_id}"
+        );
+
+        wire.snapshot = nested.clone();
+        wire.snapshot
+            .runs
+            .iter_mut()
+            .find(|row| row.run_id == run_id)
+            .unwrap()
+            .thread_id = "thread-codex".into();
+        assert_eq!(
+            wire.validate(),
+            Err("invalid T3 delegation lineage"),
+            "{run_id}"
+        );
+    }
+    wire.snapshot = nested;
+    let observation = &mut wire.snapshot.lineage.child_runs[0];
+    observation.child_thread_id = "thread-codex".into();
+    observation.child_run_id = "run-codex".into();
+    assert_eq!(wire.validate(), Err("invalid T3 delegation lineage"));
 
     let base = Snapshot {
         lineage: Default::default(),
@@ -835,6 +898,24 @@ fn t3_delegation_keeps_exact_dispatch_and_retry_keys_in_published_rows() {
     assert_eq!(trimmed.runs.len(), base.runs.len());
     assert!(!trimmed.runs_truncated);
     wire.snapshot = trimmed;
+    assert!(wire.validate().is_ok());
+
+    let budget = serde_json::to_vec(&payload.snapshot).unwrap().len() + 128;
+    let mut padded = payload.snapshot.clone();
+    padded
+        .threads
+        .iter_mut()
+        .find(|row| row.thread_id == "thread-ag")
+        .unwrap()
+        .project_title = Some("x".repeat(budget));
+    wire.snapshot = trim_snapshot_to_bytes(padded, budget).unwrap();
+    assert_eq!(
+        wire.snapshot.lineage.coverage,
+        LineageCoverage::OmittedForSize
+    );
+    assert_eq!(wire.snapshot.threads.len(), base.threads.len() - 1);
+    assert_eq!(wire.snapshot.runs.len(), base.runs.len());
+    assert!(!wire.snapshot.runs_truncated);
     assert!(wire.validate().is_ok());
 
     let mut padded = payload.snapshot.clone();
@@ -953,24 +1034,59 @@ fn t3_delegation_keeps_exact_dispatch_and_retry_keys_in_published_rows() {
         )
         .unwrap();
     };
-    let mut wrong_thread = other.clone();
-    wrong_thread
-        .runs
-        .iter_mut()
-        .find(|run| run.run_id == "run-custom")
-        .unwrap()
-        .thread_id = "thread-codex".into();
-    publish_destination(wrong_thread.clone());
-    assert_eq!(remote("host-remote")[0][1], Value::Null);
-    assert_eq!(remote("host-remote")[0][5], "remote_run_unmatched");
+    let budget = serde_json::to_vec(&other).unwrap().len() + 128;
+    for (omit_thread, omit_run, reason) in [
+        (true, false, "remote_thread_coverage_incomplete"),
+        (true, true, "remote_thread_coverage_incomplete"),
+        (false, true, "remote_run_coverage_incomplete"),
+    ] {
+        let mut destination = other.clone();
+        if omit_thread {
+            destination
+                .threads
+                .iter_mut()
+                .find(|row| row.thread_id == "thread-custom")
+                .unwrap()
+                .project_title = Some("x".repeat(budget));
+        }
+        if omit_run {
+            destination
+                .runs
+                .iter_mut()
+                .find(|row| row.run_id == "run-custom")
+                .unwrap()
+                .selected_model = Some("x".repeat(budget));
+        }
+        let trimmed = trim_snapshot_to_bytes(destination, budget).unwrap();
+        assert_eq!(
+            trimmed.threads.len(),
+            other.threads.len() - usize::from(omit_thread)
+        );
+        assert_eq!(trimmed.runs.len(), other.runs.len() - usize::from(omit_run));
+        assert_eq!(trimmed.runs_truncated, omit_run);
+        publish_destination(trimmed);
+        let mapped = remote("host-remote");
+        assert_eq!(mapped[0][1], Value::Null);
+        assert_eq!(mapped[0][5], reason);
+    }
 
-    wrong_thread.runs_truncated = true;
-    publish_destination(wrong_thread);
-    assert_eq!(remote("host-remote")[0][1], Value::Null);
-    assert_eq!(
-        remote("host-remote")[0][5],
-        "remote_run_coverage_incomplete"
-    );
+    for (thread_id, run_id) in [
+        ("thread-codex", "run-custom"),
+        ("thread-custom", "different-run"),
+    ] {
+        let mut destination = other.clone();
+        let run = destination
+            .runs
+            .iter_mut()
+            .find(|run| run.run_id == "run-custom")
+            .unwrap();
+        run.thread_id = thread_id.into();
+        run.run_id = run_id.into();
+        publish_destination(destination);
+        let mapped = remote("host-remote");
+        assert_eq!(mapped[0][1], Value::Null);
+        assert_eq!(mapped[0][5], "remote_run_unmatched");
+    }
 
     other.runs_truncated = true;
     publish_destination(other);
@@ -980,6 +1096,16 @@ fn t3_delegation_keeps_exact_dispatch_and_retry_keys_in_published_rows() {
     assert_eq!(mapped[0][5], Value::Null);
     assert_eq!(mapped[1][1], Value::Null);
     assert_eq!(mapped[1][5], "remote_run_missing");
+
+    for params in [
+        json!(["host-b", "wrong-environment", "host-remote"]),
+        json!(["host-b", null, "host-remote"]),
+        json!(["host-b", "env-fixture", null]),
+    ] {
+        let mapped = query_with_params(&home, remote_query, &params);
+        assert_eq!(mapped[0][1], Value::Null);
+        assert_eq!(mapped[0][5], "remote_origin_unmapped");
+    }
 
     // A change only in the native subagent table must invalidate the publish digest.
     source

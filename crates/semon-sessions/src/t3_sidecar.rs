@@ -147,9 +147,7 @@ pub fn trim_snapshot_to_bytes(
     };
     let mut trimmed = fit_rows(base, &rows, max_bytes)?;
     if has_lineage
-        && (!trimmed
-            .lineage
-            .has_base_rows(&trimmed.threads, &trimmed.runs)
+        && (!trimmed.lineage.is_valid(&trimmed.threads, &trimmed.runs)
             || serde_json::to_vec(&trimmed)?.len() > max_bytes)
     {
         trimmed = fit_rows(

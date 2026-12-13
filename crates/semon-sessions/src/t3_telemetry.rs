@@ -997,12 +997,7 @@ mod tests {
                 .unwrap()
         };
         let snapshot = read();
-        assert!(snapshot.lineage.is_valid());
-        assert!(
-            snapshot
-                .lineage
-                .has_base_rows(&snapshot.threads, &snapshot.runs)
-        );
+        assert!(snapshot.lineage.is_valid(&snapshot.threads, &snapshot.runs));
         let run = cancelled_run(snapshot);
         assert_eq!(run.delegate_id.as_deref(), Some(delegate_id.as_str()));
         assert_eq!(run.evidence.as_deref(), Some("cancelled_run_id"));
