@@ -1034,6 +1034,20 @@ fn spend_http_reuses_magpie_and_only_publishes_harness_billing_and_sanitized_quo
             .unwrap(),
     );
     let path = "/api/analytics/spend";
+    let subscriptions = || {
+        receiver.request(
+            "GET",
+            "/api/analytics/subscriptions",
+            &receiver.address,
+            Some(bearer),
+        )
+    };
+    let before_spend = subscriptions();
+    assert_eq!(before_spend.status, 200, "{}", before_spend.body);
+    assert_eq!(
+        before_spend.body["gateway_overlay"]["unknown_reason"],
+        "no_cached_overlay"
+    );
     let fetch = || receiver.request("GET", path, &receiver.address, Some(bearer));
     let cold = fetch();
     release_tx.send(()).unwrap();
@@ -1090,7 +1104,17 @@ fn spend_http_reuses_magpie_and_only_publishes_harness_billing_and_sanitized_quo
     assert_eq!(quotas[0]["remaining_pct"], 100.0);
     assert!(quotas[0].get("credits_used").is_none());
     assert_eq!(quotas[1]["credits_used"], 10.0);
-    let json = warm.body.to_string();
+    let subscriptions = subscriptions();
+    assert_eq!(subscriptions.status, 200, "{}", subscriptions.body);
+    let overlay = &subscriptions.body["gateway_overlay"];
+    assert_eq!(overlay["fetched_at"], warm.body["overlay_as_of"]);
+    let readings = &overlay["unassigned_quotas"];
+    assert_eq!(readings[0]["observation"]["remaining"], 100.0);
+    assert!(readings[0]["remaining"].is_null());
+    assert!(readings[0]["subscription_id"].is_null());
+    assert_eq!(readings[1]["observation"]["used"], 10.0);
+    assert!(subscriptions.body["billing"]["exact_billed_usd"].is_null());
+    let json = format!("{}{}", warm.body, subscriptions.body);
     for private in ["example.invalid", "hidden-id", "fixture-read", "cash-burn"] {
         assert!(!json.contains(private));
     }
@@ -1173,14 +1197,14 @@ fn receiver_admits_only_read_bearers_and_picks_up_a_published_snapshot() {
         403
     );
 
-    for report in ["spend", "completeness"] {
+    for report in ["spend", "completeness", "subscriptions"] {
         let path = format!("/api/analytics/{report}");
         for token in [None, Some(snapshot_token.trim())] {
             assert_eq!(receiver.request("GET", &path, local, token).status, 403);
         }
         let missing = receiver.request("GET", &path, local, credential);
         assert_eq!(missing.status, 503);
-        if report == "spend" {
+        if matches!(report, "spend" | "subscriptions") {
             assert_eq!(missing.body["error"]["detail"], "snapshot_uninitialized");
         } else {
             assert_eq!(missing.body["error"]["code"], "capability_unavailable");
@@ -1203,6 +1227,9 @@ fn receiver_admits_only_read_bearers_and_picks_up_a_published_snapshot() {
             405
         );
     }
+    let anonymous = receiver.request("GET", "/api/analytics/subscriptions", local, None);
+    assert_eq!(anonymous.body["error"]["code"], "not_allowed");
+    assert_eq!(anonymous.body["error"]["detail"], "authorization");
 
     successful(
         home.command(SEMON)
@@ -1221,6 +1248,36 @@ fn receiver_admits_only_read_bearers_and_picks_up_a_published_snapshot() {
             .output()
             .unwrap(),
     );
+
+    let subscriptions = receiver.request("GET", "/api/analytics/subscriptions", local, credential);
+    assert_eq!(subscriptions.status, 200, "{}", subscriptions.body);
+    assert_eq!(
+        subscriptions.body["schema"],
+        "semon-analytics-subscriptions/v1"
+    );
+    assert!(
+        subscriptions
+            .headers
+            .to_ascii_lowercase()
+            .contains("cache-control: no-store")
+    );
+    let cli: Value = serde_json::from_slice(&successful(
+        home.command(SEMON)
+            .args(["analytics", "subscriptions", "--json", "--cache"])
+            .arg(&cache)
+            .output()
+            .unwrap(),
+    ))
+    .unwrap();
+    for field in [
+        "schema",
+        "subscriptions",
+        "spend_snapshot",
+        "gateway_overlay",
+        "billing",
+    ] {
+        assert_eq!(cli[field], subscriptions.body[field]);
+    }
 
     let canonical = [
         ("", "today"),
@@ -1266,6 +1323,25 @@ fn receiver_admits_only_read_bearers_and_picks_up_a_published_snapshot() {
     assert_eq!(error.body["error"]["code"], "internal_error");
     assert_eq!(error.body["error"]["detail"], "snapshot_corrupt");
     let temporary = today.with_extension("tmp");
+    let mut duplicate: Value = serde_json::from_slice(&good).unwrap();
+    let plans = duplicate["payload"]["billing_headline"]["subscription_plans"]
+        .as_array_mut()
+        .unwrap();
+    plans[1] = plans[0].clone();
+    fs::write(&temporary, serde_json::to_vec(&duplicate).unwrap()).unwrap();
+    fs::rename(&temporary, &today).unwrap();
+    let invalid = cold.request(
+        "GET",
+        "/api/analytics/subscriptions",
+        &cold.address,
+        credential,
+    );
+    assert_eq!(invalid.status, 500, "{}", invalid.body);
+    assert_eq!(invalid.body["error"]["code"], "internal_error");
+    assert_eq!(
+        invalid.body["error"]["detail"],
+        "invalid_subscription_plan_evidence"
+    );
     fs::write(&temporary, good).unwrap();
     fs::rename(temporary, today).unwrap();
     // A fresh receiver can serve snapshots with the ASI manifest absent.

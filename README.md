@@ -89,6 +89,11 @@ fields are null when the source has no timestamp.
 The [spend API reference](docs/reference/analytics-spend.md) covers calendar
 windows, billing estimates, and quota headroom.
 
+`GET /api/analytics/subscriptions` and `semon analytics subscriptions --json`
+report published subscription and quota metadata with its observation times.
+The [subscriptions API reference](docs/reference/analytics-subscriptions.md)
+links the versioned schema and synthetic example.
+
 `GET /api/analytics/owner-interactions` reports per-host T3 owner interaction
 counts from the published ASI snapshot. On `semon receive`, use a read Bearer
 token or a Viewer session cookie. On local `semon --serve`, use the Viewer
