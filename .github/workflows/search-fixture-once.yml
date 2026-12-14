@@ -1,0 +1,29 @@
+name: Fleet search fixture rehearsal
+
+on:
+  push:
+    branches: [qa/search-fixture-once-20261214]
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  rehearse:
+    if: >-
+      github.repository == 'onsager-ai/semon' && github.event_name == 'push' &&
+      github.ref == 'refs/heads/qa/search-fixture-once-20261214' &&
+      github.event.created && !github.event.deleted &&
+      github.run_attempt == '1' && github.run_number == '1'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - name: Check out the triggering revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Verify pins and rehearse in an isolated container
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: timeout --kill-after=35s 6m bash .github/scripts/search-fixture-once.sh
