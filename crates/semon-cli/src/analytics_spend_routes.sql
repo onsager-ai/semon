@@ -1,8 +1,9 @@
 WITH route_steps AS (
     SELECT native_session_id, harness_key,
            json_array(response_id, method, estimate, tokens,
-                      CASE WHEN method = 'range' THEN json_array(low, high)
-                           WHEN cache_unknown THEN json_array(NULL, NULL) END) AS row
+                      CASE WHEN method = 'range' OR cache_estimated_usd IS NOT NULL THEN json_array(low, high)
+                           WHEN cache_unknown THEN json_array(NULL, NULL) END,
+                      cache_estimated_usd) AS row
     FROM spend_usage_cost($2::VARCHAR, $2::VARCHAR, [$2::VARCHAR], $3::VARCHAR, $2::VARCHAR)
     WHERE ts >= CAST($2::VARCHAR AS TIMESTAMP) AND ts < epoch_ms($1::BIGINT)
       AND NOT is_turn AND harness_key IN ('codex', 'claude')

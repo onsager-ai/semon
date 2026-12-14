@@ -12,7 +12,7 @@
 /* historical pricing */
 , priced AS (
     SELECT dt, ts, is_turn, exact, usd, tokens, row_count,
-           cache_unknown, cache_low, cache_high
+           cache_unknown, cache_low, cache_high, point
     FROM spend_facts
     /* exact detail usage */
     /* historical usage */

@@ -21,7 +21,7 @@
 ), spend_labels AS (
     /* spend labels */
 ), estimates AS (
-    SELECT p.*,
+    SELECT p.*, write5_rate, write1_rate,
         IF(/* digest long GPT */, 2, 1) AS input_factor,
         IF(input_factor = 2, 1.5, 1) AS output_factor,
         outputs * output_rate * output_factor / 1000000.0 AS output_cost,

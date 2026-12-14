@@ -10,7 +10,7 @@
            if(legacy IS NOT NULL AND p.cache_unknown, p.dt, NULL) AS kiro_dt,
            CASE WHEN legacy = 'today' THEN date_trunc('hour', p.ts) END AS utc_hour,
            p.scope, p.harness_key, p.model, p.cache_unknown,
-           if(legacy IS NOT NULL, p.method, NULL) AS method,
+           IF(legacy IS NOT NULL OR point IS NOT NULL, p.method, NULL) AS method,
            if(legacy IS NOT NULL AND p.method = 'unpriced', p.cause, '') AS cause,
            struct_pack(
                exact := sum(exact) FILTER (WHERE NOT is_turn),
@@ -25,7 +25,12 @@
                low := sum(cache_low), high := sum(cache_high),
                cache_tokens := coalesce(sum(tokens) FILTER (WHERE p.cache_unknown), 0),
                cache_steps := count(*) FILTER (WHERE p.cache_unknown),
-               calls := count(*), latest_ms := max(p.ms)
+               calls := count(*), latest_ms := max(p.ms),
+               point := sum(point),
+               point_steps := count(point),
+               point_tokens := coalesce(sum(tokens) FILTER (WHERE point IS NOT NULL), 0),
+               range_steps := count(*) FILTER (WHERE cache_low IS NOT NULL AND point IS NULL),
+               range_tokens := coalesce(sum(tokens) FILTER (WHERE cache_low IS NOT NULL AND point IS NULL), 0)
            ) AS cost
     FROM spend_facts p CROSS JOIN bounds
         CROSS JOIN (SELECT max(ends) AS prior_cutoff FROM calendar WHERE period = 'prior')
@@ -44,7 +49,7 @@
     UNION ALL SELECT period, 'bucket', bucket, '', false, '', '', cost
         FROM slices WHERE period = 'w_current'
     UNION ALL SELECT period, 'method', harness_key, model, cache_unknown, method, cause, cost
-        FROM slices WHERE period = legacy
+        FROM slices WHERE period = legacy OR (period = 'w_current' AND method LIKE 'cache_estimated:%')
     UNION ALL SELECT period, 'kiro', bucket, '', true, '', '', cost
         FROM slices WHERE period = legacy AND cache_unknown
 ), rollups AS (
@@ -52,7 +57,8 @@
         sum(cost.exact), sum(cost.metered), sum(cost.listed), sum(cost.combined),
         sum(cost.tokens), sum(cost.unpriced),
         sum(cost.priced), sum(cost.missing), sum(cost.estimate), sum(cost.low), sum(cost.high),
-        sum(cost.cache_tokens), sum(cost.cache_steps), sum(cost.calls), max(cost.latest_ms)
+        sum(cost.cache_tokens), sum(cost.cache_steps), sum(cost.calls), max(cost.latest_ms),
+        json_array(sum(cost.point), sum(cost.point_steps), sum(cost.point_tokens), sum(cost.range_steps), sum(cost.range_tokens))
     ) AS amounts
     FROM grouped GROUP BY ALL
 ), detail_payloads AS (
@@ -70,7 +76,8 @@
            sum(cost.priced) AS priced, sum(cost.missing) AS missing,
            round(sum(cost.estimate), 12) AS estimate,
            round(sum(cost.low), 12) AS low, round(sum(cost.high), 12) AS high,
-           sum(cost.cache_tokens) AS cache_tokens, sum(cost.cache_steps) AS cache_steps
+           sum(cost.cache_tokens) AS cache_tokens, sum(cost.cache_steps) AS cache_steps,
+           json_array(sum(cost.point), sum(cost.point_steps), sum(cost.point_tokens), sum(cost.range_steps), sum(cost.range_tokens)) AS valuation
     FROM slices GROUP BY scope, period, harness, m
 ), scope_costs AS (
     SELECT scope, period, harness, m,
@@ -79,7 +86,7 @@
                          AND listed IS NULL AND unpriced = 0 AND missing = 0 AND cache_steps = 0
                     THEN json_array(exact, tokens, priced)
                     ELSE json_array(exact, metered, listed, combined, tokens, unpriced, priced, missing, estimate,
-                                    low, high, cache_tokens, cache_steps) END
+                                    low, high, cache_tokens, cache_steps, 0, NULL, valuation) END
                 WHEN period = 'w_prior' THEN to_json(coalesce(exact, 0))
                 ELSE to_json(estimate) END AS a
     FROM sums
@@ -108,7 +115,9 @@
            coalesce(sum(cost.subscription), 0.0) AS subscription,
            sum(cost.low) AS low, sum(cost.high) AS high,
            sum(cost.tokens) AS tokens, sum(cost.unpriced) AS unpriced,
-           sum(cost.priced) AS priced, sum(cost.missing) AS missing
+           sum(cost.priced) AS priced, sum(cost.missing) AS missing,
+           sum(cost.cache_steps) AS cache_steps, sum(cost.cache_tokens) AS cache_tokens,
+           json_array(sum(cost.point), sum(cost.point_steps), sum(cost.point_tokens), sum(cost.range_steps), sum(cost.range_tokens)) AS valuation
     FROM (
         SELECT utc_hour, cost, struct_pack(host := scope.host, workspace := scope.workspace,
             repo := scope.repo, thread_id := scope.thread_id, harness := harness_key, model := model) AS scope_key
@@ -117,7 +126,7 @@
     GROUP BY GROUPING SETS ((utc_hour), (utc_hour, scope_key))
 ), hourly_ranked AS (
     SELECT *, row_number() OVER (PARTITION BY utc_hour, scope_key IS NULL
-        ORDER BY verified + proxy + subscription DESC, high DESC NULLS LAST, tokens DESC,
+        ORDER BY verified + proxy + subscription + coalesce(valuation[0]::DOUBLE, 0) DESC, high DESC NULLS LAST, tokens DESC,
                  scope_key.host ASC NULLS LAST, scope_key.workspace ASC NULLS LAST,
                  scope_key.repo ASC NULLS LAST, scope_key.thread_id ASC NULLS LAST,
                  scope_key.harness ASC NULLS LAST, scope_key.model ASC NULLS LAST) AS rank

@@ -770,6 +770,13 @@ fn refusal_classes_are_checked_recursively_before_binding() {
         ("SELECT * FROM sqlite_master", "sqlite_master"),
         ("SELECT * FROM _asi_live", "_asi_live"),
         ("SELECT * FROM _asi_active_price", "_asi_active_price"),
+        ("SELECT * FROM _asi_spend_turn_cost", "_asi_spend_turn_cost"),
+        ("SELECT * FROM cache_profiles", "cache_profiles"),
+        ("SELECT * FROM json_each('{}')", "json_each"),
+        (
+            "SELECT * FROM main.report_activity_raw(0, '{}', '1970-01-01')",
+            "schema=\"main\"",
+        ),
         ("SELECT * FROM (SELECT getenv('HOME'))", "getenv"),
         (
             "WITH hidden AS (SELECT * FROM read_csv('/outside/x')) SELECT * FROM hidden",
@@ -1300,13 +1307,14 @@ fn curated_report_request(
                 )
                 .replace("$1,", "($1::BIGINT - 1),")
                 + ", priced AS (SELECT *, NULL::DOUBLE AS cache_low,
-                       NULL::DOUBLE AS cache_high FROM priced_raw)";
+                       NULL::DOUBLE AS cache_high, NULL::DOUBLE AS point FROM priced_raw)";
             &spend_pricing
         }
         (true, false) => {
             spend_pricing = pricing.replace(
                 "SELECT * FROM priced_raw",
-                "SELECT *, NULL::DOUBLE AS cache_low, NULL::DOUBLE AS cache_high FROM priced_raw",
+                "SELECT *, NULL::DOUBLE AS cache_low, NULL::DOUBLE AS cache_high,
+                        NULL::DOUBLE AS point FROM priced_raw",
             );
             &spend_pricing
         }
@@ -1335,6 +1343,48 @@ fn curated_report_request(
         request.params.push(quota);
     }
     request
+}
+
+fn curated_report_rows(result: QueryResult) -> Vec<(String, Value)> {
+    result
+        .rows
+        .into_iter()
+        .map(|row| {
+            let section = row[0].as_str().unwrap();
+            let payload = row[1].as_str().unwrap();
+            let value = if section == "cost" {
+                // Spend SQL emits the positional record read by the CLI renderer.
+                let (grain, label, cost): (String, String, [Value; 16]) =
+                    serde_json::from_str(payload).unwrap();
+                let [
+                    exact,
+                    metered,
+                    listed,
+                    combined,
+                    tokens,
+                    unpriced,
+                    priced_steps,
+                    unpriced_steps,
+                    ..,
+                ] = cost;
+                json!({
+                    "section": grain,
+                    "label": label,
+                    "exact_usd": exact,
+                    "metered_exact_plus_proxy_usd": metered,
+                    "antigravity_list_usd": listed,
+                    "exact_plus_proxy_usd": combined,
+                    "total_tokens": tokens,
+                    "unpriced_tokens": unpriced,
+                    "priced_steps": priced_steps,
+                    "unpriced_steps": unpriced_steps,
+                })
+            } else {
+                serde_json::from_str(payload).unwrap()
+            };
+            (section.to_owned(), value)
+        })
+        .collect()
 }
 
 #[test]
@@ -1406,15 +1456,9 @@ fn curated_analytics_prices_and_compares_published_usage_grains() {
             json!("2026-12-02T11:00:00Z"),
             false,
         );
-        engine::execute_snapshot(&db, &manifest, &request, Instant::now())
-            .unwrap()
-            .rows
-            .into_iter()
-            .map(|row| {
-                let value: Value = serde_json::from_str(row[1].as_str().unwrap()).unwrap();
-                (row[0].as_str().unwrap().to_owned(), value)
-            })
-            .collect::<Vec<_>>()
+        curated_report_rows(
+            engine::execute_snapshot(&db, &manifest, &request, Instant::now()).unwrap(),
+        )
     };
 
     let rows = run(1_796_212_800_000, true);
@@ -1422,7 +1466,7 @@ fn curated_analytics_prices_and_compares_published_usage_grains() {
         rows.iter()
             .find(|(key, v)| key == section && v[field] == label)
             .map(|(_, value)| value)
-            .unwrap()
+            .unwrap_or_else(|| panic!("missing {section} with {field} = {label}"))
     };
     let today = find("cost", "label", "today");
     assert_eq!(today["exact_usd"], 2.0);
@@ -1574,24 +1618,16 @@ fn v9_migration_preserves_curated_values_and_session_shape() {
 
     let report = |spend, projected| {
         let request = curated_report_request(86_400_001, spend, "{}", Value::Null, projected);
-        engine::execute_snapshot(&db, &snapshot, &request, Instant::now())
-            .unwrap()
-            .rows
-            .into_iter()
-            .map(|row| {
-                (
-                    row[0].as_str().unwrap().to_owned(),
-                    serde_json::from_str::<Value>(row[1].as_str().unwrap()).unwrap(),
-                )
-            })
-            .collect::<Vec<_>>()
+        curated_report_rows(
+            engine::execute_snapshot(&db, &snapshot, &request, Instant::now()).unwrap(),
+        )
     };
     for projected in [false, true] {
         let spending = report(true, projected);
         let daily = spending
             .iter()
-            .find(|(_, value)| value["label"] == "24h")
-            .unwrap();
+            .find(|(section, value)| section == "cost" && value["label"] == "24h")
+            .unwrap_or_else(|| panic!("missing 24h spend for projected={projected}"));
         assert_eq!(daily.1["exact_usd"], 1.5);
         assert_eq!(daily.1["priced_steps"], 1);
         let completeness = report(false, projected);

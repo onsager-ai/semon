@@ -274,7 +274,7 @@ fn digest_fallback_matches_spend_without_changing_catalog_coverage() {
         db.execute_batch(&format!("CREATE VIEW {view} AS {body}"))
             .unwrap();
     }
-    db.execute_batch(&semon_asi::read_pricing::spend_usage_cost_template())
+    db.execute_batch(&semon_asi::read_pricing::spend_usage_cost_macro())
         .unwrap();
     let reference = db.query_row("SELECT coalesce(sum(exact), 0),
         coalesce(sum(estimate) FILTER (WHERE NOT is_turn AND NOT cache_unknown AND exact IS NULL), 0),

@@ -5,7 +5,7 @@
            f.input_tokens + f.output_tokens + f.cache_read_tokens + f.cache_write_5m_tokens
                + f.cache_write_1h_tokens AS tokens, 1::BIGINT AS row_count,
            coalesce(f.cache_unknown, false) AS cache_unknown
-    FROM v_step_cost f JOIN sessions s ON s.session_uid = f.session_uid CROSS JOIN bounds
+    FROM v_step_cost f JOIN dim_session s ON s.session_uid = f.session_uid CROSS JOIN bounds
     WHERE f.usage_owner = 'exclusive' AND s.harness_key <> 'antigravity'
       AND f.dt BETWEEN CAST($3 AS VARCHAR) AND CAST($4 AS VARCHAR)
       AND epoch_ms(epoch_ms(f.ts)) BETWEEN window_start AND now_utc

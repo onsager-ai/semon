@@ -50,6 +50,11 @@ pub(crate) fn matches_schema(value: &Value, schema: &Value, root: &Value) -> boo
                     .keys()
                     .all(|key| schema["properties"].get(key).is_some())
             }),
+            "additionalProperties" if rule.is_object() => value.as_object().is_none_or(|object| {
+                object.iter().all(|(key, item)| {
+                    schema["properties"].get(key).is_some() || matches_schema(item, rule, root)
+                })
+            }),
             "items" => value
                 .as_array()
                 .is_none_or(|items| items.iter().all(|item| matches_schema(item, rule, root))),
@@ -75,6 +80,9 @@ pub(crate) fn matches_schema(value: &Value, schema: &Value, root: &Value) -> boo
             }
             "format" if rule == "date-time" => {
                 chrono::DateTime::parse_from_rfc3339(value.as_str().unwrap()).is_ok()
+            }
+            "format" if rule == "date" => {
+                chrono::NaiveDate::parse_from_str(value.as_str().unwrap(), "%Y-%m-%d").is_ok()
             }
             _ => panic!("unsupported schema assertion {key}={rule}"),
         })
