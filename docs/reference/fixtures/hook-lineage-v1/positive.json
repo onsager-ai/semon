@@ -1,0 +1,312 @@
+{
+  "fixture": "hook-lineage-positive",
+  "review_at": "2026-12-20T12:00:00Z",
+  "window": {
+    "since": "2026-11-30T00:00:00Z",
+    "until": "2026-12-02T00:00:00Z"
+  },
+  "hook_delivery": {
+    "source_id": "fixture-awb-stream",
+    "rows": [
+      {
+        "schema": "awb-hook/v1",
+        "invocation_id": "00000000-0000-4000-8000-000000000201",
+        "time": "2026-12-01T00:12:01.000Z",
+        "machine": "example-host",
+        "host": "claude",
+        "harness": "claude",
+        "lane": "example-workspace",
+        "lane_id": null,
+        "tool": "Bash",
+        "tool_namespace": "native",
+        "awb_version": "0.3.3",
+        "hook_event": "PreToolUse",
+        "origin_id": null,
+        "harness_session_id": "00000000-0000-4000-8000-000000000101",
+        "turn_id": null,
+        "call_id": "toolu_fixture_retry",
+        "parent_call_id": null,
+        "t3_environment_id": "env-fixture",
+        "t3_thread_id": "thread-claude",
+        "t3_run_id": null,
+        "policy_revision": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+        "provenance": {
+          "invocation_id": {"source_kind": "hook_runtime", "source_revision": "awb-hook/v1", "linkage_status": "verified"},
+          "harness": {"source_kind": "hook_registration", "source_revision": "awb-hook/v1", "linkage_status": "verified"},
+          "origin_id": {"source_kind": null, "source_revision": null, "linkage_status": "unavailable"},
+          "lane": {"source_kind": "workspace_label", "source_revision": "awb-hook/v1", "linkage_status": "ambient_hint"},
+          "lane_id": {"source_kind": null, "source_revision": null, "linkage_status": "unavailable"},
+          "harness_session_id": {"source_kind": "hook_stdin", "source_revision": "awb-hook/v1", "linkage_status": "native"},
+          "turn_id": {"source_kind": null, "source_revision": null, "linkage_status": "unavailable"},
+          "call_id": {"source_kind": "hook_stdin", "source_revision": "awb-hook/v1", "linkage_status": "native"},
+          "parent_call_id": {"source_kind": null, "source_revision": null, "linkage_status": "unavailable"},
+          "t3_environment_id": {"source_kind": "t3_environment_file", "source_revision": null, "linkage_status": "ambient_hint"},
+          "t3_thread_id": {"source_kind": "t3_environment_variable", "source_revision": null, "linkage_status": "ambient_hint"},
+          "t3_run_id": {"source_kind": null, "source_revision": null, "linkage_status": "unavailable"},
+          "tool_namespace": {"source_kind": "hook_tool_adapter", "source_revision": "awb-hook/v1", "linkage_status": "native"},
+          "policy_revision": {"source_kind": "compiled_workers", "source_revision": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a", "linkage_status": "verified"}
+        },
+        "decision": "would-deny",
+        "event_kind": "rule",
+        "rule": "github-polling",
+        "group": "monitored",
+        "outcome": "warn"
+      },
+      {
+        "schema": "awb-hook/v1",
+        "invocation_id": "00000000-0000-4000-8000-000000000201",
+        "time": "2026-12-01T00:12:01.000Z",
+        "machine": "example-host",
+        "host": "claude",
+        "harness": "claude",
+        "lane": "example-workspace",
+        "lane_id": null,
+        "tool": "Bash",
+        "tool_namespace": "native",
+        "awb_version": "0.3.3",
+        "hook_event": "PreToolUse",
+        "origin_id": null,
+        "harness_session_id": "00000000-0000-4000-8000-000000000101",
+        "turn_id": null,
+        "call_id": "toolu_fixture_retry",
+        "parent_call_id": null,
+        "t3_environment_id": "env-fixture",
+        "t3_thread_id": "thread-claude",
+        "t3_run_id": null,
+        "policy_revision": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+        "provenance": {
+          "invocation_id": {"source_kind": "hook_runtime", "source_revision": "awb-hook/v1", "linkage_status": "verified"},
+          "harness": {"source_kind": "hook_registration", "source_revision": "awb-hook/v1", "linkage_status": "verified"},
+          "origin_id": {"source_kind": null, "source_revision": null, "linkage_status": "unavailable"},
+          "lane": {"source_kind": "workspace_label", "source_revision": "awb-hook/v1", "linkage_status": "ambient_hint"},
+          "lane_id": {"source_kind": null, "source_revision": null, "linkage_status": "unavailable"},
+          "harness_session_id": {"source_kind": "hook_stdin", "source_revision": "awb-hook/v1", "linkage_status": "native"},
+          "turn_id": {"source_kind": null, "source_revision": null, "linkage_status": "unavailable"},
+          "call_id": {"source_kind": "hook_stdin", "source_revision": "awb-hook/v1", "linkage_status": "native"},
+          "parent_call_id": {"source_kind": null, "source_revision": null, "linkage_status": "unavailable"},
+          "t3_environment_id": {"source_kind": "t3_environment_file", "source_revision": null, "linkage_status": "ambient_hint"},
+          "t3_thread_id": {"source_kind": "t3_environment_variable", "source_revision": null, "linkage_status": "ambient_hint"},
+          "t3_run_id": {"source_kind": null, "source_revision": null, "linkage_status": "unavailable"},
+          "tool_namespace": {"source_kind": "hook_tool_adapter", "source_revision": "awb-hook/v1", "linkage_status": "native"},
+          "policy_revision": {"source_kind": "compiled_workers", "source_revision": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a", "linkage_status": "verified"}
+        },
+        "event_kind": "invocation",
+        "rule": null,
+        "group": null,
+        "outcome": "allow"
+      }
+    ],
+    "replay_rows": [
+      {
+        "schema": "awb-hook/v1",
+        "invocation_id": "00000000-0000-4000-8000-000000000201",
+        "time": "2026-12-01T00:12:01.000Z",
+        "machine": "example-host",
+        "host": "claude",
+        "harness": "claude",
+        "lane": "example-workspace",
+        "lane_id": null,
+        "tool": "Bash",
+        "tool_namespace": "native",
+        "awb_version": "0.3.3",
+        "hook_event": "PreToolUse",
+        "origin_id": null,
+        "harness_session_id": "00000000-0000-4000-8000-000000000101",
+        "turn_id": null,
+        "call_id": "toolu_fixture_retry",
+        "parent_call_id": null,
+        "t3_environment_id": "env-fixture",
+        "t3_thread_id": "thread-claude",
+        "t3_run_id": null,
+        "policy_revision": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+        "provenance": {
+          "invocation_id": {"source_kind": "hook_runtime", "source_revision": "awb-hook/v1", "linkage_status": "verified"},
+          "harness": {"source_kind": "hook_registration", "source_revision": "awb-hook/v1", "linkage_status": "verified"},
+          "origin_id": {"source_kind": null, "source_revision": null, "linkage_status": "unavailable"},
+          "lane": {"source_kind": "workspace_label", "source_revision": "awb-hook/v1", "linkage_status": "ambient_hint"},
+          "lane_id": {"source_kind": null, "source_revision": null, "linkage_status": "unavailable"},
+          "harness_session_id": {"source_kind": "hook_stdin", "source_revision": "awb-hook/v1", "linkage_status": "native"},
+          "turn_id": {"source_kind": null, "source_revision": null, "linkage_status": "unavailable"},
+          "call_id": {"source_kind": "hook_stdin", "source_revision": "awb-hook/v1", "linkage_status": "native"},
+          "parent_call_id": {"source_kind": null, "source_revision": null, "linkage_status": "unavailable"},
+          "t3_environment_id": {"source_kind": "t3_environment_file", "source_revision": null, "linkage_status": "ambient_hint"},
+          "t3_thread_id": {"source_kind": "t3_environment_variable", "source_revision": null, "linkage_status": "ambient_hint"},
+          "t3_run_id": {"source_kind": null, "source_revision": null, "linkage_status": "unavailable"},
+          "tool_namespace": {"source_kind": "hook_tool_adapter", "source_revision": "awb-hook/v1", "linkage_status": "native"},
+          "policy_revision": {"source_kind": "compiled_workers", "source_revision": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a", "linkage_status": "verified"}
+        },
+        "decision": "would-deny",
+        "event_kind": "rule",
+        "rule": "github-polling",
+        "group": "monitored",
+        "outcome": "warn"
+      }
+    ]
+  },
+  "collector_origin_crosswalk": {
+    "source_id": "fixture-awb-stream",
+    "origin_id": "fixture-origin",
+    "machine_key": "fixture-origin",
+    "provenance": {"source_kind": "collector_registered_source_binding", "source_revision": "fixture-registration-1", "linkage_status": "verified"}
+  },
+  "native_tool": {
+    "origin_id": "fixture-origin",
+    "harness": "claude",
+    "request": {
+      "sessionId": "00000000-0000-4000-8000-000000000101",
+      "message_id": "msg_fixture_retry",
+      "content_block": {
+        "type": "tool_use",
+        "id": "toolu_fixture_retry",
+        "name": "Bash"
+      }
+    },
+    "result": {
+      "sessionId": "00000000-0000-4000-8000-000000000101",
+      "observed_at": "2026-12-01T00:12:02Z",
+      "content_block": {
+        "type": "tool_result",
+        "tool_use_id": "toolu_fixture_retry",
+        "is_error": false
+      }
+    }
+  },
+  "step_and_valuation": {
+    "fact_step": {
+      "step_uid": "step-fixture-retry",
+      "turn_uid": "turn-fixture-retry",
+      "session_uid": "session-fixture-claude-retry",
+      "ts": "2026-12-01T00:12:00Z",
+      "usage_owner": "exclusive",
+      "input_tokens": 10000,
+      "cache_read_tokens": 32000,
+      "cache_write_5m_tokens": 0,
+      "cache_write_1h_tokens": 0,
+      "output_tokens": 1000,
+      "context_tokens": 42000
+    },
+    "valuation": {
+      "usage_id": "usage-retry",
+      "step_uid": "step-fixture-retry",
+      "incurred_at": "2026-12-01T00:12:00Z",
+      "usage_class": "metered",
+      "valuation_class": "proxy",
+      "usd": 0.75
+    },
+    "native_metering_source": {
+      "origin_id": "fixture-origin",
+      "harness": "claude",
+      "sessionId": "00000000-0000-4000-8000-000000000101",
+      "message_id": "msg_fixture_retry"
+    }
+  },
+  "call_to_step": {
+    "call_key": {
+      "origin_id": "fixture-origin",
+      "harness": "claude",
+      "harness_session_id": "00000000-0000-4000-8000-000000000101",
+      "call_id": "toolu_fixture_retry"
+    },
+    "step_uid": "step-fixture-retry",
+    "usage_id": "usage-retry",
+    "source_join": {
+      "native_message_id": "msg_fixture_retry",
+      "tool_use_id": "toolu_fixture_retry"
+    },
+    "provenance": {"source_kind": "native_assistant_message", "source_revision": "fixture-claude-transcript-1", "linkage_status": "verified"}
+  },
+  "measured_turn_context": {
+    "turn_uid": "turn-fixture-retry",
+    "measured_at": "2026-12-01T00:12:00Z",
+    "context_tokens": 42000,
+    "source_step_uid": "step-fixture-retry"
+  },
+  "t3_run_to_native_session": {
+    "origin_id": "fixture-origin",
+    "run_key": {
+      "t3_environment_id": "env-fixture",
+      "thread_id": "thread-claude",
+      "run_id": "run-claude-retry"
+    },
+    "harness": "claude",
+    "harness_session_id": "00000000-0000-4000-8000-000000000101",
+    "run_projection": {
+      "provider": "claude",
+      "provider_instance_id": "fixture-claude-provider",
+      "provider_thread_id": "provider-thread-claude-retry",
+      "thread_id": "thread-claude",
+      "run_id": "run-claude-retry"
+    },
+    "provider_thread_projection": {
+      "driver": "claude",
+      "provider_instance_id": "fixture-claude-provider",
+      "provider_thread_id": "provider-thread-claude-retry",
+      "thread_id": "thread-claude",
+      "nativeThreadRef": {
+        "driver": "claude",
+        "strength": "strong",
+        "nativeId": "00000000-0000-4000-8000-000000000101"
+      }
+    },
+    "provenance": {"source_kind": "t3_provider_projection", "source_revision": "v2", "linkage_status": "verified"}
+  },
+  "ostrom_continuation": {
+    "machine_key": "fixture-origin",
+    "delegate_id": "delegate-first",
+    "parent_thread_id": "thread-codex",
+    "parent_run_id": "run-codex",
+    "child_thread_id": "thread-claude",
+    "initial_run_id": "run-claude",
+    "child_run_id": "run-claude-retry",
+    "evidence": "continuation",
+    "usage_id": "usage-retry"
+  },
+  "shared_overhead": {
+    "machine_key": "fixture-origin",
+    "thread_id": "thread-codex",
+    "run_id": "run-codex",
+    "scope": "shared",
+    "usd": null,
+    "assigned_usage_id": null
+  },
+  "ambiguous_run_variant": {
+    "omit": [
+      "t3_run_to_native_session",
+      "ostrom_continuation"
+    ],
+    "t3_environment_id": "env-fixture",
+    "thread_id": "thread-claude",
+    "candidate_run_ids": [
+      "run-claude",
+      "run-claude-retry"
+    ],
+    "provenance": {"source_kind": "t3_environment_variable", "source_revision": null, "linkage_status": "ambient_hint"}
+  },
+  "expected": {
+    "executed_native_calls": 1,
+    "exclusive_metered_facts": 1,
+    "unique_hook_invocations": 1,
+    "unique_rule_rows": 1,
+    "replayed_rule_rows": 1,
+    "metered_proxy_usd_before_replay": 0.75,
+    "metered_proxy_usd_after_replay": 0.75,
+    "exact_metered_usd": 0,
+    "shared_overhead_allocated_usd": 0,
+    "call_to_step": {
+      "status": "verified",
+      "step_uid": "step-fixture-retry"
+    },
+    "run_to_native_session": {
+      "status": "verified",
+      "run_id": "run-claude-retry"
+    },
+    "ambiguous_run_variant": {
+      "run_link_status": "ambiguous",
+      "run_id": null,
+      "assigned_delegate_id": null,
+      "executed_native_calls": 1,
+      "exclusive_metered_facts": 1,
+      "metered_proxy_usd": 0.75
+    }
+  }
+}
