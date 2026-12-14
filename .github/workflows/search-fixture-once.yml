@@ -27,3 +27,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: timeout --kill-after=35s 6m bash .github/scripts/search-fixture-once.sh
+      - name: Verify runner cleanup
+        if: ${{ always() }}
+        timeout-minutes: 1
+        run: bash .github/scripts/search-fixture-once.sh --cleanup

@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -17,6 +18,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -28,7 +30,7 @@ const (
 	address       = "127.0.0.1:17431"
 	receiverURL   = "http://" + address
 	fixtureHost   = "fixture-origin"
-	project       = "bush-phase1-synthetic-20261214"
+	project       = "orchard-fixture-20261214"
 	needle        = "amber apricot crate"
 	memoryPath    = "claude/" + project + "/orchard.md"
 	ownerScope    = "fleet_and_owner_log"
@@ -55,6 +57,7 @@ type object = map[string]any
 type fixture struct {
 	root, machine, fleetToken string
 	http                      *http.Client
+	childCleanupFailed        bool
 }
 
 func (f *fixture) path(parts ...string) string {
@@ -72,8 +75,53 @@ func (f *fixture) command(ctx context.Context, role, program string, args ...str
 		"XDG_CACHE_HOME=" + filepath.Join(home, "cache"),
 		"SEMON_PRICING_REFRESH=off",
 	}
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error { return signalGroup(cmd.Process.Pid, syscall.SIGKILL) }
 	cmd.WaitDelay = 2 * time.Second
 	return cmd
+}
+
+func signalGroup(pid int, signal syscall.Signal) error {
+	err := syscall.Kill(-pid, signal)
+	if err == syscall.ESRCH {
+		return os.ErrProcessDone
+	}
+	return err
+}
+
+func stopGroup(pid int, signal syscall.Signal, grace time.Duration) bool {
+	if err := signalGroup(pid, signal); err != nil {
+		return err == os.ErrProcessDone
+	}
+	deadline := time.Now().Add(grace)
+	for {
+		switch signalGroup(pid, 0) {
+		case os.ErrProcessDone:
+			return true
+		case nil:
+			if time.Now().Before(deadline) {
+				time.Sleep(20 * time.Millisecond)
+				continue
+			}
+		}
+		return false
+	}
+}
+
+func (f *fixture) output(cmd *exec.Cmd, combined bool) ([]byte, error) {
+	var output []byte
+	var err error
+	if combined {
+		output, err = cmd.CombinedOutput()
+	} else {
+		output, err = cmd.Output()
+	}
+	// Output has reaped the leader. Kill and check any remaining group members.
+	if cmd.Process != nil && !stopGroup(cmd.Process.Pid, syscall.SIGKILL, 2*time.Second) {
+		f.childCleanupFailed = true
+		return nil, errors.New("fixture process group cleanup")
+	}
+	return output, err
 }
 
 func (f *fixture) run(ctx context.Context, role string, input []byte, args ...string) ([]byte, error) {
@@ -81,17 +129,17 @@ func (f *fixture) run(ctx context.Context, role string, input []byte, args ...st
 	defer cancel()
 	cmd := f.command(ctx, role, semon, args...)
 	cmd.Stdin = bytes.NewReader(input)
-	return cmd.Output()
+	return f.output(cmd, false)
 }
 
 func (f *fixture) checkABI(ctx context.Context) bool {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	if f.command(ctx, ".", loader, "--verify", semon).Run() != nil {
+	if _, err := f.output(f.command(ctx, ".", loader, "--verify", semon), true); err != nil {
 		return false
 	}
 	for _, check := range [][]string{{loader, "--list"}, {"/usr/bin/ldd", "-v"}} {
-		output, err := f.command(ctx, ".", check[0], check[1], semon).CombinedOutput()
+		output, err := f.output(f.command(ctx, ".", check[0], check[1], semon), true)
 		if err != nil || bytes.Contains(output, []byte("not found")) ||
 			!bytes.Contains(output, []byte("libc.so.6")) {
 			return false
@@ -100,7 +148,7 @@ func (f *fixture) checkABI(ctx context.Context) bool {
 	// Resolve lazy relocations and versioned dependencies before any send.
 	cmd := f.command(ctx, ".", semon, "--version")
 	cmd.Env = append(cmd.Env, "LD_BIND_NOW=1")
-	output, err := cmd.CombinedOutput()
+	output, err := f.output(cmd, true)
 	return err == nil && string(output) == "semon 0.1.0\n"
 }
 
@@ -186,27 +234,22 @@ func (f *fixture) waitReceiver(ctx context.Context, done <-chan struct{}) bool {
 }
 
 func stopReceiver(cmd *exec.Cmd, done <-chan struct{}) bool {
-	group := -cmd.Process.Pid
-	_ = syscall.Kill(group, syscall.SIGTERM)
-	deadline := time.Now().Add(4 * time.Second)
+	pid := cmd.Process.Pid
+	graceful := stopGroup(pid, syscall.SIGTERM, 4*time.Second)
+	stopped := graceful || stopGroup(pid, syscall.SIGKILL, 4*time.Second)
 	select {
 	case <-done:
-	case <-time.After(time.Until(deadline)):
-		_ = syscall.Kill(group, syscall.SIGKILL)
+	case <-time.After(time.Second):
 		return false
 	}
-	for syscall.Kill(group, 0) != syscall.ESRCH {
-		if time.Now().After(deadline) {
-			_ = syscall.Kill(group, syscall.SIGKILL)
-			return false
-		}
-		time.Sleep(20 * time.Millisecond)
+	if !stopped {
+		return false
 	}
 	conn, err := net.DialTimeout("tcp", address, time.Second)
 	if conn != nil {
 		conn.Close()
 	}
-	return err != nil
+	return graceful && errors.Is(err, syscall.ECONNREFUSED)
 }
 
 func (f *fixture) pair(ctx context.Context) bool {
@@ -429,23 +472,52 @@ func (f *fixture) checkMCP(ctx context.Context) bool {
 	return decode.Decode(new(any)) == io.EOF
 }
 
-func rehearse(ctx context.Context) (result int) {
-	root, err := os.MkdirTemp("/fixture", "run-")
+func onlyInitAndHelper() bool {
+	init, err := os.ReadFile("/proc/1/cmdline")
+	if err != nil || !bytes.HasPrefix(init, []byte("/sbin/docker-init\x00")) {
+		return false
+	}
+	entries, err := os.ReadDir("/proc")
 	if err != nil {
+		return false
+	}
+	self := os.Getpid()
+	initFound, selfFound := false, false
+	for _, entry := range entries {
+		pid, err := strconv.Atoi(entry.Name())
+		if err != nil {
+			continue
+		}
+		switch pid {
+		case 1:
+			initFound = entry.IsDir()
+		case self:
+			selfFound = entry.IsDir()
+		default:
+			return false
+		}
+	}
+	return initFound && selfFound
+}
+
+func rehearse(ctx context.Context) (result int) {
+	const root = "/fixture/run"
+	if os.Mkdir(root, 0700) != nil {
 		return failSetup
 	}
-	defer func() {
-		if os.RemoveAll(root) != nil {
-			result = failCleanup
-		}
-		if _, err := os.Lstat(root); !os.IsNotExist(err) {
-			result = failCleanup
-		}
-	}()
 	f := fixture{root: root, http: &http.Client{
 		Timeout: 3 * time.Second, Transport: &http.Transport{DisableKeepAlives: true},
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}}
+	defer func() {
+		if !onlyInitAndHelper() || os.RemoveAll(root) != nil {
+			result = failCleanup
+			return
+		}
+		if entries, err := os.ReadDir("/fixture"); err != nil || len(entries) != 0 || f.childCleanupFailed {
+			result = failCleanup
+		}
+	}()
 	if !f.checkABI(ctx) {
 		return failABI
 	}
@@ -455,7 +527,6 @@ func rehearse(ctx context.Context) (result int) {
 	// The fixture owns the receiver process group, including any query workers.
 	receiver := f.command(context.Background(), "receiver", semon, "receive", "--dir", f.path("receiver", "received"),
 		"--listen", address, "--search-config", f.path("receiver", "search.json"), "--query-workers", "1", "--max-bytes", "32M")
-	receiver.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if receiver.Start() != nil {
 		return failReceiver
 	}
@@ -475,7 +546,6 @@ func rehearse(ctx context.Context) (result int) {
 	if !f.pair(ctx) {
 		return failPair
 	}
-	// Both foreground commands are waited for even when a timeout kills them.
 	if _, err := f.run(ctx, "sender", nil, "push", "--state", f.path("sender", "state", "push.json"),
 		"--claude-home", f.path("sender", "claude"), "--push-memory", "--push-memory-project", project); err != nil || !f.receivedFixture() {
 		return failSend

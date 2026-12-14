@@ -16,44 +16,92 @@ readonly zip_sha=ac1e28d1a73709790b70fcee41511f9f401ac89c1f63dfeee34bd389144c344
 readonly exe_sha=cdd1437527461eef1599587b0d553e000efc9b8533c0a050618336df260d2175
 readonly artifact_url="https://api.github.com/repos/onsager-ai/semon/actions/artifacts/$artifact_id"
 readonly image=docker.io/library/ubuntu:26.04@sha256:59ece4bf6b7ecc5850550e13c2703fd252715fa4b0108bddb402651f68274c4c
-readonly container=semon-search-fixture-once
-scratch=
-owns_container=0
+if [[ ${RUNNER_TEMP:-} != /* || $RUNNER_TEMP == / || ! -d $RUNNER_TEMP || ! -w $RUNNER_TEMP || ! -x $RUNNER_TEMP ||
+      ! ${GITHUB_RUN_ID:-} =~ ^[1-9][0-9]*$ || ! ${GITHUB_RUN_ATTEMPT:-} =~ ^[1-9][0-9]*$ ]]; then
+    printf '%s\n' 'FAIL runner setup' >&3
+    exit 1
+fi
+readonly run="semon-search-fixture-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+readonly owner_label="org.semon.search-fixture-run=$run"
+readonly staging="$run-stage" container="$run-runtime" local_image="$run:local"
+readonly scratch="${RUNNER_TEMP%/}/$run"
+readonly fixture_tmpfs=rw,nosuid,nodev,noexec,mode=0700,uid=65532,gid=65532,size=128m
 stage='runner setup'
 
-find_container() {
-    timeout 10s docker container ls --all --filter "name=^/$container$" --format '{{.ID}}'
+find_containers() {
+    timeout --kill-after=2s 8s docker container ls --all --no-trunc --format '{{.ID}}' "$@"
 }
 
-cleanup() {
-    local result=$? existing cleanup_ok=1
-    trap - EXIT
-    trap '' INT TERM
-    set +e
-    if ((owns_container)); then
-        timeout 15s docker container rm --force --volumes "$container"
-        existing=$(find_container) && [[ -z $existing ]] || cleanup_ok=0
+find_images() {
+    timeout --kill-after=2s 8s docker image ls --all --no-trunc --format '{{.ID}}' "$@"
+}
+
+verify_docker_absent() {
+    local existing clean=1
+    existing=$(find_containers --filter "name=^/($container|$staging)$") && [[ -z $existing ]] || clean=0
+    existing=$(find_containers --filter "label=$owner_label") && [[ -z $existing ]] || clean=0
+    existing=$(find_images --filter "reference=$local_image") && [[ -z $existing ]] || clean=0
+    existing=$(find_images --filter "label=$owner_label") && [[ -z $existing ]] || clean=0
+    ((clean))
+}
+
+clean_resources() {
+    local clean=1 ids id
+    if ids=$(find_containers --filter "label=$owner_label"); then
+        for id in $ids; do
+            timeout --kill-after=2s 12s docker container rm --force --volumes "$id" || clean=0
+        done
+    else
+        clean=0
     fi
-    if [[ -n $scratch ]]; then
-        rm -rf -- "$scratch" && [[ ! -e $scratch ]] || cleanup_ok=0
+    if ids=$(find_images --filter "label=$owner_label"); then
+        for id in $ids; do
+            timeout --kill-after=2s 12s docker image rm --no-prune "$id" || clean=0
+        done
+    else
+        clean=0
     fi
-    if ((cleanup_ok)); then
+    verify_docker_absent || clean=0
+    if [[ -e $scratch || -L $scratch ]]; then
+        # RUNNER_TEMP belongs to this hosted job. Refuse unexpected path types or owners.
+        if [[ ! -L $scratch && -d $scratch && -O $scratch && $(stat -c %a -- "$scratch") == 700 ]]; then
+            # A disconnected Docker client can leave a mutation in progress.
+            [[ ! -e $scratch/docker-mutation ]] || clean=0
+            rm -rf --one-file-system -- "$scratch" || clean=0
+        else
+            clean=0
+        fi
+    fi
+    [[ -d $RUNNER_TEMP && -x $RUNNER_TEMP && ! -e $scratch && ! -L $scratch ]] || clean=0
+    if ((clean)); then
         printf '%s\n' 'PASS runner cleanup' >&3
     else
         printf '%s\n' 'FAIL runner cleanup' >&3
+        return 1
     fi
-    if ((result != 0)); then
-        printf 'FAIL %s\n' "$stage" >&3
-    fi
-    if ((!cleanup_ok)); then
-        exit 1
-    fi
-    exit "$result"
 }
 
-trap cleanup EXIT
+cleanup_on_exit() {
+    local result=$? cleanup_result=0
+    trap - EXIT
+    trap '' INT TERM
+    clean_resources || cleanup_result=$?
+    if ((result != 0)); then
+        printf 'FAIL %s\n' "$stage" >&3
+        exit "$result"
+    fi
+    exit "$cleanup_result"
+}
+
+if [[ ${1:-} == --cleanup ]]; then
+    clean_resources
+    exit
+fi
+
+trap cleanup_on_exit EXIT
 trap 'exit 1' INT TERM
-scratch=$(mktemp -d "${RUNNER_TEMP:?}/semon-search.XXXXXXXX")
+verify_docker_absent
+mkdir -m 0700 -- "$scratch"
 artifact_token=${GH_TOKEN:?}
 unset GH_TOKEN
 
@@ -91,38 +139,66 @@ grep -Eq 'Name: GLIBC_[0-9]' "$scratch/elf"
 printf '%s\n' 'PASS executable ELF metadata' >&3
 
 stage='container image'
-timeout 120s docker pull --platform=linux/amd64 "$image"
-docker image inspect "$image" | jq -e --arg digest "${image#*@}" \
-    'length == 1 and .[0].Os == "linux" and .[0].Architecture == "amd64" and
-     any(.[0].RepoDigests[]; endswith("@" + $digest))'
+timeout --kill-after=5s 120s docker pull --platform=linux/amd64 "$image"
+base_id=$(timeout --kill-after=2s 8s docker image inspect "$image" | jq -er --arg digest "${image#*@}" '
+    select(length == 1) | .[0] |
+    select(.Os == "linux" and .Architecture == "amd64" and (.Config.Volumes // {} | length == 0) and
+           any(.RepoDigests[]; endswith("@" + $digest))) | .Id')
+[[ $base_id =~ ^sha256:[0-9a-f]{64}$ ]]
 printf '%s\n' 'PASS container image digest and platform' >&3
 
 stage='fixture helper build'
-CGO_ENABLED=0 GOOS=linux GOARCH=amd64 GOTOOLCHAIN=local GOENV=off GOWORK=off \
-    GOTELEMETRY=off GOPROXY=off GOSUMDB=off GOCACHE="$scratch/go-cache" \
-    timeout 90s go build -trimpath -o "$scratch/search-fixture" .github/scripts/search-fixture.go
+mkdir -- "$scratch/go-tmp"
+env -i PATH="$PATH" LC_ALL=C HOME="$scratch" XDG_CONFIG_HOME="$scratch/go-config" \
+    TMPDIR="$scratch/go-tmp" GOTMPDIR="$scratch/go-tmp" GOPATH="$scratch/go-path" GOCACHE="$scratch/go-cache" \
+    CGO_ENABLED=0 GOOS=linux GOARCH=amd64 GOTOOLCHAIN=local GOENV=off GOWORK=off \
+    GOTELEMETRY=off GOPROXY=off GOSUMDB=off \
+    timeout --kill-after=5s 90s go build -trimpath -o "$scratch/search-fixture" .github/scripts/search-fixture.go
 chmod 0755 "$scratch/search-fixture"
 
+docker_mutation() {
+    : > "$scratch/docker-mutation"
+    timeout --kill-after=5s 30s docker "$@" > "$scratch/docker-result"
+    rm -- "$scratch/docker-mutation"
+}
+
 stage='isolated container setup'
-existing=$(find_container)
-[[ -z $existing ]]
-owns_container=1
-docker create --name "$container" --pull=never --platform=linux/amd64 --network=none \
+docker_mutation create --name "$staging" --label "$owner_label" --pull=never --platform=linux/amd64 \
+    --network=none --log-driver=none --entrypoint /bin/false "$base_id"
+timeout --kill-after=5s 30s docker cp "$scratch/semon" "$staging:/opt/semon"
+timeout --kill-after=5s 30s docker cp "$scratch/search-fixture" "$staging:/opt/search-fixture"
+docker_mutation commit --pause=false "$staging" "$local_image"
+fixture_id=$(<"$scratch/docker-result")
+[[ $fixture_id =~ ^sha256:[0-9a-f]{64}$ ]]
+timeout --kill-after=2s 8s docker image inspect "$base_id" "$local_image" | jq -e --arg id "$fixture_id" --arg run "$run" '
+    length == 2 and (.[0].RootFS.Layers as $parent | .[1] |
+    .Id == $id and .Config.Labels["org.semon.search-fixture-run"] == $run and
+    (.RootFS.Layers | length == ($parent | length) + 1 and .[:($parent | length)] == $parent))'
+
+# Disable shared scratch and IPC queues. Docker still supplies its standard init and system mounts.
+docker_mutation create --name "$container" --label "$owner_label" --pull=never --platform=linux/amd64 \
+    --network=none --read-only --ipc=none --sysctl fs.mqueue.queues_max=0 \
     --hostname fixture-origin --init --user=65532:65532 --cap-drop=ALL \
     --security-opt=no-new-privileges --log-driver=none --memory=1g --pids-limit=128 \
-    --tmpfs /fixture:rw,nosuid,nodev,noexec,mode=0700,uid=65532,gid=65532,size=128m \
-    --entrypoint /opt/search-fixture "$image"
-docker cp "$scratch/semon" "$container:/opt/semon"
-docker cp "$scratch/search-fixture" "$container:/opt/search-fixture"
+    --tmpfs "/fixture:$fixture_tmpfs" --entrypoint /opt/search-fixture "$fixture_id"
+timeout --kill-after=2s 8s docker container inspect "$container" | jq -e --arg id "$fixture_id" --arg tmpfs "$fixture_tmpfs" '
+    length == 1 and (.[0] | .Image == $id and .State.Status == "created" and (.Mounts // [] | length == 0) and
+    (.HostConfig | .ReadonlyRootfs and .NetworkMode == "none" and .Init and
+     (.Binds // [] | length == 0) and (.Mounts // [] | length == 0) and .Tmpfs == {"/fixture": $tmpfs}))'
+for binary in semon search-fixture; do
+    timeout --kill-after=5s 30s docker cp "$container:/opt/$binary" "$scratch/installed-$binary"
+    [[ -x $scratch/installed-$binary ]]
+    cmp -s -- "$scratch/$binary" "$scratch/installed-$binary"
+done
 
 stage='container execution'
 # The helper reports only through its exit status. Discard all attached output.
 start_status=0
-timeout 180s docker start --attach "$container" || start_status=$?
+timeout --kill-after=12s 180s docker start --attach "$container" || start_status=$?
 if ((start_status == 124 || start_status == 137)); then
     exit 1
 fi
-state=$(docker container inspect --format '{{.State.Status}} {{.State.ExitCode}}' "$container")
+state=$(timeout --kill-after=2s 8s docker container inspect --format '{{.State.Status}} {{.State.ExitCode}}' "$container")
 case $state in
     'exited 0') [[ $start_status == 0 ]] ;;
     'exited 10') stage='container loader, symbols, and version'; exit 1 ;;
