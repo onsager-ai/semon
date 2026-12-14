@@ -123,6 +123,10 @@ of pricing coverage. A root thread retains its full period spend as lane overhea
 Only delegated child thread spend is available for deliverable attribution;
 Semon does not assign deliverables or assert their acceptance.
 
+The [synthetic hook lineage fixture](hook-lineage-fixture.md) traces a single
+tool call in the shared Semon and Ostrom retry case, including its measured
+context and proxy valuation.
+
 `laneOverhead` has `totals` and `byLane`; each lane item adds a nullable `lane`
 to the same totals shape. Each totals object has `delegatedChildSpend`,
 `rootOverheadSpend`, `threadCount`, `delegatedChildThreadCount`, `rootThreadCount`,

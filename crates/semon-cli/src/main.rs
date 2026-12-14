@@ -32,6 +32,8 @@ mod analytics_spend_snapshots;
 #[cfg(feature = "asi-query")]
 mod analytics_spend_window;
 #[cfg(feature = "asi-query")]
+mod analytics_subscriptions;
+#[cfg(feature = "asi-query")]
 mod analytics_t3_snapshots;
 #[cfg(feature = "asi-query")]
 mod analytics_tasks;
@@ -269,6 +271,7 @@ struct MaterializeArgs {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum AnalyticsReport {
     Spend,
+    Subscriptions,
     Completeness,
     Tasks,
     Communication,
@@ -570,6 +573,9 @@ fn parse_analytics_args(mut arguments: impl Iterator<Item = String>) -> Result<C
         Some("coverage") => parse_coverage_args(arguments).map(Command::Coverage),
         Some("eval-extractor") => parse_eval_extractor_args(arguments),
         Some("spend") => parse_analytics_report_args(AnalyticsReport::Spend, arguments),
+        Some("subscriptions") => {
+            parse_analytics_report_args(AnalyticsReport::Subscriptions, arguments)
+        }
         Some("completeness") => {
             parse_analytics_report_args(AnalyticsReport::Completeness, arguments)
         }
@@ -899,7 +905,7 @@ fn parse_analytics_report_args(
         };
         match argument.as_str() {
             "--cache" => settings.cache = Some(path()?),
-            "--machines" => machines = Some(path()?),
+            "--machines" if report != AnalyticsReport::Subscriptions => machines = Some(path()?),
             "--lane-map" if t3_report => settings.lane_map = Some(path()?),
             "--triage-dir" if report == AnalyticsReport::Communication => {
                 settings.triage_dir = Some(path()?)
@@ -974,6 +980,11 @@ fn run_analytics_report(args: AnalyticsReportArgs) -> Result<(), String> {
     #[cfg(feature = "asi-query")]
     {
         let backend = analytics_api::Reports::new(settings, machines)?;
+        let backend = if report == AnalyticsReport::Subscriptions {
+            backend.with_published_spend()
+        } else {
+            backend
+        };
         #[cfg(unix)]
         let backend = if report == AnalyticsReport::Spend {
             backend.with_warm_workers(semon_asi::query::DEFAULT_WORKERS)
@@ -983,6 +994,7 @@ fn run_analytics_report(args: AnalyticsReportArgs) -> Result<(), String> {
         use semon_sessions::ViewerAnalytics;
         let result = match report {
             AnalyticsReport::Spend => backend.spending(&params),
+            AnalyticsReport::Subscriptions => backend.subscriptions(),
             AnalyticsReport::Completeness => backend.completeness(),
             AnalyticsReport::Tasks => backend.tasks(&params).and_then(|body| {
                 serde_json::from_slice(&body).map_err(|_| analytics_api::unavailable("tasks_json"))
@@ -3776,6 +3788,7 @@ fn analytics_usage() -> String {
      Reports one published live-row snapshot and checks for compressed rollouts in the local Codex home.\n\n\
      Usage: semon analytics spend [--range RANGE | --date DATE | --from DATE --to DATE] \
        [--granularity hour|day] [--tz ZONE] [--format json|markdown] [--cache PATH] [--machines DIR]\n\
+     Usage: semon analytics subscriptions [--json] [--cache PATH]\n\
      Usage: semon analytics completeness [--json] [--cache PATH] [--machines DIR]\n\
      Usage: semon analytics tasks [--json] [--cache PATH] [--machines DIR] [--lane-map PATH] [--days N] [--status STATUS] [--lane LANE] [--host HOST] [--goal-id ID] [--planned true|false|all]\n\
      Usage: semon analytics communication [--json] [--cache PATH] [--machines DIR] [--lane-map PATH] [--triage-dir PATH] [--days N] [--lane LANE] [--host HOST]\n\

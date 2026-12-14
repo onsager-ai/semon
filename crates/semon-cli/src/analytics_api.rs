@@ -1717,6 +1717,13 @@ impl ViewerAnalytics for Reports {
         lane_daily::serve(&self.store_root, Self::clock()?)
     }
 
+    fn subscriptions(&self) -> Result<Value, Value> {
+        self.published_spend
+            .as_ref()
+            .ok_or_else(|| unavailable("published_spend"))?
+            .subscriptions(&self.store_root, Self::clock()?, &self.magpie_cache)
+    }
+
     fn context_alerts(&self, params: &BTreeMap<String, String>) -> Result<Value, Value> {
         self.receiver_context_alerts(params)
     }
