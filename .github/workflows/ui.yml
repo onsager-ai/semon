@@ -293,6 +293,14 @@ jobs:
         run: node checks/run.mjs --group "$SUITE"
         env:
           SUITE: ${{ matrix.suite }}
+      - name: UI-29 analytics baseline observations
+        if: ${{ !cancelled() && matrix.suite == 'navigation' }}
+        continue-on-error: true
+        working-directory: tests/ui
+        env:
+          SEMON_UI_OUT: ${{ github.workspace }}/tests/ui/out
+          GITHUB_SHA: ${{ github.sha }}
+        run: node ui29-baseline.mjs
       - name: Live updates while the logs are written
         if: ${{ !cancelled() && matrix.suite == 'live' }}
         working-directory: tests/ui
