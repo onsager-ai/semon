@@ -89,8 +89,9 @@ invalid evidence.
 `billing.window` is the UTC day interval carried by the Spend snapshot.
 `verified_metered_usd` is Spend's exact-rate metered telemetry total.
 `exact_billed_usd` is null because the inputs cannot verify a billed total.
-`subscription_list_equivalent` quotes Spend's list-price valuation as points
-or ranges. `recorded_plan_prices` shows the separate monthly and amortized
+`subscription_list_equivalent` quotes Spend's subscription list-price rows.
+Spend publishes Kiro's cache-unknown range under `digest.kiro_range`.
+`recorded_plan_prices` shows the separate monthly and amortized
 plan amounts published by Spend. The Google row carries
 `plan_id = "google_ai_ultra"`. Provider rows without a known plan ID carry
 null. Missing amounts are null. The published monetary figures are provider

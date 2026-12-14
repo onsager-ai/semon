@@ -83,8 +83,7 @@
     "subscription_list_equivalent": [
       { "provider": "google", "route": "antigravity", "kind": "point", "today_usd": 7.0, "today_usd_range": null, "unknown_reason": null },
       { "provider": "codex", "route": "codex", "kind": "point", "today_usd": 21.0, "today_usd_range": null, "unknown_reason": null },
-      { "provider": "copilot", "route": "copilot", "kind": "point", "today_usd": 0.0, "today_usd_range": null, "unknown_reason": null },
-      { "provider": "kiro", "route": "kiro", "kind": "range", "today_usd": null, "today_usd_range": [0.2, 4.0], "unknown_reason": null }
+      { "provider": "copilot", "route": "copilot", "kind": "point", "today_usd": 0.0, "today_usd_range": null, "unknown_reason": null }
     ],
     "recorded_plan_prices": [
       { "provider": "google", "plan_id": "google_ai_ultra", "label": "Google AI Ultra", "monthly_usd": 250.0, "daily_amortized_usd": 8.064516129032258, "unknown_reason": null },
