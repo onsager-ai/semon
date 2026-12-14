@@ -25,6 +25,8 @@ use crate::{
     t3_wb_msg,
 };
 
+mod lineage;
+
 // T3 persists projects separately from the v2 thread projection. The project
 // table contains the title and workspace root, but no repository identity.
 const THREADS: &str = "
@@ -491,12 +493,14 @@ fn read_snapshot(
     }
     let mut runs: Vec<_> = cursor.runs.values().cloned().collect();
     runs.sort_unstable_by(|a, b| a.run_id.cmp(&b.run_id));
+    let lineage = lineage::read(db, &threads, &runs, control)?;
     let (wb_messages, eta_extracts) = all_messages(&cursor);
     let snapshot = Snapshot {
         threads,
         interactions: interactions.into_values().collect(),
         waits,
         runs,
+        lineage,
         wb_messages,
         eta_extracts,
         ..Snapshot::default()
@@ -941,6 +945,97 @@ mod tests {
         fn drop(&mut self) {
             fs::remove_dir_all(&self.0).unwrap();
         }
+    }
+
+    #[test]
+    fn t3_cancellation_binds_an_unmarked_active_run_using_the_exact_derived_id() {
+        let scratch = Scratch::new();
+        let path = scratch.0.join("source.sqlite");
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch(include_str!(
+            "../../../tests/fixtures/compatibility/t3-telemetry.sql"
+        ))
+        .unwrap();
+        db.execute_batch(include_str!(
+            "../../../tests/fixtures/compatibility/t3-delegation.sql"
+        ))
+        .unwrap();
+
+        // T3's allocator URI-encodes the command ID before adding the node prefix.
+        let command_id = "mcp:".to_owned() + &"x".repeat(146);
+        assert_eq!(command_id.len(), 150);
+        let delegate_id = format!("node:delegated-task:{}", command_id.replace(':', "%3A"));
+        db.execute(
+            r#"INSERT INTO orchestration_v2_projection_subagents VALUES
+                   (?1, 'thread-codex', 'run-codex', 'cancel-node', 'claude', NULL,
+                    'thread-claude', 'app_owned', 'running', NULL, NULL, '2026-12-01T00:40:00Z',
+                    '{"cancelledRunId":"run-cancel-active"}')"#,
+            [&delegate_id],
+        )
+        .unwrap();
+        db.execute_batch(
+            r#"INSERT INTO orchestration_v2_projection_runs VALUES
+                   ('run-cancel-active', 'thread-claude', 10, 'claude', NULL, NULL, 'running',
+                    '2026-12-01T00:39:00Z', NULL, '{}');
+               INSERT INTO orchestration_v2_projection_subagents VALUES
+                   ('wrong-child', 'thread-claude', 'run-claude', 'cancel-node', 'claude', NULL,
+                    'thread-ag', 'app_owned', 'running', NULL, NULL, '2026-12-01T00:40:00Z',
+                    '{"cancelledRunId":"run-cancel-active"}'),
+                   ('wrong-origin', 'thread-codex', 'run-codex', 'cancel-node', 'claude', NULL,
+                    'thread-claude', 'provider_native', 'running', NULL, NULL, '2026-12-01T00:40:00Z',
+                    '{"cancelledRunId":"run-cancel-active"}');"#,
+        )
+        .unwrap();
+
+        let read = || read_with_control(&path, None, false, &ProgressControl::default()).unwrap();
+        let cancelled_run = |snapshot: Snapshot| {
+            snapshot
+                .lineage
+                .child_runs
+                .into_iter()
+                .find(|run| run.child_run_id == "run-cancel-active")
+                .unwrap()
+        };
+        let snapshot = read();
+        assert!(snapshot.lineage.is_valid(&snapshot.threads, &snapshot.runs));
+        let run = cancelled_run(snapshot);
+        assert_eq!(run.delegate_id.as_deref(), Some(delegate_id.as_str()));
+        assert_eq!(run.evidence.as_deref(), Some("cancelled_run_id"));
+
+        for competing in [
+            r#"{"delegatedTaskId":"delegate-first"}"#,
+            r#"{"manualContinuationOfRunId":"run-claude"}"#,
+        ] {
+            db.execute(
+                "UPDATE orchestration_v2_projection_runs SET payload_json = ?1
+                  WHERE run_id = 'run-cancel-active'",
+                [competing],
+            )
+            .unwrap();
+            let run = cancelled_run(read());
+            assert_eq!(run.delegate_id, None);
+            assert_eq!(
+                run.ambiguity_reason.as_deref(),
+                Some("conflicting_run_evidence")
+            );
+        }
+
+        db.execute(
+            "UPDATE orchestration_v2_projection_subagents SET parent_node_id = char(10)
+              WHERE subagent_id = ?1",
+            [&delegate_id],
+        )
+        .unwrap();
+        let snapshot = read();
+        assert!(
+            snapshot
+                .runs
+                .iter()
+                .any(|run| run.run_id == "run-cancel-active")
+        );
+        assert_eq!(snapshot.lineage.coverage.as_str(), "invalid_identifiers");
+        assert!(snapshot.lineage.dispatches.is_empty());
+        assert!(snapshot.lineage.child_runs.is_empty());
     }
 
     #[cfg(unix)]

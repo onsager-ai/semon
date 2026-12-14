@@ -15,7 +15,7 @@
       "stale": false
     },
     "as_of": "2026-12-03T01:30:00.000Z",
-    "asi_schema_version": 10,
+    "asi_schema_version": 11,
     "billing_headline": {
       "metered_cash": {
         "prev_7d_daily_avg_usd": null,
@@ -617,7 +617,7 @@
         "kiro_silent_over_24h_with_t3_runs": false,
         "unpriced_exceeds_5pct": false
       },
-      "asi_schema_version": 10,
+      "asi_schema_version": 11,
       "by_host_provider": [
         {
           "host": "fallback",

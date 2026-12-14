@@ -102,6 +102,15 @@ impl Overlay {
         }
     }
 
+    pub(crate) fn stale_at(self, now_ms: i64) -> Option<bool> {
+        match self {
+            Self::Applied(at) => {
+                Some(now_ms.saturating_sub(at.timestamp_millis()) >= TTL.as_millis() as i64)
+            }
+            Self::Absent(_) => None,
+        }
+    }
+
     pub(crate) fn apply(self, report: &mut Value) {
         let (as_of, reason) = self.fields();
         report["overlay_as_of"] = json!(as_of);
@@ -110,6 +119,16 @@ impl Overlay {
 }
 
 impl Cache {
+    /// Read the already cached overlay without resolving credentials or starting a refresh.
+    pub(crate) fn peek(&self, date: NaiveDate) -> Option<(Arc<Billing>, Overlay)> {
+        if env::var("SEMON_NO_MAGPIE").as_deref() == Ok("1") {
+            return None;
+        }
+        let state = self.0.lock().ok()?;
+        let entry = state.entry.as_ref().filter(|entry| entry.date == date)?;
+        Some((Arc::clone(&entry.billing), entry.overlay))
+    }
+
     pub(crate) fn get(&self, date: NaiveDate) -> (Arc<Billing>, &'static str, Overlay) {
         self.get_with(date, move |previous| {
             ClientConfig::from_env().map(|client| client.fetch(date, previous))

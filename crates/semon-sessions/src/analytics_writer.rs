@@ -20,7 +20,7 @@ use std::{
 };
 
 use rusqlite::{Error as SqliteError, ErrorCode};
-use semon_asi::store::SourceState;
+use semon_asi::store::{RollupWork, SessionPublishWork, SourceState};
 use semon_asi::{
     AnalyticsInput, Clock, CompactionPolicy, Error as StoreError, InputBudget, PublishError, Store,
     Versions, WriterLock, publish_cycle,
@@ -178,6 +178,7 @@ struct State {
     notifications: u64,
     consumed: u64,
     committed_batches: usize,
+    session_publish_work: SessionPublishWork,
     status: AnalyticsWriterStatus,
     requests: BTreeMap<u64, Option<AnalyticsWriterStatus>>,
     cancelled: Vec<u64>,
@@ -217,6 +218,7 @@ impl Shared {
                 notifications: 0,
                 consumed: 0,
                 committed_batches: 0,
+                session_publish_work: SessionPublishWork::default(),
                 status: AnalyticsWriterStatus::Idle,
                 requests: BTreeMap::new(),
                 cancelled: Vec::new(),
@@ -251,6 +253,7 @@ pub struct Handle {
     shared: Arc<Shared>,
     thread: Option<JoinHandle<Result<(), String>>>,
     resume_drain: bool,
+    startup_rollup_work: RollupWork,
 }
 
 #[cfg(test)]
@@ -331,6 +334,16 @@ impl Handle {
     /// Successful publication batches that advanced the manifest in this writer.
     pub fn committed_batches(&self) -> usize {
         lock(&self.shared.state).committed_batches
+    }
+
+    /// Rollup work completed before the writer thread started.
+    pub fn startup_rollup_work(&self) -> RollupWork {
+        self.startup_rollup_work
+    }
+
+    /// Publication work accumulated by the writer thread.
+    pub fn session_publish_work(&self) -> SessionPublishWork {
+        lock(&self.shared.state).session_publish_work
     }
 
     /// Stops future scheduling and joins without flushing, retirement, or a
@@ -687,6 +700,7 @@ impl Owner {
             None
         };
         let resume_drain = resume_input.is_some();
+        let startup_rollup_work = store.take_session_publish_work().rollups;
         // The first publication uses the same snapshot that decided admission
         // could wait, even if the Index or cache receipts change meanwhile.
         let mut handle = start_thread(
@@ -711,6 +725,7 @@ impl Owner {
             |_| Ok(false),
         );
         handle.resume_drain = resume_drain;
+        handle.startup_rollup_work = startup_rollup_work;
         Ok(handle)
     }
 
@@ -941,6 +956,7 @@ where
         shared,
         thread: Some(thread),
         resume_drain: false,
+        startup_rollup_work: RollupWork::default(),
     }
 }
 
@@ -1429,12 +1445,22 @@ where
                     )
                 })();
                 scheduler.publication_attempted(clock.now_ms(), config.interval);
+                {
+                    let mut state = lock(&shared.state);
+                    state.session_publish_work += store
+                        .as_ref()
+                        .expect("opened store")
+                        .take_session_publish_work();
+                    if result
+                        .as_ref()
+                        .is_ok_and(|progress| progress.committed_batch)
+                    {
+                        state.committed_batches += 1;
+                    }
+                }
                 match result {
                     Ok(progress) => {
                         let committed = progress.committed_batch;
-                        if committed {
-                            lock(&shared.state).committed_batches += 1;
-                        }
                         if progress.complete {
                             input = None;
                         }
@@ -2484,6 +2510,7 @@ mod tests {
             shared,
             thread: Some(thread),
             resume_drain: false,
+            startup_rollup_work: RollupWork::default(),
         }
     }
 

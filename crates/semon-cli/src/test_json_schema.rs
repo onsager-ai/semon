@@ -66,6 +66,18 @@ pub(crate) fn matches_schema(value: &Value, schema: &Value, root: &Value) -> boo
                 .as_array()
                 .is_none_or(|v| v.len() as u64 <= rule.as_u64().unwrap()),
             "pattern" if rule == "Z$" => value.as_str().unwrap().ends_with('Z'),
+            "pattern" if rule == "^[a-z0-9]+(-[a-z0-9]+)*$" => {
+                crate::analytics_t3_snapshots::valid_lane_slug(value.as_str().unwrap())
+            }
+            "pattern" if rule == "^[0-9a-f]{64}$" => {
+                crate::analytics_spend_lane_daily::is_lane_map_digest(value.as_str().unwrap())
+            }
+            "maxLength" => value
+                .as_str()
+                .is_none_or(|s| s.chars().count() as u64 <= rule.as_u64().unwrap()),
+            "format" if rule == "date" => {
+                chrono::NaiveDate::parse_from_str(value.as_str().unwrap(), "%Y-%m-%d").is_ok()
+            }
             "format" if rule == "date-time" => {
                 chrono::DateTime::parse_from_rfc3339(value.as_str().unwrap()).is_ok()
             }

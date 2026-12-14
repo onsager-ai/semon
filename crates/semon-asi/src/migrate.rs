@@ -42,7 +42,7 @@ pub struct MigrateV9Summary {
 }
 
 /// Seed an empty destination from the v9 snapshot, leaving its source in place.
-pub fn migrate_v9_to_v10(
+pub fn migrate_v9_to_v11(
     from: &Path,
     to: &Path,
     custody_v5: Option<&Path>,
@@ -246,6 +246,7 @@ pub fn migrate_v9_to_v10(
             sessions: BTreeSet::new(),
             pricing: BTreeSet::new(),
         },
+        false,
     )?;
     copy_sidecars(&from, &to, &source, &analytics)?;
     commit_manifest(&analytics, &manifest)?;
@@ -1165,7 +1166,7 @@ pub(crate) mod tests {
     fn migrates_uncheckpointed_durable_rows_without_writing_to_source() {
         let dir = tempfile::tempdir().unwrap();
         let source = dir.path().join("v9");
-        let destination = dir.path().join("v10");
+        let destination = dir.path().join("v11");
         source_fixture(&source);
 
         let reader = rusqlite::Connection::open_with_flags(
@@ -1183,7 +1184,7 @@ pub(crate) mod tests {
         assert!(fs::metadata(wal).unwrap().len() > 32);
         let before = snapshot(&source);
 
-        migrate_v9_to_v10(&source, &destination, None, None, ("test", &[])).unwrap();
+        migrate_v9_to_v11(&source, &destination, None, None, ("test", &[])).unwrap();
 
         assert_eq!(snapshot(&source), before);
         let label = durable::Reader::open(&destination)
@@ -1198,12 +1199,12 @@ pub(crate) mod tests {
     fn preserves_live_event_generations_custody_and_incremental_checkpoints() {
         let dir = tempfile::tempdir().unwrap();
         let source = dir.path().join("v9");
-        let destination = dir.path().join("v10");
+        let destination = dir.path().join("v11");
         let bundle = dir.path().join("custody");
         let manifest = source_fixture(&source);
         custody_fixture(&source, &bundle, manifest);
         let before = snapshot(&source);
-        let summary = migrate_v9_to_v10(
+        let summary = migrate_v9_to_v11(
             &source,
             &destination,
             Some(&bundle),
@@ -1233,7 +1234,7 @@ pub(crate) mod tests {
         assert_eq!(
             checkpoint["warehouse_versions"],
             json!({
-                "schema": 10,
+                "schema": 11,
                 "targets": {"transform": 2, "rules": 1},
             })
         );

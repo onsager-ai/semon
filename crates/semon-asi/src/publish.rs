@@ -6,6 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+use std::time::Instant;
 
 use arrow::array::{
     Array, ArrayRef, BooleanArray, Float64Array, Int64Array, ListArray, StringArray,
@@ -24,8 +25,8 @@ use crate::parquet_io::read_batches;
 use crate::projection::{Cell, Row, project};
 use crate::schema::{Column, Kind, TABLES, Table, Type};
 use crate::store::{
-    Clock, SourceCheckpoints, SourceMissing, SourceState, Store, T3SnapshotCheckpoint, TableBatch,
-    Update, Versions,
+    Clock, SessionPublishWork, SourceCheckpoints, SourceMissing, SourceState, Store,
+    T3SnapshotCheckpoint, TableBatch, Update, Versions,
 };
 
 mod antigravity;
@@ -89,9 +90,14 @@ pub fn publish_cycle<C: Clock, I: AnalyticsInput>(
         .checkpoints
         .get(namespace)
         .map(String::as_str);
-    let batch = input
-        .read_admitted(checkpoint, budget)
-        .map_err(PublishError::Input)?;
+    let started = Instant::now();
+    let batch = input.read_admitted(checkpoint, budget);
+    store.record_session_publish_work(SessionPublishWork {
+        input_read_time: started.elapsed(),
+        input_changes: batch.as_ref().map_or(0, |batch| batch.changes.len()),
+        ..Default::default()
+    });
+    let batch = batch.map_err(PublishError::Input)?;
     if batch.namespace != namespace {
         return Err(PublishError::Store(Error::invalid(
             "input returned a batch for another namespace",
@@ -305,10 +311,12 @@ pub fn publish_t3_snapshot<C: Clock>(
     snapshot: crate::projection::t3::Snapshot,
     mut versions: Versions,
 ) -> crate::Result<u64> {
+    if !snapshot.lineage.is_valid(&snapshot.threads, &snapshot.runs) {
+        return Err(Error::invalid("invalid T3 delegation lineage"));
+    }
     versions.transform = ANALYTICS_TRANSFORM_VERSION;
-    // Preserve the pre-extraction checkpoint bytes for the four source slices
-    // that produce the existing five tables.
-    use crate::projection::t3::{InteractionHour, Run, Thread, Wait};
+    // Only include observations projected into the warehouse in this digest.
+    use crate::projection::t3::{InteractionHour, Lineage, Run, Thread, Wait};
 
     #[derive(serde::Serialize)]
     struct Projected<'a> {
@@ -316,6 +324,8 @@ pub fn publish_t3_snapshot<C: Clock>(
         interactions: &'a [InteractionHour],
         waits: &'a [Wait],
         runs: &'a [Run],
+        runs_truncated: bool,
+        lineage: &'a Lineage,
     }
 
     let projected = Projected {
@@ -323,6 +333,8 @@ pub fn publish_t3_snapshot<C: Clock>(
         interactions: &snapshot.interactions,
         waits: &snapshot.waits,
         runs: &snapshot.runs,
+        runs_truncated: snapshot.runs_truncated,
+        lineage: &snapshot.lineage,
     };
     let checkpoint = T3SnapshotCheckpoint {
         enrollment_id: enrollment_id.map(str::to_owned),
@@ -357,6 +369,7 @@ pub fn publish_t3_snapshot<C: Clock>(
                 .map(|extract| extract.observed_at),
         )
         .chain(snapshot.prompt_triage.iter().map(|entry| entry.observed_at))
+        .chain(snapshot.lineage.dispatches.iter().map(|row| row.updated_at))
         .max();
     let unchanged = if let Some(previous) = store.manifest().t3_snapshots.get(machine) {
         if previous.enrollment_id != checkpoint.enrollment_id {

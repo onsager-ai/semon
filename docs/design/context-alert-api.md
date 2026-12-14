@@ -17,7 +17,7 @@ the existing ASI Parquet schema without a version bump.
 
 ## Sources and harness coverage
 
-[ASI schema v10](../../crates/semon-asi/src/schema.rs#L14) supplies
+[ASI schema v11](../../crates/semon-asi/src/schema.rs#L14) supplies
 [`fact_step`](../../crates/semon-asi/src/schema.rs#L384),
 [`fact_turn`](../../crates/semon-asi/src/schema.rs#L524), and
 [`fact_compaction`](../../crates/semon-asi/src/schema.rs#L807). Join facts to
@@ -238,7 +238,7 @@ ascending. Pick each session's `last_compaction` before applying the cap.
 ```json
 {
   "schema": "semon-analytics-context-alerts/v1",
-  "asi_schema_version": 10,
+  "asi_schema_version": 11,
   "as_of": "2026-01-02T12:00:00Z",
   "evaluated_at": "2026-01-02T12:00:05Z",
   "generated_at": "2026-01-02T12:00:06Z",

@@ -10,7 +10,10 @@ use std::{
     time::{Duration, Instant, UNIX_EPOCH},
 };
 
-use semon_asi::store::{MachineIdentity, MaterializeWatermark, OriginIdentity, WriterLock};
+use semon_asi::store::{
+    MachineIdentity, MaterializeWatermark, OriginIdentity, RollupWork, SessionPublishWork,
+    WriterLock,
+};
 use semon_asi::{Clock, SystemClock};
 use semon_push::{
     Stop,
@@ -20,7 +23,7 @@ use semon_push::{
 use semon_sessions::analytics_writer::{RetirementDeadline, RetirementSchedule};
 use semon_sessions::{
     AnalyticsWriterConfig, InputRoot, Options, ProgressControl, ReceivedAnalyticsSource,
-    ReceivedMachines,
+    ReceivedMachines, WarehouseAdmissionWork,
 };
 
 use crate::{MaterializeArgs, drain_warehouse, interrupt, sd_notify::Notifier, thermal::Thermal};
@@ -144,22 +147,26 @@ fn report_publisher(
 enum Publication {
     Spend,
     ContextAlerts,
+    SpendLaneDaily,
 }
 
 #[cfg(feature = "asi-query")]
 impl Publication {
-    const ALL: [Self; 2] = [Self::Spend, Self::ContextAlerts];
+    const ALL: [Self; 3] = [Self::Spend, Self::ContextAlerts, Self::SpendLaneDaily];
 
     fn label(self) -> &'static str {
         match self {
             Self::Spend => "spend",
             Self::ContextAlerts => "context alert",
+            Self::SpendLaneDaily => "spend lane daily",
         }
     }
 
     fn hour(self, now_ms: i64) -> Option<i64> {
         match self {
-            Self::Spend => Some(now_ms.div_euclid(crate::analytics_spend_window::HOUR_MS)),
+            Self::Spend | Self::SpendLaneDaily => {
+                Some(now_ms.div_euclid(crate::analytics_spend_window::HOUR_MS))
+            }
             Self::ContextAlerts => None,
         }
     }
@@ -180,6 +187,7 @@ impl Publication {
         let result = match self {
             Self::Spend => publisher.publish_spend(before_query),
             Self::ContextAlerts => publisher.publish_context_alerts(before_query),
+            Self::SpendLaneDaily => publisher.publish_spend_lane_daily(before_query),
         };
         result.map_err(|error| error.to_string())
     }
@@ -199,7 +207,11 @@ pub(crate) fn publish_requested(
         return Ok(());
     }
     let publisher = report_publisher(cache, machines)?;
-    for (report, requested) in Publication::ALL.into_iter().zip(requested) {
+    let [spend, context_alerts] = requested;
+    for (report, requested) in Publication::ALL
+        .into_iter()
+        .zip([spend, context_alerts, spend])
+    {
         if !requested {
             continue;
         }
@@ -209,7 +221,12 @@ pub(crate) fn publish_requested(
                 "{label} publication needs a complete materialization"
             ));
         }
-        if !report.publish(&publisher, root, lock_wait, stop, || true)? {
+        let result = report.publish(&publisher, root, lock_wait, stop, || !stop.is_stopped());
+        if matches!(report, Publication::SpendLaneDaily) {
+            if let Err(error) = result {
+                eprintln!("semon analytics materialize: {label} publication failed: {error}");
+            }
+        } else if !result? {
             return Err(format!(
                 "{label} publication needs a matched materialization watermark"
             ));
@@ -890,6 +907,8 @@ impl Materialization<'_> {
             };
             #[cfg(feature = "asi-query")]
             if !watermark_deferred && next_sessions != Duration::ZERO {
+                // Refresh even when the data generation is unchanged. In particular,
+                // the lane series can change when only the publisher's lane map changes.
                 for (report, schedule) in Publication::ALL.into_iter().zip(&mut schedules) {
                     let hour = report.hour(SystemClock.now_ms());
                     if (matches!(report, Publication::ContextAlerts) && more_work)
@@ -914,7 +933,11 @@ impl Materialization<'_> {
                             false
                         }
                     };
-                    schedule.record(after_publish, hour, published);
+                    schedule.record(
+                        after_publish,
+                        hour,
+                        published || matches!(report, Publication::SpendLaneDaily),
+                    );
                 }
             }
             #[cfg(feature = "asi-query")]
@@ -953,6 +976,11 @@ impl Materialization<'_> {
         let started = Instant::now();
         let sources = self.sources()?;
         let (targets, mut skipped) = targets_for_pass(&sources, selection, local, root, warned)?;
+        let mut work = PassWork {
+            preflight: started.elapsed(),
+            selected_targets: targets.len(),
+            ..Default::default()
+        };
         let (batches, more_work, last_served) = drain_targets(
             targets,
             DrainOptions {
@@ -963,6 +991,7 @@ impl Materialization<'_> {
                 retirement,
                 progress: progress.as_deref_mut(),
                 antigravity_stamps: &mut self.antigravity_stamps.borrow_mut(),
+                work: &mut work,
             },
             &mut skipped,
             warned,
@@ -1051,6 +1080,7 @@ impl Materialization<'_> {
                         .max_wall_time
                         .is_some_and(|limit| started.elapsed() >= limit)
             };
+            let compaction_started = Instant::now();
             let result = semon_asi::compact_off_lock(
                 root,
                 &SystemClock,
@@ -1059,6 +1089,8 @@ impl Materialization<'_> {
                 cancelled,
                 || control.tick(),
             );
+            work.compaction = Some(compaction_started.elapsed());
+            work.compaction_published = matches!(&result, Ok(Some(_)));
             if let Some(gate) = compaction {
                 gate.record(Instant::now(), &result);
             }
@@ -1067,6 +1099,9 @@ impl Materialization<'_> {
             {
                 return Err(format!("analytics compaction: {error}"));
             }
+        }
+        if args.watch.is_some() {
+            work.log(started.elapsed(), batches, more_work);
         }
         let status = (batches, more_work, skipped);
         if last_status.as_ref() != Some(&status) {
@@ -1600,6 +1635,87 @@ fn targets_for_manifest<'a>(
     Ok((targets, skipped))
 }
 
+#[derive(Default)]
+struct PassWork {
+    preflight: Duration,
+    selected_targets: usize,
+    qualification: Duration,
+    qualifications: usize,
+    writer_open: Duration,
+    writers_opened: usize,
+    writer_open_rollups: RollupWork,
+    admissions: usize,
+    admission: WarehouseAdmissionWork,
+    publish: Duration,
+    session_publish: SessionPublishWork,
+    compaction: Option<Duration>,
+    compaction_published: bool,
+}
+
+impl PassWork {
+    fn record_drain(&mut self, elapsed: Duration, admission: Option<WarehouseAdmissionWork>) {
+        self.admissions += usize::from(admission.is_some());
+        let admission = admission.unwrap_or_default();
+        self.publish += elapsed.saturating_sub(admission.elapsed);
+        self.admission.elapsed += admission.elapsed;
+        self.admission.checks += admission.checks;
+        self.admission.check_time += admission.check_time;
+        self.admission.unchanged += admission.unchanged;
+        self.admission.unchanged_check_time += admission.unchanged_check_time;
+        self.admission.scans += admission.scans;
+        self.admission.scan_time += admission.scan_time;
+    }
+
+    fn log(&self, elapsed: Duration, batches: usize, more_work: bool) {
+        let admission = &self.admission;
+        let startup_rollups = &self.writer_open_rollups;
+        let rollups = &self.session_publish.rollups;
+        println!(
+            "semon analytics materialize: session_pass elapsed_ms={} batches={batches} more_work={more_work} \
+             preflight_ms={} selected_targets={} qualification_ms={} qualifications={} writer_open_ms={} writers_opened={} \
+             writer_open_rollup_ms={} writer_open_rollup_days={} writer_open_rollup_reused_fragments={} \
+             writer_open_rollup_reused_fragment_ms={} writer_open_rollup_new_fragments={} writer_open_rollup_new_fragment_ms={} \
+             admission_ms={} admissions={} admission_check_ms={} admission_checks={} admission_unchanged={} admission_unchanged_check_ms={} \
+             admission_scan_ms={} admission_scans={} publish_ms={} input_read_ms={} input_changes={} \
+             rollup_ms={} rollup_days={} rollup_reused_fragments={} rollup_reused_fragment_ms={} rollup_new_fragments={} rollup_new_fragment_ms={} \
+             compaction_ms={} compaction_attempted={} compaction_published={}",
+            elapsed.as_millis(),
+            self.preflight.as_millis(),
+            self.selected_targets,
+            self.qualification.as_millis(),
+            self.qualifications,
+            self.writer_open.as_millis(),
+            self.writers_opened,
+            startup_rollups.elapsed.as_millis(),
+            startup_rollups.days,
+            startup_rollups.reused_fragments,
+            startup_rollups.reused_fragment_time.as_millis(),
+            startup_rollups.new_fragments,
+            startup_rollups.new_fragment_time.as_millis(),
+            admission.elapsed.as_millis(),
+            self.admissions,
+            admission.check_time.as_millis(),
+            admission.checks,
+            admission.unchanged,
+            admission.unchanged_check_time.as_millis(),
+            admission.scan_time.as_millis(),
+            admission.scans,
+            self.publish.as_millis(),
+            self.session_publish.input_read_time.as_millis(),
+            self.session_publish.input_changes,
+            rollups.elapsed.as_millis(),
+            rollups.days,
+            rollups.reused_fragments,
+            rollups.reused_fragment_time.as_millis(),
+            rollups.new_fragments,
+            rollups.new_fragment_time.as_millis(),
+            self.compaction.unwrap_or_default().as_millis(),
+            self.compaction.is_some(),
+            self.compaction_published,
+        );
+    }
+}
+
 struct DrainOptions<'a> {
     args: &'a MaterializeArgs,
     root: &'a Path,
@@ -1608,6 +1724,7 @@ struct DrainOptions<'a> {
     retirement: Option<&'a RetirementDeadline>,
     progress: Option<&'a mut WatchProgress>,
     antigravity_stamps: &'a mut BTreeMap<(String, String), FileStamp>,
+    work: &'a mut PassWork,
 }
 
 fn drain_targets<'a>(
@@ -1624,6 +1741,7 @@ fn drain_targets<'a>(
         retirement,
         mut progress,
         antigravity_stamps,
+        work,
     } = options;
     let watch = args.watch.is_some();
     let max_batches = args.max_batches.filter(|_| !watch);
@@ -1668,11 +1786,14 @@ fn drain_targets<'a>(
             break;
         }
         retire_received_if_due(root, stop, retirement);
+        let qualification_started = Instant::now();
         let initialized =
             semon_sessions::analytics::initialize_shared(&index, root, args.lock_wait, || {
                 stop.is_stopped()
             })
             .map_err(|error| format!("machine {machine}: {error}"))?;
+        work.qualification += qualification_started.elapsed();
+        work.qualifications += 1;
         let namespace = initialized.binding.namespace;
         if let Some(source) = target.received {
             // The preflight snapshot may predate another writer's publication.
@@ -1747,20 +1868,26 @@ fn drain_targets<'a>(
                 }
             }
         }
+        let open_started = Instant::now();
         let writer = initialized
             .owner
             .start_warehouse(config, target.options.clone())?;
+        work.writer_open += open_started.elapsed();
+        work.writers_opened += 1;
+        work.writer_open_rollups += writer.startup_rollup_work();
         if let Some((key, stamp)) = next_stamp {
             antigravity_stamps.insert(key, stamp);
         }
-        let result = drain_warehouse(&writer, target.options, machine, stop, &control);
+        let drain_started = Instant::now();
+        let result = drain_warehouse(&writer, target.options, machine, stop, &control, watch);
+        let drain_elapsed = drain_started.elapsed();
         let committed = writer.committed_batches();
+        work.session_publish += writer.session_publish_work();
         batches += committed;
         writer.stop_and_join();
-        if result
-            .map_err(|error| format!("machine {machine}: {error}"))?
-            .is_some()
-        {
+        let (partial, admission) = result.map_err(|error| format!("machine {machine}: {error}"))?;
+        work.record_drain(drain_elapsed, admission);
+        if partial.is_some() {
             targets.push_back(target);
         }
         if rotate {

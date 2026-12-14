@@ -27,7 +27,7 @@ use serde_json::{Value, json};
 use crate::{
     ANALYTICS_NAMESPACE_FILE, AnalyticsSettings, ReportAdmission, admit_report_store,
     analytics_context_alerts::{self as context_alerts, Params as ContextParams},
-    analytics_magpie, analytics_spend,
+    analytics_magpie, analytics_spend, analytics_spend_lane_daily as lane_daily,
     analytics_spend_snapshots::{Canonical, Envelope, PublishedSpend},
     analytics_spend_window::{DAY_MS, HOUR_MS, Window, timestamp},
     analytics_t3_snapshots::{SnapshotCache, Snapshots},
@@ -1173,13 +1173,14 @@ impl Reports {
         SqliteAnalyticsInput::open(&index, origin).ok()
     }
 
-    fn resolve_spend_workspaces(&self, manifest: &Manifest, result: &mut SpendResult) {
+    fn resolve_spend_workspaces<'a>(
+        &self,
+        manifest: &Manifest,
+        rows: impl Iterator<Item = (analytics_spend::NativeSession, &'a mut Option<String>)>,
+    ) {
         let mut origins = BTreeMap::new();
         let mut workspaces = BTreeMap::new();
-        for row in &mut result.scopes {
-            let Some(key) = row.native.take() else {
-                continue;
-            };
+        for (key, target) in rows {
             let workspace =
                 workspaces
                     .entry(key)
@@ -1191,9 +1192,19 @@ impl Reports {
                         origin.session_workspace(harness, session).ok()?
                     });
             if let Some(workspace) = workspace {
-                row.set_workspace(workspace.clone());
+                *target = Some(workspace.clone());
             }
         }
+    }
+
+    fn resolve_spend_scopes(&self, manifest: &Manifest, result: &mut SpendResult) {
+        self.resolve_spend_workspaces(
+            manifest,
+            result
+                .scopes
+                .iter_mut()
+                .filter_map(analytics_spend::ScopeDetail::workspace_input),
+        );
         if let Ok(lanes) = self.lanes() {
             for row in &mut result.scopes {
                 row.resolve_lane(&lanes);
@@ -1375,7 +1386,7 @@ impl Reports {
     ) -> Result<SpendResult, ReportError> {
         let query = self.query(manifest, &spend_request_at(clock, inputs, manifest, window))?;
         let mut result = SpendResult::from_query(query).ok_or_else(|| unavailable("report"))?;
-        self.resolve_spend_workspaces(manifest, &mut result);
+        self.resolve_spend_scopes(manifest, &mut result);
         Ok(result)
     }
 
@@ -1477,6 +1488,70 @@ impl Reports {
             generated_at,
             watermark.manifest_generation,
             started.elapsed().as_millis()
+        );
+        Ok(true)
+    }
+
+    pub(crate) fn publish_spend_lane_daily(
+        &self,
+        mut before_query: impl FnMut() -> bool,
+    ) -> Result<bool, Value> {
+        let Some(watermark) =
+            MaterializeWatermark::read(&self.store_root).map_err(|_| unavailable("watermark"))?
+        else {
+            return Ok(false);
+        };
+        let manifest = self
+            .manifest_cache
+            .load(&self.index_path, &self.store_root, None)?;
+        if watermark.manifest_generation != manifest.generation || !before_query() {
+            return Ok(false);
+        }
+        let evaluated_at = Self::clock()?;
+        let window = Canonical::Month.window(evaluated_at)?;
+        let hosts = json!(self.hostnames(&manifest));
+        let request = spend_lane_daily_request(watermark.as_of_ms, &hosts, &manifest, &window);
+        // Keep the optional series within its own query budget even when the main publisher
+        // allows cold Spend requests to run longer.
+        let query = self
+            .clone()
+            .with_min_query_timeout_ms(0)
+            .query(&manifest, &request)
+            .map_err(Value::from)?;
+        let mut scopes = lane_daily::scopes(query).ok_or_else(|| unavailable("report"))?;
+        self.resolve_spend_workspaces(
+            &manifest,
+            scopes
+                .iter_mut()
+                .filter_map(lane_daily::Scope::workspace_input),
+        );
+        let lanes = self.lanes()?;
+        let generated_at = Self::clock()?;
+        let series = lane_daily::Series::new(
+            &window,
+            (manifest.generation, watermark.as_of_ms),
+            evaluated_at,
+            generated_at,
+            scopes,
+            &lanes,
+            &hosts,
+        )
+        .ok_or_else(|| unavailable("report"))?;
+        if !before_query() {
+            return Ok(false);
+        }
+        series.publish(&self.store_root).map_err(|error| {
+            crate::asi_error(
+                "internal_error",
+                "Spend lane series publication failed",
+                &error.to_string(),
+            )
+        })?;
+        eprintln!(
+            "spend_lane_daily_snapshot_published as_of={} manifest_generation={} duration_ms={}",
+            watermark.as_of,
+            manifest.generation,
+            generated_at.saturating_sub(evaluated_at)
         );
         Ok(true)
     }
@@ -1591,7 +1666,7 @@ impl Reports {
                     },
                 )?);
                 timing.measure("workspaces_ms", || {
-                    self.resolve_spend_workspaces(manifest, &mut result);
+                    self.resolve_spend_scopes(manifest, &mut result);
                 });
                 Ok(result)
             },
@@ -1636,6 +1711,17 @@ impl ViewerAnalytics for Reports {
             Some(published) => self.receiver_spending(published, params),
             None => live_spend_response(&self.spending(params)?),
         }
+    }
+
+    fn spend_lane_daily(&self) -> Result<Value, Value> {
+        lane_daily::serve(&self.store_root, Self::clock()?)
+    }
+
+    fn subscriptions(&self) -> Result<Value, Value> {
+        self.published_spend
+            .as_ref()
+            .ok_or_else(|| unavailable("published_spend"))?
+            .subscriptions(&self.store_root, Self::clock()?, &self.magpie_cache)
     }
 
     fn context_alerts(&self, params: &BTreeMap<String, String>) -> Result<Value, Value> {
@@ -1880,7 +1966,14 @@ fn spend_request_at(
         from = first.clone();
     }
     let mut pricing_dates = Value::Null;
-    let mut pricing = include_str!("analytics_spend_detail.sql").to_owned();
+    let mut pricing = include_str!("analytics_spend_detail.sql").replace(
+        "/* spend facts */",
+        include_str!("analytics_spend_facts.sql"),
+    );
+    pricing = pricing.replace(
+        "/* spend cost source */",
+        "spend_usage_cost($3::VARCHAR, $4::VARCHAR, /* detail date list */, $2::VARCHAR, NULL)",
+    );
     let activity = if projected {
         let exact = exact_spend_dates(now, manifest);
         let outside_detail: Vec<_> = exact.difference(&valuation).collect();
@@ -1968,6 +2061,48 @@ fn spend_request_at(
     }
     let mut request = curated_request(&sql, params);
     request.query = compact_spend_sql(&request.query);
+    request.timeout_ms = SPEND_TIMEOUT_MS;
+    request
+}
+
+fn spend_lane_daily_request(
+    cutoff: i64,
+    hosts: &Value,
+    manifest: &Manifest,
+    window: &Window,
+) -> Request {
+    let (start, end) = lane_daily::calendar_bounds(window);
+    let macro_name = if has_usage_rollups(manifest) {
+        "spend_projected_usage_cost"
+    } else {
+        "spend_usage_cost"
+    };
+    let sql = include_str!("analytics_spend_lane_daily.sql")
+        .replace("/* spend facts */", include_str!("analytics_spend_facts.sql"))
+        .replace(
+            "/* spend cost source */",
+            &format!("{macro_name}($3::VARCHAR, $4::VARCHAR, json_extract_string($7::VARCHAR, '$[*]'), $2::VARCHAR, NULL)"),
+        );
+    let last = end
+        .min(cutoff)
+        .saturating_sub(1)
+        .max(start)
+        .div_euclid(DAY_MS);
+    let dates: Vec<_> = (start.div_euclid(DAY_MS)..=last)
+        .map(|day| date_key(day * DAY_MS))
+        .collect();
+    let mut request = curated_request(
+        &sql,
+        vec![
+            json!(cutoff),
+            json!(hosts.to_string()),
+            json!(dates.first()),
+            json!(dates.last()),
+            json!(start),
+            json!(end),
+            json!(json!(dates).to_string()),
+        ],
+    );
     request.timeout_ms = SPEND_TIMEOUT_MS;
     request
 }

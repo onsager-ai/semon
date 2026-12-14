@@ -396,6 +396,35 @@ impl PublishedSpend {
             })
     }
 
+    pub(crate) fn subscriptions(
+        &self,
+        root: &Path,
+        now: i64,
+        magpie: &analytics_magpie::Cache,
+    ) -> Result<Value, Value> {
+        let snapshot = self.load(root, Canonical::Today)?;
+        let read = |key| {
+            snapshot
+                .payload
+                .get(key)
+                .and_then(|raw| serde_json::from_str::<Value>(raw.get()).ok())
+                .ok_or_else(snapshot_corrupt)
+        };
+        let overlay = magpie.peek(snapshot.evaluated_at);
+        crate::analytics_subscriptions::project(
+            now,
+            &read("as_of")?,
+            age_seconds(now, snapshot.as_of_ms) > STALE_AFTER_SECONDS,
+            &read("antigravity_quota")?,
+            &read("billing_headline")?,
+            &read("totals")?["today"],
+            overlay
+                .as_ref()
+                .map(|(billing, status)| (billing.as_ref(), *status)),
+        )
+        .map_err(|detail| asi_error("internal_error", "Invalid subscription evidence", detail))
+    }
+
     fn load(&self, root: &Path, key: Canonical) -> Result<Arc<CachedSnapshot>, Value> {
         let mut slot = self.snapshots[key as usize]
             .lock()

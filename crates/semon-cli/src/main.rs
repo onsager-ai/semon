@@ -26,9 +26,13 @@ mod analytics_snapshots;
 #[cfg(feature = "asi-query")]
 mod analytics_spend;
 #[cfg(feature = "asi-query")]
+mod analytics_spend_lane_daily;
+#[cfg(feature = "asi-query")]
 mod analytics_spend_snapshots;
 #[cfg(feature = "asi-query")]
 mod analytics_spend_window;
+#[cfg(feature = "asi-query")]
+mod analytics_subscriptions;
 #[cfg(feature = "asi-query")]
 mod analytics_t3_snapshots;
 #[cfg(feature = "asi-query")]
@@ -267,6 +271,7 @@ struct MaterializeArgs {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum AnalyticsReport {
     Spend,
+    Subscriptions,
     Completeness,
     Tasks,
     Communication,
@@ -568,6 +573,9 @@ fn parse_analytics_args(mut arguments: impl Iterator<Item = String>) -> Result<C
         Some("coverage") => parse_coverage_args(arguments).map(Command::Coverage),
         Some("eval-extractor") => parse_eval_extractor_args(arguments),
         Some("spend") => parse_analytics_report_args(AnalyticsReport::Spend, arguments),
+        Some("subscriptions") => {
+            parse_analytics_report_args(AnalyticsReport::Subscriptions, arguments)
+        }
         Some("completeness") => {
             parse_analytics_report_args(AnalyticsReport::Completeness, arguments)
         }
@@ -576,7 +584,7 @@ fn parse_analytics_args(mut arguments: impl Iterator<Item = String>) -> Result<C
             parse_analytics_report_args(AnalyticsReport::Communication, arguments)
         }
         Some("export") => parse_export_args(arguments).map(Command::Export),
-        Some("migrate-v9-to-v10") => parse_migration_args(arguments),
+        Some("migrate-v9-to-v11") => parse_migration_args(arguments),
         Some("reset") => parse_reset_args(arguments).map(Command::Reset),
         _ => Err(analytics_usage()),
     }
@@ -897,7 +905,7 @@ fn parse_analytics_report_args(
         };
         match argument.as_str() {
             "--cache" => settings.cache = Some(path()?),
-            "--machines" => machines = Some(path()?),
+            "--machines" if report != AnalyticsReport::Subscriptions => machines = Some(path()?),
             "--lane-map" if t3_report => settings.lane_map = Some(path()?),
             "--triage-dir" if report == AnalyticsReport::Communication => {
                 settings.triage_dir = Some(path()?)
@@ -972,6 +980,11 @@ fn run_analytics_report(args: AnalyticsReportArgs) -> Result<(), String> {
     #[cfg(feature = "asi-query")]
     {
         let backend = analytics_api::Reports::new(settings, machines)?;
+        let backend = if report == AnalyticsReport::Subscriptions {
+            backend.with_published_spend()
+        } else {
+            backend
+        };
         #[cfg(unix)]
         let backend = if report == AnalyticsReport::Spend {
             backend.with_warm_workers(semon_asi::query::DEFAULT_WORKERS)
@@ -981,6 +994,7 @@ fn run_analytics_report(args: AnalyticsReportArgs) -> Result<(), String> {
         use semon_sessions::ViewerAnalytics;
         let result = match report {
             AnalyticsReport::Spend => backend.spending(&params),
+            AnalyticsReport::Subscriptions => backend.subscriptions(),
             AnalyticsReport::Completeness => backend.completeness(),
             AnalyticsReport::Tasks => backend.tasks(&params).and_then(|body| {
                 serde_json::from_slice(&body).map_err(|_| analytics_api::unavailable("tasks_json"))
@@ -2015,7 +2029,7 @@ fn run(command: Command) -> Result<(), String> {
             let (version, rates) = semon_sessions::pricing::current_normalized_rates();
             let rates =
                 semon_sessions::pricing::to_asi_prices(rates).map_err(|error| error.to_string())?;
-            let result = semon_asi::migrate::migrate_v9_to_v10(
+            let result = semon_asi::migrate::migrate_v9_to_v11(
                 &from,
                 &to,
                 custody.as_deref(),
@@ -2557,7 +2571,7 @@ fn run_materialize(mut args: MaterializeArgs) -> Result<(), String> {
             store_root.display()
         );
     };
-    let batches = drain_warehouse(&writer, &options, "local", &stop, &control)?;
+    let (batches, _) = drain_warehouse(&writer, &options, "local", &stop, &control, false)?;
     if !stop.is_stopped()
         && args
             .max_wall_time
@@ -2603,12 +2617,28 @@ fn drain_warehouse(
     source_key: &str,
     stop: &semon_push::Stop,
     control: &semon_sessions::ProgressControl,
-) -> Result<Option<usize>, String> {
-    if !writer.resumes_drain() {
-        semon_sessions::admit_warehouse_for_with_control(options, source_key, control)
-            .map_err(|error| format!("Index admission: {error}"))?;
-    }
-    publish_materialization(writer, stop)
+    measure_admission: bool,
+) -> Result<
+    (
+        Option<usize>,
+        Option<semon_sessions::WarehouseAdmissionWork>,
+    ),
+    String,
+> {
+    let admission = if writer.resumes_drain() {
+        None
+    } else {
+        Some(
+            semon_sessions::admit_warehouse_for_with_control(
+                options,
+                source_key,
+                control,
+                measure_admission,
+            )
+            .map_err(|error| format!("Index admission: {error}"))?,
+        )
+    };
+    Ok((publish_materialization(writer, stop)?, admission))
 }
 
 fn run_token(args: &[String]) -> Result<(), String> {
@@ -3742,13 +3772,13 @@ fn analytics_usage() -> String {
      --thermal-sensor PATH|auto pauses work when hot or unreadable. --thermal-pause-c C (default 75) and --thermal-resume-c C (default 65) require a sensor and resume below pause.\n\
      \n\
      Usage: semon analytics materialize --t3-db PATH [--machines DIR [--no-local] [--exclude-machine NAME ...]] [--lock-wait-secs SECS] [--cache PATH]\n\
-     Publishes local and optionally received T3 metadata for hourly owner interactions, historical waits, and runs.\n\
+     Publishes local and optionally received T3 metadata for hourly owner interactions, historical waits, runs, and delegation lineage.\n\
      \n\
      Usage: semon analytics materialize --antigravity-conversations DIR --t3-db PATH --t3-provider-instance ID [--t3-provider-instance ID ...] [--t3-executed-model-writer SHA] [--antigravity-transcript-account DIR [--antigravity-transcript-conversation ID]] [--lock-wait-secs SECS] [--cache PATH]\n\
      Publishes one origin-local managed Antigravity metadata snapshot. Pass the complete set of provider instances for the snapshot.\n\
      \n\
-     Usage: semon analytics migrate-v9-to-v10 --from V9_STORE --to V10_STORE [--custody-v5 BUNDLE] [--namespace NAMESPACE]\n\
-     Builds an ASI v10 store in an empty destination from v9 Parquet.\n\
+     Usage: semon analytics migrate-v9-to-v11 --from V9_STORE --to V11_STORE [--custody-v5 BUNDLE] [--namespace NAMESPACE]\n\
+     Builds an ASI v11 store in an empty destination from v9 Parquet.\n\
      \n\
      semon analytics refresh-rollups [--cache PATH]\n\
      semon analytics publish-prices [--cache PATH] [--lock-wait-secs SECS] [--custody-bundle DIR]\n\
@@ -3758,6 +3788,7 @@ fn analytics_usage() -> String {
      Reports one published live-row snapshot and checks for compressed rollouts in the local Codex home.\n\n\
      Usage: semon analytics spend [--range RANGE | --date DATE | --from DATE --to DATE] \
        [--granularity hour|day] [--tz ZONE] [--format json|markdown] [--cache PATH] [--machines DIR]\n\
+     Usage: semon analytics subscriptions [--json] [--cache PATH]\n\
      Usage: semon analytics completeness [--json] [--cache PATH] [--machines DIR]\n\
      Usage: semon analytics tasks [--json] [--cache PATH] [--machines DIR] [--lane-map PATH] [--days N] [--status STATUS] [--lane LANE] [--host HOST] [--goal-id ID] [--planned true|false|all]\n\
      Usage: semon analytics communication [--json] [--cache PATH] [--machines DIR] [--lane-map PATH] [--triage-dir PATH] [--days N] [--lane LANE] [--host HOST]\n\
@@ -3805,8 +3836,8 @@ fn usage() -> String {
          Explicitly admits native logs and materializes analytics from the selected Event Index warehouses. Nothing starts this writer by default.\n\
          Batch limits default to 64 sessions and 8192 steps; an oversize session stays whole. Limits are positive and at most min(usize::MAX, i64::MAX).\n\
          \n\
-         Usage: semon analytics migrate-v9-to-v10 --from V9_STORE --to V10_STORE [--custody-v5 BUNDLE] [--namespace NAMESPACE]\n\
-         Builds an ASI v10 store in an empty destination from v9 Parquet.\n\
+         Usage: semon analytics migrate-v9-to-v11 --from V9_STORE --to V11_STORE [--custody-v5 BUNDLE] [--namespace NAMESPACE]\n\
+         Builds an ASI v11 store in an empty destination from v9 Parquet.\n\
          \n\
          Usage: semon analytics coverage [--cache PATH] [--codex-home DIR] [--json]\n\
          Usage: semon analytics eval-extractor --extractor eta --t3-db PATH --ids FILE [--json]\n\

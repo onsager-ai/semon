@@ -47,7 +47,7 @@ pub(crate) struct Cost {
     cache_valuation: CacheValuation,
 }
 
-fn sum(a: Option<f64>, b: Option<f64>) -> Option<f64> {
+pub(crate) fn sum(a: Option<f64>, b: Option<f64>) -> Option<f64> {
     match (a, b) {
         (Some(a), Some(b)) => Some(a + b),
         _ => a.or(b),
@@ -103,7 +103,7 @@ impl CacheValuation {
 }
 
 impl Cost {
-    fn merge(&mut self, other: &Self) {
+    pub(crate) fn merge(&mut self, other: &Self) {
         self.exact_usd = sum(self.exact_usd, other.exact_usd);
         self.metered = sum(self.metered, other.metered);
         self.listed = sum(self.listed, other.listed);
@@ -120,6 +120,24 @@ impl Cost {
         self.unpriced_steps += other.unpriced_steps;
         self.calls += other.calls;
         self.latest_ms = self.latest_ms.max(other.latest_ms);
+    }
+
+    pub(crate) fn lane_daily(&self, proxy: Option<f64>, plan: Option<f64>) -> LaneDailyCost {
+        let rounded = |value: Option<f64>| amount(value.map(round));
+        LaneDailyCost {
+            verified_metered_usd: rounded(self.exact_usd),
+            metered_proxy_usd: rounded(proxy),
+            subscription_list_usd: rounded(plan),
+            cache_unknown_usd_range: self.bounds(1.0),
+            usd_est: self.estimate(1.0),
+            total_tokens: self.tokens,
+            unpriced_tokens: self.unpriced,
+            priced_steps: self.priced_steps,
+            unpriced_steps: self.unpriced_steps,
+            cache_unknown_tokens: self.cache_tokens,
+            cache_unknown_steps: self.cache_steps,
+            usage_rows: self.calls,
+        }
     }
 
     fn driver_order(&self, other: &Self) -> std::cmp::Ordering {
@@ -182,6 +200,23 @@ impl Cost {
     fn estimates(&self) -> Value {
         self.with_band(json!({"usd_est": self.estimate(1.0), "usd_range": self.bounds(1.0)}))
     }
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct LaneDailyCost {
+    verified_metered_usd: Option<f64>,
+    metered_proxy_usd: Option<f64>,
+    subscription_list_usd: Option<f64>,
+    cache_unknown_usd_range: Option<[f64; 2]>,
+    usd_est: Option<f64>,
+    total_tokens: u64,
+    unpriced_tokens: u64,
+    priced_steps: u64,
+    unpriced_steps: u64,
+    cache_unknown_tokens: u64,
+    cache_unknown_steps: u64,
+    usage_rows: u64,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -320,8 +355,8 @@ impl ScopeDetail {
         scope.lane = (lane != "unattributed").then(|| lane.to_owned());
     }
 
-    pub(crate) fn set_workspace(&mut self, workspace: String) {
-        self.facts.workspace = Some(workspace);
+    pub(crate) fn workspace_input(&mut self) -> Option<(NativeSession, &mut Option<String>)> {
+        Some((self.native.take()?, &mut self.facts.workspace))
     }
 }
 

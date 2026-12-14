@@ -183,8 +183,9 @@ pub fn analytics_index_path(cache: &Path) -> PathBuf {
 pub use causal_trace::session_causal_trace;
 pub use origin_projection::{
     MAGPIE_CACHE_RECEIPTS_FILE, MAGPIE_CACHE_RECEIPTS_MAX_BYTES, MagpieRoutingFiles,
-    SqliteAnalyticsInput, WarehouseAnalyticsInput, admit_warehouse, admit_warehouse_for,
-    admit_warehouse_for_with_control, local_magpie_routing_dir, validate_magpie_cache_receipts,
+    SqliteAnalyticsInput, WarehouseAdmissionWork, WarehouseAnalyticsInput, admit_warehouse,
+    admit_warehouse_for, admit_warehouse_for_with_control, local_magpie_routing_dir,
+    validate_magpie_cache_receipts,
 };
 pub use overview::{
     OverviewSource, overview_source_key, session_home_details_with_mode, session_overview_reply,

@@ -554,7 +554,7 @@ mod tests {
                 );
             }
             QueryResult {
-                asi_schema_version: 10,
+                asi_schema_version: 11,
                 snapshot: "1".into(),
                 columns: vec![],
                 row_count: packed.len(),

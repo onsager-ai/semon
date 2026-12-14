@@ -456,6 +456,8 @@ fn project_row(
             | "agg_activity_daily"
             | "agg_session_activity"
             | "agg_task_usage"
+            | "fact_t3_delegation"
+            | "fact_t3_delegation_run"
     ) {
         return Err(GovernanceError::Denied);
     }
@@ -647,6 +649,8 @@ fn known_export_field(name: &str) -> bool {
                     | "agg_activity_daily"
                     | "agg_session_activity"
                     | "agg_task_usage"
+                    | "fact_t3_delegation"
+                    | "fact_t3_delegation_run"
             ) && table
                 .column(name)
                 .is_some_and(|column| column.class != Class::Body)

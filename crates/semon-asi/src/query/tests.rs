@@ -1554,17 +1554,17 @@ fn curated_analytics_prices_and_compares_published_usage_grains() {
 #[test]
 fn v9_migration_preserves_curated_values_and_session_shape() {
     use crate::migrate::{
-        migrate_v9_to_v10,
+        migrate_v9_to_v11,
         tests::{UID, custody_fixture, source_fixture},
     };
 
     let root = tempfile::tempdir().unwrap();
     let legacy = root.path().join("v9");
-    let current = root.path().join("v10");
+    let current = root.path().join("v11");
     let custody = root.path().join("custody");
     let old = source_fixture(&legacy);
     custody_fixture(&legacy, &custody, old);
-    migrate_v9_to_v10(
+    migrate_v9_to_v11(
         &legacy,
         &current,
         Some(&custody),
