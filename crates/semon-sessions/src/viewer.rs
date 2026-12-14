@@ -407,6 +407,7 @@ pub struct ViewerSpend {
 /// Curated analytics reports supplied by the HTTP host.
 pub trait ViewerAnalytics: Send + Sync {
     fn spend(&self, params: &BTreeMap<String, String>) -> Result<ViewerSpend, Value>;
+    fn spend_lane_daily(&self) -> Result<Value, Value>;
     fn subscriptions(&self) -> Result<Value, Value>;
     fn context_alerts(&self, params: &BTreeMap<String, String>) -> Result<Value, Value>;
     fn completeness(&self) -> Result<Value, Value>;
@@ -1092,6 +1093,7 @@ fn asi_reply(result: Result<Value, Value>) -> ViewerReply {
 const ASI_BODY_LIMIT: usize = 512 * 1024;
 const OWNER_INTERACTIONS_PATH: &str = "/api/analytics/owner-interactions";
 const CHECKPOINTS_PATH: &str = "/api/analytics/checkpoints";
+const SPEND_LANE_DAILY_PATH: &str = "/api/analytics/spend/lane-daily";
 const CONTEXT_ALERTS_PATH: &str = "/api/analytics/context-alerts";
 const SUBSCRIPTIONS_PATH: &str = "/api/analytics/subscriptions";
 const TASKS_PATH: &str = "/api/analytics/tasks";
@@ -1298,6 +1300,7 @@ impl Viewer {
         let analytics = self.analytics.as_ref().ok_or_else(unavailable)?;
         match path {
             CHECKPOINTS_PATH => analytics.checkpoints(),
+            SPEND_LANE_DAILY_PATH => analytics.spend_lane_daily(),
             SUBSCRIPTIONS_PATH => analytics.subscriptions(),
             _ => analytics.completeness(),
         }
@@ -1375,6 +1378,7 @@ impl Viewer {
             if matches!(
                 path,
                 "/api/analytics/spend"
+                    | SPEND_LANE_DAILY_PATH
                     | SUBSCRIPTIONS_PATH
                     | "/api/analytics/completeness"
                     | CONTEXT_ALERTS_PATH

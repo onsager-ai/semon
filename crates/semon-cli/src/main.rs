@@ -26,6 +26,8 @@ mod analytics_snapshots;
 #[cfg(feature = "asi-query")]
 mod analytics_spend;
 #[cfg(feature = "asi-query")]
+mod analytics_spend_lane_daily;
+#[cfg(feature = "asi-query")]
 mod analytics_spend_snapshots;
 #[cfg(feature = "asi-query")]
 mod analytics_spend_window;

@@ -1197,14 +1197,14 @@ fn receiver_admits_only_read_bearers_and_picks_up_a_published_snapshot() {
         403
     );
 
-    for report in ["spend", "completeness", "subscriptions"] {
+    for report in ["spend", "spend/lane-daily", "completeness", "subscriptions"] {
         let path = format!("/api/analytics/{report}");
         for token in [None, Some(snapshot_token.trim())] {
             assert_eq!(receiver.request("GET", &path, local, token).status, 403);
         }
         let missing = receiver.request("GET", &path, local, credential);
         assert_eq!(missing.status, 503);
-        if matches!(report, "spend" | "subscriptions") {
+        if matches!(report, "spend" | "spend/lane-daily" | "subscriptions") {
             assert_eq!(missing.body["error"]["detail"], "snapshot_uninitialized");
         } else {
             assert_eq!(missing.body["error"]["code"], "capability_unavailable");
@@ -1245,6 +1245,7 @@ fn receiver_admits_only_read_bearers_and_picks_up_a_published_snapshot() {
             .arg(&cache)
             .arg("--machines")
             .arg(&dir)
+            .env_remove("SEMON_LANE_MAP")
             .output()
             .unwrap(),
     );
@@ -1311,6 +1312,22 @@ fn receiver_admits_only_read_bearers_and_picks_up_a_published_snapshot() {
         assert!(!headers.contains("cache-control: no-store"), "{headers}");
     }
     let root = cache.parent().unwrap().join("analytics-store");
+    let lane = receiver.request("GET", "/api/analytics/spend/lane-daily", local, credential);
+    assert_eq!(lane.status, 200, "{}", lane.body);
+    assert_eq!(lane.body["schema"], "semon-analytics-spend-lane-daily/v1");
+    assert_eq!(lane.body["lane_map_revision"], "unconfigured");
+    assert_eq!(lane.body["served_from"], "published_snapshot");
+    assert_eq!(lane.body["days"].as_array().unwrap().len(), 30);
+    assert!(
+        lane.headers
+            .to_ascii_lowercase()
+            .contains("cache-control: max-age=300")
+    );
+    let schema: Value = serde_json::from_str(include_str!(
+        "../../../docs/reference/schemas/analytics-spend-lane-daily-v1.schema.json"
+    ))
+    .unwrap();
+    assert_eq!(lane.body["schema"], schema["properties"]["schema"]["const"]);
     let today = root.join("analytics/published/spend/today-utc.json");
     let good = fs::read(&today).unwrap();
     fs::write(&today, b"{").unwrap();
