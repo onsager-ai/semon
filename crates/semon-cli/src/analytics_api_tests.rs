@@ -3957,6 +3957,35 @@ fn lane_daily_reconciles_raw_and_projected_spend() {
          WHERE session_uid = 'c' AND as_of = TIMESTAMP '2026-12-03 10:00:00';",
     )
     .unwrap();
+    // Priority usage is ineligible for the standard digest rates.
+    db.execute_batch(
+        "INSERT INTO dim_price SELECT p.* REPLACE ('claude-opus-5-5' AS model,
+             'claude-opus-5-5' AS model_alias, 'priority' AS service_tier,
+             TIMESTAMP '2026-12-03' AS valid_from, kind AS rate_kind, rate AS usd_per_unit)
+         FROM dim_price p CROSS JOIN (VALUES ('input', 4.0), ('cache_read', 2.5),
+             ('cache_write_5m', 6.0), ('cache_write_1h', 8.0), ('output', 25.0),
+             ('web_search_request', 0.125)) r(kind, rate)
+         WHERE p.model = 'codex-model';",
+    )
+    .unwrap();
+    for (table, predicate) in [
+        ("fact_step", "step_uid = 'unpriced'"),
+        ("agg_task_usage", "session_uid = 'k'"),
+        ("agg_usage_daily", "cache_unknown"),
+    ] {
+        db.execute_batch(&format!(
+            "UPDATE {table} SET model_key = 'claude-opus-5-5', model_alias = 'claude-opus-5-5',
+                 service_tier = 'priority', split_unknown = true, input_tokens = 1000000,
+                 output_tokens = 10000, cache_read_tokens = 100000, cache_write_5m_tokens = 500000,
+                 web_search_requests = 2 WHERE {predicate};"
+        ))
+        .unwrap();
+    }
+    db.execute_batch(
+        "UPDATE agg_task_usage SET tokens = 1610000 WHERE session_uid = 'k';
+         UPDATE agg_usage_daily SET tokens = 1610000 WHERE cache_unknown;",
+    )
+    .unwrap();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("lanes.json");
     let mut map = json!({
@@ -3989,6 +4018,12 @@ fn lane_daily_reconciles_raw_and_projected_spend() {
     assert_eq!(today["lanes"][0]["lane"], "example-primary");
     assert_eq!(today["lanes"][1]["lane"], "example-secondary");
     assert_eq!(today["lanes"][2]["lane"], "unassigned");
+    let range = json!([6.25, 12.75]);
+    // Both ends include $0.75 for output, observed reads and web fees.
+    let kiro = &today["lanes"][2]["cost"];
+    assert_eq!(kiro["cache_unknown_usd_range"], range);
+    assert_eq!(kiro["cache_unknown_tokens"], 1_610_000);
+    assert!(kiro["usd_est"].is_null());
 
     let spend = spend_request_at(
         SpendClock {
@@ -4013,6 +4048,11 @@ fn lane_daily_reconciles_raw_and_projected_spend() {
         &analytics_magpie::Billing::default(),
     )
     .unwrap();
+    let spend_today = &report["totals"]["today"];
+    assert_eq!(spend_today["cache_unknown_usd_range"], range);
+    assert_eq!(spend_today["cache_range_only_steps"], 1);
+    assert_eq!(spend_today["cache_range_only_tokens"], 1_610_000);
+    assert!(spend_today["cache_estimated_usd"].is_null());
     for (field, canonical) in [
         ("verified_metered_usd", "metered_exact_usd"),
         ("total_tokens", "total_tokens"),

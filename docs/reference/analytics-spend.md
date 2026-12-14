@@ -194,8 +194,11 @@ divides the previous seven completed UTC days' point by seven when available.
 `cache_unknown_usd_range` is drill-in metadata. Its lower and upper endpoints
 use the cheapest and most expensive available input rates, including cache
 writes. Both endpoints add observed output, cache reads, cache writes, and web
-fees. Standard digest token rates can cover missing catalog token charges for
-supported models. Web fees require a catalog rate. The endpoints cover only
+fees. Observed writes with an unknown TTL split use the cheaper of the 5-minute
+and 1-hour rates for the lower endpoint and the more expensive rate for the
+upper endpoint. Semon reports these writes as a range when both rates are available.
+Standard digest token rates can cover missing catalog token charges for
+eligible usage. Web fees require a catalog rate. The endpoints cover only
 usage with rates for all observed components and both endpoints, including usage
 with a point. Amounts are rounded to 12 decimal places. The range is null when
 no usage has both endpoints.
@@ -269,10 +272,11 @@ An explicitly configured lane map takes precedence. The pricing digest script
 also accepts `SEMON_PEERS_FILE`, with `--peers-file` taking precedence.
 
 `billing_headline` separates metered harness API costs, recorded monthly plans,
-and subscription usage valued at list rates. Cache-unknown usage stays outside
+and subscription usage valued at list rates. Kiro's cache-unknown usage is
+valued separately under `digest.kiro_range`. Cache-unknown usage stays outside
 the digest projection ratio. `digest.markdown_lines` shows the separate cache
-point and labels its backtest basis. `digest.kiro_range` holds detailed bounds. Its top drivers are the three
-highest-ranked `by_scope_model` rows, labelled with the observed repository,
+point and labels its backtest basis. Its top drivers are the three highest-ranked
+`by_scope_model` rows, labelled with the observed repository,
 workspace, or host when available, followed by the harness and model.
 
 Magpie usage and quotas share a 60-second cache. The receiver starts a

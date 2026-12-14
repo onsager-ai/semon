@@ -550,12 +550,12 @@ macro_rules! digest_cache_bound {
             ".read_rate * ",
             $input_factor,
             " / 1000000.0)
-                + CASE WHEN split_unknown AND cache_write_5m_tokens > 0 THEN
+                + CASE WHEN unsplit_write_tokens > 0 THEN
                     CASE WHEN ",
             $rates,
             "_write5 IS NOT NULL AND ",
             $rates,
-            "_write1 IS NOT NULL THEN cache_write_5m_tokens * ",
+            "_write1 IS NOT NULL THEN unsplit_write_tokens * ",
             $edge,
             "(",
             $rates,
@@ -617,8 +617,7 @@ macro_rules! spend_cache_band_ctes {
         coalesce(cache_rates[4], CASE WHEN lo.write1_rate <> 0 THEN lo.write1_rate END) AS lo_write1,
         coalesce(cache_rates[3], CASE WHEN hi.write5_rate <> 0 THEN hi.write5_rate END) AS hi_write5,
         coalesce(cache_rates[4], CASE WHEN hi.write1_rate <> 0 THEN hi.write1_rate END) AS hi_write1,
-        -- The parser stores unsplit writes in the 5m column. Both TTL rates
-        -- must exist to bound those writes.
+        -- Both TTL rates must exist to bound unsplit writes.
         CASE WHEN lo.model IS NOT NULL AND catalog_cache_low IS NULL THEN "#,
             digest_cache_bound!("lo", "low_input_factor", "least"),
             r#" END AS digest_low,

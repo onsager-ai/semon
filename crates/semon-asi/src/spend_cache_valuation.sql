@@ -20,8 +20,16 @@
     FROM cache_donors WHERE profile IS NOT NULL
 ), cache_valued AS (
     SELECT u.*,
-        cache_observed_usd[1] + cache_observed_usd[2] + cache_observed_usd[3]
+        -- The parser stores the unsplit quantity in the 5m column.
+        IF(split_unknown, cache_write_5m_tokens, 0) AS unsplit_write_tokens,
+        cache_observed_usd[1] + cache_observed_usd[2]
+            + IF(split_unknown, 0.0, cache_observed_usd[3])
             + cache_observed_usd[4] + cache_observed_usd[5] AS cache_fixed_usd,
+        CASE WHEN unsplit_write_tokens = 0 THEN [0.0, 0.0]
+             WHEN cache_rates[3] IS NOT NULL AND cache_rates[4] IS NOT NULL THEN [
+                 unsplit_write_tokens / 1000000.0 * least(cache_rates[3], cache_rates[4]),
+                 unsplit_write_tokens / 1000000.0 * greatest(cache_rates[3], cache_rates[4])
+             ] END AS catalog_unsplit_write_range,
         CASE WHEN cache_unknown AND NOT split_unknown
                   AND tokens > 0
              THEN cache_fixed_usd + CASE WHEN input_tokens = 0 THEN 0.0 ELSE input_tokens / 1000000.0 * (
@@ -33,13 +41,15 @@
         CASE WHEN isfinite(cache_estimate_raw) AND cache_estimate_raw >= 0 AND p.donor IS NOT NULL
              THEN cache_estimate_raw END AS cache_estimated_usd,
         CASE WHEN cache_estimated_usd IS NOT NULL THEN p.donor END AS cache_estimate_donor,
-        CASE WHEN cache_unknown AND NOT split_unknown AND (tokens > 0 OR web_search_requests > 0)
+        CASE WHEN cache_unknown AND (tokens > 0 OR web_search_requests > 0)
                   AND (input_tokens = 0 OR (cache_rates[1] IS NOT NULL AND cache_rates[2] IS NOT NULL))
-             THEN cache_fixed_usd + IF(input_tokens = 0, 0.0, input_tokens / 1000000.0 *
+             THEN cache_fixed_usd + catalog_unsplit_write_range[1]
+                  + IF(input_tokens = 0, 0.0, input_tokens / 1000000.0 *
                   least(cache_rates[1], cache_rates[2], cache_rates[3], cache_rates[4])) END AS catalog_cache_low,
-        CASE WHEN cache_unknown AND NOT split_unknown AND (tokens > 0 OR web_search_requests > 0)
+        CASE WHEN cache_unknown AND (tokens > 0 OR web_search_requests > 0)
                   AND (input_tokens = 0 OR (cache_rates[1] IS NOT NULL AND cache_rates[2] IS NOT NULL))
-             THEN cache_fixed_usd + IF(input_tokens = 0, 0.0, input_tokens / 1000000.0 *
+             THEN cache_fixed_usd + catalog_unsplit_write_range[2]
+                  + IF(input_tokens = 0, 0.0, input_tokens / 1000000.0 *
                   greatest(cache_rates[1], cache_rates[2], cache_rates[3], cache_rates[4])) END AS catalog_cache_high
     FROM cache_pricing_input u
     LEFT JOIN cache_profiles p ON u.cache_unknown AND u.model_key = p.model_key
