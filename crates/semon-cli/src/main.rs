@@ -584,7 +584,7 @@ fn parse_analytics_args(mut arguments: impl Iterator<Item = String>) -> Result<C
             parse_analytics_report_args(AnalyticsReport::Communication, arguments)
         }
         Some("export") => parse_export_args(arguments).map(Command::Export),
-        Some("migrate-v9-to-v10") => parse_migration_args(arguments),
+        Some("migrate-v9-to-v11") => parse_migration_args(arguments),
         Some("reset") => parse_reset_args(arguments).map(Command::Reset),
         _ => Err(analytics_usage()),
     }
@@ -2029,7 +2029,7 @@ fn run(command: Command) -> Result<(), String> {
             let (version, rates) = semon_sessions::pricing::current_normalized_rates();
             let rates =
                 semon_sessions::pricing::to_asi_prices(rates).map_err(|error| error.to_string())?;
-            let result = semon_asi::migrate::migrate_v9_to_v10(
+            let result = semon_asi::migrate::migrate_v9_to_v11(
                 &from,
                 &to,
                 custody.as_deref(),
@@ -3772,13 +3772,13 @@ fn analytics_usage() -> String {
      --thermal-sensor PATH|auto pauses work when hot or unreadable. --thermal-pause-c C (default 75) and --thermal-resume-c C (default 65) require a sensor and resume below pause.\n\
      \n\
      Usage: semon analytics materialize --t3-db PATH [--machines DIR [--no-local] [--exclude-machine NAME ...]] [--lock-wait-secs SECS] [--cache PATH]\n\
-     Publishes local and optionally received T3 metadata for hourly owner interactions, historical waits, and runs.\n\
+     Publishes local and optionally received T3 metadata for hourly owner interactions, historical waits, runs, and delegation lineage.\n\
      \n\
      Usage: semon analytics materialize --antigravity-conversations DIR --t3-db PATH --t3-provider-instance ID [--t3-provider-instance ID ...] [--t3-executed-model-writer SHA] [--antigravity-transcript-account DIR [--antigravity-transcript-conversation ID]] [--lock-wait-secs SECS] [--cache PATH]\n\
      Publishes one origin-local managed Antigravity metadata snapshot. Pass the complete set of provider instances for the snapshot.\n\
      \n\
-     Usage: semon analytics migrate-v9-to-v10 --from V9_STORE --to V10_STORE [--custody-v5 BUNDLE] [--namespace NAMESPACE]\n\
-     Builds an ASI v10 store in an empty destination from v9 Parquet.\n\
+     Usage: semon analytics migrate-v9-to-v11 --from V9_STORE --to V11_STORE [--custody-v5 BUNDLE] [--namespace NAMESPACE]\n\
+     Builds an ASI v11 store in an empty destination from v9 Parquet.\n\
      \n\
      semon analytics refresh-rollups [--cache PATH]\n\
      semon analytics publish-prices [--cache PATH] [--lock-wait-secs SECS] [--custody-bundle DIR]\n\
@@ -3836,8 +3836,8 @@ fn usage() -> String {
          Explicitly admits native logs and materializes analytics from the selected Event Index warehouses. Nothing starts this writer by default.\n\
          Batch limits default to 64 sessions and 8192 steps; an oversize session stays whole. Limits are positive and at most min(usize::MAX, i64::MAX).\n\
          \n\
-         Usage: semon analytics migrate-v9-to-v10 --from V9_STORE --to V10_STORE [--custody-v5 BUNDLE] [--namespace NAMESPACE]\n\
-         Builds an ASI v10 store in an empty destination from v9 Parquet.\n\
+         Usage: semon analytics migrate-v9-to-v11 --from V9_STORE --to V11_STORE [--custody-v5 BUNDLE] [--namespace NAMESPACE]\n\
+         Builds an ASI v11 store in an empty destination from v9 Parquet.\n\
          \n\
          Usage: semon analytics coverage [--cache PATH] [--codex-home DIR] [--json]\n\
          Usage: semon analytics eval-extractor --extractor eta --t3-db PATH --ids FILE [--json]\n\

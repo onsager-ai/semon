@@ -32,6 +32,11 @@ fn materialize(home: &fixture::Fixture, t3_db: Option<&Path>) {
 
 #[cfg(feature = "asi-query")]
 fn query(home: &fixture::Fixture, sql: &str) -> Value {
+    query_with_params(home, sql, &json!([]))
+}
+
+#[cfg(feature = "asi-query")]
+fn query_with_params(home: &fixture::Fixture, sql: &str, params: &Value) -> Value {
     let output = home
         .command(env!("CARGO_BIN_EXE_semon"))
         .args([
@@ -39,6 +44,8 @@ fn query(home: &fixture::Fixture, sql: &str) -> Value {
             "sql",
             "--query",
             sql,
+            "--params",
+            &params.to_string(),
             "--timeout-ms",
             "10000",
             "--cache",
@@ -54,7 +61,7 @@ fn query(home: &fixture::Fixture, sql: &str) -> Value {
     );
     assert!(!stdout.contains(PRIVATE));
     let report: Value = serde_json::from_str(&stdout).unwrap();
-    assert_eq!(report["asi_schema_version"], 10);
+    assert_eq!(report["asi_schema_version"], 11);
     report["rows"].clone()
 }
 
@@ -604,7 +611,7 @@ fn t3_materialization_combines_three_hosts_and_only_replaces_changed_snapshots()
         semon_asi::read_manifest(&store).unwrap().unwrap()
     };
     let first = materialize();
-    assert_eq!(first.schema_version, 10);
+    assert_eq!(first.schema_version, 11);
     assert_eq!(first.files_of("fact_t3_owner_interaction_hour").count(), 6);
     assert_eq!(
         query(
@@ -668,8 +675,8 @@ fn standalone_t3_materialization_updates_private_sidecar_without_parquet_churn()
     let root = home.root.join("state/analytics-store");
     let file = root.join("local-t3-telemetry.json");
     let first = semon_asi::read_manifest(&root).unwrap().unwrap();
-    assert_eq!(semon_asi::schema::ASI_SCHEMA_VERSION, 10);
-    assert_eq!(first.schema_version, 10);
+    assert_eq!(semon_asi::schema::ASI_SCHEMA_VERSION, 11);
+    assert_eq!(first.schema_version, 11);
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -767,4 +774,381 @@ fn eval_extractor_returns_only_structured_predictions_in_default_builds() {
     assert_eq!(result["missingIds"].as_array().unwrap().len(), 201);
     assert_eq!(result["missingIds"][0], "missing-0");
     assert_eq!(result["missingIds"][200], "missing-200");
+}
+
+#[cfg(feature = "asi-query")]
+#[test]
+fn t3_delegation_keeps_exact_dispatch_and_retry_keys_in_published_rows() {
+    let home = fixture::Fixture::new();
+    home.write("empty-proc/sys/kernel/hostname", b"host-b\n");
+    let path = home.root.join("native-t3.sqlite");
+    let source = Connection::open(&path).unwrap();
+    source.execute_batch(SCHEMA).unwrap();
+    materialize(&home, Some(&path));
+    assert_eq!(
+        query(&home, "SELECT lineage_coverage FROM dim_t3_lineage_source"),
+        json!([["unsupported"]])
+    );
+
+    source
+        .execute_batch(include_str!(
+            "../../../tests/fixtures/compatibility/t3-delegation.sql"
+        ))
+        .unwrap();
+    let snapshot = semon_sessions::read_t3_telemetry(&path, None, false).unwrap();
+    assert!(
+        !serde_json::to_string(&snapshot.lineage)
+            .unwrap()
+            .contains(PRIVATE)
+    );
+    let payload = semon_push::wire::T3TelemetryPush {
+        version: semon_push::wire::T3_TELEMETRY_VERSION,
+        observed_at_ms: 1,
+        snapshot,
+    };
+    let mut wire: semon_push::wire::T3TelemetryPush =
+        serde_json::from_slice(&serde_json::to_vec(&payload).unwrap()).unwrap();
+    assert!(wire.validate().is_ok());
+    use semon_asi::projection::t3::{LineageCoverage, Snapshot};
+    use semon_sessions::t3_sidecar::trim_snapshot_to_bytes;
+
+    // The nested dispatch has a single observation. Other dispatches' verified
+    // observations cannot satisfy it, even while all base rows are present.
+    wire.snapshot
+        .lineage
+        .child_runs
+        .retain(|run| run.delegate_id.as_deref() != Some("delegate-nested"));
+    assert_eq!(wire.validate(), Err("invalid T3 delegation lineage"));
+    let missing_observation = wire.snapshot.clone();
+
+    wire.snapshot = payload.snapshot.clone();
+    wire.snapshot
+        .lineage
+        .child_runs
+        .retain(|run| run.child_run_id != "run-claude-retry");
+    assert!(wire.validate().is_ok());
+
+    wire.snapshot = payload.snapshot.clone();
+    let duplicate = wire.snapshot.lineage.child_runs[0].clone();
+    wire.snapshot.lineage.child_runs.push(duplicate);
+    assert_eq!(wire.validate(), Err("invalid T3 delegation lineage"));
+
+    let mut nested = payload.snapshot.clone();
+    nested
+        .lineage
+        .dispatches
+        .retain(|dispatch| dispatch.delegate_id == "delegate-nested");
+    nested
+        .lineage
+        .child_runs
+        .retain(|run| run.delegate_id.as_deref() == Some("delegate-nested"));
+    wire.snapshot = nested.clone();
+    assert!(wire.validate().is_ok());
+
+    for thread_id in ["thread-claude", "thread-ag"] {
+        wire.snapshot = nested.clone();
+        wire.snapshot
+            .threads
+            .retain(|row| row.thread_id != thread_id);
+        assert_eq!(
+            wire.validate(),
+            Err("invalid T3 delegation lineage"),
+            "{thread_id}"
+        );
+    }
+    for run_id in ["run-claude-retry", "run-ag"] {
+        wire.snapshot = nested.clone();
+        wire.snapshot.runs.retain(|row| row.run_id != run_id);
+        assert_eq!(
+            wire.validate(),
+            Err("invalid T3 delegation lineage"),
+            "{run_id}"
+        );
+
+        wire.snapshot = nested.clone();
+        wire.snapshot
+            .runs
+            .iter_mut()
+            .find(|row| row.run_id == run_id)
+            .unwrap()
+            .thread_id = "thread-codex".into();
+        assert_eq!(
+            wire.validate(),
+            Err("invalid T3 delegation lineage"),
+            "{run_id}"
+        );
+    }
+    wire.snapshot = nested;
+    let observation = &mut wire.snapshot.lineage.child_runs[0];
+    observation.child_thread_id = "thread-codex".into();
+    observation.child_run_id = "run-codex".into();
+    assert_eq!(wire.validate(), Err("invalid T3 delegation lineage"));
+
+    let base = Snapshot {
+        lineage: Default::default(),
+        ..payload.snapshot.clone()
+    };
+    let budget = serde_json::to_vec(&base).unwrap().len() + 128;
+    assert!(serde_json::to_vec(&payload.snapshot).unwrap().len() > budget);
+    let trimmed = trim_snapshot_to_bytes(payload.snapshot.clone(), budget).unwrap();
+    assert!(serde_json::to_vec(&trimmed).unwrap().len() <= budget);
+    assert_eq!(trimmed.lineage.coverage, LineageCoverage::OmittedForSize);
+    assert!(trimmed.lineage.dispatches.is_empty());
+    assert!(trimmed.lineage.child_runs.is_empty());
+    assert_eq!(trimmed.threads.len(), base.threads.len());
+    assert_eq!(trimmed.runs.len(), base.runs.len());
+    assert!(!trimmed.runs_truncated);
+    wire.snapshot = trimmed;
+    assert!(wire.validate().is_ok());
+
+    let budget = serde_json::to_vec(&payload.snapshot).unwrap().len() + 128;
+    let mut padded = payload.snapshot.clone();
+    padded
+        .threads
+        .iter_mut()
+        .find(|row| row.thread_id == "thread-ag")
+        .unwrap()
+        .project_title = Some("x".repeat(budget));
+    wire.snapshot = trim_snapshot_to_bytes(padded, budget).unwrap();
+    assert_eq!(
+        wire.snapshot.lineage.coverage,
+        LineageCoverage::OmittedForSize
+    );
+    assert_eq!(wire.snapshot.threads.len(), base.threads.len() - 1);
+    assert_eq!(wire.snapshot.runs.len(), base.runs.len());
+    assert!(!wire.snapshot.runs_truncated);
+    assert!(wire.validate().is_ok());
+
+    let mut padded = payload.snapshot.clone();
+    let mut unrelated = padded.runs[0].clone();
+    unrelated.run_id = "oversized-unrelated-run".into();
+    let budget = serde_json::to_vec(&padded).unwrap().len() + 128;
+    unrelated.selected_model = Some("x".repeat(budget));
+    padded.runs.push(unrelated);
+    let trimmed = trim_snapshot_to_bytes(padded, budget).unwrap();
+    assert!(serde_json::to_vec(&trimmed).unwrap().len() <= budget);
+    assert_eq!(trimmed.lineage, payload.snapshot.lineage);
+    assert!(trimmed.runs_truncated);
+    wire.snapshot = trimmed;
+    assert!(wire.validate().is_ok());
+
+    materialize(&home, Some(&path));
+    {
+        let root = home.root.join("state/analytics-store");
+        let mut store = semon_asi::Store::open(&root).unwrap();
+        let last_good = store.manifest().clone();
+        let enrollment = last_good.t3_snapshots["host-b"].enrollment_id.as_deref();
+        let mut missing_endpoint = payload.snapshot.clone();
+        missing_endpoint.runs.retain(|run| run.run_id != "run-ag");
+        for snapshot in [missing_observation, missing_endpoint] {
+            let error = semon_asi::publish::publish_t3_snapshot(
+                &mut store,
+                "host-b",
+                enrollment,
+                snapshot,
+                Default::default(),
+            )
+            .unwrap_err();
+            assert!(matches!(
+                error,
+                semon_asi::Error::Invalid(message) if message == "invalid T3 delegation lineage"
+            ));
+            assert_eq!(store.manifest(), &last_good);
+            assert_eq!(
+                semon_asi::read_manifest(&root).unwrap(),
+                Some(last_good.clone())
+            );
+        }
+    }
+    assert_eq!(
+        query(&home, "SELECT lineage_coverage FROM dim_t3_lineage_source"),
+        json!([["supported"]])
+    );
+    assert_eq!(
+        query(
+            &home,
+            "SELECT delegate_id, parent_run_id, parent_node_id, ambiguity_reason
+             FROM fact_t3_delegation WHERE machine_key = 'host-b' ORDER BY delegate_id"
+        ),
+        json!([
+            [
+                "delegate-ambiguous",
+                "run-codex",
+                "root-codex",
+                "child_run_unmatched"
+            ],
+            ["delegate-first", "run-codex", "root-codex", null],
+            [
+                "delegate-missing",
+                "run-claude",
+                "wrong-node",
+                "parent_run_unmatched"
+            ],
+            [
+                "delegate-nested",
+                "run-claude-retry",
+                "root-claude-retry",
+                null
+            ],
+            [
+                "delegate-remote",
+                "run-codex",
+                "root-codex",
+                "remote_origin_unmapped"
+            ],
+            [
+                "delegate-remote-old",
+                "run-codex",
+                "root-codex",
+                "remote_run_missing"
+            ]
+        ])
+    );
+    assert_eq!(
+        query(
+            &home,
+            "SELECT delegate_id, child_run_id, evidence, ambiguity_reason
+             FROM fact_t3_delegation_run WHERE machine_key = 'host-b' ORDER BY child_run_id"
+        ),
+        json!([
+            ["delegate-nested", "run-ag", "delegated_task_id", null],
+            ["delegate-first", "run-claude", "spawn_transfer", null],
+            ["delegate-first", "run-claude-retry", "continuation", null],
+            [null, "run-cycle-one", null, "cyclic_run_continuation"],
+            [null, "run-cycle-two", null, "cyclic_run_continuation"],
+            [null, "run-orphan", null, "delegate_unmatched"]
+        ])
+    );
+    assert_eq!(
+        query(
+            &home,
+            "SELECT remote_environment_id, remote_thread_id, remote_run_id
+             FROM fact_t3_delegation WHERE delegate_id = 'delegate-remote'"
+        ),
+        json!([["env-fixture", "thread-custom", "run-custom"]])
+    );
+
+    let remote_query = include_str!("../../../docs/reference/t3-delegation.md")
+        .split_once("```sql\n")
+        .unwrap()
+        .1
+        .split_once("\n```")
+        .unwrap()
+        .0;
+    let remote = |machine| {
+        query_with_params(
+            &home,
+            remote_query,
+            &json!(["host-b", "env-fixture", machine]),
+        )
+    };
+    assert_eq!(remote("host-b")[0][1], Value::Null);
+    assert_eq!(remote("host-b")[0][5], "remote_origin_unmapped");
+    assert_eq!(
+        remote("host-remote")[0][5],
+        "remote_run_coverage_incomplete"
+    );
+
+    let mut other = payload.snapshot;
+    other.lineage = Default::default();
+    let publish_destination = |snapshot: Snapshot| {
+        let mut store = semon_asi::Store::open(&home.root.join("state/analytics-store")).unwrap();
+        semon_asi::publish::publish_t3_snapshot(
+            &mut store,
+            "host-remote",
+            None,
+            snapshot,
+            Default::default(),
+        )
+        .unwrap();
+    };
+    let budget = serde_json::to_vec(&other).unwrap().len() + 128;
+    for (omit_thread, omit_run, reason) in [
+        (true, false, "remote_thread_coverage_incomplete"),
+        (true, true, "remote_thread_coverage_incomplete"),
+        (false, true, "remote_run_coverage_incomplete"),
+    ] {
+        let mut destination = other.clone();
+        if omit_thread {
+            destination
+                .threads
+                .iter_mut()
+                .find(|row| row.thread_id == "thread-custom")
+                .unwrap()
+                .project_title = Some("x".repeat(budget));
+        }
+        if omit_run {
+            destination
+                .runs
+                .iter_mut()
+                .find(|row| row.run_id == "run-custom")
+                .unwrap()
+                .selected_model = Some("x".repeat(budget));
+        }
+        let trimmed = trim_snapshot_to_bytes(destination, budget).unwrap();
+        assert_eq!(
+            trimmed.threads.len(),
+            other.threads.len() - usize::from(omit_thread)
+        );
+        assert_eq!(trimmed.runs.len(), other.runs.len() - usize::from(omit_run));
+        assert_eq!(trimmed.runs_truncated, omit_run);
+        publish_destination(trimmed);
+        let mapped = remote("host-remote");
+        assert_eq!(mapped[0][1], Value::Null);
+        assert_eq!(mapped[0][5], reason);
+    }
+
+    for (thread_id, run_id) in [
+        ("thread-codex", "run-custom"),
+        ("thread-custom", "different-run"),
+    ] {
+        let mut destination = other.clone();
+        let run = destination
+            .runs
+            .iter_mut()
+            .find(|run| run.run_id == "run-custom")
+            .unwrap();
+        run.thread_id = thread_id.into();
+        run.run_id = run_id.into();
+        publish_destination(destination);
+        let mapped = remote("host-remote");
+        assert_eq!(mapped[0][1], Value::Null);
+        assert_eq!(mapped[0][5], "remote_run_unmatched");
+    }
+
+    other.runs_truncated = true;
+    publish_destination(other);
+    let mapped = remote("host-remote");
+    assert_eq!(mapped[0][0], "delegate-remote");
+    assert_eq!(mapped[0][1], "host-remote");
+    assert_eq!(mapped[0][5], Value::Null);
+    assert_eq!(mapped[1][1], Value::Null);
+    assert_eq!(mapped[1][5], "remote_run_missing");
+
+    for params in [
+        json!(["host-b", "wrong-environment", "host-remote"]),
+        json!(["host-b", null, "host-remote"]),
+        json!(["host-b", "env-fixture", null]),
+    ] {
+        let mapped = query_with_params(&home, remote_query, &params);
+        assert_eq!(mapped[0][1], Value::Null);
+        assert_eq!(mapped[0][5], "remote_origin_unmapped");
+    }
+
+    // A change only in the native subagent table must invalidate the publish digest.
+    source
+        .execute_batch(
+            "UPDATE orchestration_v2_projection_subagents
+                SET status = 'completed', completed_at = '2026-12-01T03:00:00Z'
+              WHERE subagent_id = 'delegate-remote'",
+        )
+        .unwrap();
+    materialize(&home, Some(&path));
+    assert_eq!(
+        query(
+            &home,
+            "SELECT status FROM fact_t3_delegation WHERE delegate_id = 'delegate-remote'"
+        ),
+        json!([["completed"]])
+    );
 }

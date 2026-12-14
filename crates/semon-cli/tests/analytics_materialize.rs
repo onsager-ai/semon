@@ -1540,7 +1540,7 @@ fn local_namespace_matches_even_an_existing_manifest_without_origin_identities()
     let path = store.join("analytics/manifest.json");
     let mut manifest: serde_json::Value =
         serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    assert_eq!(manifest["schema_version"], 10);
+    assert_eq!(manifest["schema_version"], 11);
     manifest
         .as_object_mut()
         .unwrap()
@@ -3437,7 +3437,7 @@ fn migration_command_refuses_overlapping_store_roots() {
     let store = fixture.root.join("store");
     fs::create_dir(&store).unwrap();
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_semon"))
-        .args(["analytics", "migrate-v9-to-v10", "--from"])
+        .args(["analytics", "migrate-v9-to-v11", "--from"])
         .arg(&store)
         .arg("--to")
         .arg(store.join("nested"))

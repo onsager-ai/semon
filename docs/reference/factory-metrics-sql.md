@@ -1,10 +1,10 @@
 # Factory digest SQL
 
-Run these queries against the ASI v10 store on each T3 origin after
+Run these queries against the ASI v11 store on each T3 origin after
 `semon analytics materialize --t3-db PATH`. Pass a SQL block to
 `semon query sql --query '…'` or save it as a file and run
 `semon query sql --query "$(cat query.sql)"`. Check `truncated` in the
-response and use `--limit` if needed.
+response and use `--limit` if needed. [T3 delegation lineage](t3-delegation.md) provides exact dispatch and child-run keys.
 
 A lane is a T3 thread family identified by `(machine_key, root_thread_id)`.
 Join T3 facts to threads on both `machine_key` and `thread_id`. Use the root

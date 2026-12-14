@@ -555,7 +555,7 @@ fn one_daemon_runs_all_three_legs_and_t3_pushes_use_the_received_only_path() {
     daemon.wait_for(SESSIONS_FINISHED);
     let root = home.root.join("state/analytics-store");
     let manifest = semon_asi::read_manifest(&root).unwrap().unwrap();
-    assert_eq!(manifest.schema_version, 10);
+    assert_eq!(manifest.schema_version, 11);
     assert!(
         semon_asi::read_live_map(&root, &manifest)
             .unwrap()

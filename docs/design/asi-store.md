@@ -394,7 +394,7 @@ tables.
     checkpoints, the durable revision, and machine identities along with the
     files. A publication fsyncs its files before atomically replacing the root
     manifest, then fsyncs the directory.
-  - `semon analytics migrate-v9-to-v10 --from V9_STORE --to V10_STORE` seeds
+  - `semon analytics migrate-v9-to-v11 --from V9_STORE --to V11_STORE` seeds
     an empty sibling store directly from v9 Parquet. It processes the newest
     dates first, preserves native input positions, and backs up durable
     labels. It moves v9 session coverage to `dim_session` and selects the
@@ -406,13 +406,13 @@ tables.
     It writes a catalog Parquet file and replaces the root manifest. Materialize
     synchronizes the active catalog on startup. Watch mode picks up changes
     to the cache independently of session publication.
-  - Spend and completeness use two derived files in the same v10 snapshot.
+  - Spend and completeness use two derived files in the same v11 snapshot.
     `agg_usage_daily` stores billing quantities by UTC date and pricing
     selector. `agg_activity_daily` stores activity and source-observation
     maxima by date, machine, harness and provider. A publish refreshes dates
     whose live maps or session labels change and carries forward clean rows.
     Compaction keeps the live map generation and needs no rollup refresh.
-    `semon analytics refresh-rollups [--cache PATH]` backfills a v10 store
+    `semon analytics refresh-rollups [--cache PATH]` backfills a v11 store
     directly from its current Parquet facts. Materialization and v9 migration
     also populate the derived files.
   - Task attribution reads `agg_task_usage`, with one live-resolved Parquet

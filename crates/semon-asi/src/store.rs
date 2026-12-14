@@ -1219,7 +1219,7 @@ impl<C: Clock> Store<C> {
         &mut self,
         machine: &str,
         checkpoint: T3SnapshotCheckpoint,
-        tables: [(&'static Table, Vec<crate::Row>); 5],
+        tables: [(&'static Table, Vec<crate::Row>); 8],
         source_checkpoints: SourceCheckpoints,
         versions: Versions,
     ) -> Result<u64> {
@@ -2339,7 +2339,7 @@ fn decode_manifest(bytes: &[u8]) -> Result<Manifest> {
         .and_then(serde_json::Value::as_u64);
     if version != Some(u64::from(ASI_SCHEMA_VERSION)) {
         return Err(Error::invalid(format!(
-            "analytics schema version {version:?} is not {ASI_SCHEMA_VERSION}; use semon analytics migrate-v9-to-v10 for a v9 store"
+            "analytics schema version {version:?} is not {ASI_SCHEMA_VERSION}; use semon analytics migrate-v9-to-v11 for a v9 store"
         )));
     }
     let manifest: Manifest = serde_json::from_value(value)?;
@@ -2954,7 +2954,7 @@ mod tests {
         let analytics = dir.path().join(ANALYTICS_DIR);
         fs::create_dir(&analytics).unwrap();
         let manifest = serde_json::to_value(Manifest::empty()).unwrap();
-        assert_eq!(manifest["schema_version"], 10);
+        assert_eq!(manifest["schema_version"], 11);
         assert!(manifest.get("source_checkpoints").is_none());
         fs::write(analytics.join(MANIFEST_FILE), manifest.to_string()).unwrap();
         let (loaded, _) = read_manifest_with_mtime(dir.path()).unwrap().unwrap();

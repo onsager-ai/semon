@@ -10,7 +10,8 @@ use std::{
 
 use chrono::{DateTime, NaiveDate, Utc};
 use semon_asi::projection::t3::{
-    EtaExtract, InteractionHour, PromptTriageEntry, Run, Snapshot, Thread, Wait, WbMessage,
+    EtaExtract, InteractionHour, Lineage, LineageCoverage, PromptTriageEntry, Run, Snapshot,
+    Thread, Wait, WbMessage,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
@@ -128,6 +129,7 @@ pub fn trim_snapshot_to_bytes(
         return Ok(snapshot);
     }
     let open = open_message_ids(&snapshot.wb_messages);
+    let run_count = snapshot.runs.len();
     let mut rows = Vec::new();
     rows.extend(snapshot.wb_messages.into_iter().map(ReportRow::Message));
     rows.extend(snapshot.eta_extracts.into_iter().map(ReportRow::Eta));
@@ -137,19 +139,49 @@ pub fn trim_snapshot_to_bytes(
     rows.extend(snapshot.waits.into_iter().map(ReportRow::Wait));
     rows.extend(snapshot.runs.into_iter().map(ReportRow::Run));
     rows.sort_by_key(|row| row.priority(&open));
-    let mut trimmed = Snapshot::default();
-    // Reserve punctuation per row and all three optional array keys.
-    let overhead = serde_json::to_vec(&trimmed)?.len()
-        + r#","wb_messages":[],"eta_extracts":[],"prompt_triage":[]"#.len();
+    let has_lineage =
+        !snapshot.lineage.dispatches.is_empty() || !snapshot.lineage.child_runs.is_empty();
+    let base = Snapshot {
+        lineage: snapshot.lineage,
+        ..Snapshot::default()
+    };
+    let mut trimmed = fit_rows(base, &rows, max_bytes)?;
+    if has_lineage
+        && (!trimmed.lineage.is_valid(&trimmed.threads, &trimmed.runs)
+            || serde_json::to_vec(&trimmed)?.len() > max_bytes)
+    {
+        trimmed = fit_rows(
+            Snapshot {
+                lineage: Lineage {
+                    coverage: LineageCoverage::OmittedForSize,
+                    ..Lineage::default()
+                },
+                ..Snapshot::default()
+            },
+            &rows,
+            max_bytes,
+        )?;
+    }
+    trimmed.runs_truncated = snapshot.runs_truncated || trimmed.runs.len() < run_count;
+    Ok(trimmed)
+}
+
+fn fit_rows(
+    mut snapshot: Snapshot,
+    rows: &[ReportRow],
+    max_bytes: usize,
+) -> serde_json::Result<Snapshot> {
+    let optional_keys = r#","wb_messages":[],"eta_extracts":[],"prompt_triage":[]"#.len();
+    let overhead = serde_json::to_vec(&snapshot)?.len() + optional_keys;
     let mut remaining = max_bytes.saturating_sub(overhead);
     for row in rows {
         let size = row.bytes()?.len() + 1;
         if size <= remaining {
-            row.append_to(&mut trimmed);
+            row.append_to(&mut snapshot);
             remaining -= size;
         }
     }
-    Ok(trimmed)
+    Ok(snapshot)
 }
 
 enum ReportRow {
@@ -197,15 +229,15 @@ impl ReportRow {
         }
     }
 
-    fn append_to(self, snapshot: &mut Snapshot) {
+    fn append_to(&self, snapshot: &mut Snapshot) {
         match self {
-            Self::Message(row) => snapshot.wb_messages.push(row),
-            Self::Eta(row) => snapshot.eta_extracts.push(row),
-            Self::Triage(row) => snapshot.prompt_triage.push(row),
-            Self::Thread(row) => snapshot.threads.push(row),
-            Self::Hour(row) => snapshot.interactions.push(row),
-            Self::Wait(row) => snapshot.waits.push(row),
-            Self::Run(row) => snapshot.runs.push(row),
+            Self::Message(row) => snapshot.wb_messages.push(row.clone()),
+            Self::Eta(row) => snapshot.eta_extracts.push(row.clone()),
+            Self::Triage(row) => snapshot.prompt_triage.push(row.clone()),
+            Self::Thread(row) => snapshot.threads.push(row.clone()),
+            Self::Hour(row) => snapshot.interactions.push(row.clone()),
+            Self::Wait(row) => snapshot.waits.push(row.clone()),
+            Self::Run(row) => snapshot.runs.push(row.clone()),
         }
     }
 }

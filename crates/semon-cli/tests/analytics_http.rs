@@ -381,7 +381,7 @@ fn task_and_communication_reports_join_three_body_free_hosts() {
         publish_t3_snapshot(&mut store, host, None, snapshot, versions.clone()).unwrap();
     }
     publish_t3_snapshot(&mut store, &local_host, None, local, versions).unwrap();
-    assert_eq!(ASI_SCHEMA_VERSION, 10);
+    assert_eq!(ASI_SCHEMA_VERSION, 11);
     let generation = store.manifest().generation.to_string();
     drop(store);
 
@@ -395,7 +395,7 @@ fn task_and_communication_reports_join_three_body_free_hosts() {
         {"task_index":1, "host":local_host, "family":"manager", "opened":usage_time+10_000, "ended":usage_time+20_000},
     ]).to_string()), json!("[]"), json!("2026-10-03"), json!("2026-10-03")];
     let spend = semon_asi::query::run(Path::new(SEMON), &root, &query).unwrap();
-    assert_eq!(spend.asi_schema_version, 10);
+    assert_eq!(spend.asi_schema_version, 11);
     assert_eq!(spend.rows.len(), 2);
     assert_eq!(spend.rows[0][1], 8);
     assert_eq!(spend.rows[1][1], 0);
@@ -413,7 +413,7 @@ fn task_and_communication_reports_join_three_body_free_hosts() {
         Value::Null,
     ];
     let communication = semon_asi::query::run(Path::new(SEMON), &root, &query).unwrap();
-    assert_eq!(communication.asi_schema_version, 10);
+    assert_eq!(communication.asi_schema_version, 11);
     assert!(!communication.rows.is_empty());
 
     home.write(
@@ -1600,7 +1600,7 @@ fn owner_interactions_reports_three_v9_hosts_and_filters_a_utc_window() {
         publish_t3_snapshot(&mut store, host, None, snapshot, versions.clone()).unwrap();
     }
     let manifest = store.manifest();
-    assert_eq!(ASI_SCHEMA_VERSION, 10);
+    assert_eq!(ASI_SCHEMA_VERSION, 11);
     assert_eq!(manifest.schema_version, ASI_SCHEMA_VERSION);
     let snapshot = format!("gen-{}", manifest.generation);
     drop(store);
