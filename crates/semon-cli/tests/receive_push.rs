@@ -1236,6 +1236,109 @@ fn http_method(url: &str, method: &str, path: &str, headers: &str, body: &str) -
     reply
 }
 
+#[cfg(feature = "asi-query")]
+#[test]
+fn receiver_codex_quota_serves_only_the_selected_enrolled_source() {
+    use semon_asi::{Clock, SystemClock, antigravity_telemetry::Timestamp};
+    use semon_push::{receiver::Receiver, wire};
+    use semon_sessions::{Options, ReceivedMachines};
+
+    const MACHINE: &str = "machine-6754a9c1e83f27b4";
+    const UNENROLLED: &str = "machine-aaaaaaaaaaaaaaaa";
+    const QUOTA: &str = "/api/analytics/codex-quota";
+
+    let mut fixture = Fixture::new();
+    let receiver_dir = fixture.dir();
+    pair_fixture(&receiver_dir);
+    fs::create_dir_all(receiver_dir.join("machines").join(UNENROLLED)).unwrap();
+    let observed = SystemClock.now_ms();
+    let timestamp = String::from(Timestamp::from_ms(observed));
+    let rollout = [
+        line(json!({"timestamp":timestamp,"type":"session_meta",
+            "payload":{"id":"cx","cwd":"/work/app","originator":"codex_exec","thread_source":"user"}})),
+        line(json!({"timestamp":timestamp,"type":"event_msg","payload":{
+            "type":"token_count","rate_limits":{
+                "primary":{"window_minutes":300,"resets_in_seconds":1800},
+                "secondary":{"window_minutes":10080,"used_percent":27.5,"resets_in_seconds":3600}
+            }
+        }})),
+    ].concat();
+    let seeded = Receiver::new(&receiver_dir).unwrap().append(
+        MACHINE,
+        &wire::Append {
+            relocation: None,
+            generation: Some("a".repeat(32)),
+            root: "codex".into(),
+            path: ROLLOUT.strip_prefix("codex/").unwrap().into(),
+            redactor_version: semon_push::redact::VERSION,
+            offset: 0,
+            head_sha256: wire::head_sha256(rollout.as_bytes()),
+            bytes: wire::base64_encode(rollout.as_bytes()),
+            replace: false,
+        },
+    );
+    assert_eq!(seeded.status, 200, "{seeded:?}");
+
+    let options = Options {
+        cache: fixture.path("receiver-state/index.json"),
+        all: true,
+        ..Options::default()
+    };
+    let sources = ReceivedMachines::new(&receiver_dir, &options)
+        .analytics_sources()
+        .unwrap();
+    let [source] = sources.as_slice() else {
+        panic!("expected one enrolled source");
+    };
+    assert_eq!(source.id, MACHINE);
+    semon_sessions::collect(&source.options, &source.id).unwrap();
+
+    let (read_token, _) =
+        semon_push::read_token::create(&receiver_dir, semon_push::simple_pair::now().unwrap())
+            .unwrap();
+    let bearer = format!("Authorization: Bearer {}\r\n", read_token.expose());
+    let url = fixture.start_receiver_with(&["--cache", options.cache.to_str().unwrap()]);
+    let route = format!("{QUOTA}?source_key={MACHINE}");
+    for headers in ["", "Authorization: Bearer invalid\r\n"] {
+        let response = http(&url, &route, headers, None);
+        assert!(response.starts_with("HTTP/1.1 403"), "{response}");
+    }
+    let response = http(&url, &route, &bearer, None);
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    let (headers, body) = response.split_once("\r\n\r\n").unwrap();
+    assert!(
+        headers
+            .lines()
+            .any(|line| line.eq_ignore_ascii_case("Cache-Control: no-store"))
+    );
+    let body: serde_json::Value = serde_json::from_str(body).unwrap();
+    assert_eq!(
+        body,
+        json!({
+            "schema":"semon.codex_quota/v1",
+            "provider":"codex",
+            "source_key":MACHINE,
+            "account":"unknown",
+            "observed_at_ms":observed,
+            "primary":{"state":"unknown","reason":"malformed"},
+            "secondary":{"state":"available","window_minutes":10080,"used_percent":27.5,
+                "resets_at":observed + 3_600_000}
+        })
+    );
+
+    for (query, status) in [
+        (format!("source_key={UNENROLLED}"), "404"),
+        (format!("source_key=..%2F{MACHINE}"), "404"),
+        (format!("source_key={MACHINE}&source_key={MACHINE}"), "400"),
+    ] {
+        let response = http(&url, &format!("{QUOTA}?{query}"), &bearer, None);
+        assert!(
+            response.starts_with(&format!("HTTP/1.1 {status}")),
+            "{response}"
+        );
+    }
+}
+
 #[test]
 fn private_owner_log_push_api_and_privacy() {
     use std::collections::BTreeSet;

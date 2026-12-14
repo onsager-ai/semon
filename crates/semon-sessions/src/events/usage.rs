@@ -181,9 +181,11 @@ impl CodexNativeUsage {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct RateLimitWindow {
+    pub(crate) name: String,
     pub(crate) minutes: u64,
     pub(crate) used_percent: f64,
     pub(crate) resets_at: i64,
+    pub(crate) malformed: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
